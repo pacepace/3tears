@@ -10,6 +10,11 @@ key's author did not list. Only recall and core recall judge quality. The verifi
 unverified count are diagnostics with no better direction, so no ranking or bar reads them and an unlisted pick never
 counts against an output; :attr:`SetGrade.unverified_names` lists those picks for a reader to check.
 
+**Only what an output offers counts.** A named entity carries a stance: ``offered`` when the output puts it forward as
+part of its answer, ``set_aside`` when it names it only to leave it out, decline it or contrast with it. A set-aside
+entity is neither found nor a pick, so recall never rises for a name the output declined, and
+:attr:`SetGrade.set_aside_names` lists it for a reader to audit. An entity both offered and set aside is offered.
+
 **Matching is the host's to replace.** :class:`FoldingMatcher` is the default: a name or alias equal after
 :func:`~threetears.evals.schema.reference.fold_name` (Unicode NFKC, case folded, whitespace runs as one space). It
 uses no word list and strips no accent, since both are language-specific. A host with its own normaliser plugs it in
@@ -31,7 +36,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -70,6 +75,10 @@ _VERIFIED_SHARE = "verified_share"
 _NAMED = "named"
 _UNVERIFIED = "unverified"
 
+#: Whether an output offers a named entity as part of its answer, or names it only to set it aside: to leave it out,
+#: decline it or contrast with it. Only an offered entity is graded.
+Stance = Literal["offered", "set_aside"]
+
 
 def _measure_name(prefix: str, measure: str) -> str:
     """The key one reading is stored under: ``<prefix>_<measure>``.
@@ -88,11 +97,17 @@ def _measure_name(prefix: str, measure: str) -> str:
 
 
 class NamedEntity(EvalBaseModel):
-    """One entity an output named: what it was called, and any fields that came with it (a host tool's pick)."""
+    """One entity an output named: what it was called, whether it offered or set it aside, and any fields that came
+    with it (a host tool's pick)."""
 
     model_config = ConfigDict(frozen=True)
 
     name: str = Field(min_length=1, description="What the output called the entity.")
+    stance: Stance = Field(
+        default="offered",
+        description="`offered` when the output puts it forward as part of its answer; `set_aside` when it names it "
+        "only to leave it out, decline it or contrast with it, which is never graded.",
+    )
     fields: dict[str, str] = Field(
         default_factory=dict,
         description="Other values the output gave for the entity, by field name. A matcher may read them; the default "
@@ -184,6 +199,11 @@ class SetGrade(EvalBaseModel):
     core_missed: tuple[str, ...] = Field(description="The core entities the output did not name, in key order.")
     unverified_names: tuple[str, ...] = Field(
         description="The named entities the key does not hold, as the output first spelled them, in its order."
+    )
+    set_aside_names: tuple[str, ...] = Field(
+        default=(),
+        description="The entities the output named only to set aside and never offered, as it first spelled them, in "
+        "its order. Not picks: they are in no count.",
     )
 
     @model_validator(mode="after")
@@ -379,10 +399,12 @@ class SetGrader:
     def grade(self, named: Sequence[NamedEntity], key: ReferenceKey) -> SetGrade:
         """Grade a structured set, the entities a host built from the output, against a case's key, in both directions.
 
-        Every named entity is matched, so a host matcher sees each spelling and its fields. One the matcher finds is
-        verified and the key entity it names is found, and every spelling found as the same key entity is one pick: a
-        name repeated or written two ways does not count twice. One it does not find is unverified, and unmatched
-        names whose folded names are equal are one pick, the first spelling kept.
+        Every named entity is matched, so a host matcher sees each spelling and its fields. An offered one the matcher
+        finds is verified and the key entity it names is found, and every spelling found as the same key entity is one
+        pick: a name repeated or written two ways does not count twice. One it does not find is unverified, and
+        unmatched names whose folded names are equal are one pick, the first spelling kept. A set-aside one is no pick
+        and finds nothing: it is listed on ``set_aside_names`` unless the output also offered it, as one entry per key
+        entity or folded name.
 
         :param named: What the output named, in its order.
         :param key: The case's reference key.
@@ -418,25 +440,44 @@ class SetGrader:
         named = await self._extractor.extract(text, ledger=ledger)
         return self._graded(named, key)
 
+    def _match(self, entity: NamedEntity, key: ReferenceKey) -> str | None:
+        """The key entity the matcher finds ``entity`` to be, or None.
+
+        :raises ValueError: The matcher answered a name the key does not hold, which is the matcher's defect.
+        """
+        hit = self._matcher.match(entity, key)
+        if hit is not None and hit not in {held.name for held in key.entities}:
+            raise ValueError(
+                f"the matcher {self._matcher.identity!r} matched {entity.name!r} to {hit!r}, which the key does "
+                "not hold; a matcher answers a key entity's name or None"
+            )
+        return hit
+
     def _graded(self, named: Sequence[NamedEntity], key: ReferenceKey) -> SetGrade:
-        names = {entity.name for entity in key.entities}
         found: set[str] = set()
         unmatched: set[str] = set()
         unverified: list[str] = []
         for entity in named:
-            hit = self._matcher.match(entity, key)
-            if hit is None:
-                said = fold_name(entity.name)
-                if said not in unmatched:
-                    unmatched.add(said)
-                    unverified.append(entity.name)
+            if entity.stance != "offered":
                 continue
-            if hit not in names:
-                raise ValueError(
-                    f"the matcher {self._matcher.identity!r} matched {entity.name!r} to {hit!r}, which the key does "
-                    "not hold; a matcher answers a key entity's name or None"
-                )
-            found.add(hit)
+            hit = self._match(entity, key)
+            if hit is not None:
+                found.add(hit)
+                continue
+            said = fold_name(entity.name)
+            if said not in unmatched:
+                unmatched.add(said)
+                unverified.append(entity.name)
+        # A set-aside entity the output also offered is offered; the rest are listed once each, as first spelled.
+        set_aside: list[str] = []
+        for entity in named:
+            if entity.stance == "offered":
+                continue
+            hit = self._match(entity, key)
+            said = hit if hit is not None else fold_name(entity.name)
+            if said not in (found if hit is not None else unmatched):
+                (found if hit is not None else unmatched).add(said)
+                set_aside.append(entity.name)
         return SetGrade(
             prefix=self._prefix,
             matcher_identity=self._matcher.identity,

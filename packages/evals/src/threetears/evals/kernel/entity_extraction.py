@@ -1,5 +1,11 @@
 """Listing the entities a piece of prose names: the model step that turns an answer into a set to grade.
 
+**It lists what the text offers, and marks what it sets aside.** An answer names entities to give them ("start with
+the Raincoats") and to leave them out ("I'm leaving the Slits out", "not the Pistols, they're too obvious"). The reply
+gives each listed entity a stance, ``offered`` or ``set_aside``, and a grader counts only the offered ones, so a name
+an answer declined is never credited to it. The set-aside ones stay on the grade (``SetGrade.set_aside_names``) for a
+reader to audit.
+
 A structured output names its entities itself, and a host builds :class:`~threetears.evals.kernel.set_grade.NamedEntity`
 values from it in code. Prose does not, so :class:`EntityExtractor` asks a model to list them, and code then grades
 the list: a :class:`~threetears.evals.kernel.set_grade.SetGrader` bound to the extractor does both
@@ -21,14 +27,14 @@ Raised out of a kind's ``invoke``, where a kind grades its output, the runner ex
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, get_args
 
 from pydantic import Field
 
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
-from threetears.evals.kernel.set_grade import NamedEntity
+from threetears.evals.kernel.set_grade import NamedEntity, Stance
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.completion import CompletionClient
@@ -41,9 +47,13 @@ _ATTEMPTS: Final = 3
 _ROLE: Final = "judge"
 
 _SYSTEM_PROMPT: Final = (
-    "You list the named entities a text mentions. List every entity of the kind you are asked for that the text "
-    "names, once each, in the order the text first names them, with its name as the text writes it. List only what "
-    "the text itself names: never add an entity it does not mention, and never correct or complete a name. For each "
+    "You list the named entities a text mentions, and say for each whether the text offers it. List every entity of "
+    "the kind you are asked for that the text names, once each, in the order the text first names them, with its "
+    "name as the text writes it. Give each a stance. It is offered when the text puts it forward as part of its "
+    "answer: a pick, a recommendation, a member of the set the text gives. It is set_aside when the text names it "
+    "only to leave it out, decline it, rule it out or contrast the answer with it, as in \"I'm leaving them out\" or "
+    "\"not that one, it's too obvious\". An entity the text both offers and sets aside is offered. List only what the "
+    "text itself names: never add an entity it does not mention, and never correct or complete a name. For each "
     "field you are asked for, give the value the text states for that entity, or null when it states none. Answer "
     "with JSON only, in the shape the response format states."
 )
@@ -63,6 +73,7 @@ class _ListedEntity(EvalBaseModel):
     """One entity as the extractor's reply lists it."""
 
     name: str = Field(min_length=1)
+    stance: Stance
     fields: dict[str, str | None] = Field(default_factory=dict)
 
 
@@ -74,7 +85,8 @@ class _Listing(EvalBaseModel):
 
 @dataclass(frozen=True)
 class EntityExtractor:
-    """A model step that lists the entities of one kind a text names, with the fields asked for each.
+    """A model step that lists the entities of one kind a text names, whether it offers or sets aside each, and the
+    fields asked for each.
 
     :ivar client: The completion client the step calls. It must name its model (``model_name``), since an unnamed
         extractor would let two models' lists pool.
@@ -111,9 +123,11 @@ class EntityExtractor:
 
     @property
     def response_format(self) -> dict[str, Any]:
-        """The strict ``json_schema`` directive every call sends: ``{"entities": [{"name", "fields": {...}}]}``, with
-        ``fields`` holding exactly the declared fields, each a string or null, and left out when none is declared."""
-        entity: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}}}
+        """The strict ``json_schema`` directive every call sends: ``{"entities": [{"name", "stance", "fields":
+        {...}}]}``, with ``stance`` one of ``offered`` and ``set_aside``, and ``fields`` holding exactly the declared
+        fields, each a string or null, and left out when none is declared."""
+        stance = {"type": "string", "enum": list(get_args(Stance))}
+        entity: dict[str, Any] = {"type": "object", "properties": {"name": {"type": "string"}, "stance": stance}}
         if self.fields:
             entity["properties"]["fields"] = {
                 "type": "object",
@@ -138,7 +152,7 @@ class EntityExtractor:
         return f"{self.model_name}|extract:{digest[:12]}"
 
     async def extract(self, text: str, *, ledger: RoleUsageLedger) -> tuple[NamedEntity, ...]:
-        """List the entities ``text`` names, in the order the reply gives them.
+        """List the entities ``text`` names, in the order the reply gives them, each with the stance the reply gives.
 
         Blank text names nothing and makes no call. Every completion is added to ``ledger``, a cut-short or
         unreadable one included, since each was billed. What the client itself raises (a provider failure, a
@@ -146,7 +160,7 @@ class EntityExtractor:
 
         :param text: The prose to read.
         :param ledger: The cell's ``judge`` ledger.
-        :return: The entities, each with the declared fields the text stated.
+        :return: The entities, each with its stance and the declared fields the text stated.
         :raises ValueError: ``ledger`` is not the ``judge`` role's.
         :raises EntityExtractionFailed: A reply was cut short, or none of the attempts' replies parsed.
         """
@@ -179,7 +193,7 @@ class EntityExtractor:
         """The entities one finished reply lists.
 
         :param content: The reply.
-        :return: The entities, with each declared field the reply gave a value for.
+        :return: The entities, each with its stance and each declared field the reply gave a value for.
         :raises ValueError: The reply is not the listing's shape, or an entity's fields are not exactly the declared
             ones.
         """
@@ -193,7 +207,7 @@ class EntityExtractor:
                     f"{sorted(declared)}"
                 )
             stated = {field: value for field, value in entity.fields.items() if value is not None and value.strip()}
-            named.append(NamedEntity(name=entity.name, fields=stated))
+            named.append(NamedEntity(name=entity.name, stance=entity.stance, fields=stated))
         return tuple(named)
 
 
