@@ -686,8 +686,12 @@ def recursion_limit_for(
     least one call) and one more model call that answers. Each model call costs the model node
     plus one node per ``before_model`` and ``after_model`` hook; each tool round costs the tools
     node; ``before_agent`` and ``after_agent`` hooks (the budget's own included) cost one node
-    each, once; and the run's input is one step of its own. With ``margin=0`` it is exactly the
-    steps of the longest turn the budget allows.
+    each, once; and the run's input is one step of its own. A middleware that may run the model
+    again within one step (by jumping back to it from ``after_model``) says how many times at most in
+    an ``extra_model_calls_per_step`` attribute, as
+    :class:`~threetears.langgraph.middleware_written_tool_calls.WrittenToolCallMiddleware` does, and
+    each model call may cost that many more. With ``margin=0`` it is exactly the steps of the longest
+    turn the budget allows.
 
     Put the result on the run config: ``{"recursion_limit": recursion_limit_for(middleware=...)}``.
 
@@ -718,7 +722,8 @@ def recursion_limit_for(
     )
     once = sum(_middleware_overrides(m, "before_agent") + _middleware_overrides(m, "after_agent") for m in middleware)
     tools_steps = (_MODEL_AND_TOOLS_STEPS - 1) * cap
-    return _INPUT_STEPS + (cap + 1) * per_model_call + tools_steps + once + margin
+    reruns = sum(int(getattr(m, "extra_model_calls_per_step", 0)) for m in middleware)
+    return _INPUT_STEPS + (cap + 1) * (1 + reruns) * per_model_call + tools_steps + once + margin
 
 
 class ToolLoopBudgetMiddleware(AgentMiddleware):

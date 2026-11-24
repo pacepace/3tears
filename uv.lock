@@ -917,6 +917,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+models = [
+    { name = "3tears-models" },
+]
 nats = [
     { name = "3tears-nats" },
 ]
@@ -925,6 +928,7 @@ nats = [
 requires-dist = [
     { name = "3tears", editable = "packages/core" },
     { name = "3tears-interfaces", editable = "packages/interfaces" },
+    { name = "3tears-models", marker = "extra == 'models'", editable = "packages/models" },
     { name = "3tears-nats", marker = "extra == 'nats'", editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "asyncpg" },
@@ -935,7 +939,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.0" },
     { name = "uuid-utils" },
 ]
-provides-extras = ["nats"]
+provides-extras = ["nats", "models"]
 
 [[package]]
 name = "3tears-mcp"

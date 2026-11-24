@@ -38,6 +38,10 @@ dependencies = [
 # threetears.langgraph.nats_l2: the checkpoint L2 cache over NATS KV. Optional because a saver
 # with no L2, or another L2, never needs a NATS client.
 nats = ["3tears-nats>=0.96.0,<0.97.0"]
+# threetears.langgraph.middleware_written_tool_calls: WrittenToolCallMiddleware reads written tool
+# calls with threetears.models.written_tool_calls. Optional because the saver never needs the model
+# providers' SDKs.
+models = ["3tears-models>=0.96.0,<0.97.0"]
 
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"
@@ -48,6 +52,7 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-interfaces = { workspace = true }
+3tears-models = { workspace = true }
 3tears-nats = { workspace = true }
 3tears-observe = { workspace = true }
 
