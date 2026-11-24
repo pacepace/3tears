@@ -1329,11 +1329,14 @@ class Subjects:
     def hub_approval_record(cls) -> Subject:
         """request/reply subject for recording a pending human-approval marker.
 
-        A consuming AGENT that has PAUSED a graph on a ``requires_confirmation``
-        tool call asks the hub to record a pending-approval marker for the
-        conversation (the hub half of the exploit HITL gate). The agent forwards
-        its ``identity_token``; the hub verifies it, derives the owning customer,
-        writes the marker, and audits the request. Mirrors the auth path of
+        A consuming AGENT records a conversation request with the hub: an
+        approval of the tool calls it PAUSED on (a ``requires_confirmation``
+        gate), a question, or a message. The body is
+        :class:`threetears.conversations.requests.RequestRecordBody`, which still
+        reads the approval-only body older agents send. The agent forwards its
+        ``identity_token``; the hub verifies it, derives the owning customer and
+        the asking agent, records the request through the conversation-requests
+        broker, and audits it. Mirrors the auth path of
         :meth:`hub_engagement_scope`.
 
         :return: subject ``{ns}.hub.approval.record``
@@ -1345,18 +1348,51 @@ class Subjects:
     def hub_approval_resolve(cls) -> Subject:
         """request/reply subject for resolving an operator reply against a pending approval.
 
-        The channel router (sandboxed, NATS-only) forwards an inbound operator
-        reply for a conversation that may be awaiting approval. The hub looks up
-        the pending marker, parses approve/deny, authorizes the replier
-        (``exploit.approve`` on the paused agent's namespace), audits the
-        decision, clears the marker, and returns the resume directive to inject
-        onto the agent's resume rail. Keeps DB + ACL + audit HUB-side, out of the
-        adapter sandbox.
+        The channel router (sandboxed, NATS-only) forwards an inbound reply for a
+        conversation that may hold an open request. The body is
+        :class:`threetears.conversations.requests.RequestResolveBody`. The hub
+        finds the request, reads the answer (typed approve/deny words, structured
+        decisions, or a question's value), checks the replier fills one of the
+        request's addresses (for a tool gate, ``tool.approve`` on each gated
+        tool's namespace), audits it, lets the request's policy settle it, and
+        returns the resume value to inject onto the agent's resume rail. Keeps DB
+        + ACL + audit HUB-side, out of the adapter sandbox.
 
         :return: subject ``{ns}.hub.approval.resolve``
         :rtype: Subject
         """
         return Subject(path=f"{_ns()}.hub.approval.resolve", kind="point")
+
+    @classmethod
+    def hub_request_withdraw(cls) -> Subject:
+        """request/reply subject for an agent withdrawing its own conversation request.
+
+        The asking agent takes back a request it recorded on
+        :meth:`hub_approval_record` (the question is moot, the call no longer
+        wanted). The body is
+        :class:`threetears.conversations.requests.RequestWithdrawBody`; the hub
+        verifies the forwarded ``identity_token`` and withdraws only a request
+        whose asker is that agent. Not granted to any principal until a
+        consumer publishes on it.
+
+        :return: subject ``{ns}.hub.request.withdraw``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns()}.hub.request.withdraw", kind="point")
+
+    @classmethod
+    def hub_request_events(cls) -> Subject:
+        """fan-out subject the hub publishes a conversation request's every state change on.
+
+        A channel showing a request (an approval card, a question) follows it
+        here to update or close the card. The body is
+        :class:`threetears.conversations.requests.RequestEventBody`. Not granted
+        to any principal until a consumer subscribes to it.
+
+        :return: subject ``{ns}.hub.request.events``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns()}.hub.request.events", kind="point")
 
     @classmethod
     def hub_channel_installs(cls) -> Subject:
