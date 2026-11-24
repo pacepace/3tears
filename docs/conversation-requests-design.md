@@ -159,8 +159,10 @@ its agent schema; the hub puts it in its platform schema. It does not depend on 
 
 **D11. A store protocol under the broker.** The broker talks to a `RequestStore` protocol. Two
 implementations ship: `CollectionRequestStore` over three `SchemaBackedCollection`s (the production
-tier, CAS-fenced on `date_updated`), and `MemoryRequestStore` (the in-memory tier, for tests and
-single-process tools). Every state change is a compare-and-set against the row's version, so two
+tier, CAS-fenced on `date_updated`; a save stamps its own `date_updated`, so the store reads the new
+version back off the saved entity; the answers table inserts with a plain `INSERT`, so its primary
+key refuses an answerer's second answer), and `MemoryRequestStore` (the in-memory tier, for tests
+and single-process tools). Every state change is a compare-and-set against the row's version, so two
 answerers or two workers race correctly in both.
 
 **D12. Address checks are pluggable too.** `AddressResolver` expands a `group:` address and says
@@ -351,8 +353,9 @@ checkpointer. The integration test holds this end to end.
    Nothing pauses; the turn ends normally and tells the person the call is waiting.
 2. On an approving answer, the broker stamps the request `approved` (CAS), then calls
    `runner.run(request)` once, then `runner.post_result(request, result)`.
-3. A decline when the call is not stale is refused (`decline_needs_stale`) -- a fresh held call
-   is approved or left to expire; once stale it may only be declined.
+3. Once the call is stale (the value it would replace has changed since it was held, read through
+   `runner.is_stale`), it may only be declined: an approval is refused (`stale_call`). A fresh held
+   call may be approved or declined, or left to expire.
 4. A runner exception after the stamp is reported, never retried.
 
 ### 6.7 Yolo
@@ -382,8 +385,8 @@ subject `hub.request.withdraw` carries it for the hub.
 - `hub.request.withdraw` (new, point): the asking agent withdraws its own request.
 - `hub.request.events` (new, fan-out): the hub publishes `RequestEventBody` on every state change
   so channels can update a card.
-- Permissions: the agent pod may publish `withdraw`; the hub subscribes to it and publishes
-  `events`; the channel adapter subscribes to `events`.
+- Permissions, added with the first consumer site: the agent pod publishes `withdraw`; the hub
+  subscribes to it and publishes `events`; the channel adapter subscribes to `events`.
 
 ## 8. Migration paths
 
@@ -429,15 +432,20 @@ generalises). `reopen_unsent_answers_of` -> `reopen_claims_of`. Held calls in `t
 
 ## 9. The small pieces outside `conversations`
 
+- **interfaces:** `threetears.interfaces.confirmation` holds `AskMode` and `ConfirmationRule`, pure
+  data. A tool package declares a rule without taking the broker's dependencies, and the broker reads
+  it without taking the tool package's.
 - **agent/tools:** `TearsTool.confirmation: ConfirmationRule | None = None`. `requires_confirmation`
-  is unchanged; a tool with a rule and `requires_confirmation=False` is gated only when the rule
-  asks. `confirmation_rule_for(tool)` reads both.
-- **nats:** `hub_request_withdraw`, `hub_request_events` subjects; their grants; the
-  `exploit.approve` docstrings corrected to `tool.approve`.
+  is unchanged; a tool with a rule is gated by the rule. The LangChain adapter carries the rule as it
+  carries the flag. `confirmation_rule_for(tool)` (in `conversations.requests`) reads both.
+- **nats:** `hub_request_withdraw` and `hub_request_events` subjects; the `exploit.approve`
+  docstrings corrected to `tool.approve`. Their grants come with the first consumer that publishes or
+  subscribes: the grant gate refuses a grant with no site in code.
 - **langgraph:** `detect_interrupts(graph, config) -> list[PendingInterrupt]` (each with its `id`
   and `value`); `detect_interrupt` keeps its contract for its existing callers. The prompt renderer
-  reads the `request` block (question text, choices, message text).
-- **agent/audit:** the `security.request` family's safe keys.
+  reads the `request` block (question text, choices, yes/no, message text).
+- **agent/audit:** `request_id` is a safe key; the `security.request` family's structural keys are
+  declared.
 
 ## 10. Open questions
 
@@ -452,6 +460,13 @@ generalises). `reopen_unsent_answers_of` -> `reopen_claims_of`. Held calls in `t
    turn (D8). If the owner wants them written before the tool runs, the consumer needs an async
    point before the tool node: a stock `wrap_tool_call` middleware would do, but that is a
    middleware beside the stock one.
-5. **Public names with no caller yet.** The repo's gate wants a caller for each new public name. No
-   consumer has adopted this yet, so the gate flags them until the first consumer lands.
+5. **Public names with no caller yet.** The repo's gate (`test_public_api_has_a_caller`) wants a
+   caller in this repository, or a named outside caller in `_public_api_consumers.txt`, for each new
+   public name. No consumer has adopted the library yet, so 27 entry points are flagged until the
+   first consumer lands and its caller is recorded. Internal-only names were made private.
 6. **Hub data migration (8.1 step 2)** is a consumer migration and lives in the hub, not here.
+7. **Grants for the new subjects** (agent publishes `hub.request.withdraw`; a channel adapter
+   subscribes `hub.request.events`) are added with the first consumer site, as the grant gate
+   requires.
+8. **Who may withdraw.** Only the asker. Should an owner (a person) be able to withdraw an agent's
+   request on its behalf, e.g. to cancel a stuck held call?

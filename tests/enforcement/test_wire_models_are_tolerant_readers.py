@@ -35,6 +35,13 @@ _WIRE_MODELS: dict[str, str] = {
     "threetears.datasources.query_client.DatasourceExportRequest": "the hub, from a tool pod",
     "threetears.datasources.query_client.DatasourceExportDeleteRequest": "the hub, from a tool pod",
     "threetears.datasources.query_client.DatasourceExportListRequest": "the hub, from a tool pod",
+    "threetears.conversations.requests.wire.RequestRecordBody": "the hub, from an agent",
+    "threetears.conversations.requests.wire.RequestToolRef": "the hub, from an agent (inside RequestRecordBody)",
+    "threetears.conversations.requests.wire.RequestRecordReply": "an agent, from the hub",
+    "threetears.conversations.requests.wire.RequestResolveBody": "the hub, from a channel adapter or the chat door",
+    "threetears.conversations.requests.wire.RequestResolveReply": "a channel adapter or the chat door, from the hub",
+    "threetears.conversations.requests.wire.RequestWithdrawBody": "the hub, from an agent",
+    "threetears.conversations.requests.wire.RequestEventBody": "a channel adapter, from the hub",
 }
 
 _SOURCE_ROOTS = tuple(

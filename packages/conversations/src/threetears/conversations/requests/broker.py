@@ -1,0 +1,1263 @@
+"""
+the request broker: record, deliver, answer, settle, withdraw, expire.
+
+:class:`RequestBroker` is the one place a request changes. it runs in the
+consumer's own process, against the consumer's own store; the hub runs the same
+class behind its NATS subjects.
+
+what it never does: run a tool, touch a LangGraph checkpoint, or add anything
+to a graph. a settled request comes back with a *resume value* -- exactly what
+the consumer passes to ``Command(resume=...)`` on its own graph. for a stock
+``HumanInTheLoopMiddleware`` pause that is ``{interrupt_id: {"decisions":
+[...]}}``. a held call (an approval with nothing paused) is the one case where
+something runs on approval, and it runs through the consumer's own
+:class:`HeldCallRunner`, at most once.
+
+every change is a compare-and-set on the row's version, re-read and re-decided
+when it loses, so any number of workers may call any method at once.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from typing import Any, Final, Protocol
+from uuid import UUID, uuid7
+
+from threetears.conversations.requests.addresses import AddressResolver
+from threetears.conversations.requests.audit import (
+    EVENT_REQUEST_ANSWERED,
+    EVENT_REQUEST_APPROVED,
+    EVENT_REQUEST_CREATED,
+    EVENT_REQUEST_DENIED,
+    EVENT_REQUEST_EXPIRED,
+    EVENT_REQUEST_WITHDRAWN,
+    AuditSink,
+    legacy_decided_events,
+    legacy_requested_event,
+    request_event,
+)
+from threetears.conversations.requests.identity import Answerer, AnswererVerifier
+from threetears.conversations.requests.model import (
+    SETTLED_BY_TIMEOUT,
+    Address,
+    AddressKind,
+    Answer,
+    AnswerShape,
+    AnswerShapeType,
+    ConversationRequest,
+    Delivery,
+    DeliveryStatus,
+    NewRequest,
+    OnTimeout,
+    Recipient,
+    RequestKind,
+    RequestRefused,
+    RequestStatus,
+)
+from threetears.conversations.requests.policies import policy_for
+from threetears.conversations.requests.store import RequestStore, StaleRequestError
+from threetears.conversations.requests.words import read_yes_no
+from threetears.conversations.requests.yolo import YoloLedger, YoloSwitch
+from threetears.observe import contain, get_logger
+
+__all__ = [
+    "AnswerResult",
+    "HeldCallRunner",
+    "RequestBroker",
+]
+
+log = get_logger(__name__)
+
+#: how many times a settle re-reads after losing a compare-and-set before it gives up.
+_SETTLE_ATTEMPTS: Final[int] = 8
+
+#: the reject message a paused call gets when nobody answered in time.
+_TIMEOUT_MESSAGE: Final[str] = "No answer came in time, so the call was not run."
+
+#: the reject message a paused call gets when its asker took the request back.
+_WITHDRAWN_MESSAGE: Final[str] = "The request was withdrawn, so the call was not run."
+
+#: decision types an approval answer may carry.
+_DECISION_TYPES: Final[frozenset[str]] = frozenset({"approve", "edit", "reject", "respond"})
+
+
+class HeldCallRunner(Protocol):
+    """the consumer's side of a held call: is it stale, run it once, post the result.
+
+    the broker calls :meth:`run` at most once per request, after the approval is
+    stamped. it never retries: a run that failed may still have had effects.
+    """
+
+    async def is_stale(self, request: ConversationRequest) -> bool:
+        """
+        whether what the call would replace has changed since it was held.
+
+        :param request: the held call; ``made_against`` is what it saw
+        :ptype request: ConversationRequest
+        :return: ``True`` when stale: it may then only be declined
+        :rtype: bool
+        """
+        ...
+
+    async def run(self, request: ConversationRequest) -> Any:
+        """
+        run the held call through the consumer's own tool runner.
+
+        :param request: the approved held call; ``payload.action_requests[0]`` is the call
+        :ptype request: ConversationRequest
+        :return: the call's result, handed to :meth:`post_result`
+        :rtype: Any
+        """
+        ...
+
+    async def post_result(self, request: ConversationRequest, result: Any, failure: BaseException | None) -> None:
+        """
+        post the run's outcome back to the conversation.
+
+        :param request: the held call
+        :ptype request: ConversationRequest
+        :param result: what :meth:`run` returned, or ``None`` when it raised
+        :ptype result: Any
+        :param failure: what :meth:`run` raised, or ``None``
+        :ptype failure: BaseException | None
+        :return: nothing
+        :rtype: None
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class AnswerResult:
+    """what an answer, a withdrawal or an expiry did.
+
+    :ivar request: the request as it now stands
+    :ivar settled: whether the request is now decided
+    :ivar resume: the value for ``Command(resume=...)`` once settled with a paused turn behind it, else ``None``
+    :ivar answer: the answer stored, if one was
+    :ivar ambiguous: the typed words read as neither yes nor no; nothing changed
+    :ivar ran: a held call ran (or was attempted) because of this answer
+    """
+
+    request: ConversationRequest
+    settled: bool
+    resume: Any = None
+    answer: Answer | None = None
+    ambiguous: bool = False
+    ran: bool = False
+
+
+def _now() -> datetime:
+    """
+    the current UTC instant.
+
+    :return: now
+    :rtype: datetime
+    """
+    return datetime.now(UTC)
+
+
+def resume_value(request: ConversationRequest) -> Any:
+    """
+    the value a settled request resumes its paused turn with.
+
+    an approval resumes the stock middleware with ``{"decisions": [...]}``; a
+    question or message with ``{"request_id", "status", "answers"}``. keyed by
+    the interrupt id when the request has one, so ``Command(resume=...)``
+    resumes exactly that interrupt. a held call and a pending request resume
+    nothing.
+
+    :param request: the request
+    :ptype request: ConversationRequest
+    :return: the resume value, or ``None``
+    :rtype: Any
+    """
+    if request.is_open or request.held or request.outcome is None:
+        return None
+    if request.kind is RequestKind.APPROVAL:
+        value: Any = {"decisions": [dict(item) for item in request.outcome.get("decisions") or ()]}
+    else:
+        value = {
+            "request_id": str(request.request_id),
+            "status": request.status.value,
+            "answers": list(request.outcome.get("answers") or ()),
+        }
+    return {request.interrupt_id: value} if request.interrupt_id else value
+
+
+class RequestBroker:
+    """records requests and turns answers into settled requests and resume values.
+
+    :param store: where requests live
+    :ptype store: RequestStore
+    :param resolver: expands groups and checks who fills an address
+    :ptype resolver: AddressResolver
+    :param verifier: proves who answers
+    :ptype verifier: AnswererVerifier
+    :param audit: where audit events go, or ``None`` for none
+    :ptype audit: AuditSink | None
+    :param held_runner: the consumer's held-call runner; held calls are refused without one
+    :ptype held_runner: HeldCallRunner | None
+    :param legacy_events: also emit the ``security.exploit.approval.*`` names (for one release)
+    :ptype legacy_events: bool
+    :param clock: the time source
+    :ptype clock: Callable[[], datetime]
+    """
+
+    def __init__(
+        self,
+        *,
+        store: RequestStore,
+        resolver: AddressResolver,
+        verifier: AnswererVerifier,
+        audit: AuditSink | None = None,
+        held_runner: HeldCallRunner | None = None,
+        legacy_events: bool = True,
+        clock: Callable[[], datetime] = _now,
+    ) -> None:
+        """
+        keep the collaborators.
+
+        :param store: where requests live
+        :ptype store: RequestStore
+        :param resolver: expands groups and checks who fills an address
+        :ptype resolver: AddressResolver
+        :param verifier: proves who answers
+        :ptype verifier: AnswererVerifier
+        :param audit: where audit events go
+        :ptype audit: AuditSink | None
+        :param held_runner: the consumer's held-call runner
+        :ptype held_runner: HeldCallRunner | None
+        :param legacy_events: also emit the old approval event names
+        :ptype legacy_events: bool
+        :param clock: the time source
+        :ptype clock: Callable[[], datetime]
+        """
+        self._store = store
+        self._resolver = resolver
+        self._verifier = verifier
+        self._audit = audit
+        self._held_runner = held_runner
+        self._legacy_events = legacy_events
+        self._clock = clock
+
+    # ------------------------------------------------------------------ record
+
+    async def record(self, new: NewRequest) -> ConversationRequest:
+        """
+        record a request and one delivery row per recipient.
+
+        groups are expanded now and the expansion is stored. a message is stored
+        already ``sent``: it takes no answer.
+
+        :param new: what to record
+        :ptype new: NewRequest
+        :return: the stored request
+        :rtype: ConversationRequest
+        :raises RequestRefused: for a request that could never settle (see the codes in the design note)
+        """
+        now = self._clock()
+        request = await self._build(new, now)
+        deliveries = [
+            Delivery(
+                customer_id=request.customer_id,
+                request_id=request.request_id,
+                recipient=recipient.address,
+                status=DeliveryStatus.PENDING,
+                claimed_by=None,
+                channel=None,
+                date_claimed=None,
+                date_sent=None,
+                date_read=None,
+                failure=None,
+                version=now,
+            )
+            for recipient in request.recipients
+        ]
+        try:
+            await self._store.insert(request, deliveries)
+        except StaleRequestError as exc:
+            raise RequestRefused("request_exists", f"request {request.request_id} is already recorded") from exc
+        await self._emit(request_event(event_type=EVENT_REQUEST_CREATED, request=request, now=now, by=request.asker))
+        if request.kind is RequestKind.APPROVAL and self._legacy_events:
+            await self._emit(legacy_requested_event(request=request, now=now))
+        log.info(
+            "conversation request recorded",
+            extra={"request_id": str(request.request_id), "kind": request.kind.value, "status": request.status.value},
+        )
+        return request
+
+    async def record_auto_approved(
+        self,
+        ledger: YoloLedger,
+        *,
+        customer_id: UUID,
+        asker: Address,
+        yolo: YoloSwitch,
+        conversation_id: UUID | None = None,
+    ) -> list[ConversationRequest]:
+        """
+        record every call yolo let through this turn, as approvals auto-approved by yolo.
+
+        each skipped call becomes an ``approved`` approval marked ``auto_approved``
+        with ``yolo_by`` naming who turned yolo on, audited as created and
+        approved. the ledger is emptied.
+
+        :param ledger: the turn's skipped calls
+        :ptype ledger: YoloLedger
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param asker: the agent whose calls they were
+        :ptype asker: Address
+        :param yolo: the conversation's switch when the calls were skipped
+        :ptype yolo: YoloSwitch
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID | None
+        :return: the stored approvals
+        :rtype: list[ConversationRequest]
+        :raises RequestRefused: ``yolo_off`` when the switch is off: nothing could have been skipped
+        """
+        if yolo.by is None:
+            raise RequestRefused("yolo_off", "yolo is off, so no call was auto-approved")
+        stored: list[ConversationRequest] = []
+        for call in ledger.take():
+            now = self._clock()
+            to = tuple(Address.parse(text) for text in call.rule.to) or (yolo.by,)
+            request = ConversationRequest(
+                customer_id=customer_id,
+                request_id=uuid7(),
+                kind=RequestKind.APPROVAL,
+                status=RequestStatus.APPROVED,
+                asker=asker,
+                to=to,
+                recipients=(),
+                policy=call.rule.policy,
+                policy_args=dict(call.rule.policy_args),
+                answer_shape=AnswerShape(type=AnswerShapeType.APPROVE_REJECT),
+                payload={
+                    "action_requests": [{"name": call.name, "args": dict(call.args)}],
+                    "review_configs": [
+                        {"action_name": call.name, "allowed_decisions": list(call.rule.allowed_decisions)}
+                    ],
+                    "request": {"kind": RequestKind.APPROVAL.value, "tool_call_id": call.tool_call_id},
+                },
+                conversation_id=conversation_id,
+                interrupt_id=None,
+                allow_agent_approvers=call.rule.allow_agent_approvers,
+                never_skippable=False,
+                details={},
+                held=False,
+                made_against=None,
+                outcome={"decisions": [{"type": "approve"}]},
+                auto_approved=True,
+                yolo_by=yolo.by,
+                expires_at=None,
+                on_timeout=OnTimeout.DENY,
+                settled_by=str(yolo.by),
+                date_settled=now,
+                date_created=now,
+                version=now,
+            )
+            await self._store.insert(request, ())
+            await self._emit(request_event(event_type=EVENT_REQUEST_CREATED, request=request, now=now, by=asker))
+            await self._emit(
+                request_event(
+                    event_type=EVENT_REQUEST_APPROVED, request=request, now=now, by=yolo.by, decision="approve"
+                )
+            )
+            if self._legacy_events:
+                for event in legacy_decided_events(
+                    request=request, now=now, by=yolo.by, decisions=[{"type": "approve"}]
+                ):
+                    await self._emit(event)
+            stored.append(request)
+        return stored
+
+    async def _build(self, new: NewRequest, now: datetime) -> ConversationRequest:
+        """
+        check a new request and build its stored form, groups expanded.
+
+        :param new: what to record
+        :ptype new: NewRequest
+        :param now: the record instant
+        :ptype now: datetime
+        :return: the request to store
+        :rtype: ConversationRequest
+        :raises RequestRefused: when it could never settle
+        """
+        if not new.to:
+            raise RequestRefused("no_addressees", "a request is addressed to someone")
+        if new.held and new.kind is not RequestKind.APPROVAL:
+            raise RequestRefused("held_needs_approval", "only an approval can hold a call")
+        if new.held and self._held_runner is None:
+            raise RequestRefused("held_needs_runner", "this broker has no held-call runner")
+        if new.held and len(new.payload.get("action_requests") or ()) != 1:
+            raise RequestRefused("held_needs_one_call", "a held call stores exactly one action request")
+        on_timeout = new.on_timeout or (OnTimeout.DENY if new.kind is RequestKind.APPROVAL else OnTimeout.EXPIRE)
+        if on_timeout is OnTimeout.APPROVE and new.kind is RequestKind.APPROVAL:
+            raise RequestRefused("timeout_cannot_approve", "an approval needs someone to say yes")
+        if new.expires_at is not None and new.expires_at <= now:
+            raise RequestRefused("already_expired", "expires_at is not in the future")
+        shape = new.answer_shape or AnswerShape(
+            type={
+                RequestKind.APPROVAL: AnswerShapeType.APPROVE_REJECT,
+                RequestKind.QUESTION: AnswerShapeType.TEXT,
+                RequestKind.MESSAGE: AnswerShapeType.NONE,
+            }[new.kind]
+        )
+        _check_shape_fits_kind(new.kind, shape)
+        recipients = await self._expand(new.customer_id, new.to)
+        if not recipients:
+            raise RequestRefused("no_recipients", "the addresses reach nobody")
+        request_id = new.request_id or uuid7()
+        payload: dict[str, Any] = {
+            "action_requests": list(new.payload.get("action_requests") or ()),
+            "review_configs": list(new.payload.get("review_configs") or ()),
+        }
+        payload.update({key: value for key, value in new.payload.items() if key not in payload})
+        payload["request"] = {
+            "request_id": str(request_id),  # convert at border: the payload is the JSON an interrupt carries
+            "kind": new.kind.value,
+            "to": [str(address) for address in new.to],
+            "text": new.text,
+            "answer_shape": shape.to_json(),
+            "held": new.held,
+            "expires_at": new.expires_at.isoformat() if new.expires_at else None,
+        }
+        is_message = new.kind is RequestKind.MESSAGE
+        request = ConversationRequest(
+            customer_id=new.customer_id,
+            request_id=request_id,
+            kind=new.kind,
+            status=RequestStatus.SENT if is_message else RequestStatus.PENDING,
+            asker=new.asker,
+            to=tuple(new.to),
+            recipients=recipients,
+            policy=new.policy,
+            policy_args=dict(new.policy_args),
+            answer_shape=shape,
+            payload=payload,
+            conversation_id=new.conversation_id,
+            interrupt_id=new.interrupt_id,
+            allow_agent_approvers=new.allow_agent_approvers,
+            never_skippable=new.never_skippable,
+            details=dict(new.details),
+            held=new.held,
+            made_against=new.made_against,
+            outcome={"answers": []} if is_message else None,
+            auto_approved=False,
+            yolo_by=None,
+            expires_at=new.expires_at,
+            on_timeout=on_timeout,
+            settled_by=str(new.asker) if is_message else None,
+            date_settled=now if is_message else None,
+            date_created=now,
+            version=now,
+        )
+        policy_for(request.policy, request.policy_args).check_request(request)
+        return request
+
+    async def _expand(self, customer_id: UUID, to: Sequence[Address]) -> tuple[Recipient, ...]:
+        """
+        expand every address into recipients, each recipient once.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param to: the addresses
+        :ptype to: Sequence[Address]
+        :return: the recipients, in the order first reached
+        :rtype: tuple[Recipient, ...]
+        """
+        found: dict[Address, Recipient] = {}
+        for address in to:
+            for reached in await self._resolver.expand(customer_id, address):
+                found.setdefault(reached, Recipient(address=reached, via=address))
+        return tuple(found.values())
+
+    # ------------------------------------------------------------------ answer
+
+    async def answer(
+        self,
+        customer_id: UUID,
+        request_id: UUID,
+        proof: object,
+        *,
+        decisions: Sequence[Mapping[str, Any]] | None = None,
+        value: Any = None,
+        text: str | None = None,
+    ) -> AnswerResult:
+        """
+        take one answer, and settle the request if its policy says so.
+
+        give ``decisions`` (an approval's HITL decisions), ``value`` (a question's
+        answer) or ``text`` (typed words, read as the shape needs). words that read
+        as neither yes nor no change nothing and come back ``ambiguous``.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param proof: the door's proof of who answers, for the verifier
+        :ptype proof: object
+        :param decisions: HITL decisions, one per action
+        :ptype decisions: Sequence[Mapping[str, Any]] | None
+        :param value: a question's answer
+        :ptype value: Any
+        :param text: typed words
+        :ptype text: str | None
+        :return: what the answer did
+        :rtype: AnswerResult
+        :raises RequestRefused: ``not_found``, ``not_pending``, ``no_answer_expected``, ``asker_cannot_answer``,
+            ``agent_cannot_approve``, ``not_an_addressee``, ``answer_does_not_fit``, ``stale_call``,
+            ``already_answered``, ``edit_needs_single_approver``, or the verifier's ``answerer_unproved``
+        """
+        request = await self._require(customer_id, request_id)
+        answerer = await self._verifier.verify(proof, request)
+        now = self._clock()
+        if request.is_open and request.expires_at is not None and request.expires_at <= now:
+            await self.expire(customer_id, request_id)
+            raise RequestRefused("not_pending", "the request ran out of time")
+        if request.kind is RequestKind.MESSAGE:
+            raise RequestRefused("no_answer_expected", "a message takes no answer")
+        if not request.is_open:
+            raise RequestRefused("not_pending", f"the request is {request.status.value}")
+        self._check_answerer(request, answerer)
+        fills = await self._fills(request, answerer.address)
+        normalized_decisions: tuple[Mapping[str, Any], ...] | None = None
+        stored_value: Any = None
+        if request.kind is RequestKind.APPROVAL:
+            normalized_decisions = _approval_decisions(request, decisions, value, text)
+            if normalized_decisions is None:
+                return AnswerResult(request=request, settled=False, ambiguous=True)
+            await self._check_held(request, normalized_decisions)
+        else:
+            stored_value = _question_value(request.answer_shape, value, text)
+            if stored_value is None:
+                return AnswerResult(request=request, settled=False, ambiguous=True)
+        policy_for(request.policy, request.policy_args).check_answer(request, normalized_decisions)
+        answer = Answer(
+            customer_id=customer_id,
+            request_id=request_id,
+            answer_id=uuid7(),
+            answerer=answerer.address,
+            fills=fills,
+            proved_by=answerer.proved_by,
+            decisions=normalized_decisions,
+            value=stored_value,
+            text=text,
+            date_created=now,
+        )
+        if not await self._store.add_answer(answer):
+            raise RequestRefused("already_answered", f"{answerer.address} has answered this request")
+        first = normalized_decisions[0].get("type") if normalized_decisions else None
+        await self._emit(
+            request_event(
+                event_type=EVENT_REQUEST_ANSWERED,
+                request=request,
+                now=now,
+                by=answerer.address,
+                decision=str(first) if first is not None else None,
+            )
+        )
+        return await self._settle(customer_id, request_id, answer)
+
+    async def answer_typed_reply(
+        self,
+        customer_id: UUID,
+        conversation_id: UUID,
+        proof: object,
+        text: str,
+    ) -> AnswerResult | None:
+        """
+        answer the conversation's oldest open request that typed words can answer.
+
+        the door for a channel where a person simply replies. approvals and
+        yes/no questions are answered by :func:`~threetears.conversations.requests.words.read_yes_no`;
+        a text question takes the words whole. ``None`` means nothing here was
+        waiting for words, and the reply is an ordinary message.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation the words arrived in
+        :ptype conversation_id: UUID
+        :param proof: the door's proof of who typed
+        :ptype proof: object
+        :param text: the words
+        :ptype text: str
+        :return: what the answer did, or ``None`` when nothing was waiting
+        :rtype: AnswerResult | None
+        """
+        typed = (AnswerShapeType.APPROVE_REJECT, AnswerShapeType.YES_NO, AnswerShapeType.TEXT)
+        waiting = [
+            request
+            for request in await self._store.open_requests(customer_id, conversation_id)
+            if request.answer_shape.type in typed and not request.held
+        ]
+        result: AnswerResult | None = None
+        if waiting:
+            result = await self.answer(customer_id, waiting[0].request_id, proof, text=text)
+        return result
+
+    def _check_answerer(self, request: ConversationRequest, answerer: Answerer) -> None:
+        """
+        refuse the asker, and an agent approving where agents may not.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param answerer: the proved answerer
+        :ptype answerer: Answerer
+        :return: nothing
+        :rtype: None
+        :raises RequestRefused: ``asker_cannot_answer`` or ``agent_cannot_approve``
+        """
+        if answerer.address == request.asker:
+            raise RequestRefused("asker_cannot_answer", "nobody answers their own request")
+        if request.kind is RequestKind.APPROVAL and answerer.address.is_agent and not request.allow_agent_approvers:
+            raise RequestRefused("agent_cannot_approve", "this approval is for people")
+
+    async def _fills(self, request: ConversationRequest, answerer: Address) -> Address:
+        """
+        the address on the request the answerer answers under.
+
+        a recorded recipient is matched by identity (groups were expanded when
+        the request was sent); a ``right:`` recipient is checked live.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param answerer: who answers
+        :ptype answerer: Address
+        :return: the address it fills
+        :rtype: Address
+        :raises RequestRefused: ``not_an_addressee`` when it fills none
+        """
+        for recipient in request.recipients:
+            if recipient.address == answerer:
+                return recipient.via
+        for recipient in request.recipients:
+            if recipient.address.kind is AddressKind.RIGHT and await self._resolver.fills(
+                request.customer_id, recipient.address, answerer
+            ):
+                return recipient.via
+        raise RequestRefused("not_an_addressee", f"{answerer} is not one of the request's addressees")
+
+    async def _check_held(self, request: ConversationRequest, decisions: Sequence[Mapping[str, Any]]) -> None:
+        """
+        refuse approving a held call that has gone stale.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param decisions: the answer's decisions
+        :ptype decisions: Sequence[Mapping[str, Any]]
+        :return: nothing
+        :rtype: None
+        :raises RequestRefused: ``stale_call`` for an approval of a stale held call; ``held_no_edit`` for an edit
+        """
+        if not request.held or self._held_runner is None:
+            return
+        kinds = {item.get("type") for item in decisions}
+        if "edit" in kinds:
+            raise RequestRefused("held_no_edit", "a held call is approved or declined as it stands")
+        if "approve" in kinds and await self._held_runner.is_stale(request):
+            raise RequestRefused("stale_call", "what this call would change has changed; it can only be declined")
+
+    async def _settle(self, customer_id: UUID, request_id: UUID, answer: Answer) -> AnswerResult:
+        """
+        let the policy read every answer, and stamp the request if it is decided.
+
+        a lost compare-and-set re-reads and decides again; a request another
+        worker settled first comes back as it stands.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param answer: the answer just stored
+        :ptype answer: Answer
+        :return: what the answer did
+        :rtype: AnswerResult
+        :raises StaleRequestError: when every attempt lost its race
+        """
+        for _ in range(_SETTLE_ATTEMPTS):
+            request = await self._require(customer_id, request_id)
+            if not request.is_open:
+                return AnswerResult(request=request, settled=True, answer=answer)
+            answers = await self._store.answers(customer_id, request_id)
+            verdict = policy_for(request.policy, request.policy_args).decide(request, answers)
+            if not verdict.settled or verdict.status is None:
+                return AnswerResult(request=request, settled=False, answer=answer)
+            now = self._clock()
+            outcome: dict[str, Any] = (
+                {"decisions": [dict(item) for item in verdict.decisions]}
+                if verdict.decisions is not None
+                else {"answers": [item.to_json() for item in verdict.answers]}
+            )
+            changed = replace(
+                request,
+                status=verdict.status,
+                outcome=outcome,
+                settled_by=str(answer.answerer),
+                date_settled=now,
+                version=now,
+            )
+            try:
+                stored = await self._store.replace(changed, expected=request.version)
+            except StaleRequestError:
+                log.info("a request changed while it settled; deciding again", extra={"request_id": str(request_id)})
+                continue
+            await self._after_settled(stored, by=answer.answerer, now=now)
+            ran = False
+            if stored.held and stored.status is RequestStatus.APPROVED:
+                await self._run_held(stored)
+                ran = True
+            return AnswerResult(request=stored, settled=True, resume=resume_value(stored), answer=answer, ran=ran)
+        raise StaleRequestError(f"request {request_id} kept changing while it settled")
+
+    async def _after_settled(self, request: ConversationRequest, *, by: Address | None, now: datetime) -> None:
+        """
+        audit a settled request.
+
+        :param request: the settled request
+        :ptype request: ConversationRequest
+        :param by: whose answer settled it, or ``None`` for the system
+        :ptype by: Address | None
+        :param now: when
+        :ptype now: datetime
+        :return: nothing
+        :rtype: None
+        """
+        denied = request.status in (RequestStatus.DENIED, RequestStatus.EXPIRED, RequestStatus.WITHDRAWN)
+        if request.status is RequestStatus.EXPIRED:
+            await self._emit(request_event(event_type=EVENT_REQUEST_EXPIRED, request=request, now=now, by=by))
+        elif request.status is RequestStatus.WITHDRAWN:
+            await self._emit(request_event(event_type=EVENT_REQUEST_WITHDRAWN, request=request, now=now, by=by))
+        else:
+            await self._emit(
+                request_event(
+                    event_type=EVENT_REQUEST_DENIED if denied else EVENT_REQUEST_APPROVED,
+                    request=request,
+                    now=now,
+                    by=by,
+                    decision="reject" if denied else "approve",
+                )
+            )
+        if request.kind is RequestKind.APPROVAL and self._legacy_events and request.outcome is not None:
+            decisions = list(request.outcome.get("decisions") or ())
+            for event in legacy_decided_events(request=request, now=now, by=by, decisions=decisions):
+                await self._emit(event)
+
+    async def _run_held(self, request: ConversationRequest) -> None:
+        """
+        run an approved held call once and post what happened.
+
+        the request is already stamped approved, so no second approval reaches
+        here. a run that raised is reported, never retried.
+
+        :param request: the approved held call
+        :ptype request: ConversationRequest
+        :return: nothing
+        :rtype: None
+        """
+        runner = self._held_runner
+        if runner is None:
+            return
+        result: Any = None
+        failure: BaseException | None = None
+        try:
+            result = await runner.run(request)
+        except Exception as exc:
+            # the call ran once and failed; it may still have had effects, so it is reported
+            # to the conversation through post_result and never run again.
+            contain(exc, log=log, what="held call failed", extra={"request_id": str(request.request_id)})
+            failure = exc
+        await runner.post_result(request, result, failure)
+
+    # ---------------------------------------------------------- withdraw, expire
+
+    async def withdraw(self, customer_id: UUID, request_id: UUID, *, by: Address) -> AnswerResult:
+        """
+        take a pending request back. only its asker may.
+
+        unsent deliveries are closed so no sender sends it. a paused turn behind
+        it resumes with a reject (approval) or a ``withdrawn`` status (question).
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param by: who withdraws
+        :ptype by: Address
+        :return: the withdrawn request and its resume value
+        :rtype: AnswerResult
+        :raises RequestRefused: ``not_found``, ``not_the_asker`` or ``not_pending``
+        """
+        request = await self._require(customer_id, request_id)
+        if by != request.asker:
+            raise RequestRefused("not_the_asker", "only the asker withdraws a request")
+        result = await self._close(customer_id, request_id, status=RequestStatus.WITHDRAWN, message=_WITHDRAWN_MESSAGE)
+        for delivery in await self._store.deliveries(customer_id, request_id):
+            if delivery.status in (DeliveryStatus.PENDING, DeliveryStatus.CLAIMED):
+                try:
+                    await self._store.replace_delivery(
+                        replace(delivery, status=DeliveryStatus.FAILED, failure="withdrawn", version=self._clock()),
+                        expected=delivery.version,
+                    )
+                except StaleRequestError:
+                    log.info("delivery changed while its request was withdrawn", extra={"request_id": str(request_id)})
+        return result
+
+    async def expire(self, customer_id: UUID, request_id: UUID) -> AnswerResult:
+        """
+        apply a due request's ``on_timeout`` through the same settle path an answer takes.
+
+        ``deny`` settles an approval denied (every action rejected); ``expire``
+        settles it expired; ``approve`` settles a question answered with what it
+        has. a request already settled comes back as it stands.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :return: what the expiry did
+        :rtype: AnswerResult
+        :raises RequestRefused: ``not_found``, or ``not_due`` before its time
+        """
+        request = await self._require(customer_id, request_id)
+        if not request.is_open:
+            return AnswerResult(request=request, settled=True, resume=resume_value(request))
+        if request.expires_at is None or request.expires_at > self._clock():
+            raise RequestRefused("not_due", "the request has not run out of time")
+        status = {
+            OnTimeout.DENY: RequestStatus.DENIED,
+            OnTimeout.EXPIRE: RequestStatus.EXPIRED,
+            OnTimeout.APPROVE: RequestStatus.ANSWERED,
+        }[request.on_timeout]
+        return await self._close(customer_id, request_id, status=status, message=_TIMEOUT_MESSAGE)
+
+    async def expire_due(self, *, limit: int = 100) -> list[AnswerResult]:
+        """
+        expire every request past its time; the sweep for a consumer without scheduled-jobs.
+
+        :param limit: the most to expire in one sweep
+        :ptype limit: int
+        :return: what each expiry did
+        :rtype: list[AnswerResult]
+        """
+        results: list[AnswerResult] = []
+        for request in await self._store.due(self._clock(), limit):
+            results.append(await self.expire(request.customer_id, request.request_id))
+        return results
+
+    async def _close(
+        self,
+        customer_id: UUID,
+        request_id: UUID,
+        *,
+        status: RequestStatus,
+        message: str,
+    ) -> AnswerResult:
+        """
+        settle a pending request without an answer: withdrawn or timed out.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param status: the final status
+        :ptype status: RequestStatus
+        :param message: the reject message a paused approval resumes with
+        :ptype message: str
+        :return: the closed request and its resume value
+        :rtype: AnswerResult
+        :raises RequestRefused: ``not_pending`` when it was already settled by someone else's write
+        :raises StaleRequestError: when every attempt lost its race
+        """
+        for _ in range(_SETTLE_ATTEMPTS):
+            request = await self._require(customer_id, request_id)
+            if not request.is_open:
+                raise RequestRefused("not_pending", f"the request is {request.status.value}")
+            now = self._clock()
+            answers = await self._store.answers(customer_id, request_id)
+            outcome: dict[str, Any]
+            if request.kind is RequestKind.APPROVAL:
+                outcome = {"decisions": [{"type": "reject", "message": message}] * request.action_count}
+            else:
+                outcome = {"answers": [item.to_json() for item in answers]}
+            settled_by = SETTLED_BY_TIMEOUT if status is not RequestStatus.WITHDRAWN else str(request.asker)
+            changed = replace(
+                request, status=status, outcome=outcome, settled_by=settled_by, date_settled=now, version=now
+            )
+            try:
+                stored = await self._store.replace(changed, expected=request.version)
+            except StaleRequestError:
+                log.info("a request changed while it closed; deciding again", extra={"request_id": str(request_id)})
+                continue
+            by = request.asker if status is RequestStatus.WITHDRAWN else None
+            await self._after_settled(stored, by=by, now=now)
+            return AnswerResult(request=stored, settled=True, resume=resume_value(stored))
+        raise StaleRequestError(f"request {request_id} kept changing while it closed")
+
+    # ---------------------------------------------------------------- delivery
+
+    async def claim_delivery(
+        self,
+        customer_id: UUID,
+        request_id: UUID,
+        recipient: Address,
+        *,
+        worker: str,
+    ) -> Delivery | None:
+        """
+        take one recipient's copy to send. of any number of callers, one wins.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param recipient: whose copy
+        :ptype recipient: Address
+        :param worker: the sender's id, so a sweep can reopen its claims if it dies
+        :ptype worker: str
+        :return: the claimed row, or ``None`` when someone else holds it or it already went
+        :rtype: Delivery | None
+        """
+        row = await self._delivery(customer_id, request_id, recipient)
+        result: Delivery | None = None
+        if row is not None and row.status is DeliveryStatus.PENDING:
+            now = self._clock()
+            try:
+                result = await self._store.replace_delivery(
+                    replace(row, status=DeliveryStatus.CLAIMED, claimed_by=worker, date_claimed=now, version=now),
+                    expected=row.version,
+                )
+            except StaleRequestError:
+                result = None
+        return result
+
+    async def mark_sent(self, delivery: Delivery, *, channel: str | None = None) -> Delivery:
+        """
+        record that a claimed copy went.
+
+        :param delivery: the row :meth:`claim_delivery` returned
+        :ptype delivery: Delivery
+        :param channel: where it went
+        :ptype channel: str | None
+        :return: the row as stored
+        :rtype: Delivery
+        :raises RequestRefused: ``not_claimed`` when the row is not this claim's any more
+        """
+        return await self._move(
+            delivery,
+            from_status=DeliveryStatus.CLAIMED,
+            to_status=DeliveryStatus.SENT,
+            channel=channel,
+            date_sent=self._clock(),
+        )
+
+    async def release_delivery(self, delivery: Delivery) -> Delivery:
+        """
+        give back a claimed copy that did not go, so it is sent again.
+
+        :param delivery: the row :meth:`claim_delivery` returned
+        :ptype delivery: Delivery
+        :return: the row as stored
+        :rtype: Delivery
+        :raises RequestRefused: ``not_claimed`` when the row is not this claim's any more
+        """
+        return await self._move(
+            delivery,
+            from_status=DeliveryStatus.CLAIMED,
+            to_status=DeliveryStatus.PENDING,
+            claimed_by=None,
+            date_claimed=None,
+        )
+
+    async def mark_failed(self, delivery: Delivery, *, failure: str) -> Delivery:
+        """
+        record that a claimed copy can never go.
+
+        :param delivery: the row :meth:`claim_delivery` returned
+        :ptype delivery: Delivery
+        :param failure: why
+        :ptype failure: str
+        :return: the row as stored
+        :rtype: Delivery
+        :raises RequestRefused: ``not_claimed`` when the row is not this claim's any more
+        """
+        return await self._move(
+            delivery, from_status=DeliveryStatus.CLAIMED, to_status=DeliveryStatus.FAILED, failure=failure
+        )
+
+    async def mark_read(self, customer_id: UUID, request_id: UUID, recipient: Address) -> Delivery | None:
+        """
+        record that the recipient read their copy, where a channel can tell.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param recipient: whose copy
+        :ptype recipient: Address
+        :return: the row as stored; ``None`` when there is no row or it had not gone
+        :rtype: Delivery | None
+        """
+        row = await self._delivery(customer_id, request_id, recipient)
+        result: Delivery | None = row if row is not None and row.status is DeliveryStatus.READ else None
+        if row is not None and row.status is DeliveryStatus.SENT:
+            now = self._clock()
+            try:
+                result = await self._store.replace_delivery(
+                    replace(row, status=DeliveryStatus.READ, date_read=now, version=now), expected=row.version
+                )
+            except StaleRequestError:
+                result = await self._delivery(customer_id, request_id, recipient)
+        return result
+
+    async def reopen_claims_of(self, workers: Iterable[str]) -> list[Delivery]:
+        """
+        return dead senders' unsent claims to ``pending`` so a live sender sends them.
+
+        :param workers: the ids of senders known to be gone
+        :ptype workers: Iterable[str]
+        :return: the rows reopened
+        :rtype: list[Delivery]
+        """
+        reopened: list[Delivery] = []
+        for row in await self._store.claims_of(workers):
+            try:
+                reopened.append(
+                    await self._store.replace_delivery(
+                        replace(
+                            row,
+                            status=DeliveryStatus.PENDING,
+                            claimed_by=None,
+                            date_claimed=None,
+                            version=self._clock(),
+                        ),
+                        expected=row.version,
+                    )
+                )
+            except StaleRequestError:
+                log.info("a claim moved while it was reopened", extra={"request_id": str(row.request_id)})
+        return reopened
+
+    async def _move(
+        self,
+        delivery: Delivery,
+        *,
+        from_status: DeliveryStatus,
+        to_status: DeliveryStatus,
+        **changes: Any,
+    ) -> Delivery:
+        """
+        compare-and-set one delivery row from one status to another.
+
+        :param delivery: the row as the caller holds it
+        :ptype delivery: Delivery
+        :param from_status: the status it must still have
+        :ptype from_status: DeliveryStatus
+        :param to_status: the status it moves to
+        :ptype to_status: DeliveryStatus
+        :param changes: other fields to set
+        :ptype changes: Any
+        :return: the row as stored
+        :rtype: Delivery
+        :raises RequestRefused: ``not_claimed`` when the row moved on
+        """
+        if delivery.status is not from_status:
+            raise RequestRefused("not_claimed", f"the delivery is {delivery.status.value}")
+        try:
+            return await self._store.replace_delivery(
+                replace(delivery, status=to_status, version=self._clock(), **changes), expected=delivery.version
+            )
+        except StaleRequestError as exc:
+            raise RequestRefused("not_claimed", "the delivery changed since it was claimed") from exc
+
+    async def _delivery(self, customer_id: UUID, request_id: UUID, recipient: Address) -> Delivery | None:
+        """
+        one recipient's row.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param recipient: whose copy
+        :ptype recipient: Address
+        :return: the row, or ``None``
+        :rtype: Delivery | None
+        """
+        rows = await self._store.deliveries(customer_id, request_id)
+        return next((row for row in rows if row.recipient == recipient), None)
+
+    # ------------------------------------------------------------------- reads
+
+    async def get(self, customer_id: UUID, request_id: UUID) -> ConversationRequest | None:
+        """
+        read one request.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :return: the request, or ``None``
+        :rtype: ConversationRequest | None
+        """
+        return await self._store.get(customer_id, request_id)
+
+    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+        """
+        a conversation's pending requests, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :return: the pending requests
+        :rtype: list[ConversationRequest]
+        """
+        return await self._store.open_requests(customer_id, conversation_id)
+
+    async def _require(self, customer_id: UUID, request_id: UUID) -> ConversationRequest:
+        """
+        read one request or refuse.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :return: the request
+        :rtype: ConversationRequest
+        :raises RequestRefused: ``not_found``
+        """
+        request = await self._store.get(customer_id, request_id)
+        if request is None:
+            raise RequestRefused("not_found", f"no request {request_id}")
+        return request
+
+    async def _emit(self, event: Any) -> None:
+        """
+        hand one audit event to the sink, if there is one.
+
+        :param event: the event
+        :ptype event: Any
+        :return: nothing
+        :rtype: None
+        """
+        if self._audit is not None:
+            await self._audit.emit(event)
+
+
+def _check_shape_fits_kind(kind: RequestKind, shape: AnswerShape) -> None:
+    """
+    refuse an answer shape its kind cannot take.
+
+    :param kind: the request's kind
+    :ptype kind: RequestKind
+    :param shape: its answer shape
+    :ptype shape: AnswerShape
+    :return: nothing
+    :rtype: None
+    :raises RequestRefused: ``bad_answer_shape``
+    """
+    fits = {
+        RequestKind.APPROVAL: shape.type in (AnswerShapeType.APPROVE_REJECT, AnswerShapeType.YES_NO),
+        RequestKind.QUESTION: shape.type not in (AnswerShapeType.APPROVE_REJECT, AnswerShapeType.NONE),
+        RequestKind.MESSAGE: shape.type is AnswerShapeType.NONE,
+    }[kind]
+    if not fits:
+        raise RequestRefused("bad_answer_shape", f"a {kind.value} cannot take a {shape.type.value} answer")
+
+
+def _allowed_for(request: ConversationRequest, index: int) -> frozenset[str]:
+    """
+    the decisions action ``index`` allows: its review config's, else the shape's.
+
+    :param request: the approval
+    :ptype request: ConversationRequest
+    :param index: the action's position
+    :ptype index: int
+    :return: the allowed decision types
+    :rtype: frozenset[str]
+    """
+    configs = request.payload.get("review_configs")
+    names = request.tool_names
+    allowed = frozenset(request.answer_shape.allowed_decisions)
+    if isinstance(configs, list) and index < len(names):
+        for config in configs:
+            if isinstance(config, dict) and config.get("action_name") == names[index]:
+                allowed = frozenset(str(item) for item in config.get("allowed_decisions") or ())
+                break
+    return allowed
+
+
+def _approval_decisions(
+    request: ConversationRequest,
+    decisions: Sequence[Mapping[str, Any]] | None,
+    value: Any,
+    text: str | None,
+) -> tuple[Mapping[str, Any], ...] | None:
+    """
+    an approval answer as HITL decisions, one per action.
+
+    :param request: the approval
+    :ptype request: ConversationRequest
+    :param decisions: decisions as given
+    :ptype decisions: Sequence[Mapping[str, Any]] | None
+    :param value: a yes/no as a boolean
+    :ptype value: Any
+    :param text: typed words
+    :ptype text: str | None
+    :return: the decisions, or ``None`` when typed words were ambiguous
+    :rtype: tuple[Mapping[str, Any], ...] | None
+    :raises RequestRefused: ``answer_does_not_fit`` for decisions of the wrong count, type or shape
+    """
+    count = request.action_count
+    if decisions is None:
+        verdict = value if isinstance(value, bool) else (read_yes_no(text) if text is not None else None)
+        if verdict is None and text is None:
+            raise RequestRefused("answer_does_not_fit", "an approval is answered with decisions, yes/no or words")
+        if verdict is None:
+            return None
+        decisions = [{"type": "approve" if verdict else "reject"}] * count
+    if len(decisions) != count:
+        raise RequestRefused("answer_does_not_fit", f"{count} decisions are needed, one per action")
+    checked: list[Mapping[str, Any]] = []
+    for index, decision in enumerate(decisions):
+        kind = decision.get("type")
+        if kind not in _DECISION_TYPES or kind not in _allowed_for(request, index):
+            raise RequestRefused("answer_does_not_fit", f"decision {kind!r} is not allowed for action {index}")
+        if kind == "edit" and not isinstance(decision.get("edited_action"), dict):
+            raise RequestRefused("answer_does_not_fit", "an edit carries edited_action")
+        if kind == "respond" and not isinstance(decision.get("message"), str):
+            raise RequestRefused("answer_does_not_fit", "a respond decision carries a message")
+        checked.append(dict(decision))
+    return tuple(checked)
+
+
+def _question_value(shape: AnswerShape, value: Any, text: str | None) -> Any:
+    """
+    a question's answer as its shape stores it; typed words read when no value was given.
+
+    :param shape: the question's answer shape
+    :ptype shape: AnswerShape
+    :param value: the value as given
+    :ptype value: Any
+    :param text: typed words
+    :ptype text: str | None
+    :return: the value to store, or ``None`` when typed words were ambiguous
+    :rtype: Any
+    :raises RequestRefused: ``answer_does_not_fit`` when the value does not fit
+    """
+    if value is None and text is not None:
+        if shape.type is AnswerShapeType.YES_NO:
+            value = read_yes_no(text)
+        elif shape.type is AnswerShapeType.CHOOSE_ONE:
+            wanted = text.strip().lower()
+            value = next((choice for choice in shape.choices if choice.lower() == wanted), None)
+        else:
+            value = text
+        if value is None:
+            return None
+    if value is None:
+        raise RequestRefused("answer_does_not_fit", "an answer carries a value or words")
+    return shape.check_value(value)

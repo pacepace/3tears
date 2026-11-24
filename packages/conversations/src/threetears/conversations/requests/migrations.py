@@ -1,0 +1,149 @@
+"""
+the ``conversation_requests`` migration package.
+
+its own package, separate from ``conversations``, because it is placed by the
+consumer: an app registers it in its agent schema, a hub in its platform
+schema, which has no ``conversations`` table. so it declares no ``depends_on``
+and its tables carry ``conversation_id`` as a plain column, not a foreign key.
+
+version history:
+
+- v001 -- create ``conversation_requests``, ``conversation_request_answers``
+  and ``conversation_request_deliveries``, each keyed on ``customer_id`` first,
+  plus the open-requests, due-requests and claimed-deliveries indexes. every
+  statement is ``IF NOT EXISTS`` and search-path-relative, so a replay is a
+  no-op and a multi-schema host never crosses schemas.
+
+Forward-only: 3tears migrations do not declare downgrades.
+"""
+
+from __future__ import annotations
+
+from threetears.core.data.migrations import MigrationRunner, MigrationScope, PackageMigrations
+from threetears.core.data.store import DataStore
+from threetears.observe import get_logger
+
+__all__ = [
+    "register_requests",
+]
+
+log = get_logger(__name__)
+
+#: the migration package's name.
+_REQUESTS_PACKAGE_NAME = "conversation_requests"
+
+_CREATE_REQUESTS_SQL = """
+CREATE TABLE IF NOT EXISTS conversation_requests (
+    customer_id UUID NOT NULL,
+    request_id UUID NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    conversation_id UUID,
+    interrupt_id TEXT,
+    asker TEXT NOT NULL,
+    to_addresses JSONB NOT NULL,
+    recipients JSONB NOT NULL,
+    policy TEXT NOT NULL,
+    policy_args JSONB NOT NULL,
+    allow_agent_approvers BOOLEAN NOT NULL,
+    never_skippable BOOLEAN NOT NULL,
+    answer_shape JSONB NOT NULL,
+    payload JSONB NOT NULL,
+    details JSONB,
+    held BOOLEAN NOT NULL,
+    made_against JSONB,
+    outcome JSONB,
+    auto_approved BOOLEAN NOT NULL,
+    yolo_by TEXT,
+    expires_at TIMESTAMPTZ,
+    on_timeout TEXT NOT NULL,
+    settled_by TEXT,
+    date_settled TIMESTAMPTZ,
+    date_created TIMESTAMPTZ NOT NULL,
+    date_updated TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (customer_id, request_id)
+)
+"""
+
+_CREATE_REQUESTS_OPEN_IDX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_open ON conversation_requests (customer_id, conversation_id, status)"
+)
+
+_CREATE_REQUESTS_DUE_IDX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_due ON conversation_requests (status, expires_at)"
+)
+
+_CREATE_ANSWERS_SQL = """
+CREATE TABLE IF NOT EXISTS conversation_request_answers (
+    customer_id UUID NOT NULL,
+    request_id UUID NOT NULL,
+    answer_id UUID NOT NULL,
+    answerer TEXT NOT NULL,
+    fills TEXT NOT NULL,
+    proved_by TEXT NOT NULL,
+    decisions JSONB,
+    value JSONB,
+    text TEXT,
+    date_created TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (customer_id, request_id, answer_id)
+)
+"""
+
+_CREATE_DELIVERIES_SQL = """
+CREATE TABLE IF NOT EXISTS conversation_request_deliveries (
+    customer_id UUID NOT NULL,
+    request_id UUID NOT NULL,
+    recipient TEXT NOT NULL,
+    status TEXT NOT NULL,
+    claimed_by TEXT,
+    channel TEXT,
+    date_claimed TIMESTAMPTZ,
+    date_sent TIMESTAMPTZ,
+    date_read TIMESTAMPTZ,
+    failure TEXT,
+    date_created TIMESTAMPTZ NOT NULL,
+    date_updated TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (customer_id, request_id, recipient)
+)
+"""
+
+_CREATE_DELIVERIES_CLAIMED_IDX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_claimed "
+    "ON conversation_request_deliveries (status, claimed_by)"
+)
+
+
+async def _create_conversation_request_tables(store: DataStore) -> None:
+    """
+    create the three request tables and their indexes.
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v001: creating the request, answer and delivery tables")
+    await store.execute(_CREATE_REQUESTS_SQL)
+    await store.execute(_CREATE_REQUESTS_OPEN_IDX_SQL)
+    await store.execute(_CREATE_REQUESTS_DUE_IDX_SQL)
+    await store.execute(_CREATE_ANSWERS_SQL)
+    await store.execute(_CREATE_DELIVERIES_SQL)
+    await store.execute(_CREATE_DELIVERIES_CLAIMED_IDX_SQL)
+    log.info("conversation_requests v001: complete")
+
+
+def register_requests(runner: MigrationRunner, *, scope: MigrationScope = MigrationScope.AGENT) -> PackageMigrations:
+    """
+    register the request tables' migrations with the runner, in the scope the consumer chooses.
+
+    :param runner: the canonical migration runner
+    :ptype runner: MigrationRunner
+    :param scope: ``AGENT`` for an app's own schema (the default), ``PLATFORM`` for a hub's shared schema
+    :ptype scope: MigrationScope
+    :return: the populated package registration
+    :rtype: PackageMigrations
+    """
+    pkg = PackageMigrations(name=_REQUESTS_PACKAGE_NAME, scope=scope)
+    pkg.version(1)(_create_conversation_request_tables)
+    runner.register(pkg)
+    return pkg

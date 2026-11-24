@@ -1,0 +1,245 @@
+"""integration: the conversation-request broker on its production tier, against a real Postgres.
+
+pins what only a database can: the request tables' migration applies and replays; the collection
+store's compare-and-set holds under concurrent writers (an approval settles once, one sender claims a
+copy, a held call runs once); an answerer's second answer is dropped by the table; the scans (open,
+due, a dead sender's claims) read what was written; and v012's yolo pair round-trips.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import uuid7
+
+import asyncpg
+import pytest
+
+from threetears.conversations import ConversationsCollection
+from threetears.conversations.migrations import register as register_conversations
+from threetears.conversations.requests import (
+    Address,
+    Answerer,
+    CollectionRequestStore,
+    ConversationRequest,
+    ConversationRequestsCollection,
+    NewRequest,
+    RequestAnswersCollection,
+    RequestBroker,
+    RequestDeliveriesCollection,
+    RequestKind,
+    RequestRefused,
+    RequestStatus,
+    SessionVerifier,
+    StaticAddressResolver,
+    register_requests,
+)
+from threetears.core.backends.sql import SqlL3Backend
+from threetears.core.collections import init_connection
+from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.config import DefaultCoreConfig
+from threetears.core.data.migrations import MigrationRunner
+
+from .conftest import AsyncpgStore
+
+pytestmark = pytest.mark.integration
+
+_CUSTOMER = uuid7()
+_CONVERSATION = uuid7()
+_AGENT = Address.agent(uuid7())
+_ALICE = Address.user(uuid7())
+_BOB = Address.user(uuid7())
+
+
+class _Runner:
+    """a held-call runner that counts its runs."""
+
+    def __init__(self) -> None:
+        self.runs = 0
+
+    async def is_stale(self, request: ConversationRequest) -> bool:
+        return False
+
+    async def run(self, request: ConversationRequest) -> Any:
+        self.runs += 1
+        return "ran"
+
+    async def post_result(self, request: ConversationRequest, result: Any, failure: BaseException | None) -> None:
+        return None
+
+
+@pytest.fixture
+async def store(pg_schema: tuple[str, str]) -> AsyncIterator[CollectionRequestStore]:
+    """migrate a fresh schema and build the collection store over it.
+
+    :param pg_schema: (url, schema) tuple
+    :ptype pg_schema: tuple[str, str]
+    :return: the store
+    :rtype: CollectionRequestStore
+    """
+    url, schema = pg_schema
+    conn = await asyncpg.connect(url)
+    try:
+        await conn.execute(f'SET search_path TO "{schema}", public')
+        runner = MigrationRunner()
+        register_requests(runner)
+        register_conversations(runner)
+        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
+        assert await runner.apply_for_agent_schema(AsyncpgStore(conn)) == 0  # type: ignore[arg-type]
+    finally:
+        await conn.close()
+    pool = await asyncpg.create_pool(
+        url,
+        min_size=1,
+        max_size=4,
+        server_settings={"search_path": f'"{schema}",public'},
+        init=init_connection,
+    )
+    assert pool is not None
+    registry = CollectionRegistry()
+    registry.configure(l3_pool=SqlL3Backend(pool))
+    config = DefaultCoreConfig()
+    try:
+        yield CollectionRequestStore(
+            requests=ConversationRequestsCollection(registry, config, pool),
+            answers=RequestAnswersCollection(registry, config, pool),
+            deliveries=RequestDeliveriesCollection(registry, config, pool),
+        )
+    finally:
+        await pool.close()
+
+
+def _broker(store: CollectionRequestStore, **kwargs: Any) -> RequestBroker:
+    return RequestBroker(store=store, resolver=StaticAddressResolver(), verifier=SessionVerifier(), **kwargs)
+
+
+def _approval(**overrides: Any) -> NewRequest:
+    fields: dict[str, Any] = {
+        "customer_id": _CUSTOMER,
+        "kind": RequestKind.APPROVAL,
+        "asker": _AGENT,
+        "to": [_ALICE, _BOB],
+        "payload": {"action_requests": [{"name": "send_mail", "args": {"to": "x"}}]},
+        "conversation_id": _CONVERSATION,
+        "interrupt_id": "i-1",
+    }
+    fields.update(overrides)
+    return NewRequest(**fields)
+
+
+async def test_round_trip_and_settle_once(store: CollectionRequestStore) -> None:
+    """a recorded approval reads back whole, and two approvers at once settle it once."""
+    broker = _broker(store)
+    request = await broker.record(_approval(details={"ask_id": "kept"}))
+    stored = await store.get(_CUSTOMER, request.request_id)
+    assert stored is not None
+    assert stored.payload["request"]["kind"] == "approval"
+    assert stored.details == {"ask_id": "kept"} and stored.recipients == request.recipients
+    assert [r.request_id for r in await store.open_requests(_CUSTOMER, _CONVERSATION)] == [request.request_id]
+
+    results = await asyncio.gather(
+        *(
+            broker.answer(_CUSTOMER, request.request_id, Answerer(address=p, proved_by="session"), text="approve")
+            for p in (_ALICE, _BOB)
+        ),
+        return_exceptions=True,
+    )
+    resumed = [r for r in results if not isinstance(r, BaseException) and r.resume is not None]
+    assert len(resumed) == 1
+    final = await store.get(_CUSTOMER, request.request_id)
+    assert final is not None and final.status is RequestStatus.APPROVED
+    assert await store.open_requests(_CUSTOMER, _CONVERSATION) == []
+
+
+async def test_an_answerer_answers_once(store: CollectionRequestStore) -> None:
+    """the second answer from the same answerer is dropped by the table, and refused."""
+    broker = _broker(store)
+    request = await broker.record(_approval(policy="n_of", policy_args={"n": 2}))
+    alice = Answerer(address=_ALICE, proved_by="session")
+    await broker.answer(_CUSTOMER, request.request_id, alice, text="approve")
+    with pytest.raises(RequestRefused, match="already_answered"):
+        await broker.answer(_CUSTOMER, request.request_id, alice, text="approve")
+    assert len(await store.answers(_CUSTOMER, request.request_id)) == 1
+
+
+async def test_one_claim_wins_and_a_dead_senders_claims_reopen(store: CollectionRequestStore) -> None:
+    """of many senders one claims a copy; a dead sender's claim goes back to pending."""
+    broker = _broker(store)
+    request = await broker.record(_approval())
+    claims = await asyncio.gather(
+        *(broker.claim_delivery(_CUSTOMER, request.request_id, _ALICE, worker=f"w{i}") for i in range(6))
+    )
+    assert sum(1 for claim in claims if claim is not None) == 1
+    reopened = await broker.reopen_claims_of([claim.claimed_by for claim in claims if claim is not None])  # type: ignore[misc]
+    assert [row.recipient for row in reopened] == [_ALICE]
+    again = await broker.claim_delivery(_CUSTOMER, request.request_id, _ALICE, worker="live")
+    assert again is not None
+    sent = await broker.mark_sent(again, channel="web")
+    read = await broker.mark_read(_CUSTOMER, request.request_id, _ALICE)
+    assert sent.date_sent is not None and read is not None and read.date_read is not None
+
+
+async def test_a_held_call_runs_once(store: CollectionRequestStore) -> None:
+    """two approvals of a held call at once run it once."""
+    runner = _Runner()
+    broker = _broker(store, held_runner=runner)
+    request = await broker.record(_approval(held=True, interrupt_id=None))
+    await asyncio.gather(
+        *(
+            broker.answer(_CUSTOMER, request.request_id, Answerer(address=p, proved_by="session"), text="yes")
+            for p in (_ALICE, _BOB)
+        ),
+        return_exceptions=True,
+    )
+    assert runner.runs == 1
+
+
+async def test_due_requests_expire(store: CollectionRequestStore) -> None:
+    """a request past its time is found by the sweep and settles denied."""
+    now = [datetime.now(UTC)]
+    broker = RequestBroker(
+        store=store, resolver=StaticAddressResolver(), verifier=SessionVerifier(), clock=lambda: now[0]
+    )
+    request = await broker.record(_approval(expires_at=now[0] + timedelta(seconds=30)))
+    assert await store.due(now[0], 10) == []
+    now[0] += timedelta(minutes=1)
+    results = await broker.expire_due()
+    assert [r.request.request_id for r in results] == [request.request_id]
+    assert results[0].request.status is RequestStatus.DENIED
+
+
+async def test_yolo_round_trips_on_the_conversation(pg_schema: tuple[str, str], store: CollectionRequestStore) -> None:
+    """v012's pair round-trips through ConversationsCollection, and its check refuses half a pair."""
+    url, schema = pg_schema
+    pool = await asyncpg.create_pool(
+        url, min_size=1, max_size=2, server_settings={"search_path": f'"{schema}",public'}, init=init_connection
+    )
+    assert pool is not None
+    try:
+        registry = CollectionRegistry()
+        registry.configure(l3_pool=SqlL3Backend(pool))
+        conversations = ConversationsCollection(registry, DefaultCoreConfig(), pool)
+        now = datetime.now(UTC)
+        conversation = conversations.create(
+            {
+                "agent_id": uuid7(),
+                "conversation_id": uuid7(),
+                "customer_id": _CUSTOMER,
+                "user_id": _ALICE.id,
+                "channel_type": "web",
+                "status": "active",
+                "date_created": now,
+                "date_updated": now,
+                "message_count": 0,
+            }
+        )
+        conversation.turn_yolo_on(_ALICE)
+        await conversations.save_entity(conversation)
+        row = await pool.fetchrow("SELECT yolo_by, yolo_since FROM conversations")
+        assert row is not None and row["yolo_by"] == str(_ALICE) and row["yolo_since"] is not None
+        with pytest.raises(asyncpg.CheckViolationError):
+            await pool.execute("UPDATE conversations SET yolo_since = NULL")
+    finally:
+        await pool.close()
