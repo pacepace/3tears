@@ -2,9 +2,10 @@
 
 **Status:** Ruled -- drafted 2026-11-24 from the owner's rulings of the same day, which §2
 records as binding. Requirements and design in one document. A later change to a ruling is
-recorded here and carried into the code. Amended the same day (R10, D19-D23): a request's life
-after it settles -- changing details, reopening and revising, closing -- and listing by addressee,
-found missing when the first app (an asks table, §8.2) moved onto it.
+recorded here and carried into the code. Amended the same day (R10, D19-D24): a request's life
+after it settles -- changing details, reopening and revising, closing -- listing by addressee, and
+an answer's app details (R2's "plus app details", which the first cut left out), found missing when
+the first app (an asks table, §8.2) moved onto it.
 
 **Where it lives:** `packages/conversations`, module `threetears.conversations.requests`. It is not
 a new package (ruling R1). Small pieces sit in `agent/tools`, `nats`, `langgraph` and
@@ -62,7 +63,7 @@ event subject are added.
 **R2. The record.** One request; kind `approval | question | message`. The payload uses LangChain's
 stock HITL request and decision shapes wherever they fit; question and message extend around it,
 with `answer_shape` covering `yes_no`, `choose_one`, `text`, `pick` (plus app details) and
-`approve_reject` (with optional `edit`). Fields: `to`, `policy`, `allow_agent_approvers`,
+`approve_reject` (with optional `edit`), and `details` (the app's own answer, D24). Fields: `to`, `policy`, `allow_agent_approvers`,
 `expires_at`, `on_timeout`, `conversation_id`, `interrupt_id`, asker, app `details`. Keyed
 `(customer_id, request_id)`. An answers child table and a per-addressee delivery ledger
 (delivered, then read; exactly-once claim / sent / release). Groups expand when the request is
@@ -262,6 +263,15 @@ collection store reads L3 with a JSONB containment on `recipients`, uncached lik
 built like the others; every event's details gain `revision` (a count, a structural key of the
 family). A details change is logged, not audited: it is the app's data, not a decision.
 
+**D24. An answer carries app details** (R2: "`pick` (plus app details)"). An answer may carry
+`details`, the app's own part of it (tiles tapped with a note each, boxes drawn), stored whole with
+the answer (answers v002 column `details`) and returned in the outcome; the broker checks nothing in
+it. A new answer shape, `details`, is for a question whose answer is entirely the app's: the value
+and words are optional, the app checks the details itself, and an answer with none of the three is
+refused. A typed shape (`yes_no`, `choose_one`, ...) keeps its check on the value, and details ride
+along. `pick`'s fixed choice list (2 to 50) cannot name the tiles of a sheet, which is why the app
+form exists: the broker cannot check what only the app knows.
+
 ## 4. Data model
 
 Three tables in the `conversation_requests` migration package. Every table is partitioned on
@@ -313,7 +323,8 @@ for the expiry sweep.
 PK `(customer_id, request_id, answer_id)`. Columns: `answerer` (address), `answerer_kind`
 (`user`/`agent`), `fills` (the address it was accepted under), `proved_by` (verifier tag),
 `decisions` JSONB NULL (approval), `value` JSONB NULL (question), `text` TEXT NULL (the typed
-words, kept whole), `date_created`, `revision` (v002: the revision it answers). One recipient
+words, kept whole), `date_created`, `revision` (v002: the revision it answers), `details` JSONB NULL
+(v002: the app's own part of the answer, D24). One recipient
 answers each revision of a request once; a second answer from the same answerer to the same
 revision is refused (`already_answered`). Answers are never rewritten: a reopen bumps the revision
 and the answerer answers again (D20).
@@ -361,7 +372,8 @@ the `request` block and renders the question.
 `edit`/`respond` when the review config allows them), `yes_no`, `choose_one` (`choices`, 2 to
 50), `text` (`max_length`), `pick` (`options`, `min`, `max`), and `details` for an app's own
 extension (tile sheets, boxed areas). The broker checks an answer against its shape before it is
-stored.
+stored. The `details` *type* is a question answered entirely in the app's own form, carried in the
+answer's `details` and checked by the app (D24); any answer may carry such details beside its value.
 
 ## 6. Flows
 

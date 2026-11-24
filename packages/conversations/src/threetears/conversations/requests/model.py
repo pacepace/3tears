@@ -367,6 +367,8 @@ class AnswerShapeType(StrEnum):
     :cvar CHOOSE_ONE: one of ``choices``
     :cvar TEXT: free words
     :cvar PICK: some of ``choices``, between ``min_picks`` and ``max_picks``
+    :cvar DETAILS: the app's own answer (tiles tapped, boxes drawn), carried in the answer's ``details``
+        and checked by the app; a value and words are optional
     :cvar NONE: no answer (a message)
     """
 
@@ -375,6 +377,7 @@ class AnswerShapeType(StrEnum):
     CHOOSE_ONE = "choose_one"
     TEXT = "text"
     PICK = "pick"
+    DETAILS = "details"
     NONE = "none"
 
 
@@ -448,6 +451,8 @@ class AnswerShape:
             if not self.min_picks <= len(picks) <= top:
                 raise RequestRefused("answer_does_not_fit", f"pick {self.min_picks} to {top}")
             result = picks
+        elif self.type is AnswerShapeType.DETAILS:
+            result = value  # the app checks its own answer; the broker stores it whole
         else:
             raise RequestRefused("answer_does_not_fit", f"a {self.type} shape takes no value")
         return result
@@ -674,6 +679,7 @@ class Answer:
     :ivar text: the typed words, kept whole
     :ivar date_created: when it was given
     :ivar revision: the request's revision it answers; a reopened request takes fresh answers
+    :ivar details: the app's own parts of the answer (notes on tiles, boxes drawn), stored whole, checked by the app
     """
 
     customer_id: UUID
@@ -687,6 +693,7 @@ class Answer:
     text: str | None
     date_created: datetime
     revision: int = 0
+    details: Mapping[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         """
@@ -701,6 +708,7 @@ class Answer:
             "decisions": [dict(item) for item in self.decisions] if self.decisions is not None else None,
             "value": self.value,
             "text": self.text,
+            "details": dict(self.details),
         }
 
 

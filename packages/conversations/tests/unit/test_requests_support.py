@@ -71,6 +71,7 @@ class TestRequestTablesMigration:
         for column in ("revision", "closers", "closed_by", "date_closed", "close_note"):
             assert f"conversation_requests ADD COLUMN IF NOT EXISTS {column} " in joined
         assert "conversation_request_answers ADD COLUMN IF NOT EXISTS revision " in joined
+        assert "conversation_request_answers ADD COLUMN IF NOT EXISTS details " in joined
 
     @pytest.mark.asyncio
     async def test_creates_three_tables_idempotently_and_unqualified(self) -> None:

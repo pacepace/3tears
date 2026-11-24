@@ -291,3 +291,36 @@ class TestAddressedTo:
         assert [item.request_id for item in agents] == [to_agent.request_id]
         tenant = await broker.addressed_to(_CUSTOMER, None, [RequestStatus.PENDING, RequestStatus.ANSWERED])
         assert len(tenant) == 3
+
+
+class TestAnswerDetails:
+    """an answer carries the app's own parts whole; under a details shape they may be the whole answer."""
+
+    async def test_a_details_shape_takes_the_apps_answer(self) -> None:
+        broker, _, _ = _broker()
+        request = await broker.record(
+            _question(answer_shape=AnswerShape(type=AnswerShapeType.DETAILS, details={"tiles": 12}))
+        )
+        tapped = {"picks": [{"tile": 3, "note": "hand looks off"}], "marks": []}
+        result = await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), details=tapped)
+        assert result.settled
+        (answer,) = result.request.outcome["answers"]
+        assert answer["details"] == tapped and answer["value"] is None and answer["text"] is None
+
+    async def test_a_details_answer_carries_something(self) -> None:
+        broker, _, _ = _broker()
+        request = await broker.record(_question(answer_shape=AnswerShape(type=AnswerShapeType.DETAILS)))
+        with pytest.raises(RequestRefused) as caught:
+            await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE))
+        assert caught.value.code == "answer_does_not_fit"
+
+    async def test_a_typed_shape_keeps_its_check_and_the_details_ride_along(self) -> None:
+        broker, _, _ = _broker()
+        request = await broker.record(_question(answer_shape=AnswerShape(type=AnswerShapeType.YES_NO)))
+        with pytest.raises(RequestRefused):
+            await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), value="maybe", details={"a": 1})
+        result = await broker.answer(
+            _CUSTOMER, request.request_id, _person(_ALICE), value=True, text="yes, and 7", details={"marks": [1]}
+        )
+        (answer,) = result.request.outcome["answers"]
+        assert (answer["value"], answer["text"], answer["details"]) == (True, "yes, and 7", {"marks": [1]})

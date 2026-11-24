@@ -497,13 +497,16 @@ class RequestBroker:
         decisions: Sequence[Mapping[str, Any]] | None = None,
         value: Any = None,
         text: str | None = None,
+        details: Mapping[str, Any] | None = None,
     ) -> AnswerResult:
         """
         take one answer, and settle the request if its policy says so.
 
         give ``decisions`` (an approval's HITL decisions), ``value`` (a question's
         answer) or ``text`` (typed words, read as the shape needs). words that read
-        as neither yes nor no change nothing and come back ``ambiguous``.
+        as neither yes nor no change nothing and come back ``ambiguous``. ``details``
+        is the app's own part of the answer, stored whole with it; under a ``details``
+        shape it may be the whole answer.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
@@ -517,6 +520,8 @@ class RequestBroker:
         :ptype value: Any
         :param text: typed words
         :ptype text: str | None
+        :param details: the app's own part of the answer
+        :ptype details: Mapping[str, Any] | None
         :return: what the answer did
         :rtype: AnswerResult
         :raises RequestRefused: ``not_found``, ``not_pending``, ``no_answer_expected``, ``asker_cannot_answer``,
@@ -544,6 +549,10 @@ class RequestBroker:
             if normalized_decisions is None:
                 return AnswerResult(request=request, settled=False, ambiguous=True)
             await self._check_held(request, normalized_decisions)
+        elif request.answer_shape.type is AnswerShapeType.DETAILS:
+            if value is None and not text and not details:
+                raise RequestRefused("answer_does_not_fit", "an answer carries details, a value or words")
+            stored_value = value
         else:
             stored_value = _question_value(request.answer_shape, value, text)
             if stored_value is None:
@@ -561,6 +570,7 @@ class RequestBroker:
             text=text,
             date_created=now,
             revision=request.revision,
+            details=dict(details or {}),
         )
         if not await self._store.add_answer(answer):
             raise RequestRefused("already_answered", f"{answerer.address} has answered this request")
@@ -1023,6 +1033,7 @@ class RequestBroker:
         *,
         value: Any = None,
         text: str | None = None,
+        details: Mapping[str, Any] | None = None,
     ) -> AnswerResult:
         """
         an addressee replaces their answer to a question: reopen it if it is settled, then answer.
@@ -1040,6 +1051,8 @@ class RequestBroker:
         :ptype value: Any
         :param text: typed words
         :ptype text: str | None
+        :param details: the app's own part of the answer
+        :ptype details: Mapping[str, Any] | None
         :return: what the answer did
         :rtype: AnswerResult
         :raises RequestRefused: :meth:`reopen`'s and :meth:`answer`'s refusals
@@ -1047,7 +1060,7 @@ class RequestBroker:
         request = await self._require(customer_id, request_id)
         if not request.is_open or request.is_closed:
             await self.reopen(customer_id, request_id, proof)
-        return await self.answer(customer_id, request_id, proof, value=value, text=text)
+        return await self.answer(customer_id, request_id, proof, value=value, text=text, details=details)
 
     async def close(self, customer_id: UUID, request_id: UUID, proof: object, *, note: str) -> ConversationRequest:
         """

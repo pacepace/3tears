@@ -17,8 +17,9 @@ version history:
   reopen; an answer names the revision it answers, so the one-answer-per-answerer
   key holds per revision), ``closers`` (who besides the asker and the addressees
   may close it) and the close stamp ``closed_by`` / ``date_closed`` /
-  ``close_note``. additive and defaulted, so every v001 row reads as revision 0,
-  never closed.
+  ``close_note``; on answers, ``revision`` and ``details`` (the app's own part
+  of an answer). additive and defaulted, so every v001 row reads as revision 0,
+  never closed, with no answer details.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -126,6 +127,7 @@ _ADD_LIFE_SQL: tuple[str, ...] = (
     "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS date_closed TIMESTAMPTZ",
     "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS close_note TEXT",
     "ALTER TABLE conversation_request_answers ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE conversation_request_answers ADD COLUMN IF NOT EXISTS details JSONB",
 )
 
 

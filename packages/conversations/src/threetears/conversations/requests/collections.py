@@ -251,6 +251,7 @@ class RequestAnswersCollection(_RequestCollectionBase):
             Column("text", STRING_TYPE, nullable=True, immutable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("revision", INT_TYPE, immutable=True),  # v002
+            Column("details", JSONB_TYPE, nullable=True, immutable=True),  # v002
         ],
         on_conflict="raise",
     )
@@ -436,6 +437,7 @@ def _answer_row(answer: Answer) -> dict[str, Any]:
         "text": answer.text,
         "date_created": answer.date_created,
         "revision": answer.revision,
+        "details": dict(answer.details) if answer.details else None,
     }
 
 
@@ -462,6 +464,7 @@ def _answer_of(row: dict[str, Any]) -> Answer:
         text=row.get("text"),
         date_created=row["date_created"],
         revision=int(row.get("revision") or 0),
+        details=dict(row.get("details") or {}),
     )
 
 

@@ -22,6 +22,8 @@ from threetears.conversations.migrations import register as register_conversatio
 from threetears.conversations.requests import (
     Address,
     Answerer,
+    AnswerShape,
+    AnswerShapeType,
     CollectionRequestStore,
     ConversationRequest,
     ConversationRequestsCollection,
@@ -283,6 +285,16 @@ async def test_a_reopen_takes_a_second_answer_and_keeps_the_first(store: Collect
     assert [item["value"] for item in (stored.outcome or {})["answers"]] == ["only 7"]
     kept = await store.answers(_CUSTOMER, request.request_id)
     assert [(item.revision, item.value) for item in kept] == [(0, "3 and 7"), (1, "only 7")]
+
+
+async def test_an_answers_details_round_trip(store: CollectionRequestStore) -> None:
+    """the app's own part of an answer is stored whole with it."""
+    broker = _broker(store)
+    request = await broker.record(_question(answer_shape=AnswerShape(type=AnswerShapeType.DETAILS)))
+    tapped = {"picks": [{"tile": 3, "note": "hand looks off"}]}
+    await broker.answer(_CUSTOMER, request.request_id, Answerer(address=_ALICE, proved_by="session"), details=tapped)
+    (answer,) = await store.answers(_CUSTOMER, request.request_id)
+    assert answer.details == tapped and answer.value is None
 
 
 async def test_close_round_trips_and_stops_expiry(store: CollectionRequestStore) -> None:
