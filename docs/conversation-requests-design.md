@@ -169,7 +169,8 @@ its agent schema; the hub puts it in its platform schema. It does not depend on 
 
 **D11. A store protocol under the broker.** The broker talks to a `RequestStore` protocol. Two
 implementations ship: `CollectionRequestStore` over three `SchemaBackedCollection`s (the production
-tier, CAS-fenced on `date_updated`; a save stamps its own `date_updated`, so the store reads the new
+tier, CAS-fenced on `date_updated`; `get` reloads the row from L3, because every broker decision starts
+from it and another process's write may have left this process's L1 copy stale; a save stamps its own `date_updated`, so the store reads the new
 version back off the saved entity; the answers table inserts with a plain `INSERT`, so its primary
 key refuses an answerer's second answer), and `MemoryRequestStore` (the in-memory tier, for tests
 and single-process tools). Every state change is a compare-and-set against the row's version, so two

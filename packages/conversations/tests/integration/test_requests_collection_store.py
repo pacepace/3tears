@@ -16,6 +16,7 @@ from uuid import uuid7
 
 import asyncpg
 import pytest
+import sqlalchemy as sa
 
 from threetears.conversations import ConversationsCollection
 from threetears.conversations.migrations import register as register_conversations
@@ -39,6 +40,7 @@ from threetears.conversations.requests import (
     register_requests,
 )
 from threetears.core.backends.sql import SqlL3Backend
+from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import init_connection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
@@ -324,3 +326,40 @@ async def test_addressed_to_reads_the_recipients(store: CollectionRequestStore) 
     assert await store.addressed_to(_CUSTOMER, _BOB, [RequestStatus.PENDING]) == []
     answered = await store.addressed_to(_CUSTOMER, None, [RequestStatus.ANSWERED])
     assert [item.request_id for item in answered] == [to_bob.request_id]
+
+
+async def test_a_second_process_decides_on_what_the_first_wrote(
+    pg_schema: tuple[str, str], store: CollectionRequestStore
+) -> None:
+    """two processes, each with its own L1: one closes a request the other read before; the other then sees
+    it closed, so an answer is refused instead of passing on its stale copy."""
+    url, schema = pg_schema
+    pool = await asyncpg.create_pool(
+        url, min_size=1, max_size=2, server_settings={"search_path": f'"{schema}",public'}, init=init_connection
+    )
+    assert pool is not None
+    l1 = SQLiteBackend(db_name=f"requests_l1_{uuid7().hex}")
+    metadata = sa.MetaData()
+    for collection in (ConversationRequestsCollection, RequestAnswersCollection, RequestDeliveriesCollection):
+        collection.schema.to_sqlalchemy_table(metadata)
+    l1.initialize(metadata)
+    registry = CollectionRegistry()
+    registry.configure(l1_backend=l1, l3_pool=SqlL3Backend(pool))
+    config = DefaultCoreConfig(collection_flush="ALWAYS")
+    other = CollectionRequestStore(
+        requests=ConversationRequestsCollection(registry, config, pool),
+        answers=RequestAnswersCollection(registry, config, pool),
+        deliveries=RequestDeliveriesCollection(registry, config, pool),
+    )
+    try:
+        mine, theirs = _broker(store), _broker(other)
+        request = await mine.record(_question())
+        assert (await theirs.get(_CUSTOMER, request.request_id)) is not None  # now in the other's L1
+        await mine.close(_CUSTOMER, request.request_id, Answerer(address=_AGENT, proved_by="session"), note="done")
+        seen = await theirs.get(_CUSTOMER, request.request_id)
+        assert seen is not None and seen.is_closed
+        with pytest.raises(RequestRefused, match="closed"):
+            await theirs.answer(_CUSTOMER, request.request_id, Answerer(address=_ALICE, proved_by="session"), value="x")
+    finally:
+        await pool.close()
+        l1.reset()

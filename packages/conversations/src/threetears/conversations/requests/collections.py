@@ -23,6 +23,10 @@ how the store's guarantees are met here:
   the revision, so the answerer answers again without rewriting the old answer.
 - **lists** (a conversation's open requests, due requests, a dead sender's
   claims) read L3 directly and are not cached, as every scan in the family does.
+- **fresh reads.** ``get`` reloads the row from L3: the broker decides on it, and
+  in a consumer of several processes another one's write may have left this
+  process's L1 copy stale (the CAS would still refuse a stale write, but a
+  reopen or a close could pass on a re-read that is itself stale).
 """
 
 from __future__ import annotations
@@ -593,7 +597,11 @@ class CollectionRequestStore:
 
     async def get(self, customer_id: UUID, request_id: UUID) -> ConversationRequest | None:
         """
-        read one request through the tiers.
+        read one request as L3 holds it now.
+
+        every broker decision starts from this read (is it open, closed, settled), so it is
+        never answered from a copy another process's write left stale in this one's L1: the
+        row is found through the tiers, then reloaded from L3, which refreshes L1 too.
 
         :param customer_id: the tenant
         :ptype customer_id: UUID
@@ -603,7 +611,10 @@ class CollectionRequestStore:
         :rtype: ConversationRequest | None
         """
         entity = await self._requests.get((customer_id, request_id))
-        return _request_of(entity.to_dict()) if entity is not None else None
+        if entity is None:
+            return None
+        await self._requests.reload_entity(entity)
+        return _request_of(entity.to_dict())
 
     async def replace(self, request: ConversationRequest, *, expected: datetime) -> ConversationRequest:
         """
