@@ -167,6 +167,8 @@ class TestASummedStreamCarriesNoJunkCall:
 
         assert _JUNK_NAME not in _names_anywhere(total)
         assert [call["id"] for call in total.tool_calls] == ["toolu_ok"]
+        # a sync stream hands the call back under the name the caller bound, as an async one does
+        assert [call["name"] for call in total.tool_calls] == ["threetears.calculator"]
 
 
 class TestAValidCallStreamsUnheld:

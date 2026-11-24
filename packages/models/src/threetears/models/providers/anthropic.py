@@ -182,6 +182,10 @@ class _NameTranslatingChatAnthropic(NameTranslatingChatMixin, ChatAnthropic):
 
     _name_reverse_map: dict[str, str] = PrivateAttr(default_factory=dict)
 
+    #: Make tool calls the model wrote out as text into real ones (see
+    #: :mod:`threetears.models.written_tool_calls`). Off unless the caller turns it on.
+    recover_written_tool_calls: bool = False
+
     def bind_tools(
         self,
         tools: Sequence[Any],

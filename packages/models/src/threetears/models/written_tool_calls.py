@@ -1,0 +1,439 @@
+"""Tool calls a model wrote into its reply as text, instead of making them.
+
+A model that can call tools sometimes writes the call out as markup in its reply rather than making
+it: the reply ends ``<invoke name="look_up"><parameter name="q">ferry</parameter>``, often unclosed.
+The provider hands back text and no ``tool_calls``, so an agent loop takes the markup as the answer,
+shows it to the person, and nothing runs. Each model family writes its own syntax:
+
+- **Anthropic's** ``<invoke name="NAME">`` with ``<parameter name="KEY">VALUE</parameter>`` values,
+  bare or inside ``<function_calls>``, and ``<tool_use name="NAME">{json arguments}</tool_use>``. A
+  model on the Claude subscription route (the Claude CLI, where tools are served over MCP) writes
+  the first, sometimes under the CLI's own name for the tool, ``mcp__<server>__<name>``.
+- **Hermes'** ``<function=NAME>`` with ``<parameter=KEY>VALUE`` blocks, each optionally closed.
+- ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``, and **GLM's**
+  ``<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>``.
+- **DeepSeek's** ``<｜DSML｜ invoke name="NAME">`` with ``<｜DSML｜ parameter name="KEY">`` values.
+
+Every syntax is one row of :data:`WRITTEN_CALL_OPENERS`, which :func:`has_written_tool_call` (the
+detector) and :func:`strip_written_tool_calls` (the stripper) both read, so a syntax one knows the
+other knows. Every row is parsed into calls by :func:`parse_written_tool_calls`, except a Hermes
+``<parameter=`` (read with the ``<function=`` before it) and the ``<function_calls>`` wrapper (the
+``<invoke>`` blocks inside it are the calls).
+
+**Values.** A value is kept as the text the model wrote, stripped of surrounding whitespace: the
+tool's own argument schema coerces ``"42"`` to an int where it declares one. The one exception is an
+``<invoke>`` value that is a JSON list or object, which is how that syntax writes one; a tool
+declaring a list refuses the text of it. A truncated final block still yields what it has.
+
+**Promotion.** :func:`promote_written_tool_calls` turns a finished message's written calls into
+real ``tool_calls``, but only when the message made no call of its own and every written call names
+a tool the caller bound (matched through :func:`match_bound_tool_name`, which undoes 3tears' own
+renaming: the wire form of a dotted name, and the CLI's ``mcp__<server>__`` prefix) whose name is a
+valid tool name. Anything less is left alone: a call to a tool the caller never bound is not the
+caller's to run, and the markup stays so a caller can see it and ask the model again. Prose that
+merely mentions a function, or shows a tag in passing, parses to nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolCall
+from langchain_core.messages.tool import tool_call, tool_call_chunk
+from langchain_core.tools import BaseTool
+
+from threetears.models.tool_name_translation import mangle_tool_name
+from threetears.models.tool_name_validation import is_valid_tool_name
+from threetears.observe import get_logger
+
+__all__ = [
+    "WRITTEN_CALL_OPENERS",
+    "bound_tool_names",
+    "has_written_tool_call",
+    "log_promoted",
+    "match_bound_tool_name",
+    "parse_written_tool_calls",
+    "promote_written_tool_calls",
+    "resolved_written_calls",
+    "strip_written_tool_calls",
+]
+
+_logger = get_logger(__name__)
+
+# ``<function=NAME>``: the name is any run of non-space, non-``>`` characters.
+_FUNCTION_OPEN_RE = re.compile(r"<\s*function\s*=\s*([^>\s]+)\s*>", re.IGNORECASE)
+
+# ``<parameter=KEY>VALUE``: the value runs to its ``</parameter>``, the next ``<parameter=``, a
+# ``</function>``, or the end (a truncated final block). Non-greedy, so an unclosed value stops at
+# the first boundary rather than swallowing its siblings.
+_PARAMETER_RE = re.compile(
+    r"<\s*parameter\s*=\s*([^>\s]+)\s*>(.*?)"
+    r"(?:</\s*parameter\s*>|(?=<\s*parameter\s*=)|(?=<\s*/\s*function)|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# ``<tool_call>{json}</tool_call>``: the whole JSON payload.
+_TOOL_CALL_RE = re.compile(r"<\s*tool_call\s*>(.*?)</\s*tool_call\s*>", re.IGNORECASE | re.DOTALL)
+# Any ``<tool_call>`` block, closed or running to the next one or the end: what the stripper removes.
+_TOOL_CALL_BLOCK_RE = re.compile(
+    r"<\s*tool_call\s*>.*?(?:</\s*tool_call\s*>|(?=<\s*tool_call\s*>)|\Z)", re.IGNORECASE | re.DOTALL
+)
+
+# GLM: the name bare where the JSON form opens a brace, often unclosed.
+_GLM_CALL_RE = re.compile(
+    r"<\s*tool_call\s*>\s*([A-Za-z_][\w.\-]*)\s*(<\s*arg_key\s*>.*?)?"
+    r"(?:</\s*tool_call\s*>|(?=<\s*tool_call\s*>)|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_GLM_ARG_RE = re.compile(
+    r"<\s*arg_key\s*>(.*?)</\s*arg_key\s*>\s*<\s*arg_value\s*>(.*?)"
+    r"(?:</\s*arg_value\s*>|(?=<\s*arg_key\s*>)|(?=</\s*tool_call\s*>)|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# DeepSeek: the tag word bracketed by U+FF5C FULLWIDTH VERTICAL LINE on both sides.
+_DSML = "<｜DSML｜"
+_DSML_INVOKE_RE = re.compile(
+    _DSML + r'\s*invoke\s+name\s*=\s*"([^"]+)"\s*>(.*?)(?:</' + _DSML[1:] + r"\s*invoke\s*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_PARAM_RE = re.compile(
+    _DSML + r'\s*parameter\s+name\s*=\s*"([^"]+)"[^>]*>(.*?)(?:</' + _DSML[1:] + r"\s*parameter\s*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+# Every DSML tag, open or close.
+_DSML_ANY_RE = re.compile(r"</?" + _DSML[1:] + r"[^>]*>", re.IGNORECASE)
+
+# Anthropic: other attributes may come before or after the name. An unclosed block ends at the next
+# block of its kind, so its values stay its own.
+_INVOKE_RE = re.compile(
+    r"""<\s*invoke\b[^>]*?\bname\s*=\s*["']([^"']*)["'][^>]*>(.*?)(?:</\s*invoke\s*>|(?=<\s*invoke\b)|\Z)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_INVOKE_PARAM_RE = re.compile(
+    r"""<\s*parameter\b[^>]*?\bname\s*=\s*["']([^"']*)["'][^>]*>(.*?)(?:</\s*parameter\s*>|(?=<\s*parameter\b)|\Z)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_TOOL_USE_RE = re.compile(
+    r"""<\s*tool_use\b[^>]*?\bname\s*=\s*["']([^"']*)["'][^>]*>(.*?)(?:</\s*tool_use\s*>|(?=<\s*tool_use\b)|\Z)""",
+    re.IGNORECASE | re.DOTALL,
+)
+_INVOKE_BLOCK_RE = re.compile(r"<\s*invoke\b[^>]*>.*?(?:</\s*invoke\s*>|\Z)", re.IGNORECASE | re.DOTALL)
+_TOOL_USE_BLOCK_RE = re.compile(r"<\s*tool_use\b[^>]*>.*?(?:</\s*tool_use\s*>|\Z)", re.IGNORECASE | re.DOTALL)
+_FUNCTION_CALLS_TAG_RE = re.compile(r"</?\s*function_calls\b[^>]*>", re.IGNORECASE)
+
+#: How each written-call syntax's opening tag starts, after ``<``, as a regular expression: the one
+#: list of what a model may write a call in. Each row has a strip rule in
+#: :func:`strip_written_tool_calls`, and a stream that holds back markup until it is decided starts
+#: holding at the first of these.
+WRITTEN_CALL_OPENERS: tuple[str, ...] = (
+    r"function\s*=",
+    r"parameter\s*=",
+    r"tool_call\b",
+    r"invoke\b",
+    r"tool_use\b",
+    r"function_calls\b",
+    "｜DSML｜",
+)
+
+_WRITTEN_CALL_RE = re.compile(r"<\s*(?:" + "|".join(WRITTEN_CALL_OPENERS) + ")", re.IGNORECASE)
+
+#: The CLI's name for a tool it serves over MCP: ``mcp__<server>__<tool>``. The server name has no
+#: double underscore, so the first ``__`` after it ends the prefix.
+_MCP_PREFIX_RE = re.compile(r"^mcp__(?:[^_]|_(?!_))+__")
+
+
+def has_written_tool_call(text: str) -> bool:
+    """Whether ``text`` holds the markup of a tool call written out instead of made.
+
+    Keyed on the tag forms (``<function=``, ``<invoke``, ``<tool_call>``...), so prose that uses the
+    word "function" does not trip it. A match does not mean a call parses out of it: a truncated
+    or malformed block is detected and parses to nothing.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :return: whether written-call markup is present
+    :rtype: bool
+    """
+    return bool(text) and bool(_WRITTEN_CALL_RE.search(text))
+
+
+def strip_written_tool_calls(text: str) -> str:
+    """``text`` without any of the written-call markup this module recognises.
+
+    What is left is what the model said to the person, its paragraphs kept. Empty means the reply
+    was a written call and nothing else, whichever syntax it was written in. A Hermes block runs to
+    the end of the reply (it has no reliable end), so everything after a ``<function=`` goes.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :return: the text with every recognised call block removed, stripped
+    :rtype: str
+    """
+    if not text:
+        return ""
+    out = _DSML_INVOKE_RE.sub("", text)
+    out = _DSML_ANY_RE.sub("", out)
+    out = _TOOL_CALL_BLOCK_RE.sub("", out)
+    out = _INVOKE_BLOCK_RE.sub("", out)
+    out = _TOOL_USE_BLOCK_RE.sub("", out)
+    out = _FUNCTION_CALLS_TAG_RE.sub("", out)
+    opens = list(_FUNCTION_OPEN_RE.finditer(out))
+    if opens:
+        out = out[: opens[0].start()]
+    out = _PARAMETER_RE.sub("", out)
+    return re.sub(r"\n{3,}", "\n\n", out).strip()
+
+
+def _invoke_value(value: str) -> Any:
+    """An ``<invoke>`` parameter's value: a JSON list or object read as one, anything else the text.
+
+    :param value: the value as written, stripped
+    :ptype value: str
+    :return: the parsed list or object, or the text
+    :rtype: Any
+    """
+    if value.startswith(("[", "{")):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _named_args(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+    """The ``(key, value)`` pairs as arguments, a blank key dropped.
+
+    :param pairs: the keys as written and their values
+    :ptype pairs: Iterable[tuple[str, Any]]
+    :return: the arguments
+    :rtype: dict[str, Any]
+    """
+    return {key.strip(): value for key, value in pairs if key.strip()}
+
+
+def parse_written_tool_calls(text: str) -> list[ToolCall]:
+    """The tool calls a model wrote into ``text``, in every syntax this module knows.
+
+    Names are returned as written; :func:`match_bound_tool_name` says which bound tool one means.
+    Each call gets a fresh unique id (``call_written_<hex>``), so a promoted call never shares an id
+    with another in the history, which providers refuse.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :return: the calls, as LangChain tool calls; empty when nothing parses
+    :rtype: list[ToolCall]
+    """
+    if not text or not has_written_tool_call(text):
+        return []
+    found: list[tuple[str, dict[str, Any]]] = []
+
+    # Hermes: each block runs from its open tag to the next one, or the end.
+    opens = list(_FUNCTION_OPEN_RE.finditer(text))
+    for idx, match in enumerate(opens):
+        end = opens[idx + 1].start() if idx + 1 < len(opens) else len(text)
+        segment = text[match.end() : end]
+        args = _named_args((p.group(1), p.group(2).strip()) for p in _PARAMETER_RE.finditer(segment))
+        found.append((match.group(1).strip(), args))
+
+    for block in _DSML_INVOKE_RE.finditer(text):
+        args = _named_args((p.group(1), p.group(2).strip()) for p in _DSML_PARAM_RE.finditer(block.group(2)))
+        found.append((block.group(1).strip(), args))
+
+    for block in _INVOKE_RE.finditer(text):
+        args = _named_args(
+            (p.group(1), _invoke_value(p.group(2).strip())) for p in _INVOKE_PARAM_RE.finditer(block.group(2))
+        )
+        found.append((block.group(1).strip(), args))
+
+    for block in _TOOL_USE_RE.finditer(text):
+        try:
+            body = json.loads(block.group(2).strip() or "{}")
+        except json.JSONDecodeError:
+            body = {}
+        found.append((block.group(1).strip(), body if isinstance(body, dict) else {}))
+
+    for block in _GLM_CALL_RE.finditer(text):
+        args = _named_args((p.group(1), p.group(2).strip()) for p in _GLM_ARG_RE.finditer(block.group(2) or ""))
+        found.append((block.group(1).strip(), args))
+
+    for block in _TOOL_CALL_RE.finditer(text):
+        try:
+            obj = json.loads(block.group(1).strip())
+        except json.JSONDecodeError:
+            # A malformed block is skipped; its well-formed siblings still count.
+            continue
+        name = obj.get("name") if isinstance(obj, dict) else None
+        if not isinstance(name, str):
+            continue
+        raw_args = obj.get("arguments", obj.get("args", {}))
+        found.append((name.strip(), raw_args if isinstance(raw_args, dict) else {}))
+
+    return [tool_call(name=name, args=args, id=f"call_written_{uuid.uuid4().hex[:24]}") for name, args in found if name]
+
+
+def match_bound_tool_name(written: str, bound_names: Sequence[str]) -> str | None:
+    """The bound tool a written call names, under the name it was bound with.
+
+    A model writes a tool under whatever name it was shown: the name itself, its wire form (dots
+    replaced, :func:`~threetears.models.tool_name_translation.mangle_tool_name`), or on the Claude
+    CLI ``mcp__<server>__<wire name>``. An exact match wins; otherwise the written name, its MCP
+    prefix removed, must match exactly one bound name in wire form. Two bound names with one wire
+    form are not guessed between.
+
+    :param written: the name as the model wrote it
+    :ptype written: str
+    :param bound_names: the names of the tools the call was made with
+    :ptype bound_names: Sequence[str]
+    :return: the bound name, or ``None`` when the written name means no bound tool
+    :rtype: str | None
+    """
+    if written in bound_names:
+        return written
+    wire = mangle_tool_name(_MCP_PREFIX_RE.sub("", written, count=1))
+    matches = {name for name in bound_names if mangle_tool_name(name) == wire}
+    return matches.pop() if len(matches) == 1 else None
+
+
+def bound_tool_names(tools: Iterable[Any]) -> list[str]:
+    """The names of the caller's own tools among ``tools``, as a call binds them.
+
+    Reads a ``BaseTool``, an OpenAI function spec (``{"type": "function", "function": {"name": ...}}``
+    or the flat Responses form), and an Anthropic tool spec (``{"name": ..., "input_schema": ...}``).
+    A provider's server tool (Anthropic's web search, say) has none of those shapes and is left
+    out: a written call to it is not the caller's to run.
+
+    :param tools: what was bound: tools, or provider tool specs
+    :ptype tools: Iterable[Any]
+    :return: the names, in order
+    :rtype: list[str]
+    """
+    names: list[str] = []
+    for tool in tools:
+        name: Any = None
+        if isinstance(tool, BaseTool):
+            name = tool.name
+        elif isinstance(tool, dict):
+            function = tool.get("function")
+            if isinstance(function, dict):
+                name = function.get("name")
+            elif "input_schema" in tool or tool.get("type") == "function":
+                name = tool.get("name")
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def resolved_written_calls(text: str, bound_names: Sequence[str]) -> list[ToolCall] | None:
+    """The calls written in ``text``, each under its bound tool's name; ``None`` unless all resolve.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :param bound_names: the names of the tools the call was made with
+    :ptype bound_names: Sequence[str]
+    :return: the calls, or ``None`` when there are none or any names a tool that was not bound
+    :rtype: list[ToolCall] | None
+    """
+    calls = parse_written_tool_calls(text)
+    if not calls or not bound_names:
+        return None
+    resolved: list[ToolCall] = []
+    for call in calls:
+        name = match_bound_tool_name(call["name"], bound_names)
+        if name is None or not is_valid_tool_name(name):
+            return None
+        resolved.append({**call, "name": name})
+    return resolved
+
+
+def _message_text(content: Any) -> str:
+    """The text of a message's content: the string, or its text blocks joined.
+
+    :param content: ``AIMessage.content``
+    :ptype content: Any
+    :return: the text
+    :rtype: str
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) and block.get("type") == "text" else ""
+            for block in content
+        )
+    return ""
+
+
+def _stripped_content(content: Any, prose: str) -> Any:
+    """``content`` with its text replaced by ``prose``: a string, or the blocks with one text block.
+
+    In block form the first text block keeps its place and its other keys, holding ``prose``, and
+    every other text block goes; with no prose left there is no text block. Non-text blocks stay.
+
+    :param content: ``AIMessage.content``
+    :ptype content: Any
+    :param prose: the text to keep
+    :ptype prose: str
+    :return: the new content
+    :rtype: Any
+    """
+    if not isinstance(content, list):
+        return prose
+    out: list[Any] = []
+    placed = False
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            if not placed and prose:
+                out.append({**block, "text": prose})
+            placed = True
+            continue
+        out.append(block)
+    return out
+
+
+def promote_written_tool_calls(message: AIMessage, bound_names: Sequence[str]) -> list[ToolCall]:
+    """Make the calls ``message`` wrote out into its real tool calls, in place.
+
+    Only a message with no tool call of its own is touched, and only when every call written in it
+    names a bound tool (:func:`match_bound_tool_name`) with a valid tool name: then ``tool_calls``
+    holds them under their bound names (on a chunk, ``tool_call_chunks`` too) and the content keeps
+    only the prose around the markup. Logged at INFO. Otherwise nothing changes.
+
+    :param message: a finished reply (``AIMessage`` or a summed ``AIMessageChunk``)
+    :ptype message: AIMessage
+    :param bound_names: the names of the tools the call was made with
+    :ptype bound_names: Sequence[str]
+    :return: the promoted calls; empty when nothing was promoted
+    :rtype: list[ToolCall]
+    """
+    if message.tool_calls or getattr(message, "tool_call_chunks", None):
+        return []
+    text = _message_text(message.content)
+    calls = resolved_written_calls(text, bound_names)
+    if calls is None:
+        return []
+    message.content = _stripped_content(message.content, strip_written_tool_calls(text))
+    message.tool_calls = list(calls)
+    if isinstance(message, AIMessageChunk):
+        message.tool_call_chunks = [
+            tool_call_chunk(name=call["name"], args=json.dumps(call["args"]), id=call["id"], index=index)
+            for index, call in enumerate(calls)
+        ]
+    log_promoted(calls)
+    return list(calls)
+
+
+def log_promoted(calls: Sequence[ToolCall]) -> None:
+    """Log, at INFO, the written calls made into real ones.
+
+    :param calls: the promoted calls
+    :ptype calls: Sequence[ToolCall]
+    """
+    _logger.info(
+        "the model wrote its tool calls as text; they were made into tool calls",
+        extra={"extra_data": {"count": len(calls), "tool_names": [call["name"] for call in calls]}},
+    )
