@@ -22,11 +22,11 @@ from langgraph.types import Command
 from pydantic import Field
 
 from threetears.langgraph import ToolLoopBudgetMiddleware, recursion_limit_for
-from threetears.langgraph.middleware_written_tool_calls import (
-    DEFAULT_WRITTEN_CALL_CORRECTIVE_TEXT,
-    DEFAULT_WRITTEN_CALL_FALLBACK_TEXT,
-    WrittenToolCallMiddleware,
-)
+from threetears.langgraph.middleware_written_tool_calls import WrittenToolCallMiddleware
+
+#: the middleware's default texts, read through its front door
+_CORRECTIVE_TEXT = WrittenToolCallMiddleware().corrective_text
+_FALLBACK_TEXT = WrittenToolCallMiddleware().fallback_text
 
 ran: list[str] = []
 
@@ -140,9 +140,9 @@ class TestACallThatCannotRun:
         assert ran == ["tides"]
         kinds = [type(m).__name__ for m in state["messages"]]
         assert kinds == ["HumanMessage", "AIMessage", "HumanMessage", "AIMessage", "ToolMessage", "AIMessage"]
-        assert state["messages"][2].content == DEFAULT_WRITTEN_CALL_CORRECTIVE_TEXT
+        assert state["messages"][2].content == _CORRECTIVE_TEXT
         # the second call saw the written reply and the correction, last
-        assert [m.content for m in model.calls[1]["messages"][-2:]] == [_UNKNOWN, DEFAULT_WRITTEN_CALL_CORRECTIVE_TEXT]
+        assert [m.content for m in model.calls[1]["messages"][-2:]] == [_UNKNOWN, _CORRECTIVE_TEXT]
 
     @pytest.mark.asyncio
     async def test_after_the_cap_the_reply_keeps_only_its_prose_and_the_last_try_must_call(self) -> None:
@@ -162,7 +162,7 @@ class TestACallThatCannotRun:
         model = _ScriptedModel(replies=[AIMessage(content=_UNKNOWN)])
         middleware = WrittenToolCallMiddleware(max_corrections=0)
         state = await _agent(model, middleware).ainvoke({"messages": [HumanMessage(content="go")]}, _CONFIG)
-        assert state["messages"][-1].content == DEFAULT_WRITTEN_CALL_FALLBACK_TEXT
+        assert state["messages"][-1].content == _FALLBACK_TEXT
 
     @pytest.mark.asyncio
     async def test_the_count_starts_again_on_the_next_turn(self) -> None:
@@ -222,4 +222,4 @@ class TestTheRecursionLimit:
         agent = create_agent(model=model, tools=[read_note], middleware=middleware, checkpointer=InMemorySaver())
         config: Any = {**_CONFIG, "recursion_limit": recursion_limit_for(middleware=middleware, margin=0)}
         state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, config)
-        assert state["messages"][-1].content == DEFAULT_WRITTEN_CALL_FALLBACK_TEXT
+        assert state["messages"][-1].content == _FALLBACK_TEXT

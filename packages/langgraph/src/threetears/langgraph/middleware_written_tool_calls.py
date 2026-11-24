@@ -22,7 +22,7 @@ so ``create_agent`` ends the turn on it, the person reads the markup, and nothin
 
 ``wrap_model_call`` only records which tools the step offered (and sets the last try's tool
 choice); it calls the model once, as the step would. The record and the count of corrections in a
-row live in a private agent-state field (:class:`WrittenToolCallState`), reset when an invocation
+row live in a private agent-state field (``written_tool_calls``), reset when an invocation
 starts, so one instance serves every thread and a checkpoint carries it.
 
 **Order.** ``after_model`` hooks run last-listed first. List this middleware after any middleware
@@ -52,39 +52,33 @@ from langgraph.types import Command
 from threetears.models.written_tool_calls import (
     bound_tool_names,
     has_written_tool_call,
+    match_bound_tool_name,
+    parse_written_tool_calls,
     promote_written_tool_calls,
     strip_written_tool_calls,
 )
 from threetears.observe import get_logger
 
-__all__ = [
-    "DEFAULT_WRITTEN_CALL_CORRECTIONS",
-    "DEFAULT_WRITTEN_CALL_CORRECTIVE_TEXT",
-    "DEFAULT_WRITTEN_CALL_FALLBACK_TEXT",
-    "WrittenToolCallMiddleware",
-    "WrittenToolCallState",
-]
+__all__ = ["WrittenToolCallMiddleware"]
 
 log = get_logger(__name__)
 
 #: Corrective rounds in a row before the reply is kept as prose.
-DEFAULT_WRITTEN_CALL_CORRECTIONS = 2
+_DEFAULT_CORRECTIONS = 2
 
 #: What the model is told when it wrote a call that did not run.
-DEFAULT_WRITTEN_CALL_CORRECTIVE_TEXT = (
+_DEFAULT_CORRECTIVE_TEXT = (
     "No tool ran, though your last reply said one did. Call the tool now, or answer without saying you used one."
 )
 
 #: The reply when the last one was nothing but a written call that never ran.
-DEFAULT_WRITTEN_CALL_FALLBACK_TEXT = (
-    "I tried to use a tool and it didn't run, so I have no answer from it. Please ask again."
-)
+_DEFAULT_FALLBACK_TEXT = "I tried to use a tool and it didn't run, so I have no answer from it. Please ask again."
 
 #: The agent-state key the middleware keeps its record under.
 _STATE_KEY: Final = "written_tool_calls"
 
 
-class WrittenToolCallState(AgentState[Any]):
+class _WrittenToolCallState(AgentState[Any]):
     """Agent state with the middleware's private record.
 
     ``written_tool_calls`` holds ``{"offered": [tool names the last model step was offered],
@@ -94,7 +88,7 @@ class WrittenToolCallState(AgentState[Any]):
     written_tool_calls: NotRequired[Annotated[dict[str, Any], PrivateStateAttr]]
 
 
-class WrittenToolCallMiddleware(AgentMiddleware[WrittenToolCallState, Any, Any]):
+class WrittenToolCallMiddleware(AgentMiddleware[_WrittenToolCallState, Any, Any]):
     """Runs a tool call the model wrote as text, or asks the model to make it.
 
     The module docstring has the rules.
@@ -112,15 +106,15 @@ class WrittenToolCallMiddleware(AgentMiddleware[WrittenToolCallState, Any, Any])
     :raises ValueError: when ``max_corrections`` is negative
     """
 
-    state_schema = WrittenToolCallState
+    state_schema = _WrittenToolCallState
 
     def __init__(
         self,
         *,
-        max_corrections: int = DEFAULT_WRITTEN_CALL_CORRECTIONS,
-        corrective_text: str = DEFAULT_WRITTEN_CALL_CORRECTIVE_TEXT,
+        max_corrections: int = _DEFAULT_CORRECTIONS,
+        corrective_text: str = _DEFAULT_CORRECTIVE_TEXT,
         last_try_tool_choice: str | dict[str, Any] | None = None,
-        fallback_text: str = DEFAULT_WRITTEN_CALL_FALLBACK_TEXT,
+        fallback_text: str = _DEFAULT_FALLBACK_TEXT,
     ) -> None:
         """keep the settings."""
         super().__init__()
@@ -143,11 +137,11 @@ class WrittenToolCallMiddleware(AgentMiddleware[WrittenToolCallState, Any, Any])
         """
         return self.max_corrections
 
-    def before_agent(self, state: WrittenToolCallState, runtime: Runtime[Any]) -> dict[str, Any]:
+    def before_agent(self, state: _WrittenToolCallState, runtime: Runtime[Any]) -> dict[str, Any]:
         """Start an invocation with no corrections counted.
 
         :param state: the agent state
-        :ptype state: WrittenToolCallState
+        :ptype state: _WrittenToolCallState
         :param runtime: the run's runtime
         :ptype runtime: Runtime[Any]
         :return: the reset record
@@ -218,11 +212,11 @@ class WrittenToolCallMiddleware(AgentMiddleware[WrittenToolCallState, Any, Any])
         return self._recorded(await handler(to_run), to_run, corrections)
 
     @hook_config(can_jump_to=["model"])
-    def after_model(self, state: WrittenToolCallState, runtime: Runtime[Any]) -> dict[str, Any] | None:
+    def after_model(self, state: _WrittenToolCallState, runtime: Runtime[Any]) -> dict[str, Any] | None:
         """Promote a written call, or ask the model to make it, or keep only the reply's prose.
 
         :param state: the agent state, the model's reply last
-        :ptype state: WrittenToolCallState
+        :ptype state: _WrittenToolCallState
         :param runtime: the run's runtime
         :ptype runtime: Runtime[Any]
         :return: the state update, or ``None`` when the reply needs nothing
@@ -242,10 +236,19 @@ class WrittenToolCallMiddleware(AgentMiddleware[WrittenToolCallState, Any, Any])
         if promote_written_tool_calls(promoted, offered):
             return {"messages": [promoted], **settled}
 
+        written = [call["name"] for call in parse_written_tool_calls(reply.text)]
+        not_offered = [name for name in written if match_bound_tool_name(name, offered) is None]
         if corrections < self.max_corrections:
             log.info(
                 "the model wrote a tool call that cannot run; asking it again",
-                extra={"extra_data": {"correction": corrections + 1, "of": self.max_corrections}},
+                extra={
+                    "extra_data": {
+                        "correction": corrections + 1,
+                        "of": self.max_corrections,
+                        "written": written,
+                        "not_offered": not_offered,
+                    }
+                },
             )
             return {
                 "messages": [HumanMessage(content=self.corrective_text)],
@@ -257,6 +260,6 @@ class WrittenToolCallMiddleware(AgentMiddleware[WrittenToolCallState, Any, Any])
         log.warning(
             "the model still wrote a tool call that cannot run after %d corrections; its reply keeps only its prose",
             self.max_corrections,
-            extra={"extra_data": {"prose_left": bool(prose)}},
+            extra={"extra_data": {"prose_left": bool(prose), "written": written, "not_offered": not_offered}},
         )
         return {"messages": [reply.model_copy(update={"content": prose or self.fallback_text})], **settled}

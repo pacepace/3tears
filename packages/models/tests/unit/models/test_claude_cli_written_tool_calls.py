@@ -63,7 +63,7 @@ def _assert_promoted(message: Any) -> None:
     assert [(call["name"], call["args"]) for call in message.tool_calls] == [
         ("threetears.calculator", {"expression": "2+2"})
     ]
-    assert message.tool_calls[0]["id"].startswith("call_written_")
+    assert message.tool_calls[0]["id"].startswith("call_")
     assert message.content.strip() == "Let me work that out."
 
 

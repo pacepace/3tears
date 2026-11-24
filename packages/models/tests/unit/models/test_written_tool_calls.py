@@ -307,7 +307,7 @@ class TestPromotion:
             ("look_test", {"character": "x", "variants": [{"tag": "A"}]})
         ]
         assert message.tool_calls == promoted
-        assert message.tool_calls[0]["id"].startswith("call_written_")
+        assert message.tool_calls[0]["id"].startswith("call_")
         assert message.content == "Running the look test now."
         assert any("made into tool calls" in record.getMessage() for record in caplog.records)
 

@@ -38,13 +38,13 @@ from __future__ import annotations
 
 import json
 import re
-import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolCall
 from langchain_core.messages.tool import tool_call, tool_call_chunk
 from langchain_core.tools import BaseTool
+from uuid_utils import uuid7
 
 from threetears.models.tool_name_translation import mangle_tool_name
 from threetears.models.tool_name_validation import is_valid_tool_name
@@ -220,8 +220,8 @@ def parse_written_tool_calls(text: str) -> list[ToolCall]:
     """The tool calls a model wrote into ``text``, in every syntax this module knows.
 
     Names are returned as written; :func:`match_bound_tool_name` says which bound tool one means.
-    Each call gets a fresh unique id (``call_written_<hex>``), so a promoted call never shares an id
-    with another in the history, which providers refuse.
+    Each call gets a fresh unique id (``call_<uuid7 hex>``, 37 characters: inside OpenAI's 40), so a
+    promoted call never shares an id with another in the history, which providers refuse.
 
     :param text: the model's reply text
     :ptype text: str
@@ -264,8 +264,7 @@ def parse_written_tool_calls(text: str) -> list[ToolCall]:
     for block in _TOOL_CALL_RE.finditer(text):
         try:
             obj = json.loads(block.group(1).strip())
-        except json.JSONDecodeError:
-            # A malformed block is skipped; its well-formed siblings still count.
+        except json.JSONDecodeError:  # NOSILENT: a malformed block is no call; its well-formed siblings still count
             continue
         name = obj.get("name") if isinstance(obj, dict) else None
         if not isinstance(name, str):
@@ -273,7 +272,7 @@ def parse_written_tool_calls(text: str) -> list[ToolCall]:
         raw_args = obj.get("arguments", obj.get("args", {}))
         found.append((name.strip(), raw_args if isinstance(raw_args, dict) else {}))
 
-    return [tool_call(name=name, args=args, id=f"call_written_{uuid.uuid4().hex[:24]}") for name, args in found if name]
+    return [tool_call(name=name, args=args, id=f"call_{uuid7().hex}") for name, args in found if name]
 
 
 def match_bound_tool_name(written: str, bound_names: Sequence[str]) -> str | None:
