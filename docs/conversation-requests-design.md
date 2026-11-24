@@ -1,0 +1,457 @@
+# Conversation Requests: One System for Approvals, Questions and Messages
+
+**Status:** Ruled -- drafted 2026-11-24 from the owner's rulings of the same day, which §2
+records as binding. Requirements and design in one document. A later change to a ruling is
+recorded here and carried into the code.
+
+**Where it lives:** `packages/conversations`, module `threetears.conversations.requests`. It is not
+a new package (ruling R1). Small pieces sit in `agent/tools`, `nats`, `langgraph` and
+`agent/audit` (§9).
+
+## Summary
+
+An agent stops to ask someone something in three ways today. It pauses a turn until a person
+approves a tool call. It asks a question and waits for the answer. It tells someone something and
+wants to know the message arrived. Each consumer built these on its own: a hub broker with one
+pending row per paused conversation, an app with its own asks table and a yolo switch, an app with
+held calls and an exactly-once answer ledger. They differ in shape and agree in substance.
+
+This design makes them **one record**: a *request*, kind `approval`, `question` or `message`,
+addressed to people, agents, groups or holders of a right. A library in `conversations` records
+it, delivers it once to each addressee, takes answers from those allowed to give them, lets a
+pluggable *policy* decide when it is settled, and hands back a *resume directive*. The consumer's
+own LangGraph graph resumes with `Command(resume=...)`. The library never runs a tool and never
+touches a checkpoint.
+
+The payload uses LangChain's stock human-in-the-loop (HITL) shapes: the `action_requests` /
+`review_configs` request and the `approve` / `edit` / `reject` / `respond` decisions. A tool gate is
+the stock `HumanInTheLoopMiddleware`. Questions and messages extend around that shape; they do not
+replace it.
+
+Each consumer runs the library in its own process, against its own database, through 3tears
+collections. The hub runs the same library behind the NATS subjects it already serves.
+
+---
+
+## 1. Terms
+
+- **Request:** one thing asked of one or more addressees. Kind `approval`, `question` or `message`.
+- **Addressee:** who the request is for, written as an address: `user:<id>`, `agent:<id>`,
+  `group:<id>` (an ACL group) or `right:<action>@<namespace>` (anyone holding that action there).
+- **Recipient:** one person or agent the request was delivered to. A `group:` address expands to
+  recipients when the request is sent; a `right:` address has no fixed recipients.
+- **Answer:** one recipient's reply: decisions for an approval, a value for a question.
+- **Policy:** the object that reads the answers so far and says whether the request is settled,
+  and how.
+- **Resume directive:** what the consumer passes to `Command(resume=...)`, keyed by interrupt id.
+- **Held call:** an approval that stores a tool call whole, so the call can run once after
+  approval with no paused turn.
+- **Yolo:** a per-conversation switch that auto-approves gates the tool lets yolo skip.
+
+## 2. The owner's rulings (binding)
+
+**R1. Where it lives.** The broker becomes a library in `packages/conversations`: the request
+collections and their migration, record / resolve / withdraw / expire, reading typed yes/no
+answers, and audit. Each consumer runs it in its own process against its own database. The hub
+runs the same library and keeps serving it over the existing NATS subjects
+(`hub.approval.record`, `hub.approval.resolve`), whose bodies widen. A withdraw subject and an
+event subject are added.
+
+**R2. The record.** One request; kind `approval | question | message`. The payload uses LangChain's
+stock HITL request and decision shapes wherever they fit; question and message extend around it,
+with `answer_shape` covering `yes_no`, `choose_one`, `text`, `pick` (plus app details) and
+`approve_reject` (with optional `edit`). Fields: `to`, `policy`, `allow_agent_approvers`,
+`expires_at`, `on_timeout`, `conversation_id`, `interrupt_id`, asker, app `details`. Keyed
+`(customer_id, request_id)`. An answers child table and a per-addressee delivery ledger
+(delivered, then read; exactly-once claim / sent / release). Groups expand when the request is
+sent, and the expansion is recorded.
+
+**R3. Policies are pluggable.** A small policy object in a registry decides settled, approved or
+denied from the answers so far. Built in: `any` (the default), `all`, `n_of`. One "no" vetoes an
+approval under every policy. For questions, `any` takes the first answer; `all` and `n_of` return
+every answer. A new paradigm is a registered class.
+
+**R4. Who may answer.** Approvals: people; agents only when the request sets
+`allow_agent_approvers`. An agent never approves its own request. Questions: any addressee, person
+or agent. Every answer is checked against the address it fills. The approver's identity is proved
+by a verifier: the hub keeps its minted approval assertion and refuses the paused agent's own
+per-turn assertion; an in-process consumer plugs in its own session identity.
+
+**R5. Yolo is a 3tears setting.** A per-tool rule (always ask, never ask, ask unless yolo), a
+per-conversation switch stored with the conversation, an auto-approval still recorded and audited
+as auto-approved by yolo with who turned yolo on, and a request an app marks never skippable.
+
+**R6. Messages** take no answer; delivered and read are recorded where a channel can tell.
+
+**R7. Held calls.** A request flag that stores the call whole. On approval the consumer's own tool
+runner runs it at most once, through a callback; the result is posted back to the conversation. It
+can be declined only once stale, and it expires. Nothing pauses.
+
+**R8. Audit.** `security.request.created`, `.answered`, `.approved`, `.denied`, `.expired`,
+`.withdrawn`, each carrying the kind and whether yolo auto-approved it. The old
+`security.exploit.approval.*` names are emitted alongside for one release.
+`security.tool.approver.*` stays. The stale `exploit.approve` docstrings are fixed.
+
+**R9. Hard constraint: LangGraph is not bypassed.** Every in-turn pause is LangGraph `interrupt()`,
+with the stock `HumanInTheLoopMiddleware` for tool gates. The library never runs a tool, never
+touches a checkpoint, never adds graph nodes or channels. It returns a resume directive; the
+consumer's graph runs `Command(resume=...)` by interrupt id on its checkpointer
+(`ThreeTierCheckpointSaver` in production). Timeouts resolve through the same resolve, driven by
+scheduled-jobs. `requires_confirmation` gains an optional rule reference and stays backward
+compatible. `render_interrupt_prompt` / `detect_interrupt` learn the request payload, and pending
+interrupts are reported with their ids.
+
+## 3. Design decisions taken here
+
+Each is a consequence of the rulings, or a gap they left that had to be closed to build.
+
+**D1. One row per request, not per conversation.** The hub's table holds one row per paused
+conversation and deletes it on resolve, so it has no history and two pauses collide. Here a request
+is its own row and keeps its final status. A conversation can hold several open requests, each
+bound to its own interrupt id.
+
+**D2. A request carries its HITL payload whole.** `payload` is the stock `HITLRequest`
+(`action_requests`, `review_configs`) for an approval, unchanged, so the interrupt value, the record
+and the rendered prompt are one object. A question or message adds a `request` block beside it
+(§5.2), never inside the stock keys.
+
+**D3. Multi-action approvals are decided per action.** One HITL interrupt can gate several tool
+calls; LangChain expects one decision per action, in order. An answer to an approval is a
+`decisions` list of that length. The policy settles each action on its own: any `reject` vetoes that
+action; enough approvals settle it. The request is settled when every action is. Final status:
+`approved` (all approved), `denied` (all rejected) or `partial`.
+
+**D4. `edit` needs a single approver.** Under a policy that counts more than one approval, an edit by
+the last approver would run arguments the others never saw. So `edit` is accepted only when the
+policy's quorum is one (`any`, or `n_of` with `n=1`); otherwise it is refused as
+`edit_needs_single_approver`. `respond` counts as an approval of a question-shaped tool.
+
+**D5. `all` needs countable recipients.** `all` means every recipient. A `right:` address has no
+fixed recipient list, so a request under `all` that names a `right:` address is refused at record
+time. `n_of` works with any address.
+
+**D6. Resume directives.** For an HITL payload: `{interrupt_id: {"decisions": [...]}}`, exactly what
+the stock middleware reads. For a question or message paused with a plain `interrupt(payload)`:
+`{interrupt_id: {"request_id", "status", "answers": [...]}}` (`any` gives one answer). Without an
+interrupt id (an older consumer) the directive is the bare value, as the hub resolves today.
+
+**D7. A question through the stock middleware.** An "ask the person" tool is gated with
+`allowed_decisions=["respond"]`; the answer becomes a `respond` decision whose `message` is the
+rendered answer, and the middleware returns it as the tool's result. No custom node is needed.
+
+**D8. Yolo runs through the middleware's own `when` predicate.** `InterruptOnConfig.when` is the
+stock hook that decides whether a call interrupts. `interrupt_on_for(tools, ...)` builds the
+`interrupt_on` map from each tool's rule; for an `ask_unless_yolo` tool with yolo on and a request
+not marked never-skippable, `when` returns `False` and notes the call on a `YoloLedger`. `when` is
+synchronous, so the ledger is flushed by the consumer after the turn: `broker.record_auto_approved`
+writes each noted call as a request with status `approved`, `auto_approved=True` and `yolo_by`, and
+audits it. A gate that the consumer never flushes is still skipped, and the gap is visible in the
+ledger.
+
+**D9. Where yolo is stored.** Two nullable columns on `conversations`: `yolo_by TEXT` (the address
+that turned it on) and `yolo_since TIMESTAMPTZ`, set together or not at all (a CHECK). Off is both
+NULL. One column pair answers both "is it on" and "who turned it on".
+
+**D10. Storage scope.** The request tables are a migration package of their own,
+`conversation_requests`, registered with `register_requests(runner, scope=...)`. An app puts it in
+its agent schema; the hub puts it in its platform schema. It does not depend on the
+`conversations` table: the hub's platform schema has none. `conversation_id` is a plain column.
+
+**D11. A store protocol under the broker.** The broker talks to a `RequestStore` protocol. Two
+implementations ship: `CollectionRequestStore` over three `SchemaBackedCollection`s (the production
+tier, CAS-fenced on `date_updated`), and `MemoryRequestStore` (the in-memory tier, for tests and
+single-process tools). Every state change is a compare-and-set against the row's version, so two
+answerers or two workers race correctly in both.
+
+**D12. Address checks are pluggable too.** `AddressResolver` expands a `group:` address and says
+whether an answerer fills an address. `AclAddressResolver` does it with `agent/acl`: group
+membership through the ACL membership loader, `right:` through `evaluate_decision`. A consumer
+without ACL tables uses `StaticAddressResolver` (fixed groups and rights).
+
+**D13. Answerer identity is a verifier.** `AnswererVerifier.verify(proof, request)` returns an
+`Answerer` (kind `user` or `agent`, id, and how it was proved) or refuses. `SessionVerifier` trusts
+the caller's in-process session. The hub implements the protocol with its approval assertion
+(issuer pinned, 120 s, bound to agent and conversation), which is what refuses the paused agent's
+per-turn assertion. The broker also refuses, whatever the verifier says, any agent answering its
+own approval.
+
+**D14. Typed yes/no.** `read_yes_no(text)` keeps the hub's words and rule: only approve words gives
+yes, only deny words gives no, both or neither gives `None` (ambiguous; nothing changes). It is used
+for `yes_no` questions and for a typed reply to an approval.
+
+**D15. Exactly-once delivery is a ledger row per recipient.** States: `pending` -> `claimed` ->
+`sent` -> `read`; `release` returns `claimed` to `pending`. A claim is a CAS on a `pending` row and
+stamps `claimed_by` (the worker). `reopen_claims_of(dead_workers)` returns a dead worker's unsent
+claims to `pending`. A message is settled (`sent`) once recorded; its rows go on to `read` when a
+channel reports it.
+
+**D16. Held calls are the consumer's to run.** A held call is an approval with `held=True` whose
+`payload` holds the whole call and whose `made_against` holds the value the call would replace.
+`approve_held` stamps the request `approved` with a CAS first, then calls the consumer's
+`HeldCallRunner.run(request)` exactly once; a second approval finds the stamp and does nothing. No
+un-stamp: a run that failed may still have had effects. The runner's result is posted back through
+`HeldCallRunner.post_result`. Staleness is read through `HeldCallRunner.is_stale(request)`; a stale
+held call may only be declined. It expires at `expires_at`.
+
+**D17. Timeouts.** `expires_at` with `on_timeout` = `deny` (the default for approvals), `expire`
+(the default for questions and messages) or `approve` (only when the request is not an approval
+needing a person; refused otherwise). Expiry runs the same resolve path, so the consumer gets a
+resume directive and audit fires. Scheduled-jobs drives it: `expiry_dispatch(broker)` is the
+dispatch callback for kind `conversation_request.expire`, and `broker.expire_due(now)` sweeps every
+request past its time (for consumers without scheduled-jobs).
+
+**D18. Audit events.** Built in one place, `requests/audit.py`, sent to an `AuditSink` (the default
+publishes with `publish_audit`). `details` keys: `request_id`, `kind`, `auto_approved`, `status`,
+`conversation_id`, `tool_names`, `decision`, `decided_by`, `yolo_by`. During the transition, an
+approval event is also emitted under the old name (`security.exploit.approval.requested` /
+`.approved` / `.denied`), one per gated tool as the hub does.
+
+## 4. Data model
+
+Three tables in the `conversation_requests` migration package. Every table is partitioned on
+`customer_id`. Timestamps are `TIMESTAMPTZ`.
+
+### 4.1 `conversation_requests`
+
+| Column | Type | Notes |
+|---|---|---|
+| `customer_id` | UUID | partition; PK part 1 |
+| `request_id` | UUID | PK part 2; an app may pass its own (keeps ids, §8.2) |
+| `kind` | TEXT | `approval` / `question` / `message` |
+| `status` | TEXT | `pending`, `approved`, `denied`, `partial`, `answered`, `sent`, `expired`, `withdrawn` |
+| `conversation_id` | UUID NULL | where it was asked |
+| `interrupt_id` | TEXT NULL | the LangGraph interrupt it resumes |
+| `asker` | TEXT | address of who asked (`agent:<id>` or `user:<id>`) |
+| `to_addresses` | JSONB | the addresses as given |
+| `recipients` | JSONB | the expansion recorded at send: `[{"address", "via"}]` |
+| `policy` | TEXT | registered policy name, default `any` |
+| `policy_args` | JSONB | e.g. `{"n": 2}` |
+| `allow_agent_approvers` | BOOL | default false |
+| `never_skippable` | BOOL | yolo may not skip it |
+| `answer_shape` | JSONB | §5.3 |
+| `payload` | JSONB | stock HITL request, plus the `request` block |
+| `details` | JSONB NULL | the app's own fields |
+| `held` | BOOL | a held call (§6.6) |
+| `made_against` | JSONB NULL | held call: the value it would replace |
+| `outcome` | JSONB NULL | the settled result: decisions or answers |
+| `auto_approved` | BOOL | approved by yolo |
+| `yolo_by` | TEXT NULL | who turned yolo on, when auto-approved |
+| `expires_at` | TIMESTAMPTZ NULL | |
+| `on_timeout` | TEXT | `deny` / `expire` / `approve` |
+| `settled_by` | TEXT NULL | the address whose answer settled it, or `system:timeout` |
+| `date_settled` | TIMESTAMPTZ NULL | |
+| `date_created`, `date_updated` | TIMESTAMPTZ | `date_updated` is the CAS fence |
+
+Indexes: `(customer_id, conversation_id, status)` for "open requests here"; `(status, expires_at)`
+for the expiry sweep.
+
+### 4.2 `conversation_request_answers`
+
+PK `(customer_id, request_id, answer_id)`. Columns: `answerer` (address), `answerer_kind`
+(`user`/`agent`), `fills` (the address it was accepted under), `proved_by` (verifier tag),
+`decisions` JSONB NULL (approval), `value` JSONB NULL (question), `text` TEXT NULL (the typed
+words, kept whole), `date_created`. One recipient answers a request once; a second answer from the
+same answerer is refused (`already_answered`). Answers are never rewritten: a reopen (an app
+feature, §8.2) withdraws the old request and records a new one.
+
+### 4.3 `conversation_request_deliveries`
+
+PK `(customer_id, request_id, recipient)`. Columns: `status` (`pending`, `claimed`, `sent`,
+`read`, `failed`), `claimed_by` TEXT NULL (worker id), `channel` TEXT NULL, `date_claimed`,
+`date_sent`, `date_read`, `failure` TEXT NULL, `date_created`, `date_updated` (CAS fence).
+`right:` recipients get one row per address, since the holders are not enumerable; the channel
+that serves it decides who sees it.
+
+## 5. Shapes
+
+### 5.1 Addresses
+
+`user:<uuid>`, `agent:<uuid>`, `group:<uuid>`, `right:<action>@<namespace name>`. Parsed by
+`Address.parse`; anything else is refused when recorded. The default for a tool gate is
+`right:tool.approve@<the tool's namespace>`, the hub's rule today.
+
+### 5.2 Payload
+
+An approval's payload is the stock `HITLRequest`:
+
+```json
+{"action_requests": [{"name": "send_mail", "args": {"to": "..."}, "description": "..."}],
+ "review_configs": [{"action_name": "send_mail", "allowed_decisions": ["approve", "reject"]}],
+ "request": {"request_id": "...", "kind": "approval", "to": ["right:tool.approve@tools.mail.1"]}}
+```
+
+A question or message carries an empty `action_requests` and the `request` block:
+
+```json
+{"action_requests": [], "review_configs": [],
+ "request": {"request_id": "...", "kind": "question", "text": "Which sheet next?",
+             "answer_shape": {"type": "choose_one", "choices": ["A", "B"]}, "to": ["user:..."]}}
+```
+
+Stock code that reads `action_requests` sees nothing to approve; `render_interrupt_prompt` reads
+the `request` block and renders the question.
+
+### 5.3 Answer shapes
+
+`{"type": ...}` plus its fields: `approve_reject` (`allowed_decisions`, default approve/reject;
+`edit`/`respond` when the review config allows them), `yes_no`, `choose_one` (`choices`, 2 to
+50), `text` (`max_length`), `pick` (`options`, `min`, `max`), and `details` for an app's own
+extension (tile sheets, boxed areas). The broker checks an answer against its shape before it is
+stored.
+
+## 6. Flows
+
+### 6.1 Record
+
+1. The consumer pauses (the stock middleware calls `interrupt(hitl_request)`), or decides to ask
+   or tell without pausing.
+2. It calls `broker.record(NewRequest(...))` with the payload, addresses, policy and expiry. In a
+   graph it records after the turn ends paused, with the interrupt id from
+   `detect_interrupts(graph, config)`; the hub records when the agent calls `hub.approval.record`.
+3. The broker checks the addresses and policy (D5), expands `group:` addresses into recipients and
+   records the expansion, writes the request and one delivery row per recipient, and audits
+   `security.request.created` (plus the legacy `.requested` for approvals).
+4. If yolo applies (D8) the request is written already `approved`, `auto_approved=True`.
+
+### 6.2 Deliver
+
+A channel worker calls `broker.claim_delivery(request, recipient, worker)`; only one wins. It
+sends, then `mark_sent` or, on failure, `release_delivery`. A worker sweep calls
+`reopen_claims_of(dead_workers)`. A channel that can see reads calls `mark_read`.
+
+### 6.3 Answer and resolve
+
+1. A reply arrives: a button press, a structured decision, or typed words.
+2. The consumer proves the answerer (`AnswererVerifier`) and calls
+   `broker.answer(request_id, answerer, decisions=... | value=... | text=...)`. Typed words go
+   through `read_yes_no`; ambiguous words change nothing and say so.
+3. The broker checks: the request is pending and unexpired; the answerer fills an address
+   (`AddressResolver`); for an approval the answerer is a person, or an agent with
+   `allow_agent_approvers`, and never the asker; the answer fits the shape; the answerer has not
+   answered already.
+4. The answer is stored, `security.request.answered` fires, and the policy reads every answer.
+5. If settled, the request is CAS-stamped with its final status and outcome; the approval events
+   fire; the result carries the resume directive.
+6. The consumer runs `graph.ainvoke(Command(resume=directive), config)` on its own graph.
+
+### 6.4 Resume
+
+The library's part ends at the directive. `create_agent` with the stock middleware and any
+checkpointer resumes from it, runs the approved tool, and the history reloads from the
+checkpointer. The integration test holds this end to end.
+
+### 6.5 Message
+
+`kind="message"`, no answer shape. Recorded `sent` at once (nothing to settle); deliveries go
+`pending` -> `sent` -> `read`. `broker.answer` on a message is refused (`no_answer_expected`).
+
+### 6.6 Held call
+
+1. Record with `held=True`, the whole call in `payload.action_requests[0]`, and `made_against`.
+   Nothing pauses; the turn ends normally and tells the person the call is waiting.
+2. On an approving answer, the broker stamps the request `approved` (CAS), then calls
+   `runner.run(request)` once, then `runner.post_result(request, result)`.
+3. A decline when the call is not stale is refused (`decline_needs_stale`) -- a fresh held call
+   is approved or left to expire; once stale it may only be declined.
+4. A runner exception after the stamp is reported, never retried.
+
+### 6.7 Yolo
+
+`set_yolo(conversation, by)` / `clear_yolo(conversation)` on `Conversation`. The rule on a tool:
+`ConfirmationRule(ask="always" | "never" | "unless_yolo", to=..., policy=..., never_skippable=...)`.
+`requires_confirmation=True` with no rule means `always`, as today.
+
+### 6.8 Timeout
+
+Scheduled-jobs fires `conversation_request.expire` at `expires_at`; the callback calls
+`broker.expire(customer_id, request_id)`, which applies `on_timeout` through the resolve path:
+`deny` gives a `denied` approval and a reject directive, `expire` an `expired` request and a
+directive with status `expired`, `approve` an approved non-approval request.
+
+### 6.9 Withdraw
+
+The asker (or the consumer on its behalf) calls `broker.withdraw`. A pending request becomes
+`withdrawn`; its unsent deliveries are released; `security.request.withdrawn` fires. The NATS
+subject `hub.request.withdraw` carries it for the hub.
+
+## 7. NATS
+
+- `hub.approval.record` and `hub.approval.resolve` keep their names. Their bodies widen to
+  `RequestRecordBody` / `RequestResolveBody` (tolerant readers: every old field still reads, new
+  ones are optional). The resolve reply adds `request_id` and `status` values from §4.1.
+- `hub.request.withdraw` (new, point): the asking agent withdraws its own request.
+- `hub.request.events` (new, fan-out): the hub publishes `RequestEventBody` on every state change
+  so channels can update a card.
+- Permissions: the agent pod may publish `withdraw`; the hub subscribes to it and publishes
+  `events`; the channel adapter subscribes to `events`.
+
+## 8. Migration paths
+
+### 8.1 A hub-style broker (one row per paused conversation)
+
+1. Register `register_requests(runner, scope=MigrationScope.PLATFORM)`.
+2. A one-off data migration copies each `approval_pending` row to one request: `request_id` new,
+   `kind='approval'`, `status='pending'`, `asker=agent:<agent_id>`, `to` =
+   `right:tool.approve@<each tool namespace>`, `payload.action_requests` from `tool_names`,
+   `interrupt_id` as stored (NULL today), `payload.request.prompt` from `prompt`. Deliveries are
+   not created: the pause was already shown.
+3. The record responder calls `broker.record`; resolve calls `broker.answer` with the typed reply
+   or requested decisions; the verifier is the approval assertion. The reply status maps:
+   settled -> `resume`, no pending request -> `not_pending`, ambiguous -> `ambiguous`, refused
+   answerer -> `unauthorized`.
+4. `approval_pending` stays readable for one release, then drops.
+
+### 8.2 An app with its own asks table (samhla-style)
+
+Each ask becomes a request with the **same id**: a slug id maps to `uuid5(NAMESPACE_URL,
+"ask:<slug>")`, and the slug stays in `details.ask_id`. `kind` maps `yes_no` -> question/`yes_no`,
+`choose_one` -> question/`choose_one`, `text` -> question/`text`, `pick_tiles` ->
+question/`pick` with the sheet in `details`, `mark_areas` -> question with
+`answer_shape.details`. Statuses: `open` -> `pending`, `answered` -> `answered`, `done` ->
+`answered` with `details.outcome`. The in-person rule (only the reviewer, never an agent for
+them) is `to=user:<reviewer>` with the default (no agent approvers) and a verifier that refuses an
+agent session. Reopen is withdraw plus a new request whose `details.reopens` names the old id. The
+`conversations.yolo` boolean maps to `yolo_by=user:<owner>`, `yolo_since=now()`. `confirm()` becomes
+the stock middleware with `ask="unless_yolo"`; `ask_owner` stays an `interrupt` with a question
+payload.
+
+### 8.3 metallm-style project asks and held calls
+
+`project_asks` rows map to questions: `to_kind`/`to_id` -> `agent:`/`user:` address, `question` ->
+`request.text`, `answer_message_id` -> `details.answer_message_id`, `claimed_by`/`date_sent` ->
+the delivery row's `claimed_by`/`date_sent` (one row per addressee, which is what the ledger
+generalises). `reopen_unsent_answers_of` -> `reopen_claims_of`. Held calls in `turn_ledger` map to
+`held=True` approvals: `proposal.call` -> `payload.action_requests[0]`, `made_against` ->
+`made_against`, `expires_at` -> `expires_at`, `decision` -> status (`approve` -> `approved`,
+`reject` -> `denied`, `withdrawn`, `expired`; `replaced` -> `withdrawn` with
+`details.replaced_by`). `apply_held` is the app's `HeldCallRunner.run`. The target key and the
+"one open call per target" rule stay app logic over `details.target`.
+
+## 9. The small pieces outside `conversations`
+
+- **agent/tools:** `TearsTool.confirmation: ConfirmationRule | None = None`. `requires_confirmation`
+  is unchanged; a tool with a rule and `requires_confirmation=False` is gated only when the rule
+  asks. `confirmation_rule_for(tool)` reads both.
+- **nats:** `hub_request_withdraw`, `hub_request_events` subjects; their grants; the
+  `exploit.approve` docstrings corrected to `tool.approve`.
+- **langgraph:** `detect_interrupts(graph, config) -> list[PendingInterrupt]` (each with its `id`
+  and `value`); `detect_interrupt` keeps its contract for its existing callers. The prompt renderer
+  reads the `request` block (question text, choices, message text).
+- **agent/audit:** the `security.request` family's safe keys.
+
+## 10. Open questions
+
+1. **`detect_interrupt`'s return.** The ruling says it returns every pending interrupt with its id.
+   Changing its return type breaks every caller (the SDK's `ainvoke` path compares to
+   `NO_INTERRUPT`). Built as a new `detect_interrupts`; switching the old name is a breaking change
+   for the owner to schedule.
+2. **Old event names.** Emitted alongside for one release. Which release drops them?
+3. **`right:` under `all`.** Refused (D5). Should a consumer be able to pass an explicit recipient
+   list for a right, resolved by its own directory?
+4. **Yolo flush.** The `when` predicate is synchronous, so auto-approvals are written after the
+   turn (D8). If the owner wants them written before the tool runs, the consumer needs an async
+   point before the tool node: a stock `wrap_tool_call` middleware would do, but that is a
+   middleware beside the stock one.
+5. **Public names with no caller yet.** The repo's gate wants a caller for each new public name. No
+   consumer has adopted this yet, so the gate flags them until the first consumer lands.
+6. **Hub data migration (8.1 step 2)** is a consumer migration and lives in the hub, not here.
