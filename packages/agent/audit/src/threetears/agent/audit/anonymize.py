@@ -497,13 +497,13 @@ _BUILT_IN_FAMILY_SAFE_KEYS: Final[Mapping[str, frozenset[str]]] = MappingProxyTy
         # SAFE_DETAIL_KEYS because the name does not say it holds an id: another producer
         # could put a display name under it, and there it stays masked (hub)
         "security.exploit.approval": frozenset({"decision", "decided_by"}),
-        # a conversation request's kind (approval / question / message), status and auto-approval flag,
-        # the answer's verdict (approve / reject / respond), and three addresses: who answered, who
+        # a conversation request's kind (approval / question / message), status, revision (a count) and
+        # auto-approval flag, the answer's verdict (approve / reject / respond), and three addresses: who answered, who
         # settled it and who turned yolo on -- each ``user:<uuid>`` / ``agent:<uuid>`` or
         # ``system:timeout``, an id erasure never changes. declared for this family because the
         # names do not say they hold ids (3tears)
         "security.request": frozenset(
-            {"kind", "status", "auto_approved", "decision", "decided_by", "settled_by", "yolo_by"}
+            {"kind", "status", "auto_approved", "decision", "decided_by", "settled_by", "yolo_by", "revision"}
         ),
         # a decimal score delta and a regression flag (hub)
         "knowledge.candidate": frozenset({"delta", "regression"}),

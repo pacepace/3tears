@@ -2,7 +2,8 @@
 the audit trail of requests.
 
 every state change of a request is one ``security.request.*`` event:
-``created``, ``answered``, ``approved``, ``denied``, ``expired``, ``withdrawn``.
+``created``, ``answered``, ``approved``, ``denied``, ``expired``, ``withdrawn``,
+``reopened``, ``closed``.
 each carries the request's kind and whether yolo auto-approved it, so an
 auto-approval is as visible as an approval a person gave.
 
@@ -31,9 +32,11 @@ __all__ = [
     "AuditSink",
     "EVENT_REQUEST_ANSWERED",
     "EVENT_REQUEST_APPROVED",
+    "EVENT_REQUEST_CLOSED",
     "EVENT_REQUEST_CREATED",
     "EVENT_REQUEST_DENIED",
     "EVENT_REQUEST_EXPIRED",
+    "EVENT_REQUEST_REOPENED",
     "EVENT_REQUEST_WITHDRAWN",
     "NatsAuditSink",
 ]
@@ -55,6 +58,12 @@ EVENT_REQUEST_EXPIRED: Final[str] = "security.request.expired"
 
 #: the asker took a request back.
 EVENT_REQUEST_WITHDRAWN: Final[str] = "security.request.withdrawn"
+
+#: an addressee reopened a settled question (or took back a close).
+EVENT_REQUEST_REOPENED: Final[str] = "security.request.reopened"
+
+#: a party closed a request: done with it.
+EVENT_REQUEST_CLOSED: Final[str] = "security.request.closed"
 
 #: the hub broker's name for a recorded approval, emitted alongside for one release.
 _LEGACY_EVENT_APPROVAL_REQUESTED: Final[str] = "security.exploit.approval.requested"
@@ -189,6 +198,7 @@ def request_event(
             "decided_by": str(by) if by is not None else None,
             "settled_by": request.settled_by,
             "tool_names": list(request.tool_names),
+            "revision": request.revision,
         },
     )
 

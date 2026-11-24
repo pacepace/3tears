@@ -5,6 +5,13 @@ the request broker: record, deliver, answer, settle, withdraw, expire.
 consumer's own process, against the consumer's own store; the hub runs the same
 class behind its NATS subjects.
 
+a request's life does not end when it settles. a question can be reopened by
+an addressee (:meth:`RequestBroker.reopen`, :meth:`RequestBroker.revise`):
+it is pending again under a new ``revision`` with fresh answers, its old
+answers kept. any request can be closed by a party to it
+(:meth:`RequestBroker.close`): done with it, with a note. the app's own fields
+(``details``) change through :meth:`RequestBroker.update_details`.
+
 what it never does: run a tool, touch a LangGraph checkpoint, or add anything
 to a graph. a settled request comes back with a *resume value* -- exactly what
 the consumer passes to ``Command(resume=...)`` on its own graph. for a stock
@@ -29,9 +36,11 @@ from threetears.conversations.requests.addresses import AddressResolver
 from threetears.conversations.requests.audit import (
     EVENT_REQUEST_ANSWERED,
     EVENT_REQUEST_APPROVED,
+    EVENT_REQUEST_CLOSED,
     EVENT_REQUEST_CREATED,
     EVENT_REQUEST_DENIED,
     EVENT_REQUEST_EXPIRED,
+    EVENT_REQUEST_REOPENED,
     EVENT_REQUEST_WITHDRAWN,
     AuditSink,
     legacy_decided_events,
@@ -166,14 +175,15 @@ def resume_value(request: ConversationRequest) -> Any:
     question or message with ``{"request_id", "status", "answers"}``. keyed by
     the interrupt id when the request has one, so ``Command(resume=...)``
     resumes exactly that interrupt. a held call and a pending request resume
-    nothing.
+    nothing, nor does a reopened request (``revision`` above 0): its paused turn
+    resumed when it first settled, and a second resume would replay it.
 
     :param request: the request
     :ptype request: ConversationRequest
     :return: the resume value, or ``None``
     :rtype: Any
     """
-    if request.is_open or request.held or request.outcome is None:
+    if request.is_open or request.held or request.outcome is None or request.revision > 0:
         return None
     if request.kind is RequestKind.APPROVAL:
         value: Any = {"decisions": [dict(item) for item in request.outcome.get("decisions") or ()]}
@@ -454,6 +464,7 @@ class RequestBroker:
             date_settled=now if is_message else None,
             date_created=now,
             version=now,
+            closers=tuple(new.closers),
         )
         policy_for(request.policy, request.policy_args).check_request(request)
         return request
@@ -520,6 +531,8 @@ class RequestBroker:
             raise RequestRefused("not_pending", "the request ran out of time")
         if request.kind is RequestKind.MESSAGE:
             raise RequestRefused("no_answer_expected", "a message takes no answer")
+        if request.is_closed:
+            raise RequestRefused("closed", "the request was closed; reopen it to answer")
         if not request.is_open:
             raise RequestRefused("not_pending", f"the request is {request.status.value}")
         self._check_answerer(request, answerer)
@@ -547,6 +560,7 @@ class RequestBroker:
             value=stored_value,
             text=text,
             date_created=now,
+            revision=request.revision,
         )
         if not await self._store.add_answer(answer):
             raise RequestRefused("already_answered", f"{answerer.address} has answered this request")
@@ -682,7 +696,7 @@ class RequestBroker:
             request = await self._require(customer_id, request_id)
             if not request.is_open:
                 return AnswerResult(request=request, settled=True, answer=answer)
-            answers = await self._store.answers(customer_id, request_id)
+            answers = _current(request, await self._store.answers(customer_id, request_id))
             verdict = policy_for(request.policy, request.policy_args).decide(request, answers)
             if not verdict.settled or verdict.status is None:
                 return AnswerResult(request=request, settled=False, answer=answer)
@@ -877,7 +891,7 @@ class RequestBroker:
             if not request.is_open:
                 raise RequestRefused("not_pending", f"the request is {request.status.value}")
             now = self._clock()
-            answers = await self._store.answers(customer_id, request_id)
+            answers = _current(request, await self._store.answers(customer_id, request_id))
             outcome: dict[str, Any]
             if request.kind is RequestKind.APPROVAL:
                 outcome = {"decisions": [{"type": "reject", "message": message}] * request.action_count}
@@ -896,6 +910,211 @@ class RequestBroker:
             await self._after_settled(stored, by=by, now=now)
             return AnswerResult(request=stored, settled=True, resume=resume_value(stored))
         raise StaleRequestError(f"request {request_id} kept changing while it closed")
+
+    # ------------------------------------------------------ after it settles
+
+    async def update_details(
+        self,
+        customer_id: UUID,
+        request_id: UUID,
+        changes: Mapping[str, Any],
+        *,
+        by: Address,
+    ) -> ConversationRequest:
+        """
+        change the app's own fields of a request, whatever its status.
+
+        ``changes`` is merged into ``details``: a key set to ``None`` is removed. who
+        may change them is the app's rule (they are its fields); the broker keeps the
+        change whole against a concurrent one with the same compare-and-set as every
+        other change.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param changes: the keys to set, or to remove with ``None``
+        :ptype changes: Mapping[str, Any]
+        :param by: who changes them, for the log
+        :ptype by: Address
+        :return: the request as stored
+        :rtype: ConversationRequest
+        :raises RequestRefused: ``not_found``
+        :raises StaleRequestError: when every attempt lost its race
+        """
+        for _ in range(_SETTLE_ATTEMPTS):
+            request = await self._require(customer_id, request_id)
+            details = {**request.details, **changes}
+            details = {key: value for key, value in details.items() if value is not None}
+            try:
+                stored = await self._store.replace(
+                    replace(request, details=details, version=self._clock()), expected=request.version
+                )
+            except StaleRequestError:
+                log.info("a request changed while its details did; trying again", extra={"request_id": str(request_id)})
+                continue
+            log.info(
+                "conversation request details changed",
+                extra={"request_id": str(request_id), "by": str(by), "keys": sorted(changes)},
+            )
+            return stored
+        raise StaleRequestError(f"request {request_id} kept changing while its details changed")
+
+    async def reopen(self, customer_id: UUID, request_id: UUID, proof: object) -> AnswerResult:
+        """
+        open a settled question again, or take back a close; only an addressee may.
+
+        a settled question goes back to ``pending`` under the next ``revision``: every
+        addressee answers again (the old answers stay, under their revision), and its
+        paused turn is not resumed a second time (:func:`resume_value`). a closed request
+        is no longer closed. an approval is never reopened: its decision may already have
+        run a tool. a message takes no answer to reopen.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param proof: the door's proof of who reopens, for the verifier
+        :ptype proof: object
+        :return: the request as it now stands (not settled)
+        :rtype: AnswerResult
+        :raises RequestRefused: ``not_found``, ``not_reopenable`` (an approval or a message), ``not_settled``
+            (pending and not closed: nothing to reopen), ``asker_cannot_answer``, ``not_an_addressee``, or the
+            verifier's ``answerer_unproved``
+        :raises StaleRequestError: when every attempt lost its race
+        """
+        request = await self._require(customer_id, request_id)
+        answerer = await self._verifier.verify(proof, request)
+        if request.kind is not RequestKind.QUESTION:
+            raise RequestRefused("not_reopenable", f"a {request.kind.value} is final once settled")
+        self._check_answerer(request, answerer)
+        await self._fills(request, answerer.address)
+        for _ in range(_SETTLE_ATTEMPTS):
+            request = await self._require(customer_id, request_id)
+            if request.is_open and not request.is_closed:
+                raise RequestRefused("not_settled", "the request is pending: answer it")
+            now = self._clock()
+            changed = replace(request, closed_by=None, date_closed=None, close_note=None, version=now)
+            if not request.is_open:
+                changed = replace(
+                    changed,
+                    status=RequestStatus.PENDING,
+                    outcome=None,
+                    settled_by=None,
+                    date_settled=None,
+                    revision=request.revision + 1,
+                )
+            try:
+                stored = await self._store.replace(changed, expected=request.version)
+            except StaleRequestError:
+                log.info("a request changed while it reopened; deciding again", extra={"request_id": str(request_id)})
+                continue
+            await self._emit(
+                request_event(event_type=EVENT_REQUEST_REOPENED, request=stored, now=now, by=answerer.address)
+            )
+            return AnswerResult(request=stored, settled=False)
+        raise StaleRequestError(f"request {request_id} kept changing while it reopened")
+
+    async def revise(
+        self,
+        customer_id: UUID,
+        request_id: UUID,
+        proof: object,
+        *,
+        value: Any = None,
+        text: str | None = None,
+    ) -> AnswerResult:
+        """
+        an addressee replaces their answer to a question: reopen it if it is settled, then answer.
+
+        the replaced answer is kept under its revision; the new one is the next
+        revision's, and settles it under the request's policy as any answer does.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param proof: the door's proof of who answers
+        :ptype proof: object
+        :param value: the new answer
+        :ptype value: Any
+        :param text: typed words
+        :ptype text: str | None
+        :return: what the answer did
+        :rtype: AnswerResult
+        :raises RequestRefused: :meth:`reopen`'s and :meth:`answer`'s refusals
+        """
+        request = await self._require(customer_id, request_id)
+        if not request.is_open or request.is_closed:
+            await self.reopen(customer_id, request_id, proof)
+        return await self.answer(customer_id, request_id, proof, value=value, text=text)
+
+    async def close(self, customer_id: UUID, request_id: UUID, proof: object, *, note: str) -> ConversationRequest:
+        """
+        mark a request done, with what was done about it. closing again replaces the note.
+
+        closing is apart from settling: a settled request keeps its status and outcome,
+        and is also closed. a pending request may be closed when no paused turn waits on
+        it (nothing to resume): it then takes no answer and never expires, until it is
+        reopened. a party closes it: the asker, an addressee, or one its ``closers`` name.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :param proof: the door's proof of who closes, for the verifier
+        :ptype proof: object
+        :param note: what was done about it
+        :ptype note: str
+        :return: the closed request
+        :rtype: ConversationRequest
+        :raises RequestRefused: ``not_found``, ``no_note``, ``not_a_party``, ``paused_turn_waits``, or the
+            verifier's ``answerer_unproved``
+        :raises StaleRequestError: when every attempt lost its race
+        """
+        words = note.strip()
+        if not words:
+            raise RequestRefused("no_note", "a close says what was done")
+        request = await self._require(customer_id, request_id)
+        closer = await self._verifier.verify(proof, request)
+        if not await self._is_party(request, closer.address):
+            raise RequestRefused("not_a_party", f"{closer.address} is not the asker, an addressee or a closer")
+        for _ in range(_SETTLE_ATTEMPTS):
+            request = await self._require(customer_id, request_id)
+            if request.is_open and request.interrupt_id and not request.held:
+                raise RequestRefused("paused_turn_waits", "a paused turn waits on this request: answer or withdraw it")
+            now = self._clock()
+            changed = replace(request, closed_by=closer.address, date_closed=now, close_note=words, version=now)
+            try:
+                stored = await self._store.replace(changed, expected=request.version)
+            except StaleRequestError:
+                log.info("a request changed while it closed; deciding again", extra={"request_id": str(request_id)})
+                continue
+            await self._emit(request_event(event_type=EVENT_REQUEST_CLOSED, request=stored, now=now, by=closer.address))
+            return stored
+        raise StaleRequestError(f"request {request_id} kept changing while it closed")
+
+    async def _is_party(self, request: ConversationRequest, who: Address) -> bool:
+        """
+        whether ``who`` is the asker, an addressee, or fills one of the request's closers.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param who: the would-be closer
+        :ptype who: Address
+        :return: ``True`` for a party to the request
+        :rtype: bool
+        """
+        if who == request.asker:
+            return True
+        try:
+            await self._fills(request, who)
+        except RequestRefused:
+            for address in request.closers:
+                if await self._resolver.fills(request.customer_id, address, who):
+                    return True
+            return False
+        return True
 
     # ---------------------------------------------------------------- delivery
 
@@ -1104,6 +1323,26 @@ class RequestBroker:
         """
         return await self._store.get(customer_id, request_id)
 
+    async def addressed_to(
+        self,
+        customer_id: UUID,
+        address: Address | None,
+        statuses: Sequence[RequestStatus] = tuple(RequestStatus),
+    ) -> list[ConversationRequest]:
+        """
+        the tenant's requests in these statuses sent to ``address``, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param address: the recipient (a person reached through a group finds it), or ``None`` for every request
+        :ptype address: Address | None
+        :param statuses: the statuses wanted; every status by default
+        :ptype statuses: Sequence[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        return await self._store.addressed_to(customer_id, address, statuses)
+
     async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
         """
         a conversation's pending requests, oldest first.
@@ -1145,6 +1384,20 @@ class RequestBroker:
         """
         if self._audit is not None:
             await self._audit.emit(event)
+
+
+def _current(request: ConversationRequest, answers: Sequence[Answer]) -> list[Answer]:
+    """
+    the answers to the request's current revision: a reopen starts the count again.
+
+    :param request: the request
+    :ptype request: ConversationRequest
+    :param answers: every answer it has, oldest first
+    :ptype answers: Sequence[Answer]
+    :return: this revision's answers, oldest first
+    :rtype: list[Answer]
+    """
+    return [answer for answer in answers if answer.revision == request.revision]
 
 
 def _check_shape_fits_kind(kind: RequestKind, shape: AnswerShape) -> None:

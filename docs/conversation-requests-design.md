@@ -2,7 +2,9 @@
 
 **Status:** Ruled -- drafted 2026-11-24 from the owner's rulings of the same day, which §2
 records as binding. Requirements and design in one document. A later change to a ruling is
-recorded here and carried into the code.
+recorded here and carried into the code. Amended the same day (R10, D19-D23): a request's life
+after it settles -- changing details, reopening and revising, closing -- and listing by addressee,
+found missing when the first app (an asks table, §8.2) moved onto it.
 
 **Where it lives:** `packages/conversations`, module `threetears.conversations.requests`. It is not
 a new package (ruling R1). Small pieces sit in `agent/tools`, `nats`, `langgraph` and
@@ -100,6 +102,13 @@ consumer's graph runs `Command(resume=...)` by interrupt id on its checkpointer
 scheduled-jobs. `requires_confirmation` gains an optional rule reference and stays backward
 compatible. `render_interrupt_prompt` / `detect_interrupt` learn the request payload, and pending
 interrupts are reported with their ids.
+
+**R10. A request lives on after it settles** (owner, 2026-11-24, when samhla's review asks moved
+over and the first draft could not hold them). Generic, for every consumer: (1) the app's details
+change after recording, under the same CAS guard; (2) an addressee revises and reopens a settled
+request, an answerer replacing their answer included; (3) an authorised party marks a request done
+or closed with an outcome, kept apart from settling; (4) `addressed_to(customer_id, address,
+statuses)` on the store protocol and both stores.
 
 ## 3. Design decisions taken here
 
@@ -208,6 +217,51 @@ publishes with `publish_audit`). `details` keys: `request_id`, `kind`, `auto_app
 approval event is also emitted under the old name (`security.exploit.approval.requested` /
 `.approved` / `.denied`), one per gated tool as the hub does.
 
+**D19. Details change; nothing else of the record does.** `details` is the one stored field the
+app may change after recording (`broker.update_details(customer_id, request_id, changes, by=)`):
+`changes` is merged in, a key set to `None` removed, under the same CAS on `date_updated` as every
+other change, retried on a lost race. The broker does not decide who may change them: they are the
+app's fields, so the app's own rule applies. A sort or pin order is such a field: it means something
+only to the app's list, so it lives in `details`, not in a column of its own. The question's words,
+the payload, the addressees and the shape stay as recorded: the payload is what an interrupt
+carried, and an answer was given to those words.
+
+**D20. Reopen in place, under a new revision.** Chosen over a new request linked to the old one:
+an app's id for a request (an ask's slug, an interrupt) must keep naming it, and a linked chain
+would make every reader follow `reopens` to find the live one. So a request carries `revision`
+(0 when recorded). `broker.reopen(customer_id, request_id, proof)` puts a settled question back to
+`pending` with `revision + 1` and no outcome; every addressee answers again; the policy reads only
+the current revision's answers. Answers are still never rewritten: an answer names the revision it
+answers, the one-answer-per-answerer key is per revision (`answer_id_for(request, answerer,
+revision)`, unchanged for revision 0), and the old answers stay readable as history.
+`broker.revise(...)` is an answerer replacing their answer: reopen if settled, then answer.
+Who: an addressee (it fills an address), never the asker; for questions only. An approval is
+final: its decision may already have run a tool, and a held call ran once. A message takes no
+answer to reopen (`not_reopenable` for both). A reopened request resumes nothing when it settles
+again (`resume_value` returns `None` for `revision > 0`): its paused turn resumed the first time,
+and a second `Command(resume=...)` would replay it. The consumer reads the new outcome instead.
+
+**D21. Closed is apart from settled.** `broker.close(customer_id, request_id, proof, note=)`
+stamps `closed_by`, `date_closed` and `close_note` and leaves `status` and `outcome` as they were:
+"the answer was acted on" is a fact about the app's work, not about the answer. Closing again
+replaces the stamp. A pending request may be closed when no paused turn waits on it (a notice, a
+review item): it then takes no answer (`closed`) and the expiry sweep skips it. A pending request
+with an interrupt id is refused (`paused_turn_waits`): it is answered or withdrawn, so the turn is
+not left hanging. Who closes: the asker, an addressee, or anyone filling one of the request's
+`closers` (a new `NewRequest` field, any address form, checked through the `AddressResolver` like
+any address); anyone else is refused (`not_a_party`). A reopen takes a close back.
+
+**D22. Listing by addressee.** `addressed_to(customer_id, address, statuses)` on the store
+protocol and both stores (and `broker.addressed_to`) reads the tenant's requests in those statuses
+whose recorded recipients include `address`, oldest first. It matches the recorded expansion, so a
+person reached through a group finds the request; a `right:` address finds the requests sent to
+that right. `address=None` lists the tenant's requests, for an app's "everyone's" view. The
+collection store reads L3 with a JSONB containment on `recipients`, uncached like every scan.
+
+**D23. Audit for the new changes.** `security.request.reopened` and `security.request.closed`,
+built like the others; every event's details gain `revision` (a count, a structural key of the
+family). A details change is logged, not audited: it is the app's data, not a decision.
+
 ## 4. Data model
 
 Three tables in the `conversation_requests` migration package. Every table is partitioned on
@@ -243,6 +297,13 @@ Three tables in the `conversation_requests` migration package. Every table is pa
 | `settled_by` | TEXT NULL | the address whose answer settled it, or `system:timeout` |
 | `date_settled` | TIMESTAMPTZ NULL | |
 | `date_created`, `date_updated` | TIMESTAMPTZ | `date_updated` is the CAS fence |
+| `revision` | INT | v002; 0 when recorded, bumped by each reopen (D20) |
+| `closers` | JSONB | v002; who besides the asker and addressees may close it (D21) |
+| `closed_by` | TEXT NULL | v002; who closed it, or NULL while not closed |
+| `date_closed` | TIMESTAMPTZ NULL | v002 |
+| `close_note` | TEXT NULL | v002; what was done about it |
+
+`details` is the one recorded field that changes after recording (D19).
 
 Indexes: `(customer_id, conversation_id, status)` for "open requests here"; `(status, expires_at)`
 for the expiry sweep.
@@ -252,9 +313,10 @@ for the expiry sweep.
 PK `(customer_id, request_id, answer_id)`. Columns: `answerer` (address), `answerer_kind`
 (`user`/`agent`), `fills` (the address it was accepted under), `proved_by` (verifier tag),
 `decisions` JSONB NULL (approval), `value` JSONB NULL (question), `text` TEXT NULL (the typed
-words, kept whole), `date_created`. One recipient answers a request once; a second answer from the
-same answerer is refused (`already_answered`). Answers are never rewritten: a reopen (an app
-feature, §8.2) withdraws the old request and records a new one.
+words, kept whole), `date_created`, `revision` (v002: the revision it answers). One recipient
+answers each revision of a request once; a second answer from the same answerer to the same
+revision is refused (`already_answered`). Answers are never rewritten: a reopen bumps the revision
+and the answerer answers again (D20).
 
 ### 4.3 `conversation_request_deliveries`
 
@@ -410,13 +472,18 @@ Each ask becomes a request with the **same id**: a slug id maps to `uuid5(NAMESP
 "ask:<slug>")`, and the slug stays in `details.ask_id`. `kind` maps `yes_no` -> question/`yes_no`,
 `choose_one` -> question/`choose_one`, `text` -> question/`text`, `pick_tiles` ->
 question/`pick` with the sheet in `details`, `mark_areas` -> question with
-`answer_shape.details`. Statuses: `open` -> `pending`, `answered` -> `answered`, `done` ->
-`answered` with `details.outcome`. The in-person rule (only the reviewer, never an agent for
-them) is `to=user:<reviewer>` with the default (no agent approvers) and a verifier that refuses an
-agent session. Reopen is withdraw plus a new request whose `details.reopens` names the old id. The
-`conversations.yolo` boolean maps to `yolo_by=user:<owner>`, `yolo_since=now()`. `confirm()` becomes
-the stock middleware with `ask="unless_yolo"`; `ask_owner` stays an `interrupt` with a question
-payload.
+`answer_shape.details`. Statuses: `open` -> `pending`, `answered` -> `answered`, `done` -> closed
+(D21) with the outcome as `close_note`, whatever the status (an ask can be done while still open).
+The app's own fields (title, the sheet, the order and pin) are `details`, changed through
+`update_details` (D19). The in-person rule (only the reviewer, never an agent for them) is
+`to=user:<reviewer>`: an agent never fills a person's address. Reopen and "answer again" are
+`reopen` / `revise` in place, so the ask keeps its id (D20); "anyone in the tenant may mark it
+done" is a `closers` address the app's resolver fills for the tenant (D21). The /review list is
+`addressed_to(tenant, user:<reviewer>, statuses)` (D22). The
+`conversations.yolo` boolean maps to `yolo_by=user:<owner>`, `yolo_since=now()`. `confirm()` stays the
+app's own `interrupt` (no graph change), records its pause as an approval, notes a yolo skip on a
+`YoloLedger` and writes it after the turn with `record_auto_approved`; `ask_owner` stays an
+`interrupt` with a question payload.
 
 ### 8.3 metallm-style project asks and held calls
 

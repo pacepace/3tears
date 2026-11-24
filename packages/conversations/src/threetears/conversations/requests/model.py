@@ -514,6 +514,7 @@ class NewRequest:
     :ivar held: a held call: stored whole, run once on approval, nothing paused
     :ivar made_against: a held call's view of the value it would replace
     :ivar request_id: an id the app keeps, or ``None`` for a new one
+    :ivar closers: who besides the asker and the addressees may close it (any address form)
     """
 
     customer_id: UUID
@@ -535,6 +536,7 @@ class NewRequest:
     held: bool = False
     made_against: Any = None
     request_id: UUID | None = None
+    closers: Sequence[Address] = ()
 
 
 @dataclass(frozen=True)
@@ -571,6 +573,11 @@ class ConversationRequest:
     :ivar date_settled: when it settled
     :ivar date_created: when it was recorded
     :ivar version: the CAS fence (``date_updated``)
+    :ivar revision: how many times it was reopened; only this revision's answers count
+    :ivar closers: who besides the asker and the addressees may close it
+    :ivar closed_by: who closed it (done with it, whatever its status), or ``None`` while it is not
+    :ivar date_closed: when it was closed
+    :ivar close_note: what was done about it, in the closer's words
     """
 
     customer_id: UUID
@@ -600,6 +607,11 @@ class ConversationRequest:
     date_settled: datetime | None
     date_created: datetime
     version: datetime
+    revision: int = 0
+    closers: tuple[Address, ...] = ()
+    closed_by: Address | None = None
+    date_closed: datetime | None = None
+    close_note: str | None = None
 
     @property
     def is_open(self) -> bool:
@@ -610,6 +622,16 @@ class ConversationRequest:
         :rtype: bool
         """
         return self.status is RequestStatus.PENDING
+
+    @property
+    def is_closed(self) -> bool:
+        """
+        whether someone closed it: done with it, nothing more to do.
+
+        :return: ``True`` once closed, until it is reopened
+        :rtype: bool
+        """
+        return self.closed_by is not None
 
     @property
     def action_count(self) -> int:
@@ -651,6 +673,7 @@ class Answer:
     :ivar value: a question's answer, as its shape stores it
     :ivar text: the typed words, kept whole
     :ivar date_created: when it was given
+    :ivar revision: the request's revision it answers; a reopened request takes fresh answers
     """
 
     customer_id: UUID
@@ -663,6 +686,7 @@ class Answer:
     value: Any
     text: str | None
     date_created: datetime
+    revision: int = 0
 
     def to_json(self) -> dict[str, Any]:
         """

@@ -26,6 +26,7 @@ from typing import Protocol
 from uuid import UUID
 
 from threetears.conversations.requests.model import (
+    Address,
     Answer,
     ConversationRequest,
     Delivery,
@@ -94,11 +95,11 @@ class RequestStore(Protocol):
 
     async def add_answer(self, answer: Answer) -> bool:
         """
-        store an answer unless its answerer already answered this request.
+        store an answer unless its answerer already answered this revision of the request.
 
         :param answer: the answer
         :ptype answer: Answer
-        :return: ``True`` when stored, ``False`` when the answerer had answered already
+        :return: ``True`` when stored, ``False`` when the answerer had answered this revision already
         :rtype: bool
         """
         ...
@@ -156,9 +157,31 @@ class RequestStore(Protocol):
         """
         ...
 
+    async def addressed_to(
+        self,
+        customer_id: UUID,
+        address: Address | None,
+        statuses: Sequence[RequestStatus],
+    ) -> list[ConversationRequest]:
+        """
+        the tenant's requests in these statuses that went to ``address``, oldest first.
+
+        matched on the recorded recipients: a person reached through a group finds the request.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param address: the recipient, or ``None`` for every request in the tenant
+        :ptype address: Address | None
+        :param statuses: the statuses wanted
+        :ptype statuses: Sequence[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        ...
+
     async def due(self, now: datetime, limit: int) -> list[ConversationRequest]:
         """
-        pending requests whose ``expires_at`` has passed, every tenant.
+        pending, unclosed requests whose ``expires_at`` has passed, every tenant.
 
         :param now: the instant to compare against
         :ptype now: datetime
@@ -268,7 +291,7 @@ class MemoryRequestStore:
 
     async def add_answer(self, answer: Answer) -> bool:
         """
-        store an answer once per answerer.
+        store an answer once per answerer per revision.
 
         :param answer: the answer
         :ptype answer: Answer
@@ -278,7 +301,7 @@ class MemoryRequestStore:
         key = (answer.customer_id, answer.request_id)
         async with self._lock:
             answers = self._answers.setdefault(key, [])
-            stored = all(item.answerer != answer.answerer for item in answers)
+            stored = all(item.answerer != answer.answerer or item.revision != answer.revision for item in answers)
             if stored:
                 answers.append(answer)
         return stored
@@ -351,9 +374,37 @@ class MemoryRequestStore:
         ]
         return sorted(found, key=lambda request: request.date_created)
 
+    async def addressed_to(
+        self,
+        customer_id: UUID,
+        address: Address | None,
+        statuses: Sequence[RequestStatus],
+    ) -> list[ConversationRequest]:
+        """
+        the tenant's requests in these statuses that went to ``address``, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param address: the recipient, or ``None`` for every request in the tenant
+        :ptype address: Address | None
+        :param statuses: the statuses wanted
+        :ptype statuses: Sequence[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        wanted = set(statuses)
+        found = [
+            request
+            for (customer, _), request in self._requests.items()
+            if customer == customer_id
+            and request.status in wanted
+            and (address is None or any(item.address == address for item in request.recipients))
+        ]
+        return sorted(found, key=lambda request: request.date_created)
+
     async def due(self, now: datetime, limit: int) -> list[ConversationRequest]:
         """
-        pending requests past their time, earliest first.
+        pending, unclosed requests past their time, earliest first.
 
         :param now: the instant to compare against
         :ptype now: datetime
@@ -365,7 +416,10 @@ class MemoryRequestStore:
         found = [
             request
             for request in self._requests.values()
-            if request.status is RequestStatus.PENDING and request.expires_at is not None and request.expires_at <= now
+            if request.status is RequestStatus.PENDING
+            and not request.is_closed
+            and request.expires_at is not None
+            and request.expires_at <= now
         ]
         found.sort(key=lambda request: request.expires_at or now)
         return found[:limit]

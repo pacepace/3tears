@@ -13,6 +13,12 @@ version history:
   plus the open-requests, due-requests and claimed-deliveries indexes. every
   statement is ``IF NOT EXISTS`` and search-path-relative, so a replay is a
   no-op and a multi-schema host never crosses schemas.
+- v002 -- a request's life after it settles: ``revision`` (bumped by a
+  reopen; an answer names the revision it answers, so the one-answer-per-answerer
+  key holds per revision), ``closers`` (who besides the asker and the addressees
+  may close it) and the close stamp ``closed_by`` / ``date_closed`` /
+  ``close_note``. additive and defaulted, so every v001 row reads as revision 0,
+  never closed.
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -113,6 +119,31 @@ _CREATE_DELIVERIES_CLAIMED_IDX_SQL = (
 )
 
 
+_ADD_LIFE_SQL: tuple[str, ...] = (
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS closers JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS closed_by TEXT",
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS date_closed TIMESTAMPTZ",
+    "ALTER TABLE conversation_requests ADD COLUMN IF NOT EXISTS close_note TEXT",
+    "ALTER TABLE conversation_request_answers ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0",
+)
+
+
+async def _add_request_life(store: DataStore) -> None:
+    """
+    add the revision, closers and close-stamp columns (v002).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v002: adding revision, closers and the close stamp")
+    for sql in _ADD_LIFE_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v002: complete")
+
+
 async def _create_conversation_request_tables(store: DataStore) -> None:
     """
     create the three request tables and their indexes.
@@ -145,5 +176,6 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     """
     pkg = PackageMigrations(name=_REQUESTS_PACKAGE_NAME, scope=scope)
     pkg.version(1)(_create_conversation_request_tables)
+    pkg.version(2)(_add_request_life)
     runner.register(pkg)
     return pkg

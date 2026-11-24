@@ -22,9 +22,11 @@ from threetears.conversations.requests.addresses import (
 from threetears.conversations.requests.audit import (
     EVENT_REQUEST_ANSWERED,
     EVENT_REQUEST_APPROVED,
+    EVENT_REQUEST_CLOSED,
     EVENT_REQUEST_CREATED,
     EVENT_REQUEST_DENIED,
     EVENT_REQUEST_EXPIRED,
+    EVENT_REQUEST_REOPENED,
     EVENT_REQUEST_WITHDRAWN,
     AuditSink,
     NatsAuditSink,
@@ -95,9 +97,11 @@ from threetears.conversations.requests.yolo import (
 __all__ = [
     "EVENT_REQUEST_ANSWERED",
     "EVENT_REQUEST_APPROVED",
+    "EVENT_REQUEST_CLOSED",
     "EVENT_REQUEST_CREATED",
     "EVENT_REQUEST_DENIED",
     "EVENT_REQUEST_EXPIRED",
+    "EVENT_REQUEST_REOPENED",
     "EVENT_REQUEST_WITHDRAWN",
     "EXPIRY_JOB_KIND",
     "SETTLED_BY_TIMEOUT",

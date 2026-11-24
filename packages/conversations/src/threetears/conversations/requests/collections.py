@@ -16,15 +16,18 @@ how the store's guarantees are met here:
   :class:`~threetears.core.exceptions.ConcurrentModificationError`, which the
   store turns into :class:`StaleRequestError`. the fence needs a write-through
   collection: a deferred flush would replay the write without it.
-- **one answer per answerer.** an answer's id is derived from the request and the
-  answerer, and the answers table inserts with a plain ``INSERT``: the primary
-  key refuses a second answer from the same answerer, however close the two.
+- **one answer per answerer per revision.** an answer's id is derived from the
+  request, the answerer and the revision it answers, and the answers table
+  inserts with a plain ``INSERT``: the primary key refuses a second answer from
+  the same answerer to the same revision, however close the two. a reopen bumps
+  the revision, so the answerer answers again without rewriting the old answer.
 - **lists** (a conversation's open requests, due requests, a dead sender's
   claims) read L3 directly and are not cached, as every scan in the family does.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime
@@ -51,6 +54,7 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
     BOOL_TYPE,
     DATETIMETZ_TYPE,
+    INT_TYPE,
     JSONB_TYPE,
     STRING_TYPE,
     UUID_TYPE,
@@ -181,7 +185,8 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             Column("never_skippable", BOOL_TYPE, immutable=True),
             Column("answer_shape", JSONB_TYPE, immutable=True),
             Column("payload", JSONB_TYPE, immutable=True),
-            Column("details", JSONB_TYPE, nullable=True, immutable=True),
+            # the app's own fields: changed after recording through RequestBroker.update_details
+            Column("details", JSONB_TYPE, nullable=True),
             Column("held", BOOL_TYPE, immutable=True),
             Column("made_against", JSONB_TYPE, nullable=True, immutable=True),
             Column("outcome", JSONB_TYPE, nullable=True),
@@ -193,6 +198,11 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             Column("date_settled", DATETIMETZ_TYPE, nullable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
+            Column("revision", INT_TYPE),  # v002
+            Column("closers", JSONB_TYPE, immutable=True),  # v002
+            Column("closed_by", STRING_TYPE, nullable=True),  # v002
+            Column("date_closed", DATETIMETZ_TYPE, nullable=True),  # v002
+            Column("close_note", STRING_TYPE, nullable=True),  # v002
         ],
         cas_column="date_updated",
         indexes=(
@@ -240,6 +250,7 @@ class RequestAnswersCollection(_RequestCollectionBase):
             Column("value", JSONB_TYPE, nullable=True, immutable=True),
             Column("text", STRING_TYPE, nullable=True, immutable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("revision", INT_TYPE, immutable=True),  # v002
         ],
         on_conflict="raise",
     )
@@ -348,6 +359,11 @@ def _request_row(request: ConversationRequest) -> dict[str, Any]:
         "date_settled": request.date_settled,
         "date_created": request.date_created,
         "date_updated": request.version,
+        "revision": request.revision,
+        "closers": [str(address) for address in request.closers],
+        "closed_by": str(request.closed_by) if request.closed_by is not None else None,
+        "date_closed": request.date_closed,
+        "close_note": request.close_note,
     }
 
 
@@ -362,6 +378,7 @@ def _request_of(row: dict[str, Any]) -> ConversationRequest:
     """
     made_against = row.get("made_against")
     yolo_by = row.get("yolo_by")
+    closed_by = row.get("closed_by")
     return ConversationRequest(
         customer_id=UUID(str(row["customer_id"])),
         request_id=UUID(str(row["request_id"])),
@@ -390,6 +407,11 @@ def _request_of(row: dict[str, Any]) -> ConversationRequest:
         date_settled=row.get("date_settled"),
         date_created=row["date_created"],
         version=row["date_updated"],
+        revision=int(row.get("revision") or 0),
+        closers=tuple(Address.parse(str(text)) for text in row.get("closers") or ()),
+        closed_by=Address.parse(closed_by) if closed_by else None,
+        date_closed=row.get("date_closed"),
+        close_note=row.get("close_note"),
     )
 
 
@@ -413,6 +435,7 @@ def _answer_row(answer: Answer) -> dict[str, Any]:
         "value": {"value": answer.value} if answer.value is not None else None,
         "text": answer.text,
         "date_created": answer.date_created,
+        "revision": answer.revision,
     }
 
 
@@ -438,6 +461,7 @@ def _answer_of(row: dict[str, Any]) -> Answer:
         value=value.get("value") if isinstance(value, dict) else None,
         text=row.get("text"),
         date_created=row["date_created"],
+        revision=int(row.get("revision") or 0),
     )
 
 
@@ -492,18 +516,26 @@ def _delivery_of(row: dict[str, Any]) -> Delivery:
     )
 
 
-def answer_id_for(request_id: UUID, answerer: Address) -> UUID:
+def answer_id_for(request_id: UUID, answerer: Address, revision: int = 0) -> UUID:
     """
-    the one id an answerer's answer to a request can have.
+    the one id an answerer's answer to one revision of a request can have.
+
+    revision 0 keeps the id the pair always had, so answers stored before
+    revisions existed keep theirs.
 
     :param request_id: the request
     :ptype request_id: UUID
     :param answerer: who answers
     :ptype answerer: Address
-    :return: a name-based UUID of the pair
+    :param revision: the revision answered
+    :ptype revision: int
+    :return: a name-based UUID of the request, answerer and revision
     :rtype: UUID
     """
-    return uuid5(NAMESPACE_URL, f"conversation-request:{request_id}:{answerer}")
+    name = f"conversation-request:{request_id}:{answerer}"
+    if revision:
+        name += f":{revision}"
+    return uuid5(NAMESPACE_URL, name)
 
 
 class CollectionRequestStore:
@@ -587,14 +619,14 @@ class CollectionRequestStore:
 
     async def add_answer(self, answer: Answer) -> bool:
         """
-        store an answer once per answerer.
+        store an answer once per answerer per revision.
 
-        :param answer: the answer; its id is replaced by the answerer's one id for the request
+        :param answer: the answer; its id is replaced by the answerer's one id for the request's revision
         :ptype answer: Answer
         :return: whether this answer was the one stored
         :rtype: bool
         """
-        answer_id = answer_id_for(answer.request_id, answer.answerer)
+        answer_id = answer_id_for(answer.request_id, answer.answerer, answer.revision)
         held = await self._answers.read_rows(
             "customer_id = $1 AND request_id = $2 AND answer_id = $3", answer.customer_id, answer.request_id, answer_id
         )
@@ -690,8 +722,42 @@ class CollectionRequestStore:
         :rtype: list[ConversationRequest]
         """
         rows = await self._requests.read_rows(
-            "status = $1 AND expires_at <= $2", RequestStatus.PENDING.value, now, order="expires_at ASC", limit=limit
+            "status = $1 AND expires_at <= $2 AND closed_by IS NULL",
+            RequestStatus.PENDING.value,
+            now,
+            order="expires_at ASC",
+            limit=limit,
         )
+        return [_request_of(row) for row in rows]
+
+    async def addressed_to(
+        self,
+        customer_id: UUID,
+        address: Address | None,
+        statuses: Sequence[RequestStatus],
+    ) -> list[ConversationRequest]:
+        """
+        the tenant's requests in these statuses that went to ``address``, oldest first, read from L3.
+
+        a recipient is matched by the recorded expansion, so a person reached through a
+        group finds the request; a ``right:`` address finds the requests sent to that right.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param address: the recipient, or ``None`` for every request in the tenant
+        :ptype address: Address | None
+        :param statuses: the statuses wanted
+        :ptype statuses: Sequence[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        where = "customer_id = $1 AND status = ANY($2::text[])"
+        args: list[Any] = [customer_id, [status.value for status in statuses]]
+        if address is not None:
+            # sent as text and cast, so the match holds whether or not the pool has a jsonb codec
+            where += " AND recipients @> $3::text::jsonb"
+            args.append(json.dumps([{"address": str(address)}]))
+        rows = await self._requests.read_rows(where, *args, order="date_created ASC")
         return [_request_of(row) for row in rows]
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:

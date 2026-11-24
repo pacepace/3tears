@@ -60,7 +60,17 @@ class TestRequestTablesMigration:
         assert agent.depends_on == ()
         platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
         assert platform.scope is MigrationScope.PLATFORM
-        assert set(platform.versions) == {1}
+        assert set(platform.versions) == {1, 2}
+
+    @pytest.mark.asyncio
+    async def test_v002_adds_the_life_columns_idempotently(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[2](store)  # type: ignore[arg-type]
+        assert store.executed and all("ADD COLUMN IF NOT EXISTS" in sql for sql in store.executed)
+        joined = "\n".join(store.executed)
+        for column in ("revision", "closers", "closed_by", "date_closed", "close_note"):
+            assert f"conversation_requests ADD COLUMN IF NOT EXISTS {column} " in joined
+        assert "conversation_request_answers ADD COLUMN IF NOT EXISTS revision " in joined
 
     @pytest.mark.asyncio
     async def test_creates_three_tables_idempotently_and_unqualified(self) -> None:
@@ -79,7 +89,9 @@ class TestRequestTablesMigration:
     @pytest.mark.asyncio
     async def test_the_collections_declare_every_created_column(self) -> None:
         store = _RecordingStore()
-        await register_requests(MigrationRunner()).versions[1](store)  # type: ignore[arg-type]
+        package = register_requests(MigrationRunner())
+        for version in sorted(package.versions):
+            await package.versions[version](store)  # type: ignore[arg-type]
         joined = "\n".join(store.executed)
         for collection in (ConversationRequestsCollection, RequestAnswersCollection, RequestDeliveriesCollection):
             for column in collection.schema.columns:

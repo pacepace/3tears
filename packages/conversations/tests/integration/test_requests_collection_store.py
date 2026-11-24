@@ -243,3 +243,72 @@ async def test_yolo_round_trips_on_the_conversation(pg_schema: tuple[str, str], 
             await pool.execute("UPDATE conversations SET yolo_since = NULL")
     finally:
         await pool.close()
+
+
+def _question(**overrides: Any) -> NewRequest:
+    fields: dict[str, Any] = {
+        "customer_id": _CUSTOMER,
+        "kind": RequestKind.QUESTION,
+        "asker": _AGENT,
+        "to": [_ALICE],
+        "text": "Which tiles keep?",
+        "details": {"order": 3},
+    }
+    fields.update(overrides)
+    return NewRequest(**fields)
+
+
+async def test_details_change_under_the_fence(store: CollectionRequestStore) -> None:
+    """the app's details change after recording, and two changes at once both land."""
+    broker = _broker(store)
+    request = await broker.record(_question())
+    await asyncio.gather(
+        broker.update_details(_CUSTOMER, request.request_id, {"order": 9}, by=_ALICE),
+        broker.update_details(_CUSTOMER, request.request_id, {"pinned": True}, by=_ALICE),
+    )
+    stored = await store.get(_CUSTOMER, request.request_id)
+    assert stored is not None and stored.details == {"order": 9, "pinned": True}
+
+
+async def test_a_reopen_takes_a_second_answer_and_keeps_the_first(store: CollectionRequestStore) -> None:
+    """a revised answer is a new row under the next revision; the first stays."""
+    broker = _broker(store)
+    request = await broker.record(_question())
+    alice = Answerer(address=_ALICE, proved_by="session")
+    await broker.answer(_CUSTOMER, request.request_id, alice, value="3 and 7")
+    revised = await broker.revise(_CUSTOMER, request.request_id, alice, value="only 7")
+    assert revised.settled and revised.request.revision == 1
+    stored = await store.get(_CUSTOMER, request.request_id)
+    assert stored is not None and stored.revision == 1
+    assert [item["value"] for item in (stored.outcome or {})["answers"]] == ["only 7"]
+    kept = await store.answers(_CUSTOMER, request.request_id)
+    assert [(item.revision, item.value) for item in kept] == [(0, "3 and 7"), (1, "only 7")]
+
+
+async def test_close_round_trips_and_stops_expiry(store: CollectionRequestStore) -> None:
+    """the close stamp is stored apart from the status; a closed pending request is not due."""
+    broker = _broker(store)
+    soon = datetime.now(UTC) + timedelta(milliseconds=200)
+    request = await broker.record(_question(expires_at=soon, closers=[_BOB]))
+    closed = await broker.close(
+        _CUSTOMER, request.request_id, Answerer(address=_BOB, proved_by="session"), note="the spell ended"
+    )
+    stored = await store.get(_CUSTOMER, request.request_id)
+    assert stored == closed
+    assert stored is not None and stored.closed_by == _BOB and stored.close_note == "the spell ended"
+    assert stored.status is RequestStatus.PENDING and stored.closers == (_BOB,)
+    await asyncio.sleep(0.3)
+    assert await store.due(datetime.now(UTC), 10) == []
+
+
+async def test_addressed_to_reads_the_recipients(store: CollectionRequestStore) -> None:
+    """requests by recipient and status, from L3."""
+    broker = _broker(store)
+    to_alice = await broker.record(_question())
+    to_bob = await broker.record(_question(to=[_BOB]))
+    await broker.answer(_CUSTOMER, to_bob.request_id, Answerer(address=_BOB, proved_by="session"), value="ok")
+    pending = await store.addressed_to(_CUSTOMER, _ALICE, [RequestStatus.PENDING])
+    assert [item.request_id for item in pending] == [to_alice.request_id]
+    assert await store.addressed_to(_CUSTOMER, _BOB, [RequestStatus.PENDING]) == []
+    answered = await store.addressed_to(_CUSTOMER, None, [RequestStatus.ANSWERED])
+    assert [item.request_id for item in answered] == [to_bob.request_id]
