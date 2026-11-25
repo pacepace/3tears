@@ -358,3 +358,53 @@ class TestPromotion:
         message = AIMessage(content=_ONE_OF_EACH[r"invoke\b"], tool_calls=[made])
         assert promote_written_tool_calls(message, ["web_search"]) == []
         assert message.tool_calls == [made]
+
+
+#: A Claude CLI reply that copied the flattened history's form for past calls, then closed it with the
+#: tag form's closers: the call was shown as text and never made.
+_BRACKETED = (
+    "I'm sending that to the dev agent now.\n"
+    "[Tool calls: send_request({'to': 'dev', 'kind': 'question', 'text': \"a search over [past] sheets, with 'quotes'\"})]"
+    "</parameter>\n</invoke>"
+)
+
+
+class TestBracketedCalls:
+    def test_a_bracketed_call_parses_with_python_literal_args(self) -> None:
+        (call,) = parse_written_tool_calls(_BRACKETED)
+        assert call["name"] == "send_request"
+        assert call["args"] == {"to": "dev", "kind": "question", "text": "a search over [past] sheets, with 'quotes'"}
+
+    def test_json_args_and_several_calls(self) -> None:
+        calls = parse_written_tool_calls('[Tool calls: a({"x": true, "y": null}), b({"n": [1, 2]})]')
+        assert [(c["name"], c["args"]) for c in calls] == [("a", {"x": True, "y": None}), ("b", {"n": [1, 2]})]
+
+    def test_detected_and_stripped_with_its_stray_closers(self) -> None:
+        assert has_written_tool_call(_BRACKETED)
+        assert strip_written_tool_calls(_BRACKETED) == "I'm sending that to the dev agent now."
+
+    def test_prose_with_brackets_is_no_call(self) -> None:
+        text = "The [Tool calls: these are notes] stay."
+        assert parse_written_tool_calls(text) == []
+
+    def test_promoted_when_the_name_is_bound(self) -> None:
+        message = AIMessage(content=_BRACKETED)
+        promoted = promote_written_tool_calls(message, ["send_request"])
+        assert [c["name"] for c in promoted] == ["send_request"]
+        assert message.tool_calls and message.content == "I'm sending that to the dev agent now."
+
+
+def test_a_streamed_bracketed_call_is_held_back_and_made() -> None:
+    from langchain_core.outputs import ChatGenerationChunk
+
+    from threetears.models.providers._written_tool_calls_stream import WrittenToolCallStreamFilter
+
+    flt = WrittenToolCallStreamFilter(["send_request"])
+    out = []
+    for piece in ("Sending now.\n[Tool", " calls: send_request({'to': 'dev'", ", 'text': 'hi'})]"):
+        out += flt.feed(ChatGenerationChunk(message=AIMessageChunk(content=piece)))
+    out += flt.finish()
+    text = "".join(c.message.content for c in out if isinstance(c.message.content, str))
+    calls = [tc for c in out for tc in (c.message.tool_call_chunks or [])]
+    assert "[Tool" not in text and text.strip() == "Sending now."
+    assert [tc["name"] for tc in calls] == ["send_request"]

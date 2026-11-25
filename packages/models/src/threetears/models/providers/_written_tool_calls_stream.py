@@ -34,6 +34,7 @@ from langchain_core.outputs import ChatGenerationChunk
 
 from threetears.models.written_tool_calls import (
     WRITTEN_CALL_OPENERS,
+    WRITTEN_CALL_START_RE,
     log_promoted,
     resolved_written_calls,
     strip_written_tool_calls,
@@ -41,7 +42,10 @@ from threetears.models.written_tool_calls import (
 
 __all__ = ["WrittenToolCallStreamFilter"]
 
-_OPENER_RE = re.compile(r"<\s*(?:" + "|".join(WRITTEN_CALL_OPENERS) + ")", re.IGNORECASE)
+_OPENER_RE = WRITTEN_CALL_START_RE
+
+#: the bracketed form's opener as literal text, for holding back a ``[`` that may still become it
+_BRACKET_STEM = "[toolcalls:"
 
 #: each opener as the literal text it starts with, whitespace and word boundaries taken out
 _OPENER_STEMS = tuple(re.sub(r"\\s\*|\\b", "", opener).lower() for opener in WRITTEN_CALL_OPENERS)
@@ -194,6 +198,10 @@ class WrittenToolCallStreamFilter:
         if last_lt >= 0 and _could_open(seen[last_lt:]):
             self._pending = seen[last_lt:]
             return seen[:last_lt]
+        last_br = seen.rfind("[")
+        if last_br >= 0 and _BRACKET_STEM.startswith(re.sub(r"\s+", "", seen[last_br:]).lower()):
+            self._pending = seen[last_br:]
+            return seen[:last_br]
         return seen
 
     def _settle(self) -> tuple[str, list[ToolCallChunk]]:

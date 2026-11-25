@@ -36,6 +36,7 @@ merely mentions a function, or shows a tag in passing, parses to nothing.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from collections.abc import Iterable, Sequence
@@ -140,7 +141,20 @@ WRITTEN_CALL_OPENERS: tuple[str, ...] = (
     "｜DSML｜",
 )
 
-_WRITTEN_CALL_RE = re.compile(r"<\s*(?:" + "|".join(WRITTEN_CALL_OPENERS) + ")", re.IGNORECASE)
+#: a run of calls written the way a flattened history shows past ones: ``[Tool calls: name({...}), ...]``
+#: (the Claude CLI route renders an assistant turn's calls so, and a model that reads them writes its
+#: own calls in the same form instead of making them)
+BRACKET_CALLS_OPENER = r"\[\s*tool\s+calls\s*:"
+_BRACKET_CALLS_OPEN_RE = re.compile(BRACKET_CALLS_OPENER, re.IGNORECASE)
+
+#: where any written call starts: a tag opener, or a bracketed run of calls
+WRITTEN_CALL_START_RE = re.compile(
+    r"<\s*(?:" + "|".join(WRITTEN_CALL_OPENERS) + ")|" + BRACKET_CALLS_OPENER, re.IGNORECASE
+)
+_WRITTEN_CALL_RE = WRITTEN_CALL_START_RE
+
+#: closing tags left behind when a model ends a bracketed call with the tag form's closers
+_STRAY_CLOSERS_RE = re.compile(r"</\s*(?:parameter|invoke|tool_use|function)\s*>", re.IGNORECASE)
 
 #: The CLI's name for a tool it serves over MCP: ``mcp__<server>__<tool>``. The server name has no
 #: double underscore, so the first ``__`` after it ends the prefix.
@@ -176,7 +190,10 @@ def strip_written_tool_calls(text: str) -> str:
     """
     if not text:
         return ""
-    out = _DSML_INVOKE_RE.sub("", text)
+    out = text
+    for (start, end), _calls in reversed(_bracket_calls(text)):
+        out = out[:start] + out[end:]
+    out = _DSML_INVOKE_RE.sub("", out)
     out = _DSML_ANY_RE.sub("", out)
     out = _TOOL_CALL_BLOCK_RE.sub("", out)
     out = _INVOKE_BLOCK_RE.sub("", out)
@@ -186,6 +203,7 @@ def strip_written_tool_calls(text: str) -> str:
     if opens:
         out = out[: opens[0].start()]
     out = _PARAMETER_RE.sub("", out)
+    out = _STRAY_CLOSERS_RE.sub("", out)
     return re.sub(r"\n{3,}", "\n\n", out).strip()
 
 
@@ -214,6 +232,83 @@ def _named_args(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
     :rtype: dict[str, Any]
     """
     return {key.strip(): value for key, value in pairs if key.strip()}
+
+
+def _literal(node: ast.expr) -> Any:
+    """A call argument written as a Python or JSON literal (``true``/``false``/``null`` read as JSON's).
+
+    :param node: the argument's expression
+    :ptype node: ast.expr
+    :return: its value
+    :rtype: Any
+    :raises ValueError: the expression is not a literal
+    """
+    json_names = {"true": True, "false": False, "null": None}
+
+    class _JsonNames(ast.NodeTransformer):
+        def visit_Name(self, name: ast.Name) -> ast.AST:  # noqa: N802 -- ast's visitor naming
+            if name.id in json_names:
+                return ast.copy_location(ast.Constant(json_names[name.id]), name)
+            return name
+
+    return ast.literal_eval(_JsonNames().visit(node))
+
+
+def _bracket_calls(text: str) -> list[tuple[tuple[int, int], list[tuple[str, dict[str, Any]]]]]:
+    """Each ``[Tool calls: name({...}), ...]`` run in ``text``: its span and its calls.
+
+    The run ends at the first ``]`` after which everything read so far parses as calls, so a ``]``
+    inside an argument does not end it early.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :return: ``((start, end), [(name, args), ...])`` for each run that parses
+    :rtype: list[tuple[tuple[int, int], list[tuple[str, dict[str, Any]]]]]
+    """
+    runs: list[tuple[tuple[int, int], list[tuple[str, dict[str, Any]]]]] = []
+    for opened in _BRACKET_CALLS_OPEN_RE.finditer(text):
+        if runs and opened.start() < runs[-1][0][1]:
+            continue
+        body_start = opened.end()
+        close = text.find("]", body_start)
+        while close != -1:
+            calls = _calls_in(text[body_start:close])
+            if calls is not None:
+                runs.append(((opened.start(), close + 1), calls))
+                break
+            close = text.find("]", close + 1)
+    return runs
+
+
+def _calls_in(body: str) -> list[tuple[str, dict[str, Any]]] | None:
+    """``name({...}), name2({...})`` as calls; ``None`` when it isn't that.
+
+    :param body: the text between ``[Tool calls:`` and a ``]``
+    :ptype body: str
+    :return: ``[(name, args), ...]``, or ``None``
+    :rtype: list[tuple[str, dict[str, Any]]] | None
+    """
+    try:
+        tree = ast.parse(body.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    nodes = tree.elts if isinstance(tree, ast.Tuple) else [tree]
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for node in nodes:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Name, ast.Attribute)):
+            return None
+        name = ast.unparse(node.func)
+        try:
+            if node.args:
+                args = _literal(node.args[0]) if len(node.args) == 1 else None
+            else:
+                args = {kw.arg: _literal(kw.value) for kw in node.keywords if kw.arg}
+        except (ValueError, TypeError, SyntaxError):
+            return None
+        if not isinstance(args, dict):
+            return None
+        calls.append((name, args))
+    return calls
 
 
 def parse_written_tool_calls(text: str) -> list[ToolCall]:
@@ -260,6 +355,9 @@ def parse_written_tool_calls(text: str) -> list[ToolCall]:
     for block in _GLM_CALL_RE.finditer(text):
         args = _named_args((p.group(1), p.group(2).strip()) for p in _GLM_ARG_RE.finditer(block.group(2) or ""))
         found.append((block.group(1).strip(), args))
+
+    for _span, calls in _bracket_calls(text):
+        found.extend(calls)
 
     for block in _TOOL_CALL_RE.finditer(text):
         try:

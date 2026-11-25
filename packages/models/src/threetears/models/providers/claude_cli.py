@@ -531,7 +531,7 @@ def _render_turn(message: BaseMessage, called: dict[str, str]) -> str:
     text = _content_text(message.content)
     named = ""
     if isinstance(message, AIMessage) and message.tool_calls:
-        calls = ", ".join(f"{tc['name']}({tc['args']})" for tc in message.tool_calls)
+        calls = ", ".join(f"{tc['name']}({json.dumps(tc['args'], default=str)})" for tc in message.tool_calls)
         text = f"{text}\n[Tool calls: {calls}]" if text else f"[Tool calls: {calls}]"
     elif isinstance(message, ToolMessage):
         name = message.name or called.get(message.tool_call_id) or "tool"
