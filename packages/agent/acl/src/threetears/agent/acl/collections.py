@@ -793,8 +793,7 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
     # it (``AclCache``) are evicted row by row.
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
     # a row's key names the group and the row, not the member whose cached group set it changes, so
-    # its broadcast carries the member too
-    invalidation_columns: ClassVar[tuple[str, ...]] = ("member_type", "member_id")
+    # its broadcast carries the member too. Declared on the schema (its stamped restore declaration names them)
     primary_key_column: tuple[str, ...] = ("group_id", "id")
     partition_exempt_methods = frozenset(
         {
@@ -817,6 +816,9 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
     schema = TableSchema(
         name="group_members",
         write_generation=WRITE_GENERATION,
+        # a row's key names the group and the row, not the member whose cached group set it changes: its broadcast,
+        # its record and its restored record carry the member too
+        invalidation_columns=("member_type", "member_id"),
         # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
         # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
         # hears it. Stamped, not versioned: a membership is added and removed, never rewritten: one version a key either way, and versioning
@@ -1440,8 +1442,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
     # it (``AclCache``) are evicted row by row.
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
     # a row's key names the assignment, not the group whose cached contribution it changes, so its
-    # broadcast carries the group too
-    invalidation_columns: ClassVar[tuple[str, ...]] = ("group_id",)
+    # broadcast carries the group too. Declared on the schema (its stamped restore declaration names it)
     primary_key_column: tuple[str, ...] = ("row_scope", "assignment_id")
     partition_exempt_methods = frozenset(
         {
@@ -1478,6 +1479,9 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
     schema = TableSchema(
         name="role_assignments",
         write_generation=WRITE_GENERATION,
+        # a row's key names the assignment, not the group whose cached contribution it changes: its broadcast, its
+        # record and its restored record carry the group too
+        invalidation_columns=("group_id",),
         # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
         # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
         # hears it. Stamped, not versioned: a grant is made and revoked, never rewritten (its customer backfilled once): one version a key
