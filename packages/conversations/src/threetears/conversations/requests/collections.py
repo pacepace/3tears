@@ -788,6 +788,31 @@ class CollectionRequestStore:
         )
         return [_delivery_of(row) for row in rows]
 
+    async def pending_deliveries(self, *, limit: int, recipient: Address | None = None) -> list[Delivery]:
+        """
+        rows no sender has taken yet, oldest first, read from L3.
+
+        :param limit: the most to return
+        :ptype limit: int
+        :param recipient: only this recipient's, or ``None`` for everyone's
+        :ptype recipient: Address | None
+        :return: the pending rows
+        :rtype: list[Delivery]
+        """
+        if recipient is None:
+            rows = await self._deliveries.read_rows(
+                "status = $1", DeliveryStatus.PENDING.value, order="date_updated", limit=limit
+            )
+        else:
+            rows = await self._deliveries.read_rows(
+                "status = $1 AND recipient = $2",
+                DeliveryStatus.PENDING.value,
+                str(recipient),
+                order="date_updated",
+                limit=limit,
+            )
+        return [_delivery_of(row) for row in rows]
+
     @staticmethod
     async def _fenced_save(collection: _RequestCollectionBase, row: dict[str, Any], expected: datetime) -> datetime:
         """

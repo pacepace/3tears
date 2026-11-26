@@ -144,6 +144,25 @@ on 2026-07-28, and its calls go through the same dispatch, RBAC gate and bearer 
 handshake only. 3tears adds nothing per version, so a newer SDK's versions are served once the lock
 moves to it.
 
+## A Claude Code channel
+
+`threetears-mcp channel --url <request stream> --key-file <path> --name <name>` is a stdio MCP server that
+Claude Code loads as a [channel](https://code.claude.com/docs/en/channels-reference.md): it declares
+`capabilities.experimental["claude/channel"]`, follows an app's request stream
+(`threetears.conversations.requests.stream`: server-sent events behind the app's key) and sends one
+`notifications/claude/channel` per delivery or notice, with `request_id`, `kind` and `from` as tag
+attributes. It answers the `initialize` handshake at 2025-11-25 or older and refuses the 2026-07-28 envelope
+(Claude Code's MCP client runtime does not register a channel at that revision), reconnects when the stream
+drops, and never logs the key. In `.mcp.json`:
+
+```json
+{"mcpServers": {"app-requests": {"command": "threetears-mcp",
+  "args": ["channel", "--url", "https://app.example/api/v1/requests/stream",
+           "--key-file", "~/.app.key", "--name", "app-requests"]}}}
+```
+
+started with `claude --dangerously-load-development-channels server:app-requests` (interactive sessions only).
+
 ## RBAC model
 
 Per-tool, default-deny. Each `McpTool` declares a `required_permission` string (e.g. `"conversations.read"`, `"audit.read"`). On every dispatch:

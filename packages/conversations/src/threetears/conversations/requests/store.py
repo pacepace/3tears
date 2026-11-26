@@ -203,6 +203,19 @@ class RequestStore(Protocol):
         """
         ...
 
+    async def pending_deliveries(self, *, limit: int, recipient: Address | None = None) -> list[Delivery]:
+        """
+        delivery rows no sender has taken yet, every tenant, oldest first: a sender's sweep.
+
+        :param limit: the most to return
+        :ptype limit: int
+        :param recipient: only this recipient's, or ``None`` for everyone's
+        :ptype recipient: Address | None
+        :return: the pending rows
+        :rtype: list[Delivery]
+        """
+        ...
+
 
 def next_version(previous: datetime, now: datetime) -> datetime:
     """
@@ -440,3 +453,23 @@ class MemoryRequestStore:
             for row in rows.values()
             if row.status is DeliveryStatus.CLAIMED and row.claimed_by in wanted
         ]
+
+    async def pending_deliveries(self, *, limit: int, recipient: Address | None = None) -> list[Delivery]:
+        """
+        rows no sender has taken yet, oldest first.
+
+        :param limit: the most to return
+        :ptype limit: int
+        :param recipient: only this recipient's, or ``None`` for everyone's
+        :ptype recipient: Address | None
+        :return: the pending rows
+        :rtype: list[Delivery]
+        """
+        found = [
+            row
+            for rows in self._deliveries.values()
+            for row in rows.values()
+            if row.status is DeliveryStatus.PENDING and (recipient is None or row.recipient == recipient)
+        ]
+        found.sort(key=lambda row: row.version)
+        return found[:limit]

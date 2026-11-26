@@ -42,6 +42,21 @@ from threetears.conversations.requests.collections import (
     RequestAnswersCollection,
     RequestDeliveriesCollection,
 )
+from threetears.conversations.requests.channels import (
+    DeliveryChannel,
+    DeliveryRefused,
+    Notice,
+    channel_class,
+    delivery_body,
+    notice_body,
+    register_channel,
+)
+from threetears.conversations.requests.delivery import (
+    DeliverySender,
+    RequestEvent,
+    RequestListener,
+    StreamChannel,
+)
 from threetears.conversations.requests.expiry import (
     EXPIRY_JOB_KIND,
     expiry_dispatch,
@@ -84,6 +99,7 @@ from threetears.conversations.requests.wire import (
     RequestToolRef,
     RequestWithdrawBody,
 )
+from threetears.conversations.requests.stream import Authenticate, stream_app
 from threetears.conversations.requests.words import read_yes_no
 from threetears.conversations.requests.yolo import (
     AskMode,
@@ -95,6 +111,7 @@ from threetears.conversations.requests.yolo import (
 )
 
 __all__ = [
+    "Authenticate",
     "EVENT_REQUEST_ANSWERED",
     "EVENT_REQUEST_APPROVED",
     "EVENT_REQUEST_CLOSED",
@@ -122,18 +139,24 @@ __all__ = [
     "ConversationRequest",
     "ConversationRequestsCollection",
     "Delivery",
+    "DeliveryChannel",
+    "DeliveryRefused",
+    "DeliverySender",
     "DeliveryStatus",
     "HeldCallRunner",
     "MemoryRequestStore",
     "NatsAuditSink",
     "NewRequest",
+    "Notice",
     "OnTimeout",
     "Recipient",
     "RequestAnswersCollection",
     "RequestBroker",
     "RequestDeliveriesCollection",
+    "RequestEvent",
     "RequestEventBody",
     "RequestKind",
+    "RequestListener",
     "RequestPolicy",
     "RequestRecordBody",
     "RequestRecordReply",
@@ -148,17 +171,23 @@ __all__ = [
     "SkippedCall",
     "StaleRequestError",
     "StaticAddressResolver",
+    "StreamChannel",
     "Verdict",
     "YoloLedger",
     "YoloSwitch",
+    "channel_class",
     "confirmation_rule_for",
+    "delivery_body",
     "expiry_dispatch",
     "expiry_job_payload",
     "interrupt_on_for",
+    "notice_body",
     "policy_for",
     "read_yes_no",
     "record_pause",
+    "register_channel",
     "register_policy",
     "register_requests",
     "registered_policies",
+    "stream_app",
 ]

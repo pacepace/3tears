@@ -396,6 +396,21 @@ A channel worker calls `broker.claim_delivery(request, recipient, worker)`; only
 sends, then `mark_sent` or, on failure, `release_delivery`. A worker sweep calls
 `reopen_claims_of(dead_workers)`. A channel that can see reads calls `mark_read`.
 
+The broker announces each step to its listeners (`requests.delivery.RequestEvent`: `recorded` with
+its delivery rows, `answered`, `settled`, `withdrawn`, `expired`); a listener that raises is
+contained. `DeliverySender` is that worker as a listener: on `recorded` it claims each pending row,
+sends it through the channel routed for the recipient (by exact address, then by address kind), and
+records `mark_sent(channel=...)`; nobody there or a failed send releases the row for
+`DeliverySender.sweep` (it reads `RequestStore.pending_deliveries`), and a channel's
+`DeliveryRefused` marks it failed. A request settled before its row went is not sent. An agent
+that asked gets a `Notice` through its own channel when its request is answered or settles. A
+channel is a class with `name`, `send` and `notify`, registered by name with `register_channel`
+like a policy. The built-in `StreamChannel` pushes to an agent that follows its own event stream:
+`requests.stream.stream_app` is its HTTP door (server-sent events; opening it sweeps the caller's
+pending rows; `POST .../read` calls `mark_read`), behind the app's own key check. A Claude Code
+session follows the stream through `threetears-mcp channel` (3tears-mcp's stdio channel bridge),
+which turns each event into one `notifications/claude/channel`.
+
 ### 6.3 Answer and resolve
 
 1. A reply arrives: a button press, a structured decision, or typed words.

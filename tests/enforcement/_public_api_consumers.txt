@@ -520,3 +520,7 @@ packages/conversations/src/threetears/conversations/requests/__init__.py:Session
 packages/conversations/src/threetears/conversations/requests/identity.py:SessionVerifier  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
 packages/conversations/src/threetears/conversations/requests/__init__.py:register_requests  # samhla: samhla/app/records/migrations/__init__.py registers the request tables in its agent schema
 packages/conversations/src/threetears/conversations/requests/migrations.py:register_requests  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
+packages/conversations/src/threetears/conversations/requests/__init__.py:stream_app  # samhla: samhla/app/delivery.py mounts each agent's request stream at /api/v1/requests/stream
+packages/conversations/src/threetears/conversations/requests/stream.py:stream_app  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names
+packages/conversations/src/threetears/conversations/requests/__init__.py:Authenticate  # samhla: samhla/app/delivery.py types its key check of the request stream's callers with it
+packages/conversations/src/threetears/conversations/requests/stream.py:Authenticate  # defined here and re-exported from threetears.conversations.requests for the caller the __init__.py entry names

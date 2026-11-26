@@ -47,6 +47,8 @@ from threetears.conversations.requests.audit import (
     legacy_requested_event,
     request_event,
 )
+from threetears.conversations.requests.channels import EventKind
+from threetears.conversations.requests.delivery import RequestEvent, RequestListener
 from threetears.conversations.requests.identity import Answerer, AnswererVerifier
 from threetears.conversations.requests.model import (
     SETTLED_BY_TIMEOUT,
@@ -213,6 +215,9 @@ class RequestBroker:
     :ptype legacy_events: bool
     :param clock: the time source
     :ptype clock: Callable[[], datetime]
+    :param listeners: who hears what happens to each request (``delivery.RequestEvent``: a
+        ``DeliverySender`` sends deliveries and notices); more join with :meth:`add_listener`
+    :ptype listeners: Sequence[RequestListener]
     """
 
     def __init__(
@@ -225,6 +230,7 @@ class RequestBroker:
         held_runner: HeldCallRunner | None = None,
         legacy_events: bool = True,
         clock: Callable[[], datetime] = _now,
+        listeners: Sequence[RequestListener] = (),
     ) -> None:
         """
         keep the collaborators.
@@ -243,6 +249,8 @@ class RequestBroker:
         :ptype legacy_events: bool
         :param clock: the time source
         :ptype clock: Callable[[], datetime]
+        :param listeners: who hears what happens to each request
+        :ptype listeners: Sequence[RequestListener]
         """
         self._store = store
         self._resolver = resolver
@@ -251,6 +259,38 @@ class RequestBroker:
         self._held_runner = held_runner
         self._legacy_events = legacy_events
         self._clock = clock
+        self._listeners: list[RequestListener] = list(listeners)
+
+    def add_listener(self, listener: RequestListener) -> None:
+        """
+        let one more listener hear what happens to each request.
+
+        :param listener: the listener
+        :ptype listener: RequestListener
+        :return: nothing
+        :rtype: None
+        """
+        self._listeners.append(listener)
+
+    async def _announce(self, event: RequestEvent) -> None:
+        """
+        hand one event to every listener; a listener that fails is contained, never the broker's caller's problem.
+
+        :param event: what happened
+        :ptype event: RequestEvent
+        :return: nothing
+        :rtype: None
+        """
+        for listener in list(self._listeners):
+            try:
+                await listener.on_event(event)
+            except Exception as exc:  # noqa: BLE001 -- the request stands; a listener's failure is recorded
+                contain(
+                    exc,
+                    log=log,
+                    what="a request listener failed",
+                    extra={"request_id": str(event.request.request_id), "event": event.kind},
+                )
 
     # ------------------------------------------------------------------ record
 
@@ -292,6 +332,9 @@ class RequestBroker:
         await self._emit(request_event(event_type=EVENT_REQUEST_CREATED, request=request, now=now, by=request.asker))
         if request.kind is RequestKind.APPROVAL and self._legacy_events:
             await self._emit(legacy_requested_event(request=request, now=now))
+        await self._announce(
+            RequestEvent(kind="recorded", request=request, deliveries=tuple(deliveries), by=request.asker)
+        )
         log.info(
             "conversation request recorded",
             extra={"request_id": str(request.request_id), "kind": request.kind.value, "status": request.status.value},
@@ -584,6 +627,7 @@ class RequestBroker:
                 decision=str(first) if first is not None else None,
             )
         )
+        await self._announce(RequestEvent(kind="answered", request=request, answer=answer, by=answerer.address))
         return await self._settle(customer_id, request_id, answer)
 
     async def answer_typed_reply(
@@ -729,7 +773,7 @@ class RequestBroker:
             except StaleRequestError:
                 log.info("a request changed while it settled; deciding again", extra={"request_id": str(request_id)})
                 continue
-            await self._after_settled(stored, by=answer.answerer, now=now)
+            await self._after_settled(stored, by=answer.answerer, now=now, answer=answer)
             ran = False
             if stored.held and stored.status is RequestStatus.APPROVED:
                 await self._run_held(stored)
@@ -737,9 +781,11 @@ class RequestBroker:
             return AnswerResult(request=stored, settled=True, resume=resume_value(stored), answer=answer, ran=ran)
         raise StaleRequestError(f"request {request_id} kept changing while it settled")
 
-    async def _after_settled(self, request: ConversationRequest, *, by: Address | None, now: datetime) -> None:
+    async def _after_settled(
+        self, request: ConversationRequest, *, by: Address | None, now: datetime, answer: Answer | None = None
+    ) -> None:
         """
-        audit a settled request.
+        audit a settled request, and announce it.
 
         :param request: the settled request
         :ptype request: ConversationRequest
@@ -747,9 +793,19 @@ class RequestBroker:
         :ptype by: Address | None
         :param now: when
         :ptype now: datetime
+        :param answer: the answer that settled it, when one did
+        :ptype answer: Answer | None
         :return: nothing
         :rtype: None
         """
+        kind: EventKind = (
+            "expired"
+            if request.status is RequestStatus.EXPIRED
+            else "withdrawn"
+            if request.status is RequestStatus.WITHDRAWN
+            else "settled"
+        )
+        await self._announce(RequestEvent(kind=kind, request=request, answer=answer, by=by))
         denied = request.status in (RequestStatus.DENIED, RequestStatus.EXPIRED, RequestStatus.WITHDRAWN)
         if request.status is RequestStatus.EXPIRED:
             await self._emit(request_event(event_type=EVENT_REQUEST_EXPIRED, request=request, now=now, by=by))
