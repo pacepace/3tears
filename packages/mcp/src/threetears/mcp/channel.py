@@ -165,6 +165,19 @@ async def _sse_events(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, str
 Write = Callable[[dict[str, Any]], Awaitable[None]]
 
 
+def stream_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    """The HTTP client the bridge follows the stream with: no read timeout (a quiet stream is fine), and redirects
+    followed, since a mounted stream answers its bare path with a redirect to the slashed one (same origin, so the
+    key goes along).
+
+    :param transport: a transport to use instead of the network (tests)
+    :ptype transport: httpx.AsyncBaseTransport | None
+    :return: the client
+    :rtype: httpx.AsyncClient
+    """
+    return httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=None), follow_redirects=True, transport=transport)
+
+
 @dataclass
 class ChannelBridge:
     """the stdio channel server: answers the MCP handshake and pushes one notification per stream event.
@@ -252,7 +265,7 @@ class ChannelBridge:
         :rtype: None
         """
         own = client is None
-        http = client or httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=None))
+        http = client or stream_client()
         wait = 1.0
         try:
             while True:
@@ -262,6 +275,8 @@ class ChannelBridge:
                     ) as response:
                         if response.status_code in (401, 403):
                             log.warning("the request stream refused the key", extra={"status": response.status_code})
+                        elif not response.is_success:
+                            log.warning("the request stream answered with an error", extra={"status": response.status_code})
                         response.raise_for_status()
                         log.info("following the request stream", extra={"url": self.url})
                         wait = 1.0

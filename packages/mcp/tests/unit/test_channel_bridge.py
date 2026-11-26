@@ -252,3 +252,20 @@ async def test_the_command_is_a_channel_over_stdio(tmp_path: Path) -> None:
         server.close()
     assert proc.stderr is not None
     assert b"the-key" not in await proc.stderr.read()  # the key never reaches the logs
+
+
+async def test_the_bridge_follows_a_redirect_to_the_slashed_stream_with_its_key() -> None:
+    from threetears.mcp.channel import stream_client
+
+    seen: list[tuple[str, str | None]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers.get("authorization")))
+        if not request.url.path.endswith("/"):
+            return httpx.Response(307, headers={"location": str(request.url) + "/"})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text="")
+
+    async with stream_client(httpx.MockTransport(respond)) as client:
+        async with client.stream("GET", "http://app.test/stream", headers={"Authorization": "Bearer k"}) as r:
+            assert r.status_code == 200
+    assert seen == [("/stream", "Bearer k"), ("/stream/", "Bearer k")]
