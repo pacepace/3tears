@@ -393,18 +393,3 @@ class TestBracketedCalls:
         assert [c["name"] for c in promoted] == ["send_request"]
         assert message.tool_calls and message.content == "I'm sending that to the dev agent now."
 
-
-def test_a_streamed_bracketed_call_is_held_back_and_made() -> None:
-    from langchain_core.outputs import ChatGenerationChunk
-
-    from threetears.models.providers._written_tool_calls_stream import WrittenToolCallStreamFilter
-
-    flt = WrittenToolCallStreamFilter(["send_request"])
-    out = []
-    for piece in ("Sending now.\n[Tool", " calls: send_request({'to': 'dev'", ", 'text': 'hi'})]"):
-        out += flt.feed(ChatGenerationChunk(message=AIMessageChunk(content=piece)))
-    out += flt.finish()
-    text = "".join(c.message.content for c in out if isinstance(c.message.content, str))
-    calls = [tc for c in out for tc in (c.message.tool_call_chunks or [])]
-    assert "[Tool" not in text and text.strip() == "Sending now."
-    assert [tc["name"] for tc in calls] == ["send_request"]

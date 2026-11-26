@@ -290,7 +290,7 @@ def _calls_in(body: str) -> list[tuple[str, dict[str, Any]]] | None:
     """
     try:
         tree = ast.parse(body.strip(), mode="eval").body
-    except SyntaxError:
+    except SyntaxError:  # NOSILENT: text that isn't calls is no call; the caller keeps it as prose
         return None
     nodes = tree.elts if isinstance(tree, ast.Tuple) else [tree]
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -303,7 +303,7 @@ def _calls_in(body: str) -> list[tuple[str, dict[str, Any]]] | None:
                 args = _literal(node.args[0]) if len(node.args) == 1 else None
             else:
                 args = {kw.arg: _literal(kw.value) for kw in node.keywords if kw.arg}
-        except (ValueError, TypeError, SyntaxError):
+        except (ValueError, TypeError, SyntaxError):  # NOSILENT: an argument that isn't a literal makes no call
             return None
         if not isinstance(args, dict):
             return None

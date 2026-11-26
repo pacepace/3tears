@@ -110,3 +110,18 @@ async def test_off_by_default() -> None:
         result = await subscription_model().bind_tools([DottedTool()]).ainvoke("hi")
     assert result.tool_calls == []
     assert result.content == _WRITTEN
+
+
+@pytest.mark.asyncio
+async def test_astream_holds_a_bracketed_call_copied_from_the_history_and_hands_it_back() -> None:
+    """The flattened history shows past calls as ``[Tool calls: name({...})]``; a model that copies the form has
+    its call held back while it streams and made, as with the tag forms."""
+    parts = ("Let me work that out.\n\n[Tool", " calls: threetears.calculator({'expression': ", "'2+2'})]")
+    with recording_cli(answer=_writes(*parts)):
+        model = subscription_model(recover_written_tool_calls=True).bind_tools([DottedTool()])
+        chunks = [chunk async for chunk in model.astream("hi")]
+    total = chunks[0]
+    for chunk in chunks[1:]:
+        total = total + chunk
+    _assert_promoted(total)
+    assert [chunk.content for chunk in chunks if chunk.content] == ["Let me work that out.\n\n"]
