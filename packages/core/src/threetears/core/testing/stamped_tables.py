@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 
 from threetears.core.collections.table_restore import StampedTable, TableChanges, restored_tables
 from threetears.core.data.migrations.stamp_tables import StampingTable, bucket_statements, stamping_table_of
+from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
 from threetears.core.ddl.row_epoch import (
     BUCKET_COLUMN,
     EPOCH_COLUMN,
@@ -242,7 +243,9 @@ class _Catalog:
 async def assert_restore_reads_every_bucket(schemas: Sequence[Any]) -> None:
     """a restore of a lost change log finds each of ``schemas`` from the catalog's comments alone and reads each one's
     16 buckets since X, one keyed statement a bucket binding ``(bucket, X)``: one range of its ``(bucket, epoch)``
-    index.
+    index. A table whose rows a write may move (``TableSchema.moveable``) has its moves read too, a bucket at a time:
+    one range of the moves table's key, ``(table_name, scope = bucket, epoch >= X)`` (:mod:`~threetears.core.ddl.
+    tenant_moves`, ``threetears.core.collections.tenant_moves``).
 
     :param schemas: the stamped tables' declarations
     :ptype schemas: Sequence[TableSchema]
@@ -256,9 +259,19 @@ async def assert_restore_reads_every_bucket(schemas: Sequence[Any]) -> None:
     floor = next_epoch()
     changes = TableChanges(pool, tables, floor, MagicMock(), None)
     assert [change async for change in changes] == []
-    assert changes.buckets == RESTORE_BUCKETS * len(tables)
+    moving = [table for table in tables if isinstance(table, StampedTable) and table.moved_columns]
+    assert changes.buckets == RESTORE_BUCKETS * (len(tables) + len(moving))
+    moves_reads = [(query, args) for query, args in pool.sent if f'"{TENANT_MOVES_TABLE}" AS t' in query]
     for table in tables:
         reads = [(query, args) for query, args in pool.sent if f'."{table.table}" AS t' in query]
         assert sorted(args for _, args in reads) == [(bucket, floor) for bucket in range(RESTORE_BUCKETS)], table.table
+        # a moves read a bucket for a moveable table, by the moves table's key; none for another
+        mine = sorted(args for _, args in moves_reads if args and args[0] == table.table)
+        expected = (
+            sorted((table.table, str(bucket), floor) for bucket in range(RESTORE_BUCKETS))
+            if isinstance(table, StampedTable) and table.moved_columns
+            else []
+        )
+        assert mine == expected, table.table
         for query, _ in reads:
             assert f't."{BUCKET_COLUMN}" = $1' in query and f't."{EPOCH_COLUMN}" >= $2' in query, query

@@ -104,10 +104,10 @@ class StampingTable:
         as
     :ivar instants: the key columns that are ``timestamptz``, as the restore declaration names them
     :ivar tenancy: the table's tenancy kind and its tenant column, as the restore declaration names them
-    :ivar columns: its declared invalidation columns (``TableSchema.invalidation_columns``), as the restore declaration
-        names them, so a restored record carries each one as a write's record does
-    :ivar moveable: its moveable tenant columns (``TableSchema.moveable``), as the restore declaration names them; their
-        ``_moved_from`` / ``_moved_epoch`` columns are the owning migration's own steps
+    :ivar moveable: the columns a write may move its rows between tenants by (``TableSchema.moveable``), as the
+        restore declaration names them; none for most tables
+    :ivar columns: its declared invalidation columns (``TableSchema.invalidation_columns``), as the restore
+        declaration names them; none for most tables
     :ivar schema: the schema holding it when not the migration's own (``search_path``): a table of a second schema of
         the same database (the hub's audit table, in ``<platform>_audit``). Its statements name it qualified; its index
         and declaration keep the bare name
@@ -117,8 +117,8 @@ class StampingTable:
     keys: tuple[tuple[str, str], ...]
     instants: tuple[str, ...] = ()
     tenancy: tuple[str, str | None] = ("undeclared", None)
-    columns: tuple[str, ...] = ()
     moveable: tuple[str, ...] = ()
+    columns: tuple[str, ...] = ()
     schema: str | None = None
 
     @property
@@ -170,8 +170,8 @@ def stamping_table_of(schema: Any) -> StampingTable:
         keys,
         instants,
         (schema.tenancy.kind, schema.tenancy.column),
-        tuple(schema.invalidation_columns),
         tuple(schema.moveable),
+        tuple(schema.invalidation_columns),
     )
 
 
