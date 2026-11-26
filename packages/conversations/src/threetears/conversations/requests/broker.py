@@ -1301,6 +1301,31 @@ class RequestBroker:
                 result = await self._delivery(customer_id, request_id, recipient)
         return result
 
+    async def unread(
+        self, customer_id: UUID, recipient: Address, *, limit: int = 100
+    ) -> list[tuple[ConversationRequest, Delivery]]:
+        """
+        what went to a recipient and is not read yet, oldest first, each with its request: a recipient's inbox.
+
+        a channel that holds messages for its recipient to take later (a chat agent reading other agents' notes
+        at the start of its next turn) reads them here and calls :meth:`mark_read` on each it hands over.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param recipient: whose copies
+        :ptype recipient: Address
+        :param limit: the most to return
+        :ptype limit: int
+        :return: ``(request, delivery)`` pairs
+        :rtype: list[tuple[ConversationRequest, Delivery]]
+        """
+        found: list[tuple[ConversationRequest, Delivery]] = []
+        for row in await self._store.unread_deliveries(customer_id, recipient, limit=limit):
+            request = await self._store.get(customer_id, row.request_id)
+            if request is not None:
+                found.append((request, row))
+        return found
+
     async def reopen_claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """
         return dead senders' unsent claims to ``pending`` so a live sender sends them.

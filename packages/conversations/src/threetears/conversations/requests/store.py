@@ -216,6 +216,21 @@ class RequestStore(Protocol):
         """
         ...
 
+    async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
+        """
+        one recipient's rows that went and are not read yet, oldest first: a recipient's inbox.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the sent, unread rows
+        :rtype: list[Delivery]
+        """
+        ...
+
 
 def next_version(previous: datetime, now: datetime) -> datetime:
     """
@@ -472,4 +487,26 @@ class MemoryRequestStore:
             if row.status is DeliveryStatus.PENDING and (recipient is None or row.recipient == recipient)
         ]
         found.sort(key=lambda row: row.version)
+        return found[:limit]
+
+    async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
+        """
+        one recipient's sent, unread rows, oldest sent first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        found = [
+            row
+            for rows in self._deliveries.values()
+            for row in rows.values()
+            if row.customer_id == customer_id and row.recipient == recipient and row.status is DeliveryStatus.SENT
+        ]
+        found.sort(key=lambda row: (row.date_sent or row.version, row.version))
         return found[:limit]

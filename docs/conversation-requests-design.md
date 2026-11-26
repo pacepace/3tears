@@ -402,7 +402,10 @@ contained. `DeliverySender` is that worker as a listener: on `recorded` it claim
 sends it through the channel routed for the recipient (by exact address, then by address kind), and
 records `mark_sent(channel=...)`; nobody there or a failed send releases the row for
 `DeliverySender.sweep` (it reads `RequestStore.pending_deliveries`), and a channel's
-`DeliveryRefused` marks it failed. A request settled before its row went is not sent. An agent
+`DeliveryRefused` marks it failed. A channel may also take a message and hold it for its recipient to
+read later (a chat agent reads other agents' notes at the start of its next turn): its send returns
+true, the row stays `sent`, and `broker.unread(customer, recipient)` (`RequestStore.unread_deliveries`)
+is that recipient's inbox, each row with its request; `mark_read` takes one out. A request settled before its row went is not sent. An agent
 that asked gets a `Notice` through its own channel when its request is answered or settles. A
 channel is a class with `name`, `send` and `notify`, registered by name with `register_channel`
 like a policy. The built-in `StreamChannel` pushes to an agent that follows its own event stream:

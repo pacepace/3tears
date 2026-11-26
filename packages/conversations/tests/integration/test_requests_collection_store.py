@@ -181,8 +181,10 @@ async def test_one_claim_wins_and_a_dead_senders_claims_reopen(store: Collection
     again = await broker.claim_delivery(_CUSTOMER, request.request_id, _ALICE, worker="live")
     assert again is not None
     sent = await broker.mark_sent(again, channel="web")
+    assert [row.request_id for _, row in await broker.unread(_CUSTOMER, _ALICE)] == [request.request_id]
     read = await broker.mark_read(_CUSTOMER, request.request_id, _ALICE)
     assert sent.date_sent is not None and read is not None and read.date_read is not None
+    assert await broker.unread(_CUSTOMER, _ALICE) == []
 
 
 async def test_a_held_call_runs_once(store: CollectionRequestStore) -> None:

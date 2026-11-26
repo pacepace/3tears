@@ -321,6 +321,28 @@ class TestQuestionsAndMessages:
         read = await broker.mark_read(_CUSTOMER, message.request_id, _ALICE)
         assert read is not None and read.status is DeliveryStatus.READ and read.date_read is not None
 
+    @pytest.mark.asyncio
+    async def test_unread_is_what_went_and_was_not_read_yet(self) -> None:
+        """a recipient's inbox: sent rows only, oldest first, each with its request; reading takes one out."""
+        broker, _, _ = _broker()
+        first, second, waiting = [
+            await broker.record(
+                NewRequest(customer_id=_CUSTOMER, kind=RequestKind.MESSAGE, asker=_AGENT, to=[_ALICE], text=t)
+            )
+            for t in ("one", "two", "not sent")
+        ]
+        for request in (first, second):
+            claim = await broker.claim_delivery(_CUSTOMER, request.request_id, _ALICE, worker="w1")
+            assert claim is not None
+            await broker.mark_sent(claim, channel="web")
+        unread = await broker.unread(_CUSTOMER, _ALICE)
+        assert [request.request_id for request, _ in unread] == [first.request_id, second.request_id]
+        assert all(row.status is DeliveryStatus.SENT for _, row in unread)
+        assert waiting.request_id not in {request.request_id for request, _ in unread}
+        assert await broker.unread(_CUSTOMER, _BOB) == []
+        await broker.mark_read(_CUSTOMER, first.request_id, _ALICE)
+        assert [request.request_id for request, _ in await broker.unread(_CUSTOMER, _ALICE)] == [second.request_id]
+
 
 class TestDelivery:
     """each recipient's copy is claimed by one sender, released when it did not go, reopened when its sender died."""

@@ -813,6 +813,29 @@ class CollectionRequestStore:
             )
         return [_delivery_of(row) for row in rows]
 
+    async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
+        """
+        one recipient's sent, unread rows, oldest sent first, read from L3.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        rows = await self._deliveries.read_rows(
+            "customer_id = $1 AND recipient = $2 AND status = $3",
+            customer_id,
+            str(recipient),
+            DeliveryStatus.SENT.value,
+            order="date_sent, date_updated",
+            limit=limit,
+        )
+        return [_delivery_of(row) for row in rows]
+
     @staticmethod
     async def _fenced_save(collection: _RequestCollectionBase, row: dict[str, Any], expected: datetime) -> datetime:
         """
