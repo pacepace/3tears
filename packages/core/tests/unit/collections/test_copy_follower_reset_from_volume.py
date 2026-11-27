@@ -1948,3 +1948,39 @@ async def test_a_reload_from_the_volume_keeps_its_budget(_volume: Path) -> None:
     )
     world.follower.stop()
     assert problem is None, problem
+
+
+async def test_a_reset_told_again_with_no_token_after_its_record_still_takes_the_full_at_the_reset(
+    _volume: Path,
+) -> None:
+    """Flips if a second report of the same reset replaces the wait the first set. A writer that follows its own copy
+    hears one reset twice: the commit's record naming the reset's token (a full at it holds the reset table), and the
+    in-process notice naming none, which bars at the newest generation heard. When the record lands first, that newest
+    generation is the reset's own, and a wait past it (not at it) is never met by the full the writer publishes at the
+    reset: the copy serves the table it held before the reset forever (replay of 2026-11-03, run 2026-11-27:
+    ``latest_results_candidates_by_id`` waited for a full "from before the reset" that held it at the reset's own
+    generation)."""
+    world = _World(_volume)
+    await world.started()
+    old = world.copy(_RESET)
+    world.l3.reset(_RESET, _AFTER_RESET)
+    reset_at = world.log.reset(_RESET)
+    world.lock.commit("state:VA", "state:IL", "state:TX")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    # the same reset told again, as the writer's own process tells it: no token, the bar the newest heard
+    world.registry.drop_table(_RESET, reason="the writer's own reset", why="reset")
+    await world.follower.catch_up()
+    assert world.copy(_RESET) == old
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), "inc:1"),
+        },
+    )
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0

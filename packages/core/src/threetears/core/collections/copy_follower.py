@@ -2883,6 +2883,17 @@ class CopyFollower:
             )
         )
         waiting = self._states[table].full_after
+        if self._told_again(waiting, after, keep=keep):
+            # the same reset told a second time: a writer following its own copy hears its reset from the commit's
+            # record (the reset's token) and from its own process (no token, the bar the newest heard). Heard after the
+            # record, that bar is the reset's own generation, and a wait past it is never met by the full the writer
+            # publishes at the reset (replay of 2026-11-03, run 2026-11-27: latest_results_candidates_by_id served its
+            # pre-reset rows until the run was stopped). The wait the record set stands
+            log.info(
+                "a reset already waited for was told again with no token: the wait for the full at the reset stands",
+                extra={"extra_data": {"table": table, "why": why, "full_after": waiting.token if waiting else None}},
+            )
+            return
         if keep and waiting is not None:
             # the full waited for must cover every change it waits for: the scopes of each, or the whole table once
             # any one's are not known
@@ -2919,6 +2930,29 @@ class CopyFollower:
             # the waits were for files of the table the reset replaced
             self._end_file_waits(table, "the table was reset or recreated: its full replaces it")
         self._look_for_full(table, why)
+
+    @staticmethod
+    def _told_again(waiting: _FullAfter | None, after: _FullAfter, *, keep: bool) -> bool:
+        """whether ``after``, a wait with no token, is a reset the copy already waits for at its token: the table waits
+        for a full at a reset of the same kind, and the new wait's bar (the newest generation heard) is at or before
+        that reset, so the reset it tells is that one or an older one. A newer reset's record names its own token and
+        raises the bar as before.
+
+        :param waiting: the wait the table holds, None when none
+        :ptype waiting: _FullAfter | None
+        :param after: the wait asked now
+        :ptype after: _FullAfter
+        :param keep: whether the wait asked now keeps what was heard (a lost file's, never a reset's)
+        :ptype keep: bool
+        :return: whether the wait asked now changes nothing
+        :rtype: bool
+        """
+        if keep or after.inclusive or waiting is None or not waiting.inclusive or waiting.why != after.why:
+            return False
+        if waiting.token is None or after.token is None:
+            return False
+        have, new = split_generation_token(waiting.token), split_generation_token(after.token)
+        return have is not None and new is not None and have[0] == new[0] and have[1] >= new[1]
 
     def _wait_for_recovery(self, table: str, reason: str, token: str) -> None:
         """the copy can no longer walk an opted-in table's epoch log (a :data:`_LOG_LOST` reason): never read it from
