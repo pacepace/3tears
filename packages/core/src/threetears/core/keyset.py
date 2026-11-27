@@ -718,6 +718,7 @@ class _ReadShape:
         conditions: Sequence[Fragment] = (),
         row_seek: bool = False,
         newest: bool = True,
+        newest_order: Sequence[str] | None = None,
     ) -> _KeysetStatement:
         """the statement paging ``key`` (the read's own when None), ``conditions`` beside the read's own.
 
@@ -730,6 +731,9 @@ class _ReadShape:
         :param newest: read a versioned table's newest versions (every page statement); False for a walk's lead
             values
         :ptype newest: bool
+        :param newest_order: the order the newest read cuts its keys by, when not ``key``: a walk's one pinned lead
+            value pages on the key past the lead, and its newest read names the whole key (:class:`_KeysetStatement`)
+        :ptype newest_order: Sequence[str] | None
         :return: the statement
         :rtype: _KeysetStatement
         """
@@ -744,6 +748,7 @@ class _ReadShape:
             conditions=[*self.conditions, *conditions],
             row_seek=row_seek,
             newest=self.newest if newest else None,
+            newest_order=newest_order,
         )
 
     def placeholder(self, column: str, number: int) -> str:
@@ -1241,7 +1246,10 @@ async def _lead_walk(
         starts_past = after is not None and walked == 0 and values[0] == after[0]
         if len(values) == 1:
             statement = walk.statement(
-                key=rest, conditions=[Fragment(sql=f"{quoted} = {shape.placeholder(lead, 1)}", params=(values[0],))]
+                key=rest,
+                conditions=[Fragment(sql=f"{quoted} = {shape.placeholder(lead, 1)}", params=(values[0],))],
+                # the lead is pinned to one value: the whole key orders the newest read as the rest pages it
+                newest_order=shape.key,
             )
             cursor: Sequence[Any] | None = tuple(after[1:]) if after is not None and starts_past else None
         else:
@@ -1417,11 +1425,19 @@ class _KeysetStatement:
         conditions: Sequence[Fragment] = (),
         row_seek: bool = False,
         newest: _Newest | None = None,
+        newest_order: Sequence[str] | None = None,
     ) -> None:
         if page_size < 1:
             raise ValueError(f"a keyset page keeps at least one row, got {page_size}")
         self._select_from = select_from
         self._key = list(key)
+        #: the order a versioned page's newest read cuts its keys by: the read's whole key. A hashed lead's walk pages
+        #: one lead value at a time on the key past the lead (``key``), the lead pinned by its own condition; its newest
+        #: read must still name every key column (``newest_relation`` refuses less), and with the lead pinned to one
+        #: value the whole key orders its rows as the rest does. WHY: the walk passed the rest alone, and every rebuild
+        #: of a full from an L3 holding rows failed on YugabyteDB (replay of 2026-11-03, run 2026-11-27: "a newest read
+        #: of 'latest_results_candidates_by_id' orders by its key ... not (...)", retried every second)
+        self._newest_order = list(key) if newest_order is None else [*newest_order]
         self._order = ", ".join(quote(column) for column in key)
         self._page_size = page_size
         self._newest = newest
@@ -1563,7 +1579,7 @@ class _KeysetStatement:
             limit=str(limit),
             counted=True,
             flagged=True,
-            order=self._key,
+            order=self._newest_order,
         )
         kept = " AND ".join([quote_identifier(NEWEST_LIVE), *outside])
         return (
