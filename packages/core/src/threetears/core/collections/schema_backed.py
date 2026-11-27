@@ -4993,7 +4993,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             )
         else:
-            await registry.drop_partitions(self.table_name, reach.prefixes, reason=reason)
+            # no generation named here (a transaction's commit, whose reply names none): only this process's own rows
+            # under the prefixes leave its L1. Its copy is never told the prefixes: a copy of a table that opts in
+            # refuses a partition naming no file as an older writer's and waits for the next full, an ERROR each
+            # (replay of 2026-11-03, run 2026-11-27: every LSF static table's replace of its national part). The commit's
+            # record names this file, and the copy applies it from the change log as every other pod's copy does
+            registry.drop_local_scans(self.table_name)
+            await self.drop_cached_prefixes(reach.prefixes)
         log.info(
             "table changed by key prefixes with its delta file; generation advanced, the file applied here",
             extra={

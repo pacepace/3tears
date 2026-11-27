@@ -1429,6 +1429,36 @@ async def test_a_pods_own_load_reaches_its_own_copy_from_the_file_its_broker_nam
     assert l3.statements == 0
 
 
+async def test_a_pods_own_prefix_delete_in_a_transaction_reaches_its_own_copy_from_the_file(_volume: Path) -> None:
+    """Flips if a writing pod's own copy is told the key prefixes its own transaction deleted with no file: a
+    collection that advances no generation of its own (a pod's table built without L2, its broker advancing it) finds
+    no generation for a transaction's commit and dropped the prefixes here, and the pod's copy of a table that opts in
+    refused them as an older writer's and waited for the next full (replay of 2026-11-03, run 2026-11-27: every LSF
+    static table's replace of its national part, an ERROR each). The record names the file; the copy applies it."""
+    registry = CollectionRegistry()
+    world = _world(registry=registry)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    results = _Results(registry, DefaultCoreConfig(), NO_L2)
+    store = _BrokerStore(l3, _volume, log)
+    results.l3_pool = store
+    refused = _refused_prefixes()
+
+    async with store.acquire() as conn, CallerTransaction(conn) as transaction:
+        await results.delete_prefixes([{"state": "IL"}], conn=conn)
+    # the broker's commit, as the hub's: the table advanced, its record naming the transaction's file and prefixes,
+    # and no generation named in a transaction's reply
+    (name,) = transaction.delta_files.values()
+    await log.advance_with_change(_TABLE, None, prefixes=[{"state": "IL"}], delta_file=name)
+    lock.commit("state:IL")
+    assert await follower.catch_up()
+
+    assert _refused_prefixes() == refused, "the pod's own copy refused its own transaction's prefixes"
+    assert [row for row in _copy(backend) if row[0] == "IL"] == []
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
 async def test_a_load_that_replaces_a_prefix_clears_the_copys_rows_under_it_with_no_l3_statement(
     _volume: Path,
 ) -> None:
