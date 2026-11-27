@@ -1141,14 +1141,14 @@ def _reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
 
 
 def _live(table: VersionedTable, row: str, read_as: str) -> str:
-    """the condition a kept newest version passes: not a gone marker, no newer run marker joined, and no newer reset
-    marker of the table (:func:`_reset_cut`)."""
+    """the condition a kept newest version passes: not a gone marker and no newer run marker joined. The table's reset
+    floor (:func:`_reset_cut`) is judged inside, before each key's newest version is chosen (:func:`newest_relation`,
+    :func:`newest_lateral`): a version it hides never reaches here, and judged once a statement the marker is read once.
+    """
+    del read_as  # the reset floor's: judged inside the chosen relation
     conditions = [f"NOT {row}.{quote_identifier(table.gone)}"]
     if table.markers is not None:
         conditions.append("gone_run.table_name IS NULL")
-    cut = _reset_cut(table, row, read_as)
-    if cut is not None:
-        conditions.append(cut)
     return " AND ".join(conditions)
 
 
@@ -1230,7 +1230,14 @@ def newest_relation(
         if counted
         else ""
     )
-    where = f" WHERE {' AND '.join(within)}" if within else ""
+    # the reset floor judged inside as well as after: a version older than the table's newest reset marker is hidden
+    # whatever its key's newer ones, so leaving it out of DISTINCT ON changes no answer (a key whose newest version is
+    # older reads as hidden either way; one with a newer version keeps that one). WHY: judged only after, every version
+    # from before a reset was read and sorted to be dropped, so a rebuild of a reset table read the whole hidden table
+    # page by page (replay of 2026-11-03, run 2026-11-27: latest_results_candidates_by_id, pages of 4.5 s on YugabyteDB)
+    floor = _reset_cut(table, alias, read_as)
+    inside = [*within, floor] if floor is not None else list(within)
+    where = f" WHERE {' AND '.join(inside)}" if inside else ""
     cut = f" LIMIT {limit}" if limit is not None else ""
     chosen = (
         f"(SELECT DISTINCT ON ({distinct}) {alias}.*{versions} FROM {quoted_table(read_as)} AS {alias}{where} "
@@ -1280,7 +1287,9 @@ def newest_lateral(
     if not named or table.key[: len(named)] != named:
         raise ValueError(f"a batch of {table.name!r} names a leading part of its key {table.key}, not {named}")
     conditions = [f"{alias}.{quote_identifier(column)} = {source}" for column, source in joined]
-    where = " AND ".join([*conditions, *within])
+    # the reset floor inside the seek too, as newest_relation judges it (the same answer, no hidden version read)
+    floor = _reset_cut(table, alias, read_as)
+    where = " AND ".join([*conditions, *within, *([floor] if floor is not None else [])])
     epoch = f"{alias}.{quote_identifier(table.epoch)}"
     rest = ", ".join(f"{alias}.{quote_identifier(column)}" for column in table.key[len(named) :])
     head = f"SELECT DISTINCT ON ({rest}) {alias}.*" if rest else f"SELECT {alias}.*"

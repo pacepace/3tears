@@ -358,3 +358,17 @@ class TestTheCutIsOneKeyedRead:
         assert "reset_mark.scope = chr(30)" in probe
         assert "reset_mark.prefix = ''" in probe
         assert "ORDER BY reset_mark.epoch DESC LIMIT 1)" in probe
+
+    async def test_the_reset_floor_is_judged_before_each_keys_newest_is_chosen(
+        self, db: duckdb.DuckDBPyConnection
+    ) -> None:
+        """Flips if the reset floor is judged only after each key's newest version is chosen: every version from before
+        the reset is then read and sorted to be dropped, and a rebuild of a reset table read the whole hidden table,
+        page by page (replay of 2026-11-03, run 2026-11-27: pages of 4.5 s on YugabyteDB). The answer is the same."""
+        reader = _L3(db)
+        rows = await read_by(reader, _TABLE, by={"race": "r1"}, columns=["id", "v"])
+        assert {int(row["id"]): int(row["v"]) for row in rows} == {1: 2}
+        sql = reader.statements[-1]
+        start = sql.index("SELECT DISTINCT ON")
+        chosen = sql[start : sql.index(") AS n", start)]
+        assert '"epoch" >= coalesce((SELECT reset_mark.epoch' in chosen, chosen
