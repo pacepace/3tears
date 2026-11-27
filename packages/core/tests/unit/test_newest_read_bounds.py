@@ -145,6 +145,18 @@ class _Broker:
         ]
 
 
+class _CountingBroker(_Broker):
+    """a broker answering a grouped count with count rows (``relation``, ``counted``, ``held``), as the database would;
+    every other request as :class:`_Broker` does."""
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta | None = None) -> bytes:
+        answer = await super().request_raw(subject=subject, payload=payload, timeout=timeout)
+        if "count(*) AS held" in str(json.loads(payload).get("query", "")):
+            row = {"relation": 0, "counted": "CA", "held": 5}
+            return json.dumps({"success": True, "rows": [row]}).encode()
+        return answer
+
+
 def _keys() -> KeyBatch:
     return KeyBatch(("state", "id"), [["CA"], [1]], ("text", "integer"))
 
@@ -207,6 +219,19 @@ class TestOnTheRail:
         )
         assert broker.reads()
         assert all(body[READ_SETTINGS_FIELD] == _FILL[READ_SETTINGS_FIELD] for body in broker.reads())
+
+    @pytest.mark.parametrize("yugabyte", [True, False])
+    async def test_a_grouped_count_names_a_batchs_bounds(self, yugabyte: bool) -> None:
+        """Flips if a grouped count of a versioned table (it reads every row of its range, no LIMIT) reaches the broker
+        with a fill's bounds on YugabyteDB, leaving the fetch limit at its default: YugabyteDB 2026.1.0.0-b118 crashed a
+        backend on such a count past some 6,000 rows there (replay of 2026-11-03, run 2026-11-27), and not with the
+        limit set. On PostgreSQL it names no fetch limit."""
+        broker = _CountingBroker(yugabyte=yugabyte)
+        await counts_by(SqlL3Backend(broker.proxy()), _TABLE, column="state", values=AnyOf(["CA", "NV"], "text"))
+        bodies = [body for body in broker.reads() if f'"{_TABLE}"' in str(body.get("query", ""))]
+        assert bodies, broker.sent
+        expected = _BATCH if yugabyte else _FILL
+        assert all({READ_SETTINGS_FIELD: body.get(READ_SETTINGS_FIELD)} == expected for body in bodies), bodies
 
     async def test_a_read_of_a_plain_table_names_none(self) -> None:
         """Flips if a read of a table that keeps one row a key carries settings (every request but a newest read's

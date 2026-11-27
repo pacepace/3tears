@@ -87,6 +87,7 @@ __all__ = [
     "newest_read",
     "newest_sent",
     "bounded_sent",
+    "whole_counted_sent",
     "versions_read",
     "refuse_versioned",
     "refuse_append_only",
@@ -544,6 +545,32 @@ def bounded_sent(conn: Any, *tables: Any) -> Any:
         newest = newest_of(conn, table)
         if newest is not None:
             return newest_sent(conn, newest, False, batch=False)
+    return sent_by(conn)
+
+
+async def whole_counted_sent(conn: Any, *tables: Any) -> Any:
+    """what a grouped count that reads every row of its range (no ``LIMIT``) sends its statement through: a keyed
+    batch's newest bounds when any of ``tables`` is a versioned L3 table (``work_mem``, and on YugabyteDB
+    ``yb_fetch_row_limit``), :func:`sent_by` otherwise.
+
+    WHY not :func:`bounded_sent`'s fill bounds: those leave YugabyteDB's fetch limit at its default because a page that
+    stops at its ``LIMIT`` would over-read up to a request's rows past its last key. A grouped count stops at no limit,
+    so it reads every row either way, in fewer storage requests. And at the default fetch limit, YugabyteDB
+    2026.1.0.0-b118 crashed a backend (signal 11, ``slot_getsomeattrs_int``) on the grouped count of a versioned
+    table's newest relation beside its run markers once the count read some 6,000 rows (replay of 2026-11-03, run
+    2026-11-27: ``lsf_projections``, every LSF pull); with the limit set it read 10,548 rows of it without one.
+
+    :param conn: the connection or reader the count was handed
+    :ptype conn: Any
+    :param tables: the relations the count names
+    :ptype tables: Any
+    :return: what to send the statement through
+    :rtype: Any
+    """
+    for table in tables:
+        newest = newest_of(conn, table)
+        if newest is not None:
+            return newest_sent(conn, newest, await reads_yugabyte(conn), batch=True)
     return sent_by(conn)
 
 

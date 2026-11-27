@@ -35,6 +35,7 @@ from threetears.core.keyed._filters import (
     Fragment,
     Selected,
     bounded_sent,
+    whole_counted_sent,
     by_conditions,
     live_only,
     live_read,
@@ -780,7 +781,9 @@ async def counts_by_relations(
             f"WHERE {clauses[label]} GROUP BY {quoted}"
             for index, label in enumerate(labels)
         ]
-        for row in await bounded_sent(conn, *tables.values()).fetch(hint + " UNION ALL ".join(parts), *params):
+        for row in await (await whole_counted_sent(conn, *tables.values())).fetch(
+            hint + " UNION ALL ".join(parts), *params
+        ):
             counted[labels[int(row["relation"])]][row["counted"]] = int(row["held"])
     return counted
 
@@ -885,7 +888,7 @@ async def _counts_seeking(
             f"WHERE {clauses[label]}) AS c WHERE c.held > 0"
             for index, label in enumerate(labels)
         ]
-        for row in await bounded_sent(conn, *tables.values()).fetch(" UNION ALL ".join(parts), *params):
+        for row in await (await whole_counted_sent(conn, *tables.values())).fetch(" UNION ALL ".join(parts), *params):
             counted[labels[int(row["relation"])]][row["counted"]] = int(row["held"])
 
 
