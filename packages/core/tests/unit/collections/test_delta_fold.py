@@ -1100,6 +1100,45 @@ async def test_the_writer_reads_l3_whole_only_for_a_table_owed_a_rebuild(
     await folds.close()
 
 
+async def test_a_table_this_writer_reset_is_published_empty_at_its_reset_and_never_read(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a table the writer reset itself (start_fresh with its reset's generation) is read from L3 to rebuild
+    its full: a reset leaves every older version in L3, hidden by its marker, and the read went through every one of
+    them (replay of 2026-11-03, run 2026-11-27: no full of 14 reset tables in 20 minutes). Its full is published empty
+    at the reset; a commit after the reset is folded over it, never covered by it; rows before it are gone."""
+    l3, generations = _l3(), _Generations({"votes": "inc:7", "runs": "inc:1"})
+    folds = _folds(tmp_path, workers)
+    await folds.start(l3, generations, changes=_Log(), version=5)
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    await writer.commit(_runs("TX", "pres", range(9, 10)))
+    await writer.commit(_runs("GA", "sen", range(5, 6)))
+    read_before = l3.statements["runs"]
+    assert _held(tmp_path, "runs"), "nothing to reset"
+    # the reset commits at inc:3 (no delta file names it); this writer tells the fold its own generation
+    writer.save(())
+    folds.start_fresh("runs", why="reset", at="inc:3")
+    await folds.wait()
+    assert l3.statements["runs"] == read_before, "a table this writer reset was read from L3"
+    assert _held(tmp_path, "runs") == []
+    # a commit after the reset lands over the empty full
+    after = _runs("OH", "gov", range(1, 2))
+    await writer.commit(after)
+    assert _held(tmp_path, "runs") == _sorted(after)
+    assert l3.statements["runs"] == read_before
+    await folds.close()
+
+
+def test_an_empty_start_is_a_reset_s_alone_at_a_generation_token(tmp_path: Path, workers: ProcessWorkers) -> None:
+    """Flips if start_fresh takes an empty start for a schema change (a migration rewrote the table: it is read) or
+    at a value that is no generation token."""
+    folds = _folds(tmp_path, workers)
+    with pytest.raises(ValueError, match="own reset"):
+        folds.start_fresh("runs", why="schema_change", at="inc:3")
+    with pytest.raises(ValueError, match="own reset"):
+        folds.start_fresh("runs", why="reset", at="not-a-token")
+
+
 async def test_a_stale_writer_s_rebuild_changes_nothing_readers_see(tmp_path: Path, workers: ProcessWorkers) -> None:
     """Flips if the term fence goes (decision 15): a writer whose lease a later writer took during its read
     publishing its rebuild, deleting any file of the later writer's full, or leaving its own parts or rows behind; or a

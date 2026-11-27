@@ -473,10 +473,15 @@ class _Started:
 
 @dataclass(frozen=True, slots=True)
 class _Fresh:
-    """a table reset or recreated by a migration (:meth:`DeltaFolds.start_fresh`)."""
+    """a table reset or recreated by a migration (:meth:`DeltaFolds.start_fresh`).
+
+    :ivar at: for a reset this writer committed, the reset's own generation: the table holds nothing older, so its full
+        is published empty at it, L3 never read (:meth:`DeltaFolds._fresh_fulls`); None to rebuild it from L3
+    """
 
     table: str
     why: _FreshWhy
+    at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -609,6 +614,21 @@ def instant_key_columns(key: Sequence[str], kinds: Sequence[tuple[str, str]]) ->
     return frozenset(name for name, kind in kinds if name in key and kind == DATETIMETZ_TYPE)
 
 
+def _at_or_before(token: str, at: str) -> bool:
+    """whether a commit at ``token`` is at or before the reset at ``at``: an older incarnation's, or one of the same
+    incarnation counted no later. A token that does not parse is judged before (the reset covers it)."""
+    mine, reset = split_generation_token(token), split_generation_token(at)
+    if mine is None or reset is None or mine[0] != reset[0]:
+        return True
+    return mine[1] <= reset[1]
+
+
+async def _no_pages() -> AsyncIterator[Any]:
+    """no page: the rows of a table published empty."""
+    return
+    yield  # pragma: no cover - makes this an async generator of no pages
+
+
 class DeltaFolds:
     """the writing load's fold of the tables that opt in to delta files: call :meth:`committed` after each commit.
 
@@ -693,6 +713,11 @@ class DeltaFolds:
         self._reader: _Reader | None = None
         #: tables reset or recreated (:meth:`start_fresh`), by why: rebuilt before any round folds them
         self._fresh: Mapping[str, _FreshWhy] = MappingProxyType({})
+        #: each table owed fresh by this writer's own reset, at the reset's generation: its full is published empty at
+        #: it, L3 never read (:meth:`_fresh_fulls`). WHY: a reset leaves every older version in L3, hidden by its
+        #: marker; reading the table to rebuild it read every hidden version (replay of 2026-11-03, run 2026-11-27: no
+        #: full of 14 reset tables in 20 minutes, pages of 4.5 s on YugabyteDB) to answer the empty table it is
+        self._empty_at: Mapping[str, str] = MappingProxyType({})
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
         self._recover: Mapping[str, _RecoveryWhy] = MappingProxyType({})
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
@@ -1111,7 +1136,7 @@ class DeltaFolds:
                 },
             )
 
-    def start_fresh(self, table: str, *, why: _FreshWhy) -> None:
+    def start_fresh(self, table: str, *, why: _FreshWhy, at: str | None = None) -> None:
         """start ``table`` fresh: it was reset (``SchemaBackedCollection.reset``) or dropped and recreated by a
         migration, so its delta files and parts no longer hold it. Rebuilt from L3 under the writer's term before any
         round folds it again, its old files dropped (decision 12). Call it once the reset or the migration has
@@ -1130,7 +1155,9 @@ class DeltaFolds:
             raise KeyError(table)
         if why not in ("reset", "schema_change"):
             raise ValueError(f"a table starts fresh after a reset or a schema change, not {why!r}")
-        self._post(_Fresh(table=table, why=why))
+        if at is not None and (why != "reset" or split_generation_token(at) is None):
+            raise ValueError(f"a table starts fresh empty at its own reset's generation token, not {why!r} at {at!r}")
+        self._post(_Fresh(table=table, why=why, at=at))
 
     def _owe_fresh(self, table: str, why: _FreshWhy, *, detail: str = "") -> None:
         """mark ``table`` owed a rebuild from L3 before any round folds it again, its old files dropped.
@@ -1374,6 +1401,13 @@ class DeltaFolds:
                 # an ask of the table: a rebuild that read its generation before it is owed again (:meth:`_fresh_fulls`)
                 self._asked = with_entry(self._asked, command.table, self._asked.get(command.table, 0) + 1)
                 self._owe_fresh(command.table, command.why)
+                # a reset this writer committed, its generation known: published empty at it, never read from L3; any
+                # other ask of the table (a migration, a reset read from another writer's record) reads it from L3
+                self._empty_at = (
+                    with_entry(self._empty_at, command.table, command.at)
+                    if command.at is not None
+                    else without_entry(self._empty_at, command.table)
+                )
             elif isinstance(command, _Recheck):
                 # _fresh_fulls reads the manifest and rebuilds each table it lacks: no table named, none to forget
                 self._recheck = True
@@ -1741,9 +1775,28 @@ class DeltaFolds:
         try:
             #: each table read, with its generation: every generation read before any table's rows
             reads: list[tuple[str, str, FoldedTable, str]] = []
+            #: each table this writer reset itself, published empty at its reset's generation, never read from L3
+            empties: list[tuple[str, tuple[str, ...], str, int]] = []
             for name, why in sorted(owed.items()):
                 # what was posted before the generation is read is judged covered by it; what comes after, not
                 self._drain()
+                at = self._empty_at.get(name) if why == "reset" else None
+                if at is not None:
+                    # the table holds nothing older than its reset: a file of no rows at the reset's generation, and
+                    # only the files at or before it covered (a commit after the reset stays open, folded over it)
+                    known[name] = frozenset(
+                        file
+                        for table_name, file, token in self._queued
+                        if table_name == name and _at_or_before(token, at)
+                    ) | {share[2] for share in self._pending if share[0] == name and _at_or_before(share[3], at)}
+                    asked[name] = self._asked.get(name, 0)
+                    file, rows = await self._written_beside(self.tables[name], _no_pages())
+                    empties.append((name, (file,), at, rows))
+                    log.info(
+                        "a table this writer reset is published empty at its reset, never read from L3",
+                        extra={"extra_data": {"table": name, "at": at}},
+                    )
+                    continue
                 known[name] = frozenset(file for table_name, file, _ in self._queued if table_name == name) | {
                     share[2] for share in self._pending if share[0] == name
                 }
@@ -1764,6 +1817,7 @@ class DeltaFolds:
                 reads.append((name, why, self.tables[name], token))
             if reads:
                 staged = await self._read_tables(reader, tuple(reads))
+            staged = (*empties, *staged)
             if not staged:
                 self._rebuilding = None
                 return
@@ -1812,6 +1866,7 @@ class DeltaFolds:
                 # nothing asked of the table since its generation was read: the rows hold every change asked of it, its
                 # leftover and lost files' too, so neither a rebuild nor a recovery is owed after it
                 self._fresh = without_entry(self._fresh, name)
+                self._empty_at = without_entry(self._empty_at, name)
                 self._recover = without_entry(self._recover, name)
                 self._lost = without_entry(self._lost, name)
             else:
