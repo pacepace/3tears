@@ -176,6 +176,13 @@ class TestRuns:
         named = [tier_part("VA", 0, 11, 11), tier_part("VA", 1, 1, 10), tier_part("VA", 0, 12, 12)]
         assert sorted(named) == [tier_part("VA", 1, 1, 10), tier_part("VA", 0, 11, 11), tier_part("VA", 0, 12, 12)]
 
+    def test_a_tier_of_runs_past_twelve_digits_reads_back(self) -> None:
+        """Flips if a tier named for a real LSF run id (14 digits) is not read back as a tier: every whole change of a
+        per-run table then failed its apply, "a merge takes tiers alone" (replay of 2026-11-03, run 2026-11-27)."""
+        run = 17937446339260
+        assert tier_of(tier_part("AL", 0, run, run)) == ("AL", 0, run, run)
+        assert tier_of(tier_part("AL", 2, run, run + 5)) == ("AL", 2, run, run + 5)
+
 
 class TestArrowEndToEnd:
     """Arrow's buffers live in its own memory pool, which ``tracemalloc`` does not see; every Python object does (and

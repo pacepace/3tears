@@ -137,7 +137,10 @@ _PACK_MARK: Final = "k."
 #: store's ``merge_parts`` requires both). Moved from reports (``aibots_reports.pod.follower_parts``)
 _TIER_MARK: Final = "-r"
 
-_TIER: Final = re.compile(r"^(?P<scope>.+)-r(?P<first>\d{12})-(?P<last>\d{12})-(?P<level>\d+)$")
+#: a tier's name as :func:`tier_part` writes it: each run zero-padded to 12 digits AT LEAST. WHY "12 or more": a real
+#: LSF run id has 14 digits (17937446339260), and a pattern of exactly 12 read no such name as a tier, so every whole
+#: change of a per-run table failed its apply ("a merge takes tiers alone", replay of 2026-11-03, run 2026-11-27)
+_TIER: Final = re.compile(r"^(?P<scope>.+)-r(?P<first>\d{12,})-(?P<last>\d{12,})-(?P<level>\d+)$")
 
 #: a table already split stays split until it holds under the floor divided by this: a table near the floor (a
 #: retention letting runs go, the next run adding them) would otherwise flip shape, and each flip rewrites it whole
