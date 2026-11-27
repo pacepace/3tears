@@ -596,7 +596,11 @@ async def _live_scopes(
             f"(SELECT s.{quoted} FROM ({relation}) AS s WHERE s.{quoted} = ${index + 1} LIMIT 1)"
             for index in range(len(page))
         ]
-        live.update(await reads.values(" UNION ALL ".join(branches), page, scope_column))
+        # one SELECT over the branches: a page of one state is a bare parenthesised SELECT otherwise, a Subquery root
+        # the hub's broker admits no statement as (replay of 2026-11-03, run 2026-11-27: every rebuild of a full split
+        # by states failed, "unsupported statement kind: Subquery")
+        statement = f"SELECT u.{quoted} FROM ({' UNION ALL '.join(branches)}) AS u"
+        live.update(await reads.values(statement, page, scope_column))
     return [value for value in values if value in live]
 
 

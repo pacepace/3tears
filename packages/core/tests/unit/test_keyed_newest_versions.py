@@ -262,6 +262,22 @@ class TestPages:
         states = await keyset_scope_values(_L3(db), _TABLE, scope_column="state", scope_type=pa.string(), page_size=2)
         assert sorted(states) == ["CA", "NV"]
 
+    @pytest.mark.parametrize(("after", "expected"), [("NV", ["NV"]), (None, ["CA", "NV"])])
+    async def test_keyset_scope_values_sends_every_probe_as_one_select(
+        self, db: duckdb.DuckDBPyConnection, after: str | None, expected: list[str]
+    ) -> None:
+        """Flips if a page of states' live probe is sent as anything but one SELECT: a page of one state was a bare
+        parenthesised SELECT, a Subquery root the hub's broker admits no statement as, and every rebuild of a full
+        split by states failed (replay of 2026-11-03, run 2026-11-27)."""
+        reader = _L3(db)
+        states = await keyset_scope_values(
+            reader, _TABLE, scope_column="state", scope_type=pa.string(), page_size=2, after=after
+        )
+        assert sorted(states) == expected
+        probes = [sql for sql in reader.statements if "UNION ALL" in sql or " LIMIT 1)" in sql]
+        assert probes, reader.statements
+        assert all(sql.lstrip().upper().startswith("SELECT ") for sql in probes), probes
+
     async def test_keyset_scope_pages_reads_the_states_newest_versions(self, db: duckdb.DuckDBPyConnection) -> None:
         """Flips if a state's pages answer an older version, a gone key or a key under a newer run marker."""
         types = {"state": pa.string(), "id": pa.int32(), "v": pa.int32()}
