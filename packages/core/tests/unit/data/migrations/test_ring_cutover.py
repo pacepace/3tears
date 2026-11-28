@@ -80,20 +80,27 @@ class _Conn:
                 self.lock.holder = None
             return [{"released": True}]
         if "pg_trigger" in query:
-            (names,) = args
+            names, schemas = args
             ring = {n for n, _, _ in self.functions}
             return [
                 {"schema": s, "table_name": t, "trigger_name": g}
                 for s, t, g, f in sorted(self.triggers)
-                if g in names or f.startswith(("threetears_note_", "threetears_change_note")) or f in ring
+                if s in schemas
+                and (g in names or f.startswith(("threetears_note_", "threetears_change_note")) or f in ring)
             ]
         if "pg_proc" in query:
+            (schemas,) = args
             return [
-                {"schema": s, "name": n, "args": a} for n, a, s in sorted(self.functions, key=lambda f: (f[2], f[0]))
+                {"schema": s, "name": n, "args": a}
+                for n, a, s in sorted(self.functions, key=lambda f: (f[2], f[0]))
+                if s in schemas
             ]
-        if "ANY($1::text[])" in query:
-            (names,) = args
-            return [{"schema": s, "table_name": t} for s, t in sorted(self.tables) if t in names]
+        if "pg_class" in query:
+            names, schemas = args
+            return [{"schema": s, "table_name": t} for s, t in sorted(self.tables) if t in names and s in schemas]
+        if "pg_namespace" in query:
+            held = {s for s, *_ in self.triggers} | {f[2] for f in self.functions} | {s for s, _ in self.tables}
+            return [{"schema": s} for s in sorted(held)]
         raise AssertionError(f"unexpected read: {query}")
 
     async def execute(self, query: str, *args: Any) -> str:

@@ -80,6 +80,14 @@ _SKIPPED_SCHEMAS: Final = (
     r"AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp\_%'"
 )
 
+#: every schema of the database a lookup reads, named once: the drops' catalog reads bind this list
+#: (``n.nspname = ANY(...)``), so each says the schemas it looks in. All of them, on purpose: the step runs once per
+#: database (the boot migration), and a table's triggers live in its own schema while its note function lives in the
+#: ring's (``_TRIGGERS_SQL``'s why), so a lookup held to one schema would leave the others' triggers in place
+_SCHEMAS_SQL: Final = f"""
+SELECT n.nspname::text AS schema FROM pg_namespace n WHERE {_SKIPPED_SCHEMAS} ORDER BY 1
+"""
+
 #: a note function's name: a table's own (``threetears_note_`` and a digest of its schema and table) or the ring's
 #: (``threetears_change_note_put``, ``_whole``, ``_buffer_open``, ``_flush``)
 _RING_FUNCTION_NAME: Final = (
@@ -100,7 +108,7 @@ FROM pg_trigger g
 JOIN pg_class c ON c.oid = g.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_proc p ON p.oid = g.tgfoid
-WHERE NOT g.tgisinternal AND {_SKIPPED_SCHEMAS}
+WHERE NOT g.tgisinternal AND n.nspname = ANY($2::text[])
   AND (g.tgname::text = ANY($1::text[]) OR {_RING_FUNCTION_NAME})
 ORDER BY 1, 2, 3
 """
@@ -109,15 +117,15 @@ ORDER BY 1, 2, 3
 _FUNCTIONS_SQL: Final = f"""
 SELECT n.nspname::text AS schema, p.proname::text AS name, pg_get_function_identity_arguments(p.oid) AS args
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE {_SKIPPED_SCHEMAS} AND {_RING_FUNCTION_NAME}
+WHERE n.nspname = ANY($1::text[]) AND {_RING_FUNCTION_NAME}
 ORDER BY 1, 2, 3
 """
 
-#: the ring's tables present in the database, in every schema
-_TABLES_SQL: Final = f"""
+#: the ring's tables present in the database, in every schema it reads
+_TABLES_SQL: Final = """
 SELECT n.nspname::text AS schema, c.relname::text AS table_name
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE {_SKIPPED_SCHEMAS} AND c.relkind = 'r' AND c.relname::text = ANY($1::text[])
+WHERE n.nspname = ANY($2::text[]) AND c.relkind = 'r' AND c.relname::text = ANY($1::text[])
 ORDER BY 1, 2
 """
 
@@ -178,7 +186,8 @@ async def drop_ring_on(session: MigrationSession, *, policy: DdlLockPolicy | Non
 
 async def _drop_under_lock(session: MigrationSession) -> RingDropped:
     """the three drops, each across the whole database, on a session holding the DDL lock: every ring trigger in
-    every schema, then every note function, then the ring's tables.
+    every schema, then every note function, then the ring's tables. The schemas are read once and every lookup binds
+    them (:data:`_SCHEMAS_SQL`).
 
     Each statement commits on its own (the migration run holds no transaction around a body, on either engine; on
     YugabyteDB DDL is a statement each anyway), so a run that fails part way leaves what it dropped dropped. Every list
@@ -192,7 +201,8 @@ async def _drop_under_lock(session: MigrationSession) -> RingDropped:
     triggers: list[str] = []
     functions: list[str] = []
     tables: list[str] = []
-    for row in await session.query(_TRIGGERS_SQL, list(_TRIGGER_NAMES)):
+    schemas = [str(row["schema"]) for row in await session.query(_SCHEMAS_SQL)]
+    for row in await session.query(_TRIGGERS_SQL, list(_TRIGGER_NAMES), schemas):
         schema, table, trigger = str(row["schema"]), str(row["table_name"]), str(row["trigger_name"])
         await session.execute(
             f"DROP TRIGGER IF EXISTS {quote_identifier(trigger)} ON {quote_identifier(schema)}.{quote_identifier(table)}"
@@ -200,12 +210,13 @@ async def _drop_under_lock(session: MigrationSession) -> RingDropped:
         triggers.append(f"{schema}.{table}: {trigger}")
     # every trigger calling a note function is gone, in every schema: a function goes without CASCADE, so anything
     # else depending on one refuses the drop loudly rather than going with it
-    for row in await session.query(_FUNCTIONS_SQL):
+    for row in await session.query(_FUNCTIONS_SQL, schemas):
         schema, name, args = str(row["schema"]), str(row["name"]), str(row["args"])
         await session.execute(f"DROP FUNCTION IF EXISTS {quote_identifier(schema)}.{quote_identifier(name)}({args})")
         functions.append(f"{schema}.{name}({args})")
     present = [
-        (str(row["schema"]), str(row["table_name"])) for row in await session.query(_TABLES_SQL, list(RING_TABLES))
+        (str(row["schema"]), str(row["table_name"]))
+        for row in await session.query(_TABLES_SQL, list(RING_TABLES), schemas)
     ]
     if present:
         listed = ", ".join(f"{quote_identifier(schema)}.{quote_identifier(table)}" for schema, table in present)
