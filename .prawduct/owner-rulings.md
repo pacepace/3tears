@@ -178,3 +178,10 @@ splits coordinated values and (B) a support must cover every value the claim sta
 B, folded into the conflict chunk's verifier identity move; A only if compounds still slip), the owner said: "Yes
 approved on prawduct and B". Filed as brookstalley/prawduct#1266. B lands in chunk 02 of
 evals-main/.prawduct/artifacts/build-plan-evals-conflict-1338.md; design note design-claims-compound.md.
+
+**2026-11-28.** Asked (1) to approve building discodon-search-extract.3 (evals/main 96bb4db5b merged into
+integrate/discodon-search-extract, pool-gated) and Discodon pinning it, (2) to approve the paid pass at the new pin
+(about $0.70, plant_lie and hedge_lie under option B), (3) to run or waive Discodon's Stage 5 paid writer check (up to
+$3), (4) to fast-forward evals/trust-numbers (#1163) to evals/main once .3 is gated, and (5) to dismiss the
+branch-landing and git-tidy advisories, the owner said: "yes all approved". The writer check runs; the order is .3,
+pin, paid pass, the owner's human review.
