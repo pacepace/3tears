@@ -163,6 +163,7 @@ from threetears.core.keyed import (
     Sort,
     WholeReads,
     keyset_rows,
+    prefix_conditions,
     read_keyed,
     read_row,
     read_value,
@@ -1109,7 +1110,7 @@ class ScopeEpochs:
 
     async def _pending_rows(self, conn: Any, columns: tuple[str, ...], *, lane: str | None) -> list[dict[str, Any]]:
         """the pending rows a write of ``lane`` reads, a keyset page at a time through their partial index: every
-        pending row for the default lane, a lane's own marks alone (a range of the index's scope order).
+        pending row for the default lane, a lane's own marks alone (a code-point range of their keys).
 
         :param conn: the caller's connection
         :ptype conn: Any
@@ -1130,8 +1131,12 @@ class ScopeEpochs:
                 page=DEFAULT_PAGE_SIZE,
                 where=[Fragment('t."pending" IS NOT NULL')],
             )
-        prefix = _lane_mark(lane, "")
-        # the marks' range: every key led by "*lane:<name>|", the separator's successor bounding it
+        # the marks' range: every key led by "*lane:<name>|", in code-point order (prefix_conditions: COLLATE "C").
+        # WHY not bare bounds (2026-11-28): in a linguistic collation (PostgreSQL's default en_US.utf8)
+        # '*lane:ap|state:TX' < '*lane:ap}' is false, so a commit found none of its lane's marks and moved nothing
+        # (the YugabyteDB test database orders scopes in code points, where the bare range held). Where the column's
+        # collation is not C the range is a filter over the pending partial index's rows, never the table's
+        marks, bounds = prefix_conditions({"scope": _lane_mark(lane, "")}, alias="t")
         return await keyset_rows(
             conn,
             self.table_name,
@@ -1141,7 +1146,7 @@ class ScopeEpochs:
             page=DEFAULT_PAGE_SIZE,
             where=[
                 Fragment('t."pending" IS NOT NULL'),
-                Fragment('t."scope" >= $1 AND t."scope" < $2', (prefix, prefix[:-1] + chr(ord(_MARK) + 1))),
+                Fragment(" AND ".join(marks), tuple(bounds)),
             ],
         )
 
