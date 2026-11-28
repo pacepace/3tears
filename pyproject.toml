@@ -786,6 +786,7 @@ module = [
     "packages.datasources.tests.unit.test_partitioned_export",
     "packages.datasources.tests.unit.test_query_arrow",
     "packages.datasources.tests.unit.test_query_client",
+    "packages.datasources.tests.unit.test_read_all_sets_and_counts",
     "packages.datasources.tests.unit.test_reply_arrow",
     "packages.epoch.tests.integration.test_change_notes_live",
     # geo: a tile build's rows, its feature cache's chunks and its bounds are Arrow tables

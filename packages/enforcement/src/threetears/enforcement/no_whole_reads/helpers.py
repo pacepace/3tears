@@ -123,6 +123,8 @@ KEYED_HELPER_CALLS: Final[frozenset[str]] = frozenset(
         # :func:`threetears.datasources.query_client.read_counted`: the part of a warehouse relation its filters name,
         # paged by its key (reports #61 R4: judged by those filters against the relation's declared keys)
         "read_counted",
+        # its rows one Arrow table, the same read judged the same way
+        "read_counted_arrow",
         # :func:`threetears.core.keyed.read_live_rows`: a stamped table's live rows, whole, its gone filter in the
         # database; its body judged at its callers, each an unnarrowed pager (walker.DEFAULT_PAGER_CALLS) a cold start
         # declares, as read_counted is
@@ -1517,6 +1519,7 @@ _SYNTHESIZERS: Final = {
     "counts_by_relations": _counts_by_relations,
     "aggregate_keyed": _aggregate_keyed,
     "read_counted": _read_counted,
+    "read_counted_arrow": _read_counted,
     "update_before": _update_before,
     "apply_stage": _apply_stage,
     "update_from": _update_from,
@@ -1559,7 +1562,7 @@ _READ_RELATION: Final[Mapping[str, tuple[str, int]]] = {
     ),
     **dict.fromkeys(("read_changed", "group_hashes", "read_past_marks", "read_packed"), ("relation", 1)),
     # keyword-only: no position names it
-    "read_counted": ("relation", -1),
+    **dict.fromkeys(("read_counted", "read_counted_arrow"), ("relation", -1)),
     # the keyed writes, and the pure builders a package that may not depend on core sends on its own connection
     **dict.fromkeys(("delete_keyed", "update_keyed", "mark_gone_keyed"), ("table", 1)),
     **dict.fromkeys(
