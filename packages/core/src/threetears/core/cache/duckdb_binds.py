@@ -35,6 +35,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, Final, TypeVar
 
 from threetears.interfaces.keyed.filters import SQL_TOKEN
+from threetears.observe import slow_path
 
 try:
     import duckdb
@@ -119,7 +120,9 @@ def _typed(values: Sequence[Any]) -> Any:
         try:
             array = pa.array(list(values))
         except pa.ArrowException, OverflowError, TypeError:
-            return None  # NOSILENT: a list Arrow cannot type is bound value by value, as before (slow but exact)
+            # a list Arrow cannot type is bound value by value, as before (slow but exact)
+            slow_path("duckdb_binds.values_by_value", len(values), "arrow could not type the bound list")
+            return None
     kind = array.type
     if pa.types.is_integer(kind):
         bounds = pc.min_max(array)
@@ -330,5 +333,6 @@ def run_joined(conn: Any, query: str, columns: Sequence[Sequence[Any]], answer: 
             return answer(conn.execute(query.replace(KEYS, f"SELECT {', '.join(names)} FROM {_KEYS_RELATION}")))
         finally:
             conn.unregister(_KEYS_RELATION)
+    slow_path("duckdb_binds.keys_unnested", len(columns[0]) if columns else 0, "arrow could not type a key column")
     unnested = ", ".join("unnest(?)" for _ in columns)
     return run_bound(conn, query.replace(KEYS, f"SELECT {unnested}"), [list(column) for column in columns], answer)

@@ -37,6 +37,7 @@ from typing import Any, Final
 
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.loop_turns import LoopTurns as _Turns
+from threetears.observe import slow_path
 
 try:
     import pyarrow as pa
@@ -309,6 +310,7 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
     kinds = _kinds(values, turns)
     if not kinds <= _ARROW_KINDS.keys() or len(kinds) > 1:
         # converted as the JSON request converts them; a UUID, datetime, Decimal or bytes column is then text
+        slow_path("arrow_copy.converted_column", len(values), "a column of mixed kinds or no arrow kind")
         values = _converted(transport_param, values, turns)
         kinds = _kinds(values, turns)
     kind = next(iter(kinds)) if len(kinds) == 1 else str if not kinds else None
@@ -317,8 +319,11 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
         try:
             array = _sliced_array(values, _ARROW_KINDS[kind], turns)
         except OverflowError, UnicodeEncodeError, pa.ArrowException:
-            # NOSILENT: an integer past 64 bits, a string UTF-8 cannot hold: sent as its JSON text instead
+            # an integer past 64 bits, a string UTF-8 cannot hold: sent as its JSON text instead
+            slow_path("arrow_copy.json_column", len(values), "arrow refused the column's values")
             array = None
+    else:
+        slow_path("arrow_copy.json_column", len(values), "no arrow kind for the column after conversion")
     return (array, False) if array is not None else (_json_text(values, turns), True)
 
 

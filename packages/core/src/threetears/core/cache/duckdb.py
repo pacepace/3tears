@@ -50,7 +50,7 @@ from threetears.core.cache.base import (
 )
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.utils.cpu_quota import effective_cpu_count
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 
 __all__ = [
     "STAGE_PREFIX",
@@ -498,7 +498,9 @@ def _canonical_instants(values: Any) -> Any:
     try:
         instants = pc.cast(values, pa.timestamp("us", tz="UTC"))
     except pa.ArrowInvalid, pa.ArrowNotImplementedError:
-        return None  # NOSILENT: the caller stores the column value by value, as a dict row's values are
+        # the caller stores the column value by value, as a dict row's values are
+        slow_path("duckdb.instants_by_value", len(values), "arrow could not cast the instants")
+        return None
     return pc.strftime(instants, format="%Y-%m-%dT%H:%M:%S+00:00")
 
 
@@ -1423,7 +1425,8 @@ class DuckDBBackend:
             try:
                 return pc.cast(values, pa.decimal128(_DUCKDB_MAX_DECIMAL_PRECISION, scale))
             except pa.ArrowInvalid, pa.ArrowNotImplementedError:
-                pass  # NOSILENT: stored value by value below, as serialize_value stores a dict row's
+                # stored value by value below, as serialize_value stores a dict row's
+                slow_path("duckdb.decimals_by_value", len(values), "arrow refused the decimal cast")
         if scale is not None:
             as_is = pa.types.is_decimal(kind) and kind.scale == scale
         elif code.endswith("_DATETIME") and ddl == "VARCHAR":
@@ -1448,8 +1451,11 @@ class DuckDBBackend:
                 or pa.types.is_large_string(kind)
                 or pa.types.is_date(kind)
             )
+        if as_is:
+            return values
         # one column made Python values, only where its Arrow type is not its stored form
-        return values if as_is else pa.array([self.serialize_value(v, code) for v in values.to_pylist()])
+        slow_path("duckdb.column_by_value", len(values), f"{kind} is not the stored form of {code}")
+        return pa.array([self.serialize_value(v, code) for v in values.to_pylist()])
 
     def export_rows(
         self,

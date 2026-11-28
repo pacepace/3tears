@@ -110,7 +110,7 @@ from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import ConcurrentModificationError, GenerationUnavailableError
 from threetears.nats.collection_key_requests import MAX_PURGED_KEYS, CollectionKeysRequestError
 from threetears.nats.errors import KvError
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 from threetears.core.eviction import Declared, Policy
 
 __all__ = [
@@ -417,6 +417,8 @@ def _dumps(value: Any) -> str:
     try:
         text = json.dumps(value, default=_json_default, allow_nan=False)
     except ValueError:
+        # written again with every value walked in Python, each non-finite float as null
+        slow_path("versioned_answers.non_finite_json", 1, "an answer holds a non-finite float")
         text = json.dumps(_finite(value), default=_json_default, allow_nan=False)
     return text
 

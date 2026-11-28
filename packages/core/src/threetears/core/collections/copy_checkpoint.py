@@ -66,7 +66,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 
 from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn
-from threetears.observe import cancel_and_wait, contain, get_logger
+from threetears.observe import cancel_and_wait, contain, get_logger, slow_path
 from threetears.observe.metrics import counter
 
 from threetears.core.declared import whole_read
@@ -811,6 +811,11 @@ class CopyCheckpoints:
                 log=log,
                 what=f"checkpoint {source.seq}'s parts of {table.name} could not be loaded; "
                 "it loads from the previous checkpoint, or is read whole",
+            )
+            slow_path(
+                "copy_checkpoint.stage_failed",
+                sum(rows for _, _, rows in source.tables[table.name].parts),
+                "a checkpoint's parts did not load: the previous checkpoint, or a whole read",
             )
             await asyncio.to_thread(self._backend.drop_stage, stage)
             return False
