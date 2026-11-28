@@ -24,7 +24,7 @@ export function markStopping(state: LineState): LineState;
  */
 export function stopFrame(conversationId: string): {
     type: string;
-    conversation_id: string;
+    payload: string;
 };
 /**
  * The frame that takes a waiting message back before its turn.
@@ -33,8 +33,7 @@ export function stopFrame(conversationId: string): {
  */
 export function takeBackFrame(conversationId: string, messageId: string): {
     type: string;
-    conversation_id: string;
-    message_id: string;
+    payload: string;
 };
 /**
  * The frame that asks what waits now (the answer is a `waiting` snapshot): a page that opens or reconnects.
@@ -42,7 +41,7 @@ export function takeBackFrame(conversationId: string, messageId: string): {
  */
 export function waitingFrame(conversationId: string): {
     type: string;
-    conversation_id: string;
+    payload: string;
 };
 /**
  * A message waiting for the next turn.
@@ -64,7 +63,8 @@ export function waitingFrame(conversationId: string): {
  * A frame the server sends about a line.
  * @typedef {object} LineFrame
  * @property {"turn_line"} type
- * @property {string} kind   queued, taken_back, taken, started, stopped, ended, failed, or waiting (a snapshot)
+ * @property {string} kind   queued, taken_back, taken, started, stopped, ended, failed, waiting (a snapshot), or
+ *   ack (a stop or take-back answered: `op`, `done`)
  * @property {string} conversation_id
  * @property {Waiting[]} [messages]
  * @property {boolean} [busy]   on a snapshot
@@ -109,7 +109,8 @@ export type LineState = {
 export type LineFrame = {
     type: "turn_line";
     /**
-     * queued, taken_back, taken, started, stopped, ended, failed, or waiting (a snapshot)
+     * queued, taken_back, taken, started, stopped, ended, failed, waiting (a snapshot), or
+     * ack (a stop or take-back answered: `op`, `done`)
      */
     kind: string;
     conversation_id: string;

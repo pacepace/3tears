@@ -1,7 +1,8 @@
 // A conversation's turn line as a page sees it: is a turn running, is a stop on its way, and the messages
 // the person sent meanwhile that wait for the next turn (each one can be taken back until it is taken).
 // Pure functions over the server's `turn_line` frames (threetears.conversations' TurnLine events) and the
-// frames a page sends back. The app draws all of it.
+// frames a page sends back (threetears.channels' frame shape: the arguments as JSON text in `payload`, read by
+// threetears.conversations.turnline's turn_line_frames). The app draws all of it.
 
 /**
  * A message waiting for the next turn.
@@ -25,7 +26,8 @@
  * A frame the server sends about a line.
  * @typedef {object} LineFrame
  * @property {"turn_line"} type
- * @property {string} kind   queued, taken_back, taken, started, stopped, ended, failed, or waiting (a snapshot)
+ * @property {string} kind   queued, taken_back, taken, started, stopped, ended, failed, waiting (a snapshot), or
+ *   ack (a stop or take-back answered: `op`, `done`)
  * @property {string} conversation_id
  * @property {Waiting[]} [messages]
  * @property {boolean} [busy]   on a snapshot
@@ -116,7 +118,7 @@ export function markStopping(state) {
  * @param {string} conversationId
  */
 export function stopFrame(conversationId) {
-  return { type: "turn_line.stop", conversation_id: conversationId };
+  return { type: "turn_line.stop", payload: JSON.stringify({ conversation_id: conversationId }) };
 }
 
 /**
@@ -125,7 +127,10 @@ export function stopFrame(conversationId) {
  * @param {string} messageId
  */
 export function takeBackFrame(conversationId, messageId) {
-  return { type: "turn_line.take_back", conversation_id: conversationId, message_id: messageId };
+  return {
+    type: "turn_line.take_back",
+    payload: JSON.stringify({ conversation_id: conversationId, message_id: messageId }),
+  };
 }
 
 /**
@@ -133,5 +138,5 @@ export function takeBackFrame(conversationId, messageId) {
  * @param {string} conversationId
  */
 export function waitingFrame(conversationId) {
-  return { type: "turn_line.waiting", conversation_id: conversationId };
+  return { type: "turn_line.waiting", payload: JSON.stringify({ conversation_id: conversationId }) };
 }

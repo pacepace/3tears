@@ -72,8 +72,14 @@ test("a line frame is read from an object or its JSON text, anything else is non
   assert.equal(parseLineFrame({ type: "turn_line", kind: "started" }), null);
 });
 
-test("the frames a page sends", () => {
-  assert.deepEqual(stopFrame(C), { type: "turn_line.stop", conversation_id: C });
-  assert.deepEqual(takeBackFrame(C, "a"), { type: "turn_line.take_back", conversation_id: C, message_id: "a" });
-  assert.deepEqual(waitingFrame(C), { type: "turn_line.waiting", conversation_id: C });
+test("the frames a page sends carry their arguments as JSON text in payload", () => {
+  const read = (f) => ({ type: f.type, ...JSON.parse(f.payload) });
+  assert.deepEqual(read(stopFrame(C)), { type: "turn_line.stop", conversation_id: C });
+  assert.deepEqual(read(takeBackFrame(C, "a")), { type: "turn_line.take_back", conversation_id: C, message_id: "a" });
+  assert.deepEqual(read(waitingFrame(C)), { type: "turn_line.waiting", conversation_id: C });
+});
+
+test("an ack changes nothing: the line's own events say what happened", () => {
+  const s = run([f("started"), f("queued", [m("a")])]);
+  assert.equal(applyLineFrame(s, f("ack", [], { op: "take_back", done: false }), C), s);
 });
