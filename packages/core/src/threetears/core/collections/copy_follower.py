@@ -231,6 +231,10 @@ try:
 except ImportError:  # NOSILENT: the snapshot extra is optional; a follower says so when built
     pa = None
 
+if pa is not None:
+    # 3tears' own module, outside the try: a failure to import it is a failure, never "no Arrow here"
+    from threetears.core.arrow_keys import decimal_texts, zoned_instant_texts
+
 __all__ = [
     "GATED_WHOLE_READ_WHYS",
     "WHOLE_READ_WHYS",
@@ -992,8 +996,13 @@ class _Kept:
 
 
 def _rail_column(column: Any, kind: Any) -> Any:
-    """a column the copy holds as the L3 rail answers it (:func:`_rail_python`): kept when already of its type, cast
-    when it is text or an integer to be text, else made value by value (only such a column's values become Python).
+    """a column the copy holds as the L3 rail answers it (:func:`_rail_python`): kept when already of its type, else
+    made in Arrow's kernels, each value exactly as :func:`_rail_python` makes it; a type no kernel makes so goes value by
+    value, logged.
+
+    Why in Arrow (2026-11-28): every delta-file merge types the held rows of its keys so, and a ``NUMERIC`` or an
+    instant held as its own type went value by value in Python: 100k decimals 1196 ms, Arrow's cast 19 ms, the same
+    text.
 
     :param column: the copy's column
     :ptype column: pyarrow.ChunkedArray
@@ -1006,10 +1015,64 @@ def _rail_column(column: Any, kind: Any) -> Any:
     given = column.type
     if given == kind:
         return column
-    textual = pa.types.is_string(given) or pa.types.is_large_string(given)
-    if pa.types.is_string(kind) and (textual or pa.types.is_integer(given)):
-        return column.cast(kind)
+    made = _rail_arrow(column, kind)
+    if made is not None:
+        return made
+    # TODO(slow_path): count this through the shared slow-path counter once it lands on the 0.95.0 line
+    log.warning(
+        "a held column is typed as the rail answers it value by value: no Arrow kernel makes its type so exactly",
+        extra={"extra_data": {"site": "copy_follower._rail_column", "given": str(given), "kind": str(kind)}},
+    )
     return pa.array([_rail_python(value, kind) for value in column.to_pylist()], kind)
+
+
+def _rail_arrow(column: Any, kind: Any) -> Any:
+    """``column`` as the rail answers it, made in Arrow's kernels exactly as :func:`_rail_python` makes each value;
+    None for a type made otherwise.
+
+    - text, an integer, a date: Arrow's cast (``str`` of each);
+    - a decimal: its digits at its scale, ``format(value, "f")`` (:func:`~threetears.core.arrow_keys.decimal_texts`);
+    - a zoned timestamp (to the microsecond): its stored text in UTC
+      (:func:`~threetears.core.arrow_keys.zoned_instant_texts`, :func:`key_text`'s);
+    - a naive timestamp: its ``str``, six places only off a whole second;
+    - a boolean: ``True`` or ``False``;
+    - into an instant: ISO text carrying its offset, or none (a naive time is UTC, as ``pa.array`` takes one), and a
+      timestamp of another unit or zone, by Arrow's cast. A nanosecond timestamp (cut to the microsecond as a Python
+      value) is left to the caller.
+
+    :param column: the copy's column
+    :ptype column: pyarrow.Array
+    :param kind: the column's Arrow type as the rail answers it
+    :ptype kind: pyarrow.DataType
+    :return: the column, typed, or None
+    :rtype: pyarrow.Array | None
+    """
+    given = column.type
+    textual = pa.types.is_string(given) or pa.types.is_large_string(given)
+    exact_instant = pa.types.is_timestamp(given) and given.unit != "ns"
+    if pa.types.is_string(kind):
+        if textual or pa.types.is_integer(given) or pa.types.is_date32(given):
+            return column.cast(kind)
+        if pa.types.is_decimal(given):
+            return decimal_texts(column)
+        if exact_instant and given.tz is not None:
+            return zoned_instant_texts(column)
+        if exact_instant:
+            text = pc.strftime(pc.cast(column, pa.timestamp("us")), format="%Y-%m-%d %H:%M:%S")
+            return pc.if_else(pc.ends_with(text, ".000000"), pc.utf8_slice_codeunits(text, 0, 19), text)
+        if pa.types.is_boolean(given):
+            return pc.if_else(column, "True", "False")
+        return None
+    if pa.types.is_timestamp(kind) and textual:
+        for parsed in (kind, pa.timestamp(kind.unit)):
+            try:
+                return pc.cast(pc.cast(column, parsed), kind)
+            except pa.ArrowInvalid, pa.ArrowNotImplementedError:
+                pass  # NOSILENT: not every value of this spelling; the next, then value by value
+        return None
+    if pa.types.is_timestamp(kind) and exact_instant:
+        return pc.cast(column, kind)
+    return None
 
 
 def _rail_python(value: Any, kind: Any) -> Any:

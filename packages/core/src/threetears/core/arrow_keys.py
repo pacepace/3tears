@@ -40,6 +40,7 @@ from threetears.core.frozen_state import EMPTY
 __all__ = [
     "CANONICAL_CASTS",
     "canonical_texts",
+    "decimal_texts",
     "distinct_keys",
     "key_codes",
     "last_rows",
@@ -47,6 +48,7 @@ __all__ = [
     "rows_found",
     "rows_not_named",
     "stored_instants",
+    "zoned_instant_texts",
 ]
 
 #: the most distinct keys a combined code may count before the next column is folded in: past it the codes so far are
@@ -303,7 +305,7 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     try:
         # every value an instant with its offset (the rail's ``Z``): Arrow's own ISO parse, the cast the column takes
         # whole or not at all; 5x faster than the general reading below (200k values: 155 ms against 735 ms, Apple M4)
-        zoned_only: pa.Array = pc.strftime(pc.cast(text, pa.timestamp("us", tz="UTC")), format=_STORED_ZONED)
+        zoned_only = zoned_instant_texts(text)
     except pa.ArrowInvalid, pa.ArrowNotImplementedError:
         pass  # NOSILENT: a value with no offset, or no instant: the general reading below takes each
     else:
@@ -338,6 +340,60 @@ def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     )
     stored: pa.Array = pc.if_else(pc.fill_null(real, False), spelled, text)
     return stored
+
+
+def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array:
+    """a column of zoned instants (any unit to the microsecond, any zone), or of ISO text each carrying its offset, as
+    :func:`~threetears.core.cache.base.stored_instant` spells each: in UTC to the microsecond
+    (``2026-11-03T21:45:00.000000+00:00``). In Arrow's kernels alone, never a Python object a value.
+
+    :param values: the column
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column as text; a null stays null
+    :rtype: pa.ChunkedArray | pa.Array
+    :raises pyarrow.ArrowInvalid: for a value the cast to a microsecond instant refuses (text with no offset, a
+        nanosecond fraction)
+    """
+    texts: pa.ChunkedArray | pa.Array = pc.strftime(pc.cast(values, pa.timestamp("us", tz="UTC")), format=_STORED_ZONED)
+    return texts
+
+
+#: Arrow's text of a decimal below ``1E-6`` (or a zero past six places): its unscaled digits in exponent form
+#: (``-1.5E-9``, ``0E-10``), the form :func:`decimal_texts` rewrites as plain digits
+_DECIMAL_EXPONENT: Final = r"^(?P<sign>-?)(?P<lead>[0-9])(?:\.(?P<rest>[0-9]+))?E-[0-9]+$"
+
+
+def decimal_texts(values: pa.ChunkedArray | pa.Array) -> pa.Array | None:
+    """a column of decimals as their digits at the column's scale, exactly as ``format(Decimal, "f")`` spells each
+    (``1.50`` at scale 2, ``0.0000000000`` for a zero at scale 10, ``-0.0000000015``). In Arrow's kernels alone, never a
+    Python object a value; None for a column it cannot spell so (a negative scale: ``format`` writes its zeros).
+
+    **Why** (3tears' copy, 2026-11-28). A copy's merge of a delta file typed each held ``NUMERIC`` as the rail's text
+    value by value (100k values 1196 ms, Apple M4); Arrow's cast is 19 ms but spells a value below ``1E-6`` in exponent
+    form (``1E-10``, as Python's ``str`` does), so those values alone are rewritten: their digits after ``0.``,
+    zero-padded to the scale, which Arrow's text of them carries whole.
+
+    :param values: the column, of a decimal type
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column as text, a null null; or None
+    :rtype: pa.Array | None
+    """
+    column = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    scale = column.type.scale
+    if scale < 0:
+        return None
+    text: pa.Array = pc.cast(column, pa.string())
+    exponent = pc.fill_null(pc.match_substring(text, "E"), False)
+    if not pc.any(exponent).as_py():
+        return text
+    found = pc.extract_regex(text, pattern=_DECIMAL_EXPONENT)
+    if not pc.all(pc.or_(pc.invert(exponent), pc.is_valid(found))).as_py():
+        return None  # NOSILENT: a text not of the form Arrow writes; the caller spells the column value by value
+    sign, lead, rest = (_group(found, at) for at in range(3))
+    digits = pc.utf8_lpad(pc.binary_join_element_wise(lead, rest, ""), width=scale, padding="0")
+    plain = pc.binary_join_element_wise(sign, "0.", digits, "")
+    made: pa.Array = pc.if_else(exponent, plain, text)
+    return made
 
 
 #: the rewrites that spell a NUMERIC's text one way, in order (RE2, Arrow's ``replace_substring_regex``): a leading

@@ -91,7 +91,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; bulk writes bin
 
 if _PYARROW:
     # 3tears' own module, outside the try: a failure to import it is a failure, never "no Arrow here"
-    from threetears.core.arrow_keys import last_rows
+    from threetears.core.arrow_keys import last_rows, zoned_instant_texts
 
 
 log = get_logger(__name__)
@@ -496,10 +496,9 @@ def _canonical_instants(values: Any) -> Any:
     if not textual and not (pa.types.is_timestamp(kind) and kind.tz is not None):
         return None
     try:
-        instants = pc.cast(values, pa.timestamp("us", tz="UTC"))
+        return zoned_instant_texts(values)
     except pa.ArrowInvalid, pa.ArrowNotImplementedError:
         return None  # NOSILENT: the caller stores the column value by value, as a dict row's values are
-    return pc.strftime(instants, format="%Y-%m-%dT%H:%M:%S+00:00")
 
 
 def _parquet_select(column: str, file_type: str, code: str) -> str:
