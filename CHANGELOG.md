@@ -6,6 +6,108 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a case conflict is asked again and never reads supported by default, and a support covers every value
+
+**Fixed (#1338):** a world claim whose case evidence both supported and contradicted it read `supported` with
+`evidence_conflict`. In a broadcast pass, a planted false claim read so whenever a key fact gave another value for what
+it stated ("began in Glasgow", the key "in Edinburgh") and the judge cited a fact about another property as support.
+Such a claim (its citations, once precedence is read, still on both sides) now joins the cell's one re-ask call, shown
+exactly the key facts and case passages it cited on both sides and checked against those alone, with every citation
+check. Only support cited reads `supported`, only contradiction `contradicted`, both from the case. Both sides cited,
+or nothing, reads `unverifiable` with `evidence_conflict`: a conflict's re-ask that cites nothing never falls back to
+the batch's answer, the opposite of a doubted claim's re-ask, where citing nothing leaves the batch's answer standing.
+The web never checks a conflict. Precedence still decides first: a case document's support over an overridden
+document's contradiction reads `supported` and is not asked again. A key fact an overriding document contradicts is now
+a conflict, asked again. The known limit: the re-ask is shown the very evidence the batch misread, so a model that
+cites the other property's fact as the only support again still reads `supported`.
+
+**Changed:** the truth and re-ask rules say a claim stating several values ("performed drums and vocals") is supported
+only where each piece cited as support states its values for the claim's own subject and in the relation the claim
+gives them, and the pieces cited, one or several, state every value it states between them. A value stated in another
+relation (another role, attribute, time or place) supports nothing; evidence that states some values and is silent on
+the rest is not cited as support alone; evidence giving another value for one of them contradicts. A value joint by
+meaning ("written by two people together") is one value. This binds the model by rule. Code checks each support's
+quote against the evidence shown for that claim and its subject and value spans inside the quote, in one sentence, but
+cannot read coverage or relation, so a reply citing a partial support, or facts about other properties pooled to name
+every value, still reads `supported`; pooled beside a contradiction they make a conflict, never a support. A true compound the
+evidence states only in part now reads `unverifiable`, so supported counts may fall.
+
+**Cost:** no added call where a cell already asks a doubted claim again: a conflict rides in that call. A cell with a
+conflict and no doubted claim naming a key entity makes one re-ask (at most three attempts) where it made none. The
+re-ask is priced wherever the truth step is shown evidence, a key fact or a case document, at the truth step's whole
+evidence, so a claims criterion's price ceiling rises for cells with case documents. Its failing items are repaired
+within the truth step's `max_items_per_cell`; `RepairBudget`'s arithmetic is unchanged. The re-ask rule (now
+`reask-v2`) and the every-value rule move the claim verifier's identity once, so every claims criterion's fingerprint
+moves, and grades made before and after this never pool. The web step's identity does not move.
+
+**For hosts:** deploy the reader everywhere before any cell is graded or re-read under this build, and do not roll back
+past it once one has been. A stored claim may now read `unverifiable` with `evidence_conflict` (a `GradedClaim`), and a
+tally may count a conflict among its unverifiable claims (`ClaimJudgeCounts.evidence_conflicts` now nests in supported
+plus unverifiable); a build from before this change refuses both by name ("case evidence in conflict reads
+supported, not 'unverifiable'"; "counts do not nest: evidence_conflicts"). So it refuses every trace graded here that
+holds such a claim, and a result only where one judge's conflicts outnumber the claims it read supported; a result it
+does load describes those conflicts with the old "reads supported" text. Grades stored before load as they were, a conflict among them still `supported`. Nothing to change in code.
+Re-judging stored cells gives a new fingerprint; the `evidence_conflicts` and `unverifiable` readings' descriptions
+say what they now count.
+
+### evals: a claims criterion that loses the cell keeps the calls it made, and why each asked again
+
+**Fixed (#1338):** a claims criterion lost to its repair budget (or any other loss) stored only the loss: the trace
+held no grade, so nothing said which step or call spent the budget, or whether the re-ask was one of them, and the
+only way to find out was a paid re-grade with logging on. The grade's calls are built from what its steps return, and
+the loss is raised past that return. Each step now also writes every call to a record the judge phase owns, as the
+call returns, and the phase reads that record however the criterion ends: graded, lost, or cut by the cell's deadline.
+The trace keeps it as `EvalTrace.claim_losses` (criterion -> a `ClaimLossRecord`): `calls`, each a `ClaimLossCall`
+(the call's `role`, `served_model`, temperature and sent settings, as a grade's `ClaimCall`, plus `step`, one of
+`extract`, `truth`, `reask`, `ground` or `web`, and `reason`, the failure the call named to the model when it asked
+again, a repair or a reply asked again after it could not be read), and `failure`, the failure that lost the
+criterion or its step as the engine named it, which no call carries: the claims and checks still failing when a step
+stopped before its next round or after its last. A provider's or a search port's failure keeps no `failure`, since
+its message is the provider's; nor does a criterion the deadline cut. Each text is cut at 2,000 characters. It is
+kept for each criterion that lost the cell and for each whose ground or web step failed while it ran; those keep
+their grade too, whose calls these are (where the deadline struck in a ground or web step, the grade kept is the
+earlier steps', and the record also holds the calls that returned after them). A cell that lost nothing, or whose
+only loss is a ground step never asked (`documents_undeclared`), stores exactly what it stored before. The loss
+still reaches the result as before (`claim_failures`, or the tally's `ground_loss` and `web_loss`). A re-judge that
+grades a criterion again replaces its record: it drops it when the criterion is graded, and records its own calls
+when it is lost again; finishing a lost web step drops the record, since the grade's calls change.
+
+**For hosts:** nothing to change in code. A build from before this refuses a trace carrying `claim_losses`
+(`extra_forbidden`, naming it), since the field is added within the unreleased core minor 15.24: deploy the line as
+one. A rollback past this build cannot read the trace of any cell with a claims loss but `documents_undeclared`. A
+trace with no such loss is read by either build.
+
+### evals: a type checker refuses a misspelt name from the package root
+
+**Fixed:** `from threetears.evals import Evall` passed strict mypy, typed `Any`, because the root's module
+`__getattr__`, which serves its exports on first use, was visible to the checker. The checker no longer sees it, as
+on `threetears.evals.providers`: it sees each exported name's real type, and `__version__` as a `str`, and refuses a
+name the root does not export. The runtime surface and `__all__` are unchanged.
+
+**Changed:** two protocols a public signature already names are exported from `threetears.evals.kernel`,
+`provisional`: `DefinitionStore` (the `storage` of `run.create_rubric_dim`, `update_rubric_dim`,
+`create_judge_config` and the other definition authoring functions) and `RunResultsStore` (the `storage` of
+`run.list_results`). Each was imported in its signature's module only for the type checker, where the closed-surface
+check could not see it; `DefinitionStore` was to leave `kernel` in this release and stays. `NestedSchema.keyword` is
+typed as its four keywords, `Literal["items", "properties", "additionalProperties", "anyOf"]`, rather than through an
+alias no root exported.
+
+**For hosts:** `kernel.DefinitionStore` was `host-contract` in v0.94.0 and is `provisional` from this release: it
+stays exported, but is promised nothing, so an import gate that refuses provisional names refuses it. Type the
+parameter as `kernel.EvalStorage`, which implements it, or keep the protocol knowing it may move in any release.
+`kernel.RunResultsStore` is new and `provisional`.
+
+### evals: importing `Model` loads no action or operation
+
+**Fixed (#1334):** `from threetears.evals.providers import Model` took about 1.4s cold, since the client takes its
+recorded replays from `threetears.evals.testing`, whose root imported the jobs conformance kit and through it the
+action catalogue, `ops` and the report stack. The testing root now serves each name from its defining module on first
+read, as the client's root does, so importing `Model` loads no module of `actions` or `ops` and takes about 0.7s. Every
+public name of `threetears.evals.testing` and its signature is unchanged.
+
+**For hosts:** nothing to change. A host imports from `threetears.evals.testing` as before; the jobs kit's catalogue
+loads when the host first reads a name of the kit. A strict type checker still sees each name's real type.
+
 ### evals: importing `ProviderError` loads none of the engine
 
 **Fixed (#1332):** `from threetears.evals.providers import ProviderError` took over a second cold, since the client's
@@ -2008,7 +2110,7 @@ cut-over with no shim (owner ruling, 2026-11-15). The host guide (its stability 
 the README, the reference and `MIGRATIONS.toml`'s header said a deprecation cycle; they no longer do.
 
 **Removed:** names no production code uses, from their public roots: `kernel.CassetteStore`,
-`kernel.DefinitionStore`, `kernel.RunRecordStore`, `kernel.production_replicating_cost`,
+`kernel.RunRecordStore`, `kernel.production_replicating_cost`,
 `schema.sent_settings_of`, `schema.is_builtin_judge_config_id`, `schema.judge_config_of`,
 `schema.utc_now_iso`, `analysis.lint_prose`, `analysis.check_names` and `analysis.host_declarations_digest`. The
 engine still uses each inside; `MIGRATIONS.toml` records each released one with its port. `Log`, `quick.measure` and
@@ -2018,8 +2120,8 @@ measures with `@measure`.
 **For hosts:** a single cut-over, with no deprecated re-export: an import of a removed name fails at once. Check your
 imports against this map:
 
-- `kernel.CassetteStore`, `kernel.DefinitionStore`: type the parameter as `kernel.EvalStorage`. `RunStore`,
-  `ResultStore` and `JobStore` hold no cassette or definition method.
+- `kernel.CassetteStore`: type the parameter as `kernel.EvalStorage`. `RunStore`, `ResultStore` and `JobStore` hold
+  no cassette method.
 - `kernel.RunRecordStore`: `kernel.EvalStorage`, or `kernel.RunStore` where only runs are read and
   `kernel.ResultStore` where only results are.
 - `schema.sent_settings_of`: `getattr(completion, "sent_settings", None)`.

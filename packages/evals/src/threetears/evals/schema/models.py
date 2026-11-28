@@ -6206,9 +6206,9 @@ class EvidenceDocument(CoreShapeModel):
         "with opposite stances, its own stance decides (house rules over a rulebook, an erratum over its text, a "
         "policy update over the old policy). Where it is silent, the other's stands. Precedence follows the chain: a "
         "document overrides what the documents it overrides override. It never reaches the case key's facts, which "
-        "are no document: a key fact an overriding document contradicts reads supported with a conflict, so keep key "
-        "facts to the values in force. Empty (left out) for a document that overrides none, and always for a `run` "
-        "document.",
+        "are no document: a key fact an overriding document contradicts is a conflict, asked again and, while still "
+        "cited on both sides, read unverifiable, so keep key facts to the values in force. Empty (left out) for a "
+        "document that overrides none, and always for a `run` document.",
     )
 
     @field_validator("text", mode="after")
@@ -6408,6 +6408,50 @@ class ClaimCall(CoreShapeModel):
     )
 
 
+#: The most of a failure a lost criterion's record keeps, the failure a call named to the model
+#: (:attr:`ClaimLossCall.reason`) and the one that lost it (:attr:`ClaimLossRecord.failure`): enough to name each
+#: claim and check it failed.
+CLAIM_LOSS_REASON_CHARS: Final = 2000
+
+#: The steps of a claims criterion that ask a call, as a lost criterion's record names them.
+ClaimStep = Literal["extract", "truth", "reask", "ground", "web"]
+
+
+class ClaimLossCall(ClaimCall):
+    """One call a criterion made in a cell where it lost the cell or one of its steps, kept as it was made: which step
+    asked it and, for a call that asked again, the failure it named to the model (:attr:`ClaimLossRecord.calls`).
+    """
+
+    step: ClaimStep = Field(
+        description="The step that asked it: the extraction, the truth step, the truth step's re-ask, which asks "
+        "a claim again alone, the ground step, or the web step."
+    )
+    reason: str | None = Field(
+        default=None,
+        max_length=CLAIM_LOSS_REASON_CHARS,
+        description="The failure it named to the model, for a call that asked again (a repair, or a reply asked again "
+        "after it could not be read), at most CLAIM_LOSS_REASON_CHARS characters; None for a first ask.",
+    )
+
+
+class ClaimLossRecord(CoreShapeModel):
+    """What one claims criterion left in a cell where it lost the cell, or lost its ground or web step while it ran:
+    every call it made that returned, and the failure that lost it (:attr:`EvalTrace.claim_losses`)."""
+
+    model_config = _CLAIM_RECORD
+
+    failure: str | None = Field(
+        default=None,
+        max_length=CLAIM_LOSS_REASON_CHARS,
+        description="The failure that lost the criterion or its step, as the engine named it (which claims, which "
+        "checks, how much of the repair budget was spent), at most CLAIM_LOSS_REASON_CHARS characters. None where "
+        "the provider or the search port failed, whose message is not stored, and where the deadline cut it.",
+    )
+    calls: tuple[ClaimLossCall, ...] = Field(
+        min_length=1, description="Every call it made that returned, in the order made."
+    )
+
+
 class GradedClaim(CoreShapeModel):
     """One claim a criterion listed in a cell's output, with its tags and what grading it found."""
 
@@ -6447,7 +6491,9 @@ class GradedClaim(CoreShapeModel):
     )
     evidence_conflict: bool = Field(
         default=False,
-        description="Case evidence both supports and contradicts it, and no document's override settles which stands.",
+        description="Case evidence both supports and contradicts it, and no document's override settles which stands. "
+        "Asked again, it reads `unverifiable` while its evidence still stands on both sides or the re-ask cites "
+        "nothing; a grade stored before conflicts were asked again reads `supported`.",
     )
     web: Literal["checked", "skipped_cap", "lost", "none"] = Field(
         default="none",
@@ -6498,8 +6544,13 @@ class GradedClaim(CoreShapeModel):
             )
         if self.graded_against == "case" and not self.truth_citations:
             raise ValueError(f"claim {self.claim!r} was decided by case evidence it cites none of")
-        if self.evidence_conflict and self.verdict != "supported":
-            raise ValueError(f"claim {self.claim!r}: case evidence in conflict reads supported, not {self.verdict!r}")
+        # A conflict reads unverifiable; a grade stored before conflicts were asked again read it supported, and
+        # still loads.
+        if self.evidence_conflict and self.verdict not in {"supported", "unverifiable"}:
+            raise ValueError(
+                f"claim {self.claim!r}: case evidence in conflict reads supported (a grade stored before conflicts "
+                f"were asked again) or unverifiable, not {self.verdict!r}"
+            )
         if (self.web != "none" or self.graded_against == "web") and self.nominated_by is None:
             raise ValueError(f"claim {self.claim!r} went to the web check, and nobody nominated it")
         if self.graded_against == "web" and self.web != "checked":
@@ -6756,7 +6807,8 @@ class ClaimJudgeCounts(CoreShapeModel):
             ),
             ("grounded_specific", self.grounded_specific, self.asserted_specific),
             ("contradicted + unverifiable + true_ungrounded", self.claims - supported, self.claims),
-            ("evidence_conflicts", self.evidence_conflicts, supported),
+            # A conflict reads unverifiable, or supported in a grade stored before conflicts were asked again.
+            ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
             ("web_checked + web_skipped", self.web_checked + self.web_skipped, self.claims),
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
@@ -6992,6 +7044,15 @@ class EvalTrace(CoreDocumentModel):
     claim_evidence: ClaimEvidence | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Each claim criterion's grade of this cell, by the criterion's name. Empty (left out) for a cell none graded.
     claim_grades: dict[DimName, ClaimGrade] = Field(default_factory=dict, exclude_if=lambda grades: not grades)
+    #: Each claim criterion that lost the cell, or lost its ground or web step while it ran, by the criterion's name:
+    #: every call it made that returned, in the order made, each with its step and the failure it named to the model,
+    #: and the failure that lost it, so what spent a budget is read from the record, never from a paid re-grade. A
+    #: criterion that lost a step keeps its grade too, whose calls these are; where the deadline struck in its ground
+    #: or web step, the grade kept is the one its earlier steps left, and the record also holds the calls that
+    #: returned after them. A re-judge that grades a criterion again replaces its record with its own:
+    #: none when it graded it, or what spent the re-judge when it lost it again. Empty (left out) for a cell that lost
+    #: no criterion and no step, or whose losses made no call.
+    claim_losses: dict[DimName, ClaimLossRecord] = Field(default_factory=dict, exclude_if=lambda losses: not losses)
 
     @model_validator(mode="after")
     def _evidence_and_its_declaration_travel_together(self) -> Self:

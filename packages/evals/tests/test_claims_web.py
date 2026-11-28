@@ -389,6 +389,41 @@ async def test_case_evidence_decides_a_claim_the_web_never_searches_past(stance:
     assert port.queries == [] and "claim_web_queries" not in judge.asked, "the web never overrules case evidence"
 
 
+async def test_a_case_conflict_the_reask_still_cites_both_sides_of_is_never_searched_with_the_web_on() -> None:
+    """A conflict between case documents is the case's to settle: one its re-ask still cites both sides of reads
+    unverifiable with the conflict, and the web never checks it, though the web is on and its budget is untouched."""
+    later = "The Lantern Almanac was first printed in 1923."
+    catalogue = EvidenceDocument(id="catalogue", provenance="case", title="Catalogue", text=_FIRST)
+    press = EvidenceDocument(id="press-ledger", provenance="case", title="Press ledger", text=later)
+    evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(catalogue, press))
+    both = [
+        {"ref": "S1", "stance": "supports", "quote": _FIRST, "subject": "The Lantern Almanac", "value": "1921"},
+        {"ref": "S2", "stance": "contradicts", "quote": later, "subject": "The Lantern Almanac", "value": "1923"},
+    ]
+    judge = _FakeWebJudge(
+        script={
+            "claim_truth": [_truth(0, suspect=False, cited=both)],
+            "claim_reask": [json.dumps({"claims": [{"claim": 0, "citations": both}]})],
+        }
+    )
+    port = _FakeWebSearch()
+
+    result, trace = await _cell(judge, port, evidence=evidence)
+
+    (claim,) = trace.claim_grades[_CRITERION].claims
+    assert (claim.verdict, claim.graded_against, claim.evidence_conflict, claim.nominated_by, claim.web) == (
+        "unverifiable",
+        None,
+        True,
+        None,
+        "none",
+    )
+    assert judge.asked.count("claim_reask") == 1
+    assert port.queries == [] and "claim_web_queries" not in judge.asked, "the web never decides a case conflict"
+    (counts,) = result.claim_tallies[_CRITERION].by_judge
+    assert (counts.unverifiable, counts.evidence_conflicts) == (1, 1)
+
+
 async def test_the_web_step_is_shown_neither_the_candidates_documents_nor_any_case_evidence() -> None:
     judge = _FakeWebJudge()
     case = EvidenceDocument(id="rules", provenance="case", title="Reading room rules", text=_ROOM_RULES)
@@ -497,6 +532,69 @@ async def test_a_failed_web_step_is_its_own_loss_and_every_verdict_case_evidence
     (counts,) = tally.by_judge
     assert (counts.asserted_contradicted, counts.unverifiable, counts.web_skipped) == (0, 1, 0), "never read as false"
     assert claim_tally(grade, evidence, grounded_in=None).web_loss == loss, "recomputed from the stored grade, it stays"
+
+
+def _no_window(ref: str) -> str:
+    """What the web step names to the model when an answer cites a window it was not shown."""
+    return f"it cites {ref}, which is no window shown here; cite the refs listed under Windows"
+
+
+async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_repair_named() -> None:
+    # Each repair's answer fails anew: the record keeps the fault each repair was asked to fix, and the last
+    # answer's own fault as the failure that spent the budget.
+    judge = _FakeWebJudge(
+        script={
+            "claim_web_verdict": [_verdict(ref="W9")],
+            "claim_web_repair": [_verdict(ref="W8"), _verdict(ref="W7")],
+        }
+    )
+
+    result, trace = await _cell(judge, _FakeWebSearch())
+
+    assert result.claim_failures == {} and result.claim_tallies[_CRITERION].web_loss == "repair_budget_spent"
+    record = trace.claim_losses[_CRITERION]
+    assert [(call.step, call.role, call.reason) for call in record.calls] == [
+        ("extract", "extract", None),
+        ("truth", "truth", None),
+        ("web", "web", None),
+        ("web", "web", None),
+        ("web", "repair", _no_window("W9")),
+        ("web", "repair", _no_window("W8")),
+    ], "each repair names the failure it was asked to fix"
+    assert record.failure == (
+        "web step: the web check of claim 0 could not be repaired within the step's repair budget: " + _no_window("W7")
+    ), "the failure kept is the last answer's own, which no call named"
+    assert [ClaimCall.model_validate(call.model_dump(exclude={"step", "reason"})) for call in record.calls] == list(
+        trace.claim_grades[_CRITERION].calls
+    ), "the calls kept are the grade's own, in its order"
+
+
+async def test_a_search_port_failing_keeps_the_web_steps_calls_and_never_the_ports_message() -> None:
+    judge = _FakeWebJudge()
+
+    result, trace = await _cell(judge, _FakeWebSearch(failure=ConnectionError("the search is unavailable")))
+
+    assert result.claim_tallies[_CRITERION].web_loss == "port_error"
+    record = trace.claim_losses[_CRITERION]
+    assert [call.step for call in record.calls][-1] == "web", "the call that wrote the search is kept"
+    assert record.failure is None and "unavailable" not in record.model_dump_json(), "the port's message is its own"
+
+
+async def test_web_replies_asked_again_after_they_could_not_be_read_keep_why_they_could_not() -> None:
+    judge = _FakeWebJudge(
+        script={
+            "claim_web_queries": ["not json", _ANSWERS["claim_web_queries"]],
+            "claim_web_verdict": ["not json", _verdict(ref="W9")],
+            "claim_web_repair": [_verdict(ref="W9")],
+        }
+    )
+
+    result, trace = await _cell(judge, _FakeWebSearch())
+
+    assert result.claim_tallies[_CRITERION].web_loss == "repair_budget_spent"
+    web = [call for call in trace.claim_losses[_CRITERION].calls if call.role == "web"]
+    assert len(web) == 4 and web[0].reason is None and web[2].reason is None, "each first ask names nothing"
+    assert web[1].reason and web[3].reason, "the searches and the reading asked again each name why"
 
 
 async def test_claims_past_the_cells_web_budget_read_skipped_cap_and_unverifiable_never_false() -> None:
