@@ -547,6 +547,7 @@ class CallerTransaction:
         "_deltas",
         "_enrolled",
         "_enrolled_count",
+        "_lanes",
         "_marker_epochs",
         "_options",
         "_outermost",
@@ -635,6 +636,11 @@ class CallerTransaction:
         # (stamped_send) and named by ScopeEpochs.touch alike, so a scope both name is one index entry. A read-only
         # map of frozensets replaced whole, owned by the task that runs the transaction; a scope count, never a row's
         self._touched: Mapping[str, frozenset[str]] = MappingProxyType({})
+        # the lane this transaction's data writes took their turn in, by scope epochs table: the prefix of its marks
+        # (ScopeEpochs' "Lanes"), which the scopes touched there are raised on instead of the scopes' own rows (another
+        # lane's commit moves those, and would wait on this transaction's lock). A read-only map replaced whole, owned
+        # by the task that runs the transaction
+        self._lanes: Mapping[str, str] = MappingProxyType({})
         self._touch_token: Token[Any] | None = None
         # whether a request marked quiet-time cleanup's (cleanup_deleting) was sent in this transaction, and whether a
         # write not so marked was: never both (cleanup_mix_refusal, _note_request)
@@ -1067,6 +1073,27 @@ class CallerTransaction:
             return
         self._touched = MappingProxyType({**self._touched, epochs: held | named})
 
+    def take_lane(self, epochs: str, marks: str) -> None:
+        """record that this transaction's data writes took their turn in a lane of the scope epochs table ``epochs``
+        (``ScopeEpochs.touch(..., lane=...)``): every scope touched there (:meth:`touch_scopes`) has ``last_epoch``
+        raised on the lane's mark of it, ``marks + scope``, never on the scope's own row. One lane a table a transaction.
+
+        :param epochs: the scope epochs table, as the transaction's connection names it
+        :ptype epochs: str
+        :param marks: the prefix of the lane's marks (``*lane:<name>|``)
+        :ptype marks: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the transaction already took another lane's turn in ``epochs``
+        """
+        taken = self._lanes.get(epochs)
+        if taken is not None and taken != marks:
+            raise ValueError(
+                f"a transaction's data writes took their turn in one lane of {epochs} ({taken!r}), not {marks!r}: its "
+                "stamps land on one lane's marks"
+            )
+        self._lanes = MappingProxyType({**self._lanes, epochs: marks})
+
     def _take_stamped_scopes(self, touched: StampedScopes) -> None:
         """take one stamped write's scopes and stamps, read off its rows by the store (``stamped_send``): its scopes to
         touch, and its stamps into the transaction's lowest and highest, which its age and its touch are measured by.
@@ -1090,7 +1117,8 @@ class CallerTransaction:
         :rtype: None
         """
         for epochs, scopes in sorted(self._touched.items()):
-            ordered = sorted(scopes)
+            marks = self._lanes.get(epochs)
+            ordered = sorted(scopes if marks is None else {s if s.startswith(marks) else marks + s for s in scopes})
             quoted = quote_identifier(epochs)
             for start in range(0, len(ordered), _TOUCH_BATCH):
                 batch = ordered[start : start + _TOUCH_BATCH]
