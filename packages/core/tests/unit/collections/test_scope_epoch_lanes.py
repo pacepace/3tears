@@ -522,3 +522,19 @@ async def test_one_transaction_takes_one_lane() -> None:
 def test_would_wait_is_the_test_database_s_own() -> None:
     """the lock judge is this module's: a sanity check that it is importable and an AssertionError."""
     assert issubclass(WouldWaitError, AssertionError)
+
+
+def test_the_test_database_orders_scopes_linguistically_as_postgresql_does() -> None:
+    """Flips if the test table's scopes lose their linguistic collation: PostgreSQL's default (``en_US.utf8``) reads
+    ``'*lane:ap|state:TX' < '*lane:ap}'`` false, so a lane's marks read by bare bounds were none there while every test
+    here passed in code-point order (2026-11-28). With it, a range that does not state ``COLLATE "C"`` fails here."""
+    cursor = EpochsDb().cursor()
+    cursor.execute(
+        f"INSERT INTO \"{TABLE}\" (scope, epoch, date_created, date_updated) VALUES ('*lane:ap|state:TX', 0, now(), now())"
+    )
+    bare = cursor.execute(f"SELECT scope FROM \"{TABLE}\" WHERE scope >= '*lane:ap|' AND scope < '*lane:ap}}'")
+    assert bare.fetchall() == []
+    coded = cursor.execute(
+        f'SELECT scope FROM "{TABLE}" WHERE scope COLLATE "C" >= \'*lane:ap|\' AND scope COLLATE "C" < \'*lane:ap}}\''
+    )
+    assert coded.fetchall() == [("*lane:ap|state:TX",)]

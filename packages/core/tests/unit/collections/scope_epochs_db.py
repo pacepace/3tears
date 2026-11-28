@@ -33,9 +33,13 @@ TABLE: Final = "scope_epochs"
 #: a locked keyed read's clause, as ``Lock.of`` writes it
 _LOCKED: Final = re.compile(r" FOR (UPDATE|SHARE) OF t( NOWAIT)?$")
 
-#: the columns of the table as :func:`~threetears.core.collections.scope_epochs.scope_epochs_schema` declares it
+#: the columns of the table as :func:`~threetears.core.collections.scope_epochs.scope_epochs_schema` declares it.
+#: ``scope`` is in a linguistic collation (ICU ``en_us``), as PostgreSQL's default database collation (``en_US.utf8``)
+#: is: there ``'*lane:ap|state:TX' < '*lane:ap}'`` is false, so a range by bare bounds that holds in code-point order
+#: (YugabyteDB's ``C``) misses rows (2026-11-28: a lane's commit found none of its marks on PostgreSQL). A range must
+#: state ``COLLATE "C"`` (``prefix_conditions``), here as there
 _COLUMNS: Final = (
-    "scope TEXT PRIMARY KEY, epoch BIGINT NOT NULL, previous_epoch BIGINT, writing BIGINT, pending BIGINT, "
+    "scope TEXT COLLATE en_us PRIMARY KEY, epoch BIGINT NOT NULL, previous_epoch BIGINT, writing BIGINT, pending BIGINT, "
     "last_epoch BIGINT, date_created TIMESTAMPTZ NOT NULL, date_updated TIMESTAMPTZ NOT NULL"
 )
 
