@@ -185,3 +185,8 @@ integrate/discodon-search-extract, pool-gated) and Discodon pinning it, (2) to a
 $3), (4) to fast-forward evals/trust-numbers (#1163) to evals/main once .3 is gated, and (5) to dismiss the
 branch-landing and git-tidy advisories, the owner said: "yes all approved". The writer check runs; the order is .3,
 pin, paid pass, the owner's human review.
+
+**2026-11-28 (later).** After paid pass 4 (story-set-pass-4-73e56cd86: comparable lie misses 3 to 0, restate 8/12),
+asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
+claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
+and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
