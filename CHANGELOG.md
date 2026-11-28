@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: ``ScopeEpochs.snapshot`` shares one L3 read among the callers queued behind a read in flight (2026-11-28)
+
+**Changed:** every caller arriving while a snapshot read is in flight now takes the answer of the one read queued
+behind it, instead of sending its own behind ``_reading`` (the 2026-11-28 local replay: the copy follower's
+``settled()``, replica checks and per-state readers finished one L3 round trip after another, 0.1-0.45 s apart). A
+caller only ever takes a read that started after it called, so no answer predates a commit it made or heard of; an
+error reaches every caller sharing the read and the next call reads again. ``settled()`` shares through it.
+
 ### observe: ``slow_path`` counts every fallback from a fast data path to a slow one (Pace 2026-11-28)
 
 **Added:** ``threetears.observe.slow_path(site, rows, why)``. A data path that cannot take its fast form (Arrow end to

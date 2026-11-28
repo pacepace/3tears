@@ -382,9 +382,10 @@ async def test_a_pending_mark_cleared_without_its_epoch_moving_is_read_again_by_
 
 
 async def test_read_whole_is_reached_only_at_a_first_read_a_reset_or_a_restore(pool: asyncpg.Pool) -> None:
-    """the proof of ScopeEpochs.snapshot's and ScopeEpochs._read_whole's whole_read(cold_start) declarations: the
-    table is read whole at a reader's first snapshot, after it was emptied or its record is gone (reset), and after it
-    was restored behind the version held; a change, an epoch gone back and a pending mark lost never reach it."""
+    """the proof of ScopeEpochs.snapshot's (its shared read, ScopeEpochs._snapshot_read) and ScopeEpochs._read_whole's
+    whole_read(cold_start) declarations: the table is read whole at a reader's first snapshot, after it was emptied or
+    its record is gone (reset), and after it was restored behind the version held; a change, an epoch gone back and a
+    pending mark lost never reach it."""
     before = {why: _whole_reads(why) for why in _WHYS}
     writer, reader, _ = await _held(pool)
     assert _whole_reads("first") == before["first"] + 1, "a first snapshot did not reach _read_whole"
@@ -411,8 +412,9 @@ _SPEED_SCOPES = 20_000
 
 @pytest.mark.loop_timing
 async def test_read_whole_speed_at_real_size(pool: asyncpg.Pool) -> None:
-    """a reader's first snapshot (ScopeEpochs._read_whole: the writer's record, then every scope a keyset page at a
-    time, held and built) within 2x a bare keyset read of the same pages, interleaved on the same database."""
+    """a reader's first snapshot (ScopeEpochs._snapshot_read, then ScopeEpochs._read_whole: the writer's record, then
+    every scope a keyset page at a time, held and built) within 2x a bare keyset read of the same pages, interleaved on
+    the same database."""
     now = datetime.now(UTC)
     await pool.copy_records_to_table(
         _TABLE,

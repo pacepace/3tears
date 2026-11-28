@@ -446,6 +446,9 @@ class ScopeEpochs:
         self._rows: Mapping[str, Mapping[str, Any]] = frozen()
         self._since = 0
         self._reading = asyncio.Lock()
+        #: the read the next caller joins, not yet started (it waits on ``_reading``); None when none is queued.
+        #: Owned here alone: set by :meth:`snapshot`, cleared by the read itself the moment it starts
+        self._next: asyncio.Task[EpochSnapshot] | None = None
 
     @property
     def table_name(self) -> str:
@@ -469,10 +472,38 @@ class ScopeEpochs:
 
         The module's "A reader reads only what changed": the answer is the one a whole read gives.
 
+        Callers share reads: every caller arriving while a read is in flight takes the answer of the one read queued
+        behind it, never a read of its own (WHY, 2026-11-28 local replay: each caller sent its own read behind
+        ``_reading``, so during a write the copy follower's ``settled()``, the replica checks and per-state readers
+        finished one L3 round trip after another, 0.1-0.45 s apart). The ordering rule: a caller only takes the answer
+        of a read that STARTED after it called. The read in flight when it arrives may predate a commit the caller
+        made or heard of (its own, or a peer's it learned of by any road), so it is never reused; the queued read
+        starts once that one ends and answers everyone who joined before it started. An error reaches every caller
+        sharing the read, and the next call queues a fresh one. A caller cancelled leaves the read to the others.
+
+        :return: the snapshot
+        :rtype: EpochSnapshot
+        """
+        queued = self._next
+        # done before it started only when cancelled waiting (a loop shutting down): never hand that on
+        if queued is None or queued.done():
+            queued = self._next = asyncio.get_running_loop().create_task(
+                self._snapshot_read(), name="scope epochs read"
+            )
+            # read here so a read whose every caller was cancelled never logs its error as never retrieved; each
+            # caller still awaiting it gets the error itself
+            queued.add_done_callback(_retrieved)
+        return await asyncio.shield(queued)
+
+    async def _snapshot_read(self) -> EpochSnapshot:
+        """the queued read: waits for the read in flight, then starts, and from then on a new caller queues the next.
+
         :return: the snapshot
         :rtype: EpochSnapshot
         """
         async with self._reading:
+            # started: whoever joined so far called before this read began; a caller from here on queues the next
+            self._next = None
             held = self._held
             why = "first"
             if held is not None:
@@ -1062,6 +1093,18 @@ class ScopeEpochs:
         :rtype: Callable[[], None]
         """
         return self._collection.add_l1_change_listener(lambda _scope: listener())
+
+
+def _retrieved(read: asyncio.Task[EpochSnapshot]) -> None:
+    """mark a shared read's outcome retrieved; its callers each await it and get its error themselves.
+
+    :param read: the read, done
+    :ptype read: asyncio.Task[EpochSnapshot]
+    :return: nothing
+    :rtype: None
+    """
+    if not read.cancelled():
+        read.exception()
 
 
 def _highest_last_epoch(rows: Iterable[Mapping[str, Any]], highest: int | None) -> int | None:
