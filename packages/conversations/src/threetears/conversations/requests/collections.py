@@ -32,7 +32,7 @@ how the store's guarantees are met here:
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any, Final
@@ -788,7 +788,9 @@ class CollectionRequestStore:
         )
         return [_delivery_of(row) for row in rows]
 
-    async def pending_deliveries(self, *, limit: int, recipient: Address | None = None) -> list[Delivery]:
+    async def pending_deliveries(
+        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+    ) -> list[Delivery]:
         """
         rows no sender has taken yet, oldest first, read from L3.
 
@@ -796,10 +798,22 @@ class CollectionRequestStore:
         :ptype limit: int
         :param recipient: only this recipient's, or ``None`` for everyone's
         :ptype recipient: Address | None
+        :param routed: only rows for these addresses or address kinds (an address is ``kind:value``), or ``None``
+            for any
+        :ptype routed: Collection[str] | None
         :return: the pending rows
         :rtype: list[Delivery]
         """
-        if recipient is None:
+        if recipient is None and routed is not None:
+            keys = sorted(routed)
+            rows = await self._deliveries.read_rows(
+                "status = $1 AND (recipient = ANY($2::text[]) OR split_part(recipient, ':', 1) = ANY($2::text[]))",
+                DeliveryStatus.PENDING.value,
+                keys,
+                order="date_updated",
+                limit=limit,
+            )
+        elif recipient is None:
             rows = await self._deliveries.read_rows(
                 "status = $1", DeliveryStatus.PENDING.value, order="date_updated", limit=limit
             )

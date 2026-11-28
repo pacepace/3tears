@@ -19,7 +19,7 @@ two stores implement it:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -203,7 +203,9 @@ class RequestStore(Protocol):
         """
         ...
 
-    async def pending_deliveries(self, *, limit: int, recipient: Address | None = None) -> list[Delivery]:
+    async def pending_deliveries(
+        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+    ) -> list[Delivery]:
         """
         delivery rows no sender has taken yet, every tenant, oldest first: a sender's sweep.
 
@@ -211,6 +213,10 @@ class RequestStore(Protocol):
         :ptype limit: int
         :param recipient: only this recipient's, or ``None`` for everyone's
         :ptype recipient: Address | None
+        :param routed: only rows whose recipient is one of these addresses (``str(address)``) or of these address
+            kinds (``"agent"``, ``"user"``), or ``None`` for any: a sweep reads only what it can send, so rows
+            nobody sends (a person's, read on a page) never fill its ``limit``
+        :ptype routed: Collection[str] | None
         :return: the pending rows
         :rtype: list[Delivery]
         """
@@ -469,7 +475,9 @@ class MemoryRequestStore:
             if row.status is DeliveryStatus.CLAIMED and row.claimed_by in wanted
         ]
 
-    async def pending_deliveries(self, *, limit: int, recipient: Address | None = None) -> list[Delivery]:
+    async def pending_deliveries(
+        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+    ) -> list[Delivery]:
         """
         rows no sender has taken yet, oldest first.
 
@@ -477,6 +485,8 @@ class MemoryRequestStore:
         :ptype limit: int
         :param recipient: only this recipient's, or ``None`` for everyone's
         :ptype recipient: Address | None
+        :param routed: only rows for these addresses or address kinds, or ``None`` for any
+        :ptype routed: Collection[str] | None
         :return: the pending rows
         :rtype: list[Delivery]
         """
@@ -484,7 +494,9 @@ class MemoryRequestStore:
             row
             for rows in self._deliveries.values()
             for row in rows.values()
-            if row.status is DeliveryStatus.PENDING and (recipient is None or row.recipient == recipient)
+            if row.status is DeliveryStatus.PENDING
+            and (recipient is None or row.recipient == recipient)
+            and (routed is None or str(row.recipient) in routed or row.recipient.kind.value in routed)
         ]
         found.sort(key=lambda row: row.version)
         return found[:limit]

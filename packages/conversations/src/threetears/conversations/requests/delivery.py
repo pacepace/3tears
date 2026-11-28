@@ -251,7 +251,10 @@ class DeliverySender:
         :rtype: list[Delivery]
         """
         moved: list[Delivery] = []
-        for row in await self._store.pending_deliveries(limit=limit, recipient=recipient):
+        # only rows some channel here sends: rows nobody sends (a person's, read on a page) stay pending for good,
+        # and read oldest first they would fill every sweep's ``limit`` and starve the rows behind them
+        routed = None if recipient is not None else frozenset(self._routes)
+        for row in await self._store.pending_deliveries(limit=limit, recipient=recipient, routed=routed):
             request = await self._store.get(row.customer_id, row.request_id)
             if request is None:
                 continue

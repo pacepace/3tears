@@ -134,6 +134,20 @@ class TestSender:
         assert [d.status for d in moved] == [DeliveryStatus.SENT] and len(channel.sent) == 1
         assert await sender.sweep() == []  # sent once
 
+    async def test_rows_nobody_sends_never_starve_the_sweep(self) -> None:
+        """a person's rows (no channel: read on a page) stay pending for good; read oldest first, more of them than
+        the sweep's limit hid every agent's row behind them, and agents' news was never sent."""
+        channel = _Channel(there=False)
+        broker, store, sender = _world({"agent": channel})
+        for _ in range(3):
+            await broker.record(_question(to=_ALICE))
+        asked = await broker.record(_question())
+        channel.there = True
+        moved = await sender.sweep(limit=2)
+        assert [d.request_id for d in moved] == [asked.request_id] and len(channel.sent) == 1
+        assert await store.pending_deliveries(limit=10, routed={"user"}) != []
+        assert await store.pending_deliveries(limit=10, routed={str(_HELPER)}) == []
+
     async def test_a_failed_send_is_retried_and_a_refusal_is_final(self) -> None:
         flaky = _Channel(fail=RuntimeError("the socket closed"))
         broker, store, sender = _world({"agent": flaky})
