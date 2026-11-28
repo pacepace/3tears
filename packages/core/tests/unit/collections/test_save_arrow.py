@@ -28,6 +28,7 @@ from unittest.mock import MagicMock
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import MetaData
 from threetears.nats import Subject
 
@@ -96,6 +97,16 @@ SCHEMA = TableSchema(
 
 #: the columns every request sends for SCHEMA, in the order the bulk upsert binds them
 _SENT = ["office_key", "geo_id", "votes", "share", "called_at", "date_created", "date_updated"]
+
+
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
+
+
+def _slow_rows(site: str) -> int:
+    """the rows ``site`` carried through its slow path in this process (``threetears_slow_path_rows_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_rows_total", {"site": site}) or 0)
 
 
 class _ResultRow(BaseEntity):
@@ -978,3 +989,12 @@ async def test_an_arrow_delete_of_a_stamped_table_sends_its_keys_as_arrow(monkey
     ), query
     assert "DELETE" not in query and f'NOT "{GONE_COLUMN}"' in query
     assert statement["params"][0] is True and _fresh(int(statement["params"][1]))
+
+
+async def test_rows_written_through_save_rows_are_counted_as_a_slow_path_and_the_door_is_not() -> None:
+    site = "schema_backed.save_arrow"
+    before, rows = _slow(site), _slow_rows(site)
+    await _saved(_Hub(write_arrow=True), _table(3))
+    assert _slow(site) == before
+    await _saved(_Hub(), _table(3))
+    assert (_slow(site), _slow_rows(site)) == (before + 1, rows + 3)

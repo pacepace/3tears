@@ -177,7 +177,7 @@ from threetears.core.keyset import keyset_pages
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.entities.base import BaseEntity
 from threetears.core.serialization import resolve_base_type
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 from threetears.observe.metrics import counter
 
 try:
@@ -4146,6 +4146,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             )
         if arrow_store is None or plan is None:
             # no door for these rows: today's write, the rows read into Python off the loop
+            slow_path(
+                "schema_backed.save_arrow",
+                rows.num_rows,
+                "the store writes no arrow" if arrow_store is None else "no arrow write plan for these columns",
+            )
             return await self.save_rows(
                 await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows
             )

@@ -421,48 +421,11 @@ class TestAWalkedLeadsNewestRead:
     from an L3 holding rows failed (replay of 2026-11-03, run 2026-11-27, ``latest_results_candidates_by_id``)."""
 
     @staticmethod
-    def _page(newest_order: list[str] | None) -> tuple[Any, ...]:
-        from threetears.core.keyed._filters import Fragment  # noqa: PLC0415 - the walk's own condition type
-        from threetears.core.keyset import _KeysetStatement, _Newest  # noqa: PLC0415 - the walk's page, built as it builds it
-        from threetears.core.sql_fragments import quote_identifier  # noqa: PLC0415
-
-        declared = versioned_table(_TABLE, l3=True)
-        assert declared is not None
-        statement = _KeysetStatement(
-            f"SELECT race_id, geo_id, state, v FROM {_TABLE}",
-            ["geo_id"],
-            where=None,
-            where_any=None,
-            page_size=10,
-            quote=quote_identifier,
-            mark=None,
-            conditions=[Fragment(sql='"race_id" = $1', params=(1,))],
-            newest=_Newest(declared, _TABLE, "race_id, geo_id, state, v", _TABLE),
-            newest_order=newest_order,
-        )
-        return statement.page(None)
-
-    def test_the_walks_newest_read_names_the_whole_key(self, db: duckdb.DuckDBPyConnection) -> None:
-        """Flips if a walked lead's page orders its newest read by the key past the lead alone (refused), or if the
-        whole key's order answers other rows than the lead's newest live ones."""
-        query, *params = self._page(["race_id", "geo_id"])
-        chosen = _chosen(query)
-        assert '"race_id"' in chosen[: chosen.index(")")] and '"geo_id"' in chosen[: chosen.index(")")], chosen
-        rows = db.execute(query, params).fetch_arrow_table().to_pylist()
-        assert _read(row for row in rows if row["_newest_kept"]) == {(1, "a"): 2}
-
-    def test_the_key_past_the_lead_alone_is_refused(self) -> None:
-        """Flips if ``newest_relation`` stops refusing an order missing a key column: the page would cut keys by an
-        order that names one column too few."""
-        with pytest.raises(ValueError, match="orders by its key"):
-            self._page(None)
-
-    async def test_a_cold_read_walking_a_hashed_lead_reads_every_newest_key(
-        self, db: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Flips if the read a writer's rebuild of a full makes (``delta_fold._cold_start_pages``: the whole table, its
-        hashed lead named) fails or skips a key when it walks the lead value by value, as it does on YugabyteDB: the
-        replay's every rebuild failed there, 'a newest read ... orders by its key ... not (...)'."""
+    async def _walked(
+        db: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+    ) -> tuple[list[pa.Table], list[str]]:
+        """the pages of a cold read walking the table's hashed lead value by value, as it walks on YugabyteDB, and
+        every statement it sent: the public read production makes (``delta_fold._cold_start_pages``)."""
         from threetears.core import keyset  # noqa: PLC0415 - the module whose dialect check is answered here
 
         async def on_yugabyte(_l3: Any) -> bool:
@@ -483,5 +446,27 @@ class TestAWalkedLeadsNewestRead:
                 table=_TABLE,
             )
         ]
+        return pages, reader.statements
+
+    async def test_the_walks_newest_read_names_the_whole_key(
+        self, db: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a walked lead's page orders its newest read by the key past the lead alone (``newest_relation``
+        refuses that order, test_an_order_past_the_key_and_the_fixed_columns_is_refused), rather than by the whole key."""
+        _, statements = await self._walked(db, monkeypatch)
+        walked = [sql for sql in statements if '"race_id" = $1' in sql]
+        assert walked, "the read never walked its lead"
+        for sql in walked:
+            chosen = _chosen(sql)
+            distinct = chosen[: chosen.index(")")]
+            assert '"race_id"' in distinct and '"geo_id"' in distinct, chosen
+
+    async def test_a_cold_read_walking_a_hashed_lead_reads_every_newest_key(
+        self, db: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the read a writer's rebuild of a full makes (``delta_fold._cold_start_pages``: the whole table, its
+        hashed lead named) fails or skips a key when it walks the lead value by value, as it does on YugabyteDB: the
+        replay's every rebuild failed there, 'a newest read ... orders by its key ... not (...)'."""
+        pages, statements = await self._walked(db, monkeypatch)
         assert _read(pa.concat_tables(pages).to_pylist()) == _NEWEST
-        assert any('"race_id" = $1' in sql for sql in reader.statements), "the read never walked its lead"
+        assert any('"race_id" = $1' in sql for sql in statements), "the read never walked its lead"

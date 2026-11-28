@@ -60,6 +60,11 @@ _WHOLE_TOUCH = "whole_touch"
 _KEYS = {_VOTES: _VOTES_KEY, _RACES: _RACES_KEY, _NEEDLES: _VOTES_KEY, _TOTALS: _RACES_KEY}
 
 
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
+
+
 def _metadata(*, share: bool = False) -> MetaData:
     metadata = MetaData()
     columns: list[SaColumn[Any]] = [
@@ -422,6 +427,18 @@ async def test_a_table_whose_parts_do_not_read_back_is_left_out_and_every_other_
     assert loaded.held(_RACES) == copy.held(_RACES)
     assert loaded.held(_VOTES) == []
     assert loaded.backend.staged_stages() == []
+
+
+async def test_a_table_whose_parts_do_not_read_back_is_counted_as_a_slow_path_and_a_clean_load_is_not() -> None:
+    site = "copy_checkpoint.stage_failed"
+    _, _, store, pointers = await _written_world()
+    before = _slow(site)
+    await _stage_fresh(store, pointers)
+    assert _slow(site) == before
+    for name in _part_names(store, _VOTES):
+        store.objects[name] = b"broken"
+    await _stage_fresh(store, pointers)
+    assert _slow(site) == before + 1
 
 
 async def test_a_part_holding_a_key_twice_is_refused_by_the_copys_key_when_it_is_applied() -> None:

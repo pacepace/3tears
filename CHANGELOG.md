@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### observe: ``slow_path`` counts every fallback from a fast data path to a slow one (Pace 2026-11-28)
+
+**Added:** ``threetears.observe.slow_path(site, rows, why)``. A data path that cannot take its fast form (Arrow end to
+end) and runs a slow one (values made Python one by one, rows written as dicts, a request sent as JSON, a whole read)
+calls it in that branch: it counts ``threetears_slow_path_total{site}`` and ``threetears_slow_path_rows_total{site}``
+and logs ``slow path taken`` at WARNING with the site, why and rows, at most once per site a minute. An audit
+(2026-11-28) found eleven such fallbacks in 3tears, the hub and the reports pod that nothing counted; the hub's COPY
+encoder took one on every write for weeks behind a ``# NOSILENT`` marker. 3tears now counts its own: ``save_arrow``
+written through ``save_rows`` (``schema_backed.save_arrow``), a copy sent as JSON (``nats_proxy.copy_json``), a copy
+column converted value by value or sent as JSON text (``arrow_copy.converted_column``, ``arrow_copy.json_column``),
+the DuckDB cache storing a column value by value (``duckdb.column_by_value``, ``duckdb.decimals_by_value``,
+``duckdb.instants_by_value``) or binding keys as lists (``duckdb_binds.values_by_value``,
+``duckdb_binds.keys_unnested``), a checkpoint table that did not load (``copy_checkpoint.stage_failed``), an answer
+rewritten for a non-finite float (``versioned_answers.non_finite_json``) and a shared-Arrow serving fallback
+(``shared_arrow.serving.<what>``; ``serving_fallback_counted`` takes an optional ``rows``).
+
+**Enforced:** ``NoSilentSwallowConfig`` gains ``data_path_modules``, ``slow_calls``, ``slow_path_counters`` and
+``slow_by_design``. In a data-path module, an ``except`` that runs a slow call or whose comment says it falls back
+(value by value, as JSON, ...), and a fast path's ``None``/``False`` branch that runs a slow call, must call
+``slow_path`` there; a ``# NOSILENT`` marker alone is refused. A path slow by design is listed with its reason.
+
+**What a consumer must do:** call ``slow_path`` in each fallback of its own (the hub's COPY encoder, the reports pod's),
+and set ``data_path_modules`` in its ``test_no_silent_swallow.py`` to its data-path modules.
+
 ### agent-tools: ``prepare_image_for_vision`` is async, its resize in a worker process (Pace 2026-11-26)
 
 **Changed:** ``threetears.agent.tools.builtin.image_prep.prepare_image_for_vision(data, mime_type)`` is now a coroutine

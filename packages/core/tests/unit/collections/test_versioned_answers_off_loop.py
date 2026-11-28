@@ -26,6 +26,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import MetaData
 
 from threetears.core.cache.sqlite import SQLiteBackend
@@ -37,6 +38,11 @@ from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.loop_lateness import CouldNotMeasure, HostTicker, host_lateness
 
 _SCOPE = "tool_pod-answersoffloop"
+
+
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
 
 
 def _answers() -> VersionedAnswers:
@@ -813,3 +819,12 @@ class TestALargeAnswerStoredIsKeptOffTheLoop:
         given = await storing
         assert gzip.decompress(given.body) == text.encode("utf-8")
         assert answers.get_row_sync(key) is None, f"L1 still holds the answer {eviction} while it was written"
+
+
+def test_an_answer_rewritten_for_a_non_finite_float_is_counted_as_a_slow_path() -> None:
+    site = "versioned_answers.non_finite_json"
+    before = _slow(site)
+    answer_json({"ratio": 0.5, "rows": [{"n": 1}] * 3})
+    assert _slow(site) == before
+    answer_json({"ratio": float("nan")})
+    assert _slow(site) > before

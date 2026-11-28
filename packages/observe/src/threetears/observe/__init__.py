@@ -42,6 +42,7 @@ from threetears.observe.logging import (
 )
 from threetears.observe.metrics import counter, gauge, histogram, metered
 from threetears.observe.resilience import retry_bounded, retry_until_done, retry_with_backoff
+from threetears.observe.slow_path import slow_path
 from threetears.observe.tracing import set_span_attribute, traced
 
 __all__ = [
@@ -80,6 +81,7 @@ __all__ = [
     "representative_exception",
     "set_context",
     "set_span_attribute",
+    "slow_path",
     "retry_bounded",
     "retry_until_done",
     "retry_with_backoff",

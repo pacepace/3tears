@@ -118,27 +118,36 @@ def _columns_sql(dialect: Dialect) -> str:
 #: relations' svv_columns in one statement 16.2 s), so a pod that read its relations one statement each paid ~25 s a
 #: relation at every cold start. The schemas and names are two IN lists, never the (schema, name) pairs ORed: the
 #: same 46 relations' pairs ORed took 153.3 s (2026-11-27), against 16.2 s as IN lists. The lists may pair a schema with
-#: a name of another relation; :func:`_held_columns` keeps only the rows of a relation asked
-_BATCH_COLUMNS_SQL: Final = (
-    "SELECT table_schema, table_name, column_name, data_type FROM {catalogue} "
+#: a name of another relation; :func:`_held_columns` keeps only the rows of a relation asked.
+#: Each catalogue is spelled out in its own statement, as :func:`_columns_sql`'s are, so the statement names the view
+#: it reads (the use-the-helper gate reads a statement's relation from its text; a ``{catalogue}`` placeholder hid it).
+_REDSHIFT_BATCH_COLUMNS_SQL: Final = (
+    "SELECT table_schema, table_name, column_name, data_type FROM svv_columns "
+    "WHERE table_schema IN ({schemas}) AND table_name IN ({names}) "
+    "ORDER BY table_schema, table_name, ordinal_position"
+)
+
+#: :data:`_REDSHIFT_BATCH_COLUMNS_SQL` read from ``information_schema.columns``: Postgres, YugabyteDB and DuckDB
+_STANDARD_BATCH_COLUMNS_SQL: Final = (
+    "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns "
     "WHERE table_schema IN ({schemas}) AND table_name IN ({names}) "
     "ORDER BY table_schema, table_name, ordinal_position"
 )
 
 
-def _catalogue_of(dialect: Dialect) -> str:
-    """the catalogue view holding every relation's columns in ``dialect`` (:func:`_columns_sql`'s).
+def _batch_template(dialect: Dialect) -> str:
+    """the batch read's statement for ``dialect``, its IN lists still to fill (:func:`_columns_sql`'s catalogues).
 
     :param dialect: the dialect the datasource's statements are spelled in
     :ptype dialect: Dialect
-    :return: ``svv_columns`` on Redshift, ``information_schema.columns`` elsewhere
+    :return: :data:`_REDSHIFT_BATCH_COLUMNS_SQL` on Redshift, :data:`_STANDARD_BATCH_COLUMNS_SQL` elsewhere
     :rtype: str
     :raises AssertionError: for anything not a :class:`Dialect` member
     """
     if dialect is Dialect.REDSHIFT:
-        return "svv_columns"
+        return _REDSHIFT_BATCH_COLUMNS_SQL
     if dialect is Dialect.POSTGRES or dialect is Dialect.YUGABYTE or dialect is Dialect.DUCKDB:
-        return "information_schema.columns"
+        return _STANDARD_BATCH_COLUMNS_SQL
     assert_never(dialect)
 
 
@@ -161,8 +170,7 @@ def _batch_columns_sql(schemas: int, names: int, *, dialect: Dialect) -> str:
             f"a batch catalogue read binds 1 or more schemas and names, {MAX_STATEMENT_PARAMS} at most: "
             f"not {schemas} and {names}"
         )
-    return _BATCH_COLUMNS_SQL.format(
-        catalogue=_catalogue_of(dialect),
+    return _batch_template(dialect).format(
         schemas=", ".join(f"${index + 1}" for index in range(schemas)),
         names=", ".join(f"${schemas + index + 1}" for index in range(names)),
     )
@@ -354,7 +362,7 @@ async def warehouse_arrow_types_of(
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """:func:`warehouse_arrow_types` of every column of many relations (``columns=None`` for each), from ONE catalogue
-    statement for them all (:data:`_BATCH_COLUMNS_SQL`'s why: on Redshift each catalogue statement costs ~25 s whatever
+    statement for them all (:data:`_REDSHIFT_BATCH_COLUMNS_SQL`'s why: on Redshift each catalogue statement costs ~25 s whatever
     its scope), split only past the wire protocol's parameter count (a statement binds each distinct schema and name
     once, :data:`~threetears.core.backends.schema_sql.MAX_STATEMENT_PARAMS` at most).
 

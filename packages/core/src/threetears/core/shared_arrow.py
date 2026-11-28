@@ -117,7 +117,7 @@ from threetears.core.eviction import (
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
-from threetears.observe import FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree
+from threetears.observe import FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter
 
 
@@ -2747,16 +2747,22 @@ _SERVING_FALLBACKS = counter(
 )
 
 
-def serving_fallback_counted(what: str) -> None:
+def serving_fallback_counted(what: str, rows: int = 0) -> None:
     """count work run in the serving process because its shared Arrow workers could not take it (no room, a dead
     worker, the version gone): the consumer's side of the shared-memory metrics, beside the store's own refusals.
 
+    It is a slow path like any other, so it is also :func:`~threetears.observe.slow_path` at site
+    ``shared_arrow.serving.<what>``: one mechanism counts and logs every fallback, this family keeps its own metric.
+
     :param what: the work, a short fixed name (``"report_compute"``); never a value per request
     :ptype what: str
+    :param rows: the rows the work carried, when the caller knows them
+    :ptype rows: int
     :return: nothing
     :rtype: None
     """
     _SERVING_FALLBACKS.labels(tier=_TIER, name=what).inc()
+    slow_path(f"shared_arrow.serving.{what}", rows, "the shared arrow workers could not take it")
 
 
 def _weakly(method: Callable[[int], object]) -> Callable[[int], object]:

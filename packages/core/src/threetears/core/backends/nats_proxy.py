@@ -118,7 +118,7 @@ from threetears.core.security.door_request import (
 # object because this module has `from __future__ import annotations`.
 from threetears.nats.errors import NoRespondersError, RequestError, RequestTimeoutError
 from threetears.nats.subjects import Subject, Subjects
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 
 if TYPE_CHECKING:
     from threetears.nats import BoundedRequester
@@ -2830,7 +2830,10 @@ class _ProxyConnection:
             _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
         )
         fits = budget is None or len(rows.ipc) + _COPY_ENVELOPE_ALLOWANCE_BYTES <= budget
-        return rows if fits else None
+        if not fits:
+            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
+            return None
+        return rows
 
     def copy_budget_bytes(self) -> int | None:
         """the bytes one ``l3.tx.copy`` request is sized to: the hub's announced request cap, or its reply cap when
@@ -2928,6 +2931,10 @@ class _ProxyConnection:
         subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
         appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
         if rows is None:
+            if not self.copy_arrow:
+                slow_path("nats_proxy.copy_json", len(records), "the hub reads no arrow copy")
+            elif not arrow_copy_available():
+                slow_path("nats_proxy.copy_json", len(records), "pyarrow is not installed")
             payload = await _on_copy_thread(self._copy_payload, table_name, columns, records)
             response = await self.tx_request(subject, {**payload, **appending}, offload_encode="copy")
         else:

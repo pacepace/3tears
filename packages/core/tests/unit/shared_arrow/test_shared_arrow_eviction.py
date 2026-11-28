@@ -48,6 +48,16 @@ ROWS = 200_000
 TABLE = "t"
 
 
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
+
+
+def _slow_rows(site: str) -> int:
+    """the rows ``site`` carried through its slow path in this process (``threetears_slow_path_rows_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_rows_total", {"site": site}) or 0)
+
+
 def _table(value: int, rows: int = ROWS) -> pa.Table:
     """a table whose column ``a`` is ``value`` in every row, and a text column beside it.
 
@@ -455,3 +465,9 @@ class TestServingFallbacksAreCounted:
         what = f"fallback-{uuid.uuid4().hex[:8]}"
         serving_fallback_counted(what)
         assert _sample("threetears_cache_serving_fallbacks_total", what) == 1
+
+    def test_a_consumers_fallback_is_a_slow_path(self) -> None:
+        what = f"fallback-{uuid.uuid4().hex[:8]}"
+        serving_fallback_counted(what, rows=7)
+        assert _slow(f"shared_arrow.serving.{what}") == 1
+        assert _slow_rows(f"shared_arrow.serving.{what}") == 7
