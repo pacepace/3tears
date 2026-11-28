@@ -75,3 +75,32 @@ were, and lets a `local` part give way to its saved twin.
 |---|---|---|
 | **samhla** (React, Vite) | `useChatTurns` on its chat page; its own components draw reasoning, tool rows, answers, notes, sheets and questions | its agent turn emits these events over the channels WebSocket's `stream` frames, and its history route returns the same parts |
 | **metallm** (next) | `applyEvent`/`settle` in its conversation store in place of `streamingRounds`/`withTool`/`roundDispatched`; its `ReplySteps`, `ReplyRounds` and reasoning `<details>` draw the parts | its `round_dispatched`, `service_tool_calling` and `reasoning_token` frames become `part`/`delta`/`update` events; a message's saved `rounds` become its parts |
+
+## The turn line
+
+While a turn runs, the person can keep typing: each message waits, and can be taken back until it is
+taken. When the turn ends (finished, failed or stopped), everything still waiting goes together, in
+the order sent, as the next turn. Stop ends only the running turn; what waits stays and runs next.
+The server side is `threetears.conversations`' `TurnLine`, whose events reach the page as `turn_line`
+frames.
+
+```js
+import { useTurnLine } from "@3tears/web-chat/react";
+
+const line = useTurnLine(conversationId, (frame) => socket.send(JSON.stringify(frame)));
+socket.onmessage = (e) => line.apply(e.data) || turns.apply(e.data);   // a line frame, else a turn event
+useEffect(() => line.refresh(), [conversationId]);                       // what waits now, after (re)opening
+line.busy && <button onClick={line.stop} disabled={line.stopping}>Stop</button>;
+line.waiting.map((m) => <Waiting key={m.message_id} text={m.text} onTakeBack={() => line.takeBack(m.message_id)} />);
+```
+
+Without React: `applyLineFrame(state, frame, conversationId)` from `IDLE`, `markStopping(state)`,
+`parseLineFrame(raw)`, and the frames a page sends: `stopFrame`, `takeBackFrame`, `waitingFrame`.
+
+| Frame `kind` | Effect on the line |
+|---|---|
+| `queued` | its messages join the end of `waiting` (once each) |
+| `taken_back`, `taken` | its messages leave `waiting` |
+| `started` | `busy` |
+| `stopped`, `ended`, `failed` | not `busy`, not `stopping` |
+| `waiting` | a snapshot: `busy` and `waiting` as the server has them |

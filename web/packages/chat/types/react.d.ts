@@ -18,5 +18,30 @@ export function useChatTurns(initial?: Part[]): {
     settle: (saved: Part[]) => void;
     reset: (saved?: Part[]) => void;
 };
+/** @typedef {import("./line.js").Waiting} Waiting */
+/** @typedef {import("./line.js").LineState} LineState */
+/**
+ * The shown conversation's turn line and what the person can do to it, for a page the app draws:
+ * - `busy`, `stopping`, `waiting`: a turn runs, a stop is on its way, the messages waiting (oldest first)
+ * - `apply(frame)`: a frame from the server (an object, or its JSON text); returns false when it was no line frame
+ * - `stop()`: stop the running turn (what waits stays, and runs next)
+ * - `takeBack(messageId)`: take a waiting message back before its turn
+ * - `refresh()`: ask what waits now (on opening the conversation, after a reconnect)
+ * - `reset()`: another conversation: nothing known yet
+ * `send` puts a frame (an object) on the app's transport. A new conversationId starts from nothing known.
+ * @param {string} conversationId
+ * @param {(frame: Record<string, unknown>) => void} send
+ * @returns {LineState & { apply: (frame: unknown) => boolean, stop: () => void,
+ *   takeBack: (messageId: string) => void, refresh: () => void, reset: () => void }}
+ */
+export function useTurnLine(conversationId: string, send: (frame: Record<string, unknown>) => void): LineState & {
+    apply: (frame: unknown) => boolean;
+    stop: () => void;
+    takeBack: (messageId: string) => void;
+    refresh: () => void;
+    reset: () => void;
+};
 export type Part = import("./turns.js").Part;
 export type NewPart = import("./turns.js").NewPart;
+export type Waiting = import("./line.js").Waiting;
+export type LineState = import("./line.js").LineState;
