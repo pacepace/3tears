@@ -1011,7 +1011,17 @@ class CopyCheckpoints:
             kinds = {taken.kinds[name] for name in whole}
             kind = next(k for k in ("cold_start", "schema_change", "rolling_upgrade") if k in kinds)
             return _Plan(table, None, why=_WHOLE_TOUCH, kind=kind)
-        return _Plan(table, prior, scopes=frozenset(s for scopes in followed.values() for s in scopes or ()))
+        # each touched scope named as the derived table names it: a followed table may name the same value with its
+        # own prefix (an LSF table's ``lsf:state:IL`` beside a panel's ``state:IL``), and a scope kept in the followed
+        # table's naming never matched a derived part, so the checkpoint kept that part stale
+        prefixes = {t.name: t.scope[1] for t in self._tables if t.scope is not None}
+        own = table.scope[1] if table.scope is not None else ""
+        scopes = frozenset(
+            own + s[len(prefixes.get(name, "")) :] if s.startswith(prefixes.get(name, "")) else s
+            for name, touched in followed.items()
+            for s in touched or ()
+        )
+        return _Plan(table, prior, scopes=scopes)
 
     async def _write_locked(
         self,
