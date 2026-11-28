@@ -862,6 +862,29 @@ async def test_a_derived_table_is_rewritten_only_in_the_scopes_the_followed_tabl
     assert not [sql for sql, _ in copy.statements if '"needles"' in sql]
 
 
+async def test_a_derived_table_named_by_its_own_prefix_is_rewritten_in_the_followed_tables_scopes() -> None:
+    # a followed table and a derived table may name the same scope value with different prefixes (an LSF table's
+    # ``lsf:state:IL`` beside a panel's ``state:IL``): a touch of the followed table's scope rewrites the derived
+    # table's part of that value, or a replica starting from the checkpoint serves the derived table stale
+    votes = _tables()[0]
+    panel = FollowedTable(name=_NEEDLES, key=_VOTES_KEY, columns=votes.columns, scope=("state", "panel:"))
+    copy, checkpoints, _, _ = await _derived_world(panel)
+    first = (await checkpoints.newest())[0]
+    copy.put(_VOTES, _votes(_state("VA", 50) + _state("IL", 10, votes=7)), "v2", 2)
+    _derive(copy, _state("VA", 50) + _state("IL", 10, votes=7))
+    checkpoints.applied(10, {_VOTES: frozenset({"state:IL"})})
+    copy.statements.clear()
+    second = await checkpoints.write(copy.read)
+    assert second is not None
+    assert [params for sql, params in copy.statements if '"needles"' in sql] == [[["IL"]]]
+    assert [p for p in second.tables[_NEEDLES].parts if p[1] == "panel:VA"] == [
+        p for p in first.tables[_NEEDLES].parts if p[1] == "panel:VA"
+    ]
+    il = [p for p in second.tables[_NEEDLES].parts if p[1] == "panel:IL"]
+    assert il and il != [p for p in first.tables[_NEEDLES].parts if p[1] == "panel:IL"]
+    assert not _whole_reads(copy, _NEEDLES)
+
+
 async def test_a_derived_table_is_read_whole_when_a_followed_table_was() -> None:
     copy, checkpoints, _, _ = await _derived_world(_needles())
     copy.put(_VOTES, _votes(_state("VA", 5)), "v2", 2)
