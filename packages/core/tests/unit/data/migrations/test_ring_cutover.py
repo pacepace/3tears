@@ -30,6 +30,11 @@ NOTE_WHOLE_TRIGGER = "threetears_change_note_whole_write"
 _NEVER_WAITS_SECONDS = 5.0
 
 
+def _oid(schema: str) -> int:
+    """the schema's oid in the stand-in catalog: one per name."""
+    return int.from_bytes(schema.encode()[:4].ljust(4, b"\0"), "big") ^ len(schema)
+
+
 @dataclass
 class _Lock:
     """the database's DDL lock, as a session lock: the session holding it and how many holds it has."""
@@ -85,7 +90,7 @@ class _Conn:
             return [
                 {"schema": s, "table_name": t, "trigger_name": g}
                 for s, t, g, f in sorted(self.triggers)
-                if s in schemas
+                if _oid(s) in schemas
                 and (g in names or f.startswith(("threetears_note_", "threetears_change_note")) or f in ring)
             ]
         if "pg_proc" in query:
@@ -93,14 +98,14 @@ class _Conn:
             return [
                 {"schema": s, "name": n, "args": a}
                 for n, a, s in sorted(self.functions, key=lambda f: (f[2], f[0]))
-                if s in schemas
+                if _oid(s) in schemas
             ]
         if "pg_class" in query:
             names, schemas = args
-            return [{"schema": s, "table_name": t} for s, t in sorted(self.tables) if t in names and s in schemas]
+            return [{"schema": s, "table_name": t} for s, t in sorted(self.tables) if t in names and _oid(s) in schemas]
         if "pg_namespace" in query:
             held = {s for s, *_ in self.triggers} | {f[2] for f in self.functions} | {s for s, _ in self.tables}
-            return [{"schema": s} for s in sorted(held)]
+            return [{"schema_oid": _oid(s)} for s in sorted(held)]
         raise AssertionError(f"unexpected read: {query}")
 
     async def execute(self, query: str, *args: Any) -> str:

@@ -80,12 +80,13 @@ _SKIPPED_SCHEMAS: Final = (
     r"AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp\_%'"
 )
 
-#: every schema of the database a lookup reads, named once: the drops' catalog reads bind this list
-#: (``n.nspname = ANY(...)``), so each says the schemas it looks in. All of them, on purpose: the step runs once per
+#: every schema of the database a lookup reads, named once: the drops' catalog reads bind their oids
+#: (``relnamespace = ANY($n::oid[])``), so each says the schemas it looks in, by oid as YugabyteDB compares a catalogue
+#: name with a text array only cast (an oid needs none). All of them, on purpose: the step runs once per
 #: database (the boot migration), and a table's triggers live in its own schema while its note function lives in the
 #: ring's (``_TRIGGERS_SQL``'s why), so a lookup held to one schema would leave the others' triggers in place
 _SCHEMAS_SQL: Final = f"""
-SELECT n.nspname::text AS schema FROM pg_namespace n WHERE {_SKIPPED_SCHEMAS} ORDER BY 1
+SELECT n.oid AS schema_oid FROM pg_namespace n WHERE {_SKIPPED_SCHEMAS} ORDER BY 1
 """
 
 #: a note function's name: a table's own (``threetears_note_`` and a digest of its schema and table) or the ring's
@@ -108,7 +109,7 @@ FROM pg_trigger g
 JOIN pg_class c ON c.oid = g.tgrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_proc p ON p.oid = g.tgfoid
-WHERE NOT g.tgisinternal AND n.nspname = ANY($2::text[])
+WHERE NOT g.tgisinternal AND c.relnamespace = ANY($2::oid[])
   AND (g.tgname::text = ANY($1::text[]) OR {_RING_FUNCTION_NAME})
 ORDER BY 1, 2, 3
 """
@@ -117,7 +118,7 @@ ORDER BY 1, 2, 3
 _FUNCTIONS_SQL: Final = f"""
 SELECT n.nspname::text AS schema, p.proname::text AS name, pg_get_function_identity_arguments(p.oid) AS args
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE n.nspname = ANY($1::text[]) AND {_RING_FUNCTION_NAME}
+WHERE p.pronamespace = ANY($1::oid[]) AND {_RING_FUNCTION_NAME}
 ORDER BY 1, 2, 3
 """
 
@@ -125,7 +126,7 @@ ORDER BY 1, 2, 3
 _TABLES_SQL: Final = """
 SELECT n.nspname::text AS schema, c.relname::text AS table_name
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = ANY($2::text[]) AND c.relkind = 'r' AND c.relname::text = ANY($1::text[])
+WHERE c.relnamespace = ANY($2::oid[]) AND c.relkind = 'r' AND c.relname::text = ANY($1::text[])
 ORDER BY 1, 2
 """
 
@@ -201,7 +202,7 @@ async def _drop_under_lock(session: MigrationSession) -> RingDropped:
     triggers: list[str] = []
     functions: list[str] = []
     tables: list[str] = []
-    schemas = [str(row["schema"]) for row in await session.query(_SCHEMAS_SQL)]
+    schemas = [int(row["schema_oid"]) for row in await session.query(_SCHEMAS_SQL)]
     for row in await session.query(_TRIGGERS_SQL, list(_TRIGGER_NAMES), schemas):
         schema, table, trigger = str(row["schema"]), str(row["table_name"]), str(row["trigger_name"])
         await session.execute(
