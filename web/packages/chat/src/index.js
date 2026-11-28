@@ -2,4 +2,7 @@
 // app's own parts), from the server's stream events and its stored history, with stable ids so nothing
 // shown is replaced or moved. No framework and no styling: the app draws every part. React hooks are
 // in "/react".
+/** @typedef {import("./turns.js").Part} Part */
+/** @typedef {import("./turns.js").NewPart} NewPart */
+/** @typedef {import("./turns.js").TurnEvent} TurnEvent */
 export { PART_KINDS, TOOL_STATUSES, addLocal, applyEvent, applyEvents, parseEvent, settle } from "./turns.js";
