@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### datasources: ``read_counted_arrow`` is ``read_counted`` answering one Arrow table (2026-11-28)
+
+**Added:** ``threetears.datasources.query_client.read_counted_arrow(client, datasource_name, *, columns, relation, key,
+rows, types, where=None, where_in=None, not_null=(), page_size=..., max_pages=10_000) -> pyarrow.Table``. The same
+pages, the same check against ``rows`` (the same ``IncompleteReadError`` text) and the same ``not_null`` as
+``read_counted``, each page asked by ``query_arrow`` with ``types`` as ``read_all_arrow``'s are, so no row is a Python
+object; an empty part is an empty table of ``types``. ``read_counted`` and it are one private read, so the count check
+lives once. The reports pod's LSF rail read (``LsfWarehouse.read_part``) is its caller. The no-whole-reads walk judges
+it as it judges ``read_counted``.
+
 ### core: a copy's held rows are typed for the rail in ``copy_rail.rail_typed`` (2026-11-28)
 
 **Changed:** the delta-file merge's typing of held rows as the L3 rail answers them moved from ``copy_follower`` into

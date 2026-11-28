@@ -12,6 +12,7 @@ that cannot be keyed (a NULL contest or geography) left out.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import sqlite3
@@ -19,18 +20,23 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from uuid import uuid7
 
+import pyarrow as pa
 import pytest
 from pydantic import Field, ValidationError
+from threetears.core.backends.arrow_reply import reply_rows
 
 from threetears.core.wire import TolerantWireModel
 from threetears.datasources.drivers.sql_fragments import build_filter
 from threetears.datasources.query_client import (
+    DatasourceArrowResult,
+    DatasourceQueryResponse,
     DatasourceQueryResult,
     IncompleteReadError,
     RelationFingerprintRequest,
     RelationFingerprintResult,
     read_all,
     read_counted,
+    read_counted_arrow,
 )
 
 _RELATION = "projections"
@@ -104,6 +110,7 @@ class _SqlWarehouse:
         )
         self.insert(rows)
         self.pages: list[str] = []
+        self.dict_asks = 0
         self.page_params: list[list[Any]] = []
         self.fingerprints: list[dict[str, Any]] = []
         self.after_fingerprint: Callable[[_SqlWarehouse], None] | None = None
@@ -136,11 +143,42 @@ class _SqlWarehouse:
         :return: its rows
         :rtype: DatasourceQueryResult
         """
+        self.dict_asks += 1
+        return self._run(query, params)
+
+    def _run(self, query: str, params: list[Any] | None) -> DatasourceQueryResult:
         bound = list(params or [])
         self.pages.append(query)
         self.page_params.append(bound)
         rows = [dict(row) for row in self._db.execute(_sqlite(query), bound).fetchall()]
         return DatasourceQueryResult(rows=rows, row_count=len(rows), truncated=False, correlation_id=uuid7())
+
+    async def query_arrow(
+        self, datasource_name: str, query: str, *, params: list[Any] | None = None, types: Any, **_: Any
+    ) -> DatasourceArrowResult:
+        """run one page and answer it as the hub's Arrow reply: the JSON it would send, read by the client's own
+        Arrow parse (on a thread, as the client parses).
+
+        :return: its rows, one Arrow table
+        :rtype: DatasourceArrowResult
+        """
+        page = self._run(query, params)
+        reply = DatasourceQueryResponse(
+            success=True,
+            rows=page.rows,
+            row_count=page.row_count,
+            truncated=False,
+            correlation_id=page.correlation_id,
+        )
+        sent = reply.model_dump_json().encode()
+        parsed = await asyncio.to_thread(reply_rows, sent, types, bytes_mark=False)
+        return DatasourceArrowResult(
+            rows=parsed.rows,
+            truncated=parsed.truncated,
+            max_reply_bytes=parsed.reply_cap,
+            rows_bytes=len(sent),
+            correlation_id=page.correlation_id,
+        )
 
     def _fingerprint(
         self, key: Sequence[str], where: Mapping[str, Any], where_in: Mapping[str, Sequence[Any]], group_by: str | None
@@ -329,25 +367,34 @@ class TestReadAllTakesSetAndTypedFilters:
         assert warehouse.pages == []
 
 
+async def _read_counted_dicts(warehouse: _SqlWarehouse, rows: int, **options: Any) -> list[dict[str, Any]]:
+    """``read_counted`` over the TX part of the projections, the run, level and quantity sets, keyed rows only.
+
+    :return: the rows
+    :rtype: list[dict[str, Any]]
+    """
+    return await read_counted(
+        warehouse,  # type: ignore[arg-type]
+        "lsf",
+        columns=_COLUMNS,
+        relation=_RELATION,
+        key=_KEY,
+        rows=rows,
+        **{
+            "where": {"state_code": "TX"},
+            "where_in": _SETS,
+            "not_null": ("contest", "geo_id"),
+            "page_size": 4,
+            **options,
+        },
+    )
+
+
 class TestReadCountedProvesTheRowsAgainstTheCount:
     """``read_counted`` pages the part and returns it only when it holds exactly the rows counted."""
 
     async def _read(self, warehouse: _SqlWarehouse, rows: int, **options: Any) -> list[dict[str, Any]]:
-        return await read_counted(
-            warehouse,  # type: ignore[arg-type]
-            "lsf",
-            columns=_COLUMNS,
-            relation=_RELATION,
-            key=_KEY,
-            rows=rows,
-            **{
-                "where": {"state_code": "TX"},
-                "where_in": _SETS,
-                "not_null": ("contest", "geo_id"),
-                "page_size": 4,
-                **options,
-            },
-        )
+        return await _read_counted_dicts(warehouse, rows, **options)
 
     async def test_the_counted_rows_come_back_across_pages_with_the_unkeyable_rows_left_out(self) -> None:
         rows = _rows()
@@ -394,6 +441,103 @@ class TestReadCountedProvesTheRowsAgainstTheCount:
         warehouse = _SqlWarehouse(_rows())
 
         assert await self._read(warehouse, 0, where_in={"run_id": []}) == []
+        assert warehouse.pages == []
+        with pytest.raises(IncompleteReadError):
+            await self._read(warehouse, 3, where_in={"run_id": []})
+
+    async def test_a_negative_count_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="negative"):
+            await self._read(_SqlWarehouse(_rows()), -1)
+
+
+_TYPES: Mapping[str, Any] = {
+    "state_code": pa.string(),
+    "run_id": pa.int64(),
+    "contest": pa.string(),
+    "geo_level": pa.string(),
+    "geo_id": pa.string(),
+    "quantity": pa.string(),
+    "value": pa.float64(),
+}
+
+
+class TestReadCountedArrowIsReadCountedAsOneTable:
+    """``read_counted_arrow`` is ``read_counted``: the same pages, the same count check, the same ``not_null``, its
+    rows one Arrow table of ``types``, every page asked as Arrow (no row a Python object)."""
+
+    async def _read(self, warehouse: _SqlWarehouse, rows: int, **options: Any) -> Any:
+        return await read_counted_arrow(
+            warehouse,  # type: ignore[arg-type]
+            "lsf",
+            columns=_COLUMNS,
+            relation=_RELATION,
+            key=_KEY,
+            rows=rows,
+            types=_TYPES,
+            **{
+                "where": {"state_code": "TX"},
+                "where_in": _SETS,
+                "not_null": ("contest", "geo_id"),
+                "page_size": 4,
+                **options,
+            },
+        )
+
+    async def test_the_rows_are_read_counteds_across_pages_every_page_asked_as_arrow(self) -> None:
+        """Flips if the Arrow read answers other rows, order or types than read_counted, or asks a page as dicts."""
+        rows = _rows()
+        expected = _expected(rows, {101, 103}, {"state", "cd"}, {"dem_2way", "counted_dem_2way"}, "TX")
+        as_dicts = await _read_counted_dicts(_SqlWarehouse(rows), len(expected))
+        warehouse = _SqlWarehouse(rows)
+
+        table = await self._read(warehouse, len(expected))
+
+        assert isinstance(table, pa.Table)
+        assert table.schema == pa.schema(list(_TYPES.items()))
+        assert len(warehouse.pages) > 2
+        assert "contest IS NOT NULL AND geo_id IS NOT NULL" in warehouse.pages[0]
+        assert warehouse.dict_asks == 0
+        assert warehouse.fingerprints == []
+        assert table.to_pylist() == as_dicts
+
+    async def test_a_read_short_of_the_count_raises_as_read_counted_does(self) -> None:
+        rows = _rows()
+        expected = _expected(rows, {101, 103}, {"state", "cd"}, {"dem_2way", "counted_dem_2way"}, "TX")
+
+        with pytest.raises(IncompleteReadError) as dicts:
+            await _read_counted_dicts(_SqlWarehouse(rows), len(expected) + 1)
+        with pytest.raises(IncompleteReadError) as arrow:
+            await self._read(_SqlWarehouse(rows), len(expected) + 1)
+        assert str(arrow.value) == str(dicts.value)
+
+    async def test_a_read_past_the_count_raises_as_read_counted_does(self) -> None:
+        rows = _rows()
+        expected = _expected(rows, {101, 103}, {"state", "cd"}, {"dem_2way", "counted_dem_2way"}, "TX")
+
+        with pytest.raises(IncompleteReadError, match="more rows than counted") as arrow:
+            await self._read(_SqlWarehouse(rows), len(expected) - 1)
+        with pytest.raises(IncompleteReadError) as dicts:
+            await _read_counted_dicts(_SqlWarehouse(rows), len(expected) - 1)
+        assert str(arrow.value) == str(dicts.value)
+
+    async def test_without_the_null_filter_the_null_keyed_rows_fail_the_count(self) -> None:
+        """Flips if ``not_null`` stops reaching the statement: the NULL-contest rows the count left out come back."""
+        rows = _rows()
+        expected = _expected(rows, {101, 103}, {"state", "cd"}, {"dem_2way", "counted_dem_2way"}, "TX")
+
+        with pytest.raises(IncompleteReadError):
+            await self._read(_SqlWarehouse(rows), len(expected), not_null=())
+        table = await self._read(_SqlWarehouse(rows), len(expected))
+        assert table["contest"].null_count == 0
+
+    async def test_an_empty_set_is_an_empty_table_of_its_types_and_no_statement(self) -> None:
+        warehouse = _SqlWarehouse(_rows())
+
+        empty = await self._read(warehouse, 0, where_in={"run_id": []})
+
+        assert isinstance(empty, pa.Table)
+        assert empty.num_rows == 0
+        assert empty.schema == pa.schema(list(_TYPES.items()))
         assert warehouse.pages == []
         with pytest.raises(IncompleteReadError):
             await self._read(warehouse, 3, where_in={"run_id": []})

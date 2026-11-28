@@ -5345,12 +5345,13 @@ _READ_COUNTED = """
 """
 
 
-def test_a_read_counted_part_is_judged_by_its_filters_against_its_relations_key(tmp_path: Path) -> None:
-    """Flips if ``read_counted`` (reports #61 R4) passes on any narrowing keyword whatever it narrows by: a part named
-    by the relation's key (an equality or a set) is keyed, one named by another column is the non-key read it is."""
-    found = _symbols(
-        _config(tmp_path, {"lsf.py": _READ_COUNTED}, relation_producers={"LsfRelations.relation": ("run_id",)})
-    )
+@pytest.mark.parametrize("helper", ["read_counted", "read_counted_arrow"])
+def test_a_read_counted_part_is_judged_by_its_filters_against_its_relations_key(tmp_path: Path, helper: str) -> None:
+    """Flips if ``read_counted`` (reports #61 R4) or ``read_counted_arrow`` passes on any narrowing keyword whatever it
+    narrows by: a part named by the relation's key (an equality or a set) is keyed, one named by another column is the
+    non-key read it is."""
+    source = _READ_COUNTED.replace("read_counted", helper)
+    found = _symbols(_config(tmp_path, {"lsf.py": source}, relation_producers={"LsfRelations.relation": ("run_id",)}))
     functions = {function for function, _ in found}
     assert "LsfWarehouse.read_part" not in functions and "LsfWarehouse.read_runs" not in functions, found
     assert ("LsfWarehouse.read_ok", "non-key-where produced.lsfrelations__relation") in found, found
