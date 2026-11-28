@@ -183,7 +183,7 @@ from threetears.core.collections.schema_backed import (
     collection_for_schema,
 )
 from threetears.core.coordination.lease import KVLease
-from threetears.core.ddl.row_epoch import observe_epoch
+from threetears.core.ddl.row_epoch import LANE_MARK_SEPARATOR, LANE_PREFIX, observe_epoch
 from threetears.core.entities.base import BaseEntity
 from threetears.core.eviction import Declared, Policy
 from threetears.core.tenancy import TENANT_BY_SCHEMA
@@ -210,11 +210,11 @@ SCOPE_EPOCHS_TABLE: Final = "scope_epochs"
 WHOLE: Final = "*"
 
 #: what leads a lane's rows: its record ``*lane:<name>``, and its marks ``*lane:<name>|<scope>`` (the module's "Lanes");
-#: no scope a caller names may start with it
-_LANE_PREFIX: Final = "*lane:"
+#: no scope a caller names may start with it. Declared in ``ddl.row_epoch``, which a load's own touch names them by
+_LANE_PREFIX: Final = LANE_PREFIX
 
 #: what parts a lane's mark from the scope it holds
-_MARK: Final = "|"
+_MARK: Final = LANE_MARK_SEPARATOR
 
 #: a lane's name: short, plain, never holding the mark's separator
 _LANE_NAME: Final = re.compile(r"[a-z0-9_-]{1,40}")

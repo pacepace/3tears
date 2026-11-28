@@ -86,9 +86,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -99,6 +100,8 @@ __all__ = [
     "BUCKET_COLUMN",
     "EPOCH_COLUMN",
     "GONE_COLUMN",
+    "LANE_MARK_SEPARATOR",
+    "LANE_PREFIX",
     "MAX_TRANSACTION_AGE_MS",
     "ROW_STAMPED",
     "RowEpoch",
@@ -115,6 +118,9 @@ __all__ = [
     "bucket_split_sql",
     "bucket_sql",
     "key_hash_sql",
+    "lane_mark",
+    "lane_record",
+    "touch_lane_marks",
     "restore_declaration",
     "declared_versions",
     "stamped_restore_declaration",
@@ -397,6 +403,126 @@ def touch_last_epoch_sql(quoted_table: str) -> str:
         "SELECT unnest($2::text[]), 0, $1::bigint, now(), now() ON CONFLICT (scope) DO UPDATE SET "
         f"last_epoch = GREATEST(COALESCE({quoted_table}.last_epoch, 0), EXCLUDED.last_epoch)"
     )
+
+
+#: what leads a writer lane's rows in a scope epochs table (``ScopeEpochs``' "Lanes"): its record ``*lane:<name>``, and
+#: its marks ``*lane:<name>|<scope>``. Here, not in ``scope_epochs``, so a load's own touch (``SqlL3Backend.load_files``,
+#: the hub's broker for a load it runs) names a lane's rows exactly as ``ScopeEpochs`` does
+LANE_PREFIX: Final[str] = "*lane:"
+
+#: what parts a lane's mark from the scope it holds
+LANE_MARK_SEPARATOR: Final[str] = "|"
+
+#: a lane's name: short, plain, never holding the mark's separator
+_LANE_NAME: Final = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def _checked_lane(lane: str) -> str:
+    """``lane``, refused when it is not a lane's name.
+
+    :param lane: the lane
+    :ptype lane: str
+    :return: the lane
+    :rtype: str
+    :raises ValueError: when it is not lowercase letters, digits, '_' or '-', at most 40
+    """
+    if not _LANE_NAME.fullmatch(lane):
+        raise ValueError(f"a lane's name is lowercase letters, digits, '_' or '-', at most 40; got {lane!r}")
+    return lane
+
+
+def lane_record(lane: str) -> str:
+    """a lane's record: the scope epochs row holding its write in progress.
+
+    :param lane: the lane
+    :ptype lane: str
+    :return: ``*lane:<lane>``
+    :rtype: str
+    :raises ValueError: when ``lane`` is not a lane's name
+    """
+    return f"{LANE_PREFIX}{_checked_lane(lane)}"
+
+
+def lane_mark(lane: str, scope: str) -> str:
+    """a lane's mark of a scope it touched; ``scope`` empty for the prefix every mark of the lane starts with.
+
+    :param lane: the lane
+    :ptype lane: str
+    :param scope: the scope
+    :ptype scope: str
+    :return: ``*lane:<lane>|<scope>``
+    :rtype: str
+    :raises ValueError: when ``lane`` is not a lane's name
+    """
+    return f"{LANE_PREFIX}{_checked_lane(lane)}{LANE_MARK_SEPARATOR}{scope}"
+
+
+def _lane_touch_sql(quoted_table: str) -> str:
+    """the statement a load under a writer lane touches its scopes with, before its rows commit: each scope's lane
+    mark marked pending by the write (as ``ScopeEpochs.touch(..., lane=...)`` marks it) and its ``last_epoch`` raised to
+    the load's stamp (as the transaction's touch raises a lane's marks), the mark made when it has none.
+
+    ``$1`` is the stamp, ``$2`` the marks (``text[]``), ``$3`` the write's version, unnested in the select list (no
+    ``FROM``, as :func:`touch_last_epoch_sql`). WHY the marks and not the scopes' own rows: a lane's commit moves exactly
+    the scopes its marks name (a scope with no row yet made then) and folds their ``last_epoch`` into the version row,
+    so a load stamped on the scope's own row was never moved by its lane's commit, nor heard by the next ``begin``.
+
+    WHY no fence on the lane's record (``touch`` reads it with a share lock held to its data transaction's end): a load
+    commits its own transactions, so a lock taken in the touch's would hold nothing over the rows, and a read of the
+    record would be a statement added to every file. A load whose write was superseded (or committed) meanwhile still
+    leaves its marks pending, so the lane's next commit moves its scopes: its rows are heard either way, as ``touch``'s
+    "a write that dies after committing some of its rows leaves them covered by the next write's epochs".
+
+    :param quoted_table: the scope epochs table, quoted
+    :ptype quoted_table: str
+    :return: the statement
+    :rtype: str
+    """
+    t = quoted_table
+    return (
+        f"INSERT INTO {t} (scope, epoch, pending, last_epoch, date_created, date_updated) "  # noqa: S608 - a quoted identifier
+        "SELECT unnest($2::text[]), 0, $3::bigint, $1::bigint, now(), now() ON CONFLICT (scope) DO UPDATE SET "
+        f"pending = GREATEST(COALESCE({t}.pending, 0), EXCLUDED.pending), "
+        f"last_epoch = GREATEST(COALESCE({t}.last_epoch, 0), EXCLUDED.last_epoch), date_updated = now()"
+    )
+
+
+async def touch_lane_marks(
+    conn: Any,
+    quoted_table: str,
+    *,
+    lane: str,
+    version: int,
+    scopes: Sequence[str],
+    stamp: int,
+    batch: int,
+) -> None:
+    """touch a load's ``scopes`` under ``lane`` (:func:`_lane_touch_sql`), one statement a batch of ``batch`` scopes, on
+    ``conn`` in the caller's transaction: as many statements as a load of the default lane sends
+    (:func:`touch_last_epoch_sql`), each naming the lane's marks instead of the scopes.
+
+    :param conn: the touch's connection, its transaction open
+    :ptype conn: Any
+    :param quoted_table: the scope epochs table, quoted
+    :ptype quoted_table: str
+    :param lane: the lane
+    :ptype lane: str
+    :param version: the write's version (``ScopeEpochs.begin(lane=...)``)
+    :ptype version: int
+    :param scopes: the scopes, distinct
+    :ptype scopes: Sequence[str]
+    :param stamp: the load's highest stamp
+    :ptype stamp: int
+    :param batch: the most scopes one statement names
+    :ptype batch: int
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when ``lane`` is not a lane's name
+    """
+    statement = _lane_touch_sql(quoted_table)
+    for start in range(0, len(scopes), batch):
+        marks = [lane_mark(lane, scope) for scope in scopes[start : start + batch]]
+        await conn.execute(statement, stamp, marks, version)
 
 
 #: a stamped table's declaration: one row a key, carrying its last write's epoch

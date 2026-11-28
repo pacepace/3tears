@@ -782,6 +782,8 @@ class LoadingStore(Protocol):
         rows_per_transaction: int,
         timeout_ms: int,
         key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """Insert every row of ``files`` into ``table``, insert-only; a key already held fails the load.
 
@@ -800,6 +802,11 @@ class LoadingStore(Protocol):
         :ptype timeout_ms: int
         :param key_prefixes: the key prefixes the load's rows fall in, which the epoch a broker records for it names
         :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the ``ScopeEpochs`` writer lane the load writes in, whose marks its scope touch names; None for
+            the default lane (a caller names it only under a lane, so a store before it is called as ever)
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress; given with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
         """

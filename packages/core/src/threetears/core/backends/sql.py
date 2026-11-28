@@ -79,7 +79,9 @@ from threetears.core.ddl.row_epoch import (
     AppendOnlyWriteError,
     RowEpoch,
     UnstampedWriteError,
+    lane_record,
     next_epoch,
+    touch_lane_marks,
     touch_last_epoch_sql,
 )
 from threetears.core.ddl.run_markers import record_table_reset, run_marker_insert_sql, table_reset_marker_sql
@@ -1864,10 +1866,18 @@ class SqlL3Backend:
         rows_per_transaction: int,
         timeout_ms: int,
         key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """Insert every row of parquet ``files`` into ``table`` with ``COPY``, committing as it goes. On a direct pool
         the collection records the epoch itself, ``key_prefixes`` with it. On the rail the request names them for the
         broker.
+
+        **Under a writer lane** (``lane``, with the lane's ``write_version``: ``ScopeEpochs``' "Lanes"), a versioned
+        table's touch of each file's scopes names the lane's marks of them, pending by the write, instead of the
+        scopes' own rows (:func:`~threetears.core.ddl.row_epoch.touch_lane_marks`): the lane's commit then moves every
+        scope the load wrote, one with no row yet among them, and hears its stamp. The same statements as the default
+        lane's touch, one a batch of scopes. On the rail the request names the lane (the broker touches the marks).
 
         The load's columns are checked against the table's registered schema first, on either path,
         so a caller's local run refuses what the rail would. On the rail the broker then does it
@@ -1898,12 +1908,17 @@ class SqlL3Backend:
         :ptype timeout_ms: int
         :param key_prefixes: the key prefixes the load's rows fall in, each the leading key columns and their values
         :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the writer lane the load writes in; None for the default lane, whose statements are today's
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress (``ScopeEpochs.begin(lane=...)``); required with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
         :raises ValueError: when no schema is registered for ``table``, no column is named, a column
             is named twice, is not the table's or is one a copy cannot write, the key is not wholly supplied,
             ``rows_per_transaction`` or ``timeout_ms`` is under one, a request's bound connection is
-            open, or a file lacks a column or holds a different number of rows than declared
+            open, or a file lacks a column or holds a different number of rows than declared; when ``lane`` is not
+            a lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
         """
         if _request_l3_conn.get() is not None:
@@ -1931,6 +1946,12 @@ class SqlL3Backend:
             )
         if schema.row_epoch is not None and EPOCH_COLUMN not in columns and constants.get(EPOCH_COLUMN) is None:
             raise _unstamped(table)
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{table}: a load under lane {lane!r} names the lane's write in progress (write_version)"
+                )
         if isinstance(self._pool, LoadingStore):
             # the checks above are the schema's, so both paths refuse alike; what follows is this
             # path's own: the broker copies parquet with its own codecs (so a column a binary copy
@@ -1942,6 +1963,10 @@ class SqlL3Backend:
                     f"{table} declares a row epoch: a load through the broker stamps its rows with one epoch, named "
                     f"as a constant ({EPOCH_COLUMN!r}), so its request names its stamp; this one reads it from the files"
                 )
+            named: dict[str, Any] = {"key_prefixes": key_prefixes} if key_prefixes else {}
+            if lane is not None:
+                # named only under a lane: a default-lane request is exactly today's
+                named = {**named, "lane": lane, "write_version": write_version}
             with stamping_write(_stamp_of(schema, constants.get(EPOCH_COLUMN)), table=table):
                 return await self._pool.load_files(
                     table,
@@ -1950,7 +1975,7 @@ class SqlL3Backend:
                     constants=constants,
                     rows_per_transaction=rows_per_transaction,
                     timeout_ms=timeout_ms,
-                    **({"key_prefixes": key_prefixes} if key_prefixes else {}),
+                    **named,
                 )
         unwritable = [declared[name] for name in names if not schema_sql.copy_writes(declared[name])]
         if unwritable:
@@ -1979,7 +2004,7 @@ class SqlL3Backend:
             ]
             records.sort(key=lambda record: tuple(record[position] for position in key_positions))
             # a versioned table's file touches the scopes its rows name before any of them commit
-            await self._touch_loaded_scopes(schema, names, records)
+            await self._touch_loaded_scopes(schema, names, records, lane=lane, version=write_version)
             for start in range(0, len(records), rows_per_transaction):
                 batch = records[start : start + rows_per_transaction]
                 with _unmask_asyncpg_release_race():
@@ -1993,13 +2018,22 @@ class SqlL3Backend:
         )
         return result
 
-    async def _touch_loaded_scopes(self, schema: TableSchema, names: Sequence[str], records: Sequence[Any]) -> None:
+    async def _touch_loaded_scopes(
+        self,
+        schema: TableSchema,
+        names: Sequence[str],
+        records: Sequence[Any],
+        *,
+        lane: str | None = None,
+        version: int | None = None,
+    ) -> None:
         """touch the scopes a versioned table's loaded file names (``ddl.row_epoch``'s "Every scope a stamped write's
         rows name is touched"), with the file's highest stamp, in a transaction of its own committed before the file's
         first. WHY its own: a load's transactions are marked whole for the change notes, and a scope epochs row written
         in one would be noted with them; and WHY first: a scope touched and its rows then lost only makes a restore
         read a scope with nothing new, while rows committed before their touch could be missed. Nothing for any other
-        table.
+        table. Under a writer lane, the lane's marks of the scopes, pending by its write (:func:`touch_lane_marks`), in
+        as many statements.
 
         :param schema: the table's schema
         :ptype schema: TableSchema
@@ -2007,8 +2041,13 @@ class SqlL3Backend:
         :ptype names: Sequence[str]
         :param records: the file's records
         :ptype records: Sequence[Any]
+        :param lane: the writer lane; None the default one
+        :ptype lane: str | None
+        :param version: the lane's write in progress; required with ``lane``
+        :ptype version: int | None
         :return: nothing
         :rtype: None
+        :raises ValueError: when ``lane`` comes without ``version``
         """
         declared = _versions(schema)
         if declared is None or declared.epochs is None or not records:
@@ -2018,6 +2057,19 @@ class SqlL3Backend:
             return
         quoted = quote_identifier(touched.epochs)
         async with self._pool.acquire() as conn, conn.transaction():
+            if lane is not None:
+                if version is None:
+                    raise ValueError(f"a load under lane {lane!r} names the lane's write in progress (write_version)")
+                await touch_lane_marks(
+                    conn,
+                    quoted,
+                    lane=lane,
+                    version=version,
+                    scopes=touched.scopes,
+                    stamp=touched.s_max,
+                    batch=_TOUCH_BATCH,
+                )
+                return
             for start in range(0, len(touched.scopes), _TOUCH_BATCH):
                 batch = touched.scopes[start : start + _TOUCH_BATCH]
                 await conn.execute(touch_last_epoch_sql(quoted), touched.s_max, list(batch))

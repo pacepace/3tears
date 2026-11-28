@@ -439,6 +439,20 @@ class TestBootCompleteness:
         assert str(Subjects.l3_load_files()) in _build(Principal.HUB).subscribe
         assert str(Subjects.l3_load_files()) not in _build(Principal.REGISTRY).publish
 
+    def test_a_lane_load_has_its_own_door_only_the_hub_answers_and_every_pod_may_send(self) -> None:
+        """Flips if a lane's load (``l3.load_lane_files``) is not granted to the pods that load, answered by the hub
+        alone, or granted to the registry: its own subject is what keeps a hub before lanes from ignoring the lane
+        and stamping the scopes' own rows.
+
+        :return: none
+        :rtype: None
+        """
+        subject = str(Subjects.l3_load_lane_files())
+        assert subject in _build(Principal.HUB).subscribe
+        assert subject in _build(Principal.AGENT_POD).publish
+        assert subject in build_permissions(Principal.TOOL_POD, pod_id=_POD_X).publish
+        assert subject not in _build(Principal.REGISTRY).publish
+
     def test_a_pod_asks_the_notes_for_a_large_commits_keys_and_only_the_hub_answers(self) -> None:
         """a pod following its own tables reads a keys-unknown commit's keys through the broker; the registry
         follows none, so it is not given the request.

@@ -83,6 +83,8 @@ __all__ = [
     "COMMIT_SCOPES_FIELD",
     "COMMIT_S_MIN_FIELD",
     "DELTA_FILES_FIELD",
+    "LOAD_LANE_FIELD",
+    "LOAD_WRITE_VERSION_FIELD",
     "GENERATIONS_FAILED_REPLY_FIELD",
     "GENERATIONS_REPLY_FIELD",
     "GENERATION_BY_EPOCH",
@@ -165,6 +167,14 @@ CHANGED_ROWS_FIELD: Final = "changed_rows"
 #: may hold rows L3 did not take, so no copy applies it until the writer has written it again from L3. A broker built
 #: before it ignores it, and its records name no file. The hub imports this name.
 DELTA_FILES_FIELD: Final = "delta_files"
+
+#: the request fields of an ``l3.load_lane_files`` request (a load under a ``ScopeEpochs`` writer lane): the lane, and
+#: its write in progress (``ScopeEpochs.begin(lane=...)``). The broker touches each file's scopes on the lane's marks,
+#: pending by the write and fenced on the lane's record (``ddl.row_epoch.touch_lane_marks``), never on the scopes' own
+#: rows. Sent only on that subject, which no hub before lanes serves (``Subjects.l3_load_lane_files``'s why). The hub
+#: imports these names.
+LOAD_LANE_FIELD: Final = "lane"
+LOAD_WRITE_VERSION_FIELD: Final = "write_version"
 
 #: the delta files of the commit being made in this context, by table (:func:`naming_delta_files`)
 _DELTA_FILES: ContextVar[Mapping[str, str]] = ContextVar("threetears_commit_delta_files", default={})

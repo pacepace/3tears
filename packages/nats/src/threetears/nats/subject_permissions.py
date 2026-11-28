@@ -1843,6 +1843,7 @@ def _agent_pod(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
         str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops
         f"{ns}.channels.deliver.*",  # publishes finished answers (any inbound channel type)
@@ -2035,6 +2036,7 @@ def _tool_pod(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
         str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops, as the agent pod holds it
         # a datasource, reached the same way: the hub answers ``{ns}.datasource.{name}.query``
@@ -2400,6 +2402,7 @@ def _hub(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
         str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",
         str(Subjects.datasource_query_wildcard()),  # answers every datasource's query subject

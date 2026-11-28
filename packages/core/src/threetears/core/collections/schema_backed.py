@@ -159,6 +159,8 @@ from threetears.core.ddl.row_epoch import (
     bucket_split_sql,
     bucket_sql,
     key_hash_sql,
+    lane_mark,
+    lane_record,
     restore_declaration,
     rising_stamp,
     scope_epoch_index_name,
@@ -4374,6 +4376,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         delta: LoadDelta | None = None,
         on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None = None,
         write_version: int | None = None,
+        lane: str | None = None,
     ) -> int:
         """load the table in L3 from parquet files, then drop what every cache holds of it.
 
@@ -4457,6 +4460,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             full's manifest covers them exactly. None names them in the older, unversioned form, which a recovery always
             reads (decision 53's expand step; its contract makes it required)
         :ptype write_version: int | None
+        :param lane: the ``ScopeEpochs`` writer lane the write ``write_version`` is in (``ScopeEpochs.begin(lane=...)``),
+            required with it: a versioned table's load then touches the scopes its files' rows name on the lane's marks,
+            pending by the write, so the lane's commit moves every one of them (one with no row yet too) and hears the
+            load's stamp. None for the default lane, whose requests are exactly today's. The deleted prefixes' own
+            transaction (``delta.replaces``) takes the lane's turn too, so any scope it touches lands on the lane's marks
+        :ptype lane: str | None
         :return: the rows written
         :rtype: int
         :raises ValueError: when the collection has no durable store, its store cannot load files,
@@ -4473,6 +4482,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: on_commit is given with no delta; a load that saves no delta "
                 f"file has none to hand"
             )
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{type(self).__name__}.load_files: a load under lane {lane!r} names the lane's write in progress "
+                    f"(write_version)"
+                )
         if delta is None:
             self._refuse_unfiled("load_files")
         elif not self.writes_delta_files:
@@ -4496,7 +4512,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"would land among the loaded ones"
             )
         if delta is not None and delta.replaces:
-            await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version)
+            await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
         if not files:
             return 0
         if self.schema.stamps_epoch:
@@ -4518,6 +4534,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             requests = side_by_side_requests(requests, connections)
         elif connections < 1:
             raise ValueError(f"a load runs over at least one connection, not {connections} connections")
+        # named only under a lane: a default-lane load calls the store as ever
+        laned: dict[str, Any] = {"lane": lane, "write_version": write_version} if lane is not None else {}
         written = 0
         slots = asyncio.Semaphore(connections)
         # each file's rows the caller gave, by the file: a request's delta file holds its files' rows alone
@@ -4552,6 +4570,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                                 rows_per_transaction=per_transaction,
                                 timeout_ms=bound,
                                 key_prefixes=[dict(prefix) for prefix in reach.prefixes],
+                                **laned,
                             )
                         except (Exception, asyncio.CancelledError) as exc:
                             if named:
@@ -4738,6 +4757,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None = None,
         *,
         write_version: int | None,
+        lane: str | None = None,
     ) -> None:
         """delete every row of the key prefixes a load replaces, in a transaction of its own committed before the
         load: a load is insert-only, so the rows it replaces leave L3 first. Its delta file names the prefixes
@@ -4752,6 +4772,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None
         :param write_version: the load's write version, naming the delete's delta file (:meth:`load_files`)
         :ptype write_version: int | None
+        :param lane: the load's writer lane: a versioned table's transaction takes its turn, so the scopes it touches
+            land on the lane's marks (``CallerTransaction.take_lane``); None the default lane
+        :ptype lane: str | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the store opens no connection of its own, or as :meth:`delete_prefixes`
@@ -4765,6 +4788,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         async with acquire() as conn, CallerTransaction(conn) as transaction:
             if write_version is not None:
                 transaction.note_write_version(write_version)
+            declared = self.schema.row_epoch
+            if lane is not None and declared is not None and declared.epochs is not None:
+                transaction.take_lane(declared.epochs, lane_mark(lane, ""))
             await self.delete_prefixes(replaces, conn=conn)
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
