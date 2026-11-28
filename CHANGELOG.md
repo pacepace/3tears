@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's held rows are typed for the rail in ``copy_rail.rail_typed`` (2026-11-28)
+
+**Changed:** the delta-file merge's typing of held rows as the L3 rail answers them moved from ``copy_follower`` into
+its own module, ``threetears.core.collections.copy_rail``, whose one public entry, ``rail_typed``, is what the copy
+follower calls and what its tests drive (no test reaches a private name). Its per-value fallback is counted under the
+slow-path site ``copy_rail._rail_column`` (was ``copy_follower._rail_column``, never released).
+
 ### core: ``ScopeEpochs.snapshot`` shares one L3 read among the callers queued behind a read in flight (2026-11-28)
 
 **Changed:** every caller arriving while a snapshot read is in flight now takes the answer of the one read queued

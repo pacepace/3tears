@@ -1,11 +1,15 @@
-"""A held column typed as the L3 rail answers it (``copy_follower._rail_column``, run on every delta-file merge's held
-rows) is made in Arrow's kernels for the types the reports tables carry: a ``NUMERIC`` held as a decimal, an instant
-held as a timestamp (zoned or naive) or as ISO text, a date, a boolean. Each is held to the text or instant the old
-value-by-value path gave (:func:`_per_value`, its oracle here), and proven never to take that path."""
+"""The copy's held rows typed as the L3 rail answers them (:func:`~threetears.core.collections.copy_rail.rail_typed`,
+which the copy follower runs on every delta-file merge's held rows) are made in Arrow's kernels for the types the
+reports tables carry: a ``NUMERIC`` held as a decimal, an instant held as a timestamp (zoned or naive) or as ISO text, a
+date, a boolean. Each is held to the text or instant the old value-by-value path gave (:func:`_per_value`, its oracle
+here, the rule that path ran), and proven never to take that path: the slow path's row counter
+(``threetears_slow_path_rows_total``, :func:`threetears.observe.slow_path`), counted for every value made one by one,
+stays where it was."""
 
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
 from typing import Any
@@ -15,27 +19,51 @@ import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 from prometheus_client import REGISTRY
 
-from threetears.core.collections import copy_follower
-from threetears.core.collections.copy_follower import _rail_column, _rail_python
+from threetears.core.collections.copy_rail import rail_typed
+from threetears.core.collections.epoch_change import key_text
 
 TEXT = pa.string()
 INSTANT = pa.timestamp("us", tz="UTC")
 
+#: the slow path's site when a value is made one by one
+_SITE = {"site": "copy_rail._rail_column"}
+
+
+def _rail_column(column: pa.ChunkedArray, kind: pa.DataType) -> pa.Array:
+    """one column through :func:`rail_typed`, as the copy follower hands it a table of held rows."""
+    types = {"value": kind}
+    return rail_typed(pa.table({"value": column}), types, pa.schema(list(types.items()))).column("value")
+
+
+def _rail_value(value: Any, kind: pa.DataType) -> Any:
+    """a value as the old path made it, one by one: the oracle's rule."""
+    if value is None:
+        return value
+    if pa.types.is_timestamp(kind) and isinstance(value, str):
+        return datetime.fromisoformat(value)
+    if not pa.types.is_string(kind) or isinstance(value, str):
+        return value
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    return key_text(value)
+
 
 def _per_value(values: pa.Array, kind: pa.DataType) -> list[Any]:
-    """the old path's answer: each value made by :func:`_rail_python` (the oracle)."""
-    made: list[Any] = pa.array([_rail_python(value, kind) for value in values.to_pylist()], kind).to_pylist()
+    """the old path's answer: each value made by :func:`_rail_value` (the oracle)."""
+    made: list[Any] = pa.array([_rail_value(value, kind) for value in values.to_pylist()], kind).to_pylist()
     return made
 
 
+def _slow_rows() -> float:
+    return REGISTRY.get_sample_value("threetears_slow_path_rows_total", _SITE) or 0.0
+
+
 @pytest.fixture
-def no_per_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    """fails a test whose column is made value by value."""
-
-    def refuse(value: Any, kind: Any) -> Any:
-        raise AssertionError(f"made value by value: {value!r} as {kind}")
-
-    monkeypatch.setattr(copy_follower, "_rail_python", refuse)
+def no_per_value() -> Iterator[None]:
+    """fails a test whose column is made value by value: the slow path counts each such value."""
+    before = _slow_rows()
+    yield
+    assert _slow_rows() == before, "a column was made value by value"
 
 
 def _decimals(kind: pa.DataType, count: int, seed: int) -> pa.Array:
@@ -152,11 +180,10 @@ def test_another_timestamp_is_the_same_instant(given: pa.DataType, no_per_value:
 def test_a_type_not_made_in_arrow_goes_value_by_value_and_is_counted() -> None:
     """a float held where the rail answers text keeps its ``str`` (Arrow's text of a float differs), and the slow path
     is counted under its site (``threetears.observe.slow_path``), a row each value: never silent."""
-    site = {"site": "copy_follower._rail_column"}
-    before = REGISTRY.get_sample_value("threetears_slow_path_rows_total", site) or 0.0
+    before = _slow_rows()
     made = _rail_column(pa.chunked_array([pa.array([0.1, 1e20, None])]), TEXT)
     assert made.to_pylist() == ["0.1", "1e+20", None]
-    assert (REGISTRY.get_sample_value("threetears_slow_path_rows_total", site) or 0.0) - before == 3.0
+    assert _slow_rows() - before == 3.0
 
 
 #: 100k decimals (decimal128(23, 4)) as text, best of five, Apple M4 2026-11-28: the value-by-value path 129 ms
@@ -165,7 +192,7 @@ def test_a_type_not_made_in_arrow_goes_value_by_value_and_is_counted() -> None:
 _DECIMAL_100K_SECONDS = 0.04
 
 
-def test_100k_decimals_are_text_within_budget() -> None:
+def test_100k_decimals_are_text_within_budget(no_per_value: None) -> None:
     rng = np.random.default_rng(7)
     unscaled = rng.integers(-(10**12), 10**12, 100_000)
     values = pa.chunked_array([pa.array(unscaled, pa.int64()).cast(pa.decimal128(19, 0)).cast(pa.decimal128(23, 4))])

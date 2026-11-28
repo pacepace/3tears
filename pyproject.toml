@@ -649,6 +649,8 @@ module = [
     "threetears.core.collections.copy_follower",
     # and its key work in its worker process (Arrow IPC across)
     "threetears.core.collections.copy_key_work",
+    # and its held rows typed as the L3 rail answers them, in Arrow's kernels
+    "threetears.core.collections.copy_rail",
     # and a copied table's parts, split by its scope column in Arrow, and its locator (an Arrow table)
     "threetears.core.collections.copy_parts",
     # and the copy's apply in its worker process: a change's parts rewritten in Arrow, published as shared Arrow
