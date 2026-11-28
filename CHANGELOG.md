@@ -28,7 +28,7 @@ on its marks (``CallerTransaction.take_lane``), never on a scope's row the other
 **Migration (expand/contract):** new nullable column ``scope_epochs.issued`` (the lanes' counter, on ``*`` alone),
 declared by ``scope_epochs_schema``; the owner's declared tables add it (``ADD COLUMN IF NOT EXISTS issued BIGINT``).
 Writers and readers declaring no lanes never name it; a lane on a table without it is refused with how to add it
-(``LanesNeedIssuedError``). Roll readers first (they read lanes' rows; an older reader would take a lane-held scope as
+(a ``RuntimeError`` naming the column). Roll readers first (they read lanes' rows; an older reader would take a lane-held scope as
 settled), then turn lanes on in the writer.
 
 ### datasources: ``read_counted_arrow`` is ``read_counted`` answering one Arrow table (2026-11-28)

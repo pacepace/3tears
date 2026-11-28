@@ -69,6 +69,10 @@ class EpochsDb:
         names = [column[0] for column in found.description or ()]
         return {str(row[0]): dict(zip(names, row, strict=True)) for row in found.fetchall()}
 
+    def cursor(self) -> Any:
+        """a cursor of the database: a connection with a transaction of its own."""
+        return self._duck.cursor()
+
     def drop_issued(self) -> None:
         """the lanes' column dropped (the migration's down step)."""
         self._duck.execute(f'ALTER TABLE "{TABLE}" DROP COLUMN issued')
@@ -156,7 +160,7 @@ class Conn:
     def __init__(self, db: EpochsDb, conn_id: int) -> None:
         self._db = db
         self.id = conn_id
-        self._cursor = db._duck.cursor()  # noqa: SLF001 - the test database's own connection
+        self._cursor = db.cursor()
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[Conn]:
@@ -192,7 +196,7 @@ class _Pool:
         self._db = db
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
-        return self._db.run(0, self._db._duck.cursor(), sql, params)  # noqa: SLF001
+        return self._db.run(0, self._db.cursor(), sql, params)
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[Conn]:

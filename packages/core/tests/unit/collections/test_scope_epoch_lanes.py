@@ -31,12 +31,9 @@ from threetears.core.collections.scope_epochs import (
     WHOLE,
     EpochRecordBusyError,
     EpochSnapshot,
-    LanesNeedIssuedError,
     ScopeEpochs,
     WriterLease,
     changed_scopes,
-    lane_mark,
-    lane_record,
     scope_epochs_schema,
 )
 
@@ -50,6 +47,16 @@ from packages.core.tests.unit.collections.scope_epochs_db import (
 
 AP = "ap"
 LSF = "lsf"
+
+
+def lane_record(lane: str) -> str:
+    """a lane's record, as the module's "Lanes" names it."""
+    return f"*lane:{lane}"
+
+
+def lane_mark(lane: str, scope: str) -> str:
+    """a lane's mark of a scope, as the module's "Lanes" names it."""
+    return f"*lane:{lane}|{scope}"
 
 
 def _epochs(db: EpochsDb, *, lanes: Iterable[str] = (AP, LSF), **kwargs: Any) -> ScopeEpochs:
@@ -91,25 +98,12 @@ async def _open_write(
 
 
 class _Reads:
-    """a reader's reads, counted: whole reads by why, scopes read again by key, and its statements."""
+    """a reader's reads, counted by the statements each sends: a read of a change is one statement, so a whole read
+    (the writer's record, then the table a page at a time) or scopes read again by key would send more."""
 
-    def __init__(self, db: EpochsDb, reader: ScopeEpochs, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, db: EpochsDb, reader: ScopeEpochs) -> None:
         self.db = db
         self.reader = reader
-        self.whole: list[str] = []
-        self.reread = 0
-        whole, reread = reader._read_whole, reader._reread  # noqa: SLF001 - the reads under test
-
-        async def counted_whole(why: str) -> EpochSnapshot:
-            self.whole.append(why)
-            return await whole(why)
-
-        async def counted_reread(held: EpochSnapshot, changed: list[dict[str, Any]]) -> EpochSnapshot:
-            self.reread += 1
-            return await reread(held, changed)
-
-        monkeypatch.setattr(reader, "_read_whole", counted_whole)
-        monkeypatch.setattr(reader, "_reread", counted_reread)
 
     async def read(self) -> tuple[EpochSnapshot, int]:
         """a snapshot, and the statements it sent."""
@@ -117,9 +111,12 @@ class _Reads:
         snapshot = await self.reader.snapshot()
         return snapshot, len(self.db.statements(before))
 
-    def assert_by_change(self) -> None:
-        assert self.whole == ["first"], f"read whole for {self.whole}: only a cold start reads the table whole"
-        assert self.reread == 0, "a scope was read again by key: the change alone answers"
+    async def settled(self) -> tuple[EpochSnapshot | Unsettled, int]:
+        """the reader's settle, and the statements it read outside any transaction (its reads of the epochs; an
+        abandon's own transaction is apart)."""
+        before = len(self.db.sent)
+        settled = await self.reader.settled()
+        return settled, sum(1 for conn, _, _ in self.db.statements(before) if conn == 0)
 
 
 # -- each lane's commit moves exactly its own scopes ----------------------------------------------------------------
@@ -359,7 +356,7 @@ async def test_abandon_of_one_lane_leaves_the_other_lane_s_write_intact() -> Non
 # -- every interleaving read by its change alone --------------------------------------------------------------
 
 
-async def test_every_interleaving_is_read_by_its_change_never_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_every_interleaving_is_read_by_its_change_never_whole() -> None:
     """Flips if any interleaving of two lanes sends a reader to a whole read (beyond its first), a read of scopes again
     by key, or more than one statement a read. The table holds many settled scopes; each read answers the change."""
     db = EpochsDb()
@@ -368,8 +365,9 @@ async def test_every_interleaving_is_read_by_its_change_never_whole(monkeypatch:
     version = await _begin(db, epochs, None)
     await _write(db, epochs, version, [f"race:{n}" for n in range(300)], None)
     await _commit(db, epochs, version, None)
-    reads = _Reads(db, _epochs(db, lanes=()), monkeypatch)
-    await reads.read()
+    reads = _Reads(db, _epochs(db, lanes=()))
+    _, first = await reads.read()
+    assert first > 1, "the first read is a cold start: the record, then the table"
 
     async def one_statement() -> EpochSnapshot:
         snapshot, statements = await reads.read()
@@ -402,17 +400,16 @@ async def test_every_interleaving_is_read_by_its_change_never_whole(monkeypatch:
     # one lane abandoned while the other writes
     lease = _Lease(held={"ap-writer"})
     writers = {AP: WriterLease(lease, "ap-writer"), LSF: WriterLease(lease, "lsf-writer")}  # type: ignore[arg-type]
-    abandoning = _Reads(db, _epochs(db, lanes=(), writers=writers), monkeypatch)
+    abandoning = _Reads(db, _epochs(db, lanes=(), writers=writers))
     await abandoning.read()
     ap = await _begin(db, epochs, AP)
     lsf = await _begin(db, epochs, LSF)
     await _write(db, epochs, ap, ["state:OH"], AP)
     await _write(db, epochs, lsf, ["lsf:state:OH"], LSF)
-    settled = await abandoning.reader.settled()
+    settled, statements = await abandoning.settled()
     assert isinstance(settled, Unsettled) and settled.pending == {"state:OH"}
+    assert statements == 2, f"an abandon's settle read {statements} statements: its change before and after"
     assert len(snapshot.epochs) >= 300
-    reads.assert_by_change()
-    abandoning.assert_by_change()
 
 
 # -- the default lane is today's ---------------------------------------------------------------------------------
@@ -464,7 +461,7 @@ def test_the_schema_declares_issued_nullable_the_expand_step() -> None:
 async def test_a_lane_on_a_table_without_issued_is_refused_with_how_to_fix_it() -> None:
     """Flips if a lane begins on a table the migration has not reached, or the refusal does not say how to fix it."""
     db = EpochsDb(issued=False)
-    with pytest.raises(LanesNeedIssuedError, match="issued") as raised:
+    with pytest.raises(RuntimeError, match="no column issued") as raised:
         await _begin(db, _epochs(db), AP)
     assert "scope_epochs_schema" in str(raised.value)
 

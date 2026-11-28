@@ -33,7 +33,6 @@ from threetears.core.collections.complete_copy import Unsettled
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.scope_epochs import (
     EpochRecordBusyError,
-    LanesNeedIssuedError,
     ScopeEpochs,
     WriterLease,
     scope_epochs_collection,
@@ -193,7 +192,7 @@ async def test_the_migration_old_table_serves_the_default_lane_and_takes_lanes_o
         version = await _begin(found.pool, plain, None)
         await _touch(found.pool, plain, version, ["state:VA"], None)
         assert await _commit(found.pool, plain, version, None) == version
-        with pytest.raises(LanesNeedIssuedError, match="issued"):
+        with pytest.raises(RuntimeError, match="no column issued"):
             await _begin(found.pool, _epochs(found.pool), AP)
         await found.pool.execute(f"ALTER TABLE {_TABLE} ADD COLUMN IF NOT EXISTS issued BIGINT")
         epochs = _epochs(found.pool)
