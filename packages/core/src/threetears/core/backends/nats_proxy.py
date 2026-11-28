@@ -62,6 +62,8 @@ from threetears.core.backends.broker_generation import (
     GENERATION_UNAVAILABLE_ERROR_CODE,
     GENERATIONS_FAILED_REPLY_FIELD,
     GENERATIONS_REPLY_FIELD,
+    LOAD_LANE_FIELD,
+    LOAD_WRITE_VERSION_FIELD,
     HUB_CAPABILITIES_FIELD,
     forget_reply_generations,
     named_changed_rows,
@@ -75,6 +77,7 @@ from threetears.core.backends.broker_generation import (
     record_reply_generations,
 )
 from threetears.core.backends.read_bounds import read_setting_fields
+from threetears.core.ddl.row_epoch import lane_record
 from threetears.core.backends.protocol import (
     L3AnswerCutError,
     L3_RAIL_ROW_CAP,
@@ -1465,8 +1468,17 @@ class NatsProxyL3Backend:
         timeout_ms: int,
         namespace: str | None = None,
         key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """load one of this principal's tables from files: the ``l3.load_files`` request.
+
+        under a ``ScopeEpochs`` writer lane (``lane``, with its ``write_version``) the request names both
+        (:data:`~threetears.core.backends.broker_generation.LOAD_LANE_FIELD`,
+        :data:`~threetears.core.backends.broker_generation.LOAD_WRITE_VERSION_FIELD`) and goes on
+        ``l3.load_lane_files`` instead, whose broker touches the load's scopes on the lane's marks. a hub before lanes
+        serves no such subject, so the request is refused there (no responder, or the subject not granted), never
+        loaded with its scopes stamped as the default lane's (``Subjects.l3_load_lane_files``' why).
 
         outside any transaction. the broker fetches each file's URL itself (a presigned GET of the
         pod's own warehouse export), reads its parquet, and copies the rows with ``COPY`` into ``table`` --
@@ -1513,14 +1525,25 @@ class NatsProxyL3Backend:
         :param key_prefixes: the key prefixes the load's rows fall in: the request names them (``key_prefixes``), and
             the broker's epoch record too, so a follower reads each as a key range
         :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the writer lane the load writes in; None for the default lane (``l3.load_files``, as ever)
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress; required with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
         :raises ValueError: when no column is named, ``rows_per_transaction`` or ``timeout_ms`` is
-            under one, or the load's wait would pass ``LOAD_FILES_MAX_WAIT_SECONDS``
+            under one, or the load's wait would pass ``LOAD_FILES_MAX_WAIT_SECONDS``; when ``lane`` is not a
+            lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
-        :raises DataLayerUnavailableError: if the broker refuses or does not answer, or answers a
-            count other than the files'
+        :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
+            load), or answers a count other than the files'
         """
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{table}: a load under lane {lane!r} names the lane's write in progress (write_version)"
+                )
         payload = self._load_files_payload(
             table,
             files,
@@ -1539,7 +1562,12 @@ class NatsProxyL3Backend:
             # saved before this request (a table that opts in to delta files): the broker names it in the epoch record
             # it writes for the load, as for a commit's (DELTA_FILES_FIELD)
             payload[DELTA_FILES_FIELD] = named
-        subject = Subjects.l3_load_files(namespace=self.ns).path
+        if lane is None:
+            subject = Subjects.l3_load_files(namespace=self.ns).path
+        else:
+            payload[LOAD_LANE_FIELD] = lane
+            payload[LOAD_WRITE_VERSION_FIELD] = write_version
+            subject = Subjects.l3_load_lane_files(namespace=self.ns).path
         wait = load_wait_seconds(files, rows_per_transaction=rows_per_transaction, timeout_ms=timeout_ms)
         if wait > LOAD_FILES_MAX_WAIT_SECONDS:
             raise ValueError(
@@ -1554,6 +1582,7 @@ class NatsProxyL3Backend:
             "files": len(files),
             "rows": sum(file.rows for file in files),
             "wait_s": wait,
+            **({} if lane is None else {"lane": lane}),
         }
         _logger.info("l3.load_files sent; waiting for the broker's reply", extra={"extra_data": detail})
         try:
@@ -1561,7 +1590,13 @@ class NatsProxyL3Backend:
         except DataLayerUnavailableError:
             _logger.error(
                 "l3.load_files got no reply within its wait: the broker may have lost it (a restart) or may "
-                "still be loading; rows it committed stay committed",
+                "still be loading; rows it committed stay committed"
+                + (
+                    ""
+                    if lane is None
+                    else "; or, for a lane's load, the hub predates lanes and serves no l3.load_lane_files (nothing "
+                    "was loaded: upgrade the hub)"
+                ),
                 extra={"extra_data": detail},
             )
             raise

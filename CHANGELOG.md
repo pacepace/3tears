@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, nats: a bulk load under a writer lane touches the lane's marks (2026-11-28)
+
+**Added:** ``lane=`` on ``SchemaBackedCollection.load_files`` (with its ``write_version``), ``SqlL3Backend.load_files``,
+``NatsProxyL3Backend.load_files`` and ``LoadingStore.load_files``. A versioned table's load under a lane touches each
+file's scopes on the lane's marks (``*lane:<name>|<scope>``), pending by the write, ``last_epoch`` raised to the load's
+stamp (``ddl.row_epoch.touch_lane_marks``), never on the scopes' own rows: the lane's commit moves every scope the load
+wrote (one with no row yet too) and folds its stamp into ``*``. Before, a lane's commit never moved a loaded scope it
+did not name, nor heard its stamp. Same statements per load as a default-lane load: one per 500-scope batch per file.
+``delta.replaces``' delete transaction takes the lane's turn. The default lane's requests and statements are unchanged.
+
+**Wire (expand):** a lane's load goes on a new subject, ``{ns}.l3.load_lane_files`` (``Subjects.l3_load_lane_files``,
+granted to agent and tool pods, answered by the hub), carrying ``lane`` and ``write_version``
+(``LOAD_LANE_FIELD``, ``LOAD_WRITE_VERSION_FIELD``). A hub before it serves and grants no such subject, so a lane's load
+to it is refused (no responder), never stamped as the default lane's; default loads stay on ``l3.load_files``. The hub
+answers the new subject as ``l3.load_files``, touching with ``touch_lane_marks``. ``ddl.row_epoch`` now declares the
+lanes' row names (``LANE_PREFIX``, ``LANE_MARK_SEPARATOR``, ``lane_record``, ``lane_mark``).
+
 ### core: writer lanes in ``ScopeEpochs``: two kinds of write by one writer commit on their own (2026-11-28)
 
 **Added:** ``ScopeEpochs(..., lanes=("ap", "lsf"), writers={lane: WriterLease})`` and ``lane=`` on ``begin``, ``touch``

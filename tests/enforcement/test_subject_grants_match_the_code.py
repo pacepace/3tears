@@ -197,7 +197,7 @@ def _l3(*, truncates: bool = True) -> tuple[str, ...]:
     """the L3 broker subjects ``NatsProxyL3Backend`` requests, every transaction op included.
 
     :param truncates: whether the site empties and reloads tables (``l3.truncate``,
-        ``l3.load_files``); a reader that never does, the registry, is not granted them
+        ``l3.load_files``, ``l3.load_lane_files``); a reader that never does, the registry, is not granted them
     :ptype truncates: bool
     :return: query, batch, truncate, load_files and noted_keys when asked, and each transaction op
     :rtype: tuple[str, ...]
@@ -212,8 +212,16 @@ def _l3(*, truncates: bool = True) -> tuple[str, ...]:
         "rollback",
     )
     # a pod that reloads its tables follows them too: it asks the notes for a large commit's keys (l3.noted_keys)
+    # and loads under a writer lane on their own door (l3.load_lane_files)
     truncate = (
-        (str(Subjects.l3_truncate()), str(Subjects.l3_load_files()), str(Subjects.l3_noted_keys())) if truncates else ()
+        (
+            str(Subjects.l3_truncate()),
+            str(Subjects.l3_load_files()),
+            str(Subjects.l3_load_lane_files()),
+            str(Subjects.l3_noted_keys()),
+        )
+        if truncates
+        else ()
     )
     return (
         str(Subjects.l3_query()),

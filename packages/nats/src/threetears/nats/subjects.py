@@ -2169,6 +2169,25 @@ class Subjects:
         return Subject(path=f"{namespace or _ns()}.l3.load_files", kind="point")
 
     @classmethod
+    def l3_load_lane_files(cls, *, namespace: str | None = None) -> Subject:
+        """request/reply subject for a bulk load of one of the caller's own tables under a ``ScopeEpochs`` writer lane:
+        the :meth:`l3_load_files` request naming the lane and its write in progress, whose scope touch the broker
+        writes on the lane's marks.
+
+        WHY a subject of its own (the expand step): a hub built before lanes would take the lane field on
+        ``l3.load_files`` as unknown, ignore it and stamp the scopes' own rows, a load its lane's commit never moves. No
+        hub before it serves (or grants) this subject, so a lane load sent to one is refused at once (no responder,
+        or the subject not granted), never mis-stamped; a default-lane load stays on ``l3.load_files``, as ever.
+
+        :param namespace: the subject namespace, for a client built on an explicit one; the
+            process default when ``None``
+        :ptype namespace: str | None
+        :return: subject ``{ns}.l3.load_lane_files``
+        :rtype: Subject
+        """
+        return Subject(path=f"{namespace or _ns()}.l3.load_lane_files", kind="point")
+
+    @classmethod
     def l3_tx(
         cls,
         op: Literal["begin", "execute", "fetchrow", "fetch", "copy", "delete_prefixes", "commit", "rollback"],

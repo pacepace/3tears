@@ -329,6 +329,8 @@ def test_l3_subjects() -> None:
     assert Subjects.l3_truncate(namespace="aibots").path == "aibots.l3.truncate"
     assert Subjects.l3_load_files().path == "3tears.l3.load_files"
     assert Subjects.l3_load_files(namespace="aibots").path == "aibots.l3.load_files"
+    assert Subjects.l3_load_lane_files().path == "3tears.l3.load_lane_files"
+    assert Subjects.l3_load_lane_files(namespace="aibots").path == "aibots.l3.load_lane_files"
     assert Subjects.l3_noted_keys().path == "3tears.l3.noted_keys"
     assert Subjects.l3_noted_keys(namespace="aibots").path == "aibots.l3.noted_keys"
     assert Subjects.l3_tx("copy").path == "3tears.l3.tx.copy"
