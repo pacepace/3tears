@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: writer lanes in ``ScopeEpochs``: two kinds of write by one writer commit on their own (2026-11-28)
+
+**Added:** ``ScopeEpochs(..., lanes=("ap", "lsf"), writers={lane: WriterLease})`` and ``lane=`` on ``begin``, ``touch``
+and ``commit``. Each lane has its own write in progress on the one version sequence: a lane's ``begin`` supersedes, and
+is refused behind, its own lane alone; its ``touch`` fences on its own record (``*lane:<name>``) and marks its own
+scopes (``*lane:<name>|<scope>``); its ``commit`` moves only the scopes its marks name. One lane never waits on the
+other's write or data transactions (the 2026-11-28 local replay: a 15k-row AP upload waited ~60 s for an LSF load's
+commit). Readers declare nothing: a scope a lane holds stays pending at its last committed epoch until that lane
+commits it, ``EpochSnapshot.writing`` is the oldest write of any lane (``writes``, ``lanes`` and ``holders`` name each),
+and a lane whose lease is free is abandoned alone. Every interleaving is read by its change: one statement a read, no
+whole read but a cold start (tests per interleaving count them).
+
+**Changed:** ``ScopeEpochs.commit`` answers the commit epoch (was None): the write's version unless another lane began
+since, then the next number, so epochs and the data's version only move forward whatever order lanes commit in. Pass it
+as a delta fold's term, and ``ScopeEpochs.in_flight_from`` (the oldest write this process has open, of any lane) as its
+``in_flight_from``. ``changed_scopes`` reads a lane's mark as the scope it holds. A transaction's stamps in a lane land
+on its marks (``CallerTransaction.take_lane``), never on a scope's row the other lane's commit moves. Scopes led by
+``*lane:`` are refused (reserved). The default lane of a writer declaring no lanes sends exactly the statements it did.
+
+**Migration (expand/contract):** new nullable column ``scope_epochs.issued`` (the lanes' counter, on ``*`` alone),
+declared by ``scope_epochs_schema``; the owner's declared tables add it (``ADD COLUMN IF NOT EXISTS issued BIGINT``).
+Writers and readers declaring no lanes never name it; a lane on a table without it is refused with how to add it
+(a ``RuntimeError`` naming the column). Roll readers first (they read lanes' rows; an older reader would take a lane-held scope as
+settled), then turn lanes on in the writer.
+
 ### datasources: ``read_counted_arrow`` is ``read_counted`` answering one Arrow table (2026-11-28)
 
 **Added:** ``threetears.datasources.query_client.read_counted_arrow(client, datasource_name, *, columns, relation, key,

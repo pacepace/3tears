@@ -877,11 +877,16 @@ class DeltaFolds:
             the file is current to
         :ptype generations: Mapping[str, str]
         :param version: the write's version (:meth:`~threetears.core.collections.scope_epochs.ScopeEpochs.begin`),
-            taken under the write lease: the writer's term (module docstring)
+            taken under the write lease: the writer's term (module docstring). A writer of lanes (``ScopeEpochs``'
+            "Lanes") passes the commit epoch :meth:`~threetears.core.collections.scope_epochs.ScopeEpochs.commit`
+            answers: its own version unless another lane began since, and only ever higher commit after commit, so a
+            lane committing after a later-begun one never publishes an older term
         :ptype version: int
         :param in_flight_from: the oldest write version the writer may still save a delta file for: a write still open
             (begun with ``ScopeEpochs.begin``, not yet committed; this commit's own while its write goes on) or a
-            commit in flight; None when no write is open. A full the fold publishes claims every delta file below it
+            commit in flight; None when no write is open. With lanes, the oldest of any lane:
+            :attr:`~threetears.core.collections.scope_epochs.ScopeEpochs.in_flight_from`, so one lane's open write is
+            never claimed by a full the other lane's commit publishes. A full the fold publishes claims every delta file below it
             (or past ``version`` when None) folded but those it lists open (decision 53), so a file a write may still
             save is never claimed: a recovery reads it, a fold that deletes never takes it. A version, never a time: no clock is compared (the volume's is not the writer's).
             Required, no default: a writer that left it out would have a file of a commit still in flight claimed

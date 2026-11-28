@@ -104,14 +104,51 @@ an abandon (a commit of what a dead write left) leaves it withheld too, unless t
 WHY the sign, not a column: the mark is the ``pending`` the partial index already holds, so every read of the pending
 scopes (a commit's, a reader's change) reads the withheld ones with no new column, index or migration on the owners'
 tables; a positive ``pending`` is a touch, as ever.
+
+**Lanes: two kinds of write by one writer, each its own write in progress** (Pace 2026-11-28). One write in progress a
+table made the ENR pod's two sides take turns: a 15k-row AP upload waited ~60 s for a concurrent LSF load's commit
+(local replay, 2026-11-28), and LSF pages were cut at every AP commit. A writer that declares lanes
+(``ScopeEpochs(lanes=("ap", "lsf"))``) begins, touches and commits each lane on its own, on the one version sequence:
+
+- *the rows*: a lane's record ``*lane:<name>`` holds its write in progress (``writing``, and ``pending`` set to the same
+  version, so a reader finds it through the pending index it already reads), and a mark ``*lane:<name>|<scope>`` holds
+  each scope the lane touched (``pending``, ``last_epoch``). A lane's data transactions lock only its own rows: its
+  record (the fence, shared) and its marks. :data:`WHOLE` is locked only by a ``begin`` (the shared counter, below) and a
+  commit, each a short transaction, so one lane never waits on the other's write, nor on its data transactions;
+- *begin* takes its own record ``FOR UPDATE NOWAIT`` (so it supersedes, and is fenced by, its own lane alone), then the
+  next number from the shared counter :data:`WHOLE` ``.issued``: versions strictly increase across lanes;
+- *touch* fences on its own record and marks its own scopes; the transaction's stamps raise ``last_epoch`` on the marks
+  (``CallerTransaction.take_lane``), never on a scope's row the other lane's commit moves;
+- *commit* moves only the scopes its lane's marks name, and takes a commit epoch: its own version when no ``begin`` took
+  a number since (so a lane alone, and the default lane, commit at their version as ever), else the next number. A
+  scope's epoch, and :data:`WHOLE`'s, then only move forward whatever order the lanes commit in, and a reader's read of
+  the scopes moved past the version it last read still finds every commit. The commit epoch is the commit's term (a
+  delta fold publishes at it); the version still names the write's rows and delta files, and
+  :attr:`ScopeEpochs.in_flight_from` the oldest write this process has open;
+- *readers* need declare nothing: a scope a lane's mark holds is pending (held at its last committed epoch) until that
+  lane commits it, whichever other lane commits meanwhile, and :attr:`EpochSnapshot.writing` is the oldest write in
+  progress of any lane;
+- *abandon* is per lane: a lane whose :class:`WriterLease` (``writers=``) is free is committed alone, its record taken
+  without waiting; the other lane's write stands.
+
+The default lane (no ``lane=``) is the write this module always described: a writer declaring no lane sends exactly the
+statements it sent before (no ``issued``, no lane row). Lanes need the nullable column ``issued`` (expand: declared
+nullable, so old writers and readers ignore it; a lane on a table without it is refused with how to add it,
+:class:`_LanesNeedIssuedError`).
+
+WHY the commit epoch, not the version: with two writes in progress the later-begun may commit first; a scope then moved
+to the earlier version would sit below the version a reader last read, and the read of the scopes moved past it would
+miss it. WHY rows, not columns: a lane is a row of the table every reader already reads by its change, so no reader
+needs a new read, and a lane adds no index and no column a reader needs.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
@@ -172,6 +209,16 @@ SCOPE_EPOCHS_TABLE: Final = "scope_epochs"
 #: the row holding the data's version and any write in progress; not a scope a caller may name
 WHOLE: Final = "*"
 
+#: what leads a lane's rows: its record ``*lane:<name>``, and its marks ``*lane:<name>|<scope>`` (the module's "Lanes");
+#: no scope a caller names may start with it
+_LANE_PREFIX: Final = "*lane:"
+
+#: what parts a lane's mark from the scope it holds
+_MARK: Final = "|"
+
+#: a lane's name: short, plain, never holding the mark's separator
+_LANE_NAME: Final = re.compile(r"[a-z0-9_-]{1,40}")
+
 #: the columns a snapshot reads
 _COLUMNS: Final = ("scope", "epoch", "previous_epoch", "writing", "pending", "date_created", "date_updated")
 
@@ -211,6 +258,66 @@ _PLANS: Final = "packages/core/tests/integration/test_scope_epochs_incremental.p
 STALLED_WRITE_SECONDS: Final = 600
 
 
+class _LanesNeedIssuedError(RuntimeError):
+    """a lane began on an epochs table without the ``issued`` column, the lanes' shared counter (the module's "Lanes").
+
+    Declare the table from :func:`scope_epochs_schema` (it declares ``issued`` nullable) and let the owner's declared
+    tables add it (``ALTER TABLE ... ADD COLUMN IF NOT EXISTS issued BIGINT``) before a writer declares lanes; writers and
+    readers declaring none ignore it.
+    """
+
+
+def _lane_record(lane: str) -> str:
+    """a lane's record: the row holding its write in progress.
+
+    :param lane: the lane
+    :ptype lane: str
+    :return: ``*lane:<lane>``
+    :rtype: str
+    """
+    return f"{_LANE_PREFIX}{lane}"
+
+
+def _lane_mark(lane: str, scope: str) -> str:
+    """a lane's mark of a scope it touched.
+
+    :param lane: the lane
+    :ptype lane: str
+    :param scope: the scope
+    :ptype scope: str
+    :return: ``*lane:<lane>|<scope>``
+    :rtype: str
+    """
+    return f"{_LANE_PREFIX}{lane}{_MARK}{scope}"
+
+
+def _lane_row(key: str) -> tuple[str, str | None]:
+    """a lane row's lane, and the scope its mark holds (None for the lane's record).
+
+    :param key: the row's key, led by :data:`_LANE_PREFIX`
+    :ptype key: str
+    :return: (lane, scope or None)
+    :rtype: tuple[str, str | None]
+    """
+    lane, mark, scope = key.removeprefix(_LANE_PREFIX).partition(_MARK)
+    return lane, scope if mark else None
+
+
+def _held_scope(key: str) -> str:
+    """the scope a pending row holds: a mark's scope, or the row's own.
+
+    :param key: a scope's key, or a lane's mark
+    :ptype key: str
+    :return: the scope
+    :rtype: str
+    """
+    if key.startswith(_LANE_PREFIX):
+        _, scope = _lane_row(key)
+        if scope is not None:
+            return scope
+    return key
+
+
 class EpochRecordBusyError(RuntimeError):
     """the version row is locked by another transaction, so no write may begin now.
 
@@ -235,7 +342,8 @@ async def changed_scopes(pool: Any, schema: str, epochs: str, floor: int) -> lis
     :ptype epochs: str
     :param floor: X
     :ptype floor: int
-    :return: the scopes, :data:`WHOLE` left out
+    :return: the scopes, :data:`WHOLE` and the lanes' records left out, a lane's mark read as the scope it holds (a
+        lane's data transactions raise ``last_epoch`` on its marks: the module's "Lanes"), each once
     :rtype: list[str]
     """
     rows = await keyset_rows(
@@ -246,7 +354,13 @@ async def changed_scopes(pool: Any, schema: str, epochs: str, floor: int) -> lis
         order=[Sort("last_epoch", cast="bigint"), Sort("scope")],
         where=[Fragment('t."last_epoch" >= $1', (floor,))],
     )
-    return [str(row["scope"]) for row in rows if row["scope"] != WHOLE]
+    found: dict[str, None] = {}
+    for row in rows:
+        key = str(row["scope"])
+        if key == WHOLE or (key.startswith(_LANE_PREFIX) and _lane_row(key)[1] is None):
+            continue
+        found[_held_scope(key)] = None
+    return list(found)
 
 
 def scope_epochs_schema(name: str = SCOPE_EPOCHS_TABLE) -> TableSchema:
@@ -274,6 +388,9 @@ def scope_epochs_schema(name: str = SCOPE_EPOCHS_TABLE) -> TableSchema:
             # "Newest-wins across writers"); WHOLE's folds those of every scope a commit settled. NULL until a write
             # that stamps row epochs touches it
             Column("last_epoch", BIGINT_TYPE, nullable=True),
+            # the highest version any lane's begin took: the lanes' one counter, on WHOLE alone (the module's "Lanes").
+            # Nullable, the expand step: writers and readers declaring no lane never name it
+            Column("issued", BIGINT_TYPE, nullable=True),
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
         ],
@@ -291,9 +408,8 @@ def scope_epochs_schema(name: str = SCOPE_EPOCHS_TABLE) -> TableSchema:
                 where=_PENDING,
                 asc="scope",
                 purpose=(
-                    f"{_HERE}::ScopeEpochs.commit",
+                    f"{_HERE}::ScopeEpochs._pending_rows",
                     f"{_HERE}::ScopeEpochs._read_changed",
-                    f"{_HERE}::ScopeEpochs._observe_last_epochs",
                 ),
                 plan_test=f"{_PLANS}::test_the_pending_scopes_are_read_through_their_partial_index",
                 reason="the scopes a write touched and no commit moved, a few hundred among tens of thousands",
@@ -373,8 +489,8 @@ class WriterLease:
 class EpochSnapshot:
     """every scope's epoch, and the data's version, as read at one moment.
 
-    :ivar version: the last committed write's version; 0 before any
-    :ivar writing: the version of a write begun and not committed, or None
+    :ivar version: the last committed write's commit epoch (its version, unless another lane began since); 0 before any
+    :ivar writing: the version of a write begun and not committed, or None; with lanes, the oldest of any lane
     :ivar epochs: each scope's epoch, by scope (:data:`WHOLE` left out)
     :ivar previous: the epoch each scope's last move replaced (None after its first move), by scope;
         :data:`WHOLE`'s is the version before the current one
@@ -383,6 +499,11 @@ class EpochSnapshot:
         withheld among them: a reader holds each at the epoch it has, never reading its rows
     :ivar withheld: of the pending scopes, those a commit withheld (the module's "A commit may withhold scopes") and no
         write has touched since
+    :ivar writes: each write in progress, by lane (None the default lane's): its version (the module's "Lanes")
+    :ivar writes_since: when each write in progress began, by lane
+    :ivar lanes: the lanes the table records (their records read), whether writing or not
+    :ivar holders: every pending row by its key, its ``pending``: a scope's own (the default lane's touch or withhold) and
+        each lane's mark (``*lane:<name>|<scope>``); :attr:`pending` and :attr:`withheld` are read from them
     """
 
     version: int
@@ -392,6 +513,10 @@ class EpochSnapshot:
     writing_since: datetime | None = None
     pending: frozenset[str] = frozenset()
     withheld: frozenset[str] = frozenset()
+    writes: Mapping[str | None, int] = field(default_factory=frozen)
+    writes_since: Mapping[str | None, datetime] = field(default_factory=frozen)
+    lanes: frozenset[str] = frozenset()
+    holders: Mapping[str, int] = field(default_factory=frozen)
 
     def epoch(self, scope: str) -> int:
         """one scope's epoch; 0 for a scope no write has changed.
@@ -420,7 +545,13 @@ class ScopeEpochs:
     :param writer: the lease every writer holds while it writes; a write in progress whose lease is
         free is abandoned (the module's "A write whose writer is gone is abandoned"). None abandons nothing
     :ptype writer: WriterLease | None
-    :raises ValueError: when ``idle_timeout`` is not positive
+    :param lanes: the lanes this writer writes beside the default one (the module's "Lanes"); none for a writer of the
+        default lane alone, whose statements are those it always sent. A reader declares none: it reads every lane
+    :ptype lanes: Iterable[str]
+    :param writers: a lane's own lease, by lane, where it holds one apart from ``writer``: a lane's write in progress is
+        abandoned when its lease (this, else ``writer``) is free
+    :ptype writers: Mapping[str, WriterLease] | None
+    :raises ValueError: when ``idle_timeout`` is not positive, or a lane's name is not a plain short name
     """
 
     def __init__(
@@ -430,9 +561,22 @@ class ScopeEpochs:
         page_size: int = DEFAULT_PAGE_SIZE,
         idle_timeout: timedelta | None = None,
         writer: WriterLease | None = None,
+        lanes: Iterable[str] = (),
+        writers: Mapping[str, WriterLease] | None = None,
     ) -> None:
         if idle_timeout is not None and idle_timeout <= timedelta(0):
             raise ValueError(f"idle_timeout must be positive; got {idle_timeout}")
+        declared = frozenset(lanes)
+        for name in sorted(declared | frozenset(writers or ())):
+            if not _LANE_NAME.fullmatch(name):
+                raise ValueError(f"a lane's name is lowercase letters, digits, '_' or '-', at most 40; got {name!r}")
+        #: the lanes this writer begins (the module's "Lanes"); read-only
+        self._lanes = declared
+        #: each lane's own lease, where it has one; read-only
+        self._writers: Mapping[str, WriterLease] = frozen(writers or {})
+        #: the write each lane of this process has open (None the default lane's), by lane: what a full may not claim
+        #: (:attr:`in_flight_from`). An immutable value replaced whole on change
+        self._open: Mapping[str | None, int] = frozen()
         self._collection = collection
         self._page_size = page_size
         self._writer = writer
@@ -449,6 +593,26 @@ class ScopeEpochs:
         #: the read the next caller joins, not yet started (it waits on ``_reading``); None when none is queued.
         #: Owned here alone: set by :meth:`snapshot`, cleared by the read itself the moment it starts
         self._next: asyncio.Task[EpochSnapshot] | None = None
+
+    @property
+    def in_flight_from(self) -> int | None:
+        """the oldest write this process has begun and not committed, of any lane; None when none is open.
+
+        A delta fold's ``in_flight_from`` (``DeltaFolds.committed``): a full claims no delta file of a write still open,
+        and with lanes one lane's write may stay open across the other's commits.
+
+        :return: the version, or None
+        :rtype: int | None
+        """
+        return min(self._open.values()) if self._open else None
+
+    def _laned(self) -> bool:
+        """whether this table's writes take the lanes' counter: this writer declares lanes, or the table records one.
+
+        :return: True when the commit epoch and the counter apply
+        :rtype: bool
+        """
+        return bool(self._lanes) or (self._held is not None and bool(self._held.lanes))
 
     @property
     def table_name(self) -> str:
@@ -643,7 +807,7 @@ class ScopeEpochs:
             if before is not None and int(row["epoch"]) < int(before["epoch"]):
                 return "epoch_backwards"
         read = {str(row["scope"]) for row in changed}
-        if not held.pending <= read:
+        if not set(held.holders) <= read:
             return "pending_lost"
         return None
 
@@ -665,7 +829,7 @@ class ScopeEpochs:
             for row in changed
             if (before := self._rows.get(str(row["scope"]))) is not None and int(row["epoch"]) < int(before["epoch"])
         }
-        named = sorted(backwards | (held.pending - read))
+        named = sorted(backwards | (set(held.holders) - read))
         again = await read_keyed(
             self._collection.required_l3_pool,
             self.table_name,
@@ -717,7 +881,12 @@ class ScopeEpochs:
         :rtype: EpochSnapshot | Unsettled
         """
         snapshot = await self.snapshot()
-        if snapshot.writing is not None and await self._writer_gone() and await self._abandon(snapshot.writing):
+        abandoned = False
+        # each lane's write on its own lease (the module's "Lanes"): one lane abandoned leaves the other's standing
+        for lane, version in sorted(snapshot.writes.items(), key=lambda write: write[1]):
+            if await self._writer_gone(lane) and await self._abandon(version, lane=lane):
+                abandoned = True
+        if abandoned:
             snapshot = await self.snapshot()
         settled: EpochSnapshot | Unsettled = snapshot
         if snapshot.writing is not None:
@@ -751,29 +920,36 @@ class ScopeEpochs:
             )
         return settled
 
-    async def _writer_gone(self) -> bool:
-        """whether the writers' lease is free, so no writer writes now; False without a lease, or when it cannot be read.
+    async def _writer_gone(self, lane: str | None = None) -> bool:
+        """whether the lease of ``lane``'s writers is free, so no writer writes it now; False without a lease, or when
+        it cannot be read.
 
+        :param lane: the lane (None the default one): its own lease when it has one, else the writers'
+        :ptype lane: str | None
         :return: True only when the lease was read and is free
         :rtype: bool
         """
-        if self._writer is None:
+        writer = self._writers.get(lane, self._writer) if lane is not None else self._writer
+        if writer is None:
             return False
         try:
-            return await self._writer.lease.held(self._writer.key) is None
+            return await writer.lease.held(writer.key) is None
         except Exception as exc:  # a lease that cannot be read proves nothing about its writer: the write stands
             contain(exc, log=log, what="the writers' lease could not be read; the write in progress stands")
             return False
 
-    async def _abandon(self, version: int) -> bool:
-        """abandon write ``version``, whose writer is gone: commit what it left, in a transaction of its own.
+    async def _abandon(self, version: int, *, lane: str | None = None) -> bool:
+        """abandon write ``version`` of ``lane``, whose writer is gone: commit what it left, in a transaction of its own.
 
-        The version row is locked without waiting: a data transaction still open (of this write, or a ``begin``
-        racing) holds it, and then the writer is not provably gone and nothing is done. Under the lock the write must
-        still be the one in progress; a later ``begin`` superseded it otherwise.
+        The lane's record (:data:`WHOLE` for the default lane) is locked without waiting: a data transaction still open
+        (of this write, or a ``begin`` racing) holds it, and then the writer is not provably gone and nothing is done.
+        Under the lock the write must still be the lane's in progress; a later ``begin`` of it superseded it otherwise.
+        Another lane's rows are never locked, read or moved.
 
         :param version: the write in progress
         :ptype version: int
+        :param lane: its lane; None the default one
+        :ptype lane: str | None
         :return: True when it was abandoned
         :rtype: bool
         """
@@ -783,7 +959,7 @@ class ScopeEpochs:
                 row = await read_row(
                     conn,
                     self.table_name,
-                    by={"scope": WHOLE},
+                    by={"scope": WHOLE if lane is None else _lane_record(lane)},
                     columns=("writing",),
                     records=True,
                     lock=Lock.UPDATE_NOWAIT,
@@ -792,9 +968,9 @@ class ScopeEpochs:
                     log.warning(
                         "a write in progress is abandoned: its writer's lease is free, so no writer writes it; the "
                         "scopes it touched move to its version, and its writer, should it come back, is refused",
-                        extra={"extra_data": {"table": self._collection.table_name, "version": version}},
+                        extra={"extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}},
                     )
-                    await self.commit(version, (), conn=conn)
+                    await self.commit(version, (), conn=conn, lane=lane)
                     abandoned = True
         except asyncpg.exceptions.LockNotAvailableError:
             # NOSILENT: logged at info; a data transaction still open holds the row, so its writer may yet write
@@ -804,7 +980,7 @@ class ScopeEpochs:
             )
         return abandoned
 
-    async def begin(self, *, conn: Any) -> int:
+    async def begin(self, *, conn: Any, lane: str | None = None) -> int:
         """take the next version for a write, and record the write as in progress.
 
         Under the row's lock, taken without waiting: a ``begin`` racing another, or behind a data
@@ -814,65 +990,160 @@ class ScopeEpochs:
         stamped rows with is used again. Commit the caller's transaction before the write's first
         data row: until then a reader cannot tell the write has begun.
 
+        A lane's (the module's "Lanes") locks its own record without waiting, so it supersedes, and is refused behind,
+        its own lane's writes alone; its number comes from the lanes' one counter, :data:`WHOLE`'s ``issued``, taken
+        in this short transaction (it waits at most for another ``begin`` or commit to end, never for a write).
+
         :param conn: the caller's connection, its transaction opened by ``CallerTransaction``
         :ptype conn: Any
+        :param lane: the lane, as this writer declared it; None for the default lane
+        :ptype lane: str | None
         :return: the write's version
         :rtype: int
-        :raises EpochRecordBusyError: when a data transaction of an earlier write, or a racing
-            ``begin``, holds the version row (refused at once, never waited on)
+        :raises EpochRecordBusyError: when a data transaction of an earlier write (of the lane), or a racing
+            ``begin``, holds its record (refused at once, never waited on)
+        :raises ValueError: when ``lane`` is not one this writer declared
+        :raises _LanesNeedIssuedError: when the table lacks the lanes' ``issued`` column
         """
+        if lane is not None and lane not in self._lanes:
+            raise ValueError(f"lane {lane!r} was not declared (ScopeEpochs(lanes=...) declares {sorted(self._lanes)})")
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.begin")
         await self._bound_idle(conn)
+        record = WHOLE if lane is None else _lane_record(lane)
         try:
             # the record's lock, taken without waiting: a data transaction left open by a stale writer
             # holds it, and waiting on it would stall this write for as long as that one hangs
             await read_row(
-                conn, self.table_name, by={"scope": WHOLE}, columns=("writing",), records=True, lock=Lock.UPDATE_NOWAIT
+                conn, self.table_name, by={"scope": record}, columns=("writing",), records=True, lock=Lock.UPDATE_NOWAIT
             )
         except asyncpg.exceptions.LockNotAvailableError as exc:
             # the one type a refused NOWAIT arrives as, on a direct pool and through the L3 broker alike
             raise EpochRecordBusyError(
                 f"{self._collection.table_name}: a data transaction of an earlier write, or a racing begin, "
-                "holds the version row; no write may begin until it ends"
+                f"holds the version row{'' if lane is None else f' of lane {lane}'}; no write may begin until it ends"
             ) from exc
-        row = await conn.fetchrow(
-            f"INSERT INTO {self._table} (scope, epoch, writing, date_created, date_updated) "  # noqa: S608 - the owner's table name
-            "VALUES ($1, 0, 1, now(), now()) "
-            "ON CONFLICT (scope) DO UPDATE SET "
-            f"writing = GREATEST({self._table}.epoch, COALESCE({self._table}.writing, 0)) + 1, date_updated = now() "
-            "RETURNING writing, last_epoch",
-            WHOLE,
-        )
+        if lane is None and not self._laned():
+            row = await conn.fetchrow(
+                f"INSERT INTO {self._table} (scope, epoch, writing, date_created, date_updated) "  # noqa: S608 - the owner's table name
+                "VALUES ($1, 0, 1, now(), now()) "
+                "ON CONFLICT (scope) DO UPDATE SET "
+                f"writing = GREATEST({self._table}.epoch, COALESCE({self._table}.writing, 0)) + 1, date_updated = now() "
+                "RETURNING writing, last_epoch",
+                WHOLE,
+            )
+            version = int(row["writing"])
+        else:
+            version, settled = await self._issue(lane, conn=conn)
+            row = {"last_epoch": settled}
         transaction.enroll(self._collection, WHOLE)
-        version = int(row["writing"])
-        await self._observe_last_epochs(row["last_epoch"], conn=conn)
-        log.info("write begun", extra={"extra_data": {"table": self._collection.table_name, "version": version}})
+        if lane is not None:
+            transaction.enroll(self._collection, record)
+        self._open = with_entries(self._open, {lane: version})
+        await self._observe_last_epochs(row["last_epoch"], conn=conn, lane=lane)
+        log.info(
+            "write begun",
+            extra={"extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}},
+        )
         return version
 
-    async def _observe_last_epochs(self, settled: int | None, *, conn: Any) -> None:
+    async def _issue(self, lane: str | None, *, conn: Any) -> tuple[int, int | None]:
+        """take the next number from the lanes' counter and record it as ``lane``'s write in progress.
+
+        The number is above the last commit epoch, every write in progress of the default lane and every number issued:
+        every lane's versions strictly increase together.
+
+        :param lane: the lane; None for the default lane of a table that has lanes
+        :ptype lane: str | None
+        :param conn: the caller's connection, holding the lane's record
+        :ptype conn: Any
+        :return: the version, and :data:`WHOLE`'s ``last_epoch``
+        :rtype: tuple[int, int | None]
+        :raises _LanesNeedIssuedError: when the table lacks the ``issued`` column
+        """
+        t = self._table
+        nxt = f"GREATEST({t}.epoch, COALESCE({t}.writing, 0), COALESCE({t}.issued, 0)) + 1"
+        try:
+            row = await conn.fetchrow(
+                f"INSERT INTO {t} (scope, epoch, writing, issued, date_created, date_updated) "  # noqa: S608 - the owner's table name
+                f"VALUES ($1, 0, $2, 1, now(), now()) ON CONFLICT (scope) DO UPDATE SET issued = {nxt}, "
+                + (f"writing = {nxt}, " if lane is None else "")
+                + "date_updated = now() RETURNING issued, last_epoch",
+                WHOLE,
+                1 if lane is None else None,
+            )
+        except asyncpg.exceptions.UndefinedColumnError as exc:
+            raise _LanesNeedIssuedError(
+                f"{self._collection.table_name} has no column issued, the lanes' counter: declare the table from "
+                "scope_epochs_schema (it declares issued BIGINT NULL) so the owner's declared tables add it "
+                "(ALTER TABLE ... ADD COLUMN IF NOT EXISTS issued BIGINT) before a writer declares lanes"
+            ) from exc
+        version = int(row["issued"])
+        if lane is not None:
+            await conn.execute(
+                f"INSERT INTO {t} (scope, epoch, writing, pending, date_created, date_updated) "  # noqa: S608 - the owner's table name
+                "VALUES ($1, 0, $2, $2, now(), now()) "
+                "ON CONFLICT (scope) DO UPDATE SET writing = $2, pending = $2, date_updated = now()",
+                _lane_record(lane),
+                version,
+            )
+        return version, None if row["last_epoch"] is None else int(row["last_epoch"])
+
+    async def _observe_last_epochs(self, settled: int | None, *, conn: Any, lane: str | None = None) -> None:
         """move this process's clock past the highest row epoch any earlier write left (the module's "Newest-wins across
         writers"): :data:`WHOLE`'s ``last_epoch`` (``settled``), and every pending scope's, read a keyset page at a time
-        through their partial index.
+        through their partial index; a lane's, its own marks' alone (its other lanes are this process's, on its clock).
 
         :param settled: :data:`WHOLE`'s ``last_epoch``, as ``begin`` read it under the row's lock; None when none
         :ptype settled: int | None
         :param conn: the caller's connection, holding :data:`WHOLE`'s lock
         :ptype conn: Any
+        :param lane: the lane beginning; None the default one
+        :ptype lane: str | None
         :return: nothing
         :rtype: None
         """
-        pending = await keyset_rows(
-            conn,
-            self.table_name,
-            columns=("scope", "last_epoch"),
-            by={},
-            order=[Sort("scope")],
-            page=DEFAULT_PAGE_SIZE,
-            where=[Fragment('t."pending" IS NOT NULL')],
-        )
+        pending = await self._pending_rows(conn, ("scope", "last_epoch"), lane=lane)
         highest = _highest_last_epoch(pending, settled)
         if highest is not None:
             observe_epoch(highest)
+
+    async def _pending_rows(self, conn: Any, columns: tuple[str, ...], *, lane: str | None) -> list[dict[str, Any]]:
+        """the pending rows a write of ``lane`` reads, a keyset page at a time through their partial index: every
+        pending row for the default lane, a lane's own marks alone (a range of the index's scope order).
+
+        :param conn: the caller's connection
+        :ptype conn: Any
+        :param columns: the columns to read, ``scope`` among them
+        :ptype columns: tuple[str, ...]
+        :param lane: the lane; None the default one
+        :ptype lane: str | None
+        :return: the rows
+        :rtype: list[dict[str, Any]]
+        """
+        if lane is None:
+            return await keyset_rows(
+                conn,
+                self.table_name,
+                columns=columns,
+                by={},
+                order=[Sort("scope")],
+                page=DEFAULT_PAGE_SIZE,
+                where=[Fragment('t."pending" IS NOT NULL')],
+            )
+        prefix = _lane_mark(lane, "")
+        # the marks' range: every key led by "*lane:<name>|", the separator's successor bounding it
+        return await keyset_rows(
+            conn,
+            self.table_name,
+            columns=columns,
+            by={},
+            order=[Sort("scope")],
+            page=DEFAULT_PAGE_SIZE,
+            where=[
+                Fragment('t."pending" IS NOT NULL'),
+                Fragment('t."scope" >= $1 AND t."scope" < $2', (prefix, prefix[:-1] + chr(ord(_MARK) + 1))),
+            ],
+        )
 
     async def _raise_last_epoch(self, conn: Any, scopes: list[str], s_max: int) -> None:
         """record ``s_max`` as ``last_epoch`` on ``scopes``, never lowering it: a step run just before the COMMIT of a
@@ -895,7 +1166,7 @@ class ScopeEpochs:
                 scopes[start : start + _TOUCH_BATCH],
             )
 
-    async def touch(self, version: int, scopes: Iterable[str], *, conn: Any) -> None:
+    async def touch(self, version: int, scopes: Iterable[str], *, conn: Any, lane: str | None = None) -> None:
         """record, in the transaction of a data write, that the write changed ``scopes``.
 
         Fenced as :meth:`commit` is: in the same transaction, the write must still be the one in
@@ -914,20 +1185,27 @@ class ScopeEpochs:
         :ptype scopes: Iterable[str]
         :param conn: the data write's connection, its transaction opened by ``CallerTransaction``
         :ptype conn: Any
+        :param lane: the write's lane (the module's "Lanes"): the fence is its record, the marks its own, and the
+            transaction's stamps raise ``last_epoch`` on its marks; None for the default lane
+        :ptype lane: str | None
         :return: nothing
         :rtype: None
-        :raises ValueError: when ``version`` is no longer the write in progress, or a scope is
-            :data:`WHOLE`
+        :raises ValueError: when ``version`` is no longer the write in progress (of its lane), a scope is
+            :data:`WHOLE` or a lane's row, or the transaction already took another lane's turn
         """
         named = _named(scopes)
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.touch")
+        if lane is not None:
+            # before the fence: a transaction's stamps land on one lane's marks, so it takes one lane's turn
+            transaction.take_lane(self.table_name, _lane_mark(lane, ""))
         await self._bound_idle(conn)
         # the row's share lock, held to the end of the data transaction: it conflicts with begin's
-        # FOR UPDATE NOWAIT and commit's UPDATE, not with this write's other data transactions
+        # FOR UPDATE NOWAIT and commit's UPDATE, not with this write's other data transactions (a lane's: its own
+        # record, so the other lane's begin and commit never wait on it)
         fenced = await read_row(
             conn,
             self.table_name,
-            by={"scope": WHOLE, "writing": version},
+            by={"scope": WHOLE if lane is None else _lane_record(lane), "writing": version},
             columns=("writing",),
             records=True,
             lock=Lock.SHARE,
@@ -938,15 +1216,16 @@ class ScopeEpochs:
             )
         # the transaction's delta files are named by this version (decision 53): a full then covers them exactly
         transaction.note_write_version(version)
-        await self._mark_pending(version, named, conn=conn)
+        await self._mark_pending(version, named, conn=conn, lane=lane)
         # the highest row epoch the transaction stamps, on the scopes it touched, just before its COMMIT: the next
         # writer's begin moves its clock past it (the module's "Newest-wins across writers"). Named to the transaction's
         # one touch, which the store also hands the scopes its rows name (stamped_send): a scope both name is one
         # index entry, and one the writer leaves out here is still touched
         transaction.touch_scopes(self.table_name, named)
 
-    async def _mark_pending(self, version: int, scopes: list[str], *, conn: Any) -> None:
-        """mark ``scopes`` pending on the caller's transaction, a batch of statements at a time.
+    async def _mark_pending(self, version: int, scopes: list[str], *, conn: Any, lane: str | None = None) -> None:
+        """mark ``scopes`` pending on the caller's transaction, a batch of statements at a time: their own rows for the
+        default lane, a lane's marks of them for a lane.
 
         :param version: the write's version
         :ptype version: int
@@ -954,12 +1233,15 @@ class ScopeEpochs:
         :ptype scopes: list[str]
         :param conn: the caller's connection
         :ptype conn: Any
+        :param lane: the lane; None the default one
+        :ptype lane: str | None
         :return: nothing
         :rtype: None
         """
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.touch")
-        for start in range(0, len(scopes), _TOUCH_BATCH):
-            batch = scopes[start : start + _TOUCH_BATCH]
+        keys = scopes if lane is None else [_lane_mark(lane, scope) for scope in scopes]
+        for start in range(0, len(keys), _TOUCH_BATCH):
+            batch = keys[start : start + _TOUCH_BATCH]
             values = ", ".join(f"(${index + 2}, 0, $1, now(), now())" for index in range(len(batch)))
             await conn.execute(
                 f"INSERT INTO {self._table} (scope, epoch, pending, date_created, date_updated) "  # noqa: S608 - the owner's table name
@@ -968,19 +1250,31 @@ class ScopeEpochs:
                 version,
                 *batch,
             )
-        for scope in scopes:
-            transaction.enroll(self._collection, scope)
+        for key in keys:
+            transaction.enroll(self._collection, key)
         # the transaction's commit names them: a keys-unknown record of a table it wrote names the states it touched,
         # so a lost delta file of a commit too big to list is recovered by those states (decision 31)
         transaction.note_scopes(scopes)
 
-    async def commit(self, version: int, scopes: Iterable[str], *, conn: Any, withheld: Iterable[str] = ()) -> None:
-        """record the write as committed and move every scope it changed, or touched before, to its version -- except
-        the scopes withheld, and those an earlier commit withheld that no write touched since, which stay pending.
+    async def commit(
+        self,
+        version: int,
+        scopes: Iterable[str],
+        *,
+        conn: Any,
+        withheld: Iterable[str] = (),
+        lane: str | None = None,
+    ) -> int:
+        """record the write as committed and move every scope it changed, or touched before, to its commit epoch --
+        except the scopes withheld, and those an earlier commit withheld that no write touched since, which stay pending.
 
         In the caller's transaction, with the write's last data write or after it commits; never
         before. Refused, and nothing moves (raise inside the transaction to roll it back), when
         ``version`` is no longer the write in progress or a scope to move is already at or past it.
+
+        The commit epoch is ``version`` itself unless another lane's ``begin`` took a number since, when it is the next
+        number (the module's "Lanes"): the default lane of a table without lanes always commits at its version. A
+        lane's commit moves only the scopes its own marks name; every other lane's write, marks and scopes stand.
 
         :param version: the write's version, as :meth:`begin` answered it
         :ptype version: int
@@ -992,10 +1286,12 @@ class ScopeEpochs:
             each one pending stays pending, its epoch unmoved, until a later write touches it and commits it; one
             not pending is nothing to withhold
         :ptype withheld: Iterable[str]
-        :return: nothing
-        :rtype: None
-        :raises ValueError: when ``version`` is not the write in progress, a scope is :data:`WHOLE`, a scope is both
-            named and withheld, or a scope to move is already at or past ``version``
+        :param lane: the write's lane; None for the default lane
+        :ptype lane: str | None
+        :return: the commit epoch: the epoch the moved scopes and the data's version now carry, the commit's term
+        :rtype: int
+        :raises ValueError: when ``version`` is not the write in progress (of its lane), a scope is :data:`WHOLE` or a
+            lane's row, a scope is both named and withheld, or a scope to move is already at or past the commit epoch
         """
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.commit")
         named = _named(scopes)
@@ -1003,35 +1299,59 @@ class ScopeEpochs:
         both = sorted(holding.intersection(named))[:5]
         if both:
             raise ValueError(f"commit of version {version} refused: {both} are both named to move and withheld")
-        # the fence: clears the marker only while this write is still the one in progress
-        fenced = await conn.fetchrow(
-            f"UPDATE {self._table} SET previous_epoch = epoch, epoch = $1, writing = NULL, "  # noqa: S608 - the owner's table name
-            f"date_updated = now() WHERE {self._key_column} = $2 AND writing = $1 RETURNING epoch",
-            version,
-            WHOLE,
-        )
+        laned = lane is not None or self._laned()
+        record = WHOLE if lane is None else _lane_record(lane)
+        # the fence: clears the marker only while this write is still the one in progress (of its lane)
+        if not laned:
+            fenced = await conn.fetchrow(
+                f"UPDATE {self._table} SET previous_epoch = epoch, epoch = $1, writing = NULL, "  # noqa: S608 - the owner's table name
+                f"date_updated = now() WHERE {self._key_column} = $2 AND writing = $1 RETURNING epoch",
+                version,
+                WHOLE,
+            )
+        elif lane is None:
+            fenced = await conn.fetchrow(
+                f"UPDATE {self._table} SET {self._commit_epoch_sets()}, writing = NULL, date_updated = now() "  # noqa: S608 - the owner's table name
+                f"WHERE {self._key_column} = $2 AND writing = $1 RETURNING epoch",
+                version,
+                WHOLE,
+            )
+        else:
+            fenced = await conn.fetchrow(
+                f"UPDATE {self._table} SET writing = NULL, pending = NULL, date_updated = now() "  # noqa: S608 - the owner's table name
+                f"WHERE {self._key_column} = $2 AND writing = $1 RETURNING scope",
+                version,
+                record,
+            )
+            if fenced is not None:
+                # the lanes' counter, in this short transaction: the data's version moves to the commit epoch
+                fenced = await conn.fetchrow(
+                    f"UPDATE {self._table} SET {self._commit_epoch_sets()}, date_updated = now() "  # noqa: S608 - the owner's table name
+                    f"WHERE {self._key_column} = $2 RETURNING epoch",
+                    version,
+                    WHOLE,
+                )
         if fenced is None:
             raise ValueError(
                 f"commit of version {version} refused: it is not the write in progress (a later write "
                 "began, or this one never did); nothing moved"
             )
+        # the default lane of a table without lanes commits at its version, as it always did
+        epoch = int(fenced["epoch"]) if laned else version
         transaction.enroll(self._collection, WHOLE)
-        await self._mark_pending(version, named, conn=conn)
+        if lane is not None:
+            transaction.enroll(self._collection, record)
+        await self._mark_pending(version, named, conn=conn, lane=lane)
         # the pending scopes, read first in pages through their partial index under the rail's row cap: an UPDATE ...
         # RETURNING of them answers one row a scope, which a write of more scopes than the cap (cobalt prod moved 531
         # in one write, 2026-11-07) would have cut without saying so, and the scopes past the cut would never be
         # enrolled. Their epochs come with them: one read, where a look for any already at or past the version was a
         # second (WHY d1, 2026-11-14: both read every scope's row before the partial index). WHOLE is never pending
-        # (a touch refuses it), and is left out should a hand have marked it
-        rows = await keyset_rows(
-            conn,
-            self.table_name,
-            columns=("scope", "epoch", "pending", "last_epoch"),
-            by={},
-            order=[Sort("scope")],
-            page=DEFAULT_PAGE_SIZE,
-            where=[Fragment('t."pending" IS NOT NULL')],
-        )
+        # (a touch refuses it), and is left out should a hand have marked it. A lane reads its own marks alone; the
+        # default lane of a table with lanes leaves the lanes' rows to them
+        rows = await self._pending_rows(conn, ("scope", "epoch", "pending", "last_epoch"), lane=lane)
+        if lane is None and laned:
+            rows = [row for row in rows if not str(row["scope"]).startswith(_LANE_PREFIX)]
         # every pending scope's last_epoch folds into WHOLE's, which this transaction holds (the fence above), and so
         # does the highest stamp this transaction itself writes, just before its COMMIT: a begin reads WHOLE's and the
         # scopes still pending (the module's "Newest-wins across writers")
@@ -1041,12 +1361,12 @@ class ScopeEpochs:
         transaction.before_commit(lambda on, s_max: self._raise_last_epoch(on, [WHOLE], s_max))
         # a negative pending is a scope an earlier commit withheld and no write has touched since: it stays withheld
         touched = [row for row in rows if str(row["scope"]) != WHOLE and int(row["pending"]) > 0]
-        pending = [row for row in touched if str(row["scope"]) not in holding]
-        behind = [str(row["scope"]) for row in pending if int(row["epoch"]) >= version][:5]
+        pending = [row for row in touched if _held_scope(str(row["scope"])) not in holding]
+        behind = [str(row["scope"]) for row in pending if int(row["epoch"]) >= epoch][:5]
         if behind:
             raise ValueError(f"commit of version {version} refused: {behind} are already at or past it")
         moved = [str(row["scope"]) for row in pending]
-        kept = [str(row["scope"]) for row in touched if str(row["scope"]) in holding]
+        kept = [str(row["scope"]) for row in touched if _held_scope(str(row["scope"])) in holding]
         if kept:
             # withheld: the mark is the version negated (the module's why), its epoch unmoved; a later touch overwrites
             # it with that write's version, and that write's commit moves it
@@ -1059,27 +1379,86 @@ class ScopeEpochs:
             )
             for scope in kept:
                 transaction.enroll(self._collection, scope)
-        # only the scopes read: whatever else is pending by the UPDATE stays pending for the next commit, never moved
-        # unenrolled (the fence keeps a touch out until this transaction ends; this holds the commit to what it read)
-        await conn.execute(
-            f"UPDATE {self._table} SET previous_epoch = NULLIF(epoch, 0), epoch = $1, pending = NULL, "  # noqa: S608 - the owner's table name
-            "date_updated = now() WHERE pending IS NOT NULL AND scope <> $2 AND scope = ANY($3::text[])",
-            version,
-            WHOLE,
-            moved,
-        )
+        if lane is None:
+            # only the scopes read: whatever else is pending by the UPDATE stays pending for the next commit, never
+            # moved unenrolled (the fence keeps a touch out until this transaction ends; this holds the commit to what
+            # it read)
+            await conn.execute(
+                f"UPDATE {self._table} SET previous_epoch = NULLIF(epoch, 0), epoch = $1, pending = NULL, "  # noqa: S608 - the owner's table name
+                "date_updated = now() WHERE pending IS NOT NULL AND scope <> $2 AND scope = ANY($3::text[])",
+                epoch,
+                WHOLE,
+                moved,
+            )
+        else:
+            await self._move_lane(epoch, record, moved, conn=conn)
         for scope in moved:
             transaction.enroll(self._collection, scope)
+        if self._open.get(lane) == version:
+            self._open = frozen({held: begun for held, begun in self._open.items() if held != lane})
         log.info(
             "write committed and its scopes' epochs moved",
             extra={
                 "extra_data": {
                     "table": self._collection.table_name,
                     "version": version,
+                    "epoch": epoch,
+                    "lane": lane,
                     "scopes": len(moved),
                     "withheld": kept[:20],
                 }
             },
+        )
+        return epoch
+
+    def _commit_epoch_sets(self) -> str:
+        """the SET clause taking a commit's epoch from the lanes' counter, ``$1`` the write's version: the version when
+        no ``begin`` took a number since (``issued`` is still it), else the next number, which ``issued`` then holds.
+        WHY: the module's "Lanes" (a later-begun lane may commit first).
+
+        :return: the clause
+        :rtype: str
+        """
+        epoch = "CASE WHEN COALESCE(issued, 0) <= $1 THEN $1 ELSE issued + 1 END"
+        return f"previous_epoch = epoch, epoch = {epoch}, issued = {epoch}"
+
+    async def _move_lane(self, epoch: int, record: str, marks: list[str], *, conn: Any) -> None:
+        """move a lane's committed scopes to ``epoch``: each scope its marks name (its row made when it has none, never
+        moved back), then the marks and the lane's record, so a reader's read of the scopes moved past the version it
+        last read takes all three.
+
+        :param epoch: the commit epoch
+        :ptype epoch: int
+        :param record: the lane's record
+        :ptype record: str
+        :param marks: the lane's marks moving, read under the fence
+        :ptype marks: list[str]
+        :param conn: the caller's connection
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        """
+        transaction = CallerTransaction.join(conn, writer="ScopeEpochs.commit")
+        scopes = [_held_scope(mark) for mark in marks]
+        if scopes:
+            # the commit epoch is above every epoch committed before (the module's "Lanes"); the guard keeps a scope a
+            # hand set past it where it is rather than moving it back
+            t = self._table
+            await conn.execute(
+                f"INSERT INTO {t} (scope, epoch, date_created, date_updated) "  # noqa: S608 - the owner's table name
+                "SELECT unnest($2::text[]), $1::bigint, now(), now() ON CONFLICT (scope) DO UPDATE SET "
+                f"previous_epoch = NULLIF({t}.epoch, 0), epoch = EXCLUDED.epoch, date_updated = now() "
+                f"WHERE {t}.epoch < EXCLUDED.epoch",
+                epoch,
+                scopes,
+            )
+            for scope in scopes:
+                transaction.enroll(self._collection, scope)
+        await conn.execute(
+            f"UPDATE {self._table} SET previous_epoch = NULLIF(epoch, 0), epoch = $1, pending = NULL, "  # noqa: S608 - the owner's table name
+            "date_updated = now() WHERE scope = ANY($2::text[])",
+            epoch,
+            [*marks, record],
         )
 
     def on_change(self, listener: Callable[[], None]) -> Callable[[], None]:
@@ -1129,6 +1508,9 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     each row replacing what was held of its scope. One way to read a row for both, so a read of the changes answers
     what a whole read would. The maps it builds are this call's own; the snapshot holds read-only copies.
 
+    A lane's record names its write in progress, and a lane's mark holds the scope it names pending (the module's
+    "Lanes"); neither is a scope of its own.
+
     :param rows: the rows, in order
     :ptype rows: Iterable[Mapping[str, Any]]
     :param held: the snapshot held, to start from; None to start from nothing
@@ -1136,31 +1518,37 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     :return: the snapshot
     :rtype: EpochSnapshot
     """
-    version, writing, writing_since = (
-        (0, None, None) if held is None else (held.version, held.writing, held.writing_since)
-    )
+    version = 0 if held is None else held.version
     epochs: dict[str, int] = {} if held is None else dict(held.epochs)
     previous: dict[str, int | None] = {} if held is None else dict(held.previous)
-    pending: set[str] = set() if held is None else set(held.pending)
-    withheld: set[str] = set() if held is None else set(held.withheld)
+    holders: dict[str, int] = {} if held is None else dict(held.holders)
+    writes: dict[str | None, int] = {} if held is None else dict(held.writes)
+    since: dict[str | None, datetime] = {} if held is None else dict(held.writes_since)
+    lanes: set[str] = set() if held is None else set(held.lanes)
     for row in rows:
         scope = str(row["scope"])
         before = None if row["previous_epoch"] is None else int(row["previous_epoch"])
-        if scope == WHOLE:
-            version = int(row["epoch"])
-            writing = None if row["writing"] is None else int(row["writing"])
-            writing_since = None if writing is None else _instant(row["date_updated"])
-            previous[scope] = before
+        if scope == WHOLE or (scope.startswith(_LANE_PREFIX) and _lane_row(scope)[1] is None):
+            lane = None if scope == WHOLE else _lane_row(scope)[0]
+            if scope == WHOLE:
+                version = int(row["epoch"])
+                previous[scope] = before
+            else:
+                lanes.add(lane)  # type: ignore[arg-type]
+            if row["writing"] is None:
+                writes.pop(lane, None)
+                since.pop(lane, None)
+            else:
+                writes[lane] = int(row["writing"])
+                since[lane] = _instant(row["date_updated"])
             continue
         if row["pending"] is not None:
-            pending.add(scope)
+            holders[scope] = int(row["pending"])
         else:
-            pending.discard(scope)
-        # a negative pending is a commit's withhold (the module's "A commit may withhold scopes")
-        if row["pending"] is not None and int(row["pending"]) < 0:
-            withheld.add(scope)
-        else:
-            withheld.discard(scope)
+            holders.pop(scope, None)
+        if scope.startswith(_LANE_PREFIX):
+            lanes.add(_lane_row(scope)[0])
+            continue
         if int(row["epoch"]) > 0:
             epochs[scope] = int(row["epoch"])
             previous[scope] = before
@@ -1168,14 +1556,23 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
             # a scope only touched has not moved yet: it has no epoch to name
             epochs.pop(scope, None)
             previous.pop(scope, None)
+    # a negative pending is a commit's withhold (the module's "A commit may withhold scopes"): a scope is withheld while
+    # every row holding it withholds it, and pending while any holds it
+    touched = {_held_scope(key) for key, mark in holders.items() if mark >= 0}
+    withholding = {_held_scope(key) for key, mark in holders.items() if mark < 0}
+    oldest = min(writes, key=lambda lane: writes[lane]) if writes else None
     return EpochSnapshot(
         version=version,
-        writing=writing,
+        writing=writes[oldest] if writes else None,
         epochs=frozen(epochs),
         previous=frozen(previous),
-        writing_since=writing_since,
-        pending=frozenset(pending),
-        withheld=frozenset(withheld),
+        writing_since=since.get(oldest) if writes else None,
+        pending=frozenset(touched | withholding),
+        withheld=frozenset(withholding - touched),
+        writes=frozen(writes),
+        writes_since=frozen(since),
+        lanes=frozenset(lanes),
+        holders=frozen(holders),
     )
 
 
@@ -1197,9 +1594,14 @@ def _named(scopes: Iterable[str]) -> list[str]:
     :ptype scopes: Iterable[str]
     :return: the sorted distinct scopes
     :rtype: list[str]
-    :raises ValueError: when :data:`WHOLE` is among them
+    :raises ValueError: when :data:`WHOLE`, or a key led by :data:`_LANE_PREFIX`, is among them
     """
     named = sorted(set(scopes))
     if WHOLE in named:
         raise ValueError(f"{WHOLE!r} is reserved for the data's version; it is not a scope")
+    lanes = [scope for scope in named if scope.startswith(_LANE_PREFIX)][:5]
+    if lanes:
+        raise ValueError(
+            f"{lanes} name a lane's rows ({_LANE_PREFIX!r} is reserved for the lanes); they are not scopes"
+        )
     return named
