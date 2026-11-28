@@ -5,7 +5,6 @@ value-by-value path gave (:func:`_per_value`, its oracle here), and proven never
 
 from __future__ import annotations
 
-import logging
 import time
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
@@ -14,6 +13,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
+from prometheus_client import REGISTRY
 
 from threetears.core.collections import copy_follower
 from threetears.core.collections.copy_follower import _rail_column, _rail_python
@@ -149,16 +149,14 @@ def test_another_timestamp_is_the_same_instant(given: pa.DataType, no_per_value:
     assert _rail_column(pa.chunked_array([values]), INSTANT).to_pylist() == _per_value(values, INSTANT)
 
 
-def test_a_type_not_made_in_arrow_goes_value_by_value_and_says_so(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_type_not_made_in_arrow_goes_value_by_value_and_is_counted() -> None:
     """a float held where the rail answers text keeps its ``str`` (Arrow's text of a float differs), and the slow path
-    is logged, naming the site and the type."""
-    values = pa.array([0.1, 1e20, None])
-    with caplog.at_level(logging.WARNING, logger=copy_follower.__name__):
-        made = _rail_column(pa.chunked_array([values]), TEXT)
+    is counted under its site (``threetears.observe.slow_path``), a row each value: never silent."""
+    site = {"site": "copy_follower._rail_column"}
+    before = REGISTRY.get_sample_value("threetears_slow_path_rows_total", site) or 0.0
+    made = _rail_column(pa.chunked_array([pa.array([0.1, 1e20, None])]), TEXT)
     assert made.to_pylist() == ["0.1", "1e+20", None]
-    assert any(
-        getattr(record, "extra_data", {}).get("site") == "copy_follower._rail_column" for record in caplog.records
-    ), caplog.records
+    assert (REGISTRY.get_sample_value("threetears_slow_path_rows_total", site) or 0.0) - before == 3.0
 
 
 #: 100k decimals (decimal128(23, 4)) as text, best of five, Apple M4 2026-11-28: the value-by-value path 129 ms

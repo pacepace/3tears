@@ -112,7 +112,7 @@ from typing import Annotated, Any, Final, Literal, Protocol, TYPE_CHECKING, runt
 
 from threetears.interfaces.keyed.keys import versioned_table
 from threetears.interfaces.keyed.rows import DeclaredKey, DeclaredScope, KeyColumns
-from threetears.observe import PeriodicTask, contain, get_logger, retry_until_done
+from threetears.observe import PeriodicTask, contain, get_logger, retry_until_done, slow_path
 from threetears.observe.metrics import counter, gauge
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
@@ -1018,11 +1018,8 @@ def _rail_column(column: Any, kind: Any) -> Any:
     made = _rail_arrow(column, kind)
     if made is not None:
         return made
-    # TODO(slow_path): count this through the shared slow-path counter once it lands on the 0.95.0 line
-    log.warning(
-        "a held column is typed as the rail answers it value by value: no Arrow kernel makes its type so exactly",
-        extra={"extra_data": {"site": "copy_follower._rail_column", "given": str(given), "kind": str(kind)}},
-    )
+    # counted, never silent: no Arrow kernel makes this type exactly as the rail answers it
+    slow_path("copy_follower._rail_column", len(column), f"no Arrow kernel makes {given} as the rail's {kind}")
     return pa.array([_rail_python(value, kind) for value in column.to_pylist()], kind)
 
 
@@ -1068,7 +1065,7 @@ def _rail_arrow(column: Any, kind: Any) -> Any:
             try:
                 return pc.cast(pc.cast(column, parsed), kind)
             except pa.ArrowInvalid, pa.ArrowNotImplementedError:
-                pass  # NOSILENT: not every value of this spelling; the next, then value by value
+                pass  # NOSILENT: not every value is of this spelling; the next spelling is tried
         return None
     if pa.types.is_timestamp(kind) and exact_instant:
         return pc.cast(column, kind)
