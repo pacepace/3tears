@@ -19,8 +19,10 @@ import importlib.util
 import os
 import sys
 
+__all__ = ["main"]
 
-def missing_bytecode(names: list[str]) -> list[str]:
+
+def _missing_bytecode(names: list[str]) -> list[str]:
     """import ``names``, then every loaded module whose source has no ``.pyc`` beside it.
 
     :param names: the modules to import
@@ -52,7 +54,7 @@ def main(argv: list[str]) -> int:
     if not argv:
         sys.stderr.write("usage: python -m threetears.core.utils.bytecode_check <module> [<module> ...]\n")
         return 2
-    missing = missing_bytecode(argv)
+    missing = _missing_bytecode(argv)
     if missing:
         sys.stderr.write(
             f"{len(missing)} imported modules have no compiled bytecode, so every process compiles them at start:\n"
