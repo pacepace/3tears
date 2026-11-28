@@ -159,3 +159,22 @@ the requirements doc §6.
 claim grader fixes (restate baseline 3/12, plant_lie 4/6) and (2) which filed evals issues go next, with the
 recommendation #1326, #1331, #1330 and #1332 built in parallel, the owner said: "yes to all. Of those next steps".
 The paid pass is Discodon's to run at evals/main 8a92fd132; the four issues build as one batch on evals/next.
+
+**2026-11-26 (night).** Asked (1) whether to push the ruling record, (2) whether to tidy merged branches or file the
+advisory-vs-dry-run disagreement on prawduct, and (3) whether to triage the backlog or build #1334 and #1336, the owner
+said: "1 yes / 2 yes file on prawduct / 3 yes the follow-ups". The tidy is not run: the dry run finds nothing, so the
+disagreement goes upstream as a prawduct bug. #1334 and #1336 build as one batch on evals/next
+(evals-main/.prawduct/artifacts/build-plan-evals-two-1126.md).
+
+**2026-11-26 (night, relayed by the Discodon session).** On #1338 (a planted lie reads supported through a case
+conflict or a compound claim), the owner said: "Yes to all of your recommendations". As proposed: a case conflict
+takes the #1326 re-ask; a conflict that still stands reads unverifiable with evidence_conflict; the web never decides a
+case conflict; compound claims go to design first. Item 3 (a lost cell keeps its call ledger) is built with item 1,
+because item 1 adds to the budget that item 3 makes visible. Not covered: the next Discodon pin and any paid pass.
+Plan: evals-main/.prawduct/artifacts/build-plan-evals-conflict-1338.md.
+
+**2026-11-26 (night).** Asked to approve the prawduct bug report's exact bytes, and to choose between (A) extraction
+splits coordinated values and (B) a support must cover every value the claim states, for #1338 item 2 (recommendation:
+B, folded into the conflict chunk's verifier identity move; A only if compounds still slip), the owner said: "Yes
+approved on prawduct and B". Filed as brookstalley/prawduct#1266. B lands in chunk 02 of
+evals-main/.prawduct/artifacts/build-plan-evals-conflict-1338.md; design note design-claims-compound.md.
