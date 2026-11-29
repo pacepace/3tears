@@ -46,6 +46,9 @@ from __future__ import annotations
 import array
 import asyncio
 import bisect
+import ctypes
+import ctypes.util
+import functools
 import hashlib
 import itertools
 import json
@@ -377,13 +380,38 @@ def _performance_cores() -> int:
     return _usable_cores()
 
 
+@functools.cache
 def _sysctl(name: str) -> str:
-    """a macOS sysctl value, or "" when there is none."""
+    """a macOS sysctl value as text, or "" when there is none; read once a process (a host's cores and model do not
+    change under it).
+
+    Read through the C library, never by running ``sysctl``: the quiet check runs on the event loop of the test it
+    guards, and starting a process from a large one held that loop 0.3-1.2 s (2026-11-29: the reports speed
+    scoreboard's own stall check failed on this call, at its 0.25 s limit, so the stage it guarded was never timed).
+
+    :param name: the value's name, e.g. ``hw.perflevel0.logicalcpu``
+    :ptype name: str
+    :return: the value: a string value as it is, an integer one in decimal; "" when the host has none
+    :rtype: str
+    """
+    answer = ""
     try:
-        done = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, timeout=5, check=False)
-    except OSError:
-        return ""
-    return done.stdout.strip() if done.returncode == 0 else ""
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        size = ctypes.c_size_t(0)
+        key = name.encode()
+        if libc.sysctlbyname(key, None, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0 and size.value > 0:
+            held = ctypes.create_string_buffer(size.value)
+            if libc.sysctlbyname(key, held, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+                raw = held.raw[: size.value]
+                # an integer value is 4 or 8 bytes of the host's byte order; a string ends in a NUL
+                if name.endswith("_string") or len(raw) not in (4, 8):
+                    answer = raw.split(b"\0", 1)[0].decode(errors="replace").strip()
+                else:
+                    answer = f"{int.from_bytes(raw, sys.byteorder)}"
+    # NOSILENT: no C library to ask, or no such call in it (not macOS): the host has no such value, which is ""
+    except (OSError, AttributeError, TypeError):
+        answer = ""
+    return answer
 
 
 def _cpu_model() -> str:
