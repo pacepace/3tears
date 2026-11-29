@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -250,9 +252,30 @@ async def test_across_a_restart_one_run_is_launched_a_day_and_a_missed_day_is_re
     assert outcomes.kinds() == [("missed", "daily:2026-11-30")]
 
 
+class _BothReadTheSlot(InMemoryDocumentStore):
+    """Holds the first two reads of a slot's record until both have been made: two ticks that each found the slot
+    undecided, so each goes on to claim it, as two processes ticking at once do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+        self.counting = threading.Lock()
+        self.both = threading.Barrier(2, timeout=10)
+
+    def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        read = super().get_with_etag(doc_id, scope_id)
+        if ":daily:" in doc_id:
+            with self.counting:
+                self.reads += 1
+                held = self.reads <= 2
+            if held:
+                self.both.wait()
+        return read
+
+
 async def test_two_ticks_at_one_slot_launch_once() -> None:
     clock = _Clock(_START)
-    store = InMemoryDocumentStore()
+    store = _BothReadTheSlot()
     first, second = _host(clock, store=store), _host(clock, store=store)
     await schedule_create(first, _declaration(), TOYHOST_SCOPE, created_by="ops")
     clock.at = _START.replace(hour=6, minute=1)
@@ -261,8 +284,8 @@ async def test_two_ticks_at_one_slot_launch_once() -> None:
     await _finish(first)
 
     (fire,) = _fires(first)
-    assert fire.state == "launched" or fire.outcome == "completed"
-    assert len(_runs(first)) == 1
+    assert fire.state == "launched"
+    assert len(_runs(first)) == 1, "both found the slot undecided; one claim landed, and only it launched"
 
 
 def _running_launch(host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: float) -> None:
