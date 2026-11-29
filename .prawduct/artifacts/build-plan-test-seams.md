@@ -40,7 +40,7 @@ own test changes.
 - Chunk 01 seams the MINT side only. Verifying an OAuth state or a session token still reads the wall clock: PyJWT
   takes no clock, and the only route past it (`verify_exp=False` plus a hand-written expiry check) is what
   `test_jwt_alg_pinning.py` and `test_tokens_alg_pinning.py` forbid. A host test freezes time for the verify step.
-  The acceptance criterion below says so. *Flagged for the owner at the boundary.*
+  The acceptance criterion below says so. Owner 2026-11-29: "leave as is" (owner-rulings.md).
 - Chunk 01 went past its named sites: `entropy` on `new_token_id`, `mint_token_pair` and `rotate_refresh_token`, and
   `now` on `verify_id_token` (joserfc takes a clock, so that verify CAN be seamed). Settled by the goal: the sign-in
   path a host runs mints a pair and rotates it, and a seam on `new_session_id` alone leaves those drawing.

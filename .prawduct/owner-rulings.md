@@ -103,3 +103,8 @@ with `interfaces`. In the same answer the owner agreed to push the 2026-11-24 ru
 formatter's stamp, the breaker registry's fingerprint key), asked whether to file them as issues, the owner said:
 "Don't file just fix, using subagents". Plan: `build-plan-test-seams.md`; the evals seams ride the evals line on
 `fix/evals-clock-seams`.
+
+**2026-11-29.** On iam's verify side still reading the wall clock (PyJWT takes no clock; the only route past it is a
+hand-written expiry check the alg-pinning tests forbid), the owner said: "Yeah leave as is. Optimize but not to the
+point of pain or risk". Applies to the test-seams work generally: seam what is cheap and safe, and stop where a seam
+would weaken a security check or cost more than it frees. Recorded in `build-plan-test-seams.md` Decisions.
