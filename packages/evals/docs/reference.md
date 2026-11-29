@@ -103,6 +103,8 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`CatalogRubricDim`** · model · A reusable rubric dimension in the shared catalog.
 - **`CellIdentity`** · dataclass · Which cell execution a stretch of work belongs to.
 - **`CellTrace`** · dataclass · What one cell's tracing yielded — filled by the sink, read by the engine.
+- **`ClaimCriterion`** · model · One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
+- **`ClaimEvidence`** · model · What a cell's claims are listed from and graded against, as its kind rendered it.
 - **`ClientRequestSettings`** · *host contract* · model · Request parameters for one apparatus role's LLM call: what the engine ASKED for, or what a request was SENT with.
 - **`CompletionClient`** · *host contract* · protocol · The completion port eval is constructed with.
 - **`CompletionProtocolDefect`** · *host contract* · exception · A host's completion does not meet the `CompletionResult` protocol, found while the engine read it.
@@ -118,10 +120,12 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`EvalTemplate`** · *host contract* · model · Abstract scenario blueprint — subject-agnostic, domain-level.
 - **`EvalTestCase`** · *host contract* · model · Concrete, immutable inputs generated from an `EvalTemplate`.
 - **`EvalTrace`** · *host contract* · model · The candidate's output, what its judge read, and the OTel spans — stored beside a result, not inside it.
+- **`EvidenceDocument`** · model · One document a cell's claims may be checked against: case evidence, or one the candidate itself was given.
 - **`ExternalSpend`** · dataclass · One caller's report of what a provider call (or a batch of them) consumed.
 - **`GoalCheckControl`** · model · One goal check's intent, and the end state that proves it discriminates.
 - **`GoalCheckControls`** · model · Proof, at authoring, that each of a template's goal checks can tell its outcomes apart.
 - **`GoalStateOutcome`** · model · One judge-free fact a candidate's execution established, and whether it held.
+- **`GradedClaim`** · model · One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - **`IntervalScale`** · *host contract* · model · A real number with real spacing — `0.4`, `15`, `2000ms`.
 - **`JudgeConfig`** · model · Versioned judge configuration for one rubric dimension.
 - **`JudgedArtifact`** · *host contract* · enum · What a judge reads of a kind's output — the kind's declaration, which picks the judged axes.
@@ -141,6 +145,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`RubricScore`** · model · Outcome of one rubric judge dimension.
 - **`RunDisclosure`** · model · What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
 - **`SecondJudge`** · model · A judge other than the one a run was scored by: a model, the prompt per dimension, and a temperature.
+- **`Segment`** · model · One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - **`StoreCalledOnEventLoop`** · *host contract* · exception · A store call was made on a thread that is running an event loop.
 - **`StoreClock`** · *host contract* · protocol · A store's own clock: the optional capability a `DocumentStore` may offer beside its methods.
 - **`StoreConflict`** · *host contract* · exception · A conditional write lost its race: the stored document no longer carries `if_match`.
@@ -156,6 +161,9 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`TurnToolSpec`** · dataclass · One tool the model may call: its name, what it does, and its arguments' JSON schema.
 - **`VariationAxis`** · model · One axis along which test cases vary for a template.
 - **`VariationCounts`** · model · How many test cases a launch asked generation for, and how many it froze.
+- **`WebPage`** · dataclass · One result a search returned, as the port read it.
+- **`WebSearch`** · *host contract* · protocol · A host's web search, which claims grading's web check sends its queries to.
+- **`WebSearchResult`** · dataclass · What one search answered: its results, and what the port knows of how it answered.
 - **`WorldSeed`** · *host contract* · model · Initial state for the eval's stateful world.
 
 **Types**
@@ -189,6 +197,8 @@ The engine's stored shapes and the ports a host implements: what is written down
 
 - **`CASSETTE_SCHEMA_VERSION`** · *host contract* · constant (int) · The version every cassette is written under, and the only one a read of one accepts.
   <br>`= 1`
+- **`CLAIM_DOCUMENT_BYTES`** · constant (int) · The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized.
+  <br>`= 1048576`
 - **`CORE_BASELINE_VERSION`** · *host contract* · constant (int) · The oldest core major this build reads: always `CORE_SCHEMA_VERSION`, since the core ships no upgrader and a core major is a baseline reset that moves both.
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
@@ -231,6 +241,8 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 
 **Functions**
 
+- **`claim_readings`** · function · One cell's readings under one criterion, computed from its tally, or its one reading when the criterion lost it.
+  <br>`claim_readings(criterion: str, outcome: ClaimTally | ClaimLoss, *, grounded: bool | None = None) -> dict[str, float]`
 - **`confusion_cell`** · function · The value a classification reports under `confusion_cell`: `expected → predicted`.
   <br>`confusion_cell(expected: str, predicted: str) -> str`
 - **`default_job_timeout`** · *host contract* · function · Enforce a job budget with `asyncio.timeout` and nothing else.
@@ -251,6 +263,8 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
   <br>`seed_digest(seed: SeedTemplate | str) -> str`
 - **`strict_response_format`** · *host contract* · function · The strict `json_schema` directive that asks a provider for exactly `schema`'s shape.
   <br>`strict_response_format(name: str, schema: Mapping[str, Any]) -> dict[str, Any]`
+- **`summarize_completeness`** · function · Count what a finished run loop delivered against the matrix the run promised.
+  <br>`summarize_completeness(run: EvalRun, cells: Sequence[CellSummary]) -> RunCompleteness`
 - **`withhold_failure_detail`** · *host contract* · function · Describe a failure by its class and nothing else — the safe default.
   <br>`withhold_failure_detail(exc: BaseException) -> ProviderFailure`
 
@@ -273,6 +287,7 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 - **`CellCassettes`** · *host contract* · protocol · One cell's handle on its run's cassette lane, as the kind driving that cell sees it.
 - **`CellSink`** · *host contract* · protocol · One cell's record of where it stands, as the kind driving that cell reports into it.
 - **`CellSpanWindow`** · *host contract* · protocol · One cell's two tracing windows, as the kind driving that cell sees them.
+- **`CellSummary`** · dataclass · What a run retains per cell after the full result is durably persisted.
 - **`ConflictError`** · *host contract* · exception · State conflict (status 409).
 - **`ControlDeclaration`** · model · What held still, stated — because an absent control is a fact, not a null.
 - **`CostLower`** · *host contract* · model · A clause of a floor: the arm must cost less per reply than the control.
@@ -377,6 +392,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`Bar`** · *host contract* · dataclass · The incumbent standard for one behavior on one measure.
 - **`BarRegistrationError`** · exception · A bar declaration contradicts what this registry promises.
 - **`BarRegistry`** · *host contract* · class · One host's registered bars, keyed by `(behavior, measure)` and validated at construction.
+- **`ClaimView`** · *host contract* · dataclass · PROVISIONAL.
 - **`CompletionClients`** · *host contract* · protocol · The host's completion-client factory: one client per role, model and temperature.
 - **`EvalCellTimeout`** · exception · A cell outlived the wall-clock budget its timeout context was enforcing.
 - **`EvalHost`** · *host contract* · dataclass · Everything the engine reads of one consuming product, as one frozen value.
@@ -406,6 +422,8 @@ The host contract — what a consuming product declares, and what the engine nev
 
 **Types**
 
+- **`ClaimReader`** · *host contract* · type alias · PROVISIONAL.
+  <br>`Callable[[ClaimView], 'Mapping[str, float | bool]']`
 - **`CompletionRole`** · *host contract* · literal · The apparatus roles the engine asks a host for a completion client in.
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
 
@@ -480,6 +498,8 @@ The engine's run package: launching and executing a run, judging it, metering it
   <br>`quote_launch(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, case_count: int | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None) -> LaunchQuote`
 - **`rate_result`** · function · Record one rater's score for one judged dimension of one result — a person's, or an agent's.
   <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None) -> CalibrationRating`
+- **`record_witnessed_cell`** · async function · Record one cell a host observed — a session it witnessed, not one the engine ran — as a result and its trace.
+  <br>`record_witnessed_cell(host: EvalHost, run: EvalRun, test_case: EvalTestCase, output: CandidateOutput, *, k_iteration: int, result_id: str, scored_at: str, judged_artifact: JudgedArtifact, external_rates: ExternalRateTable | None = None, spans: CellTrace | None = None, world_events: Sequence[WorldEvent] | None = None, end_state: Mapping[str, Any] | None = None, judging: WitnessedJudging | None = None, web_search: WebSearch | None = None) -> tuple[EvalResult, EvalTrace]`
 - **`regrade`** · async function · Grade one stored result again from what its cell stored, and report every verdict that moved.
   <br>`regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None) -> Regrade`
 - **`require_candidate_model`** · function · The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
@@ -500,6 +520,8 @@ The engine's run package: launching and executing a run, judging it, metering it
   <br>`second_judge_work(host: EvalHost, run_id: str, scope_id: str, *, judge: SecondJudge, out_of_run_cap_usd: float | None, asked_by: SecondJudgeAskedBy = 'judge_second', sample_fraction: float = 1.0, seed: int = 0, result_ids: Sequence[str] | None = None) -> JobWork[EvalSecondJudgePass]`
 - **`seed_eval_definitions`** · function · Create any corpus definition whose natural key is absent from the corpus's scope.
   <br>`seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome`
+- **`stamp_witnessed_judge`** · function · A witnessed run that names the template its cells are judged against, the judge apparatus that scores them, and the ceiling it is held to.
+  <br>`stamp_witnessed_judge(host: EvalHost, run: EvalRun, template: EvalTemplate, *, judge_model: str, judged_artifact: JudgedArtifact, selection: dict[str, str] | None = None, configured_max_cost_usd: float, enforcement_enabled: bool, max_cost_usd: float | None = None) -> EvalRun`
 - **`start_run`** · *host contract* · async function · Refuse what no kind can run, admit the launch, and dispatch each arm to its kind's launcher.
   <br>`start_run(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, launch_group: LaunchGroup | None = None, admission: AdmissionTicket | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None, margins: Mapping[str, float] | None = None, measure_latency: bool = False, arm_schedule: ArmSchedule | None = None) -> list[EvalRun]`
 - **`sweep_abandoned_runs`** · function · Write lost every run left not ended by a process that has gone, in the scopes the host names.
@@ -533,6 +555,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`LaunchSettings`** · *host contract* · model · The host's launch settings, as one snapshot of values.
 - **`MeteredCallLedger`** · class · In-memory per-run ceiling on metered third-party calls.
 - **`MeteredCallTally`** · *host contract* · dataclass · What a run (or one cell's slice of it) metered, kept per provider.
+- **`Regrade`** · model · What re-grading one stored result found, and whether it was written.
 - **`RunnerOptions`** · *host contract* · dataclass · The run's own knobs that don't fit on the run document — per-run values, never host wiring.
 - **`SeedCaseSet`** · *host contract* · model · One named case set a seed corpus mints: a judge template's authored cases, listed by name, in order.
 - **`SeedCorpus`** · dataclass · A host's authored definitions for one scope, already constructed through their production models.
@@ -543,6 +566,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`TurnDriver`** · dataclass · Multi-actor round scheduler and utterance generator.
 - **`UnknownSubject`** · *host contract* · dataclass · A host's answer that it holds no subject of the id a launch named — and how its caller finds one it does.
 - **`UnpricedCall`** · *host contract* · dataclass · A call an arm's cells are bound to make that the clients they call through cannot price before launch.
+- **`WitnessedJudging`** · class · One judged witnessed run's judging in this process: its ceiling checks, one cell at a time, and what it judged unsaved.
 
 **Types**
 

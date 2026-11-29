@@ -35,9 +35,9 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 94 names a host implements or hands the engine
+## The host's contract: 98 names a host implements or hands the engine
 
-### Ports a host implements (19)
+### Ports a host implements (20)
 
 - `schema.AsyncDocumentStore`: `DocumentStore`, every method awaited: the port for a host whose database driver is async.
 - `schema.AsyncStoreClock`: `StoreClock` for an `AsyncDocumentStore`: the store's own time, awaited.
@@ -49,6 +49,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `schema.StoreClock`: A store's own clock: the optional capability a `DocumentStore` may offer beside its methods.
 - `schema.ToolTurnClient`: The client a tool-calling loop is handed: one turn at a time, priced before it is sent.
 - `schema.TraceSink`: The engine's whole reach into a host's tracing.
+- `schema.WebSearch`: A host's web search, which claims grading's web check sends its queries to.
 - `kernel.ActionSeam`: A kind's synchronous tools, as the cassette lane records and replays them.
 - `kernel.CandidateKind`: The two operations that vary between one evaluable subject and another.
 - `kernel.DeliverySeam`: One asynchronous tool of a kind, as the cassette lane records and replays its background work.
@@ -59,7 +60,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (75)
+### What a host builds and hands the engine (78)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -68,6 +69,8 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `schema.ModelListing`: What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - `schema.ProviderFailure`: What eval is allowed to know about a completion call that raised.
 - `schema.RunDisclosure`: What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
+- `schema.WebPage`: One result a search returned, as the port read it.
+- `schema.WebSearchResult`: What one search answered: its results, and what the port knows of how it answered.
 - `kernel.default_job_timeout`: Enforce a job budget with `asyncio.timeout` and nothing else.
 - `kernel.EntityExtractor`: A model step that lists the entities of one kind a text names, with the fields asked for each.
 - `kernel.EvalStorage`: Storage for eval documents over one document store.
@@ -79,6 +82,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.WorldSession`: One cell's handle on the host's world, and the record of what happened to it.
 - `kernel.host.ActsOn`: Name the measure or covariate an overlay knob is supposed to move — its lever's `acts_on`.
 - `kernel.host.BarRegistry`: One host's registered bars, keyed by `(behavior, measure)` and validated at construction.
+- `kernel.host.ClaimReader`: PROVISIONAL.
 - `kernel.host.default_cell_timeout`: Enforce a cell budget with `asyncio.timeout` and nothing else.
 - `kernel.host.EvalHost`: Everything the engine reads of one consuming product, as one frozen value.
 - `kernel.host.HostProfile`: Everything the engine knows about one consuming product.
@@ -137,7 +141,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 81
+## Functions a host's code calls: 86
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -156,8 +160,9 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `schema.label_key_of`: The label key of one judgement: `evidence` read on `dim`.
 - `schema.nested_schemas`: Every schema written directly inside `schema`, in declaration order.
 
-### `kernel` (8)
+### `kernel` (10)
 
+- `kernel.claim_readings`: One cell's readings under one criterion, computed from its tally, or its one reading when the criterion lost it.
 - `kernel.confusion_cell`: The value a classification reports under `confusion_cell`: `expected → predicted`.
 - `kernel.extract_json`: Extract a JSON object from provider output.
 - `kernel.extract_json_array`: Extract a JSON array from provider output, handling markdown code blocks.
@@ -166,12 +171,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `kernel.reference_material`: The key as plain text for a judge: the non-exhaustive line, the core, the acceptable others, then the context.
 - `kernel.seed_digest`: The canonical digest of a seed's content: what a host records when it seeds a slot from it.
 - `kernel.strict_response_format`: The strict `json_schema` directive that asks a provider for exactly `schema`'s shape.
+- `kernel.summarize_completeness`: Count what a finished run loop delivered against the matrix the run promised.
 
 ### `kernel.host` (1)
 
 - `kernel.host.check_seed`: Walk a world seed against the registry: every write it would make, checked, or the first refusal.
 
-### `run` (35)
+### `run` (38)
 
 - `run.assert_preconditions`: Assert at t=0 that the world this template presumes actually holds.
 - `run.build_judge_service`: Build the `JudgeService` for a run, with its judge attribution.
@@ -197,6 +203,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.precondition_failure_text`: One line naming what was presumed and what the world held instead.
 - `run.price_subject_call_floor`: A floor under a subject arm's largest judge or simulator call, for its `LaunchableKind.price_largest_call`.
 - `run.rate_result`: Record one rater's score for one judged dimension of one result — a person's, or an agent's.
+- `run.record_witnessed_cell`: Record one cell a host observed — a session it witnessed, not one the engine ran — as a result and its trace.
 - `run.require_candidate_model`: The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
 - `run.require_delete_confirmation`: Refuse a destructive eval delete unless the caller echoed the target's id.
 - `run.reset_definitions`: Write the corpus's content for the named definitions, each as a new revision or record, never in place.
@@ -206,8 +213,10 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.run_judge_llm`: Run an LLM judge call against a set of criteria and parse the response.
 - `run.second_judge_work`: Admit a second judge's pass over a finished run — every call priced and admitted, none made — as work to run.
 - `run.seed_eval_definitions`: Create any corpus definition whose natural key is absent from the corpus's scope.
+- `run.stamp_witnessed_judge`: A witnessed run that names the template its cells are judged against, the judge apparatus that scores them, and the ceiling it is held to.
 - `run.sweep_abandoned_runs`: Write lost every run left not ended by a process that has gone, in the scopes the host names.
 - `run.update_template`: Apply a partial update to a template and persist it.
+- `run.WitnessedJudging`: One judged witnessed run's judging in this process: its ceiling checks, one cell at a time, and what it judged unsaved.
 
 ### `analysis` (17)
 
@@ -421,7 +430,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 265 values a reader is handed
+## Shapes: 274 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -436,7 +445,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `kernel.RunStore`: The eval runs of a scope: their documents, listings, stamps, archive flag and boot scan.
 - `kernel.host.TemplateCaseFields`: What a host's check over a template case reads of it: the fields of a seed corpus's `threetears.evals.run.SeedTemplateCase`, which is what the check is handed.
 
-### Runs, results and traces (26)
+### Runs, results and traces (27)
 
 - `Result`: What an eval ran — one arm, or every arm of a comparison — and what its campaign's report says.
 - `schema.AsyncDelivery`: One piece of background work the candidate started: acknowledged at once, delivered later.
@@ -450,6 +459,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.ToolResultClearing`: The provider clearing old tool results from a long conversation itself: server-side context editing.
 - `kernel.CandidateOutput`: What one candidate produced, as everything below the dispatch sees it.
 - `kernel.CandidateTelemetry`: What one candidate's execution cost, and the windows nothing else timed.
+- `kernel.CellSummary`: What a run retains per cell after the full result is durably persisted.
 - `kernel.OutOfRunBudget`: The cap one out-of-run unit of work is held to, and the ledger its calls are written to.
 - `kernel.ReplayedDelivery`: One recorded piece of background work, served in place of running it.
 - `kernel.VariantConfig`: The A/B'd stack one cell runs, as every kind alike receives it.
@@ -624,8 +634,9 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.JobStatus`: Where one job stands, read from the record its work writes.
 - `actions.ActionOutcome`: What one call came to: the text an agent reads, the typed result as data, and why it was refused.
 
-### Storage (1)
+### Storage (2)
 
+- `schema.EvidenceDocument`: One document a cell's claims may be checked against: case evidence, or one the candidate itself was given.
 - `storage.CoreReset`: What `RoutedDocumentStore.reset_core` did: the core and regenerable documents deleted, and what moved.
 
 ### Errors (30)
@@ -661,19 +672,26 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (4)
+### Other (10)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
+- `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
+- `schema.ClaimEvidence`: What a cell's claims are listed from and graded against, as its kind rendered it.
+- `schema.GradedClaim`: One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
+- `schema.Segment`: One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
+- `kernel.host.ClaimView`: PROVISIONAL.
+- `run.Regrade`: What re-grading one stored result found, and whether it was written.
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
 
-### Constants (62)
+### Constants (63)
 
 - `__version__`: The installed distribution's version, as its metadata states it (`importlib.metadata`): the build a host records beside what it stores, since no stored document or analysis bundle carries it.
 - `PUBLIC_ROOTS`: The public roots, as absolute module names.
 - `ROOT_EXTRAS`: Each public root that fails to import without an extra installed, mapped to what it needs (`RootExtra`): the extra's name, and the modules that extra provides which the root imports.
 - `schema.CASSETTE_SCHEMA_VERSION`: The version every cassette is written under, and the only one a read of one accepts.
+- `schema.CLAIM_DOCUMENT_BYTES`: The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized.
 - `schema.CORE_BASELINE_VERSION`: The oldest core major this build reads: always `CORE_SCHEMA_VERSION`, since the core ships no upgrader and a core major is a baseline reset that moves both.
 - `schema.CORE_RESET_DOC_TYPES`: Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - `schema.CORE_SCHEMA_MINOR`: The core minor this build writes within `CORE_SCHEMA_VERSION`.
@@ -809,12 +827,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 100 | a host implements it or hands it to the engine |
+| `bound` | 104 | a host implements it or hands it to the engine |
 | `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 97 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 265 | a value someone is handed and reads |
+| `invoked` | 102 | a function a host's own code calls, to make the engine act or do one step its way |
+| `received` | 274 | a value someone is handed and reads |
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 508 | |
+| all | 526 | |
 
 Of these, 22 await demotion and 4 need a shipped example
 (issue #1199), each listed in its register's section above.
@@ -831,7 +849,7 @@ lists every declared name the tree alone does not hold; `tests/test_declared_hol
 
 | Reason | What holds the name | Names |
 |---|---|---|
-| `port-host-implements` | A protocol a host implements and hands the engine | 19 |
+| `port-host-implements` | A protocol a host implements and hands the engine | 20 |
 | `protocol-engine-provides` | A protocol the engine implements and hands a host, or its storage satisfies | 10 |
 | `unreached` | Nothing | 0 |
 
