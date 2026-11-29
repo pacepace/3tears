@@ -429,7 +429,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `kernel.DeliveryRecorder`: Captures one asynchronous tool's background work for one cell.
 - `kernel.DeliveryReplay`: Serves one asynchronous tool's recorded work for one cell.
 - `kernel.DeliveryTicket`: One piece of background work being captured, from its start to however it ends.
-- `kernel.JobStore`: The run document's read-modify-write: what the job manager persists a run's status through.
+- `kernel.JobStore`: The run document's read-modify-write and its clock: what the job manager persists a run's status through.
 - `kernel.ResultStore`: The cells a run recorded: each `EvalResult` and the `EvalTrace` beside it.
 - `kernel.RunStore`: The eval runs of a scope: their documents, listings, stamps, archive flag and boot scan.
 - `kernel.host.TemplateCaseFields`: What a host's check over a template case reads of it: the fields of a seed corpus's `threetears.evals.run.SeedTemplateCase`, which is what the check is handed.

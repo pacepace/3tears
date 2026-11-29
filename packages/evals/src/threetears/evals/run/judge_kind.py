@@ -1473,7 +1473,7 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
                     subject_id=request.subject_id,
                     subject_label=request.subject_id,
                     state={},
-                    captured_at=request.launch_group.clock().isoformat(),
+                    captured_at=launching.clock().isoformat(),
                 ),
                 test_cases=cases,
                 teardown=teardown,

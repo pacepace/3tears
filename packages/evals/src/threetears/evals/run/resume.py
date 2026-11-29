@@ -96,7 +96,6 @@ from threetears.evals.schema.models import (
     RunLifetime,
     ended_lifetimes,
     run_ending_reason,
-    utc_now_iso,
 )
 
 log = get_logger(__name__)
@@ -575,7 +574,7 @@ class RunResumption:
         ended = ended_lifetimes(
             stored.lifetimes or [first],
             status=stored.status,
-            at=stored.completed_at or utc_now_iso(),
+            at=stored.completed_at or fresh.created_at,
             reason=run_ending_reason(stored),
             lost=stored.lost,
             budget_stops=stored.budget_stops,
@@ -585,7 +584,8 @@ class RunResumption:
         holding = RunLifetime(
             holder=self.holder,
             epoch=self.epoch,
-            started_at=utc_now_iso(),
+            # Now, on the clock the launch stamped the assembled run with: the host's, which also stamps its ending.
+            started_at=fresh.created_at,
             labels=dict(fresh.subject_snapshot.labels),
             run_labels=list(stored.labels),
             max_cost_usd=fresh.max_cost_usd,
@@ -1010,7 +1010,7 @@ async def _check_take_up(host: LaunchHost, resuming: RunResumption) -> tuple[str
         refused now.
     :raises NotFoundError: Its template is gone.
     """
-    group = LaunchGroup(candidate_models=[resuming.run.candidate_model], clock=host.clock, ids=host.ids)
+    group = LaunchGroup(candidate_models=[resuming.run.candidate_model], group_id=str(host.ids()))
     try:
         await (await admit_resumed_run(host, resuming, launch_group=group)).start()
         return tuple(group.notices)
@@ -1208,8 +1208,6 @@ async def resume_launch(
         candidate_models=[resuming.run.candidate_model for resuming in take_up.resumptions],
         arm_schedule=launch.arm_schedule,
         group_id=launch.id,
-        clock=host.clock,
-        ids=host.ids,
     )
 
     async def form() -> tuple[LaunchGroup, None]:

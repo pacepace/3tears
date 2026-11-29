@@ -2130,7 +2130,7 @@ def _launch_host(
             subject_id=arm.subject,
             subject_label=arm.subject,
             state={},
-            captured_at=request.launch_group.clock().isoformat(),
+            captured_at=launch_host.clock().isoformat(),
         )
         return await launch_run(
             launch_host,
@@ -2713,7 +2713,7 @@ async def launch_arms(
 
     async def form() -> tuple[LaunchGroup, None]:
         # Every arm's model is a candidate of the launch, which is what its judge is chosen against.
-        group = LaunchGroup(candidate_models=list(dict.fromkeys(models)), clock=launch_host.clock, ids=launch_host.ids)
+        group = LaunchGroup(candidate_models=list(dict.fromkeys(models)), group_id=str(launch_host.ids()))
         group.play_cases_in(committed)
         launched_in.append(group)
         return group, None
