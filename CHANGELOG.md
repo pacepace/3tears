@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a create racing its key's expiry is the key absent, not a transport error (2026-11-28)
+
+**Fixed:** ``NatsKvBucket.create`` re-opened a healthy bucket and logged "KV operation failed on a transport error"
+when nats-py's create (2.16) raised ``KeyNotFoundError``: its write expecting no message is refused, it reads the key to
+tell a deleted key from a live one, and the key's last message expired between the two (a lease's TTL; 53 times in 20
+minutes on ``aibots-leases`` locally). The create now retries once, directly, expecting no message, with no re-open and
+no warning; a refusal then is a key written since, the lost create (``None``) as before. And a ``KeyNotFoundError`` or
+``KeyDeletedError`` is never self-healed as a transport failure in any operation: one that expects it passes it
+through, one that does not raises it as its ``KvError`` without the re-open. Swept every KV operation: only create
+could meet it unexpected (the reads pass it through; delete and the TTL writes pass every ``APIError``).
+
 ### core: the log keeper reads a log's marks past one page (2026-11-28)
 
 **Fixed:** ``LogKeeper.marks_past`` (a restore's and the scrub's read of a log's marks) cast the place past a full page

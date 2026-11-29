@@ -63,7 +63,13 @@ from nats.js.api import (
     StreamConfig,
     StreamInfo,
 )
-from nats.js.errors import APIError, KeyNotFoundError, KeyWrongLastSequenceError, ServiceUnavailableError
+from nats.js.errors import (
+    APIError,
+    KeyDeletedError,
+    KeyNotFoundError,
+    KeyWrongLastSequenceError,
+    ServiceUnavailableError,
+)
 from nats.js.errors import NoStreamResponseError as NatsNoStreamResponseError
 from nats.js.errors import NotFoundError as NatsNotFoundError
 from threetears.observe import BuildOnce, contain, get_logger
@@ -2091,6 +2097,11 @@ class NatsKvBucket:
             # PublishTimeoutError, not this line.
             self._log_timeout_remedy()
             raise
+        except KeyNotFoundError, KeyDeletedError:
+            # A key's absence is the server's answer about the key, never a transport failure: a re-open finds the
+            # same bucket and the same absence, after a misleading "transport error" line. An operation that expects
+            # it passes it through; one that does not gets it as its KvError, without the re-open.
+            raise
         except _NATS_CALL_FAILURES as exc:  # transport failure: self-heal once, then let it surface
             if _refusal_for_its_room_or_size(exc) is not None:
                 # a full bucket, an exhausted server or a value over the stream's size limit: the
@@ -2445,9 +2456,20 @@ class NatsKvBucket:
         try:
             revision = await self._run_op(
                 _do_create,
-                passthrough=(KeyWrongLastSequenceError,),
+                passthrough=(KeyWrongLastSequenceError, KeyNotFoundError),
                 failure=f"KV create failed: bucket={self._full_name} key={key}",
             )
+        except KeyNotFoundError:
+            # NOSILENT: the key is absent now, and the create is retried once. nats-py's create (2.16) writes
+            # expecting no message; refused, it reads the key to tell a deleted key from a live one, and when the
+            # key's last message expired between the two (a lease's TTL) that read raises KeyNotFoundError out of
+            # create. The retry writes expecting no message again, directly: a refusal now is a key written since,
+            # the lost create below.
+            log.debug(
+                "KV create met the key's last message expiring; retrying it as absent",
+                extra={"extra_data": {"bucket": self._full_name, "key": key}},
+            )
+            return await self.update(key=key, value=value, revision=0, ttl=ttl)
         except KeyWrongLastSequenceError:
             # A lost create is a documented result (None), but a burst of them is contention on
             # one key -- two writers racing a lock or a leader election -- which only shows up
