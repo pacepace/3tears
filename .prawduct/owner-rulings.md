@@ -108,3 +108,11 @@ formatter's stamp, the breaker registry's fingerprint key), asked whether to fil
 hand-written expiry check the alg-pinning tests forbid), the owner said: "Yeah leave as is. Optimize but not to the
 point of pain or risk". Applies to the test-seams work generally: seam what is cheap and safe, and stop where a seam
 would weaken a security check or cost more than it frees. Recorded in `build-plan-test-seams.md` Decisions.
+
+**2026-11-29 (temporary).** The owner: "We're in a bit of a reset and discodon working on evals; for now we can relax
+our release criteria and make major breaking changes with less process. No other client is using us right now. So
+optimize for velocity over stability (we will need to get stable and restore controls once this work is done)".
+Read as, until the owner restores them: breaking changes need no deprecation, shim, MIGRATIONS ceremony beyond what a
+generator refuses without, or tier caution; one boundary Critic per branch, warnings fixed only when cheap. Unchanged:
+CLAUDE.md's hard rules (no attribution, merge commits only, no force-push, lockstep versions), tests as contracts, and
+only the maintainer merges into develop/main. Restoring controls is owed when this work ends.
