@@ -740,6 +740,7 @@ module = [
     "packages.core.tests.unit.collections.copy_hooks",
     "packages.core.tests.unit.collections.test_copy_parts",
     "packages.core.tests.unit.collections.test_shared_copy",
+    "packages.core.tests.unit.collections.test_copy_tier_bound",
     "packages.core.tests.unit.collections.test_copy_column_tokens",
     "packages.core.tests.unit.collections.test_copy_lane",
     "packages.core.tests.unit.collections.test_copy_reload",
