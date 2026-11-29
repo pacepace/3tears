@@ -188,6 +188,9 @@ _UNPINNED_FIELDS: frozenset[str] = frozenset(
         "metered_calls_refused",
         # When it ran beside its sibling arms: scheduling, not measurement.
         "launch_group_id",
+        # What its launch spent for, and the schedule that launched it: a budget's bookkeeping, which the take-up keeps.
+        "spend_mode",
+        "schedule",
         # How the run stands and ended, which a take-up reopens, and its curation.
         "status",
         "completeness",

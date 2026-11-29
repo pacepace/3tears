@@ -13,8 +13,8 @@ work), :mod:`~threetears.evals.actions` (the action catalogue every transport mo
 completion client: :mod:`~threetears.evals.negotiation` (sending the closest request settings a model
 takes, and answering a provider's refusal of one, on the base install) and :mod:`~threetears.evals.providers` (the
 shipped client over each provider's HTTP API, which uses it, and whose :class:`~threetears.evals.providers.Model`
-this package also exports, loaded on first use); nothing in the engine imports either. Runs are launched on demand;
-there is no scheduled-run surface.
+this package also exports, loaded on first use); nothing in the engine imports either. Runs are launched on demand,
+or re-run unattended by a stored schedule a host's trigger ticks (:class:`~threetears.evals.ops.ScheduleTicker`).
 
 **Start here: an eval is three slots.** ``Eval(cases, runner, grader)`` says what is evaluated — the cases, the thing
 under test (a function, or a mapping of them whose first key is the control) and what counts as right (functions,

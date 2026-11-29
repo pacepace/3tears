@@ -55,28 +55,29 @@ NEVER_MOVES = 15
 PINNED_DURABLE_SCHEMA_VERSION = 17
 
 #: The ``DURABLE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_DURABLE_SCHEMA_MINOR = 10
+PINNED_DURABLE_SCHEMA_MINOR = 11
 
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under durable 17.10: every durable type's ``schema_minor`` default moved, and the claim read
-    # (``claim_read``) is a new type; its shape gained ``closed_at``, ``closed_by``, ``report`` (``ClaimReadReport``),
-    # ``repeat_job_id`` and ``repeats`` (``ClaimItemRepeat``) under the same unreleased minor. (Under 17.9 the template's shape gained ``claim_criteria`` and
-    # ``claim_unit_names``; under 17.8 the test case's reference key gained ``context``; under 17.7 the test case's shape
-    # gained ``reference`` (``ReferenceKey``); under 17.6 the campaign's gained ``Aspect.undo`` and ``Aspect.undo_ignored``;
-    # under 17.5 the blind read's gained ``BlindPreference.shares`` and ``stake_items``.)
-    "blind_read": "a0499961129776ba1743a0aa960fb47f8164da0d2836bdc5387404b7beda7b62",
-    "calibration_rating": "d94b117332f440e35c12532e7b5bd8dbfbe5726cf9ebc449f67f4eb621db44ac",
-    "case_set": "6d861cec19358d1cf6134780974cf9d16afa6312b67cf501f9959eab18e110bd",
-    "claim_read": "ab3484fcb55944bed16bf497a46dfa53868f698a6d88c2119e2d158bf810c364",
-    "eval_analyst_gap": "282cf01b6791ab624cbaf24175f2825f22fce3c5ef80c8fb635c97e8bcf589f8",
-    "eval_campaign": "8d8ece91fbdf5a3cc9de2ed63c0a7744c917bbe0bcde09b234e25645d6ed0c49",
-    "eval_template": "66ea02948b64c844362f08210569aafe01d8dfca37e5c34d4b3492377c010843",
-    "eval_test_case": "e3fcbbf4328c970fc12280772bc0d12841bc6fcbb6b01d0d5b6385c771e3fc1d",
-    "judge_config": "43407321d6f65dfa3e70ea86f488ef3c178ee21700a228ed742dee5c4dd5d124",
-    "judge_config_tombstone": "a73b1bee2ddd43edb6578d4044112bd0ea15db99f1beae0f204e810771933322",
-    "rubric_dim": "c2520fdb19c8c89c9c61cbbee2be3b8e5296482ae8be211321bb74f7a404bdf5",
-    "rubric_dim_tombstone": "a1c906a52f1abd12eea25992283f1a08035767ed1c5750f6cd977544b3c36f2c",
+    # Re-taken under durable 17.11: every durable type's ``schema_minor`` default moved, and the schedule
+    # (``eval_schedule``) is a new type. (Under 17.10 the claim read (``claim_read``) was a new type; under 17.9 the
+    # template's shape gained ``claim_criteria`` and ``claim_unit_names``; under 17.8 the test case's reference key gained
+    # ``context``; under 17.7 the test case's shape gained ``reference`` (``ReferenceKey``); under 17.6 the campaign's
+    # gained ``Aspect.undo`` and ``Aspect.undo_ignored``; under 17.5 the blind read's gained ``BlindPreference.shares``
+    # and ``stake_items``.)
+    "blind_read": "23d68c25073472069f2dfd56e0d1e70be8f6ab52bebe5a7a9a5b9fc105a98a24",
+    "calibration_rating": "9b8ef68e30dba8db4b87a062183c21b6db798812e6363d053b6166de2ddfe8d5",
+    "case_set": "083e5b03da7a68905e87a7125eac892f079c3023ba8418c1ddfac35e534c9ecd",
+    "claim_read": "e89c8134a76ecf2334463e221b81973a1438c77531a460e7df929a49aeeb8fc8",
+    "eval_analyst_gap": "4811c3b3385d88395ec90f5ce96015dc25086387e7924ba2c08588e45a40fbcf",
+    "eval_campaign": "cb1c65c630de6b1f7b2a4abdd396ff3d0cee3abb31dff26c55a424d03a1c418a",
+    "eval_schedule": "848233a37d5edd266f306d92636091d44058cb914c5abf20e6ac03ff7802d3f3",
+    "eval_template": "051b953cf9ebd323e4a3c5143e4edd7e3e825b0d82e9d102d706eaec8b23657b",
+    "eval_test_case": "5a1711ad43e084a7cc7a7bc4f0f9337afc949097baf89ea1cd593c81c4e861b7",
+    "judge_config": "539ebc0750b9751fe5e42da937133a07b634360bb006914f4022071710231e51",
+    "judge_config_tombstone": "71f06c09440c76f4504cefa4ca5f892eb88f4db624ea6486b12f9e7d4de7f8a4",
+    "rubric_dim": "64170f91d74ae8fa50374c41e6543d5276ce3f3740c4e15065196bb5bb32c666",
+    "rubric_dim_tombstone": "6daf413e5a6a412572a93bdc7b4d7b499cd5eb4b60806b0c703847cccc4e0d06",
 }
 
 #: The fields the store addresses each durable type by, pinned: a durable step may never touch one.
@@ -109,6 +110,7 @@ PINNED_DURABLE_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
     "eval_analyst_gap": frozenset({"id", "doc_type", "schema_version", "scope_id", "created_at"}),
     "blind_read": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "created_at"}),
     "claim_read": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "created_at"}),
+    "eval_schedule": frozenset({"id", "doc_type", "schema_version", "scope_id", "created_at"}),
 }
 
 #: The frozen durable corpus: one directory per durable major, one stored document per durable type.
@@ -146,6 +148,8 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v17/eval_analyst_gap.json": "a3a45b37c6417984f079bc78856bfd29a852bd62a8b2971eabe91ea202220258",
     "v17/case_set.json": "60fa982745ed59772ca13d6a5637efd2abf6d8226fe101635370e0fae4a08129",
     "v17/eval_campaign.json": "0613719edaf6c065fc0a6c0a8a817201f4816b9a46228e488c7cdbc7215d9556",
+    # A schedule as durable 17.11 first stores one: a daily schedule at version 2, watching cost.
+    "v17/eval_schedule.json": "50fac7039782e59045d3cef7b126ea76357f0948bdf9ec7bdabfb6c9971c9c7e",
     "v17/eval_template.json": "0545ce364d5b9d53bc4d43f72dcda0fe94d3c9a85df18a154c4fed2603794a33",
     "v17/eval_test_case.json": "beee7e08a6e2eb89c221f609bc0f080f5b7004427434d643f89ec14561614abd",
     "v17/judge_config.json": "7fd4653547ff67d5b376a778c16ffec8c5b822777c2e9d7a5d14665e22242743",

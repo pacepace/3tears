@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 94 names a host implements or hands the engine
+## The host's contract: 99 names a host implements or hands the engine
 
 ### Ports a host implements (19)
 
@@ -59,7 +59,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (75)
+### What a host builds and hands the engine (80)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -68,6 +68,10 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `schema.ModelListing`: What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - `schema.ProviderFailure`: What eval is allowed to know about a completion call that raised.
 - `schema.RunDisclosure`: What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
+- `schema.ScheduleCadence`: When a schedule is due.
+- `schema.ScheduleDeclaration`: What a person declares of a schedule: everything but its version and state.
+- `schema.ScheduledLaunch`: The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
+- `schema.ScheduleWatch`: The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move that counts: what `RegressionWatch` is built with for each completed run.
 - `kernel.default_job_timeout`: Enforce a job budget with `asyncio.timeout` and nothing else.
 - `kernel.EntityExtractor`: A model step that lists the entities of one kind a text names, with the fields asked for each.
 - `kernel.EvalStorage`: Storage for eval documents over one document store.
@@ -119,6 +123,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `ops.OpsHost`: The host the operations, and the actions over them, work in.
 - `ops.RegressionWatch`: Checks a completed run's measures against its contestant's history, and delivers each regression.
 - `ops.ReportBudget`: The host's cap for one report, shared by every session that writes it: dollars, or tokens, and either with turns.
+- `ops.ScheduleTicker`: The one entry point a host's trigger calls: `tick` decides and launches whatever is due.
 - `ops.SessionLimits`: What every turn of a session is held to, so no turn's reply or prompt grows past what its budget admitted.
 - `ops.WriterLimits`: What the writing loop is held to, so every report ends within bounded rounds, whatever the reviews say.
 - `actions.Action`: One action: what it is called, what it takes and returns, who may call it, and how it reads back.
@@ -137,7 +142,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 81
+## Functions a host's code calls: 85
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -235,8 +240,12 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `gen.plan_draft`: The one call a rubric proposal sends, on either axis, built before anything is priced or made.
 - `gen.propose_draft`: Make an admitted rubric proposal on `axis` and read its draft.
 
-### `ops` (1)
+### `ops` (5)
 
+- `ops.schedule_create`: Store a new schedule at version 1, active from now.
+- `ops.schedule_resume`: Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
+- `ops.schedule_run_now`: Run a schedule's stored launch now, by hand, as an `apparatus` launch.
+- `ops.spend_by_mode`: What a scope's runs recorded spending, totalled by the mode their launch stated.
 - `ops.start_paid_call`: Start a host action's one paid model call: admitted against its cap in the call, made in a job.
 
 ### `negotiation` (7)
@@ -421,7 +430,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 265 values a reader is handed
+## Shapes: 266 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -661,12 +670,13 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (4)
+### Other (5)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
+- `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
 
 ### Constants (62)
 
@@ -809,12 +819,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 100 | a host implements it or hands it to the engine |
+| `bound` | 105 | a host implements it or hands it to the engine |
 | `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 97 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 265 | a value someone is handed and reads |
+| `invoked` | 101 | a function a host's own code calls, to make the engine act or do one step its way |
+| `received` | 266 | a value someone is handed and reads |
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 508 | |
+| all | 518 | |
 
 Of these, 22 await demotion and 4 need a shipped example
 (issue #1199), each listed in its register's section above.

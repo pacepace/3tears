@@ -24,7 +24,9 @@ from threetears.evals.schema.models import (
     CaseSet,
     CaseSetRef,
     EvalRun,
+    ScheduleStamp,
     SecondJudge,
+    SpendMode,
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import AdmittedJob, JobsStarted, start_job
@@ -117,6 +119,9 @@ class RunLine(EvalBaseModel):
     created_at: str
     archived: bool
     labels: list[str] = Field(default_factory=list, description="The labels an operator gave the run, sorted.")
+    spend_mode: SpendMode | None = Field(
+        default=None, description="What the run's launch spent for; None for a run stored before it was recorded."
+    )
 
 
 class RunListing(EvalBaseModel):
@@ -219,6 +224,12 @@ class LaunchArguments(EvalBaseModel):
         description="A per-run cost cap in dollars, at or below the host's ceiling; it can only lower that ceiling, "
         "and a value above it is refused.",
     )
+    max_metered_calls: int | None = Field(
+        default=None,
+        gt=0,
+        description="A per-run metered-call ceiling, at or below the host's; it can only lower that ceiling. None "
+        "inherits the host's.",
+    )
     judge_model: str | None = Field(default=None, description="The judge model, where the kind is model-judged.")
     simulator_model: str | None = Field(default=None, description="The simulated user's model, where the kind has one.")
     cell_timeout_s: float | None = Field(
@@ -253,6 +264,15 @@ class LaunchArguments(EvalBaseModel):
             "provider's bad minute across every arm. sequential: one arm after another. concurrent: every arm side by side at its own "
             "width, the fastest, loading the providers with every arm at once, so one arm can take a provider's "
             "rationing. Latency under test runs the arms sequential and takes no other. Recorded on every run."
+        ),
+    )
+
+    spend_mode: SpendMode = Field(
+        default="apparatus",
+        description=(
+            "What the launch spends for, recorded on every run it starts: apparatus (the default: testing the "
+            "measurement itself) or decision (a powered comparison a decision rests on). monitoring is refused: only "
+            "a schedule's tick launches in it."
         ),
     )
 
@@ -381,6 +401,7 @@ def _line(run: EvalRun) -> RunLine:
         created_at=run.created_at,
         archived=run.archived,
         labels=list(run.labels),
+        spend_mode=run.spend_mode,
     )
 
 
@@ -545,7 +566,9 @@ def run_get(host: EvalHost, run_id: str, scope_id: str) -> EvalSummary:
     return summarize_run(host, run_id, scope_id)
 
 
-async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -> JobsStarted:
+async def run_launch(
+    host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None
+) -> JobsStarted:
     """Admit a template's launch — one run per model — and start its arms and runs as one job.
 
     The call makes every refusal the launch makes before it spends and prices every arm against the cap its run is
@@ -557,6 +580,8 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
     :param host: The launching host.
     :param arguments: What the launch names.
     :param scope_id: The scope the template is read in and the runs live in.
+    :param schedule: The schedule that launches it, recorded on the launch and its runs beside its spend mode; a
+        ``monitoring`` launch is refused without one. ``None`` for a launch no schedule makes.
     :return: The launch's one job (``launch:<launch id>``); its target is the template. Its ``notices`` say what
         admission found and did not refuse it for: a served-model check that could not be made.
     :raises NotFoundError: The template is not in the scope.
@@ -575,6 +600,7 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
         overlays=arguments.overlays,
         apparatus_settings=arguments.apparatus_settings,
         max_cost_usd=arguments.max_cost_usd,
+        max_metered_calls=arguments.max_metered_calls,
         judge_model=arguments.judge_model,
         simulator_model=arguments.simulator_model,
         scope_id=scope_id,
@@ -582,6 +608,8 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
         case_set=arguments.case_set,
         measure_latency=arguments.measure_latency,
         arm_schedule=arguments.arm_schedule,
+        spend_mode=arguments.spend_mode,
+        schedule=schedule,
     )
     work = launch_job_work(
         host.launch,

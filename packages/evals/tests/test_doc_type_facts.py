@@ -56,6 +56,7 @@ DURABLE = frozenset(
         "claim_read",
         "eval_campaign",
         "eval_analyst_gap",
+        "eval_schedule",
     }
 )
 
@@ -170,6 +171,7 @@ def test_the_placements_the_registry_records() -> None:
         "case_set": ("input", "durable"),
         "eval_test_case": ("input", "durable"),
         "eval_campaign": ("input", "durable"),
+        "eval_schedule": ("input", "durable"),
         "eval_run": ("record", "kept"),
         "eval_result": ("record", "kept"),
         "eval_trace": ("record", "kept"),
@@ -185,6 +187,7 @@ def test_the_placements_the_registry_records() -> None:
         "eval_second_judge_pass": ("record", "kept"),
         "eval_judge_temperature_check": ("record", "kept"),
         "eval_action_job": ("record", "kept"),
+        "eval_schedule_fire": ("record", "kept"),
         "eval_analyst_gap": ("record", "durable"),
         "eval_analysis": ("derived", "regenerable"),
         "eval_insight": ("derived", "regenerable"),

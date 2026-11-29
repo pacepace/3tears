@@ -1,6 +1,6 @@
 """What each stored document type is: where it comes from, whether it is kept, and what it suppresses.
 
-The engine stores twenty-nine document types through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
+The engine stores thirty-one document types through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
 and three questions about each one decide how it may be kept: **where it comes from** (an input a run reads as given,
 a record of what happened, or a document computed from other stored documents), **whether a later release reads it**
 (kept, until a core baseline reset deletes it; durable, read forever and upgraded across durable versions; or
@@ -108,6 +108,8 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "case_set": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_test_case": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_campaign": DocTypeFacts(origin="input", lifecycle="durable"),
+        # A schedule: the launch a host's trigger re-runs, which a person declared and versions.
+        "eval_schedule": DocTypeFacts(origin="input", lifecycle="durable"),
         # What happened.
         "eval_run": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_result": DocTypeFacts(origin="record", lifecycle="kept"),
@@ -127,6 +129,8 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "eval_second_judge_pass": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_judge_temperature_check": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_action_job": DocTypeFacts(origin="record", lifecycle="kept"),
+        # What one tick decided for one slot of a schedule, and how its launch ended.
+        "eval_schedule_fire": DocTypeFacts(origin="record", lifecycle="kept"),
         # What an analyst said it lacked, or code noticed, while a report was written: nothing makes it again, so it
         # outlives every reset and drop_derived never sweeps it.
         "eval_analyst_gap": DocTypeFacts(origin="record", lifecycle="durable"),

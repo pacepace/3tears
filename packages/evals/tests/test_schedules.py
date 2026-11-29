@@ -1,0 +1,671 @@
+"""Scheduled runs: a stored schedule, re-run unattended by a host's trigger calling one entry point, ``tick``.
+
+Driven over the toy host's operations host and store, with the store's clock moved by hand between ticks, so a day
+passes without a test waiting for one. Each test is one acceptance property of the schedule primitive: what a
+scheduled run records, one run per day across a restart with a missed day recorded, one launch for two ticks at one
+slot, no overlap, the monitoring figure and the day's cap refused at admission, the stop for a stuck schedule, every
+outcome reaching the host's sink (a raising one changing nothing), the spend mode on every launch and run, a hand run
+as apparatus, and the regression check of a completed run with the boundary a moved judge puts across it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from threetears.evals.kernel import EvalStorage, ValidationFailedError
+from threetears.evals.ops import (
+    CaseSetMint,
+    LaunchArguments,
+    OpsHost,
+    RegressionAlert,
+    RegressionSink,
+    ScheduleOutcome,
+    ScheduleSink,
+    ScheduleTicker,
+    case_set_mint,
+    run_launch,
+    schedule_create,
+    schedule_fires,
+    schedule_resume,
+    schedule_run_now,
+    schedule_update,
+    spend_by_mode,
+)
+from threetears.evals.run import EvalLaunch, LaunchSettings
+from threetears.evals.schema import (
+    CaseSetRef,
+    EvalRun,
+    EvalSchedule,
+    EvalScheduleFire,
+    JobLease,
+    RubricScore,
+    ScheduleCadence,
+    ScheduleDeclaration,
+    ScheduleStamp,
+    ScheduleWatch,
+    ScheduledLaunch,
+)
+from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult
+from threetears.evals.schema.schedule import schedule_doc_id
+from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.factories import make_eval_result, make_eval_run
+from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
+from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
+from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template, toyhost_test_cases
+from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.ops_support import ops_fixture, settled
+
+_ENV = "prod"
+_TEMPLATE = toyhost_template()
+_CASE_SET = "monitor"
+_START = datetime(2026, 11, 29, 5, 0, tzinfo=UTC)
+
+#: The host's monitoring figures, named as an operator of the toy host turns them.
+_MONITORING = TOYHOST_LAUNCH_SETTINGS.model_copy(
+    update={
+        "monitoring_max_cost_usd": 1.0,
+        "monitoring_day_cap_usd": 2.0,
+        "monitoring_max_cases": 10,
+        "monitoring_max_k_runs": 1,
+        "monitoring_max_arms": 2,
+        "setting_names": {
+            **TOYHOST_LAUNCH_SETTINGS.setting_names,
+            "monitoring_max_cost_usd": "toyhost.monitoring.max_cost",
+            "monitoring_day_cap_usd": "toyhost.monitoring.day_cap",
+        },
+    }
+)
+
+
+class _Clock:
+    """The store's clock, moved by the test."""
+
+    def __init__(self, at: datetime) -> None:
+        self.at = at
+
+    def __call__(self) -> datetime:
+        return self.at
+
+
+class _Outcomes(ScheduleSink):
+    """Keeps every outcome it is handed."""
+
+    def __init__(self) -> None:
+        self.outcomes: list[ScheduleOutcome] = []
+
+    async def __call__(self, outcome: ScheduleOutcome) -> None:
+        self.outcomes.append(outcome)
+
+    def kinds(self) -> list[tuple[str, str | None]]:
+        return [(outcome.outcome, outcome.slot) for outcome in self.outcomes]
+
+
+class _BrokenOutcomes(ScheduleSink):
+    """Raises on every outcome, and counts how often it was asked."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self, outcome: ScheduleOutcome) -> None:
+        self.calls += 1
+        raise RuntimeError("the channel is down")
+
+
+class _Alerts(RegressionSink):
+    """Keeps every regression it is handed."""
+
+    def __init__(self) -> None:
+        self.alerts: list[RegressionAlert] = []
+
+    async def __call__(self, alert: RegressionAlert) -> None:
+        self.alerts.append(alert)
+
+
+def _host(
+    clock: _Clock, *, store: InMemoryDocumentStore | None = None, settings: LaunchSettings = _MONITORING
+) -> OpsHost:
+    """The toy operations host over ``store``, its clock the test's, its template's cases stored and frozen."""
+    return off_loop(_built_host, clock, store, settings)
+
+
+def _built_host(clock: _Clock, store: InMemoryDocumentStore | None, settings: LaunchSettings) -> OpsHost:
+    fixture = ops_fixture(generation=False, settings=settings, store=store, clock=clock)
+    storage = fixture.host.eval_host.storage
+    for case in toyhost_test_cases(_TEMPLATE):
+        storage.save_test_case(case)
+    if storage.load_case_set(_CASE_SET, 1, TOYHOST_SCOPE) is None:
+        case_set_mint(
+            fixture.host.eval_host,
+            CaseSetMint(
+                case_set=_CASE_SET,
+                template_id=_TEMPLATE.id,
+                test_case_ids=[case.id for case in toyhost_test_cases(_TEMPLATE)][:3],
+            ),
+            TOYHOST_SCOPE,
+        )
+    return fixture.host
+
+
+def _declaration(
+    name: str = "nightly",
+    *,
+    cadence: ScheduleCadence | None = None,
+    max_cost_usd: float = 1.0,
+    suspend_after: int = 3,
+    environment: str = _ENV,
+) -> ScheduleDeclaration:
+    return ScheduleDeclaration(
+        name=name,
+        launch=ScheduledLaunch(
+            template_id=_TEMPLATE.id,
+            subject_id=TOYHOST_SUBJECT.subject_id,
+            models=[RUN_MODELS[0]],
+            case_set_name=_CASE_SET,
+            case_set_version=1,
+            max_cost_usd=max_cost_usd,
+            max_metered_calls=10,
+        ),
+        cadence=cadence or ScheduleCadence(kind="daily", at="06:00", time_zone="UTC"),
+        environment=environment,
+        suspend_after=suspend_after,
+    )
+
+
+def _ticker(host: OpsHost, outcomes: ScheduleSink | None = None, **kwargs: object) -> ScheduleTicker:
+    return ScheduleTicker(host=host, environment=_ENV, scope_ids=[TOYHOST_SCOPE], outcomes=outcomes, **kwargs)  # type: ignore[arg-type]
+
+
+def _fires(host: OpsHost, scope_id: str = TOYHOST_SCOPE) -> list[EvalScheduleFire]:
+    return off_loop(host.eval_host.storage.query_schedule_fires, scope_id)
+
+
+def _runs(host: OpsHost, scope_id: str = TOYHOST_SCOPE) -> list[EvalRun]:
+    return [run for run in off_loop(host.eval_host.storage.query_eval_runs, scope_id) if run.schedule is not None]
+
+
+async def _finish(host: OpsHost, scope_id: str = TOYHOST_SCOPE) -> None:
+    """Wait for every launched slot's launch to end, so the clock may move without a live lease lapsing."""
+    for fire in _fires(host, scope_id):
+        if fire.state == "launched" and fire.launch_id is not None:
+            await settled(host, f"launch:{fire.launch_id}", scope_id)
+
+
+async def _tick(
+    ticker: ScheduleTicker, clock: _Clock, at: datetime, *, deploy: str | None = None, finish: bool = True
+) -> None:
+    """Move the clock to ``at`` and tick; then, unless a slot's launch is another process's, wait for each launch."""
+    clock.at = at
+    await ticker.tick(deploy=deploy)
+    if finish:
+        await _finish(ticker.host)
+
+
+async def test_a_scheduled_run_records_its_case_set_its_schedule_version_and_monitoring() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    schedule = await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    ticker = _ticker(host)
+
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30))
+
+    (run,) = _runs(host)
+    (fire,) = _fires(host)
+    assert run.case_set == CaseSetRef(name=_CASE_SET, version=1)
+    assert run.schedule == ScheduleStamp(schedule_id=schedule.id, version=1, fire_id=fire.id)
+    assert run.spend_mode == "monitoring"
+    launch, _ = off_loop(host.eval_host.storage.load_job_record, EvalLaunch, fire.launch_id, TOYHOST_SCOPE)
+    assert launch is not None and (launch.spend_mode, launch.schedule) == ("monitoring", run.schedule)
+
+    await schedule_update(host, _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, version=1)
+    await _tick(ticker, clock, _START + timedelta(days=1, hours=1, minutes=30))
+
+    versions = sorted(run.schedule.version for run in _runs(host) if run.schedule is not None)
+    assert versions == [1, 2], "the run launched after the edit records the version it was launched at"
+
+
+async def test_across_a_restart_one_run_is_launched_a_day_and_a_missed_day_is_recorded() -> None:
+    clock = _Clock(_START)
+    store = InMemoryDocumentStore()
+    host = _host(clock, store=store)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=6, minute=30))
+    # The process restarts: a new host and a new ticker over the same store tick the same day again.
+    restarted = _host(clock, store=store)
+    await _tick(_ticker(restarted, outcomes), clock, _START.replace(hour=9))
+    assert len(_runs(restarted)) == 1, "a restart within the day launches nothing more"
+
+    # No tick on the 30th; the next comes on 1 December.
+    await _tick(_ticker(restarted, outcomes), clock, datetime(2026, 12, 1, 7, 0, tzinfo=UTC))
+
+    slots = {fire.slot: fire.outcome for fire in _fires(restarted)}
+    assert slots == {"daily:2026-11-29": "completed", "daily:2026-11-30": "missed", "daily:2026-12-01": None}
+    assert len(_runs(restarted)) == 2, "none twice, and no catch-up launch for the missed day"
+    assert outcomes.kinds() == [("missed", "daily:2026-11-30")]
+
+
+async def test_two_ticks_at_one_slot_launch_once() -> None:
+    clock = _Clock(_START)
+    store = InMemoryDocumentStore()
+    first, second = _host(clock, store=store), _host(clock, store=store)
+    await schedule_create(first, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    clock.at = _START.replace(hour=6, minute=1)
+
+    await asyncio.gather(_ticker(first).tick(), _ticker(second).tick())
+    await _finish(first)
+
+    (fire,) = _fires(first)
+    assert fire.state == "launched" or fire.outcome == "completed"
+    assert len(_runs(first)) == 1
+
+
+def _running_launch(host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: float) -> None:
+    """A slot another process launched whose run is still running under its live lease, at its full cap."""
+    storage = host.eval_host.storage
+    lease = JobLease(holder="other-process", expires_at=(_START + timedelta(days=30)).isoformat())
+    launch = EvalLaunch(
+        id="launch-elsewhere",
+        scope_id=TOYHOST_SCOPE,
+        template_id=_TEMPLATE.id,
+        subject_id=TOYHOST_SUBJECT.subject_id,
+        models=[RUN_MODELS[0]],
+        k_runs=1,
+        n_variations=0,
+        run_ids=["run-elsewhere"],
+        lease=lease,
+        spend_mode="monitoring",
+    )
+    storage.save_job_record(launch.to_dict(), if_match=None, create_only=True)
+    run = make_eval_run(
+        id="run-elsewhere",
+        scope_id=TOYHOST_SCOPE,
+        status="running",
+        lease=lease,
+        launch_group_id=launch.id,
+        max_cost_usd=cap,
+        spend_mode="monitoring",
+        schedule=ScheduleStamp(schedule_id=schedule.id, version=1),
+    )
+    storage.save_eval_run(run)
+    fire = EvalScheduleFire(
+        id=f"{schedule.id}:{slot}",
+        scope_id=TOYHOST_SCOPE,
+        schedule_id=schedule.id,
+        schedule_version=1,
+        slot=slot,
+        due_at=_START.isoformat(),
+        decided_at=_START.isoformat(),
+        day=_START.date().isoformat(),
+        state="launched",
+        launch_id=launch.id,
+        reserved_usd=cap,
+    )
+    storage.save_schedule_fire(fire, create_only=True)
+
+
+async def test_a_tick_while_the_previous_run_is_unfinished_launches_nothing_and_says_skipped() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    schedule = await schedule_create(
+        host, _declaration(cadence=ScheduleCadence(kind="deploy")), TOYHOST_SCOPE, created_by="ops"
+    )
+    off_loop(_running_launch, host, schedule, "deploy:build-1", cap=1.0)
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(host, outcomes), clock, _START + timedelta(minutes=5), deploy="build-2", finish=False)
+
+    assert outcomes.kinds() == [("skipped", "deploy:build-2")]
+    assert "still running" in outcomes.outcomes[0].reason
+    assert [run.id for run in _runs(host)] == ["run-elsewhere"], "nothing launched beside the unfinished run"
+
+
+async def test_a_launch_above_the_monitoring_cost_figure_is_refused_naming_the_setting() -> None:
+    clock = _Clock(_START)
+    store = InMemoryDocumentStore()
+    await schedule_create(_host(clock, store=store), _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, created_by="ops")
+    stricter = _host(clock, store=store, settings=_MONITORING.model_copy(update={"monitoring_max_cost_usd": 0.5}))
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(stricter, outcomes), clock, _START.replace(hour=6, minute=30))
+
+    (fire,) = _fires(stricter)
+    assert (fire.outcome, fire.launch_id) == ("refused", None)
+    assert fire.reason is not None and "toyhost.monitoring.max_cost" in fire.reason
+    assert outcomes.kinds() == [("refused", "daily:2026-11-29")]
+    assert _runs(stricter) == [], "nothing was spent"
+
+
+async def test_a_launch_past_the_day_s_remainder_counting_unfinished_runs_at_their_full_cap_is_refused() -> None:
+    clock = _Clock(_START)
+    host = _host(clock, settings=_MONITORING.model_copy(update={"monitoring_day_cap_usd": 1.5}))
+    elsewhere = await schedule_create(
+        host, _declaration("on-deploy", cadence=ScheduleCadence(kind="deploy")), TOYHOST_SCOPE, created_by="ops"
+    )
+    off_loop(_running_launch, host, elsewhere, "deploy:build-1", cap=1.0)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=6, minute=30), finish=False)
+
+    nightly = next(fire for fire in _fires(host) if fire.slot == "daily:2026-11-29")
+    assert nightly.outcome == "refused"
+    assert nightly.reason is not None and "toyhost.monitoring.day_cap" in nightly.reason
+    assert "$2.0000" in nightly.reason, "the unfinished run at its full $1 cap and this launch's $1"
+    assert [run.id for run in _runs(host)] == ["run-elsewhere"], "nothing was spent"
+
+
+async def test_after_n_outcomes_in_a_row_other_than_completed_the_schedule_suspends_once() -> None:
+    clock = _Clock(_START)
+    store = InMemoryDocumentStore()
+    await schedule_create(_host(clock, store=store), _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, created_by="ops")
+    refusing = _host(clock, store=store, settings=_MONITORING.model_copy(update={"monitoring_max_cost_usd": 0.5}))
+    outcomes = _Outcomes()
+    ticker = _ticker(refusing, outcomes)
+
+    for day in range(4):
+        await _tick(ticker, clock, _START + timedelta(days=day, hours=2))
+
+    assert [kind for kind, _slot in outcomes.kinds()] == ["refused", "refused", "refused", "suspended"]
+    assert [fire.slot for fire in _fires(refusing)] == [
+        "daily:2026-12-01",
+        "daily:2026-11-30",
+        "daily:2026-11-29",
+    ], "the fourth day's tick launched and decided nothing"
+    stored, _ = off_loop(refusing.eval_host.storage.load_schedule_with_etag, schedule_doc_id("nightly"), TOYHOST_SCOPE)
+    assert stored is not None and stored.suspended is not None
+
+    healthy = _host(clock, store=store)
+    await schedule_resume(healthy, "nightly", TOYHOST_SCOPE)
+    await _tick(_ticker(healthy, outcomes), clock, _START + timedelta(days=4, hours=2))
+    assert len(_runs(healthy)) == 1, "resumed, it launches again"
+    assert [kind for kind, _slot in outcomes.kinds()].count("suspended") == 1, "the suspension was delivered once"
+
+
+async def test_every_outcome_other_than_completed_reaches_the_port_with_its_run() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+    ticker = _ticker(host, outcomes)
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30))
+    (run,) = _runs(host)
+    # The run ended failed (as a provider's outage ends one), before the next tick reads it.
+    assert off_loop(host.eval_host.storage.merge_job_record_fields, run.id, TOYHOST_SCOPE, {"status": "failed"})
+    assert outcomes.outcomes == [], "the launch has not been settled yet"
+
+    await _tick(ticker, clock, _START.replace(hour=7))
+
+    (outcome,) = outcomes.outcomes
+    assert (outcome.outcome, outcome.run_ids) == ("failed", [run.id])
+    (fire,) = _fires(host)
+    assert (fire.state, fire.outcome, fire.reported) == ("settled", "failed", True)
+
+
+async def test_a_slot_claimed_by_a_process_that_stopped_is_settled_lost() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    schedule = await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    claimed = EvalScheduleFire(
+        id=f"{schedule.id}:daily:2026-11-29",
+        scope_id=TOYHOST_SCOPE,
+        schedule_id=schedule.id,
+        schedule_version=1,
+        slot="daily:2026-11-29",
+        due_at=_START.replace(hour=6).isoformat(),
+        decided_at=_START.replace(hour=6).isoformat(),
+        day="2026-11-29",
+        state="claimed",
+        reserved_usd=1.0,
+    )
+    off_loop(host.eval_host.storage.save_schedule_fire, claimed, create_only=True)
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=6, minute=5))
+    assert outcomes.outcomes == [], "a fresh claim may still be launching"
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=7))
+
+    assert outcomes.kinds() == [("lost", "daily:2026-11-29")]
+
+
+async def test_a_sink_that_raises_changes_no_record_and_stops_no_later_outcome() -> None:
+    clock = _Clock(_START)
+    store = InMemoryDocumentStore()
+    await schedule_create(_host(clock, store=store), _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, created_by="ops")
+    refusing = _host(clock, store=store, settings=_MONITORING.model_copy(update={"monitoring_max_cost_usd": 0.5}))
+    broken = _BrokenOutcomes()
+    ticker = _ticker(refusing, broken)
+
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30))
+    await _tick(ticker, clock, _START + timedelta(days=2, hours=2))
+
+    assert broken.calls == 3, "the refusal, then the missed day and the next refusal, each offered"
+    assert {fire.slot: fire.outcome for fire in _fires(refusing)} == {
+        "daily:2026-11-29": "refused",
+        "daily:2026-11-30": "missed",
+        "daily:2026-12-01": "refused",
+    }
+
+
+async def test_a_hand_launch_stating_monitoring_is_refused_and_every_launch_records_its_mode() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    arguments = LaunchArguments(
+        template_id=_TEMPLATE.id,
+        subject_id=TOYHOST_SUBJECT.subject_id,
+        models=[RUN_MODELS[0]],
+        k_runs=1,
+        case_set_name=_CASE_SET,
+        case_set_version=1,
+    )
+
+    with pytest.raises(ValidationFailedError, match="only a schedule's tick launches"):
+        await run_launch(host, arguments.model_copy(update={"spend_mode": "monitoring"}), TOYHOST_SCOPE)
+    for launch in (arguments.model_copy(update={"spend_mode": "decision"}), arguments):
+        started = await run_launch(host, launch, TOYHOST_SCOPE)
+        await settled(host, started.jobs[0].job_id)
+
+    stored = off_loop(host.eval_host.storage.query_eval_runs, TOYHOST_SCOPE)
+    assert sorted(run.spend_mode for run in stored if run.spend_mode is not None) == ["apparatus", "decision"], (
+        "a launch stating decision, and one stating nothing, which is apparatus"
+    )
+
+    spend = await spend_by_mode(host, TOYHOST_SCOPE)
+    assert set(spend.usd) == {"apparatus", "decision", "monitoring", "not_stated"}
+    assert spend.runs["decision"] == 1 and spend.runs["monitoring"] == 0
+    assert spend.runs["not_stated"] >= 1, "the corpus's runs were stored before the mode was recorded"
+
+
+async def test_running_a_schedule_now_is_an_apparatus_launch_of_its_stored_arguments() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    schedule = await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+
+    started = await schedule_run_now(host, "nightly", TOYHOST_SCOPE)
+    await settled(host, started.jobs[0].job_id)
+
+    (run,) = _runs(host)
+    assert run.spend_mode == "apparatus"
+    assert run.schedule == ScheduleStamp(schedule_id=schedule.id, version=1)
+    assert run.case_set == CaseSetRef(name=_CASE_SET, version=1)
+    assert await schedule_fires(host, "nightly", TOYHOST_SCOPE) == [], "a hand run is no slot"
+
+
+# --- the regression check of a completed scheduled run --------------------------------------------------------------
+
+_WATCH_SCOPE = "uni-1"
+_WATCH_CASES = [f"c{i}" for i in range(12)]
+
+
+def _results(run: EvalRun, *, cost: float, transcript: int) -> list[EvalResult]:
+    return [
+        make_eval_result(
+            id=f"{run.id}-{case}",
+            eval_run_id=run.id,
+            scope_id=_WATCH_SCOPE,
+            test_case_id=case,
+            cost_usd=cost + index * 0.0001,
+            transcript_score=RubricScore(
+                dim=TRANSCRIPT_DIM_ID,
+                score=transcript,
+                scale="ordinal",
+                served_model="judge-model",
+                axis="capability",
+                judge_temperature=0.0,
+            ),
+        )
+        for index, case in enumerate(_WATCH_CASES)
+    ]
+
+
+def _completed_slots(storage: EvalStorage, schedule: EvalSchedule, *, later_judge: str) -> None:
+    """A completed slot with its run, then a launched slot whose launch has just completed a costlier run."""
+    earlier = make_eval_run(
+        id="run-a",
+        scope_id=_WATCH_SCOPE,
+        test_case_ids=_WATCH_CASES,
+        status="completed",
+        judge_model="judge-a",
+        created_at="2026-11-28T06:00:00+00:00",
+    )
+    later = make_eval_run(
+        id="run-b",
+        scope_id=_WATCH_SCOPE,
+        test_case_ids=_WATCH_CASES,
+        status="completed",
+        judge_model=later_judge,
+        launch_group_id="launch-b",
+        created_at="2026-11-29T06:00:00+00:00",
+    )
+    for run, cost in ((earlier, 0.01), (later, 0.05)):
+        storage.save_eval_run(run)
+        for result in _results(run, cost=cost, transcript=5 if run is earlier else 1):
+            storage.save_eval_result(result)
+    base = dict(scope_id=_WATCH_SCOPE, schedule_id=schedule.id, schedule_version=1)
+    storage.save_schedule_fire(
+        EvalScheduleFire(
+            id=f"{schedule.id}:daily:2026-11-28",
+            slot="daily:2026-11-28",
+            due_at="2026-11-28T06:00:00+00:00",
+            decided_at="2026-11-28T06:00:00+00:00",
+            day="2026-11-28",
+            state="settled",
+            outcome="completed",
+            run_ids=["run-a"],
+            settled_at="2026-11-28T07:00:00+00:00",
+            **base,  # type: ignore[arg-type]
+        )
+    )
+    storage.save_job_record(
+        EvalLaunch(
+            id="launch-b",
+            scope_id=_WATCH_SCOPE,
+            template_id="tpl-1",
+            subject_id="s-1",
+            models=["sonnet"],
+            k_runs=1,
+            n_variations=0,
+            run_ids=["run-b"],
+            outcome="completed",
+            ended_at="2026-11-29T06:30:00+00:00",
+        ).to_dict(),
+        if_match=None,
+        create_only=True,
+    )
+    storage.save_schedule_fire(
+        EvalScheduleFire(
+            id=f"{schedule.id}:daily:2026-11-29",
+            slot="daily:2026-11-29",
+            due_at="2026-11-29T06:00:00+00:00",
+            decided_at="2026-11-29T06:00:00+00:00",
+            day="2026-11-29",
+            state="launched",
+            launch_id="launch-b",
+            **base,  # type: ignore[arg-type]
+        )
+    )
+
+
+def _watched_schedule(storage: EvalStorage, measures: Sequence[str]) -> EvalSchedule:
+    at = "2026-11-28T05:00:00+00:00"
+    declaration = _declaration().model_copy(
+        update={"watch": ScheduleWatch(measures=list(measures), min_absolute_change=0.01)}
+    )
+    schedule = EvalSchedule(
+        id=schedule_doc_id(declaration.name),
+        scope_id=_WATCH_SCOPE,
+        version=1,
+        declaration=declaration,
+        active_since=at,
+        created_by="ops",
+        created_at=at,
+        updated_at=at,
+    )
+    storage.save_schedule(schedule, create_only=True)
+    return schedule
+
+
+async def _settle_watched(*, measures: Sequence[str], later_judge: str) -> tuple[_Alerts, _Outcomes]:
+    clock = _Clock(_START.replace(hour=6, minute=40))
+    host = _host(clock)
+    storage = host.eval_host.storage
+    schedule = off_loop(_watched_schedule, storage, measures)
+    off_loop(_completed_slots, storage, schedule, later_judge=later_judge)
+    alerts, outcomes = _Alerts(), _Outcomes()
+    ticker = ScheduleTicker(
+        host=host, environment=_ENV, scope_ids=[_WATCH_SCOPE], outcomes=outcomes, regressions=alerts
+    )
+
+    await ticker.tick()
+
+    return alerts, outcomes
+
+
+async def test_a_completed_scheduled_run_whose_watched_measure_regressed_raises_an_alert(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="threetears.evals.ops.regressions"):
+        alerts, outcomes = await _settle_watched(measures=("cost_usd", TRANSCRIPT_DIM_ID), later_judge="judge-a")
+
+    assert [(alert.measure, alert.run_id, alert.previous_run_id) for alert in alerts.alerts] == [
+        ("cost_usd", "run-b", "run-a")
+    ], "the cost regressed and was raised; the transcript fell on an uncalibrated judge"
+    assert "withheld" in caplog.text
+    assert outcomes.outcomes == []
+
+
+async def test_a_moved_judge_is_reported_as_a_boundary_and_no_regression_is_read_across_it() -> None:
+    alerts, outcomes = await _settle_watched(measures=("cost_usd",), later_judge="judge-b")
+
+    assert alerts.alerts == []
+    (boundary,) = outcomes.outcomes
+    assert boundary.outcome == "boundary" and boundary.run_ids == ["run-b"]
+    assert "judge_model" in boundary.reason
+
+
+def test_a_declaration_names_a_valid_cadence() -> None:
+    with pytest.raises(ValueError, match="HH:MM"):
+        ScheduleCadence(kind="daily", at="6am")
+    with pytest.raises(ValueError, match="IANA zone"):
+        ScheduleCadence(kind="daily", at="06:00", time_zone="Mars/Olympus")
+    with pytest.raises(ValueError, match="names no time"):
+        ScheduleCadence(kind="deploy", at="06:00")
+
+
+async def test_a_daily_cadence_is_due_at_its_local_time() -> None:
+    clock = _Clock(datetime(2026, 11, 29, 12, 0, tzinfo=UTC))
+    host = _host(clock)
+    pacific = ScheduleCadence(kind="daily", at="06:00", time_zone="America/Los_Angeles")
+    await schedule_create(host, _declaration(cadence=pacific), TOYHOST_SCOPE, created_by="ops")
+    ticker = _ticker(host)
+
+    await _tick(ticker, clock, datetime(2026, 11, 29, 13, 59, tzinfo=UTC))
+    assert _fires(host) == [], "06:00 in Los Angeles is 14:00 UTC"
+    await _tick(ticker, clock, datetime(2026, 11, 29, 14, 1, tzinfo=UTC))
+
+    assert [fire.slot for fire in _fires(host)] == ["daily:2026-11-29"]

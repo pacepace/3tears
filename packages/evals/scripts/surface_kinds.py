@@ -284,7 +284,18 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         # Engine services a host builds and runs: the conversation scheduler, the regression watch, a role's ledger.
         "threetears.evals.run.TurnDriver": "bound",
         "threetears.evals.ops.RegressionWatch": "bound",
+        "threetears.evals.ops.ScheduleTicker": "bound",
         "threetears.evals.kernel.RoleUsageLedger": "bound",
+        # A schedule's operations a host's own code calls, and the outcome its sink is handed.
+        "threetears.evals.ops.schedule_create": "invoked",
+        "threetears.evals.ops.schedule_resume": "invoked",
+        "threetears.evals.ops.schedule_run_now": "invoked",
+        "threetears.evals.ops.spend_by_mode": "invoked",
+        "threetears.evals.ops.ScheduleOutcome": "received",
+        "threetears.evals.schema.ScheduleDeclaration": "bound",
+        "threetears.evals.schema.ScheduleCadence": "bound",
+        "threetears.evals.schema.ScheduleWatch": "bound",
+        "threetears.evals.schema.ScheduledLaunch": "bound",
         # The markers a host writes on its own kind's level fields, which the engine reads off its model.
         "threetears.evals.kernel.host.ActsOn": "bound",
         "threetears.evals.kernel.host.Interval": "bound",

@@ -560,6 +560,8 @@ _RUN_NOT: Final[Mapping[str, str]] = {
     "progress": "a counter written while the run is in flight; what it delivered is completeness",
     "archived": "stated by membership: an archived member is listed by id and none of its fields is read",
     "labels": "curation: a label moves no key and no fingerprint (#648)",
+    "spend_mode": "what the launch spent for: a budget's bookkeeping, which moves no measurement",
+    "schedule": "which schedule launched it: provenance of the launch, which moves no measurement",
     "lease": "which job holds the run now: the engine's bookkeeping",
     "cancel_requested_at": "the request to stop; cancellation_reason is how it ended",
     "cancel_request_reason": "the request to stop; cancellation_reason is how it ended",
