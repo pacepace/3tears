@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the log keeper reads a log's marks past one page (2026-11-28)
+
+**Fixed:** ``LogKeeper.marks_past`` (a restore's and the scrub's read of a log's marks) cast the place past a full page
+as text against the marks' ``seq BIGINT`` and ``id UUID``: every page after the first 500 marks failed with
+``operator does not exist: bigint >= text`` (asyncpg ``UndefinedFunctionError``), on PostgreSQL and YugabyteDB. A keeper
+marks every 30 s, so every scrub on a hub up past ~4 hours failed, and a restore of such a log would have. Its sort now
+casts to the columns' types. Swept every ``Sort`` that pages past a bound (``keyset_rows``, ``keyset_page`` with a
+cursor): no other binds a non-text column as text.
+
 ### core, nats: a bulk load under a writer lane touches the lane's marks (2026-11-28)
 
 **Added:** ``lane=`` on ``SchemaBackedCollection.load_files`` (with its ``write_version``), ``SqlL3Backend.load_files``,

@@ -128,3 +128,54 @@ def test_only_the_window_s_rule_drops_marks() -> None:
         and function.name != "drop_marks_before"
     )
     assert callers == ["keep_window_marks"]
+
+
+#: a placeholder as a statement binds it, with its cast chain
+_PLACEHOLDER = re.compile(r"\$(\d+)((?:::\w+)*)")
+
+#: the place past a full page the paged read binds after its prefix and floor (``$3``, ``$4``), in the sort's order,
+#: and the marks' column types (keeper_marks DDL) each must be cast to
+_PAST_TYPES = ("bigint", "uuid")
+
+
+class _PagedMarks:
+    """one log's marks answering the restore's paged read (``marks_past``) as asyncpg would type it: a past bound
+    compared to ``seq`` (BIGINT) or ``id`` (UUID) as bare text is ``operator does not exist: bigint >= text``."""
+
+    def __init__(self, incarnation: str, count: int) -> None:
+        self.rows: list[dict[str, Any]] = sorted(
+            ({"seq": seq // 2, "at": _START + timedelta(seconds=seq), "id": str(uuid4())} for seq in range(count)),
+            key=lambda row: (row["seq"], row["id"]),
+        )
+        self.incarnation = incarnation
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        self.sent.append((query, args))
+        if query == "SELECT version() AS v":
+            return [{"v": "PostgreSQL 17.0"}]
+        for number, casts in _PLACEHOLDER.findall(query):
+            if int(number) > 2:
+                typed = casts.split("::")[-1]
+                wanted = _PAST_TYPES[int(number) - 3]
+                assert typed == wanted, f"operator does not exist: {wanted} >= {typed or 'unknown'} (${number}{casts})"
+        limit = re.search(r"LIMIT (\d+)", query)
+        assert limit is not None and args[0] == self.incarnation
+        floor = args[1]
+        found = [row for row in self.rows if row["seq"] > floor]
+        if len(args) > 2:
+            past = (int(args[2]), str(args[3]))
+            found = [row for row in found if (row["seq"], row["id"]) > past]
+        return found[: int(limit[1])]
+
+
+async def test_a_restore_reads_every_mark_past_one_page_with_the_columns_types() -> None:
+    """Flips if a restore's read of a lost log's marks binds the place past a full page as text against the marks'
+    BIGINT position or UUID id: past 500 marks (a hub marks every 30 s) every page after the first failed with
+    ``operator does not exist: bigint >= text``, so every scrub and restore read of the marks failed."""
+    pool = _PagedMarks("inc", 1203)
+    found = await _keeper(pool).marks_past("inc", None)  # type: ignore[arg-type]
+    assert [(row["seq"], row["id"]) for row in found] == [(row["seq"], row["id"]) for row in pool.rows]
+    assert len([sent for sent in pool.sent if "LIMIT" in sent[0]]) == 3, "three pages of 500"
+    past_floor = await _keeper(pool).marks_past("inc", 99)  # type: ignore[arg-type]
+    assert [row["seq"] for row in past_floor] == [row["seq"] for row in pool.rows if row["seq"] > 99]
