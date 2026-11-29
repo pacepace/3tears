@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: a tool can answer bad input in its own shape, and a host can log every call
+
+**Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
+client: a call is not checked against it, so input it refuses reaches the authorizer and the handler (after
+`prepare_arguments`), which answer it in the server's own error envelope. An argument named as the context parameter
+is still refused. **Added:** `McpServer(..., call_observer: CallObserver | None = None)`
+(`CallObserver = Callable[[CallRecord], None]`; `CallRecord(tool_name, identity, code, duration, cancelled, error)`,
+both exported from `threetears.mcp`), told once of every `tools/call` as it ends: a success, each of the server's own
+refusals, the authorizer's, a tool's named failure, a raised error, a cancellation, and a request the SDK refused as
+malformed (`MALFORMED_REQUEST`). A caller refused before the server resolved it is resolved for the record. An
+observer that raises is contained and logged, and the call's answer is unchanged. Defaults leave both as before.
+
 ### mcp: the call context names its caller and its request's headers
 
 **Added:** `CallContext.identity` (`Identity | None`), the caller the server resolved and the authorizer allowed for

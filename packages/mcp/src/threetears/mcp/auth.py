@@ -461,7 +461,8 @@ class ToolCall:
     """one tool call as an authorizer that asks for it sees it, before the handler runs.
 
     :ivar tool_name: the tool the call names
-    :ivar arguments: the call's arguments, already checked against the tool's input schema; read-only
+    :ivar arguments: the call's arguments, already checked against the tool's input schema (unless the tool opts out with
+        ``enforce_input_schema=False``); read-only
     :ivar required_permission: the permission the tool requires
     """
 

@@ -29,12 +29,15 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from threetears.mcp.auth import Identity
 
 __all__ = [
     "CallContext",
+    "CallObserver",
+    "CallRecord",
     "LogLevel",
 ]
 
@@ -50,6 +53,48 @@ _LogSender = Callable[[LogLevel, Any, str | None], Awaitable[None]]
 _ALL_LEVELS: frozenset[LogLevel] = frozenset(
     ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CallRecord:
+    """one ``tools/call`` as it ended, for a server's call observer: one per call, whatever answered it.
+
+    :ivar tool_name: the tool the call named; None when the request named none (the SDK refused it as malformed)
+    :ivar identity: the caller, as the server resolved it; None when it could not be resolved
+    :ivar code: the error code the call's result carries under ``_meta`` (``UNKNOWN_TOOL``, ``INVALID_ARGUMENTS``,
+        ``PERMISSION_DENIED``, a code the tool or the authorizer named, ...); ``MALFORMED_REQUEST`` for a request the
+        SDK refused before the server saw it; None when the call succeeded, or was cancelled before it had an answer
+    :ivar duration: seconds from the request reaching the server to its answer (or its cancellation)
+    :ivar cancelled: whether the call was cancelled: by the client, by its session closing, or by its connection
+        dropping (which still answers ``HANDLER_ERROR``)
+    :ivar error: the exception the server answered for, when one was raised on the call's way: the handler's, the
+        tool provider's, the authorizer's, ``prepare_arguments``', or the SDK's refusal of a malformed request; None
+        otherwise
+    """
+
+    tool_name: str | None
+    identity: Identity | None
+    code: str | None
+    duration: float
+    cancelled: bool = False
+    error: BaseException | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        """whether the call answered a result that is not an error.
+
+        :return: ``True`` for a success
+        :rtype: bool
+        """
+        return self.code is None and not self.cancelled
+
+
+CallObserver = Callable[[CallRecord], None]
+"""told of every ``tools/call`` as it ends (:class:`CallRecord`), for a host's call log.
+
+called on the serving loop as the call's answer goes out, so it is quick and does not block: a host that writes the
+record somewhere slow queues it. one that raises is logged and counted, and the call's answer is unchanged.
+"""
 
 
 class CallContext:

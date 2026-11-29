@@ -34,8 +34,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 import warnings
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast, get_args
 
@@ -62,13 +64,14 @@ from threetears.mcp.auth import (
     Refusal,
     ToolCall,
 )
-from threetears.mcp.context import CallContext, LogLevel
+from threetears.mcp.context import CallContext, CallObserver, CallRecord, LogLevel
 from threetears.mcp.errors import (
     AUTHZ_ERROR,
     ERROR_META_KEY,
     HANDLER_ERROR,
     IDENTITY_UNAVAILABLE,
     INVALID_ARGUMENTS,
+    MALFORMED_REQUEST,
     OUTPUT_VALIDATION_ERROR,
     PERMISSION_DENIED,
     TOOL_ERROR,
@@ -131,6 +134,24 @@ _MAX_TOOL_ERROR_MESSAGE_CHARS = 500
 
 #: the protocol's log levels, least severe first: a client's ``logging/setLevel`` asks for its level and every one after it
 _LOG_LEVELS: tuple[LogLevel, ...] = get_args(LogLevel)
+
+
+class _CallTrace:
+    """what one ``tools/call`` met on its way through the server, for the call's :class:`CallRecord`."""
+
+    __slots__ = ("cancelled", "dispatched", "error", "identified", "identity")
+
+    def __init__(self) -> None:
+        self.dispatched = False
+        self.identified = False
+        self.identity: Identity | None = None
+        self.error: BaseException | None = None
+        self.cancelled = False
+
+
+#: the trace of the ``tools/call`` being served, set by :meth:`McpServer._observe_call` for the length of the call.
+#: the SDK runs a request's handler inside its middleware chain, in the same task, so the handler reads its own call's
+_CALL_TRACE: ContextVar[_CallTrace | None] = ContextVar("threetears_mcp_call_trace", default=None)
 
 
 class _HandshakeLoggingServer(_SdkServer[Any]):
@@ -220,6 +241,11 @@ class McpServer:
         when that caller's identity cannot be resolved, and answers the text, or None to send none; it may answer an
         awaitable of either. A stateful session keeps what its ``initialize`` was answered
     :ptype instructions: str | Callable[[Identity | None], str | None | Awaitable[str | None]] | None
+    :param call_observer: told of every ``tools/call`` as it ends, once per call, with a :class:`CallRecord`: a
+        success, each of the server's own refusals (unknown tool, refused arguments, no identity, the authorizer's
+        refusal), a tool's failure, a raised error, a cancellation, and a request the SDK refused as malformed. For a
+        host's call log; one that raises is logged and the call's answer is unchanged. None observes nothing
+    :ptype call_observer: CallObserver | None
     """
 
     def __init__(
@@ -236,6 +262,7 @@ class McpServer:
         resource_provider: ResourceProvider | None = None,
         version: str = "",
         instructions: str | _InstructionsFor | None = None,
+        call_observer: CallObserver | None = None,
     ) -> None:
         """capture deps; no I/O until :meth:`serve_stdio`.
 
@@ -261,6 +288,8 @@ class McpServer:
         :ptype version: str
         :param instructions: the server's instructions to a client, or what answers them for a caller
         :ptype instructions: str | Callable[[Identity | None], str | None | Awaitable[str | None]] | None
+        :param call_observer: told of every ``tools/call`` as it ends
+        :ptype call_observer: CallObserver | None
         :return: nothing
         :rtype: None
         :raises ValueError: when ``name`` is empty, not exactly one of
@@ -277,6 +306,7 @@ class McpServer:
         self._tool_provider: ToolProvider | None = registry.all if registry is not None else tool_provider
         self._tools_for = tools_for
         self._instructions_for: _InstructionsFor | None = None if isinstance(instructions, str) else instructions
+        self._call_observer = call_observer
         self._name = name
         self._identity_provider = identity_provider
         self._authorizer = authorizer
@@ -363,7 +393,9 @@ class McpServer:
             # the SDK passes arguments=None for a call that sent none. what escapes _dispatch is a
             # bug (it answers every refusal itself), so it is not caught here: the SDK answers the
             # request with a JSON-RPC error
-            return await self._dispatch(params.name, params.arguments or {}, request=ctx)
+            trace = _CALL_TRACE.get() or _CallTrace()
+            trace.dispatched = True
+            return await self._dispatch(params.name, params.arguments or {}, request=ctx, trace=trace)
 
         async def _on_set_logging_level(
             ctx: ServerRequestContext[Any, Any], params: mcp_types.SetLevelRequestParams
@@ -388,6 +420,8 @@ class McpServer:
         sdk_server.middleware.append(self._track_connection)
         if self._instructions_for is not None:
             sdk_server.middleware.append(self._instruct_caller)
+        if self._call_observer is not None:
+            sdk_server.middleware.append(self._observe_call)
         return sdk_server
 
     def _resource_handlers(self) -> dict[str, Any]:
@@ -509,8 +543,14 @@ class McpServer:
             return result
         try:
             identity: Identity | None = await self._identity_provider.identify()
-        except RuntimeError:
-            # the one type the IdentityProvider protocol raises for "no identity": an anonymous caller, told so
+        except RuntimeError as exc:
+            # the one type the IdentityProvider protocol raises for "no identity": an anonymous caller, and the
+            # callable is told so
+            log.debug(
+                "MCP %s: the caller could not be resolved; its instructions are an anonymous caller's",
+                ctx.method,
+                extra={"extra_data": {"reason": str(exc)}},
+            )
             identity = None
         try:
             answered = instructions_for(identity)
@@ -525,6 +565,97 @@ class McpServer:
         else:
             result["instructions"] = text
         return result
+
+    async def _observe_call(self, ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
+        """tell the call observer how a ``tools/call`` ended, once, whatever answered it.
+
+        a middleware, so a request the SDK refuses before the server's handler runs (malformed parameters, a call
+        before the handshake) is told of too. the handler fills the call's trace (:data:`_CALL_TRACE`) as it goes.
+
+        :param ctx: the SDK's context for the message
+        :ptype ctx: mcp.server.context.ServerRequestContext
+        :param call_next: the rest of the SDK's chain
+        :ptype call_next: mcp.server.context.CallNext
+        :return: what the chain answers, unchanged
+        :rtype: mcp.server.context.HandlerResult
+        """
+        observer = self._call_observer
+        if observer is None or ctx.method != "tools/call":
+            return await call_next(ctx)
+        named = ctx.params.get("name") if ctx.params is not None else None
+        tool_name = named if isinstance(named, str) else None
+        trace = _CallTrace()
+        reset = _CALL_TRACE.set(trace)
+        started = time.monotonic()
+        try:
+            result = await call_next(ctx)
+        except asyncio.CancelledError:
+            # nothing is awaited from here on: the call's task is being cancelled
+            record = CallRecord(
+                tool_name, trace.identity, None, time.monotonic() - started, cancelled=True, error=trace.error
+            )
+            self._tell(observer, record)
+            raise
+        except Exception as exc:
+            # escaped the chain: the SDK's refusal before the handler ran, or a bug past the handler's own answers
+            duration = time.monotonic() - started
+            code = HANDLER_ERROR.code if trace.dispatched else MALFORMED_REQUEST.code
+            identity = await self._identity_for_record(trace)
+            self._tell(observer, CallRecord(tool_name, identity, code, duration, trace.cancelled, exc))
+            raise
+        finally:
+            _CALL_TRACE.reset(reset)
+        duration = time.monotonic() - started
+        identity = await self._identity_for_record(trace)
+        record = CallRecord(tool_name, identity, _result_code(result), duration, trace.cancelled, trace.error)
+        self._tell(observer, record)
+        return result
+
+    async def _identity_for_record(self, trace: _CallTrace) -> Identity | None:
+        """the caller of a call, for its record: as the dispatch resolved it, else resolved here.
+
+        a call refused before the dispatch resolved its caller (an unknown tool or refused arguments on a server
+        whose tool set is not the caller's, a request the SDK refused) is resolved for the record alone.
+
+        :param trace: the call's trace
+        :ptype trace: _CallTrace
+        :return: the caller, or None when it has none
+        :rtype: Identity | None
+        """
+        if trace.identified:
+            return trace.identity
+        try:
+            return await self._identity_provider.identify()
+        except RuntimeError as exc:
+            # the one type the IdentityProvider protocol raises for "no identity": the record the observer is given
+            # says it has none, and the call was refused already for its own reason
+            log.debug(
+                "MCP call record: the caller of a refused call could not be resolved",
+                extra={"extra_data": {"reason": str(exc)}},
+            )
+            return None
+
+    @staticmethod
+    def _tell(observer: CallObserver, record: CallRecord) -> None:
+        """give the call observer one call's record; what it raises is logged and goes no further.
+
+        :param observer: the observer
+        :ptype observer: CallObserver
+        :param record: the call's record
+        :ptype record: CallRecord
+        :return: nothing
+        :rtype: None
+        """
+        try:
+            observer(record)
+        except Exception as exc:
+            contain(
+                exc,
+                log=log,
+                what="MCP call observer raised; the call's answer is unchanged",
+                extra={"tool_name": record.tool_name, "code": record.code},
+                level="error",
+            )
 
     async def notify_tools_changed(self) -> None:
         """tell every connected client that the tool list changed, so it lists the tools again.
@@ -639,6 +770,7 @@ class McpServer:
         arguments: dict[str, Any],
         *,
         request: ServerRequestContext[Any, Any],
+        trace: _CallTrace,
     ) -> mcp_types.CallToolResult:
         """resolve identity, gate via authorizer, run handler, map errors.
 
@@ -662,19 +794,22 @@ class McpServer:
         :param request: the SDK's context for the request, from which a handler that asks for one
             gets its :class:`CallContext`
         :ptype request: mcp.server.context.ServerRequestContext
+        :param trace: filled with what the call meets (its caller, a raised error, a cancellation) for its record
+        :ptype trace: _CallTrace
         :return: the call's result, failed or not
         :rtype: mcp_types.CallToolResult
         """
         identity: Identity | None = None
         if self._tools_for is not None:
             # the tools are the caller's: who it is comes first, and a caller that cannot be resolved has none
-            resolved = await self._identify(tool_name)
+            resolved = await self._identify(tool_name, trace)
             if isinstance(resolved, mcp_types.CallToolResult):
                 return resolved
             identity = resolved
         try:
             tool = (await self._current_tools(identity)).get(tool_name)
         except Exception as exc:
+            trace.error = exc
             contain(
                 exc,
                 log=log,
@@ -693,17 +828,19 @@ class McpServer:
             )
 
         if tool.prepare_arguments is not None:
-            prepared = _prepared(tool, arguments)
+            prepared = _prepared(tool, arguments, trace)
             if isinstance(prepared, mcp_types.CallToolResult):
                 return prepared
             arguments = prepared
 
         # the SDK's low-level server does not check arguments against the tool's inputSchema: checked
-        # here, before the handler runs, against the tool as the provider answers it now
-        try:
-            jsonschema.validate(instance=arguments, schema=tool.input_schema)
-        except jsonschema.ValidationError as exc:
-            return _invalid_arguments_result(exc.message, _argument_at_fault(exc))
+        # here, before the handler runs, against the tool as the provider answers it now, unless the tool answers bad
+        # input itself
+        if tool.enforce_input_schema:
+            try:
+                jsonschema.validate(instance=arguments, schema=tool.input_schema)
+            except jsonschema.ValidationError as exc:
+                return _invalid_arguments_result(exc.message, _argument_at_fault(exc))
         if tool.context_parameter is not None and tool.context_parameter in arguments:
             # a schema that admits extra properties let through an argument named as the context
             return _invalid_arguments_result(
@@ -711,7 +848,7 @@ class McpServer:
             )
 
         if identity is None:
-            resolved = await self._identify(tool_name)
+            resolved = await self._identify(tool_name, trace)
             if isinstance(resolved, mcp_types.CallToolResult):
                 return resolved
             identity = resolved
@@ -726,7 +863,8 @@ class McpServer:
                 decision: bool | Refusal = await self._call_authorizer.authorize_call(identity, call)
             else:
                 decision = await self._authorizer.allows(identity, tool.required_permission)
-        except GrantCacheUnavailableError:
+        except GrantCacheUnavailableError as exc:
+            trace.error = exc
             if not self._grant_cache_outage_logged:
                 self._grant_cache_outage_logged = True
                 log.error(
@@ -739,6 +877,7 @@ class McpServer:
                 message="authorization is temporarily unavailable (the grant cache is reloading); retry",
             )
         except Exception as exc:
+            trace.error = exc
             contain(
                 exc,
                 log=log,
@@ -805,6 +944,7 @@ class McpServer:
             # the client cancelled the call or went away; work the call started outside its own task
             # sees it through the context
             cancelled.set()
+            trace.cancelled = True
             current = asyncio.current_task()
             if dropped and (current is None or current.cancelling() == 0):
                 # the call's own connection dropped: the handler was cancelled, this dispatch was not. Answered for
@@ -818,11 +958,13 @@ class McpServer:
                 )
             raise
         except McpToolError as exc:
+            trace.error = exc
             # the handler named its failure: not a bug, so not logged as one
             code = self._registered(exc.code, tool_name)
             message = exc.message if code is not HANDLER_ERROR else f"{type(exc).__name__}: {exc}"
             return _error_result(tool_name=tool_name, code=code, message=message, argument=exc.argument)
         except Exception as exc:
+            trace.error = exc
             mapped = self._error_codes.for_exception(exc)
             if mapped is not None:
                 # a failure the server mapped to a code of its own: an expected condition, logged as one
@@ -866,17 +1008,22 @@ class McpServer:
                 return _error_result(tool_name=tool_name, code=OUTPUT_VALIDATION_ERROR, message=refusal)
         return call_result
 
-    async def _identify(self, tool_name: str) -> Identity | mcp_types.CallToolResult:
+    async def _identify(self, tool_name: str, trace: _CallTrace) -> Identity | mcp_types.CallToolResult:
         """the call's caller, or the call's ``IDENTITY_UNAVAILABLE`` refusal when it cannot be resolved.
 
         :param tool_name: the tool the call names
         :ptype tool_name: str
+        :param trace: the call's trace, given the caller (or the failure)
+        :ptype trace: _CallTrace
         :return: the identity, or the refusal
         :rtype: Identity | mcp_types.CallToolResult
         """
+        trace.identified = True
         try:
-            return await self._identity_provider.identify()
+            trace.identity = await self._identity_provider.identify()
+            return trace.identity
         except RuntimeError as exc:
+            trace.error = exc
             # the one type the IdentityProvider protocol raises for "no identity"; anything else is a bug
             contain(
                 exc,
@@ -1214,7 +1361,7 @@ class McpServer:
         await serve_mcp_http(app, host=host, port=port)
 
 
-def _prepared(tool: McpTool, arguments: dict[str, Any]) -> dict[str, Any] | mcp_types.CallToolResult:
+def _prepared(tool: McpTool, arguments: dict[str, Any], trace: _CallTrace) -> dict[str, Any] | mcp_types.CallToolResult:
     """the arguments a call goes on with, from the tool's ``prepare_arguments``, or the call's refusal.
 
     The hook is given the arguments read-only and answers new ones. One that raises is logged, once for the call, and
@@ -1224,6 +1371,8 @@ def _prepared(tool: McpTool, arguments: dict[str, Any]) -> dict[str, Any] | mcp_
     :ptype tool: McpTool
     :param arguments: the arguments as sent
     :ptype arguments: dict[str, Any]
+    :param trace: the call's trace, given the hook's error when it raises
+    :ptype trace: _CallTrace
     :return: the prepared arguments, or the refusal
     :rtype: dict[str, Any] | mcp_types.CallToolResult
     """
@@ -1233,6 +1382,7 @@ def _prepared(tool: McpTool, arguments: dict[str, Any]) -> dict[str, Any] | mcp_
     try:
         prepared = prepare(MappingProxyType(dict(arguments)))
     except Exception as exc:
+        trace.error = exc
         contain(
             exc,
             log=log,
@@ -1377,6 +1527,27 @@ def _argument_at_fault(exc: jsonschema.ValidationError) -> str | None:
         extra = [name for name in exc.instance if name not in admitted]
         return str(extra[0]) if len(extra) == 1 else None
     return None
+
+
+def _result_code(result: HandlerResult) -> str | None:
+    """the error code a ``tools/call``'s answer carries, as the SDK's chain answers it; None for a success.
+
+    :param result: the chain's answer: the result's wire form, or the result itself
+    :ptype result: mcp.server.context.HandlerResult
+    :return: the code under ``_meta``, ``TOOL_ERROR`` for a failure naming none, or None
+    :rtype: str | None
+    """
+    if isinstance(result, mcp_types.CallToolResult):
+        failed, meta = result.is_error, result.meta
+    elif isinstance(result, Mapping):
+        failed, meta = bool(result.get("isError")), result.get("_meta")
+    else:
+        return None
+    if not failed:
+        return None
+    error = meta.get(ERROR_META_KEY) if isinstance(meta, Mapping) else None
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if isinstance(code, str) else TOOL_ERROR.code
 
 
 def _failure_text(result: mcp_types.CallToolResult) -> str | None:

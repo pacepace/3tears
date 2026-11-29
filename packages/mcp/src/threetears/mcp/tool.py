@@ -136,6 +136,13 @@ class McpTool:
         looser form than its schema states (``"5"`` for an integer) keeps its schema and prepares the value. What it
         answers is what the schema checks, an authorizer sees and the handler is called with. One that raises, or
         answers something other than a dict, refuses the call as ``INVALID_ARGUMENTS``. None: the arguments as sent
+    :ivar enforce_input_schema: whether the server checks a call's arguments against ``input_schema`` before the
+        call goes on, refusing a mismatch as ``INVALID_ARGUMENTS`` (the default). ``False`` makes the listed schema
+        advice to the client: the arguments go on unchecked to the authorizer and the handler (after
+        ``prepare_arguments``, when set), which answers bad input in the tool's own error shape. A handler that opts
+        out takes what a client may send (``**kwargs``, or a ``prepare_arguments`` that keeps only its own names):
+        a keyword it does not take fails the call as ``HANDLER_ERROR``. An argument named as the context parameter
+        is still refused
     :ivar context_parameter: the name of the handler's parameter annotated
         :class:`~threetears.mcp.context.CallContext`, found from the handler's
         signature at construction; the server passes the call's context in it.
@@ -152,6 +159,7 @@ class McpTool:
     title: str | None = None
     annotations: McpToolAnnotations | None = None
     prepare_arguments: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None
+    enforce_input_schema: bool = True
     context_parameter: str | None = field(init=False, default=None, compare=False)
 
     def __post_init__(self) -> None:

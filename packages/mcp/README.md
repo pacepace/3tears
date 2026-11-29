@@ -111,6 +111,26 @@ What it answers is what the schema checks, an authorizer that sees the call sees
 hook that raises is logged and the call refused as `INVALID_ARGUMENTS`; so is one that answers something other than a
 dict. A tool without one is unchanged.
 
+### Answering bad input in the tool's own shape
+
+`McpTool(..., enforce_input_schema=False)` makes the listed schema advice to the client. The server lists it as
+before but does not check a call against it, so a wrong type, a missing argument or a name the schema does not
+admit reaches the authorizer and the handler (after `prepare_arguments`, when the tool has one), which answers it
+in the server's own error envelope:
+
+```python
+async def count(**arguments):
+    if not isinstance(arguments.get("n"), int):
+        return tool_error({"ok": False, "error": "n must be a whole number"}, code="INVALID_ARGUMENTS", argument="n")
+    ...
+
+McpTool(name="count", ..., handler=count, enforce_input_schema=False)
+```
+
+The handler then takes whatever a client sends: `**kwargs`, or a `prepare_arguments` that keeps only the names it
+takes. A keyword it does not take fails the call as `HANDLER_ERROR`. An argument named as its context parameter is
+still refused. The default, `True`, refuses a mismatch as `INVALID_ARGUMENTS` before anything else sees it, as before.
+
 ## Results and tool errors
 
 What a handler returns becomes the call's result:
@@ -290,6 +310,31 @@ request is a connection of its own, so `logging/setLevel` is answered but leaves
 call to keep, and every level is sent as before. The SDK's server warns that the logging capability is
 deprecated as of 2026-07-28; `McpServer` serves it on purpose for the handshake-era protocols and
 builds its SDK server without that warning.
+
+## A call log
+
+`McpServer(..., call_observer=fn)` tells `fn` of every `tools/call` as it ends, once per call, with a `CallRecord`:
+
+| Field | What it holds |
+|---|---|
+| `tool_name` | The tool the call named; `None` when the request named none |
+| `identity` | The caller as the server resolved it (resolved for the record when the call was refused first); `None` when it has none |
+| `code` | The error code the result carries under `_meta`: the server's own refusals (`UNKNOWN_TOOL`, `INVALID_ARGUMENTS`, `IDENTITY_UNAVAILABLE`, `PERMISSION_DENIED`, `AUTHZ_ERROR`, `TOOLS_UNAVAILABLE`), the authorizer's or the tool's own code, `HANDLER_ERROR` for a raised error; `MALFORMED_REQUEST` for a request the SDK refused before the server saw it. `None` for a success, and for a call cancelled before it had an answer |
+| `duration` | Seconds from the request reaching the server to its answer or its cancellation |
+| `cancelled` | The client cancelled the call, closed its session, or dropped its connection (which still answers `HANDLER_ERROR`) |
+| `error` | The exception the server answered for: the handler's, the tool provider's, the authorizer's, `prepare_arguments`', the identity provider's, or the SDK's refusal |
+
+`record.succeeded` is a call that answered a result that is not an error. The observer is called on the serving loop
+as the answer goes out, so it is a plain function that returns quickly; a host that writes somewhere slow queues the
+record. One that raises is logged (with the record's tool and code) and counted, and the call's answer is unchanged.
+Without one, nothing is observed, as before.
+
+```python
+def log_call(record: CallRecord) -> None:
+    call_log.info("tool call", extra={"tool": record.tool_name, "code": record.code, "ms": record.duration * 1000})
+
+server = McpServer(..., call_observer=log_call)
+```
 
 ## A live tool set
 

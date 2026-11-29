@@ -77,7 +77,7 @@ from threetears.mcp.auth import (
     TokenSource,
     ToolCall,
 )
-from threetears.mcp.context import CallContext, LogLevel
+from threetears.mcp.context import CallContext, CallObserver, CallRecord, LogLevel
 from threetears.mcp.errors import ERROR_META_KEY, ErrorCode, ErrorCodes, McpToolError
 from threetears.mcp.http_client import PlatformHttpClient, PlatformHttpError
 from threetears.mcp.http_server import (
@@ -126,6 +126,8 @@ __all__ = [
     "BearerTokenResolver",
     "CallAuthorizer",
     "CallContext",
+    "CallObserver",
+    "CallRecord",
     "CallerToolProvider",
     "EnvVarIdentityProvider",
     "ErrorCode",
