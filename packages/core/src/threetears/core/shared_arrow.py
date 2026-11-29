@@ -2672,12 +2672,31 @@ def _serve_pieces(answer: weakref.WeakMethod[Callable[[Mapping[str, Any]], dict[
         listener.close()
 
 
+def _wake_server(address: str, authkey: bytes) -> None:
+    """connect to a piece server and hang up, so its accept returns and it finds its store gone: a connect and the
+    server's handshake, blocking IO, run on a thread of its own (:func:`_stop_serving`).
+
+    :param address: the server's socket
+    :ptype address: str
+    :param authkey: its key
+    :ptype authkey: bytes
+    :return: nothing
+    :rtype: None
+    """
+    # NOSILENT: a server already stopped is what this asks for
+    with contextlib.suppress(OSError, EOFError, multiprocessing.AuthenticationError):
+        multiprocessing.connection.Client(address, family="AF_UNIX", authkey=authkey).close()
+
+
 def _stop_serving(address: str, authkey: bytes, listener: Any, server: threading.Thread) -> None:
     """wake a gone store's piece server so it stops (it finds the store gone).
 
-    A finalizer, run on whichever thread freed the store: on the server's own thread (its answer held the store last,
-    or a collection there freed it) a wake would wait for the server's own handshake for ever, so there the listener
-    is closed instead, and the server's next accept stops it.
+    A finalizer, run on whichever thread freed the store, so it does no IO of its own there: the wake (a connect and
+    the server's handshake, :func:`_wake_server`) runs on a thread it starts. **Why**: a collection on a serving
+    process's event loop ran the wake there and held the loop 0.268 s (2026-11-29); on any thread it waits for the
+    server's answer. On the server's own thread (its answer held the store last, or a collection there freed it) a
+    wake would wait for the server's own handshake for ever, so there the listener is closed instead, and the
+    server's next accept stops it.
 
     :param address: the server's socket
     :ptype address: str
@@ -2693,9 +2712,14 @@ def _stop_serving(address: str, authkey: bytes, listener: Any, server: threading
     if threading.current_thread() is server:
         listener.close()
         return
-    # NOSILENT: a server already stopped is what this asks for
-    with contextlib.suppress(OSError, EOFError, multiprocessing.AuthenticationError):
-        multiprocessing.connection.Client(address, family="AF_UNIX", authkey=authkey).close()
+    waking = threading.Thread(
+        target=_wake_server, args=(address, authkey), name="shared-arrow-pieces-stop", daemon=True
+    )
+    try:
+        waking.start()
+    except RuntimeError as exc:
+        # NOSILENT: an interpreter shutting down starts no thread, and its daemon server goes with the process
+        contain(exc, log=log, what="a gone store's piece server could not be woken; it stops with the process")
 
 
 class _PieceServer:
