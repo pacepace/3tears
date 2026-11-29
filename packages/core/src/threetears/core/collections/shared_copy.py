@@ -114,6 +114,7 @@ import asyncio
 import bisect
 import os
 import re
+import time
 from collections.abc import Collection, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
@@ -3403,8 +3404,13 @@ class SharedCopyBackend:
     ) -> Applied:
         sent = [page for page in pages if page.rows.num_rows]
         let_gone: LetGone | None = None
+        # each phase's seconds, said on one line once published (why: replay run 20's applies took 20-36 s a pass and
+        # the logs could not say where)
+        began = time.monotonic()
         async with self._applying:
+            turn = time.monotonic()
             await self._tiered_before(sent, whole)
+            tiered = time.monotonic()
             current = self._store.current
             base = None if current is None else current.name
             done = await self._pool.run(
@@ -3417,19 +3423,49 @@ class SharedCopyBackend:
                 result_grow_to=APPLY_PIECE_BYTES,
             )
             outcome: _Outcome = done.value
+            worked = time.monotonic()
             version = f"c-{self._next}"
+            let_went = worked
             try:
                 files = await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, mark)
+                published = let_went = time.monotonic()
                 self._next += 1
                 over = self._said_over(version, files)
                 if outcome.let_go and done.segment is not None:
                     # the let-go's rows are files of this change's result: held open until its publish is done
                     let_gone, let_go_due = await self._let_go_after(version, outcome.let_go, done.segment)
                     over = over or let_go_due
+                    let_went = time.monotonic()
             finally:
                 if done.segment is not None:
                     await asyncio.to_thread(done.segment.close)
+            closed = time.monotonic()
             changed = await self._regrown()
+            regrown = time.monotonic()
+        log.info(
+            "copy applied a change",
+            extra={
+                "extra_data": {
+                    "version": version,
+                    "rows": outcome.rows,
+                    "pages": len(sent),
+                    "page_rows": sum(page.rows.num_rows for page in sent),
+                    "parts_written": len(outcome.parts) + len(outcome.staged),
+                    "written_bytes": outcome.written_bytes,
+                    "files": files,
+                    "seconds": {
+                        "waited_turn": round(turn - began, 3),
+                        "tiered_before": round(tiered - turn, 3),
+                        "worker": round(worked - tiered, 3),
+                        "publish": round(published - worked, 3),
+                        "let_go": round(let_went - published, 3),
+                        "close": round(closed - let_went, 3),
+                        "regrown": round(regrown - closed, 3),
+                        "total": round(regrown - began, 3),
+                    },
+                }
+            },
+        )
         parts: dict[str, dict[str, bool]] = {}
         for table, part, _path in outcome.staged:
             parts.setdefault(table, {})[part] = True
@@ -3735,6 +3771,7 @@ class SharedCopyBackend:
         """
         if not any(rule.split for rule in self._rules.values()):
             return None
+        began = time.monotonic()
         async with self._applying:
             current = self._store.current
             if current is None:
@@ -3784,7 +3821,18 @@ class SharedCopyBackend:
             self._next += 1
             self._said_over(version, files)
         written = tuple(part for part, _ in outcome.written)
-        log.debug("copy merge", extra={"extra_data": {"table": table, "written": written, "parts": outcome.dropped}})
+        log.info(
+            "copy merge",
+            extra={
+                "extra_data": {
+                    "table": table,
+                    "written": len(written),
+                    "parts": len(outcome.dropped),
+                    "files": files,
+                    "seconds": round(time.monotonic() - began, 3),
+                }
+            },
+        )
         return Merged(version=version, table=table, into=written[0], parts=outcome.dropped, written=written)
 
     async def close(self) -> None:

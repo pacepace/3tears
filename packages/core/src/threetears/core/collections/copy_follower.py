@@ -4351,6 +4351,15 @@ class CopyFollower:
             # taken with the keys, no await between: every key of an epoch at or below these marks is among them
             self._staging_marks = self.marks()
             pending, whole, partitions = self._take(held, writing=writing)
+            # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
+            # 23-47 s staging and 20-36 s applying, and the logs could not say where)
+            staging = time.monotonic()
+            taken = {
+                "keys": sum(batch.num_rows for batches in pending.values() for batch in batches),
+                "whole": len(whole),
+                "partitions": sum(len(parts) for parts in partitions.values()),
+                "staged_before": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
+            }
             try:
                 await self._stage(pending, whole, held, bars)
                 await self._stage_partitions(partitions, held)
@@ -4364,10 +4373,13 @@ class CopyFollower:
                 # the table being read when it failed is read again; every table staged before it keeps its stage
                 await self._unstaged(pending, whole, partitions)
                 raise
+            staged_at = time.monotonic()
             second = await self._settled()
             # judged before the stamp is: a table reset while this pass read has its stage forgotten here
             await self._drained()
-            if not await self._still(first, second):
+            still = await self._still(first, second)
+            judged_at = time.monotonic()
+            if not still:
                 log.info(
                     "copy follower kept its stages for the next pass: the stamp moved while the change was read",
                     extra={
@@ -4376,6 +4388,12 @@ class CopyFollower:
                             "staged_tables": sorted(self._staged),
                             "partitions_waiting": self._partitions_waiting(),
                             "held": sorted(held),
+                            "taken": taken,
+                            "seconds": {
+                                "before_stage": round(staging - began, 3),
+                                "stage": round(staged_at - staging, 3),
+                                "still": round(judged_at - staged_at, 3),
+                            },
                         }
                     },
                 )
@@ -4386,6 +4404,7 @@ class CopyFollower:
             except LookupError as exc:
                 self._stages_lost()
                 raise _StagesLostError(f"the stages were lost leaving scopes out of the change: {exc}") from exc
+            left_at = time.monotonic()
             if self._keeping and not self._staged:
                 # every stage's keys were left out, each kept whole: nothing of this pass is applied
                 await self._keep_left_out()
@@ -4430,6 +4449,28 @@ class CopyFollower:
             except LookupError as exc:
                 self._stages_lost()
                 raise _StagesLostError(f"the stages were lost applying the change: {exc}") from exc
+            applied_at = time.monotonic()
+            log.info(
+                "copy follower pass applied",
+                extra={
+                    "extra_data": {
+                        "mark": mark,
+                        "rows": rows,
+                        "tables": len(touched),
+                        "taken": taken,
+                        "staged_keys": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
+                        "kept_keys": {name: held.pairs.num_rows for name, held in sorted(self._keeping.items())},
+                        "seconds": {
+                            "before_stage": round(staging - began, 3),
+                            "stage": round(staged_at - staging, 3),
+                            "still": round(judged_at - staged_at, 3),
+                            "leave_out": round(left_at - judged_at, 3),
+                            "apply": round(applied_at - left_at, 3),
+                            "total": round(applied_at - began, 3),
+                        },
+                    }
+                },
+            )
             self._applied_mark = mark
             self._hold_state_versions(versions)
             if self._staged_whole or any(self._partitions_staged.values()):
