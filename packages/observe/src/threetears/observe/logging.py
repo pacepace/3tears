@@ -175,13 +175,22 @@ class ContextFormatter(logging.Formatter):
         self._process_id = process_id
 
     def format(self, record: logging.LogRecord) -> str:
-        """Format a log record with context tags and call-site info."""
+        """Format a log record with context tags and call-site info.
+
+        The timestamp is the record's own ``created`` instant (UTC), not the moment of
+        formatting, so a queued or buffered handler still stamps when the event happened.
+
+        :param record: the record to format
+        :ptype record: logging.LogRecord
+        :return: the formatted line
+        :rtype: str
+        """
         level = record.levelname
         if self._use_color:
             color = _LEVEL_COLORS.get(record.levelno, "")
             level = f"{color}{level}{_RESET}"
 
-        ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        ts = datetime.fromtimestamp(record.created, UTC).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
         # Use enriched call-site attrs if available (from ThreeTearsLogger)
         call_file = getattr(record, "call_site_file", record.pathname)
