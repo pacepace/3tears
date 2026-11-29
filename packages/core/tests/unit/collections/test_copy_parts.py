@@ -1,6 +1,6 @@
-"""A copied table's parts (:mod:`threetears.core.collections.copy_parts`): cut by its declared scope column once it is
-over the size floor, one part below it or with no scope column, a key without the scope column found through its
-locator, and all of it in Arrow, never a Python object a row."""
+"""A copied table's parts (:mod:`threetears.core.collections.copy_parts`): cut by its declared scope column at every
+size (Pace, 2026-11-29), one part with no scope column, a key without the scope column found through its locator, and
+all of it in Arrow, never a Python object a row."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import pytest
 
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import (
-    SPLIT_FLOOR_BYTES,
+    TIER_FLOOR_BYTES,
     WHOLE_PART,
     Locator,
     PartRule,
@@ -58,51 +58,33 @@ _RACE_KEY = ("office_key", "candidate_id")
 
 
 class TestPartRules:
-    def test_a_scoped_table_over_the_floor_is_cut_by_its_scope(self) -> None:
-        rules = part_rules([_followed("results", _SCOPED_KEY)], {"results": SPLIT_FLOOR_BYTES})
+    def test_a_scoped_table_is_cut_by_its_scope_at_every_size(self) -> None:
+        """Flips if a small scoped table is held whole: one state's change then rewrote every state's rows of it."""
+        rules = part_rules([_followed("results", _SCOPED_KEY)])
         assert rules["results"] == PartRule("results", _SCOPED_KEY, scope_column="state")
         assert rules["results"].split
 
-    def test_a_scoped_table_under_the_floor_is_one_part(self) -> None:
-        rules = part_rules([_followed("results", _SCOPED_KEY)], {"results": SPLIT_FLOOR_BYTES - 1})
-        assert rules["results"] == PartRule("results", _SCOPED_KEY)
-        assert not rules["results"].split
-
-    def test_a_table_with_no_scope_column_is_one_part_at_any_size(self) -> None:
-        rules = part_rules([_followed("catalog", _SCOPED_KEY, scope=None)], {"catalog": 100 * SPLIT_FLOOR_BYTES})
+    def test_a_table_with_no_scope_column_is_one_part(self) -> None:
+        rules = part_rules([_followed("catalog", _SCOPED_KEY, scope=None)])
         assert not rules["catalog"].split
 
-    def test_a_split_table_stays_split_down_to_half_the_floor(self) -> None:
-        table = [_followed("results", _SCOPED_KEY)]
-        held = part_rules(table, {"results": SPLIT_FLOOR_BYTES})
-        assert part_rules(table, {"results": SPLIT_FLOOR_BYTES // 2}, held=held)["results"].split
-        assert not part_rules(table, {"results": SPLIT_FLOOR_BYTES // 2 - 1}, held=held)["results"].split
-        # never split, the same size is one part
-        assert not part_rules(table, {"results": SPLIT_FLOOR_BYTES // 2})["results"].split
-
-    def test_a_key_without_its_scope_column_needs_a_locator_at_every_size(self) -> None:
+    def test_a_key_without_its_scope_column_needs_a_locator(self) -> None:
         table = [_followed("results", _RACE_KEY)]
         with pytest.raises(ValueError, match="needs a locator"):
-            part_rules(table, {"results": 1})
-        rules = part_rules(table, {"results": SPLIT_FLOOR_BYTES}, locators={"results": "office_key"})
+            part_rules(table)
+        rules = part_rules(table, locators={"results": "office_key"})
         assert rules["results"] == PartRule("results", _RACE_KEY, scope_column="state", locator="office_key")
 
     def test_a_locator_must_be_a_key_column_of_a_scoped_copied_table(self) -> None:
         with pytest.raises(ValueError, match="not a key column"):
-            part_rules([_followed("results", _RACE_KEY)], {"results": 1}, locators={"results": "votes"})
+            part_rules([_followed("results", _RACE_KEY)], locators={"results": "votes"})
         with pytest.raises(ValueError, match="declares none"):
-            part_rules(
-                [_followed("catalog", _RACE_KEY, scope=None)], {"catalog": 1}, locators={"catalog": "office_key"}
-            )
+            part_rules([_followed("catalog", _RACE_KEY, scope=None)], locators={"catalog": "office_key"})
         with pytest.raises(ValueError, match="not copied"):
-            part_rules([_followed("results", _SCOPED_KEY)], {"results": 1}, locators={"other": "office_key"})
-
-    def test_every_table_needs_its_size(self) -> None:
-        with pytest.raises(ValueError, match="no size"):
-            part_rules([_followed("results", _SCOPED_KEY)], {})
+            part_rules([_followed("results", _SCOPED_KEY)], locators={"other": "office_key"})
 
     def test_the_rules_are_read_only(self) -> None:
-        rules = part_rules([_followed("results", _SCOPED_KEY)], {"results": 1})
+        rules = part_rules([_followed("results", _SCOPED_KEY)])
         with pytest.raises(TypeError):
             rules["other"] = PartRule("other", ("k",))  # type: ignore[index]
 
@@ -154,13 +136,24 @@ class TestRuns:
 
     _RUN_KEY = ("state", "run_id", "candidate_id")
 
-    def test_a_per_run_table_over_the_floor_carries_its_run_column(self) -> None:
+    def test_a_per_run_table_is_tiered_from_the_tier_floor_and_a_part_a_state_under_it(self) -> None:
+        """Flips if a small per-run table is tiered (a file a state and run: ~1,200 a table on reports' night) or a
+        big one is not (Pace, 2026-11-29)."""
         # the test table's integer key column stands in for a run
         table = [_followed("runs", _SCOPED_KEY)]
-        rules = part_rules(table, {"runs": SPLIT_FLOOR_BYTES}, runs={"runs": "candidate_id"})
+        runs = {"runs": "candidate_id"}
+        rules = part_rules(table, {"runs": TIER_FLOOR_BYTES}, runs=runs)
         assert rules["runs"] == PartRule("runs", _SCOPED_KEY, scope_column="state", run_column="candidate_id")
-        # under the floor it is one part, its runs with it
-        assert part_rules(table, {"runs": 1}, runs={"runs": "candidate_id"})["runs"] == PartRule("runs", _SCOPED_KEY)
+        small = part_rules(table, {"runs": TIER_FLOOR_BYTES - 1}, runs=runs)["runs"]
+        assert small == PartRule("runs", _SCOPED_KEY, scope_column="state")
+        assert part_rules(table, runs=runs)["runs"] == small
+
+    def test_a_tiered_table_stays_tiered_down_to_half_the_floor(self) -> None:
+        table = [_followed("runs", _SCOPED_KEY)]
+        runs = {"runs": "candidate_id"}
+        held = part_rules(table, {"runs": TIER_FLOOR_BYTES}, runs=runs)
+        assert part_rules(table, {"runs": TIER_FLOOR_BYTES // 2}, runs=runs, held=held)["runs"].run_column
+        assert part_rules(table, {"runs": TIER_FLOOR_BYTES // 2 - 1}, runs=runs, held=held)["runs"].run_column is None
 
     def test_a_run_column_needs_a_scope_and_a_key_column(self) -> None:
         with pytest.raises(ValueError, match="cut by its scope"):
@@ -168,7 +161,7 @@ class TestRuns:
         with pytest.raises(ValueError, match="not a key column"):
             PartRule("runs", ("state", "candidate_id"), scope_column="state", run_column="run_id")
         with pytest.raises(ValueError, match="declares none"):
-            part_rules([_followed("runs", _SCOPED_KEY, scope=None)], {"runs": 1}, runs={"runs": "candidate_id"})
+            part_rules([_followed("runs", _SCOPED_KEY, scope=None)], runs={"runs": "candidate_id"})
 
     def test_a_tier_names_its_scope_level_and_runs_and_sorts_by_them(self) -> None:
         assert tier_of(tier_part("VA", 1, 5001, 5010)) == ("VA", 1, 5001, 5010)
