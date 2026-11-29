@@ -187,6 +187,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.schema.check_after": "invoked",
         "threetears.evals.schema.current_cell_identity": "invoked",
         "threetears.evals.schema.field_in_values": "invoked",
+        "threetears.evals.schema.is_pass": "invoked",
         "threetears.evals.schema.label_key_of": "invoked",
         "threetears.evals.schema.nested_schemas": "invoked",
         "threetears.evals.kernel.confusion_cell": "invoked",

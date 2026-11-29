@@ -1040,6 +1040,7 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.schema.JudgeEvidence",
         "threetears.evals.schema.Precondition",
         "threetears.evals.schema.RecordedCall",
+        "threetears.evals.schema.is_pass",
         "threetears.evals.schema.WorldPlacement",
         # Serving: the action catalogue a transport drives, the FastMCP mount, and the regression watch a
         # deployment runs.
