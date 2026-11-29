@@ -437,6 +437,29 @@ def test_judged_results_reach_their_judge_configs_and_dims_and_name_the_builtin_
 _CLOSURE = "closure"
 
 
+def test_a_scheduled_run_reaches_the_schedule_and_the_fire_its_stamp_names_and_no_other() -> None:
+    toy = Toy()
+    ticked, by_hand = toy.documents("eval_run")
+    toy.store.upsert({**ticked, "schedule": {"schedule_id": "sched-nightly", "version": 2, "fire_id": "fire-1"}})
+    toy.store.upsert({**by_hand, "schedule": {"schedule_id": "sched-weekly", "version": 1}})
+    for doc_type, doc_id in [
+        ("eval_schedule", "sched-nightly"),
+        ("eval_schedule", "sched-weekly"),
+        ("eval_schedule", "sched-unrelated"),
+        ("eval_schedule_fire", "fire-1"),
+        ("eval_schedule_fire", "fire-unrelated"),
+    ]:
+        toy.store.upsert({"doc_type": doc_type, "id": doc_id, "scope_id": SCOPE})
+
+    observed = set(_keys(toy.export().documents))
+    scheduled = {key for key in observed if key[0] in {"eval_schedule", "eval_schedule_fire"}}
+    assert scheduled == {
+        ("eval_schedule", "sched-nightly"),
+        ("eval_schedule", "sched-weekly"),
+        ("eval_schedule_fire", "fire-1"),
+    }, "a hand launch of a schedule names no fire; a schedule or fire no run's stamp names is not the campaign's"
+
+
 def _types_the_closure_reads() -> set[str]:
     """The document types the module passes, as a literal first argument, to a method of its closure."""
     tree = ast.parse(Path(campaign_closure_module.__file__).read_text(encoding="utf-8"))

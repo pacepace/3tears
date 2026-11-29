@@ -179,7 +179,9 @@ _CLOSURE_RULES: Final[tuple[str, ...]] = (
     "the campaign document, by id; a campaign of another id is reached by no link, whatever runs it shares",
     (
         "the runs its aspects name (aspects[].run_ids), by id; each run's template and test cases by id, its case set by"
-        " the (name, version) the run pins, its cassettes by its corpus id, its sweep by its launch group id"
+        " the (name, version) the run pins, its cassettes by its corpus id, its sweep by its launch group id, and the"
+        " schedule that launched it and the tick's fire, by the ids its schedule stamp records (schedule.schedule_id,"
+        " schedule.fire_id)"
     ),
     (
         "each run's recorded judge configs and each result's recorded judge identities: a run's bare config id (the set"
@@ -623,6 +625,10 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
             closure.where("eval_cassette", corpus_id=run["cassette_corpus_id"])
         if run.get("launch_group_id"):
             closure.where("eval_sweep", launch_group_id=run["launch_group_id"])
+    # What declared a scheduled run: the run's stamp names its schedule and, for a tick's launch, the tick's fire.
+    stamps = [run["schedule"] for run in runs if run.get("schedule")]
+    closure.by_ids("eval_schedule", _unique(stamp.get("schedule_id") for stamp in stamps))
+    closure.by_ids("eval_schedule_fire", _unique(stamp.get("fire_id") for stamp in stamps))
     test_cases = closure.by_ids(
         "eval_test_case",
         _unique(
