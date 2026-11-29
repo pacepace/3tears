@@ -574,6 +574,12 @@ def surface_entry(root: str, name: str, obj: Any) -> SurfaceEntry:
 #: (ruling R-b, 2026-11-15). Otherwise it is demoted.
 HOST_CONTRACT: frozenset[str] = frozenset(
     {
+        # Taught by the host guide (docs/adopting-a-host.md): a grader of the host's own skipping the pass entry, a
+        # delete the host composes from catalogue actions, and a campaign form's declarable axes.
+        "threetears.evals.analysis.declarable_axes",
+        "threetears.evals.run.require_delete_confirmation",
+        "threetears.evals.schema.CallLedger",
+        "threetears.evals.schema.is_pass",
         # The host: the one value every entrypoint takes, and the services it is built from.
         "threetears.evals.kernel.host.EvalHost",
         "threetears.evals.kernel.host.HostProfile",
@@ -956,9 +962,7 @@ STABLE: frozenset[str] = frozenset(
         # Rung 2: judges and calibration. Repeating, re-judging and rating a judge's results, and the agreement, drift,
         # evidence-tier and profile readings over them, as `docs/judges-and-calibration.md` runs them.
         "threetears.evals.analysis.inter_judge_agreement",
-        # The axes a host's campaign may declare, read off its profile by the same registry the authoring gate
-        # decides from: a host's campaign form offers them rather than a free-text id.
-        "threetears.evals.analysis.declarable_axes",
+        # What declarable_axes (host-contract) returns: the host reads each field.
         "threetears.evals.analysis.DeclarableAxes",
         "threetears.evals.analysis.OpenAxisFamily",
         "threetears.evals.analysis.judge_agreement",
@@ -1034,7 +1038,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.run.create_template",
         "threetears.evals.run.grade_goal_checks",
         "threetears.evals.run.require_candidate_model",
-        "threetears.evals.schema.CallLedger",
         "threetears.evals.schema.BoundCompletionClient",
         "threetears.evals.schema.CellIdentity",
         "threetears.evals.schema.CellTrace",
@@ -1045,7 +1048,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.schema.JudgeEvidence",
         "threetears.evals.schema.Precondition",
         "threetears.evals.schema.RecordedCall",
-        "threetears.evals.schema.is_pass",
         "threetears.evals.schema.WorldPlacement",
         # Serving: the action catalogue a transport drives, the FastMCP mount, and the regression watch a
         # deployment runs.
@@ -1149,9 +1151,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.run.assert_preconditions",
         "threetears.evals.run.build_judge_service",
         "threetears.evals.run.delete_run",
-        # The id-echo confirmation every hard delete is gated by: a host composing its own delete from catalogue
-        # actions gates it by the package's rule rather than a copy.
-        "threetears.evals.run.require_delete_confirmation",
         "threetears.evals.run.drive_conversation",
         "threetears.evals.run.launchable_judge_kind",
         "threetears.evals.run.plan_judge",

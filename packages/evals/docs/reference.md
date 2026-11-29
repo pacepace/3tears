@@ -82,7 +82,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`field_in_values(field_in: Mapping[str, Sequence[Any]] | None, field_eq: Mapping[str, Any]) -> dict[str, list[Any]]`
 - **`fold_name`** · function · The name folded for matching: Unicode NFKC, case folded, whitespace runs as one space, ends stripped.
   <br>`fold_name(text: str) -> str`
-- **`is_pass`** · function · Whether `call` is the engine's deliberate-pass entry rather than a call the candidate made.
+- **`is_pass`** · *host contract* · function · Whether `call` is the engine's deliberate-pass entry rather than a call the candidate made.
   <br>`is_pass(call: RecordedCall) -> bool`
 - **`label_key_of`** · function · The label key of one judgement: `evidence` read on `dim`.
   <br>`label_key_of(evidence: JudgeEvidence, dim: RubricDim | str) -> LabelKey`
@@ -98,7 +98,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`AsyncStoreClock`** · *host contract* · protocol · `StoreClock` for an `AsyncDocumentStore`: the store's own time, awaited.
 - **`BoundCompletionClient`** · protocol · A completion client built for one model, which it names.
 - **`CalibrationRating`** · model · A rater's score for one judged dimension of one result — a person's, or an agent's.
-- **`CallLedger`** · model · The calls one cell's candidate made that succeeded, across every tool, in recorded order, and those refused.
+- **`CallLedger`** · *host contract* · model · The calls one cell's candidate made that succeeded, across every tool, in recorded order, and those refused.
 - **`CaseSetRef`** · model · Which named, versioned case set a run was launched against: a label on its frozen case ids.
 - **`CatalogRubricDim`** · model · A reusable rubric dimension in the shared catalog.
 - **`CellIdentity`** · dataclass · Which cell execution a stretch of work belongs to.
@@ -480,7 +480,7 @@ The engine's run package: launching and executing a run, judging it, metering it
   <br>`regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None) -> Regrade`
 - **`require_candidate_model`** · function · The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
   <br>`require_candidate_model(request: LaunchRequest, default: str | None) -> str`
-- **`require_delete_confirmation`** · function · Refuse a destructive eval delete unless the caller echoed the target's id.
+- **`require_delete_confirmation`** · *host contract* · function · Refuse a destructive eval delete unless the caller echoed the target's id.
   <br>`require_delete_confirmation(kind: str, object_id: str, confirm: str | None, *, cascade: str | None = None, alternative: str = 'archive it instead to exclude it from cohorts without destroying it') -> None`
 - **`reset_definitions`** · *host contract* · function · Write the corpus's content for the named definitions, each as a new revision or record, never in place.
   <br>`reset_definitions(host: EvalHost, corpus: SeedCorpus, definitions: Sequence[str], *, overwrite_customized: bool = False, carry_live_cases: bool = False, seeded_digests: Mapping[str, str] | None = None) -> DefinitionReset`
@@ -571,7 +571,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
   <br>`campaign_report(host: EvalHost, campaign_id: str, scope_id: str, *, trials: TrialDetail = 'table', lead: Sequence[ReportBlock] | None = None) -> CampaignReport`
 - **`create_campaign`** · function · Create and persist a campaign: one question, its arms, its aspects and its floors.
   <br>`create_campaign(storage: CampaignStore, definition: dict[str, Any], *, scope_id: str, created_by: str, profile: HostProfile, exploratory: bool = False, aspects_from: Sequence[str | Mapping[str, Any]] = (), declared_at: str | None = None) -> EvalCampaign`
-- **`declarable_axes`** · function · The axes a campaign may declare on this host, read off the registry the gate decides with.
+- **`declarable_axes`** · *host contract* · function · The axes a campaign may declare on this host, read off the registry the gate decides with.
   <br>`declarable_axes(profile: HostProfile) -> DeclarableAxes`
 - **`dollars_text`** · function · Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
   <br>`dollars_text(amount: float | None) -> str`

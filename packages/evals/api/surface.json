@@ -264,7 +264,7 @@
     "threetears.evals.schema.CallLedger": {
       "kind": "model",
       "signature": "CallLedger(calls: list[RecordedCall] = list(), refused: list[RefusedCall] | None = None)",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.schema.CancelRequestedAtField": {
       "kind": "type alias",
@@ -914,7 +914,7 @@
     "threetears.evals.schema.is_pass": {
       "kind": "function",
       "signature": "is_pass(call: RecordedCall) -> bool",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.schema.JOB_FAULTS_MAX": {
       "kind": "constant (int)",
@@ -4339,7 +4339,7 @@
     "threetears.evals.run.require_delete_confirmation": {
       "kind": "function",
       "signature": "require_delete_confirmation(kind: str, object_id: str, confirm: str | None, *, cascade: str | None = None, alternative: str = 'archive it instead to exclude it from cohorts without destroying it') -> None",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.run.reset_definitions": {
       "kind": "function",
@@ -4979,7 +4979,7 @@
     "threetears.evals.analysis.declarable_axes": {
       "kind": "function",
       "signature": "declarable_axes(profile: HostProfile) -> DeclarableAxes",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.analysis.DeclarableAxes": {
       "kind": "model",
