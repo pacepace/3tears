@@ -97,6 +97,18 @@ LADDER_EXAMPLES: Mapping[str, int] = MappingProxyType(
 #: An entry for a name a rule decides is refused, so a rule and this list never disagree.
 KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
     {
+        # Claims grading and witnessed judging: functions and a class a host's code calls to read claim tallies and a
+        # run's completeness, and to record and stamp a witnessed cell; and the values it is handed and reads.
+        "threetears.evals.kernel.claim_readings": "invoked",
+        "threetears.evals.kernel.summarize_completeness": "invoked",
+        "threetears.evals.run.record_witnessed_cell": "invoked",
+        "threetears.evals.run.stamp_witnessed_judge": "invoked",
+        "threetears.evals.run.WitnessedJudging": "invoked",
+        "threetears.evals.kernel.CellSummary": "received",
+        "threetears.evals.kernel.host.ClaimView": "received",
+        "threetears.evals.schema.GradedClaim": "received",
+        "threetears.evals.schema.WebSearchResult": "bound",
+        "threetears.evals.schema.WebPage": "bound",
         # Functions a host hands the engine as a value: a failure describer, a timeout factory.
         "threetears.evals.providers.describe_failure": "bound",
         "threetears.evals.kernel.withhold_failure_detail": "bound",

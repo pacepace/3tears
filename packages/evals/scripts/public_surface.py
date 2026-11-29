@@ -574,6 +574,11 @@ def surface_entry(root: str, name: str, obj: Any) -> SurfaceEntry:
 #: (ruling R-b, 2026-11-15). Otherwise it is demoted.
 HOST_CONTRACT: frozenset[str] = frozenset(
     {
+        # Claims grading: the port a host implements to read its claim records, and the view it answers with.
+        "threetears.evals.kernel.host.ClaimReader",
+        "threetears.evals.kernel.host.ClaimView",
+        # The host's web search, which claims grading's web check sends its queries to.
+        "threetears.evals.schema.WebSearch",
         # Taught by the host guide (docs/adopting-a-host.md): a grader of the host's own skipping the pass entry, a
         # delete the host composes from catalogue actions, and a campaign form's declarable axes.
         "threetears.evals.analysis.declarable_axes",
@@ -946,6 +951,24 @@ HOST_CONTRACT: frozenset[str] = frozenset(
 #: (``tests/test_public_surface_is_closed.py``), and promoted here when someone binds to it.
 STABLE: frozenset[str] = frozenset(
     {
+        # Claims grading: the host reads claim readings and completeness, and builds the graded-claim records and the
+        # evidence and web documents they cite.
+        "threetears.evals.kernel.CellSummary",
+        "threetears.evals.kernel.claim_readings",
+        "threetears.evals.kernel.summarize_completeness",
+        "threetears.evals.schema.CLAIM_DOCUMENT_BYTES",
+        "threetears.evals.schema.ClaimCriterion",
+        "threetears.evals.schema.ClaimEvidence",
+        "threetears.evals.schema.EvidenceDocument",
+        "threetears.evals.schema.GradedClaim",
+        "threetears.evals.schema.Segment",
+        "threetears.evals.schema.WebPage",
+        "threetears.evals.schema.WebSearchResult",
+        # Witnessed judging: the host records a witnessed cell, stamps its judge and regrades.
+        "threetears.evals.run.Regrade",
+        "threetears.evals.run.WitnessedJudging",
+        "threetears.evals.run.record_witnessed_cell",
+        "threetears.evals.run.stamp_witnessed_judge",
         # Rungs 0 and 1: the command line a TOML file or a host's own entry runs through, its exit codes, and the
         # quick path's seams beside the root's names: a grader, a world's runner and outcome, a calibration.
         "threetears.evals.quick.EXIT_FAILED",
