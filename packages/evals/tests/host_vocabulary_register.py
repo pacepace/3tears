@@ -310,6 +310,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "kernel/host/profile.py": {"presence": 1},
     "schema/external_spend.py": {},
     "schema/subject.py": {},
+    "schema/stamps.py": {},
     "kernel/host/sweepables.py": {},
     "kernel/host/timeouts.py": {},
     "schema/traces.py": {},

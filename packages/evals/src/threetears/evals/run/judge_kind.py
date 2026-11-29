@@ -1469,7 +1469,12 @@ def launchable_judge_kind(launch_host: Callable[[], LaunchHost]) -> LaunchableKi
             request,
             KindWiring(
                 kind_factory=lambda _cell: kind,
-                subject=SubjectSnapshot(subject_id=request.subject_id, subject_label=request.subject_id, state={}),
+                subject=SubjectSnapshot(
+                    subject_id=request.subject_id,
+                    subject_label=request.subject_id,
+                    state={},
+                    captured_at=launching.clock().isoformat(),
+                ),
                 test_cases=cases,
                 teardown=teardown,
                 max_concurrent_cells=kind.max_concurrent_cells,

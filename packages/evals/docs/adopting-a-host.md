@@ -1102,6 +1102,19 @@ operator wipe does not sweep it, and its deletes (`run_delete` and the cascades 
 document of the new type can be left orphaned for the upgraded build. Wipe and delete from the newest build
 while a fleet is mixed.
 
+**A delete your host composes is gated as the engine's are.** Every hard delete the engine runs asks the caller to
+echo the id it destroys, so a confirmation typed against the wrong id cannot destroy the wrong object. A host that
+composes a delete of its own from the catalogue's actions (an analysis and its insights, say) checks that once,
+before its first write, with the engine's own rule rather than a copy of it:
+
+```python
+from threetears.evals.run import require_delete_confirmation
+
+# insights: the analysis's insights, listed first (insights_list), so the refusal can say how many go with it
+require_delete_confirmation("analysis", analysis_id, confirm, cascade=f"and its {len(insights)} insights")
+# then insight_delete for each, and analysis_delete with the same confirm
+```
+
 **Some vocabularies are open.** A usage role, a simulator purpose, a ceiling's or a role model's origin, a
 reasoning effort, an out-of-run purpose and a stored refusal kind are strings, with the values this build knows
 registered beside each (`USAGE_ROLES`, `COST_CAP_ORIGINS`, …). A newer minor can add a value; this build reads it
@@ -1778,6 +1791,20 @@ definition = {
   declared before them. A `margins` entry (`{label: points}`) gives an adopted aspect its margin, an upgraded one
   that never declared one included. Whatever the new campaign adds is dated now and named on the page where that is
   later than its aspect's first result.
+
+**A form offers the axes the gate admits.** A campaign whose design sweeps an axis names a lever this host declares;
+`declarable_axes` reads them off the same registry the gate decides with, so a form never offers one it refuses:
+
+```python
+from threetears.evals.analysis import declarable_axes
+
+axes = declarable_axes(profile)                 # your HostProfile
+choices = axes.levers                           # each fixed lever, admitted as it stands
+free_text = [family.name for family in axes.open_families]  # open families: a member is any name the family claims
+```
+
+An open family's members cannot be listed, since the family recognises them rather than declaring them, so a form
+keeps a free-text field for those, and a refused name comes back with `axes.remedy`, the sentence the refusal ends with.
 ### Recording the call
 
 **Code reports, the writer recommends, a person decides, and the decision is recorded.** `campaign_record` (the
@@ -2023,6 +2050,17 @@ on the profile (`WorldRegistry`), and each cell's `prepare` is handed a `WorldSe
   a session of its own constructs `WorldSession(registry, provenance="witnessed")`, so `fired_armed(...)`
   is not established there — no seed armed the session — and `record_witnessed_cell` refuses any world
   event claiming `armed=True` or `caused_by="rig"`.
+
+**A grader of your own reads the same ledger.** The engine's deliberate-pass entry sits on it beside the calls the
+candidate made; leave it out the way the goal checks do, with `is_pass`, rather than matching its tool and action
+yourself:
+
+```python
+from threetears.evals.schema import CallLedger, is_pass
+
+def calls_made(ledger: CallLedger) -> list[str]:
+    return [f"{call.tool}.{call.action}" for call in ledger.calls if not is_pass(call)]
+```
 
 ## What the judge reads, and conversations
 

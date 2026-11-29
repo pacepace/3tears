@@ -574,6 +574,12 @@ def surface_entry(root: str, name: str, obj: Any) -> SurfaceEntry:
 #: (ruling R-b, 2026-11-15). Otherwise it is demoted.
 HOST_CONTRACT: frozenset[str] = frozenset(
     {
+        # Taught by the host guide (docs/adopting-a-host.md): a grader of the host's own skipping the pass entry, a
+        # delete the host composes from catalogue actions, and a campaign form's declarable axes.
+        "threetears.evals.analysis.declarable_axes",
+        "threetears.evals.run.require_delete_confirmation",
+        "threetears.evals.schema.CallLedger",
+        "threetears.evals.schema.is_pass",
         # The host: the one value every entrypoint takes, and the services it is built from.
         "threetears.evals.kernel.host.EvalHost",
         "threetears.evals.kernel.host.HostProfile",
@@ -740,6 +746,10 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.schema.StoreClock",
         "threetears.evals.schema.AsyncStoreClock",
         "threetears.evals.schema.StoreConflict",
+        # A caller's clock and id source: what the host-contract constructors (EvalStorage, JobLeases,
+        # SqliteDocumentStore, LaunchHost) take, so a host's own tests stamp and mint from values they chose.
+        "threetears.evals.schema.Clock",
+        "threetears.evals.schema.IdSource",
         # The job lease's numbers, on a root that loads no kernel: a host sizing a database pool per process adds the
         # lease pool's width, and keeps a connection's checkout wait under the renewal interval (the lease times its
         # renewal fraction), so a renewal never waits on a connection behind cell work.
@@ -956,6 +966,9 @@ STABLE: frozenset[str] = frozenset(
         # Rung 2: judges and calibration. Repeating, re-judging and rating a judge's results, and the agreement, drift,
         # evidence-tier and profile readings over them, as `docs/judges-and-calibration.md` runs them.
         "threetears.evals.analysis.inter_judge_agreement",
+        # What declarable_axes (host-contract) returns: the host reads each field.
+        "threetears.evals.analysis.DeclarableAxes",
+        "threetears.evals.analysis.OpenAxisFamily",
         "threetears.evals.analysis.judge_agreement",
         "threetears.evals.analysis.judge_drift",
         "threetears.evals.analysis.judge_evidence_tiers",
@@ -1029,7 +1042,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.run.create_template",
         "threetears.evals.run.grade_goal_checks",
         "threetears.evals.run.require_candidate_model",
-        "threetears.evals.schema.CallLedger",
         "threetears.evals.schema.BoundCompletionClient",
         "threetears.evals.schema.CellIdentity",
         "threetears.evals.schema.CellTrace",

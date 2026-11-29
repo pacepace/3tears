@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.schema.models import EvalRun
+from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.kernel.storage import JobStore
 from threetears.evals.run.jobs import EvalJobManager, WorkFn
 
@@ -23,8 +24,13 @@ __all__ = ["InMemoryRunStore", "blocked_work", "cancelled", "settled", "start_tr
 class InMemoryRunStore(JobStore):
     """In-memory storage covering the EvalRun surface the job manager touches."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Clock = system_clock) -> None:
         self.runs: dict[str, EvalRun] = {}
+        self._clock = clock
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
 
     def save_eval_run(self, run: EvalRun, *, if_match: str | None = None) -> None:
         self.runs[run.id] = run
