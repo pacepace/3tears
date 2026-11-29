@@ -638,6 +638,11 @@ class CircuitBreakerCallback(BaseCallbackHandler):
 _STATE_SEVERITY = {CircuitState.CLOSED: 0, CircuitState.HALF_OPEN: 1, CircuitState.OPEN: 2}
 
 
+#: blake2b accepts keys up to 64 bytes; under 16 is too weak to hide a credential's fingerprint
+_FINGERPRINT_KEY_MIN = 16
+_FINGERPRINT_KEY_MAX = 64
+
+
 class CircuitBreakerRegistry:
     """registry of circuit breakers, one per provider -- or per provider and credential.
 
@@ -688,8 +693,14 @@ class CircuitBreakerRegistry:
     :param clock: monotonic seconds source, shared with every breaker created;
         ``None`` reads :func:`time.monotonic`
     :ptype clock: Callable[[], float] | None
-    :raises ValueError: when ``credential_idle_seconds`` is not positive or
-        ``max_credential_breakers`` is less than one
+    :param fingerprint_key: the blake2b key the credential fingerprints are made with, used
+        as given and nothing is drawn; ``None`` draws 32 random bytes on the first
+        fingerprint. pass one when several processes of a host must agree on a credential's
+        fingerprint, or in a test that needs fingerprints to be deterministic
+    :ptype fingerprint_key: bytes | None
+    :raises ValueError: when ``credential_idle_seconds`` is not positive,
+        ``max_credential_breakers`` is less than one, or ``fingerprint_key`` is not
+        16 to 64 bytes long
     """
 
     def __init__(
@@ -701,7 +712,13 @@ class CircuitBreakerRegistry:
         credential_idle_seconds: float = 3600.0,
         max_credential_breakers: int = 1024,
         clock: Callable[[], float] | None = None,
+        fingerprint_key: bytes | None = None,
     ) -> None:
+        if fingerprint_key is not None and not _FINGERPRINT_KEY_MIN <= len(fingerprint_key) <= _FINGERPRINT_KEY_MAX:
+            raise ValueError(
+                f"fingerprint_key must be {_FINGERPRINT_KEY_MIN} to {_FINGERPRINT_KEY_MAX} bytes, "
+                f"got {len(fingerprint_key)}"
+            )
         if credential_idle_seconds <= 0:
             raise ValueError(f"credential_idle_seconds must be positive, got {credential_idle_seconds}")
         if max_credential_breakers < 1:
@@ -719,8 +736,9 @@ class CircuitBreakerRegistry:
         # every provider ever asked for, so status() keeps reporting one whose
         # breakers were all dropped as idle (they were CLOSED) instead of losing it
         self._providers: set[str] = set()
-        # drawn on the first fingerprint, never at construction: the default registry is built at import
-        self._fingerprint_key: bytes | None = None
+        # a given key is used as-is; otherwise drawn on the first fingerprint, never at
+        # construction: the default registry is built at import
+        self._fingerprint_key: bytes | None = fingerprint_key
         self._lock = threading.Lock()
 
     def _fingerprint(self, credential: str | None) -> str | None:
