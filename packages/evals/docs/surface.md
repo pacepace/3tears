@@ -141,7 +141,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 86
+## Functions a host's code calls: 88
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -160,12 +160,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `schema.label_key_of`: The label key of one judgement: `evidence` read on `dim`.
 - `schema.nested_schemas`: Every schema written directly inside `schema`, in declaration order.
 
-### `kernel` (10)
+### `kernel` (11)
 
 - `kernel.claim_readings`: One cell's readings under one criterion, computed from its tally, or its one reading when the criterion lost it.
 - `kernel.confusion_cell`: The value a classification reports under `confusion_cell`: `expected → predicted`.
 - `kernel.extract_json`: Extract a JSON object from provider output.
 - `kernel.extract_json_array`: Extract a JSON array from provider output, handling markdown code blocks.
+- `kernel.failed_call_output`: A cell's output for a model call that failed, routed by whose failure it was.
 - `kernel.fold_phase_timings`: Fold one delivery's carried phase timings into a result's accumulator, and say what could not be folded.
 - `kernel.prompt_drift`: Read a stored copy of a catalogue prompt against the package's shipped default.
 - `kernel.reference_material`: The key as plain text for a judge: the non-exhaustive line, the core, the acceptable others, then the context.
@@ -177,7 +178,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 
 - `kernel.host.check_seed`: Walk a world seed against the registry: every write it would make, checked, or the first refusal.
 
-### `run` (38)
+### `run` (39)
 
 - `run.assert_preconditions`: Assert at t=0 that the world this template presumes actually holds.
 - `run.build_judge_service`: Build the `JudgeService` for a run, with its judge attribution.
@@ -204,6 +205,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.price_subject_call_floor`: A floor under a subject arm's largest judge or simulator call, for its `LaunchableKind.price_largest_call`.
 - `run.rate_result`: Record one rater's score for one judged dimension of one result — a person's, or an agent's.
 - `run.record_witnessed_cell`: Record one cell a host observed — a session it witnessed, not one the engine ran — as a result and its trace.
+- `run.regrade`: Grade one stored result again from what its cell stored, and report every verdict that moved.
 - `run.require_candidate_model`: The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
 - `run.require_delete_confirmation`: Refuse a destructive eval delete unless the caller echoed the target's id.
 - `run.reset_definitions`: Write the corpus's content for the named definitions, each as a new revision or record, never in place.
@@ -753,7 +755,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `negotiation.MAX_RESENDS`: The most times one call is resent for a refused setting: one per setting a client can drop or move (the temperature, the reasoning parameter, the reply format, enforcement).
 - `providers.CATALOGUE_FETCH_TIMEOUT_S`: How long the catalogue fetch may take, in seconds, on a client the catalogue opens itself.
 
-## Awaiting demotion (#1199): 22
+## Awaiting demotion (#1199): 21
 
 Declared, and used by no production code and no shipped example (admission criteria 2 and 3): only tests, the
 toy host, a page's prose or the action catalogue reach each. Where an action runs one, the action is the door
@@ -767,7 +769,6 @@ not start using one.
 - `run.load_seed_corpus`: Read a corpus off disk, constructing each document through its model in `scope_id`. (invoked)
 - `run.mint_case_set`: Store the next version of the case set `name`: version 1 for a new name, else one past the latest. (invoked)
 - `run.quote_launch`: What `start_run` with the same arguments would make of its arms' prices — read-only. (invoked)
-- `run.regrade`: Grade one stored result again from what its cell stored, and report every verdict that moved. (invoked)
 - `run.start_run`: Refuse what no kind can run, admit the launch, and dispatch each arm to its kind's launcher. (invoked)
 - `analysis.assemble_context_bundle`: Assemble the closed context bundle for a campaign's runs. (invoked)
 - `analysis.gate_verdicts`: Gate a report's typed verdicts: fail on the outcomes named, and never pass one the evidence left undecided. (invoked)
@@ -783,12 +784,11 @@ not start using one.
 - `transports.fastmcp.CatalogueTool`: One mounted tool, as FastMCP serves it: every call handed to the catalogue. (bound)
 - `negotiation.closest_settings`: What to send for `asked`: the closest settings `facts` say the model accepts, and why each one moved. (invoked)
 
-## Needs a shipped example (#1199): 4
+## Needs a shipped example (#1199): 3
 
 Each is the only door to something a host must be able to do, and no shipped example uses it yet: use it as
 its line says. Issue #1199 adds the example.
 
-- `kernel.failed_call_output`: A host's own kind routes a failed call through it, so an account refusal stops the run, a decline excludes the cell and an unserved model is never judged.
 - `kernel.host.MemberActsOn`: A host marks a map field of its kind's overlay with it, so each entry is attributed to what it acts on.
 - `kernel.host.Ordinal`: A host marks a `Literal` or `Enum` knob of its kind's overlay with it, so the knob's values are ranked.
 - `ops.start_action_job`: A host's own action runs work that is not one paid call as a job through it (`start_paid_call` covers one paid call).
@@ -836,7 +836,7 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
 | all | 526 | |
 
-Of these, 22 await demotion and 4 need a shipped example
+Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.
 
 | Typed names | Names | Goal |
