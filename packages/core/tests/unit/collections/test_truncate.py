@@ -222,15 +222,21 @@ async def test_reset_empties_the_table_through_its_store(bus: FakeNatsClient, st
     assert store.rows == {}
 
 
-async def test_a_reset_drops_the_table_whole_counted_as_a_slow_path(bus: FakeNatsClient, store: _TableStore) -> None:
-    """Flips if a whole-table drop (every later read of the table asks L3) is not counted on
-    ``schema_backed.table_dropped`` beside ``collection_whole_table_drops_total``, once a drop."""
+async def test_a_reset_drops_the_table_whole_counted_as_a_drop_never_a_slow_path(
+    bus: FakeNatsClient, store: _TableStore
+) -> None:
+    """Flips if a reset's whole-table drop is counted on ``schema_backed.table_dropped`` (a reset is the job itself, not
+    a slower way to do one: Pace, 2026-11-29), or if ``collection_whole_table_drops_total{why="reset"}`` stops counting
+    it."""
     pod = _Pod(bus, store)
     await _save(pod, "a", 1)
-    labels = {"site": "schema_backed.table_dropped"}
-    before = REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0.0
+    slow = {"site": "schema_backed.table_dropped"}
+    drops = {"table": pod.results.table_name, "why": "reset"}
+    slow_before = REGISTRY.get_sample_value("threetears_slow_path_total", slow) or 0.0
+    drops_before = REGISTRY.get_sample_value("collection_whole_table_drops_total", drops) or 0.0
     await pod.results.reset()
-    assert (REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0.0) - before == 1
+    assert (REGISTRY.get_sample_value("threetears_slow_path_total", slow) or 0.0) - slow_before == 0
+    assert (REGISTRY.get_sample_value("collection_whole_table_drops_total", drops) or 0.0) - drops_before == 1
 
 
 async def test_this_process_s_l1_rows_leave(bus: FakeNatsClient, store: _TableStore) -> None:
