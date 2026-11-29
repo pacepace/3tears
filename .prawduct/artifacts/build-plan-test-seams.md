@@ -36,7 +36,22 @@ value that could weaken security (a nonce, a PKCE verifier, a fingerprint key) i
 **Out of scope:** the evals engine's seams (they ride the evals line: build plan on `fix/evals-clock-seams`); a host's
 own test changes.
 
-**Decisions made mid-build:** *(one line each, naming what settled it.)*
+**Decisions made mid-build:**
+- Chunk 01 seams the MINT side only. Verifying an OAuth state or a session token still reads the wall clock: PyJWT
+  takes no clock, and the only route past it (`verify_exp=False` plus a hand-written expiry check) is what
+  `test_jwt_alg_pinning.py` and `test_tokens_alg_pinning.py` forbid. A host test freezes time for the verify step.
+  The acceptance criterion below says so. *Flagged for the owner at the boundary.*
+- Chunk 01 went past its named sites: `entropy` on `new_token_id`, `mint_token_pair` and `rotate_refresh_token`, and
+  `now` on `verify_id_token` (joserfc takes a clock, so that verify CAN be seamed). Settled by the goal: the sign-in
+  path a host runs mints a pair and rotates it, and a seam on `new_session_id` alone leaves those drawing.
+- iam takes `now: datetime | None` per call, not a `clock` constructor parameter: every iam function on the path
+  already does, and nothing on it is a constructor.
+- On `mint_token_pair`, `now` alone still leaves the `jti`s as stdlib uuid7s (real clock): `now` has always been the
+  token's issuing instant only, and changing what an existing parameter stamps is a behaviour change no caller asked
+  for. Both `now` and `entropy` together make the mint draw-free.
+- Chunk 02: the process-wide default registry (`models/factory.py`) is still built with no key, and on develop
+  `create_chat_model` takes a breaker but not a registry. #1323 (`feat/model-key-pool`) adds a registry the factory
+  accepts; with both, a host passes `CircuitBreakerRegistry(fingerprint_key=...)`. Not duplicated here.
 
 **Level:** Medium: public API additions in three packages, two of them security-relevant.
 
@@ -50,7 +65,7 @@ own test changes.
 - **Depends on:** none
 - **Deliverables:** keyword-only seams with validated inputs; the sign-in callers inside 3tears thread them through
 - **Tests:** unit, per seam: the default still draws fresh values; an injected value is used; an invalid one raises
-- **Acceptance criteria:** a test can run the sign-in path with no clock read and no random draw it did not supply
+- **Acceptance criteria:** a test can MINT on the sign-in path (state, PKCE, session id, token pair, rotation) and verify an ID token with no clock read and no random draw it did not supply; verifying a state or session token still reads the clock (Decisions)
 - **Done when:**
   1. Acceptance criteria met and tests pass
   2. Committed

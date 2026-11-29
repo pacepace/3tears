@@ -659,10 +659,12 @@ class CircuitBreakerRegistry:
     ``credential=`` gives each credential its own breaker on that provider.
 
     the credential is never held. the registry keys it by a short keyed
-    blake2b fingerprint whose key is random per registry, so the fingerprint
-    identifies the credential only inside this registry: it is not a digest
-    anyone could recompute from the key, and it is not stable across
-    processes. it never reaches a log line, an error, or :meth:`status` --
+    blake2b fingerprint. by default the key is random per registry, so the
+    fingerprint identifies the credential only inside this registry: it is not
+    a digest anyone could recompute from the key, and it is not stable across
+    processes. a caller that passes ``fingerprint_key`` gets the same
+    fingerprint wherever that key is used, and holds the key as it holds the
+    credentials. it never reaches a log line, an error, or :meth:`status` --
     each breaker still reports and logs under the provider name alone.
 
     **credential-scoped breakers are bounded.** a process that sees many keys,

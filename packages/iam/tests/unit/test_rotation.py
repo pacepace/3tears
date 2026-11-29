@@ -21,6 +21,7 @@ from threetears.iam.rotation import (
 from threetears.iam.tokens import (
     HmacSigner,
     HmacVerifier,
+    TokenError,
     TokenPair,
     TokenType,
     mint_token_pair,
@@ -388,6 +389,24 @@ async def test_a_supplied_instant_and_source_make_the_rotated_pair_repeatable() 
     first, second = await rotate(), await rotate()
     assert first == second
     assert first.claims.jti != original.claims.jti
+
+
+async def test_a_broken_entropy_source_is_the_deployment_s_error_and_the_token_is_spent() -> None:
+    """A source that repeats itself raises TokenError, not RotationError, after redemption."""
+    original = _pair()
+    ledger = _Ledger()
+    with pytest.raises(TokenError, match="same bytes twice"):
+        await rotate_refresh_token(
+            original.refresh_token,
+            verifier=_VERIFIER,
+            signer=_SIGNER,
+            ledger=ledger,
+            holder_key=_THUMBPRINT,
+            now=datetime.now(UTC),
+            entropy=lambda count: bytes(count),
+        )
+    # the presented refresh token was redeemed before the mint failed: it is spent
+    assert len(ledger.spent) == 1
 
 
 # -- the holder key is resolved lazily, at step 5 and not before ---------------------------
