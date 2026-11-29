@@ -86,7 +86,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.WorldSession`: One cell's handle on the host's world, and the record of what happened to it.
 - `kernel.host.ActsOn`: Name the measure or covariate an overlay knob is supposed to move — its lever's `acts_on`.
 - `kernel.host.BarRegistry`: One host's registered bars, keyed by `(behavior, measure)` and validated at construction.
-- `kernel.host.ClaimReader`: PROVISIONAL.
+- `kernel.host.ClaimReader`: Read one cell's grade under a claim criterion into the host's own readings of it: the measures it declares with `derived_from` naming that criterion (`derived_from`), by name.
 - `kernel.host.default_cell_timeout`: Enforce a cell budget with `asyncio.timeout` and nothing else.
 - `kernel.host.EvalHost`: Everything the engine reads of one consuming product, as one frozen value.
 - `kernel.host.HostProfile`: Everything the engine knows about one consuming product.
@@ -694,7 +694,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `schema.Segment`: One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
-- `kernel.host.ClaimView`: PROVISIONAL.
+- `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 - `run.Regrade`: What re-grading one stored result found, and whether it was written.
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
 - `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
