@@ -12,6 +12,7 @@ answers an empty object: no report is written in any role but the analyst's.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -33,7 +34,9 @@ from threetears.evals.run import LaunchSettings, build_judge_service
 from threetears.evals.schema import (
     DEFAULT_JOB_LEASE_S,
     CatalogRubricDim,
+    Clock,
     DocumentStore,
+    IdSource,
     JudgeConfig,
     JudgedArtifact,
     RubricDim,
@@ -104,6 +107,8 @@ def ops_fixture(
     job_lease_s: float = DEFAULT_JOB_LEASE_S,
     analyst_unpriced: str | None = None,
     run_disclosure: Callable[[], RunDisclosure] | None = None,
+    clock: Clock | None = None,
+    ids: IdSource = uuid.uuid7,
 ) -> OpsFixture:
     """The toy host as an operations host: its template saved, its corpus campaign stored.
 
@@ -128,10 +133,14 @@ def ops_fixture(
     :param run_disclosure: What the host discloses about each launch (``LaunchHost.run_disclosure``); ``None``
         discloses nothing.
     :ptype run_disclosure: Callable[[], RunDisclosure] | None
+    :param clock: The host's clock, handed to its storage (``EvalStorage(clock=)``); ``None`` is this process's.
+    :ptype clock: Clock | None
+    :param ids: What the host's ids are minted from (``LaunchHost.ids``).
+    :ptype ids: IdSource
     :return: The fixture.
     :rtype: OpsFixture
     """
-    storage = EvalStorage(store if store is not None else InMemoryDocumentStore())
+    storage = EvalStorage(store if store is not None else InMemoryDocumentStore(), clock=clock)
     storage.save_template(toyhost_template())
     campaign, corpus = toyhost_campaign()
     for run in corpus.load_eval_runs(campaign.run_ids, campaign.scope_id):
@@ -163,6 +172,7 @@ def ops_fixture(
         settings=lambda: settings,
         job_lease_s=job_lease_s,
         run_disclosure=run_disclosure,
+        ids=ids,
     )
 
     generating = AnalysisGeneration(report_budget=lambda: ReportBudget(usd=REPORT_BUDGET_USD), budget_s=60.0)

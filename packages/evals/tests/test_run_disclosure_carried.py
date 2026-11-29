@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import uuid
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from packages.evals.tests.fixtures.toyhost.judge import ToyJudgeCompletion
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS, toyhost_launch_host
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template
+from packages.evals.tests.lease_support import T0, supplied_ids
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.run_facts_support import CASES, aspect_bundle, campaign_over, result_of, run_of
 from threetears.evals.actions.render import render_cited
@@ -49,10 +51,12 @@ from threetears.evals.kernel import (
 from threetears.evals.kernel.identity import derive_context_identity, derive_variant_identity
 from threetears.evals.run import LaunchHost, launchable_judge_kind, start_run
 from threetears.evals.schema import (
+    Clock,
     EvalResult,
     EvalRun,
     EvalTemplate,
     EvalTestCase,
+    IdSource,
     JudgedArtifact,
     JudgeEvidence,
     RunDisclosure,
@@ -178,16 +182,18 @@ class _Judge:
         """Nothing to release."""
 
 
-def _judge_host() -> LaunchHost:
-    """The toy host, disclosing its block, launching the judge kind over two frozen cases."""
+def _judge_host(*, clock: Clock | None = None, ids: IdSource = uuid.uuid7) -> LaunchHost:
+    """The toy host, disclosing its block, launching the judge kind over two frozen cases, on ``clock`` and ``ids``."""
     client = _Judge()
     profile = toyhost_profile()
     toy, _ = toyhost_launch_host(
         profile=dataclasses.replace(
             profile, kinds=(*profile.kinds, dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None))
         ),
+        storage=EvalStorage(InMemoryDocumentStore(), clock=clock),
         clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type, return-value]
         settings=lambda: TOYHOST_LAUNCH_SETTINGS,
+        ids=ids,
     )
     holder: list[LaunchHost] = []
     host = dataclasses.replace(
@@ -243,6 +249,26 @@ async def test_a_judge_launch_carries_the_hosts_block() -> None:
     stored = off_loop(host.eval_host.storage.load_eval_run, run.id, TOYHOST_SCOPE)
     assert stored is not None and stored.candidate_kind == JUDGE_KIND
     assert stored.run_disclosure == _STUDIO, "a judge-kind run is never machine-absent by construction"
+
+
+async def test_a_judge_launch_stamps_and_names_its_run_from_the_clock_and_ids_its_host_was_handed() -> None:
+    ids, handed = supplied_ids()
+    host = off_loop(_judge_host, clock=lambda: T0, ids=ids)
+    (run,) = await start_run(
+        host,
+        template_id=_JUDGE_TEMPLATE,
+        subject_id="the flash judge",
+        models=[_JUDGE],
+        k_runs=1,
+        max_cost_usd=1.0,
+        scope_id=TOYHOST_SCOPE,
+    )
+    await _settled(host, [run])
+
+    stored = off_loop(host.eval_host.storage.load_eval_run, run.id, TOYHOST_SCOPE)
+    assert stored is not None and stored.candidate_kind == JUDGE_KIND
+    assert stored.id in {str(minted) for minted in handed}
+    assert (stored.created_at, stored.subject_snapshot.captured_at, stored.completed_at) == (T0.isoformat(),) * 3
 
 
 # --- every hop -----------------------------------------------------------------------------------------------------
