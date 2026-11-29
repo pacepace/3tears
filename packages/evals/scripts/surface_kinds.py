@@ -431,7 +431,6 @@ AWAITING_DEMOTION: frozenset[str] = frozenset(
         "threetears.evals.run.load_seed_corpus",
         "threetears.evals.run.mint_case_set",
         "threetears.evals.run.quote_launch",
-        "threetears.evals.run.regrade",
         "threetears.evals.run.start_run",
         "threetears.evals.transports.fastmcp.CatalogueTool",
     }
@@ -442,10 +441,6 @@ AWAITING_DEMOTION: frozenset[str] = frozenset(
 #: host does through it. Like :data:`AWAITING_DEMOTION`, it only shrinks.
 AWAITING_SHIPPED_USE: Mapping[str, str] = MappingProxyType(
     {
-        "threetears.evals.kernel.failed_call_output": (
-            "A host's own kind routes a failed call through it, so an account refusal stops the run, a decline "
-            "excludes the cell and an unserved model is never judged."
-        ),
         "threetears.evals.kernel.host.MemberActsOn": (
             "A host marks a map field of its kind's overlay with it, so each entry is attributed to what it acts on."
         ),
