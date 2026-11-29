@@ -6,6 +6,41 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: a tool can answer bad input in its own shape, and a host can log every call
+
+**Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
+client: a call is not checked against it, so input it refuses reaches the authorizer and the handler (after
+`prepare_arguments`), which answer it in the server's own error envelope. An argument named as the context parameter
+is still refused. **Added:** `McpServer(..., call_observer: CallObserver | None = None)`
+(`CallObserver = Callable[[CallRecord], None]`; `CallRecord(tool_name, identity, code, duration, cancelled, error)`,
+both exported from `threetears.mcp`), told once of every `tools/call` as it ends: a success, each of the server's own
+refusals, the authorizer's, a tool's named failure, a raised error, a cancellation, and a request the SDK refused as
+malformed (`MALFORMED_REQUEST`). A caller refused before the server resolved it is resolved for the record. An
+observer that raises is contained and logged, and the call's answer is unchanged. Defaults leave both as before.
+
+### mcp: the call context names its caller and its request's headers
+
+**Added:** `CallContext.identity` (`Identity | None`), the caller the server resolved and the authorizer allowed for
+the call, and `CallContext.headers` (`Mapping[str, str] | None`), the headers of the HTTP request that carried it
+(read-only, looked up in any case, `Authorization` included; the call's own POST in a stateful session; `None` over
+stdio), both read-only properties and keywords of the constructor defaulting to `None`. `Identity(..., host: Any =
+None)`: the host's own object for the caller, set by its identity provider or resolver and read by its own code
+(authorizer, `tools_for`, handlers); the package never reads it, and it takes no part in equality, hashing or
+`repr`. A host that kept its caller in a context variable of its own reads it from the call's context.
+
+### mcp: each caller's own tools and instructions
+
+**Added:** `McpServer(..., tools_for: CallerToolProvider | None = None)`, in place of `registry=` or `tool_provider=`
+(`CallerToolProvider = Callable[[Identity], Iterable[McpTool] | Awaitable[Iterable[McpTool]]]`, exported from
+`threetears.mcp`). The server resolves the caller, then asks it for that caller's tools on every `tools/list` and
+`tools/call`: a caller is listed only those, and a call naming one it leaves out answers `UNKNOWN_TOOL` word for
+word as a name nobody registered. A caller that cannot be resolved gets a JSON-RPC `IDENTITY_UNAVAILABLE` error on
+`tools/list`, and `IDENTITY_UNAVAILABLE` on `tools/call` before any lookup. `instructions=` also takes a callable of
+the caller (`Identity | None`, `None` when it cannot be resolved), answering the text or `None`, sync or async:
+called for each `initialize` (handshake era) and `server/discover` (2026-07-28) with the caller the carrying request
+names. A stateful session keeps its `initialize`'s instructions. `notify_tools_changed()` still tells every client;
+each lists again as itself. With a string, a `registry=` or a `tool_provider=`, nothing changes.
+
 ### registry, agent/tools, nats, core, mcp, tool-contract: a tool's progress and log entries travel over the mesh
 
 **Added:** a caller on the mesh can ask for a tool's updates while it runs, and an MCP face in front of it hands them

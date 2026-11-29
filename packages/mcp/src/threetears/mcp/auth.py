@@ -35,7 +35,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, runtime_checkable
 from uuid import UUID
@@ -190,6 +190,11 @@ class Identity:
     :ivar is_admin: convenience flag set by the
         :class:`IdentityProvider` when the identity has admin role.
         used by the auto-grant short-circuit; never persisted
+    :ivar host: the host's own object for this caller (its user record, its session, its grants), set by the
+        host's identity provider or resolver and read by its authorizer, its ``tools_for`` and its handlers (through
+        :attr:`~threetears.mcp.context.CallContext.identity`). The package never reads it, and it takes no part in
+        equality, hashing or ``repr``: two identities for one principal compare equal whatever each carries.
+        None when the host sets none
     """
 
     principal_type: PrincipalType
@@ -197,6 +202,7 @@ class Identity:
     groups: frozenset[UUID] = frozenset()
     roles: frozenset[UUID] = frozenset()
     is_admin: bool = False
+    host: Any = field(default=None, compare=False, repr=False)
 
 
 @runtime_checkable
@@ -455,7 +461,8 @@ class ToolCall:
     """one tool call as an authorizer that asks for it sees it, before the handler runs.
 
     :ivar tool_name: the tool the call names
-    :ivar arguments: the call's arguments, already checked against the tool's input schema; read-only
+    :ivar arguments: the call's arguments, already checked against the tool's input schema (unless the tool opts out with
+        ``enforce_input_schema=False``); read-only
     :ivar required_permission: the permission the tool requires
     """
 

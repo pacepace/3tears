@@ -10,6 +10,12 @@ passes the call's context in it. a handler without one is called exactly as befo
         await ctx.log("info", {"phase": "clone", "target": target})
         ...
 
+it also says who is calling: the :class:`~threetears.mcp.auth.Identity` the server resolved for the call, and,
+over Streamable HTTP, the headers of the HTTP request that carried it::
+
+    async def whoami(*, ctx: CallContext) -> str:
+        return str(ctx.identity.principal_id) if ctx.identity is not None else "nobody"
+
 the context carries no MCP SDK type, so a handler reaches progress, logging and cancellation
 without importing the SDK. what it sends rides the call's own response stream, so it reaches the
 client before the result; a Streamable-HTTP transport answering in plain JSON
@@ -22,11 +28,16 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Literal
+
+from threetears.mcp.auth import Identity
 
 __all__ = [
     "CallContext",
+    "CallObserver",
+    "CallRecord",
     "LogLevel",
 ]
 
@@ -42,6 +53,48 @@ _LogSender = Callable[[LogLevel, Any, str | None], Awaitable[None]]
 _ALL_LEVELS: frozenset[LogLevel] = frozenset(
     ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
 )
+
+
+@dataclass(frozen=True, slots=True)
+class CallRecord:
+    """one ``tools/call`` as it ended, for a server's call observer: one per call, whatever answered it.
+
+    :ivar tool_name: the tool the call named; None when the request named none (the SDK refused it as malformed)
+    :ivar identity: the caller, as the server resolved it; None when it could not be resolved
+    :ivar code: the error code the call's result carries under ``_meta`` (``UNKNOWN_TOOL``, ``INVALID_ARGUMENTS``,
+        ``PERMISSION_DENIED``, a code the tool or the authorizer named, ...); ``MALFORMED_REQUEST`` for a request the
+        SDK refused before the server saw it; None when the call succeeded, or was cancelled before it had an answer
+    :ivar duration: seconds from the request reaching the server to its answer (or its cancellation)
+    :ivar cancelled: whether the call was cancelled: by the client, by its session closing, or by its connection
+        dropping (which still answers ``HANDLER_ERROR``)
+    :ivar error: the exception the server answered for, when one was raised on the call's way: the handler's, the
+        tool provider's, the authorizer's, ``prepare_arguments``', or the SDK's refusal of a malformed request; None
+        otherwise
+    """
+
+    tool_name: str | None
+    identity: Identity | None
+    code: str | None
+    duration: float
+    cancelled: bool = False
+    error: BaseException | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        """whether the call answered a result that is not an error.
+
+        :return: ``True`` for a success
+        :rtype: bool
+        """
+        return self.code is None and not self.cancelled
+
+
+CallObserver = Callable[[CallRecord], None]
+"""told of every ``tools/call`` as it ends (:class:`CallRecord`), for a host's call log.
+
+called on the serving loop as the call's answer goes out, so it is quick and does not block: a host that writes the
+record somewhere slow queues it. one that raises is logged and counted, and the call's answer is unchanged.
+"""
 
 
 class CallContext:
@@ -67,6 +120,11 @@ class CallContext:
     :param log_levels: the levels the client takes for this call; :meth:`log` sends nothing at any other. every
         level when not given and there is a log sender, none when there is not
     :ptype log_levels: frozenset[LogLevel] | None
+    :param identity: the caller, as the server resolved it for the call (and authorized it); None when not given
+    :ptype identity: Identity | None
+    :param headers: the headers of the HTTP request that carried the call, read-only, names lower case (looked up in
+        any case); None when not given, and on a transport without HTTP requests (stdio)
+    :ptype headers: Mapping[str, str] | None
     """
 
     def __init__(
@@ -79,6 +137,8 @@ class CallContext:
         log_sender: _LogSender | None = None,
         cancelled: asyncio.Event | None = None,
         log_levels: frozenset[LogLevel] | None = None,
+        identity: Identity | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         """capture the call's identifiers and the channels back to the client.
 
@@ -96,9 +156,15 @@ class CallContext:
         :ptype cancelled: asyncio.Event | None
         :param log_levels: the levels the client takes for this call
         :ptype log_levels: frozenset[LogLevel] | None
+        :param identity: the caller
+        :ptype identity: Identity | None
+        :param headers: the HTTP request's headers
+        :ptype headers: Mapping[str, str] | None
         :return: nothing
         :rtype: None
         """
+        self._identity = identity
+        self._headers = headers
         self._tool_name = tool_name
         self._request_id = request_id
         self._progress_token = progress_token
@@ -128,6 +194,30 @@ class CallContext:
         :rtype: str | int | None
         """
         return self._request_id
+
+    @property
+    def identity(self) -> Identity | None:
+        """the caller, as the server resolved it for this call; None when the context was built without one.
+
+        the server resolves the caller before it authorizes the call, so in a handler it is always set: the identity
+        the authorizer allowed, ``host`` and all.
+
+        :return: the caller
+        :rtype: Identity | None
+        """
+        return self._identity
+
+    @property
+    def headers(self) -> Mapping[str, str] | None:
+        """the headers of the HTTP request that carried this call, read-only; None over stdio.
+
+        names are lower case and looked up in any case (``ctx.headers.get("X-Request-Id")``). in a stateful session
+        they are the call's own request's, not the session's first. ``Authorization`` is among them as sent.
+
+        :return: the headers
+        :rtype: Mapping[str, str] | None
+        """
+        return self._headers
 
     @property
     def progress_token(self) -> str | int | None:
