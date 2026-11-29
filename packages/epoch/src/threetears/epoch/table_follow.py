@@ -36,6 +36,7 @@ from threetears.core.collections.epoch_change import (
     EpochLogExtent,
     EpochQuiet,
     EpochWalk,
+    read_changes,
     walk_by_count,
 )
 from threetears.core.exceptions import GenerationUnavailableError
@@ -147,6 +148,20 @@ class _ObservedWatcher:
         if isinstance(self._inner, EpochChangeReader):
             return await self._inner.change(table_name, token)
         return None
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        """the change records of some epochs, read together through the watcher this wraps when it reads them.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param tokens: the epochs
+        :ptype tokens: Sequence[str]
+        :return: each epoch's record in the order asked; all ``None`` when the wrapped watcher reads none
+        :rtype: tuple[EpochChange | None, ...]
+        """
+        if isinstance(self._inner, EpochChangeReader):
+            return await read_changes(self._inner, table_name, tokens)
+        return (None,) * len(tokens)
 
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """the epochs of a table since a mark, read through the watcher this wraps when it reads them.

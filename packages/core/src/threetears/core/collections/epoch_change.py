@@ -121,6 +121,7 @@ __all__ = [
     "ChangedRow",
     "EpochChange",
     "EpochChangeReader",
+    "EpochChangesReader",
     "EpochLogExtent",
     "EpochLogNewest",
     "EpochQuiet",
@@ -133,6 +134,7 @@ __all__ = [
     "EVERY_STATE_NAMED",
     "complete_scopes",
     "walk_by_count",
+    "read_changes",
     "advance_recording",
     "records_changes",
     "changed_row_runs",
@@ -631,6 +633,54 @@ class EpochChangeReader(Protocol):
         :raises GenerationUnavailableError: when the log cannot be read
         """
         ...
+
+
+@runtime_checkable
+class EpochChangesReader(Protocol):
+    """reads the change records of some epochs of one table together: a log whose read costs a round trip a read.
+
+    :class:`threetears.epoch.EpochGenerationReader` is: one read of the log a key for the run of epochs asked.
+    """
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        """each epoch's record, as :meth:`EpochChangeReader.change` answers it, read together.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param tokens: the epochs, each a generation an advance wrote
+        :ptype tokens: Sequence[str]
+        :return: each epoch's record in the order asked, ``None`` where the log does not hold it
+        :rtype: tuple[EpochChange | None, ...]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
+
+
+async def read_changes(
+    reader: EpochChangeReader, table_name: str, tokens: Sequence[str]
+) -> tuple[EpochChange | None, ...]:
+    """the records of some epochs of one table: read together when the reader can (:class:`EpochChangesReader`),
+    else one at a time.
+
+    Why together: a copy follower's pass of one load read its 560 epochs' records one at a time, each a read of the
+    change log (its state, and a named consumer made, read and deleted a key), and spent 23-47 s of the pass staging
+    (reports' replay run 20, 2026-11-29). Read together they are one read of the log a key.
+
+    :param reader: the log
+    :ptype reader: EpochChangeReader
+    :param table_name: the table
+    :ptype table_name: str
+    :param tokens: the epochs
+    :ptype tokens: Sequence[str]
+    :return: each epoch's record in the order asked, ``None`` where the log does not hold it
+    :rtype: tuple[EpochChange | None, ...]
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    if not tokens:
+        return ()
+    if isinstance(reader, EpochChangesReader):
+        return await reader.changes_of(table_name, tokens)
+    return tuple([await reader.change(table_name, token) for token in tokens])
 
 
 @dataclass(frozen=True, slots=True)

@@ -179,6 +179,7 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
+from threetears.core.collections.epoch_change import EpochChangeReader, read_changes
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
@@ -221,7 +222,6 @@ from threetears.core.sql_fragments import quote_identifier
 if TYPE_CHECKING:
     from threetears.core.collections.copy_queries import CopyQueries
     from threetears.core.collections.copy_checkpoint import CopyCheckpoints
-    from threetears.core.collections.epoch_change import EpochChangeReader
     from threetears.core.collections.registry import CollectionRegistry
 
 try:
@@ -1504,6 +1504,35 @@ class PartialStamp:
         :rtype: int
         """
         return self.epochs.get(scope, 0)
+
+
+def _current_said(label: Any, held: frozenset[str]) -> str:
+    """the status a labelled copy says: "current" only when its label is the writer's stamp itself; under a
+    :class:`PartialStamp`, how many scopes it holds at an older epoch, and why.
+
+    Why (replay run 20, 2026-11-29): the status said "current" whenever no write was in progress at the pass's first
+    stamp, though the pass had left scopes out of its change (the stamp moved under them while it read) or found a
+    table waiting, and the copy's label kept those scopes at their older epochs.
+
+    :param label: the stamp the copy is labelled with
+    :ptype label: Any
+    :param held: the scopes a write in progress held at the pass's first stamp
+    :ptype held: frozenset[str]
+    :return: the status text
+    :rtype: str
+    """
+    if not isinstance(label, PartialStamp):
+        return "current"
+    by_write = label.held & held
+    behind = label.held - held
+    why = []
+    if by_write:
+        why.append(f"{len(by_write)} held by a write in progress")
+    if behind:
+        why.append(f"{len(behind)} left out of the change or waiting, read again by the next pass")
+    if not why:
+        why.append("a write in progress, holding none of them")
+    return f"current to every scope but {len(label.held)}: {'; '.join(why)}"
 
 
 def _scoped(stamp: Any) -> tuple[Mapping[str, int], frozenset[str]] | None:
@@ -4337,10 +4366,10 @@ class CopyFollower:
             known = await self._heard_scopes(first)
             label = self._label(first, held, known=known)
             if self._nothing_to_read() and not self._staged and label == self._status.stamp:
-                self._say(FollowerPhase.FOLLOWING, "current" if not writing else "current to every scope not held")
+                self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
                 return True
             if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
-                return await self._relabel(first, label, writing=writing, held=held)
+                return await self._relabel(first, label, held=held)
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
             # marks below cover them too
             while True:
@@ -4514,10 +4543,7 @@ class CopyFollower:
             self._status.stamp = label
             self._status.applied += 1
             self._status.last_apply_seconds = time.monotonic() - began
-            self._say(
-                FollowerPhase.FOLLOWING,
-                "current" if not writing else f"current to every scope not held; {len(held)} held by the write",
-            )
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
             for listener in tuple(self._listeners):
                 listener(label)
             # the copy is labelled and the pass's state let go: the wait for the keys made distinct holds nothing
@@ -4590,7 +4616,7 @@ class CopyFollower:
             keys[name] = from_ipc(await self._workers.run(touched_job, tuple(key), ipc))
         return keys
 
-    async def _relabel(self, first: Any, label: Any, *, writing: bool, held: frozenset[str]) -> bool:
+    async def _relabel(self, first: Any, label: Any, *, held: frozenset[str]) -> bool:
         """a pass with nothing heard, staged, or to read whole, and a new stamp: the change the copy holds is relabelled
         in place. Its rows are those of the new stamp already, so the backend is asked for nothing: no apply, so on a
         pod's backend no worker round trip, no settle of an empty change, no publish of unchanged rows.
@@ -4614,8 +4640,6 @@ class CopyFollower:
         :ptype first: Any
         :param label: the stamp the copy is labelled with
         :ptype label: Any
-        :param writing: whether a write is in progress
-        :ptype writing: bool
         :param held: the scopes the write holds
         :ptype held: frozenset[str]
         :return: whether the copy is now labelled with the new stamp (False: the stamp moved while it was read)
@@ -4637,10 +4661,7 @@ class CopyFollower:
         self._status.stamp = label
         self._status.relabelled += 1
         _RELABELS.inc()
-        self._say(
-            FollowerPhase.FOLLOWING,
-            "current" if not writing else f"current to every scope not held; {len(held)} held by the write",
-        )
+        self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
         for listener in tuple(self._listeners):
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
@@ -6100,8 +6121,9 @@ class CopyFollower:
         and the files' reads (validated in full) 8-13 ms more (2026-11-25, macOS arm64, Python 3.14), cores the pod's
         page serving needs. Now the plan (:func:`~threetears.core.collections.copy_key_work.epoch_plan_of`) and the
         merge (:func:`~threetears.core.collections.copy_key_work.merged_job`, the files read there) run in the copy's
-        worker; the loop's own part is one record an epoch, and the copy's rows are read here on a thread (IO). The
-        keys' epochs are the owner's snapshot (immutable batches), so nothing heard meanwhile can change them.
+        worker; the loop's own part is the epochs' records, read together (:func:`read_changes`), and the copy's rows are
+        read here on a thread (IO). The keys' epochs are the owner's snapshot (immutable batches), so nothing heard
+        meanwhile can change them.
 
         :param table: the table
         :ptype table: FollowedTable
@@ -6117,8 +6139,14 @@ class CopyFollower:
         plan = await self._epoch_plan(take)
         named: dict[str, str] = {}
         whys: dict[str, str] = {}
-        for epoch in plan.order:
-            record = None if self._changes is None else await self._changes.change(table.name, epoch)
+        # every epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one load's
+        # pass, 23-47 s of its staging (replay run 20, 2026-11-29)
+        records = (
+            (None,) * len(plan.order)
+            if self._changes is None
+            else await read_changes(self._changes, table.name, plan.order)
+        )
+        for epoch, record in zip(plan.order, records, strict=True):
             if record is None:
                 # never read from L3 (decision 29): no record names a file, so the writer recovers the table
                 raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")

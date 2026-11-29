@@ -45,6 +45,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
+from functools import partial
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -244,6 +245,64 @@ def _token(incarnation: str, seq: int) -> str:
     :rtype: str
     """
     return f"{incarnation}:{seq}"
+
+
+#: the most sequences apart two epochs asked together may lie and be read in one run (:meth:`changes_of`): what a
+#: run may walk past of the table's records it did not ask for. A pass's epochs of one load lie a few apart (the other
+#: tables' commits between them); one held back for a scope a write held may lie far back, read in a run of its own
+_EPOCH_RUN_GAP: Final = 256
+
+
+def _held_seq(token: str, state: ChangeLogState) -> int | None:
+    """the sequence of ``token`` when the log as ``state`` holds it: its incarnation, within its retention.
+
+    :param token: the epoch
+    :ptype token: str
+    :param state: the log's state
+    :ptype state: ChangeLogState
+    :return: the sequence, or None
+    :rtype: int | None
+    """
+    parts = split_generation_token(token)
+    if parts is None or parts[0] != state.incarnation or not state.first_seq <= parts[1] <= state.last_seq:
+        return None
+    return parts[1]
+
+
+def _epoch_runs(seqs: Sequence[int], gap: int) -> list[tuple[int, int]]:
+    """sorted sequences cut into runs, each its first and last: a new run where the next lies more than ``gap`` on.
+
+    :param seqs: the sequences, ascending, distinct
+    :ptype seqs: Sequence[int]
+    :param gap: the most two neighbours of one run lie apart
+    :ptype gap: int
+    :return: the runs, ascending
+    :rtype: list[tuple[int, int]]
+    """
+    runs: list[tuple[int, int]] = []
+    for seq in seqs:
+        if runs and seq - runs[-1][1] <= gap:
+            runs[-1] = (runs[-1][0], seq)
+        else:
+            runs.append((seq, seq))
+    return runs
+
+
+async def _records_between(log: ChangeLogLike, after: int, upto: int, key: str) -> list[ChangeLogEntry]:
+    """one key's records after ``after`` up to ``upto``: one named consumer's read.
+
+    :param log: the change log
+    :ptype log: ChangeLogLike
+    :param after: the sequence to read past
+    :ptype after: int
+    :param upto: the last sequence wanted
+    :ptype upto: int
+    :param key: the key or filter
+    :ptype key: str
+    :return: the records
+    :rtype: list[ChangeLogEntry]
+    """
+    return await log.records_after(key, after, upto)
 
 
 class _ChangeLogReading:
@@ -595,6 +654,62 @@ class _ChangeLogReading:
                 f"the epoch {token!r} is not one of {table_name!r}'s records under the keys this reader reads"
             )
         return read_epoch_change_body(entry.value, table_name, token)
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        """each epoch's record as :meth:`change` answers it, read together: one read of the log a key for each run of
+        the epochs asked (:func:`_epoch_runs`), never one an epoch.
+
+        Why (reports' replay run 20, 2026-11-29): a copy follower's pass of one load read its 560 epochs' records with
+        :meth:`change`, each the log's state and a named consumer made, read and deleted a key, and spent 23-47 s of
+        the pass staging. A run's read walks the table's own records between its first epoch and its last (the
+        consumer's filter skips every other table's on the broker) and keeps those asked; a run ends where the next
+        epoch asked lies more than :data:`_EPOCH_RUN_GAP` sequences on, so a pass never walks past more than that of
+        records it did not ask for, and never makes more reads than :meth:`change` made.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param tokens: the epochs
+        :ptype tokens: Sequence[str]
+        :return: each epoch's record in the order asked; ``None`` where :meth:`change` answers ``None``
+        :rtype: tuple[EpochChange | None, ...]
+        :raises GenerationUnavailableError: when the log cannot be read, or holds another table's record at an epoch
+            asked
+        """
+        if not tokens:
+            return ()
+        state = await self._state()
+        if state is None:
+            return (None,) * len(tokens)
+        # each token's sequence when the log of this incarnation holds it; None for one it cannot (function-local)
+        seqs = [_held_seq(token, state) for token in tokens]
+        wanted = sorted({seq for seq in seqs if seq is not None})
+        found: dict[int, ChangeLogEntry] = {}
+        try:
+            log = self._log()
+            for low, high in _epoch_runs(wanted, _EPOCH_RUN_GAP):
+                walked = await self._each_key(table_name, partial(_records_between, log, low - 1, high))
+                for entries in walked:
+                    found.update((entry.seq, entry) for entry in entries)
+        except KvBucketNotFoundError:
+            # NOSILENT: the log went between the reads: as absent as before the first
+            return (None,) * len(tokens)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"the changes of {table_name!r} could not be read: {exc}") from exc
+        after = await self._state() if any(seq not in found for seq in wanted) else state
+        answers: list[EpochChange | None] = []
+        for token, seq in zip(tokens, seqs, strict=True):
+            entry = None if seq is None else found.get(seq)
+            if entry is not None:
+                answers.append(read_epoch_change_body(entry.value, table_name, token))
+            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.first_seq:
+                # never held, or retention took it (or the log went) between the reads: the follower is behind
+                answers.append(None)
+            else:
+                # the log holds ``seq`` under none of the keys this reader reads ``table_name`` by
+                raise GenerationUnavailableError(
+                    f"the epoch {token!r} is not one of {table_name!r}'s records under the keys this reader reads"
+                )
+        return tuple(answers)
 
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """every epoch of ``table_name`` after ``after`` and up to ``upto``, as the log holds them, in order.
