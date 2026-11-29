@@ -158,6 +158,7 @@ def _declaration(
     *,
     cadence: ScheduleCadence | None = None,
     max_cost_usd: float = 1.0,
+    max_metered_calls: int | None = 10,
     suspend_after: int = 3,
     environment: str = _ENV,
 ) -> ScheduleDeclaration:
@@ -170,7 +171,7 @@ def _declaration(
             case_set_name=_CASE_SET,
             case_set_version=1,
             max_cost_usd=max_cost_usd,
-            max_metered_calls=10,
+            max_metered_calls=max_metered_calls,
         ),
         cadence=cadence or ScheduleCadence(kind="daily", at="06:00", time_zone="UTC"),
         environment=environment,
@@ -346,6 +347,24 @@ async def test_a_tick_while_the_previous_run_is_unfinished_launches_nothing_and_
     assert outcomes.kinds() == [("skipped", "deploy:build-2")]
     assert "still running" in outcomes.outcomes[0].reason
     assert [run.id for run in _runs(host)] == ["run-elsewhere"], "nothing launched beside the unfinished run"
+
+
+async def test_a_schedule_stating_no_metered_call_ceiling_is_refused_on_a_host_with_metered_tools() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+
+    with pytest.raises(ValidationFailedError, match="states no max_metered_calls") as refused:
+        await schedule_create(host, _declaration(max_metered_calls=None), TOYHOST_SCOPE, created_by="ops")
+    assert "launch.max_metered_calls" in refused.value.remedy
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    with pytest.raises(ValidationFailedError, match="states no max_metered_calls"):
+        await schedule_update(host, _declaration(max_metered_calls=None), TOYHOST_SCOPE, version=1)
+
+    unmetered = _host(clock, settings=_MONITORING.model_copy(update={"max_metered_calls": None}))
+    declared = await schedule_create(
+        unmetered, _declaration("unmetered", max_metered_calls=None), TOYHOST_SCOPE, created_by="ops"
+    )
+    assert declared.declaration.launch.max_metered_calls is None, "a host with no metered tools takes none"
 
 
 async def test_a_launch_above_the_monitoring_cost_figure_is_refused_naming_the_setting() -> None:

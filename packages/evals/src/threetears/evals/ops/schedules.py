@@ -252,6 +252,8 @@ def _figure_refusals(settings: LaunchSettings, schedule: ScheduleDeclaration, ca
             f"the host declares no monitoring day cap ({settings.name_of('monitoring_day_cap_usd')}), so nothing "
             "launches unattended"
         )
+    if (unstated := _unstated_metered_ceiling(settings, schedule)) is not None:
+        refusals.append(unstated)
     limits: tuple[tuple[str, int | None, int, str], ...] = (
         ("monitoring_max_cases", settings.monitoring_max_cases, case_count, "cases"),
         ("monitoring_max_k_runs", settings.monitoring_max_k_runs, launch.k_runs, "repeats of each case"),
@@ -265,12 +267,34 @@ def _figure_refusals(settings: LaunchSettings, schedule: ScheduleDeclaration, ca
     return refusals
 
 
+def _unstated_metered_ceiling(settings: LaunchSettings, schedule: ScheduleDeclaration) -> str | None:
+    """Why a schedule that states no metered-call ceiling is refused on a host with metered tools, or None.
+
+    An unattended run's caps are stated, never inherited: a host's later change to its own ceiling must not move what
+    a scheduled run may call. Only a host that declares no metered tools (``LaunchSettings.max_metered_calls`` None)
+    takes a schedule stating none, since its runs may make no metered call at all.
+    """
+    if settings.max_metered_calls is None or schedule.launch.max_metered_calls is not None:
+        return None
+    return (
+        f"its launch states no max_metered_calls on a host with metered tools ({settings.name_of('max_metered_calls')}),"
+        " so its runs would inherit the host's ceiling"
+    )
+
+
 def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str) -> None:
     """Refuse a declaration its host's monitoring figures would refuse at every tick, and a watch that cannot run.
 
-    :raises ValidationFailedError: As above.
+    :raises ValidationFailedError: As above; a launch stating no metered-call ceiling on a host with metered tools
+        first, with a remedy naming the field.
     """
     settings = host.launch.settings()
+    if (unstated := _unstated_metered_ceiling(settings, declaration)) is not None:
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} is refused: {unstated}",
+            remedy=f"state launch.max_metered_calls on the schedule, at most the host's "
+            f"{settings.name_of('max_metered_calls')} ({settings.max_metered_calls})",
+        )
     if refusals := _figure_refusals(settings, declaration, _case_count(host, declaration, scope_id)):
         raise ValidationFailedError(
             f"schedule {declaration.name!r} would be refused at every tick: {'; '.join(refusals)}",
@@ -297,8 +321,9 @@ async def schedule_create(
     :param scope_id: The scope it lives in, and its runs.
     :param created_by: Who declared it.
     :return: The stored schedule.
-    :raises ValidationFailedError: Its case set is not the template's or not stored, a monitoring figure refuses it,
-        or a watched measure cannot be seriesed.
+    :raises ValidationFailedError: Its case set is not the template's or not stored, its launch states no
+        ``max_metered_calls`` on a host with metered tools, a monitoring figure refuses it, or a watched measure cannot
+        be seriesed.
     :raises ConflictError: A schedule of that name already exists in the scope.
     """
     storage = host.eval_host.storage

@@ -1791,7 +1791,9 @@ async def trigger() -> None:  # started once your eval host has booted
 
 **The figures are yours.** `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` are required
 before anything launches unattended: a tick under a host that sets neither refuses every slot and says which setting
-is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. Name each
+is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. A schedule states its
+own `max_metered_calls`: on a host with metered tools one stating none is refused when it is declared, and only a host
+that declares no metered tools (`LaunchSettings.max_metered_calls` None) takes a schedule stating none. Name each
 setting in `setting_names`, so a refusal names the setting an operator changes. The day cap is held over every scope
 the ticker names: the UTC day's recorded spend of scheduled runs, plus every unfinished one at its full cap, plus the
 new launch's runs at theirs.
