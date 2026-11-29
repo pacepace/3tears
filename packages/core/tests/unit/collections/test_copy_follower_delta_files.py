@@ -1961,6 +1961,56 @@ async def test_a_copy_of_an_opted_in_table_refuses_a_prefix_record_naming_no_fil
     assert _refused() - before == 1
 
 
+def _slow(site: str) -> tuple[float, float]:
+    """the times ``site`` took its slow path and the rows it carried (``threetears_slow_path_total``/``_rows_total``)."""
+    labels = {"site": site}
+    return (
+        REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0.0,
+        REGISTRY.get_sample_value("threetears_slow_path_rows_total", labels) or 0.0,
+    )
+
+
+async def test_a_copy_of_a_table_with_no_delta_file_reading_a_prefix_back_from_l3_is_a_slow_path(
+    _volume: Path,
+) -> None:
+    """Flips if a copy reading a key-prefix change of a table with no delta file back from L3 (what every replica's
+    copy does, the load a delta file saves) is not counted on ``copy_follower.partition_l3_read``, once a pass with
+    the rows L3 answered."""
+    world = _world(delta_files=False)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    times, rows = _slow("copy_follower.partition_l3_read")
+    l3.insert([_row("VA", 100, 1, "new", _LATER)])
+    await log.advance_with_change(_TABLE, None, prefixes=[{"state": "VA"}])
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+
+    assert await _same_now(backend, l3)
+    assert l3.statements >= 1, "the copy read the prefix back from L3"
+    assert _slow("copy_follower.partition_l3_read") == (times + 1, rows + 6)
+
+
+async def test_keys_of_an_opted_in_table_read_from_l3_by_key_are_a_slow_path_beside_their_counter() -> None:
+    """Flips if keys of an opted-in table read from L3 by key instead of from their files (an older writer's record) are
+    counted only on ``copy_follower_delta_file_fallback_keys_total`` and not on ``copy_follower.delta_file_fallback``,
+    with the keys."""
+    notes = _Notes([("VA", "1"), ("VA", "3")])
+    world = _world(notes=notes)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    times, keys = _slow("copy_follower.delta_file_fallback")
+    l3.update(("VA", 1), votes=31)
+    l3.update(("VA", 3), votes=33)
+    log.too_large(None)
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+
+    assert await _same_now(backend, l3)
+    assert _slow("copy_follower.delta_file_fallback") == (times + 1, keys + 2)
+
+
 async def test_a_fold_told_a_confirmed_file_holds_its_rows(_volume: Path) -> None:
     """Flips if the writer's fold never hears a failed load request's rows that committed once the writer confirmed
     its file: a load hands its caller only the requests that landed whole, so every full published after would lack

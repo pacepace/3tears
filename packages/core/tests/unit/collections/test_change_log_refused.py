@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import Column, DateTime, MetaData, String, Table
 
 from threetears.core.cache.sqlite import SQLiteBackend
@@ -151,3 +152,33 @@ async def test_an_outage_keeps_its_warning_and_says_no_error(caplog: pytest.LogC
     warnings = _records(caplog, logging.WARNING)
     assert len(warnings) == 1
     assert "write generation unavailable" in warnings[0].getMessage()
+
+
+def _l3_reads_counted() -> int:
+    """the misses read from L3 because no write generation could be read (``threetears_slow_path_total``)."""
+    labels = {"site": "base.no_generation_l3_read"}
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        GenerationUnavailableError("the change log could not be read"),
+        ChangeLogKeyRefusedError(
+            "refused", table="placeholder", keys=("s-ns_wrong.t.e",), tenants=PodTenants(schema="ns_wrong")
+        ),
+    ],
+    ids=["outage", "refused"],
+)
+async def test_each_miss_read_from_l3_for_an_unread_generation_is_a_slow_path(error: Exception) -> None:
+    """Flips if a miss read from L3 because the table's write generation could not be read (L2 down, or a change log
+    the pod may not read) is not counted on ``base.no_generation_l3_read``, once a read: no recorded absence may
+    answer it, so every such read asks L3."""
+    collection = _collection(_FailingSource(error))
+    before = _l3_reads_counted()
+
+    assert await collection.get("a") is None
+    assert await collection.get("b") is None
+    assert await collection.get("a") is None
+
+    assert _l3_reads_counted() - before == 3

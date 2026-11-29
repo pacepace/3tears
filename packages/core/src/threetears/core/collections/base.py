@@ -125,7 +125,7 @@ from threetears.core.exceptions import (
     SchemaTenantUnknownError,
 )
 from threetears.nats.errors import KvError
-from threetears.observe import BuildOnce, contain, get_logger, set_span_attribute, traced
+from threetears.observe import BuildOnce, contain, get_logger, set_span_attribute, slow_path, traced
 from threetears.observe.metrics import counter
 from threetears.core.eviction import HITS, MISSES, Declared, Policy, Tier, policies_declared
 from threetears.core.cache.l1_lru import L1_EVICTION_INFO
@@ -348,6 +348,13 @@ _ABSENT_MARKER_PK: Final = ("table_name", "key")
 #: (:attr:`BaseCollection.negative_cache_max_entries`).
 _ABSENT_MARKER_MAX_ENTRIES: Final = 10_000
 _GENERATION_WARNING_INTERVAL_SECONDS: Final = 60.0
+
+#: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a read that
+#: goes to L3 when a faster tier could have answered: a miss read from L3 because the table's write generation could
+#: not be read (L2 down, or a change log the pod may not read), so no recorded absence may answer it; and a row
+#: served from L3 because it holds a ``NUMERIC`` value an exact L1 cannot hold, so it is never kept in L1
+SLOW_NO_GENERATION_L3_READ: Final = "base.no_generation_l3_read"
+SLOW_NON_FINITE_NUMERIC_L3_READ: Final = "base.non_finite_numeric_l3_read"
 
 #: full-jitter bound between compare-and-swap rounds, seconds. Without it the losers of a round
 #: retry in lockstep and spend the whole budget on the same instant, which is exactly what a burst
@@ -1769,23 +1776,25 @@ class BaseCollection(ABC, Generic[EntityT]):
             and self._registry.readable_generation_source is not None
         )
 
-    async def _current_generation(self) -> str | None:
-        """this table's write generation, or ``None`` when it cannot be read.
+    async def _current_generation(self) -> tuple[str | None, str | None]:
+        """this table's write generation, or ``None`` when it cannot be read, with why it could not.
 
-        ``None`` means no absence may be trusted or recorded this time; the caller asks L3.
+        ``None`` means no absence may be trusted or recorded this time; the caller asks L3. Why is ``None``
+        when there is no source to read (absence caching off), and said when a source could not answer: a
+        miss the caller then reads from L3 is a slow path (:data:`SLOW_NO_GENERATION_L3_READ`).
 
-        :return: the generation token, or ``None``
-        :rtype: str | None
+        :return: the generation token or ``None``, and why it could not be read or ``None``
+        :rtype: tuple[str | None, str | None]
         """
         source = self._registry.readable_generation_source
         if source is None:
-            return None
+            return None, None
         try:
-            return await source.current(self.table_name)
+            return await source.current(self.table_name), None
         except ChangeLogKeyRefusedError as exc:
             # a wiring error, not an outage: said at ERROR once, and the reader answers every later read at once
             _note_refused_change_log(exc)
-            return None
+            return None, "the pod may not read the table's change log"
         except GenerationUnavailableError as exc:
             # every lookup lands here while the source is down; one warning per interval says so.
             # absence of a previous warning means never warned, not a warning at time zero.
@@ -1797,7 +1806,7 @@ class BaseCollection(ABC, Generic[EntityT]):
                     "write generation unavailable; asking L3 rather than trusting a recorded absence",
                     extra={"extra_data": {"table": self.table_name, "error": str(exc)}},
                 )
-            return None
+            return None, "the write generation is unavailable (L2 down)"
 
     async def _advance_generation(
         self, changed: Sequence[ChangedRow] | None, *, reach: WholeReach | None = None
@@ -2914,6 +2923,8 @@ class BaseCollection(ABC, Generic[EntityT]):
             l1.upsert(self.table_name, row, primary_key)
         except NonFiniteNumericError as exc:
             l1.delete_by_id(self.table_name, self.normalize_pk(entity_id), primary_key)
+            # no L1 copy: every read of the row is served from L3
+            slow_path(SLOW_NON_FINITE_NUMERIC_L3_READ, 1, "a row holds a NUMERIC value an exact L1 cannot hold")
             if not self.__dict__.get("_logged_non_finite_numeric"):
                 self.__dict__["_logged_non_finite_numeric"] = True
                 log.warning(
@@ -3663,8 +3674,10 @@ class BaseCollection(ABC, Generic[EntityT]):
         :rtype: dict[str, Any] | None
         """
         generation: str | None = None
+        #: why the generation could not be read, when a source could not answer: every miss then reads L3
+        unread: str | None = None
         if self._negative_cache_active:
-            generation = await self._current_generation()
+            generation, unread = await self._current_generation()
             if generation is not None and self._l1_marker_matches(entity_id, generation):
                 log.debug(
                     "absence served from an L1 marker",
@@ -3689,6 +3702,9 @@ class BaseCollection(ABC, Generic[EntityT]):
             # L2 is the record a pod reads: complete, so a miss is an absence; never L3
             await self._l2_first_miss(entity_id, lookup)
             return None
+        if unread is not None:
+            # no recorded absence may answer while the generation is unread, so this read asks L3
+            slow_path(SLOW_NO_GENERATION_L3_READ, 1, unread)
         pg_data, tier = await self.fetch_from_store_with_tier(entity_id)
         record_tier_read(self.table_name, tier)
         if pg_data is not None and self._row_is_expired(pg_data):

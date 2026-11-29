@@ -112,7 +112,7 @@ from typing import Annotated, Any, Final, Literal, Protocol, TYPE_CHECKING, runt
 
 from threetears.interfaces.keyed.keys import versioned_table
 from threetears.interfaces.keyed.rows import DeclaredKey, DeclaredScope, KeyColumns
-from threetears.observe import PeriodicTask, contain, get_logger, retry_until_done
+from threetears.observe import PeriodicTask, contain, get_logger, retry_until_done, slow_path
 from threetears.observe.metrics import counter, gauge
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
@@ -361,6 +361,13 @@ _DELTA_FILE_FALLBACKS = counter(
     "table and why; a missing or unreadable file is never one (copy_follower_delta_file_waits_total)",
     label_names=("table", "why"),
 )
+
+#: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a copy reading
+#: L3 for what a delta file would have carried: keys of a table that opts in read by key (beside
+#: :data:`_DELTA_FILE_FALLBACKS`, counted with the keys), and a key-prefix change of a table with no delta file read
+#: back from L3 by every replica's copy (counted once a table a pass, with the rows L3 answered)
+SLOW_DELTA_FILE_FALLBACK: Final = "copy_follower.delta_file_fallback"
+SLOW_PARTITION_L3_READ: Final = "copy_follower.partition_l3_read"
 
 
 #: waits for a delta file, by table and why: ``file_missing`` (the record names a file the volume does not hold, or no
@@ -5993,6 +6000,7 @@ class CopyFollower:
         """
         for why, fell in sorted(fallbacks.items()):
             _DELTA_FILE_FALLBACKS.labels(table=table.name, why=why).inc(fell["keys"])
+            slow_path(SLOW_DELTA_FILE_FALLBACK, fell["keys"], f"keys read from L3 by key, not their delta files: {why}")
             extra = {
                 "extra_data": {
                     "table": table.name,
@@ -6071,6 +6079,9 @@ class CopyFollower:
             keys_made = rows_made = False
             #: prefixes the copy holds a row of a held scope in: they wait for the write, the rest are read now
             waiting: list[Mapping[str, str]] = []
+            #: whether a prefix was read back from L3, and its rows: a slow path (SLOW_PARTITION_L3_READ)
+            read_l3 = False
+            l3_rows = 0
             for columns, lead, batch in _prefix_batches(table.key, parts):
                 last = columns[-1]
                 mine = await self._copy_rows_of_prefixes(table, columns, lead, batch)
@@ -6101,6 +6112,7 @@ class CopyFollower:
                         rows_stage=rows_stage,
                     )
                     keys_made = True
+                read_l3 = True
                 pages = keyset_arrow_pages(
                     self._l3,
                     f"SELECT {selected} FROM {quote_identifier(name)}",  # noqa: S608 - trusted identifiers
@@ -6117,6 +6129,7 @@ class CopyFollower:
                     table=name,
                 )
                 async for page in pages:
+                    l3_rows += page.num_rows
                     if page.num_rows == 0:
                         continue
                     clashed, found, page_replaced = await self._partition_page(table, page, held_scopes)
@@ -6137,6 +6150,13 @@ class CopyFollower:
                     keys_made = rows_made = True
                 if clashed:
                     break
+            if read_l3:
+                # every replica's copy reads the prefixes back from L3: the delta file a table that opts in has saves it
+                slow_path(
+                    SLOW_PARTITION_L3_READ,
+                    l3_rows,
+                    "a key-prefix change of a table with no delta file: its rows read back from L3",
+                )
             if clashed:
                 # a row of a scope the write holds: everything this table staged waits for the write to commit
                 log.info(

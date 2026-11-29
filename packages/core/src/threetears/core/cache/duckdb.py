@@ -184,6 +184,10 @@ class StagedChange:
 #: whether this process has said pyarrow is missing (once is enough)
 _ARROW_MISSING_SAID = False
 
+#: the slow-path site (:func:`threetears.observe.slow_path`) of values bound through ``unnest(?)`` or value by value
+#: because they are not one Arrow table (:func:`_as_arrow`), counted with the rows
+_SLOW_VALUES_BOUND: Final = "duckdb.values_bound"
+
 #: the name of a compressed backend's checkpointer thread
 _CHECKPOINTER_THREAD: Final = "duckdb-l1-checkpointer"
 
@@ -556,7 +560,9 @@ def _as_arrow(target: str, lists: Sequence[list[Any]]) -> Any:
     """
     global _ARROW_MISSING_SAID  # noqa: PLW0603 -- said once per process, not per write
     arrow: Any = None
+    rows = len(lists[0]) if lists else 0
     if not _PYARROW:
+        slow_path(_SLOW_VALUES_BOUND, rows, "pyarrow is not installed")
         if not _ARROW_MISSING_SAID:
             _ARROW_MISSING_SAID = True
             log.warning(
@@ -567,6 +573,8 @@ def _as_arrow(target: str, lists: Sequence[list[Any]]) -> Any:
         try:
             arrow = pa.table({f"c{i}": values for i, values in enumerate(lists)})
         except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as exc:
+            # the caller binds the lists value by value
+            slow_path(_SLOW_VALUES_BOUND, rows, "the values do not type as one Arrow column")
             log.info(
                 "a bulk write's values do not type as one Arrow column; binding them one by one (slow)",
                 extra={"extra_data": {"target": target, "error": f"{type(exc).__name__}: {exc}"}},
