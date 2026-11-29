@@ -241,6 +241,8 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     "schema/external_spend.py",
     "schema/traces.py",
     "schema/call_inputs.py",
+    # The clock and id source a host hands the engine: the engine's own vocabulary.
+    "schema/stamps.py",
     # Which stored documents are kept and how an old one is upgraded: the engine's own version policy.
     "schema/versioning.py",
     "analysis/bundle/assemble.py",
