@@ -206,7 +206,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`DURABLE_DOC_TYPES`** · constant (frozenset) · What people author, by `doc_type`: the `durable` entries of `DOC_TYPE_FACTS`, derived as `CORE_DOC_TYPES` is.
 - **`DURABLE_SCHEMA_MINOR`** · *host contract* · constant (int) · The durable minor this build writes within `DURABLE_SCHEMA_VERSION`, under the core's minor rules.
-  <br>`= 10`
+  <br>`= 11`
 - **`DURABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The durable version this build writes.
   <br>`= 17`
 - **`EVAL_DOC_TYPES`** · constant (tuple) · Every `doc_type` the engine writes — the set the operator wipe sweeps.
@@ -479,7 +479,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`quote_launch`** · async function · What `start_run` with the same arguments would make of its arms' prices — read-only.
   <br>`quote_launch(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, case_count: int | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None) -> LaunchQuote`
 - **`rate_result`** · function · Record one rater's score for one judged dimension of one result — a person's, or an agent's.
-  <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None) -> CalibrationRating`
+  <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None, confirmed_draft: ConfirmedDraft | None = None) -> CalibrationRating`
 - **`regrade`** · async function · Grade one stored result again from what its cell stored, and report every verdict that moved.
   <br>`regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None) -> Regrade`
 - **`require_candidate_model`** · function · The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
@@ -871,11 +871,11 @@ The action catalogue: every eval action, declared once, for any transport to mou
   <br>`analyst_tools(prefix: str = 'evals', *, writes: bool = True, role: Literal['analyst', 'editor'] = 'analyst') -> tuple[ToolSpec]`
 - **`definition_drift_actions`** · *host contract* · function · `definitions_drift` and `definitions_reset`, for the host's catalogue.
   <br>`definition_drift_actions(corpus: Callable[[str], SeedCorpus], *, seeded_digests: Callable[[str], Mapping[str, str]] | None = None) -> tuple[Action, Action]`
-- **`eval_catalogue`** · function · The engine's catalogue, the analyst's actions after the engine's, and the host's own after both.
+- **`eval_catalogue`** · *host contract* · function · The engine's catalogue, the analyst's actions after the engine's, and the host's own after both.
   <br>`eval_catalogue(host_actions: tuple[Action, ...] = ()) -> ActionCatalogue`
 - **`render_jobs_started`** · *host contract* · function · What a start returned: each job, and how to poll it.
   <br>`render_jobs_started(started: JobsStarted) -> str`
-- **`standard_tools`** · function · The two tools a host mounts by default: `<prefix>` and `<prefix>_admin`.
+- **`standard_tools`** · *host contract* · function · The two tools a host mounts by default: `<prefix>` and `<prefix>_admin`.
   <br>`standard_tools(prefix: str = 'evals') -> tuple[ToolSpec, ToolSpec]`
 
 **Classes**
@@ -883,7 +883,7 @@ The action catalogue: every eval action, declared once, for any transport to mou
 - **`Action`** · dataclass · One action: what it is called, what it takes and returns, who may call it, and how it reads back.
 - **`ActionCatalogue`** · class · Every action a host offers: the engine's, and any the host contributes.
 - **`ActionOutcome`** · dataclass · What one call came to: the text an agent reads, the typed result as data, and why it was refused.
-- **`Caller`** · dataclass · Who is calling, and the scope they act in — resolved by the host for every call.
+- **`Caller`** · *host contract* · dataclass · Who is calling, and the scope they act in — resolved by the host for every call.
 - **`ConformanceSample`** · dataclass · One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - **`ConformanceStage`** · dataclass · What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 - **`Refusal`** · dataclass · Why a call was refused, as data: the kind of error and the status it carries.
@@ -1554,6 +1554,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `blind_read_close` | `write` | `read_id` | Close a blind read: its answers become ratings, and what they say of the judge is read. |
 | `blind_read_get` | `read` | `read_id` | Read one blind read: what was drawn, who has answered how far, and once closed what it found. |
 | `blind_reads_list` | `read` | `campaign_id?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
+| `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
+| `label_queue_rate` | `write` | `campaign_id?`, `run_ids?`, `read_id?`, `handle`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?`, `draft_by?` | Record a person's label of one queue item, relayed by a caller the host attests for them. |
 | `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
 | `claim_read_sheet` | `read` | `claim_read_id`, `rater?` | Read a claim read's sheet: each claim, its passage and the evidence shown, for a rater to label. |
 | `claim_read_answer` | `write` | `claim_read_id`, `item`, `person`, `claim_answers?`, `skip?`, `answer_reason?` | Record a person's answer to one claim of a claim read, relayed by a caller the host attests. |
@@ -1600,7 +1602,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
 | `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `bars_propose`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
-| `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
 | `candidate` (on `writer_promotion`, `writer_pairwise`) | `string` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate` (on `blind_read_create`) | `string` or `null` | The candidate arm, by its label or its variant key; never the control. |
@@ -1631,6 +1633,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `description` (on `campaign_update`) | `string` or `null` | A longer description of the campaign. |
 | `dev_set` | `string` | The set the cases a change is tuned on join. |
 | `dim_filter` | `string` or `null` | List only the configs asking for this dimension. |
+| `draft_by` | `string` or `null` | The model whose drafted label the person confirmed, by id: recorded as a confirmed draft, kept apart from the person's own labels and never counted as one. Omitted: the person's own label. |
 | `expected` | `integer` or `'pass'` \| `'fail'` | The verdict the output must get: 'pass' or 'fail' (or 1 / 0) on a pass/fail dimension, a score from 1 to 5 on an ordinal one. Refused, naming both, when the dimension's scale cannot hold it. |
 | `exploratory` | `boolean` | True says no aspect of the campaign declares a design: someone learning to run evals, or testing an intuition with no settled question. Its report and analysis say once that its readings confirm nothing, and each aspect's design is inferred from its runs; it names no question, arm, floor or margin. Required when no aspect declares a design, and refused beside one. An assertion checked and never stored: a campaign is exploratory exactly while no aspect declares a design. |
 | `export_after_case_id` | `string` or `null` | The previous page's page.next_after_case_id, beside export_after_run_id: read the page of that run that starts after this case of it; omitted starts at the run after it. |
@@ -1645,6 +1648,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `format` | `'markdown'` \| `'json'` \| `'html'` | The report's form: markdown, json (the schema's form), html (one page; its one script is the kit's, which draws its charts). |
 | `from_labels` | `boolean` | Freeze from the scope's person labels instead of from runs: one case per output and criterion, from the content each label carries, reading no run or result, so it works after the runs are gone. A label that carries no content is skipped by name. |
 | `group` | `string` or `null` | The split group: related campaigns (one and its re-runs) named alike sit on one side. Omitted, the case is its own group. |
+| `handle` | `string` | The item labelled, by the handle label_queue_list gave it. |
 | `held_out_fraction` | `number` | The share of new groups placed on the held-out side. A group already placed keeps its side. |
 | `held_out_set` | `string` | The set the cases a change is decided on join. |
 | `include_archived` | `boolean` | List archived records too; they are left out by default. |
@@ -1687,7 +1691,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `pairwise_job` | `string` or `null` | The completed writer_pairwise job over this candidate, whose report is the primary reading; without one the read never promotes. |
 | `part` | `'record'` \| `'judge'` \| `'spans'` | Which part of the stored trace to return: record (the output the kind stored, its call ledger and end state, beside the result), judge (what the judge was sent) or spans (the stored spans). |
 | `per_stratum` | `object` or `null` | The claims planned per stratum, fixed now; a stratum left out plans none. |
-| `person` (on `result_rate_person`, `blind_read_answer`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
+| `person` (on `result_rate_person`, `blind_read_answer`, `label_queue_rate`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `person` (on `campaign_record`, `judge_case_author`) | `string` or `null` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `planned_items` | `integer` or `null` | The items the preference is read over, fixed now; omitted is all, up to 30. |
 | `predicted_cost` | `object` or `null` | A cost pivot's plan: the structured result launch_estimate returned before these runs. The cell at each priced arm's model and template then shows its predicted cost beside the cost observed. |
@@ -1700,7 +1704,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rater` | `string` or `null` | Whose progress to show (answered, next), as the host names them. |
 | `rating_reason` | `string` | Why that score, in the rater's own words. |
 | `rating_source` | `string` | Where the person gave the rating, e.g. a blind read's id. |
-| `read_id` | `string` | The blind read, by the id blind_read_create returned. |
+| `read_id` (on `blind_read_sheet`, `blind_read_answer`, `blind_read_review`, `blind_read_close`, `blind_read_get`) | `string` | The blind read, by the id blind_read_create returned. |
+| `read_id` (on `label_queue_list`, `label_queue_rate`) | `string` or `null` | The blind read, by the id blind_read_create returned. |
 | `read_name` | `string` or `null` | What the read is called. |
 | `reason` | `string` or `null` | Why, recorded on a cancelled run. |
 | `repeat_judge` | `string` or `null` | The judge's model, by id; omitted asks each run's own judge again. |
@@ -1713,7 +1718,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rubric_dim` | `string` | The judged dimension rated, spelled as the result's score spells it. |
 | `run_id` | `string` | A run's id, as runs_list or a launch's job names it. |
 | `run_ids` (on `campaign_runs_add`, `campaign_runs_remove`, `runs_attest`) | array of `string` | Runs, by id, as runs_list names them; every one in the caller's scope. |
-| `run_ids` (on `blind_read_create`, `claim_read_create`) | array of `string` or `null` | Runs, by id, as runs_list names them; every one in the caller's scope. |
+| `run_ids` (on `blind_read_create`, `label_queue_list`, `label_queue_rate`, `claim_read_create`) | array of `string` or `null` | Runs, by id, as runs_list names them; every one in the caller's scope. |
 | `run_labels` | array of `string` | The run's labels, replacing any it has; [] clears them. Each 1 to 64 characters, stored sorted and each once. A label names the run (a baseline, a production snapshot) and moves no key or fingerprint. |
 | `run_status` | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` \| `'cancelled'` \| `'budget_stopped'` \| `'exhausted'` or `string` | Read only runs with this status, or 'all'. Completed unless named: a run still going is still adding results. |
 | `sample_fraction` | `number` | The share of the run's judged results the second judge is asked about. |

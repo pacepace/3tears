@@ -1381,6 +1381,12 @@ def _derived_rating_id(data: dict[str, Any]) -> str:
 #: ``agent`` (a model acting through a tool), whose rating is not.
 RaterKind = Literal["person", "agent"]
 
+#: Whose a label is, as every read that counts labels keeps them apart: a ``person``'s own label; a
+#: ``confirmed_draft``, a model's drafted label a person confirmed (stored as an ``agent``'s rating carrying
+#: :class:`ConfirmedDraft`, so it is never counted as a person's); or an ``agent``'s own. Read off a rating
+#: (:attr:`CalibrationRating.labelled_by`), never stored as its own field.
+LabelledBy = Literal["person", "confirmed_draft", "agent"]
+
 
 #: The ``rated_withheld`` a stored read supplies for a rating written before ratings carried what was rated
 #: (durable v15.0, the ``.25`` shape): stated, never a bare None, so every reader that counts labels able to outlive
@@ -1415,6 +1421,23 @@ class RatedOutput(EvalDocumentModel, CoreShapeModel):
     )
     judged_artifact: JudgedArtifact = Field(description="The rated kind's declaration, which words the evidence.")
     evidence: JudgeEvidence = Field(description="What the rated cell's kind rendered for its judge, verbatim.")
+
+
+class ConfirmedDraft(EvalDocumentModel, CoreShapeModel):
+    """That a person confirmed a model's drafted label, and who relayed the confirmation (durable v17.11).
+
+    A label a model drafted and a person then confirmed is its own kind of label: the draft anchored what the person
+    gave, so it is not a person's own judgement, and it is never counted as one. It is stored as an agent's rating
+    (``rater_kind="agent"``) under the confirming person's name, which every read that counts a person's labels
+    already reads apart, and carries this record of the confirmation. Written only through an attested relay
+    (the ``label_queue_rate`` action asks ``EvalHost.attests_person`` before anything is written).
+    """
+
+    drafted_by: str = Field(min_length=1, description="The model that drafted the label, by its id.")
+    collected_by: str = Field(
+        min_length=1, description="Who relayed the person's confirmation: the caller the host attested for them."
+    )
+    source: str = Field(min_length=1, description="Where the person confirmed it, as the relaying caller names it.")
 
 
 class CalibrationRating(DurableDocumentModel):
@@ -1548,6 +1571,15 @@ class CalibrationRating(DurableDocumentModel):
             "result's run recorded, or that the rating was written before ratings carried it. None = rated is set."
         ),
     )
+    confirmed_draft: ConfirmedDraft | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Set on an agent's rating that is a model's drafted label a person confirmed: the drafting model, and who "
+            "relayed the confirmation and where. Its rater is the confirming person; its kind stays agent, so it is "
+            "never counted as a person's label. None on every other rating."
+        ),
+    )
 
     @field_validator("doc_type")
     @classmethod
@@ -1561,6 +1593,13 @@ class CalibrationRating(DurableDocumentModel):
     def label_key(self) -> LabelKey | None:
         """The output and criterion this label holds for, or None when the rated score carried no key."""
         return _label_key_halves(self.output_fingerprint, self.criterion_fingerprint, "calibration rating")
+
+    @property
+    def labelled_by(self) -> LabelledBy:
+        """Whose label this is: a person's own, a person-confirmed model draft, or an agent's own."""
+        if self.rater_kind == "person":
+            return "person"
+        return "confirmed_draft" if self.confirmed_draft is not None else "agent"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -1618,6 +1657,11 @@ class CalibrationRating(DurableDocumentModel):
             raise ValueError(
                 "source and collected_by record a person's rating relayed for them; an agent's rating is its own "
                 "writer's, so it carries neither"
+            )
+        if self.confirmed_draft is not None and self.rater_kind != "agent":
+            raise ValueError(
+                "a confirmed draft is a model's label a person confirmed, stored as an agent's rating so it is never "
+                "counted as a person's; this one is a person's"
             )
 
     def _check_rated(self, key: LabelKey | None) -> None:
@@ -8419,6 +8463,8 @@ __all__ = [
     "OUTCOME_DIM_ID",
     "ROUND_DONE",
     "RaterKind",
+    "LabelledBy",
+    "ConfirmedDraft",
     "ReasoningEffort",
     "TERMINAL_RUN_STATUSES",
     "TRANSCRIPT_DIM_ID",

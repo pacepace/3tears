@@ -268,7 +268,7 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.scope_history`: One measure over time for each contestant in the scope, with its regressions flagged.
 - `ops.templates_list`: The scope's templates, each with its revision: a reset template's older revisions are archived, so the active listing shows each name once, at the revision a launch by name runs.
 
-## The action catalogue: 101 actions an agent calls
+## The action catalogue: 103 actions an agent calls
 
 `actions.eval_catalogue()` holds them; `transports.fastmcp.mount_fastmcp` serves them over MCP. An agent or
 an operator invokes each by its name, with no Python, and the action does the work.
@@ -336,7 +336,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `scope_export`: Export the scope's observations as flat rows, CSV or JSON, for analysis elsewhere.
 - `campaign_export`: Export a campaign's stored documents, its host's profile and a manifest: what a writer case is minted from.
 
-### Curate (28)
+### Curate (30)
 
 - `cases_rename`: Rename a stored case: the name the report calls it by, and nothing else about it.
 - `run_archive`: Archive a run (or restore it): out of every cohort, nothing destroyed.
@@ -354,6 +354,8 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `blind_read_close`: Close a blind read: its answers become ratings, and what they say of the judge is read.
 - `blind_read_get`: Read one blind read: what was drawn, who has answered how far, and once closed what it found.
 - `blind_reads_list`: List the scope's blind reads, oldest first, or those drawn over one campaign.
+- `label_queue_list`: List the items a person should label next, blind: most judge disagreement first, or a read's order.
+- `label_queue_rate`: Record a person's label of one queue item, relayed by a caller the host attests for them.
 - `claim_read_create`: Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind.
 - `claim_read_sheet`: Read a claim read's sheet: each claim, its passage and the evidence shown, for a rater to label.
 - `claim_read_answer`: Record a person's answer to one claim of a claim read, relayed by a caller the host attests.

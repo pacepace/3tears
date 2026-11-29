@@ -598,6 +598,9 @@ _RATING_NOT: Final[Mapping[str, str]] = {
     "source": "where the person gave it: provenance of the relay, not what they gave",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
+    "confirmed_draft": (
+        "that a person confirmed an agent's drafted label: the rating stays an agent's, read apart from people's either way"
+    ),
 }
 
 #: A prior insight's evidence: the claim the bundle hands its reader, what it rests on and which analysis minted it.
