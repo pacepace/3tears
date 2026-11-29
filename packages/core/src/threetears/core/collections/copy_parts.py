@@ -15,6 +15,13 @@ the floor bought (``scripts/measure-copy-part-floor.py``, 2026-11-25): a read of
 slower than as one, flat with size, against a rebuild of a whole small table per change. The apply worker is the
 one every page waits on; the reads spread over the query workers.
 
+**A per-run table's tiers start at a floor** (Pace, 2026-11-29). A per-run table (``PartRule.run_column``) holding
+:data:`TIER_FLOOR_BYTES` or more is cut by scope and run, in tiers; under it, a part per scope, all its runs in it.
+WHY: cut in tiers at every size, reports' change-cost night (49 states, 2026-11-28) held ~1,200 files a per-run LSF
+table and ~9,600 a version, and its replica started in 357-443 s against ~79 s; a part a state is the unit a change
+costs (Pace), and a small table's state part is small. A table crossing the floor is cut in tiers from the next change
+to it (``shared_copy.SharedCopyBackend``'s ``declared``), once, and stays tiered down to half the floor.
+
 **A key without the scope column.** A table keyed without its scope column (a result row keyed by its race) names,
 for a deleted key, no row that says its part. Such a table declares a locator: a key column naming one scope value
 (the race names one state). :class:`Locator` holds each locator value's part, from the rows the copy held, and
@@ -56,6 +63,7 @@ __all__ = [
     "DeclaredTable",
     "TableShape",
     "PACK_TARGET_BYTES",
+    "TIER_FLOOR_BYTES",
     "WHOLE_PART",
     "is_pack",
     "pack_name",
@@ -72,6 +80,16 @@ __all__ = [
 
 #: the one part a table with no scope column is held as
 WHOLE_PART: Final = "all"
+
+#: a per-run table holding at least this many bytes (Arrow ``nbytes``) is cut by scope and run, in tiers; under it, a
+#: part per scope (the module's docstring: why). 16 MiB is the old split floor's (measured 2026-11-25,
+#: ``scripts/measure-copy-part-floor.py``: at 16 MiB a whole rebuild saves a change ~40 ms against a part's), now
+#: applied to a scope's runs, not to its states
+TIER_FLOOR_BYTES: Final = 16 << 20
+
+#: a table tiered stays tiered until it holds under the floor divided by this: a table near the floor (a retention
+#: letting runs go, the next run adding them) would otherwise flip shape, and each flip rewrites it whole
+_STAY_TIERED_DIVISOR: Final = 2
 
 #: a split table's scope value holding fewer bytes than this (Arrow ``nbytes``, all its runs) is packed with others
 #: (:func:`pack_name`), not held in parts of its own; one at or over it keeps its own.
@@ -226,21 +244,30 @@ class DeclaredTable:
 
 def part_rules(
     tables: Sequence[TableShape],
+    sizes: Mapping[str, int] = EMPTY,
     *,
     locators: Mapping[str, str] = EMPTY,
     runs: Mapping[str, str] = EMPTY,
+    held: Mapping[str, PartRule] = EMPTY,
+    floor: int = TIER_FLOOR_BYTES,
 ) -> Mapping[str, PartRule]:
-    """each table's parts: by its declared scope column, at every size (the module's docstring: why); a table with no
-    scope column is one part.
+    """each table's parts: by its declared scope column, at every size (the module's docstring: why); a per-run table
+    by its run too, in tiers, once it holds ``floor`` bytes; a table with no scope column is one part.
 
     :param tables: the copied tables, each with its declared scope (:class:`TableShape`: ``FollowedTable.scope``, a
         :class:`DeclaredTable`'s)
     :ptype tables: Sequence[TableShape]
     :param locators: each table keyed without its scope column, and the key column naming its scope value
     :ptype locators: Mapping[str, str]
-    :param runs: each per-run table and its run column: it is cut by scope value and run, in tiers
-        (:attr:`PartRule.run_column`)
+    :param sizes: each table's bytes as the copy holds it (Arrow ``nbytes``); a table not named holds none
+    :ptype sizes: Mapping[str, int]
+    :param runs: each per-run table and its run column: at ``floor`` bytes or more it is cut by scope value and run,
+        in tiers (:attr:`PartRule.run_column`); under it, a part per scope value
     :ptype runs: Mapping[str, str]
+    :param held: the rules the copy holds its tables by now: a tiered table stays tiered down to half the floor
+    :ptype held: Mapping[str, PartRule]
+    :param floor: the bytes a per-run table is tiered at (:data:`TIER_FLOOR_BYTES`)
+    :ptype floor: int
     :return: table -> its rule, read-only
     :rtype: Mapping[str, PartRule]
     :raises ValueError: for a scoped table keyed without its scope and no locator, or a locator or run column for a
@@ -261,38 +288,52 @@ def part_rules(
                 )
             rules.append((table.name, PartRule(table.name, key)))
             continue
-        rule = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=runs.get(table.name))
-        rules.append((table.name, rule))
+        # the declaration is checked at every size: a run column that is no key column is refused now
+        run = runs.get(table.name)
+        tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=run)
+        if run is not None:
+            was = table.name in held and held[table.name].run_column is not None
+            if int(sizes.get(table.name, 0)) < (floor // _STAY_TIERED_DIVISOR if was else floor):
+                tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator)
+        rules.append((table.name, tiered))
     return frozen(rules)
 
 
 @dataclass(frozen=True, slots=True)
 class PartDeclaration:
     """what a copy's tables declare about their parts (:meth:`rules`): no table list is written by hand, a table is
-    cut by the scope it declares (``FollowedTable.scope``, ``delta_state_scope``) from its first row.
+    cut by the scope it declares (``FollowedTable.scope``, ``delta_state_scope``) from its first row, and a per-run
+    table by its runs too once it holds ``floor`` bytes: the copy sizes its tables after each publish and asks again
+    (``shared_copy.SharedCopyBackend``'s ``declared``).
 
     :ivar tables: the copied tables and a product's derived tables, each by its shape (:class:`TableShape`: a name, a
         key, a scope; a derived table a :class:`DeclaredTable`)
     :ivar locators: each table keyed without its scope column, and the key column naming its scope value
     :ivar runs: each per-run table and its run column
+    :ivar floor: the bytes a per-run table is tiered at
     """
 
     tables: tuple[TableShape, ...]
     locators: Mapping[str, str] = EMPTY
     runs: Mapping[str, str] = EMPTY
+    floor: int = TIER_FLOOR_BYTES
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
         object.__setattr__(self, "locators", frozen(self.locators))
         object.__setattr__(self, "runs", frozen(self.runs))
 
-    def rules(self) -> Mapping[str, PartRule]:
-        """each declared table's rule (:func:`part_rules`).
+    def rules(self, sizes: Mapping[str, int] = EMPTY, held: Mapping[str, PartRule] = EMPTY) -> Mapping[str, PartRule]:
+        """each declared table's rule at these sizes (:func:`part_rules`); a table with no size holds nothing yet.
 
+        :param sizes: each table's bytes as the copy holds it
+        :ptype sizes: Mapping[str, int]
+        :param held: the rules the copy holds its tables by now (a tiered table stays tiered down to half the floor)
+        :ptype held: Mapping[str, PartRule]
         :return: table -> its rule, read-only
         :rtype: Mapping[str, PartRule]
         """
-        return part_rules(self.tables, locators=self.locators, runs=self.runs)
+        return part_rules(self.tables, sizes, locators=self.locators, runs=self.runs, held=held, floor=self.floor)
 
 
 def tier_part(scope: str, level: int, first: int, last: int) -> str:

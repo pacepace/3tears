@@ -11,7 +11,7 @@ version it was applied to (``SharedArrowStore.publish`` with ``base=``), each re
 result, never copied, and every other part's file kept as the base's own. A change costs its parts, not its table's.
 
 **The parts** follow :mod:`~threetears.core.collections.copy_parts`: a table split by its declared scope is a part per
-scope value at every size; a per-run table (``PartRule.run_column``) a part per scope value and run, in tiers
+scope value at every size; a per-run table at the tier floor or over (``PartRule.run_column``) a part per scope value and run, in tiers
 (:func:`~threetears.core.collections.copy_parts.tier_part`), merged by :meth:`SharedCopyBackend.merge` as a publish of
 its own (never between a change and the pages that show it, its merge job); every other table one part
 (:data:`~threetears.core.collections.copy_parts.WHOLE_PART`). A table whose held parts are not the shape its rule
@@ -81,6 +81,11 @@ L3 does not (reports' snapshots' ``most_recent_ind``, the newest upload of each 
 version's held rows (:meth:`AppliedTables.table`, mapped), and gives back the change's rows with them computed and any
 held row whose value moved, written with the change. All are module-level objects, pickled to the worker by name.
 
+**A per-run table's tiers follow its size.** Given ``declared`` (``copy_parts.PartDeclaration``), the copy sizes its
+tables from the version's manifest after each change's publish: a per-run table crossing
+``copy_parts.TIER_FLOOR_BYTES`` is cut by state and run in tiers from the next change to it, once; under it, a part a
+state (Pace, 2026-11-29). Every scoped table is cut by its scope at every size, from its first row.
+
 **Moved from reports** (``aibots_reports.pod.follower_parts`` and ``shared_backend``): the part rewrite (``_part_rows``,
 ``_in_place``, ``_in_key_order``), tiers and their merge by count, ``held_parts``, ``file_name``, the change's publish
 on its base with its mark (:data:`MARK_TABLE`), the let-go drop (``drop_let_go``, now :class:`LetGoRows`), the whole
@@ -136,6 +141,7 @@ from threetears.core.collections.copy_parts import (
     PACK_TARGET_BYTES,
     WHOLE_PART,
     Locator,
+    PartDeclaration,
     PartRule,
     is_pack,
     pack_name,
@@ -645,6 +651,9 @@ class Applied:
     files: int = 0
     merge_due: bool = False
     let_go: LetGone | None = None
+    #: the tables whose rule the copy's declaration changed after this publish (a per-run table crossing
+    #: ``copy_parts.TIER_FLOOR_BYTES``): the next change to each cuts it in its new shape
+    rules_changed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2537,6 +2546,45 @@ def _level(part: str) -> int:
     return -1 if tier is None else tier[1]
 
 
+def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any], merges: _Merges) -> _MergeOutcome | None:
+    """the first per-run table held in another shape than its rule names (it crossed ``copy_parts.TIER_FLOOR_BYTES``
+    as a reload or a publish landed, its rule tiered after), cut afresh in its rule's shape as a publish of its own,
+    so no change of the night pays for it (reports' change-cost night: the first LSF run after a start rewrote all
+    91,233 ``lsf_projections`` rows, 2026-11-28). Its rows mapped once and cut as a whole change's, into the tiers the
+    merges would leave; None when every table is in its shape. A table with packs or a locator is left to its next
+    change (none is per-run).
+
+    :param context: the job's version and result slot
+    :ptype context: JobContext
+    :param plan: the tables' rules and the merge policy
+    :ptype plan: _MergePlan
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param merges: the merges a whole change's runs land in
+    :ptype merges: _Merges
+    :return: what it wrote; None when none is due
+    :rtype: _MergeOutcome | None
+    """
+    if not isinstance(context.result, (PiecedSlot, SegmentSlot)):
+        raise ValueError("a re-cut writes into a result slot")
+    schemas = frozen(plan.schemas)
+    for table, rule in sorted(plan.rules):
+        held = _parts_of(files, table)
+        if rule.run_column is None or rule.locator is not None or any(is_pack(part) for part in held):
+            continue
+        if not _misshapen(rule, held):
+            continue
+        rows = pa.concat_tables([_map(path, schemas[table]) for _, path in sorted(held.items())])
+        cut = _cut(rule, rows, (), merges)
+        written: list[tuple[str, str]] = []
+        with context.result.writing() as step:
+            for at, (part, part_rows) in enumerate(cut.items()):
+                step({f"m{at}": stamped(_in_key_order(part_rows, rule.key).combine_chunks(), None)})
+                written.append((part, f"m{at}"))
+        return _MergeOutcome(table=table, written=tuple(written), dropped=tuple(sorted(set(held) - set(cut))))
+    return None
+
+
 def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     """one merge due, written into the job's result: a tier merge, the lowest level first (the group's rows copied
     once from their mapped files, ``shared_arrow.merged_rows``, as ``m``), else the packing of one table's small parts
@@ -2556,6 +2604,9 @@ def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     best: tuple[int, str, tuple[str, ...]] | None = None
     per_run = any(rule.run_column is not None and rule.split for _, rule in plan.rules)
     merges = _Merges(plan.policy, _run_times(files, plan.run_times) if per_run else None)
+    recut = _recut(context, plan, files, merges)
+    if recut is not None:
+        return recut
     for table, rule in sorted(plan.rules):
         if rule.run_column is None or not rule.split:
             continue
@@ -2751,6 +2802,11 @@ class SharedCopyBackend:
     :param run_times: where the runs' times and models are held (:class:`RunTimes`), so ``merges`` sees them; None
         for none (``MergePolicy.due`` is given None)
     :ptype run_times: RunTimes | None
+    :param declared: the tables' declared parts (``copy_parts.PartDeclaration``): after each change's publish the copy
+        sizes its tables from the version's manifest and holds each by the rule its size names now (a per-run table
+        crossing ``copy_parts.TIER_FLOOR_BYTES`` is cut in tiers from the next change to it). None keeps ``rules``
+        until :meth:`use_rules`
+    :ptype declared: PartDeclaration | None
     :param columns: columns computed over each change's rows in the apply worker before it is written
         (:class:`ColumnHooks`); None for none
     :ptype columns: ColumnHooks | None
@@ -2775,6 +2831,7 @@ class SharedCopyBackend:
         pack_target: int = PACK_TARGET_BYTES,
         max_files: int = _MAX_VERSION_FILES,
         run_times: RunTimes | None = None,
+        declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
@@ -2799,6 +2856,7 @@ class SharedCopyBackend:
                     f"the runs' times are held in {run_times.table!r}: a table the copy holds, with its columns"
                 )
         self._run_times = run_times
+        self._declared = declared
         if columns is not None:
             _check_computed(self._schemas, self._rules, columns)
         self._columns = columns
@@ -2937,7 +2995,39 @@ class SharedCopyBackend:
         """
         with self._measured():
             self._unknown(pages, whole)
+            await self._tiered_before(pages, whole)
             return await self._applied(pages, whole, mark, ())
+
+    async def _tiered_before(self, pages: Sequence[ChangePage], whole: Collection[str]) -> None:
+        """tier each per-run table this change takes over the tier floor (``declared``) before the change is cut, so
+        the change that crosses is the one that cuts the table in tiers: a start's warm, never the first change of the
+        night after it (reports' change-cost night: the first LSF run after the start rewrote all 91,264
+        ``lsf_projections`` rows, 2026-11-28). Sized from the version's manifest (on a thread) and the change's pages'
+        ``nbytes``: no row read. Only a table held untiered is looked at; :meth:`_regrown` untiers after a publish."""
+        if self._declared is None:
+            return
+        runs = self._declared.runs
+        named = {page.table for page in pages if page.kind == ROWS} | set(whole)
+        candidates = sorted(t for t in named if t in runs and t in self._rules and self._rules[t].run_column is None)
+        if not candidates:
+            return
+        sizes = dict.fromkeys(candidates, 0)
+        current = self._store.current
+        if current is not None and any(table not in whole for table in candidates):
+            files = await asyncio.to_thread(version_files, self._store.root, current.name)
+            held = _table_bytes(files, candidates)
+            sizes = {table: 0 if table in whole else int(held[table]) for table in candidates}
+        for page in pages:
+            if page.table in sizes and page.kind == ROWS:
+                sizes[page.table] += page.rows.nbytes
+        now = self._declared.rules(sizes, held=self._rules)
+        changed = {table: now[table] for table in candidates if now[table] != self._rules[table]}
+        if changed:
+            self._rules = _checked(self._schemas, {**self._rules, **changed})
+            log.info(
+                "copied per-run tables a change takes over the tier floor: the change cuts each in tiers",
+                extra={"extra_data": {"tables": sorted(changed)}},
+            )
 
     async def publish_reload(
         self,
@@ -3015,6 +3105,7 @@ class SharedCopyBackend:
             finally:
                 if done.segment is not None:
                     await asyncio.to_thread(done.segment.close)
+            changed = await self._regrown()
         parts: dict[str, dict[str, bool]] = {}
         for table, part, _path in outcome.staged:
             parts.setdefault(table, {})[part] = True
@@ -3028,8 +3119,9 @@ class SharedCopyBackend:
             written_bytes=outcome.written_bytes,
             worker=outcome.worker,
             files=files,
-            merge_due=outcome.pack_due or over,
+            merge_due=outcome.pack_due or over or bool(changed),
             let_go=let_gone,
+            rules_changed=changed,
         )
 
     async def _let_go_after(
@@ -3095,6 +3187,23 @@ class SharedCopyBackend:
             ),
             outcome.pack_due or over,
         )
+
+    async def _regrown(self) -> frozenset[str]:
+        """hold the tables by the rules their sizes name now (``declared``), sized from the current version's manifest
+        on a thread (no row read); the tables whose rule changed. Under the apply turn, so no change lands between."""
+        if self._declared is None or self._store.current is None:
+            return frozenset()
+        current = self._store.current.name
+        files = await asyncio.to_thread(version_files, self._store.root, current)
+        now = self._declared.rules(_table_bytes(files, self._schemas), held=self._rules)
+        changed = frozenset(table for table, rule in now.items() if table in self._rules and self._rules[table] != rule)
+        if changed:
+            self._rules = _checked(self._schemas, {**self._rules, **{table: now[table] for table in changed}})
+            log.info(
+                "copied per-run tables crossed the tier floor: each is cut in its new shape by the next change to it",
+                extra={"extra_data": {"tables": {t: now[t].run_column is not None for t in sorted(changed)}}},
+            )
+        return changed
 
     @property
     def whole_settle_due(self) -> bool:
@@ -3162,6 +3271,7 @@ class SharedCopyBackend:
             self._next += 1
             self._whole_due = False
             over = self._said_over(version, files)
+            changed = await self._regrown()
         parts: dict[str, dict[str, bool]] = {}
         for table, part, name in outcome.parts:
             parts.setdefault(table, {})[part] = name is not None
@@ -3174,8 +3284,9 @@ class SharedCopyBackend:
             written_bytes=outcome.written_bytes,
             worker=outcome.worker,
             files=files,
-            merge_due=outcome.pack_due or over,
+            merge_due=outcome.pack_due or over or bool(changed),
             let_go=let_gone,
+            rules_changed=changed,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:
@@ -3359,6 +3470,17 @@ class SharedCopyBackend:
         :rtype: None
         """
         await self._pool.close()
+
+
+def _table_bytes(files: Mapping[str, VersionFile], schemas: Collection[str]) -> Mapping[str, int]:
+    """each table's bytes in a version: its parts' files' (``shared_arrow.version_files``' ``nbytes``), its schema
+    file and the copy's own tables (a locator, a packs index, the mark) aside; 0 for a table holding none."""
+    sizes = dict.fromkeys(schemas, 0)
+    for name, held in files.items():
+        table, separator, rest = name.partition(_PART_SEPARATOR)
+        if separator and table in sizes and rest != _TABLE_SUFFIX:
+            sizes[table] += held.nbytes
+    return frozen(sizes.items())
 
 
 def _instant_keys(

@@ -25,6 +25,7 @@ from threetears.core.collections.copy_parts import (
     PartDeclaration,
     PartRule,
     is_pack,
+    tier_of,
     tier_part,
 )
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
@@ -132,6 +133,7 @@ async def _backend(
     merges: MergePolicy | None = None,
     pack_below: int = 0,
     run_times: RunTimes | None = None,
+    declared: PartDeclaration | None = None,
 ) -> SharedCopyBackend:
     return SharedCopyBackend(
         store,
@@ -142,6 +144,7 @@ async def _backend(
         preload=(copy_hooks.__name__,),
         pack_below=pack_below,
         run_times=run_times,
+        declared=declared,
     )
 
 
@@ -513,6 +516,75 @@ class TestCutByItsScopeFromTheStart:
             assert sorted(after) == sorted(_STATES)
             assert {state for state in _STATES if after[state] != before[state]} == {"GA"}
             assert _held(store, "results", SCHEMA).num_rows == 20 + 1000 + 1
+        finally:
+            await backend.close()
+
+    async def test_a_per_run_table_is_tiered_by_the_change_that_takes_it_over_the_tier_floor(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a per-run table's shape is fixed as made, or the change after the crossing one re-cuts it whole:
+        under the tier floor it is a part a state, all its runs in it; the change that takes it over the floor cuts
+        it by state and run, and the next change to one state's run rewrites no other file (Pace, 2026-11-29)."""
+        runs = DeclaredTable("by_run", _RUN_KEY, ("state", "state:"))
+        declared = PartDeclaration(tables=(runs,), runs={"by_run": "run_id"}, floor=8_000)
+        backend = await _backend(store, [("by_run", RUN_SCHEMA, declared.rules()["by_run"])], declared=declared)
+        try:
+            await backend.apply([ChangePage(ROWS, "by_run", _run_rows("VA", 1, 20))])
+            assert sorted(_inodes(store, "by_run")) == ["VA"]
+            assert backend.rules["by_run"].run_column is None
+            await backend.apply(
+                [ChangePage(ROWS, "by_run", pa.concat_tables([_run_rows(s, r, 100) for s in _STATES for r in (2, 3)]))]
+            )
+            assert backend.rules["by_run"].run_column == "run_id"
+            assert all(tier_of(part) is not None for part in _inodes(store, "by_run"))
+            before = _inodes(store, "by_run")
+            later = await backend.apply([ChangePage(ROWS, "by_run", _run_rows("GA", 4, 1))])
+            assert later.rules_changed == frozenset()
+            after = _inodes(store, "by_run")
+            assert all(after[part] == inode for part, inode in before.items() if part in after)
+            assert _held(store, "by_run", RUN_SCHEMA).num_rows == 20 + 1000 + 1
+        finally:
+            await backend.close()
+
+    async def test_a_table_tiered_after_it_landed_is_cut_by_a_merge_not_by_the_next_change(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if the first change after a table's rule tiered it (a reload landed it a part a state over the
+        floor) rewrites it whole: a merge re-cuts it in tiers as a publish of its own, and the change after rewrites
+        no other file (91,233 rows of reports' first LSF run after a start, 2026-11-28)."""
+        backend = await _backend(store, [("by_run", RUN_SCHEMA, PartRule("by_run", _RUN_KEY, scope_column="state"))])
+        try:
+            rows = pa.concat_tables([_run_rows(s, r, 50) for s in _STATES for r in (1, 2, 3)])
+            await backend.apply([ChangePage(ROWS, "by_run", rows)])
+            assert sorted(_inodes(store, "by_run")) == sorted(_STATES)
+            backend.use_rules({"by_run": BY_RUN})
+            merged = await backend.merge()
+            assert merged is not None and merged.table == "by_run"
+            assert all(tier_of(part) is not None for part in _inodes(store, "by_run"))
+            assert _held(store, "by_run", RUN_SCHEMA).num_rows == rows.num_rows
+            before = _inodes(store, "by_run")
+            await backend.apply([ChangePage(ROWS, "by_run", _run_rows("GA", 4, 1))])
+            after = _inodes(store, "by_run")
+            assert all(after[part] == inode for part, inode in before.items() if part in after)
+        finally:
+            await backend.close()
+
+    async def test_a_whole_change_over_the_tier_floor_lands_in_tiers_at_once(self, store: SharedArrowStore) -> None:
+        """Flips if a start's whole read of a big per-run table lands a part a state, for the next change to cut it
+        again whole in tiers (91,264 rows of reports' first LSF run after a start, 2026-11-28)."""
+        runs = DeclaredTable("by_run", _RUN_KEY, ("state", "state:"))
+        declared = PartDeclaration(tables=(runs,), runs={"by_run": "run_id"}, floor=8_000)
+        backend = await _backend(store, [("by_run", RUN_SCHEMA, declared.rules()["by_run"])], declared=declared)
+        try:
+            rows = pa.concat_tables([_run_rows(s, r, 100) for s in _STATES for r in (1, 2)])
+            await backend.apply([ChangePage(ROWS, "by_run", rows)], whole={"by_run"})
+            assert backend.rules["by_run"].run_column == "run_id"
+            assert all(tier_of(part) is not None for part in _inodes(store, "by_run"))
+            before = _inodes(store, "by_run")
+            changed = await backend.apply([ChangePage(ROWS, "by_run", _run_rows("GA", 3, 1))])
+            assert changed.rules_changed == frozenset()
+            after = _inodes(store, "by_run")
+            assert all(after[part] == inode for part, inode in before.items() if part in after)
         finally:
             await backend.close()
 

@@ -15,6 +15,7 @@ import pytest
 
 from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import (
+    TIER_FLOOR_BYTES,
     WHOLE_PART,
     Locator,
     PartRule,
@@ -135,11 +136,24 @@ class TestRuns:
 
     _RUN_KEY = ("state", "run_id", "candidate_id")
 
-    def test_a_per_run_table_carries_its_run_column_at_every_size(self) -> None:
+    def test_a_per_run_table_is_tiered_from_the_tier_floor_and_a_part_a_state_under_it(self) -> None:
+        """Flips if a small per-run table is tiered (a file a state and run: ~1,200 a table on reports' night) or a
+        big one is not (Pace, 2026-11-29)."""
         # the test table's integer key column stands in for a run
         table = [_followed("runs", _SCOPED_KEY)]
-        rules = part_rules(table, runs={"runs": "candidate_id"})
+        runs = {"runs": "candidate_id"}
+        rules = part_rules(table, {"runs": TIER_FLOOR_BYTES}, runs=runs)
         assert rules["runs"] == PartRule("runs", _SCOPED_KEY, scope_column="state", run_column="candidate_id")
+        small = part_rules(table, {"runs": TIER_FLOOR_BYTES - 1}, runs=runs)["runs"]
+        assert small == PartRule("runs", _SCOPED_KEY, scope_column="state")
+        assert part_rules(table, runs=runs)["runs"] == small
+
+    def test_a_tiered_table_stays_tiered_down_to_half_the_floor(self) -> None:
+        table = [_followed("runs", _SCOPED_KEY)]
+        runs = {"runs": "candidate_id"}
+        held = part_rules(table, {"runs": TIER_FLOOR_BYTES}, runs=runs)
+        assert part_rules(table, {"runs": TIER_FLOOR_BYTES // 2}, runs=runs, held=held)["runs"].run_column
+        assert part_rules(table, {"runs": TIER_FLOOR_BYTES // 2 - 1}, runs=runs, held=held)["runs"].run_column is None
 
     def test_a_run_column_needs_a_scope_and_a_key_column(self) -> None:
         with pytest.raises(ValueError, match="cut by its scope"):
