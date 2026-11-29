@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: an L3 rail request's caller-side time, in parts (2026-11-28)
+
+**Added:** ``threetears.core.backends.request_timing``: ``timing_requests()`` opens a ``RequestTimings`` that every L3
+rail request the task sends adds its caller-side parts to: ``encode_s`` (the request built for the wire: a copy's rows
+laid out as Arrow and written as IPC, a statement's parameters, the JSON envelope and proof, on a thread or the loop),
+``encode_wait_s`` (an offloaded build waiting for its thread: the one copy build thread, or the default executor),
+``round_trip_s`` and ``round_trips`` (each attempt sent to answered or failed). Timings nest: a timing inside another
+adds to both. Why: a pod's page writes ran at 0.43 s per 1k rows during a load, six times the database's COPY wire speed,
+and its line said only each request's whole time. Timings only: no request, statement or read added or changed; read
+on their own ``perf_counter`` clock, never the proxy's deadline clock. The broker's parts are inside the round trip (its
+replies carry no timing; the hub logs them for a slow request).
+
 ### core, epoch: the writer keeps a quiet table's full at the epoch log's head (2026-11-28)
 
 **Fixed:** a full's versions are where a copy loading it walks the epoch log from, and a table nothing writes kept the
