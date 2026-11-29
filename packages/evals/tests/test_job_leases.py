@@ -31,8 +31,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import itertools
 import threading
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -62,14 +64,21 @@ from threetears.evals.ops import OpsHost, analyses_list, job_cancel, job_poll, r
 from threetears.evals.ops import LaunchArguments, SweepArguments, sweep_launch
 from threetears.evals.ops.jobs import generation_key
 from threetears.evals.ops import sweeps
-from threetears.evals.run import EvalJobManager, sweep_abandoned_runs
-from threetears.evals.schema import EvalResult, EvalRun, JobLease, StoreConflict
+from threetears.evals.run import EvalJobManager, LaunchGroup, sweep_abandoned_runs
+from threetears.evals.schema import EvalResult, EvalRun, IdSource, JobLease, StoreConflict
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_run
 from packages.evals.tests.fixtures.toyhost.kind import TOY_SCRIPTS, ScriptedExtractionClient
 from packages.evals.tests.fixtures.toyhost.launch import toyhost_launch_host
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template
-from packages.evals.tests.ops_support import TOYHOST_SCOPE, TOYHOST_SUBJECT, generate, ops_fixture, settled
+from packages.evals.tests.ops_support import (
+    TOYHOST_SCOPE,
+    TOYHOST_SUBJECT,
+    generate,
+    launched_runs,
+    ops_fixture,
+    settled,
+)
 from packages.evals.tests.lease_support import (
     LIVE_HOLDER_LEASE_S,
     T0,
@@ -768,6 +777,104 @@ def test_a_store_without_a_clock_is_read_on_this_process_clock_and_a_zoneless_cl
     assert EvalStorage(ClockedStore()).store_time() == T0
     with pytest.raises(StorageError, match="no zone"):
         EvalStorage(ZonelessClockStore()).store_time()
+
+
+def _supplied_ids() -> tuple[IdSource, list[uuid.UUID]]:
+    """An id source a test hands the engine, and every id it has handed out, in order: time-ordered uuid7s it chose."""
+    handed: list[uuid.UUID] = []
+    counted = itertools.count(1)
+
+    def ids() -> uuid.UUID:
+        handed.append(uuid.UUID(f"01900000-0000-7000-8000-{next(counted):012x}"))
+        return handed[-1]
+
+    return ids, handed
+
+
+def test_storage_given_a_clock_reads_it_where_the_store_keeps_none_and_the_store_s_where_it_keeps_one() -> None:
+    later = T0 + timedelta(hours=1)
+    given = EvalStorage(InMemoryDocumentStore(), clock=lambda: later)
+    assert (given.store_time(), given.clock()) == (later, later)
+    assert EvalStorage(ClockedStore(), clock=lambda: later).store_time() == T0, "every process reads the store's clock"
+    with pytest.raises(StorageError, match="this storage's clock answered .* no zone"):
+        EvalStorage(InMemoryDocumentStore(), clock=lambda: datetime(2026, 1, 1)).store_time()
+
+
+def test_storage_given_no_clock_hands_out_this_process_s() -> None:
+    before = datetime.now(UTC)
+    assert before <= EvalStorage(InMemoryDocumentStore()).clock() <= datetime.now(UTC)
+
+
+def test_leases_given_an_id_source_name_their_holder_from_it_and_stamp_on_the_storage_clock() -> None:
+    ids, handed = _supplied_ids()
+    leases = JobLeases(EvalStorage(InMemoryDocumentStore(), clock=lambda: T0), lease_s=30.0, ids=ids)
+    assert leases.holder_id == str(handed[0]) and len(handed) == 1
+    assert leases.grant() == JobLease(holder=str(handed[0]), expires_at=(T0 + timedelta(seconds=30)).isoformat())
+
+
+def test_leases_given_no_id_source_mint_a_fresh_uuid7_holder() -> None:
+    minted = {JobLeases(EvalStorage(InMemoryDocumentStore())).holder_id for _ in range(2)}
+    assert len(minted) == 2 and all(uuid.UUID(holder).version == 7 for holder in minted)
+
+
+def test_a_launch_group_given_ids_mints_its_id_from_them_and_keeps_its_clock_for_its_runs() -> None:
+    ids, handed = _supplied_ids()
+    group = LaunchGroup(candidate_models=[RUN_MODELS[0]], clock=lambda: T0, ids=ids)
+    assert (group.id, group.clock(), handed[1:]) == (str(handed[0]), T0, [])
+    assert LaunchGroup(candidate_models=[RUN_MODELS[0]], group_id="taken-up", ids=ids).id == "taken-up"
+    assert len(handed) == 1, "a group taking up a launch's id mints none"
+
+
+def test_a_launch_group_given_no_ids_mints_a_fresh_uuid7() -> None:
+    assert uuid.UUID(LaunchGroup(candidate_models=[RUN_MODELS[0]]).id).version == 7
+
+
+async def test_a_launch_through_a_host_given_a_clock_and_ids_stores_its_run_with_them() -> None:
+    ids, handed = _supplied_ids()
+
+    def store() -> EvalStorage:
+        storage = EvalStorage(InMemoryDocumentStore(), clock=lambda: T0)
+        storage.save_template(toyhost_template())
+        return storage
+
+    launch, _client = toyhost_launch_host(storage=off_loop(store))
+    launch = dataclasses.replace(launch, ids=ids)
+    host = OpsHost(launch=launch)
+    arguments = LaunchArguments(
+        template_id=toyhost_template().id, subject_id=TOYHOST_SUBJECT.subject_id, models=[RUN_MODELS[0]], k_runs=1
+    )
+
+    (run_id,) = await launched_runs(host, await run_launch(host, arguments, TOYHOST_SCOPE))
+
+    run = off_loop(_run, host, run_id)
+    supplied = {str(minted) for minted in handed}
+    assert {run.id, run.launch_group_id, launch.job_leases.holder_id} <= supplied
+    assert len({run.id, run.launch_group_id, launch.job_leases.holder_id}) == 3
+    assert (run.created_at, run.completed_at) == (T0.isoformat(), T0.isoformat())
+    assert run.lease is not None and run.lease.holder == launch.job_leases.holder_id
+
+
+async def test_a_launch_through_a_host_given_neither_stamps_now_and_mints_fresh_ids() -> None:
+    def store() -> EvalStorage:
+        storage = EvalStorage(InMemoryDocumentStore())
+        storage.save_template(toyhost_template())
+        return storage
+
+    launch, _client = toyhost_launch_host(storage=off_loop(store))
+    host = OpsHost(launch=launch)
+    arguments = LaunchArguments(
+        template_id=toyhost_template().id, subject_id=TOYHOST_SUBJECT.subject_id, models=[RUN_MODELS[0]], k_runs=1
+    )
+    before = datetime.now(UTC)
+
+    (run_id,) = await launched_runs(host, await run_launch(host, arguments, TOYHOST_SCOPE))
+
+    run = off_loop(_run, host, run_id)
+    assert run.completed_at is not None
+    assert before <= datetime.fromisoformat(run.created_at) <= datetime.fromisoformat(run.completed_at)
+    assert datetime.fromisoformat(run.completed_at) <= datetime.now(UTC)
+    assert run.launch_group_id is not None
+    assert {uuid.UUID(minted).version for minted in (run.id, run.launch_group_id)} == {7}
 
 
 def test_a_lease_must_last_some_time() -> None:

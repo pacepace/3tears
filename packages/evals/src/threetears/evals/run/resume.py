@@ -1010,7 +1010,7 @@ async def _check_take_up(host: LaunchHost, resuming: RunResumption) -> tuple[str
         refused now.
     :raises NotFoundError: Its template is gone.
     """
-    group = LaunchGroup(candidate_models=[resuming.run.candidate_model])
+    group = LaunchGroup(candidate_models=[resuming.run.candidate_model], clock=host.clock, ids=host.ids)
     try:
         await (await admit_resumed_run(host, resuming, launch_group=group)).start()
         return tuple(group.notices)
@@ -1208,6 +1208,8 @@ async def resume_launch(
         candidate_models=[resuming.run.candidate_model for resuming in take_up.resumptions],
         arm_schedule=launch.arm_schedule,
         group_id=launch.id,
+        clock=host.clock,
+        ids=host.ids,
     )
 
     async def form() -> tuple[LaunchGroup, None]:
