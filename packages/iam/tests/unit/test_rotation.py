@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -363,6 +365,29 @@ async def test_rotation_chains() -> None:
         )
     assert len(ledger.spent) == 5
     assert current.claims.cnf == _THUMBPRINT
+
+
+async def test_a_supplied_instant_and_source_make_the_rotated_pair_repeatable() -> None:
+    """A rotation's new pair is a function of its inputs: the jtis come from the caller's source."""
+    original = _pair()
+    moment = datetime.now(UTC)
+
+    async def rotate() -> TokenPair:
+        # A hash counter, not a seeded generator: a host's own id source, drawing nothing.
+        counter = itertools.count()
+        return await rotate_refresh_token(
+            original.refresh_token,
+            verifier=_VERIFIER,
+            signer=_SIGNER,
+            ledger=_Ledger(),
+            holder_key=_THUMBPRINT,
+            now=moment,
+            entropy=lambda count: hashlib.shake_256(next(counter).to_bytes(8)).digest(count),
+        )
+
+    first, second = await rotate(), await rotate()
+    assert first == second
+    assert first.claims.jti != original.claims.jti
 
 
 # -- the holder key is resolved lazily, at step 5 and not before ---------------------------
