@@ -77,6 +77,8 @@ from threetears.core.backends.broker_generation import (
     record_reply_generations,
 )
 from threetears.core.backends.read_bounds import read_setting_fields
+from threetears.core.backends import request_timing
+from threetears.core.backends.request_timing import built_here, note_round_trip, timed_build
 from threetears.core.ddl.row_epoch import lane_record
 from threetears.core.backends.protocol import (
     L3AnswerCutError,
@@ -179,7 +181,8 @@ _COPY_BUILDS.submit(int).result()
 
 
 async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
-    """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it).
+    """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it), timed as
+    an encode: its wait for the thread and its run (:mod:`~threetears.core.backends.request_timing`).
 
     :param build: the build
     :ptype build: Callable[..., Any]
@@ -189,7 +192,10 @@ async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
     :rtype: Any
     """
     context = contextvars.copy_context()
-    return await asyncio.get_running_loop().run_in_executor(_COPY_BUILDS, functools.partial(context.run, build, *args))
+    loop = asyncio.get_running_loop()
+    return await timed_build(
+        lambda timed: loop.run_in_executor(_COPY_BUILDS, functools.partial(context.run, timed)), build, *args
+    )
 
 
 #: the most bytes one ``l3.tx.copy`` request carries, whatever cap the hub announces: well under the
@@ -2062,11 +2068,16 @@ class NatsProxyL3Backend:
                 payload_bytes = await self._encoded(
                     subject, payload, offload=offload_encode, within=nats_timeout, rows_ipc=rows_ipc
                 )
-                reply: bytes = await self._nc.request_raw(
-                    subject=Subject.raw(subject),
-                    payload=payload_bytes,
-                    timeout=timedelta(seconds=nats_timeout),
-                )
+                sent = request_timing.clock()
+                try:
+                    reply: bytes = await self._nc.request_raw(
+                        subject=Subject.raw(subject),
+                        payload=payload_bytes,
+                        timeout=timedelta(seconds=nats_timeout),
+                    )
+                finally:
+                    # sent to answered or failed, for the caller's timing (request_timing); nothing else reads it
+                    note_round_trip(request_timing.clock() - sent)
             except RequestError as exc:
                 if attempt >= _UNANSWERED_ATTEMPTS or not _may_send_again(exc, idempotent=idempotent):
                     raise DataLayerUnavailableError(f"NATS request failed: subject={subject}: {exc}") from exc
@@ -2114,11 +2125,11 @@ class NatsProxyL3Backend:
         """
         encode = functools.partial(self._encoded_now, subject, payload, rows_ipc)
         if not offload:
-            return encode()
+            return built_here(encode)
         try:
             async with asyncio.timeout(within):
                 # a copy is encoded on the thread its rows were laid out on (started at import)
-                return await (_on_copy_thread(encode) if offload == "copy" else asyncio.to_thread(encode))
+                return await (_on_copy_thread(encode) if offload == "copy" else timed_build(asyncio.to_thread, encode))
         except TimeoutError as exc:
             raise RequestTimeoutError(
                 f"request not sent: encoding it on a thread took past {within:.1f}s: subject={subject}"
@@ -2586,9 +2597,9 @@ class _ProxyConnection:
         offload = _offloaded(params)
         self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params, asyncio.get_running_loop())
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
             if offload
-            else self._tx_payload(query, params)
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("execute", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload, offload_encode=offload)
@@ -2682,9 +2693,9 @@ class _ProxyConnection:
         offload = _offloaded(params)
         self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params, asyncio.get_running_loop())
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
             if offload
-            else self._tx_payload(query, params)
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("fetchrow", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload, offload_encode=offload)
@@ -2777,9 +2788,9 @@ class _ProxyConnection:
         offload = _offloaded(params)
         self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params, asyncio.get_running_loop())
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
             if offload
-            else self._tx_payload(query, params)
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("fetch", namespace=self._backend.ns).path
         self._note_request(subject, payload)
