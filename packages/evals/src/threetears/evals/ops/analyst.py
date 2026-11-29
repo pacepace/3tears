@@ -53,7 +53,7 @@ from threetears.evals.kernel.report_snapshot import (
     EvalReportSnapshot,
     SnapshotSource,
 )
-from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.kernel.storage import EvalStorage, UnreadableRecordError
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.logs import get_logger
@@ -187,8 +187,9 @@ def _frozen(
 def _sound(storage: EvalStorage, snapshot_id: str, scope_id: str) -> tuple[EvalReportSnapshot | None, str | None]:
     """The snapshot stored under an id, when it is sound, and why it is not when one is stored and is not. Blocking.
 
-    A stored snapshot is sound when it reads under this build's model and its report input digests to the digest
-    recorded beside it and reads as this build's report input: exactly what every analyst tool's read checks.
+    A stored snapshot is sound when its parts join (one stored in parts), it reads under this build's model, and its
+    report input digests to the digest recorded beside it and reads as this build's report input: exactly what every
+    analyst tool's read checks.
 
     :return: ``(snapshot, None)`` for a sound one, ``(None, None)`` for none stored, ``(None, why)`` for one stored
         that a read would refuse.
@@ -197,6 +198,8 @@ def _sound(storage: EvalStorage, snapshot_id: str, scope_id: str) -> tuple[EvalR
         stored = storage.load_report_snapshot(snapshot_id, scope_id)
     except ValidationError as unread:
         return None, f"it does not read under this build's snapshot model ({unread.error_count()} fault(s))"
+    except UnreadableRecordError as unjoined:
+        return None, unjoined.message
     if stored is None:
         return None, None
     try:

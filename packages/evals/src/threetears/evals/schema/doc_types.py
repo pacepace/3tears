@@ -1,6 +1,6 @@
 """What each stored document type is: where it comes from, whether it is kept, and what it suppresses.
 
-The engine stores twenty-nine document types through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
+The engine stores every document type it keeps through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
 and three questions about each one decide how it may be kept: **where it comes from** (an input a run reads as given,
 a record of what happened, or a document computed from other stored documents), **whether a later release reads it**
 (kept, until a core baseline reset deletes it; durable, read forever and upgraded across durable versions; or
@@ -132,9 +132,13 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "eval_analyst_gap": DocTypeFacts(origin="record", lifecycle="durable"),
         # Computed from the documents above.
         "eval_analysis": DocTypeFacts(origin="derived", lifecycle="regenerable"),
+        # An analysis larger than one stored row holds, in parts beside its head (kernel/stored_parts.py).
+        "eval_analysis_part": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_insight": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_report_plan": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_report_snapshot": DocTypeFacts(origin="derived", lifecycle="regenerable"),
+        # A snapshot larger than one stored row holds, in parts beside its head, as an analysis's are.
+        "eval_report_snapshot_part": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         # Written from a snapshot by the analyst loop; writing the report again makes another.
         "eval_report_doc": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         # One session of the loop that wrote a report document, stored beside it and swept with it.
