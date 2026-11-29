@@ -504,7 +504,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: spend mode and its own metered-call ceiling: run_launch's and launch_estimate's spend_mode and max_metered_calls, and
 #: the RunLine run_archive and run_label return gained spend_mode. Diffed against the text served before: nothing else
 #: moved (the description, the topics and the primer are as they were).
-_EVALS_BYTES = "0979d226b40b3a5171e8c464616df674172d8ed40ff3090b1aa7eee7ad623e2c"
+#: The evals tool moved again when runs_list gained spend_mode_filter: its parameter in the input schema and on its
+#: help page, its detail naming it, and RunListing's spend_mode in what it returns. Diffed against the text served
+#: before: nothing else moved.
+_EVALS_BYTES = "ab9d430279bd90aa97ad078b0cc93454a353a6d41042e0e0ee3ab09217ff16eb"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

@@ -506,7 +506,7 @@ def runs_list(
     if spend_mode is not None and spend_mode not in (*SPEND_MODES, "not_stated"):
         raise ValidationFailedError(
             f"spend_mode {spend_mode!r} is no spend mode",
-            remedy=f"name one of {', '.join(SPEND_MODES)}, or not_stated for runs stored before a mode was recorded",
+            remedy=f"name one of {', '.join(SPEND_MODES)}, or 'not_stated' for runs stored before a mode was recorded",
         )
     filters = {"status": resolved, "include_archived": include_archived, "label": label, "spend_mode": spend_mode}
     page = list_runs_page(
