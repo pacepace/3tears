@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 92 names a host implements or hands the engine
+## The host's contract: 94 names a host implements or hands the engine
 
 ### Ports a host implements (19)
 
@@ -59,10 +59,12 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (73)
+### What a host builds and hands the engine (75)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
+- `schema.Clock`: What returns the current instant, timezone-aware (UTC).
 - `schema.EvalBaseModel`: Base model for the eval engine's own Pydantic models.
+- `schema.IdSource`: What returns a fresh, time-ordered id.
 - `schema.ModelListing`: What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - `schema.ProviderFailure`: What eval is allowed to know about a completion call that raised.
 - `schema.RunDisclosure`: What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
@@ -807,12 +809,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 98 | a host implements it or hands it to the engine |
+| `bound` | 100 | a host implements it or hands it to the engine |
 | `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 97 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 265 | a value someone is handed and reads |
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 506 | |
+| all | 508 | |
 
 Of these, 22 await demotion and 4 need a shipped example
 (issue #1199), each listed in its register's section above.

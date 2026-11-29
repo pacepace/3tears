@@ -746,6 +746,10 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.schema.StoreClock",
         "threetears.evals.schema.AsyncStoreClock",
         "threetears.evals.schema.StoreConflict",
+        # A caller's clock and id source: what the host-contract constructors (EvalStorage, JobLeases,
+        # SqliteDocumentStore, LaunchHost) take, so a host's own tests stamp and mint from values they chose.
+        "threetears.evals.schema.Clock",
+        "threetears.evals.schema.IdSource",
         # The job lease's numbers, on a root that loads no kernel: a host sizing a database pool per process adds the
         # lease pool's width, and keeps a connection's checkout wait under the renewal interval (the lease times its
         # renewal fraction), so a renewal never waits on a connection behind cell work.

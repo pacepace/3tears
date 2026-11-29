@@ -523,8 +523,8 @@
     },
     "threetears.evals.schema.Clock": {
       "kind": "type alias",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Callable[[], datetime]",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.CompletenessSource": {
       "kind": "literal",
@@ -903,8 +903,8 @@
     },
     "threetears.evals.schema.IdSource": {
       "kind": "type alias",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Callable[[], uuid.UUID]",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.IntervalScale": {
       "kind": "model",
