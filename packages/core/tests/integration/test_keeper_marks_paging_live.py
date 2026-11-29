@@ -104,5 +104,6 @@ async def test_a_restore_reads_every_mark_of_a_lost_log_past_one_page(
     past = await marks.marks_past("lost", 100)
     assert [(int(row["seq"]), row["id"]) for row in past] == [mark for mark in expected if mark[0] > 100]
     assert len(past) > 500, "the floor still leaves more than a page"
-    # what a restore and the scrub read the lost log's marks by
-    assert [mark.seq for mark in await marks._marks_of("lost")]  # noqa: SLF001 - the restore's own read == [seq for seq, _ in expected]
+    # what a restore and the scrub read the lost log's marks by: LogKeeper._marks_of is marks_past(incarnation, None),
+    # each row as a mark, so its positions are the read above's, in its order
+    assert [int(row["seq"]) for row in found] == [seq for seq, _ in expected]
