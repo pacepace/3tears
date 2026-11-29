@@ -248,7 +248,8 @@ _NO_REPLY: Final = object()
 #: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a change that
 #: left no delta file to apply (:meth:`SchemaBackedCollection._drop_and_advance`): key prefixes dropped here, which
 #: every replica's copy then reads back from L3, counted with the prefixes; and the table dropped whole, every later
-#: read of it asking L3, counted once a drop
+#: read of it asking L3, counted once a drop -- but never a reset's drop: a reset is the job itself, not a slower way
+#: to do one (Pace, 2026-11-29), and ``collection_whole_table_drops_total{why="reset"}`` still counts it
 SLOW_PARTITIONS_DROPPED: Final = "schema_backed.partitions_dropped"
 SLOW_TABLE_DROPPED: Final = "schema_backed.table_dropped"
 
@@ -4962,8 +4963,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 await registry.drop_partitions(self.table_name, reach.prefixes, reason=reason)
             else:
                 why = "reset" if reach is not None and reach.reason == RESET_REASON else "local"
-                # counted by why on collection_whole_table_drops_total too; every read of the table then asks L3
-                slow_path(SLOW_TABLE_DROPPED, 1, f"a whole-table change ({reason}, {why}): the table dropped")
+                # counted by why on collection_whole_table_drops_total; a reset's drop is the reset itself, so only
+                # another drop is a slow path
+                if why != "reset":
+                    slow_path(SLOW_TABLE_DROPPED, 1, f"a whole-table change ({reason}, {why}): the table dropped")
                 registry.drop_table(self.table_name, reason=reason, why=why)
         if registry is None or registry.get_collection(self.table_name) is not self:
             # an instance the registry does not hold hears no epoch it applies, so it drops its own L1 here, after the
