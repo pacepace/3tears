@@ -1643,6 +1643,7 @@ async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_
     assert stamp.epoch("state:IL") == il_epoch
     assert stamp.epoch("state:VA") == copy_va_epoch
     assert "state:VA" in stamp.held
+    assert follower.status().detail != "current" and "current to every scope but" in follower.status().detail
     if how == "takes":
         assert follower.status().pending == {_TABLE: 1}
         assert backend.staged_stages() == []

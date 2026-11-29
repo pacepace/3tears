@@ -46,6 +46,7 @@ from threetears.core.collections.epoch_change import (
     EpochQuiet,
     EpochWalk,
     quiet_pass_interval,
+    read_changes,
 )
 from threetears.core.collections.generation import GenerationVerdict, split_generation_token
 from threetears.core.collections.registry import CollectionRegistry
@@ -329,6 +330,10 @@ class _QuietSnapshot:
     async def change(self, table_name: str, token: str) -> EpochChange | None:
         """the record of one epoch, through the reader."""
         return await self._reader.change(table_name, token)
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        """the records of some epochs, read together through the reader when it can."""
+        return await read_changes(self._reader, table_name, tokens)
 
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """the table's epochs after a mark, through the reader."""
