@@ -135,7 +135,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 80
+## Functions a host's code calls: 81
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -207,10 +207,11 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.sweep_abandoned_runs`: Write lost every run left not ended by a process that has gone, in the scopes the host names.
 - `run.update_template`: Apply a partial update to a template and persist it.
 
-### `analysis` (16)
+### `analysis` (17)
 
 - `analysis.campaign_report`: The campaign's page — THE answer to "what is this campaign's report", for every caller and every campaign.
 - `analysis.create_campaign`: Create and persist a campaign: one question, its arms, its aspects and its floors.
+- `analysis.declarable_axes`: The axes a campaign may declare on this host, read off the registry the gate decides with.
 - `analysis.dollars_text`: Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
 - `analysis.format_number`: Spell a number for a reader, the same way on every analysis surface.
 - `analysis.frontier`: Rank each subject's variants on quality x cost x latency, cheapest above bar.
@@ -418,7 +419,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 263 values a reader is handed
+## Shapes: 265 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -485,7 +486,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.JudgeCaseAuthor`: What authoring one judge case by hand names: the judge template, the output, its criterion and its verdict.
 - `ops.JudgeProfilesRecord`: What recording judge profiles names: the judge campaign's runs whose trials make up the measurement.
 
-### Campaigns and comparisons (26)
+### Campaigns and comparisons (27)
 
 - `schema.ControlEndState`: An end state a template's author states, to prove its goal checks can tell outcomes apart.
 - `schema.GoalCheckControl`: One goal check's intent, and the end state that proves it discriminates.
@@ -509,6 +510,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `run.ArmQuote`: One arm of a launch, as the engine asks the host's pricer to price it — stored-case arms and generating ones alike.
 - `analysis.CampaignReadings`: Everything code reads off a campaign, by its kind: for a change, one row per aspect × candidate and one status per floor × candidate; for a choice, one reading per pair of arms per aspect; for a measurement, each arm's measures; for every kind, each arm against each absolute bar.
 - `analysis.CampaignReport`: A campaign's page: the decision first, then what code read across its aspects, the findings and next steps, how the campaign was set up, then one fold per aspect.
+- `analysis.OpenAxisFamily`: An open family of axes: a container whose members are declarable, though not enumerable.
 - `ops.CampaignDefinition`: What creating a campaign names: what it is called, its subject and behavior, its question, arms, aspects and floors, and the campaigns whose aspects it adopts.
 - `ops.CampaignExport`: One campaign's closure: its documents, the host's profile declaration and the manifest.
 - `ops.CampaignLine`: One campaign, as a listing shows it.
@@ -657,11 +659,12 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (3)
+### Other (4)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
+- `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
 
 ### Constants (62)
 
@@ -806,10 +809,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 98 | a host implements it or hands it to the engine |
 | `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 96 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 263 | a value someone is handed and reads |
+| `invoked` | 97 | a function a host's own code calls, to make the engine act or do one step its way |
+| `received` | 265 | a value someone is handed and reads |
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 503 | |
+| all | 506 | |
 
 Of these, 22 await demotion and 4 need a shipped example
 (issue #1199), each listed in its register's section above.

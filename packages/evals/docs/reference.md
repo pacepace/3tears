@@ -571,6 +571,8 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
   <br>`campaign_report(host: EvalHost, campaign_id: str, scope_id: str, *, trials: TrialDetail = 'table', lead: Sequence[ReportBlock] | None = None) -> CampaignReport`
 - **`create_campaign`** · function · Create and persist a campaign: one question, its arms, its aspects and its floors.
   <br>`create_campaign(storage: CampaignStore, definition: dict[str, Any], *, scope_id: str, created_by: str, profile: HostProfile, exploratory: bool = False, aspects_from: Sequence[str | Mapping[str, Any]] = (), declared_at: str | None = None) -> EvalCampaign`
+- **`declarable_axes`** · function · The axes a campaign may declare on this host, read off the registry the gate decides with.
+  <br>`declarable_axes(profile: HostProfile) -> DeclarableAxes`
 - **`dollars_text`** · function · Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
   <br>`dollars_text(amount: float | None) -> str`
 - **`format_number`** · *host contract* · function · Spell a number for a reader, the same way on every analysis surface.
@@ -610,8 +612,10 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 - **`CampaignReadings`** · model · Everything code reads off a campaign, by its kind: for a change, one row per aspect × candidate and one status per floor × candidate; for a choice, one reading per pair of arms per aspect; for a measurement, each arm's measures; for every kind, each arm against each absolute bar.
 - **`CampaignReport`** · model · A campaign's page: the decision first, then what code read across its aspects, the findings and next steps, how the campaign was set up, then one fold per aspect.
 - **`ChartBlock`** · *host contract* · model · One of the charts a report draws, with every value it draws, so it prints as a table too.
+- **`DeclarableAxes`** · model · What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
 - **`EvalSummary`** · *host contract* · model · One run, summarised.
 - **`GateResult`** · dataclass · What a gate read and what it came to.
+- **`OpenAxisFamily`** · model · An open family of axes: a container whose members are declarable, though not enumerable.
 - **`Report`** · *host contract* · model · A campaign's report: one page, the bundle it was computed from, and the typed verdicts it states.
 - **`RequestSettingsReading`** · *host contract* · model · What one role asked for and what its calls were actually sent with, across the results read.
 - **`SentSettingsShare`** · *host contract* · model · One value a role's calls were sent with, and how many of the role's units carried it.

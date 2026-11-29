@@ -4978,13 +4978,13 @@
     },
     "threetears.evals.analysis.declarable_axes": {
       "kind": "function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "declarable_axes(profile: HostProfile) -> DeclarableAxes",
+      "tier": "stable"
     },
     "threetears.evals.analysis.DeclarableAxes": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "DeclarableAxes(host_id: str, levers: list[str], open_families: list[OpenAxisFamily], remedy: str)",
+      "tier": "stable"
     },
     "threetears.evals.analysis.DECLARED_NAME_CHARS": {
       "kind": "constant (int)",
@@ -5708,8 +5708,8 @@
     },
     "threetears.evals.analysis.OpenAxisFamily": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "OpenAxisFamily(name: str, recognises_members: bool, why_open: str)",
+      "tier": "stable"
     },
     "threetears.evals.analysis.orphaned_runs": {
       "kind": "function",

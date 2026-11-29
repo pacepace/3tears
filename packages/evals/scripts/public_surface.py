@@ -956,6 +956,11 @@ STABLE: frozenset[str] = frozenset(
         # Rung 2: judges and calibration. Repeating, re-judging and rating a judge's results, and the agreement, drift,
         # evidence-tier and profile readings over them, as `docs/judges-and-calibration.md` runs them.
         "threetears.evals.analysis.inter_judge_agreement",
+        # The axes a host's campaign may declare, read off its profile by the same registry the authoring gate
+        # decides from: a host's campaign form offers them rather than a free-text id.
+        "threetears.evals.analysis.declarable_axes",
+        "threetears.evals.analysis.DeclarableAxes",
+        "threetears.evals.analysis.OpenAxisFamily",
         "threetears.evals.analysis.judge_agreement",
         "threetears.evals.analysis.judge_drift",
         "threetears.evals.analysis.judge_evidence_tiers",
