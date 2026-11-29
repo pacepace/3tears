@@ -47,7 +47,6 @@ import json
 import os
 import sqlite3
 import threading
-import uuid
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -55,6 +54,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from threetears.evals.schema.stamps import IdSource, fresh_id
 from threetears.evals.schema.store_port import (
     GroupMeasure,
     StoreConflict,
@@ -344,12 +344,15 @@ class SqliteDocumentStore:
 
     :param path: The database file, created with its table when absent. ``":memory:"`` keeps it in this
         process's memory, which is the in-memory store with SQLite's semantics.
+    :param ids: Where every etag a write stamps is minted from (its hex); ``None`` mints each with
+        :func:`~threetears.evals.schema.stamps.fresh_id`.
     :raises ValueError: The file was written by a layout this store does not read.
     """
 
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(self, path: str | os.PathLike[str], *, ids: IdSource | None = None) -> None:
         """Open (or create) the file and its table."""
         self.path = os.fspath(path)
+        self._ids: IdSource = fresh_id if ids is None else ids
         # Resolved once, so a narrowed read opens this file even after the process changes directory.
         self._reader_uri = f"{Path(os.path.abspath(self.path)).as_uri()}?mode=ro"
         self._lock = threading.RLock()
@@ -726,7 +729,7 @@ class SqliteDocumentStore:
             raise ValueError("a write is conditional on an etag or on absence, never both")
         scope_id, doc_id = document["scope_id"], document["id"]
         body = json.dumps(document)
-        etag = uuid.uuid7().hex
+        etag = self._ids().hex
         with self._lock:
             if create_only:
                 try:
@@ -781,7 +784,7 @@ class SqliteDocumentStore:
                 document.update(fields)
                 self._db.execute(
                     "UPDATE documents SET etag = ?, body = ? WHERE scope_id = ? AND id = ?",
-                    (uuid.uuid7().hex, json.dumps(document), scope_id, doc_id),
+                    (self._ids().hex, json.dumps(document), scope_id, doc_id),
                 )
                 self._db.execute("COMMIT")
             except BaseException:

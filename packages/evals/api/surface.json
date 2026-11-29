@@ -264,7 +264,7 @@
     "threetears.evals.schema.CallLedger": {
       "kind": "model",
       "signature": "CallLedger(calls: list[RecordedCall] = list(), refused: list[RefusedCall] | None = None)",
-      "tier": "stable"
+      "tier": "host-contract"
     },
     "threetears.evals.schema.CancelRequestedAtField": {
       "kind": "type alias",
@@ -519,6 +519,11 @@
     "threetears.evals.schema.ClientRequestSettings": {
       "kind": "model",
       "signature": "ClientRequestSettings(max_tokens: int, reasoning_max_tokens: int | None = None, reasoning_effort: StoredReasoningEffort | None = None, strict_output: bool = False, unsent_reasoning_max_tokens: int | None = None)",
+      "tier": "host-contract"
+    },
+    "threetears.evals.schema.Clock": {
+      "kind": "type alias",
+      "signature": "Callable[[], datetime]",
       "tier": "host-contract"
     },
     "threetears.evals.schema.CompletenessSource": {
@@ -896,9 +901,19 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.schema.IdSource": {
+      "kind": "type alias",
+      "signature": "Callable[[], uuid.UUID]",
+      "tier": "host-contract"
+    },
     "threetears.evals.schema.IntervalScale": {
       "kind": "model",
       "signature": "IntervalScale(kind: Literal['interval'] = 'interval', value: float, unit: str | None = None)",
+      "tier": "host-contract"
+    },
+    "threetears.evals.schema.is_pass": {
+      "kind": "function",
+      "signature": "is_pass(call: RecordedCall) -> bool",
       "tier": "host-contract"
     },
     "threetears.evals.schema.JOB_FAULTS_MAX": {
@@ -2223,7 +2238,7 @@
     },
     "threetears.evals.kernel.EvalStorage": {
       "kind": "class",
-      "signature": "EvalStorage(store: DocumentStore, *, host_doc_types: Sequence[str] = ())",
+      "signature": "EvalStorage(store: DocumentStore, *, host_doc_types: Sequence[str] = (), clock: Clock | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.EvalSweep": {
@@ -2408,7 +2423,7 @@
     },
     "threetears.evals.kernel.JobLeases": {
       "kind": "class",
-      "signature": "JobLeases(store: LeaseStore, *, lease_s: float = 60.0) -> None",
+      "signature": "JobLeases(store: LeaseStore, *, lease_s: float = 60.0, ids: IdSource | None = None) -> None",
       "tier": "stable"
     },
     "threetears.evals.kernel.JobRecordStore": {
@@ -2418,7 +2433,7 @@
     },
     "threetears.evals.kernel.JobStore": {
       "kind": "protocol",
-      "signature": "JobStore{load_eval_run_with_etag(self, run_id: str, scope_id: str, /) -> tuple[EvalRun | None, str | None]; save_eval_run(self, run: EvalRun, /, *, if_match: str | None = None) -> None}",
+      "signature": "JobStore{clock: Clock; load_eval_run_with_etag(self, run_id: str, scope_id: str, /) -> tuple[EvalRun | None, str | None]; save_eval_run(self, run: EvalRun, /, *, if_match: str | None = None) -> None}",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.JobTimeoutFactory": {
@@ -2938,7 +2953,7 @@
     },
     "threetears.evals.kernel.RunStore": {
       "kind": "protocol",
-      "signature": "RunStore{delete_eval_run(self, run_id: str, scope_id: str, /) -> bool; load_eval_run(self, run_id: str, scope_id: str, /) -> EvalRun | None; load_eval_run_stamps(self, run_ids: Sequence[str], scope_id: str, /) -> list[EvalRunStamp]; load_eval_run_with_etag(self, run_id: str, scope_id: str, /) -> tuple[EvalRun | None, str | None]; load_eval_runs(self, run_ids: Sequence[str], scope_id: str, /, *, elide_payload: frozenset[str] = frozenset()) -> list[EvalRun]; query_eval_runs(self, scope_id: str, status: EvalRunStatus | None = None, *, elide_payload: frozenset[str] = frozenset()) -> list[EvalRun]; query_non_terminal_eval_runs(self, scope_id: str, /) -> NonTerminalRunScan; save_eval_run(self, run: EvalRun, /, *, if_match: str | None = None) -> None; set_eval_run_archived(self, run_id: str, scope_id: str, /, *, archived: bool) -> bool}",
+      "signature": "RunStore{clock: Clock; delete_eval_run(self, run_id: str, scope_id: str, /) -> bool; load_eval_run(self, run_id: str, scope_id: str, /) -> EvalRun | None; load_eval_run_stamps(self, run_ids: Sequence[str], scope_id: str, /) -> list[EvalRunStamp]; load_eval_run_with_etag(self, run_id: str, scope_id: str, /) -> tuple[EvalRun | None, str | None]; load_eval_runs(self, run_ids: Sequence[str], scope_id: str, /, *, elide_payload: frozenset[str] = frozenset()) -> list[EvalRun]; query_eval_runs(self, scope_id: str, status: EvalRunStatus | None = None, *, elide_payload: frozenset[str] = frozenset()) -> list[EvalRun]; query_non_terminal_eval_runs(self, scope_id: str, /) -> NonTerminalRunScan; save_eval_run(self, run: EvalRun, /, *, if_match: str | None = None) -> None; set_eval_run_archived(self, run_id: str, scope_id: str, /, *, archived: bool) -> bool}",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.ScoreReading": {
@@ -4143,7 +4158,7 @@
     },
     "threetears.evals.run.LaunchHost": {
       "kind": "dataclass",
-      "signature": "LaunchHost(eval_host: EvalHost, settings: Callable[[], LaunchSettings], job_timeout_factory: JobTimeoutFactory, world_placements: Callable[[EvalRun], dict[str, WorldPlacement]] | None = None, launch_pricer: LaunchPricer | None = None, max_concurrent_jobs: int = 2, cell_executor: CellExecutor | None = None, on_job_progress: Callable[[str, dict[str, Any]], None] | None = None, on_run_end: RunEndHook | None = None, run_disclosure: Callable[[], RunDisclosure] | None = None, job_lease_s: float = 60.0, job_leases: JobLeases (derived), job_manager: EvalJobManager (derived))",
+      "signature": "LaunchHost(eval_host: EvalHost, settings: Callable[[], LaunchSettings], job_timeout_factory: JobTimeoutFactory, world_placements: Callable[[EvalRun], dict[str, WorldPlacement]] | None = None, launch_pricer: LaunchPricer | None = None, max_concurrent_jobs: int = 2, cell_executor: CellExecutor | None = None, on_job_progress: Callable[[str, dict[str, Any]], None] | None = None, on_run_end: RunEndHook | None = None, run_disclosure: Callable[[], RunDisclosure] | None = None, job_lease_s: float = 60.0, ids: IdSource = …, job_leases: JobLeases (derived), job_manager: EvalJobManager (derived))",
       "tier": "host-contract"
     },
     "threetears.evals.run.LaunchPricer": {
@@ -4320,6 +4335,11 @@
       "kind": "function",
       "signature": "require_candidate_model(request: LaunchRequest, default: str | None) -> str",
       "tier": "stable"
+    },
+    "threetears.evals.run.require_delete_confirmation": {
+      "kind": "function",
+      "signature": "require_delete_confirmation(kind: str, object_id: str, confirm: str | None, *, cascade: str | None = None, alternative: str = 'archive it instead to exclude it from cohorts without destroying it') -> None",
+      "tier": "host-contract"
     },
     "threetears.evals.run.reset_definitions": {
       "kind": "function",
@@ -4958,13 +4978,13 @@
     },
     "threetears.evals.analysis.declarable_axes": {
       "kind": "function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "declarable_axes(profile: HostProfile) -> DeclarableAxes",
+      "tier": "host-contract"
     },
     "threetears.evals.analysis.DeclarableAxes": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "DeclarableAxes(host_id: str, levers: list[str], open_families: list[OpenAxisFamily], remedy: str)",
+      "tier": "stable"
     },
     "threetears.evals.analysis.DECLARED_NAME_CHARS": {
       "kind": "constant (int)",
@@ -5688,8 +5708,8 @@
     },
     "threetears.evals.analysis.OpenAxisFamily": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "OpenAxisFamily(name: str, recognises_members: bool, why_open: str)",
+      "tier": "stable"
     },
     "threetears.evals.analysis.orphaned_runs": {
       "kind": "function",
@@ -6383,7 +6403,7 @@
     },
     "threetears.evals.storage.SqliteDocumentStore": {
       "kind": "class",
-      "signature": "SqliteDocumentStore(path: str | os.PathLike[str]) -> None",
+      "signature": "SqliteDocumentStore(path: str | os.PathLike[str], *, ids: IdSource | None = None) -> None",
       "tier": "host-contract"
     },
     "threetears.evals.testing.BuildConformanceHost": {

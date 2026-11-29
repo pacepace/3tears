@@ -87,6 +87,7 @@ from threetears.evals.schema.call_ledger import (
     CallLedger,
     RecordedCall,
     RefusedCall,
+    is_pass,
 )
 from threetears.evals.schema.doc_types import DOC_TYPE_FACTS, DocLifecycle, DocOrigin, DocTypeFacts
 from threetears.evals.schema.completion import (
@@ -296,6 +297,7 @@ from threetears.evals.schema.job_lease import (
     LeasedRecord,
     LostField,
 )
+from threetears.evals.schema.stamps import Clock, IdSource
 from threetears.evals.schema.claims import Segment
 from threetears.evals.schema.reference import ReferenceEntity, ReferenceFact, ReferenceKey, fold_name
 from threetears.evals.schema.refusal import REFUSAL_KINDS, JobRefusal, KnownRefusalKind, RefusalField, RefusalKind
@@ -401,6 +403,8 @@ __all__ = [
     "USAGE_ROLES",
     "OUT_OF_RUN_PURPOSES",
     "StoreClock",
+    "Clock",
+    "IdSource",
     "ResultReadings",
     "AsyncResultReadings",
     "GroupMeasure",
@@ -622,6 +626,7 @@ __all__ = [
     "ProviderFailureDescriber",
     "RecordedCall",
     "RefusedCall",
+    "is_pass",
     "RequestCeiling",
     "RoleUsage",
     "RubricAxis",

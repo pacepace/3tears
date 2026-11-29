@@ -1003,7 +1003,7 @@ class _SweepRun:
         group = LaunchGroup(
             candidate_models=list(dict.fromkeys(arm.model for arm in sweep.arms)),
             arm_schedule="interleaved",
-            group_id=sweep.launch_group_id,
+            group_id=sweep.launch_group_id if sweep.launch_group_id is not None else str(self.host.launch.ids()),
         )
         sweep.launch_group_id = group.id
         going = [record for record in sweep.arms if not isinstance(taking_up.of(record.label), _ArmEnded)]

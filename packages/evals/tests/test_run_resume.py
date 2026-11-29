@@ -28,19 +28,23 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import logging
+import threading
 import uuid
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
+import threetears.evals.run.resume as resume_module
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.kernel import ConflictError, EvalStorage, ValidationFailedError
 from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink
 from threetears.evals.kernel.errors import StorageError
 from threetears.evals.kernel.host import HostProfile
 from threetears.evals.kernel.identity import IDENTITY_VERSION, compute_context_key
+from threetears.evals.kernel.job_leases import RUN_JOB
 from threetears.evals.kernel.scoring import compute_pass_hat_k
 from threetears.evals.kernel.usage_capture import maybe_billed_usd
 from threetears.evals.ops import OpsHost, job_poll, run_job_id
@@ -86,6 +90,7 @@ from packages.evals.tests.job_support import InMemoryRunStore
 from packages.evals.tests.lease_support import (
     T0,
     ClockedStore,
+    HandClock,
     held_extraction,
     launched_arm,
     launched_run,
@@ -160,7 +165,9 @@ def _measured_otherwise(stored: EvalRun, fresh: EvalRun, template: EvalTemplate,
     return None
 
 
-async def _interrupted(monkeypatch: pytest.MonkeyPatch, how: str) -> tuple[OpsHost, str, EvalRun, ClockedStore]:
+async def _interrupted(
+    monkeypatch: pytest.MonkeyPatch, how: str, *, clock: HandClock | None = None
+) -> tuple[OpsHost, str, EvalRun, ClockedStore]:
     """A run of nine cells, three stored and the rest in flight or not started, whose holding then ended ``how``.
 
     ``lost``: the holder stops renewing, as a killed process does; the store's clock passes the lease, another process
@@ -168,11 +175,12 @@ async def _interrupted(monkeypatch: pytest.MonkeyPatch, how: str) -> tuple[OpsHo
     cancels it twice (the first lets the cells in flight finish, the second cuts them), and the cells the second cancel
     cuts short are recorded ``cancelled``.
 
+    :param clock: The holder's clock (``EvalStorage(clock=)``); ``None`` is this process's.
     :return: The holder, the run's id, the run as launched, and the store.
     """
     gate = held_extraction(monkeypatch, passing=DONE_BEFORE)
     store = ClockedStore()
-    holder = off_loop(ops_fixture, store=store).host
+    holder = off_loop(ops_fixture, store=store, clock=clock).host
     launch_id, run_id = await launched_arm(holder, K)
     await until(lambda: len(_rows(holder, run_id)) == DONE_BEFORE and gate.held >= 1)
     launched = off_loop(_run, holder, run_id)
@@ -290,6 +298,22 @@ async def test_an_operator_cancelled_run_is_taken_up_again_by_the_process_that_h
         (_holder_id(holder), 0),
         (_holder_id(holder), 1),
     ]
+
+
+async def test_a_run_taken_up_again_is_stamped_on_the_clock_its_host_was_handed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = HandClock(T0)
+    holder, run_id, launched, _ = await _interrupted(monkeypatch, "cancelled", clock=clock)
+    clock.at = later = T0 + timedelta(hours=1)
+
+    await resumed_run(holder.launch, run_id, TOYHOST_SCOPE)
+    assert (await settled(holder, run_job_id(run_id))).state == "completed"
+
+    run = off_loop(_run, holder, run_id)
+    first, second = run.lifetimes
+    assert (launched.created_at, first.started_at, first.ended_at) == (T0.isoformat(),) * 3
+    assert (second.started_at, second.ended_at, run.completed_at) == (later.isoformat(),) * 3
 
 
 # =============================================================================
@@ -1002,6 +1026,22 @@ async def test_of_two_take_ups_racing_exactly_one_wins(monkeypatch: pytest.Monke
     holder, run_id, _, _ = await _interrupted(monkeypatch, "lost")
     first, second = other_process(holder), other_process(holder)
 
+    # The race this names is two take-ups that both read the run before either writes it: then both hold one etag
+    # and the store lets exactly one write land. Left to the scheduler, a loaded box can finish one take-up before the
+    # other reads, and the late one is refused as a live run instead, which is a different rule. Hold each take-up's
+    # first read of the run until both have read (the reads run on executor threads, so a thread barrier pairs them).
+    both_read = threading.Barrier(2, timeout=30)
+    reads = itertools.count()
+    read_the_run = resume_module.read_to_take_up
+
+    def read_then_wait(*args: Any) -> Any:
+        read = read_the_run(*args)
+        if args[1] is RUN_JOB and next(reads) < 2:
+            both_read.wait()
+        return read
+
+    monkeypatch.setattr(resume_module, "read_to_take_up", read_then_wait)
+
     outcomes: list[Any] = await asyncio.gather(
         resumed_run(first.launch, run_id, TOYHOST_SCOPE),
         resumed_run(second.launch, run_id, TOYHOST_SCOPE),
@@ -1249,11 +1289,15 @@ def test_a_run_that_recorded_no_lever_map_its_host_can_no_longer_place_is_a_diff
 # =============================================================================
 
 
+#: When the store's clock (``JobStore.clock``) says a group that never started was settled.
+_SETTLED_AT = T0 + timedelta(days=1)
+
+
 class _SiblingSaveFails(InMemoryRunStore):
     """A store that refuses to save one run as its group starts, so the runs saved before it are settled."""
 
     def __init__(self, refused: str) -> None:
-        super().__init__()
+        super().__init__(clock=lambda: _SETTLED_AT)
         self.refused = refused
 
     def save_eval_run(self, run: EvalRun, *, if_match: str | None = None) -> None:
@@ -1282,7 +1326,7 @@ async def test_a_run_taken_up_whose_group_never_starts_ends_its_holding_with_it(
     assert run.lifetimes[0] == earlier
     last = run.lifetimes[-1]
     assert (last.status, last.reason, last.epoch) == ("cancelled", run.cancellation_reason, 1)
-    assert last.ended_at is not None
+    assert last.ended_at == run.completed_at == _SETTLED_AT.isoformat(), "settled on the clock its storage keeps"
 
 
 def test_a_run_ended_by_a_writer_that_never_closes_its_holding_reads_its_holding_ended_as_the_run_did() -> None:

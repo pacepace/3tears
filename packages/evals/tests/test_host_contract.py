@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import ast
 import warnings
+from collections.abc import Callable
 from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
 
+from threetears.evals.analysis import declarable_axes
 from threetears.evals.kernel.host.bars import Bar, BarRegistrationError, BarRegistry
 from threetears.evals.kernel.host.measures import MeasureRegistrationError, MeasureRegistry
 from threetears.evals.kernel.host.profile import HostProfile, ProfileRegistrationError
@@ -1088,6 +1090,77 @@ def test_controllables_reason_carries_the_same_vocabulary_the_registry_would_off
     assert profile.sweepables.axis_remedy in reason, "the refusal advises from a list the decision does not read"
     for offered in profile.sweepables.lever_names:
         assert profile.controllable(offered).state == "covered", f"the remedy offers {offered}, which the gate refuses"
+
+
+def _with_a_coordinate_less_lever_and_a_family_recognising_none() -> HostProfile:
+    """The toy host plus a lever with no coordinate of its own and an open family that declares no membership test.
+
+    The two shapes ``declarable_axes`` could most easily disagree with the gate about: a lever the variant key never
+    carries a coordinate for (offered, and admitted), and a family whose members the host cannot name (its container
+    refused, and none of its members offered).
+    """
+    toy = toyhost_profile()
+    return replace(
+        toy,
+        host_sweepables=toy.host_sweepables.extend(
+            [
+                Sweepable(
+                    name="probe_depth",
+                    role="lever",
+                    reader_name="probe depth",
+                    read=lambda _run, _results: 7,
+                    reader_prose="probe depth",
+                    no_own_coordinate="the variant map predates it; every run carries one level of it",
+                ),
+                Sweepable(
+                    name="free_bag",
+                    role="lever",
+                    member_reader_name=str,
+                    read=lambda _run, _results: {},
+                    reader_prose="one lever per key the launch overlaid",
+                    open_family="a launch may overlay any key, and this host does not say which it recognises",
+                ),
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "build",
+    [toyhost_profile, _with_an_open_family, _with_a_coordinate_less_lever_and_a_family_recognising_none],
+    ids=["toy host", "a family recognising its members", "a coordinate-less lever and a family recognising none"],
+)
+def test_every_axis_a_campaign_form_offers_is_one_the_authoring_gate_admits(build: Callable[[], HostProfile]) -> None:
+    """``declarable_axes`` is what a host's form offers and ``refuse_as_axis`` is what the gate decides: one registry.
+
+    Every lever offered is admitted; every open family offered is refused by its own name, since its members are the
+    axes; and the remedy the form prints is the one the gate's refusals end in.
+    """
+    profile = build()
+    registry = profile.sweepables
+
+    offered = declarable_axes(profile)
+
+    assert offered.host_id == profile.host_id
+    assert offered.levers, "a host with no declarable lever offers a form with nothing on it"
+    for lever in offered.levers:
+        assert registry.refuse_as_axis(lever) is None, f"the form offers {lever}, which the gate refuses"
+    assert offered.open_families, "every profile here declares an open family"
+    for family in offered.open_families:
+        refused = registry.refuse_as_axis(family.name)
+        assert refused is not None and "is an open family rather than a knob" in refused, family.name
+        assert refused.endswith(registry.axis_remedy)
+    assert [family.name for family in offered.open_families] == [family.name for family in registry.open_families]
+    assert offered.remedy == registry.axis_remedy
+
+
+def test_the_form_offers_a_coordinate_less_lever_and_says_a_family_recognises_none_of_its_members() -> None:
+    offered = declarable_axes(_with_a_coordinate_less_lever_and_a_family_recognising_none())
+
+    assert "probe_depth" in offered.levers
+    recognising = {family.name: family.recognises_members for family in offered.open_families}
+    assert recognising["free_bag"] is False
+    assert all(recognises for name, recognises in recognising.items() if name != "free_bag")
 
 
 def test_a_registry_refusal_names_the_host_that_offered_it():

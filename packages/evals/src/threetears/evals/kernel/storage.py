@@ -76,6 +76,7 @@ from threetears.evals.kernel.remedies import (
 from threetears.evals.kernel.judge_profiles import EvalJudgeProfile, JudgeProfileStore
 from threetears.evals.schema.versioning import CORE_RESET_DOC_TYPES, DURABLE_DOC_TYPES
 from threetears.evals.schema.doc_types import DOC_TYPE_FACTS
+from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.schema.claim_read import ClaimRead
 from threetears.evals.schema.models import (
@@ -618,7 +619,7 @@ def _save_document(
 
 
 class JobStore(Protocol):
-    """The run document's read-modify-write: what the job manager persists a run's status through.
+    """The run document's read-modify-write and its clock: what the job manager persists a run's status through.
 
     The smallest run-side port, and a part of :class:`RunStore`. See
     :func:`threetears.evals.run.run_document.update_eval_run` for the retry it supports, which is
@@ -634,6 +635,11 @@ class JobStore(Protocol):
 
     def save_eval_run(self, run: EvalRun, /, *, if_match: str | None = None) -> None:
         """See :meth:`EvalStorage.save_eval_run`."""
+        ...
+
+    @property
+    def clock(self) -> Clock:
+        """See :attr:`EvalStorage.clock`: what a run's ending is stamped with."""
         ...
 
 
@@ -1009,6 +1015,32 @@ def _analysis_order(document: dict[str, Any]) -> tuple[str, str]:
     return str(document.get("created_at") or ""), str(document.get("id") or "")
 
 
+def _in_utc(now: datetime, whose: str) -> datetime:
+    """One reading of a clock, refused when it names no zone and converted to UTC when it does.
+
+    :param now: What the clock answered.
+    :param whose: The clock, as the refusal names it.
+    :return: The same instant, in UTC.
+    :raises StorageError: ``now`` has no zone, so it names no instant.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise StorageError(f"{whose} answered {now.isoformat()}, a time with no zone, which names no instant")
+    return now.astimezone(UTC)
+
+
+def _read_in_utc(clock: Clock) -> Clock:
+    """A caller's clock, read through :func:`_in_utc`: what :class:`EvalStorage` hands on in its place.
+
+    :param clock: The clock the caller handed in.
+    :return: A clock answering each of its readings in UTC, or refusing one with no zone.
+    """
+
+    def read() -> datetime:
+        return _in_utc(clock(), "this storage's clock")
+
+    return read
+
+
 class EvalStorage:
     """Storage for eval documents over one document store.
 
@@ -1019,7 +1051,7 @@ class EvalStorage:
     (:exc:`~threetears.evals.schema.StoreCalledOnEventLoop`), so async code offloads it.
     """
 
-    def __init__(self, store: DocumentStore, *, host_doc_types: Sequence[str] = ()):
+    def __init__(self, store: DocumentStore, *, host_doc_types: Sequence[str] = (), clock: Clock | None = None):
         """Initialize storage over the store the host supplies.
 
         :param store: The one store every eval document is read from and written to.
@@ -1027,6 +1059,12 @@ class EvalStorage:
             This class never reads or writes them; :meth:`nuke_all_eval_data` sweeps them, so a
             wipe leaves nothing of the host's behind. Empty means the host keeps none there,
             which is a statement about the host rather than a default standing in for one.
+        :param clock: This process's clock: the one door the engine's time comes in by. :attr:`clock` hands it on to
+            the job manager and every launch built over this storage, and :meth:`store_time` reads it over a store that
+            keeps none; ``None`` reads :func:`~threetears.evals.schema.stamps.system_clock`. Each reading of a supplied
+            clock is checked here, once for every stamp: a time with no zone is refused and an aware one is converted
+            to UTC, so no stamp names no instant and none sorts out of order against another written in UTC. A store
+            that keeps a clock of its own is still asked for lease time, so every process sharing it reads one clock.
         :raises ValueError: A host type is also one of :data:`EVAL_DOC_TYPES` — the engine's own, which
             the host does not get to declare twice.
         :raises TypeError: The store's ``by_doc_type`` does not declare ``field_in``: see :func:`_require_field_in`.
@@ -1037,6 +1075,17 @@ class EvalStorage:
         _require_field_in(store)
         self._document_store = store
         self._host_doc_types = tuple(host_doc_types)
+        self._clock: Clock = system_clock if clock is None else _read_in_utc(clock)
+
+    @property
+    def clock(self) -> Clock:
+        """This process's clock: the one handed in at construction, each reading refused when it names no zone and
+        answered in UTC, else :func:`~threetears.evals.schema.stamps.system_clock`. What every record the engine stamps
+        in the writer's own time is stamped with, and what :meth:`store_time` reads over a store that keeps no clock.
+
+        :raises StorageError: On a reading, when the clock handed in answered a time with no zone.
+        """
+        return self._clock
 
     @property
     def _store(self) -> DocumentStore:
@@ -1179,19 +1228,16 @@ class EvalStorage:
         """The time leases are stamped and compared in: the store's own when it keeps a clock, this process's otherwise.
 
         A store offering :class:`~threetears.evals.schema.store_port.StoreClock` is asked, so every process sharing it
-        reads one clock; any other store is read on this process's clock, in UTC.
+        reads one clock; any other store is read on this process's clock (:attr:`clock`), in UTC.
 
         :return: An aware datetime, in UTC.
-        :raises StorageError: The store's clock answered a naive datetime, which names no instant.
+        :raises StorageError: The clock read (the store's, or this storage's) answered a naive datetime, which names
+            no instant.
         """
-        if not isinstance(self._store, StoreClock):
-            return datetime.now(UTC)
-        now = self._store.now()
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise StorageError(
-                f"the store's clock answered {now.isoformat()}, a time with no zone, which names no instant"
-            )
-        return now.astimezone(UTC)
+        store = self._store
+        if not isinstance(store, StoreClock):
+            return self._clock()
+        return _in_utc(store.now(), "the store's clock")
 
     def _load[M: EvalBaseModel](self, model_cls: type[M], doc_id: str, scope_id: str) -> M | None:
         """One document by id within a scope, hydrated and, a job record, settled (:meth:`_settled`), or ``None``

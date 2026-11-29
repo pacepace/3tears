@@ -28,7 +28,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -93,6 +92,7 @@ from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService, judge_clients_for_run
 from threetears.evals.kernel.job_leases import JobLeases
 from threetears.evals.schema.job_lease import DEFAULT_JOB_LEASE_S
+from threetears.evals.schema.stamps import Clock, IdSource, fresh_id
 from threetears.evals.run.lifecycle import record_completeness
 from threetears.evals.run.arm_schedule import CellInterleaver, resolve_arm_schedule
 from threetears.evals.run.executor import DEFAULT_MAX_CONCURRENT_CELLS, CellExecutor
@@ -642,6 +642,9 @@ class LaunchHost:
         renewing reads lost this long after its last renewal, in every process, so it bounds both how soon a dead
         process's jobs are answered lost and how long a cancel asked from another process waits (one renewal
         interval).
+    :ivar ids: What this host's ids are minted from — its leases' holder id, and every launch group and run its launches
+        build — :func:`~threetears.evals.schema.stamps.fresh_id` unless the host hands in its own. The host's clock is
+        its storage's (:attr:`clock`), so one clock is handed in, once, and checked there.
     :ivar job_leases: The process's job leases, built here over :attr:`eval_host`'s storage and executor: every
         job this host starts — a run, a sweep, an analysis generation — carries one on its record.
     :ivar job_manager: The process's job manager, built here over :attr:`eval_host`'s storage and
@@ -660,6 +663,7 @@ class LaunchHost:
     on_run_end: RunEndHook | None = None
     run_disclosure: Callable[[], RunDisclosure] | None = None
     job_lease_s: float = DEFAULT_JOB_LEASE_S
+    ids: IdSource = fresh_id
     job_leases: JobLeases = field(init=False, repr=False, compare=False)
     job_manager: EvalJobManager = field(init=False, repr=False, compare=False)
 
@@ -701,7 +705,7 @@ class LaunchHost:
                 f"host {profile.host_id!r} declares no world, so there is nothing to place a run in: "
                 "drop world_placements, or declare the world on the profile"
             )
-        leases = JobLeases(self.eval_host.storage, lease_s=self.job_lease_s)
+        leases = JobLeases(self.eval_host.storage, lease_s=self.job_lease_s, ids=self.ids)
         object.__setattr__(self, "job_leases", leases)
         object.__setattr__(
             self,
@@ -716,6 +720,12 @@ class LaunchHost:
                 leases=leases,
             ),
         )
+
+    @property
+    def clock(self) -> Clock:
+        """This host's clock: its storage's (:attr:`~threetears.evals.kernel.EvalStorage.clock`), which stamps its runs,
+        their subject snapshots and their endings."""
+        return self.eval_host.storage.clock
 
     @property
     def kinds(self) -> Mapping[str, LaunchableKind]:
@@ -901,6 +911,9 @@ class LaunchGroup:
     (``EvalRun.arm_schedule``). A group composed from several calls, of one template or of several, is
     interleaved over every member alike.
 
+    **A group keeps no clock and mints no run id**: every run prepared into it is stamped and named by the host it is
+    launched under (:attr:`LaunchHost.clock`, :attr:`LaunchHost.ids`), the sources its ending is stamped from too.
+
     :ivar id: The group's id, stamped on every member run.
     :ivar candidate_models: Every candidate model the launch names, across all its arms — the set the
         judge is chosen against (:func:`resolve_judge_pin`, and the launch tail that holds a launcher to
@@ -928,10 +941,12 @@ class LaunchGroup:
             of its own candidates.
         :param arm_schedule: How the members share time; ``None`` interleaves them, or runs them one after another
             when they declare latency under test (:func:`~threetears.evals.run.arm_schedule.resolve_arm_schedule`).
-        :param group_id: The id of the launch whose runs this group takes up again, so its members' cells keep the
-            order that launch's id gave them, and a member it launches anew joins that launch; ``None`` mints one.
+        :param group_id: The group's id. A group taking up a launch's runs again passes that launch's id, so its members'
+            cells keep the order that id gave them and a member it launches anew joins that launch; a new launch the
+            engine forms passes one minted from its host's :attr:`LaunchHost.ids`, as a host composing its own group
+            under ids of its own does. ``None`` mints a uuid7 (:func:`~threetears.evals.schema.stamps.fresh_id`).
         """
-        self.id = group_id if group_id is not None else str(uuid.uuid7())
+        self.id = group_id if group_id is not None else str(fresh_id())
         self.candidate_models = list(candidate_models)
         self.asked_schedule = arm_schedule
         self.arm_schedule: ArmSchedule | None = None
@@ -2588,7 +2603,7 @@ async def _admit_run(
         :return: The group, and what the dispatch resolved with the priced requests.
         """
         dispatched = await dispatch()
-        group = LaunchGroup(candidate_models=models, arm_schedule=arm_schedule)
+        group = LaunchGroup(candidate_models=models, arm_schedule=arm_schedule, group_id=str(host.ids()))
         return group, (dispatched, await priced(group, dispatched))
 
     # This call is the whole launch. A caller holding a ticket for several launches
@@ -3437,7 +3452,7 @@ async def quote_launch(
             host,
             settings,
             dispatched,
-            LaunchGroup(candidate_models=models),
+            LaunchGroup(candidate_models=models, group_id=str(host.ids())),
             subject_id=subject_id,
             models=models,
             k_runs=k_runs,
@@ -4073,6 +4088,10 @@ async def launch_run(host: LaunchHost, request: LaunchRequest, wiring: KindWirin
         disclosure = _host_disclosure(host)
         try:
             run = EvalRun(
+                # Minted and stamped from the host's sources, the ones its ending is stamped from, so a caller that
+                # supplied them reads them back.
+                id=str(host.ids()),
+                created_at=host.clock().isoformat(),
                 scope_id=request.scope_id,
                 template_id=template.id,
                 subject_snapshot=wiring.subject,
