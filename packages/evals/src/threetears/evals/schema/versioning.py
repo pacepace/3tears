@@ -1058,7 +1058,15 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   byte as before. An older build never reads the type (every read selects by ``doc_type``); its operator wipe of
 #:   durable documents leaves these in place, and its deletes never reach them (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 10
+#: - **v17.11** — a calibration rating may record that it is a model's drafted label a person confirmed:
+#:   ``CalibrationRating.confirmed_draft`` (``ConfirmedDraft``: ``drafted_by``, ``collected_by`` and ``source``;
+#:   default None), set only on an agent's rating, whose rater is the confirming person. Written only when set, so
+#:   every rating without one is stored, identified and fingerprinted exactly as v17.10 stored it; it is in no id
+#:   and no bundle fingerprint. A v17.10 build reading such a rating keeps the field opaquely and writes it back, and
+#:   reads the rating as what it is stored as, an agent's, which is never counted as a person's; its agent rating
+#:   written under the same person's name replaces the confirmed draft, where this build refuses that write.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 11
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

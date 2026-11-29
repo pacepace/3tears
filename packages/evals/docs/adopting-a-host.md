@@ -1920,6 +1920,78 @@ courier host's `courier_sheet_page` and `courier_attests` (in `packages/evals/te
 smallest example of both, and the engine's own sheet check proves that page and the quick path's. The reads are
 durable documents (`blind_read`), carried by a campaign's export.
 
+### Labels through your host
+
+People's labels are what every judge is calibrated against, and they are scarce, so the label queue spends them where
+the judges disagree. Two actions serve one blind page: `label_queue_list` serves the items to label, and
+`label_queue_rate` records what the person answered. Your host supplies an authenticated route and the page; the
+package supplies the order, the blinding and the rules on who may label.
+
+| Action | Who | What |
+|---|---|---|
+| `label_queue_list` | a reader | A page of items from one source: `campaign_id` or `run_ids` (judged outputs, ranked by judge disagreement), or `read_id` (an open blind read, in its drawn order). Paged with `limit` and `offset`; `criteria` narrows judged outputs |
+| `label_queue_rate` | a writer you attest | One person's label of one item, by the item's `handle`, naming the same source: `verdicts` keyed `<slot>/<criterion>`, and on a pair `prefer` (or `skip`). `draft_by` names the model whose draft the person confirmed. Refused (403) unless your `attests_person` vouches for the caller relaying that person, before anything is read |
+
+**An item is one output on one criterion**, or a blind read's item: a single output, or a pair in slots A and B that
+also asks which is better. Each carries a `kind` (`single`, `pair`), the case material, the output or outputs as the
+judge read them, the criteria as worded with the answers each admits, what it asks, and an opaque `handle`. It carries
+no judge score and nothing that names an arm, run, result or case. Hand the handle back unread.
+
+**Judged outputs come most disputed first.** An output's disagreement is the cost Cohen's kappa charges, averaged over
+every pair of judge readings the store holds of it: a second judge against the first, a judge's repeat against its
+first score, and two results' scores of a byte-identical output. On a 1-5 criterion a 4 against a 5 costs 1/16 and a 1
+against a 5 costs 1; on pass/fail a disagreement costs 1; "can't tell" costs 1. An output read once has no pair, so it
+comes after every output read twice or more, and `measured` says how many were. A blind read keeps its drawn order,
+whose every prefix is a random sample. An item a person labelled leaves the queue, so read the first page again after
+each label rather than walking offsets; `labelled` counts what left and who labelled it.
+
+**Three kinds of label, kept apart.** A person's own label is a rating of `person` kind and counts in the judge's
+agreement with people. A model's drafted label the person confirmed (`draft_by`) is a `confirmed_draft`: stored as an
+agent's rating under the person's name with who drafted it, and never counted as a person's. An agent's own rating
+(`result_rate`) is a third kind, and leaves its item in the queue. A blind read takes no confirmed draft. Its answers
+become ratings when it closes, as any blind read's do. The result's `labelled_by` names which kind was recorded.
+
+The same page serves a pairwise read: draw a blind read over a campaign's control and a `candidate`
+(`blind_read_create`), and list it by `read_id`. Your route resolves the person from its own session and calls the
+actions as that caller:
+
+```python
+from threetears.evals.actions import Caller, eval_catalogue, standard_tools
+
+evals = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools())}["evals"]
+
+
+async def label_page(request):
+    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    source = {"read_id": request.query["read"]} if "read" in request.query else {"campaign_id": request.query["campaign"]}
+    page = await evals.call({"action": "label_queue_list", **source, "limit": 12}, host=ops_host, caller=caller)
+    return render_blind_page(page.structured["items"], instructions=page.structured["instructions"])
+
+
+async def label_submit(request):
+    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    form = await request.json()
+    outcome = await evals.call(
+        {
+            "action": "label_queue_rate",
+            **form["source"],                  # the source the page was listed from
+            "handle": form["handle"],
+            "person": request.user.login,      # your attests_person vouches for label-page relaying this login
+            "verdicts": form.get("verdicts", {}),
+            "prefer": form.get("prefer"),
+            "answer_reason": form.get("note", ""),
+        },
+        host=ops_host,
+        caller=caller,
+    )
+    if outcome.refusal is not None:
+        return json_response({"refused": outcome.text}, status=outcome.refusal.status)
+    return json_response(outcome.structured)
+```
+
+Vouch for the page's own identity relaying the logins your session authenticates, and for nothing else: a check that
+vouches for every caller makes any caller's opinion a person's label.
+
 
 ## Campaign reports: what your host supplies
 

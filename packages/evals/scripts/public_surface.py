@@ -585,6 +585,11 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.run.require_delete_confirmation",
         "threetears.evals.schema.CallLedger",
         "threetears.evals.schema.is_pass",
+        # Taught by the host guide's label queue: a host's own route calls the catalogue's actions in process, as the
+        # caller it resolved from its session, through the standard tool.
+        "threetears.evals.actions.Caller",
+        "threetears.evals.actions.eval_catalogue",
+        "threetears.evals.actions.standard_tools",
         # The host: the one value every entrypoint takes, and the services it is built from.
         "threetears.evals.kernel.host.EvalHost",
         "threetears.evals.kernel.host.HostProfile",
@@ -1081,10 +1086,7 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.actions.Action",
         "threetears.evals.actions.ActionCatalogue",
         "threetears.evals.actions.ActionOutcome",
-        "threetears.evals.actions.Caller",
         "threetears.evals.actions.ConformanceStage",
-        "threetears.evals.actions.eval_catalogue",
-        "threetears.evals.actions.standard_tools",
         "threetears.evals.ops.OpsHost",
         "threetears.evals.ops.RegressionWatch",
         "threetears.evals.transports.fastmcp.CallTimedOut",
