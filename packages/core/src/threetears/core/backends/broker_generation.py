@@ -1082,6 +1082,26 @@ class GenerationReader(Protocol):
         ...
 
 
+@runtime_checkable
+class _VouchedGenerationReader(Protocol):
+    """a :class:`GenerationReader` that can also say a position its log vouches for (a log with a retention).
+
+    :class:`threetears.epoch.EpochGenerationReader` is the platform's.
+    """
+
+    async def read_vouched(self, table_name: str) -> str | None:
+        """the table's newest epoch, or the log's newest sequence when the log holds none of the table; ``None``
+        when the store holds no log (``threetears.epoch.generation``'s ``read_vouched``).
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the token, or ``None``
+        :rtype: str | None
+        :raises GenerationUnavailableError: when the generation cannot be read
+        """
+        ...
+
+
 class BrokerGenerationSource:
     """a pod's generation source: the broker advances, the pod is told what it wrote.
 
@@ -1134,6 +1154,26 @@ class BrokerGenerationSource:
                 f"this pod reads no write generation for {table_name!r}: its generation source has no reader"
             )
         token = await self._reader.read(table_name)
+        if token is None:
+            raise GenerationUnavailableError(
+                f"no write generation exists yet for {table_name!r}, and a pod cannot mint one"
+            )
+        return token
+
+    async def current_vouched(self, table_name: str) -> str:
+        """the table's generation as a position the epoch log vouches for, what a writer stamps a full it rebuilds
+        or recovers at (``threetears.core.collections.generation.vouched_generation``). A reader that cannot say one
+        keeps no log with a retention: its current token is its vouched one.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the token
+        :rtype: str
+        :raises GenerationUnavailableError: as :meth:`current`
+        """
+        if not isinstance(self._reader, _VouchedGenerationReader):
+            return await self.current(table_name)
+        token = await self._reader.read_vouched(table_name)
         if token is None:
             raise GenerationUnavailableError(
                 f"no write generation exists yet for {table_name!r}, and a pod cannot mint one"

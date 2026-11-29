@@ -184,10 +184,16 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.delta_keep import DeltaKeepRule
-from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, EpochChangeReader, complete_scopes
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    EpochChange,
+    EpochChangeReader,
+    EpochLogExtent,
+    complete_scopes,
+)
 from threetears.core.frozen_state import with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
-from threetears.core.collections.generation import GenerationSource, split_generation_token
+from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import GenerationUnavailableError
@@ -1080,6 +1086,16 @@ class DeltaFolds:
                 default=held[1],
             )
             if at[1] <= low:
+                floor = f"{held[0]}:{min(held[1], low)}"
+                if isinstance(changes, EpochLogExtent) and (await changes.quiet_after(name, floor)).aged_out:
+                    # WHY (2026-11-28): the log's retention passed the full's floor with no epoch of the table left
+                    # after it, so the log can no longer say whether the table was written since (the compare-only
+                    # generation reads ``:0`` then, never past the floor). Every copy loading this full would judge it
+                    # aged_out and wait for a recovered full: recovered by key now (its leftover delta files' keys,
+                    # none for a table nothing wrote), published at a position the log vouches for
+                    self._owe_recovery(
+                        name, "log_lost", detail=f"the log's retention passed the full's floor {floor}: aged out"
+                    )
                 continue
             walk = await changes.changes_after(name, f"{held[0]}:{low}", now)
             resets = [change.token for change in walk.changes if change.whole_table and change.reason == RESET_REASON]
@@ -1808,8 +1824,10 @@ class DeltaFolds:
                 asked[name] = self._asked.get(name, 0)
                 try:
                     # the generation before the rows: a commit during the read is in the rows and applied again over
-                    # them (module docstring), never missed. All read first, so the tables' rows can be read at once
-                    token = await reader.generations.current(name)
+                    # them (module docstring), never missed. All read first, so the tables' rows can be read at once.
+                    # A position the log vouches for, never the compare-only ``:0`` of a table whose epochs aged out:
+                    # a full stamped there left every copy loading it aged_out for ever (vouched_generation's why)
+                    token = await vouched_generation(reader.generations, name)
                 except GenerationUnavailableError as error:
                     # never written: its first commit makes one, and the round that commit starts looks again
                     self._recheck = True
@@ -2195,8 +2213,9 @@ class DeltaFolds:
         # this process's saves not ended when the recovery began: never dropped, whatever their name
         saving = OWN_DELTA_SAVES.in_flight
         try:
-            # the generation before the keys' rows: every part is current to it once the recovery is folded
-            token = await reader.generations.current(name)
+            # the generation before the keys' rows: every part is current to it once the recovery is folded. A position
+            # the log vouches for, as the rebuild's (vouched_generation's why)
+            token = await vouched_generation(reader.generations, name)
         except GenerationUnavailableError as error:
             self._recheck = True
             _RECOVERIES.labels(table=name, why=why, outcome="no_generation").inc()

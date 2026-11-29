@@ -522,6 +522,117 @@ class TestAGapPastRetention:
         assert reading.exists_in_cache_sync("m1"), "behind serves what it holds and drops nothing"
 
 
+async def _aged_out_once_written(bus: FakeNatsClient) -> EpochGenerationSource:
+    """``_TABLE`` written once, other tables after it, then retention takes every record but the newest: ``_TABLE``'s
+    one epoch is gone from the log, which still holds the others' newest."""
+    source = EpochGenerationSource(bus)
+    await source.advance_with_change(_TABLE, [ChangedRow(ids=["m1"])])
+    for each in range(3):
+        await source.advance_with_change(_KEPT, [ChangedRow(ids=[f"k{each}"])])
+    state = await _log(bus).state()
+    assert state is not None
+    _log(bus).age_out(state.last_seq - 1)
+    return source
+
+
+def _following(*tables: str) -> CollectionRegistry:
+    registry = CollectionRegistry()
+    for table in tables:
+        registry.follow_generation(table)
+    return registry
+
+
+class TestAVouchedGeneration:
+    """what a full, or a copy's cold-start mark, is stamped at (2026-11-28): a table whose every epoch aged out of
+    the log read ``:0``, a mark before the log's oldest record, so every copy loading a full stamped there was
+    judged aged_out and waited for ever."""
+
+    async def test_a_table_whose_epochs_aged_out_vouches_the_logs_newest_sequence_and_compares_at_zero(
+        self, bus: _Lossy
+    ) -> None:
+        """Flips if the vouched read answers the compare-only ``:0`` for an aged-out table, or if ``read`` stops
+        answering ``:0`` (another table's writes would then move this table's token)."""
+        source = await _aged_out_once_written(bus)
+        state = await _log(bus).state()
+        assert state is not None
+        reader = EpochGenerationReader(bus)
+        assert await reader.read(_TABLE) == f"{state.incarnation}:0", "compare-only, unchanged"
+        assert await reader.read_vouched(_TABLE) == f"{state.incarnation}:{state.last_seq}"
+        assert await source.current_vouched(_TABLE) == f"{state.incarnation}:{state.last_seq}"
+        assert await reader.read_vouched(_KEPT) == await reader.read(_KEPT), "a table the log holds: its newest"
+
+    async def test_a_mark_at_the_vouched_position_is_current_then_applies_the_next_write(self, bus: _Lossy) -> None:
+        """Flips if a copy whose mark is the vouched position falls behind (aged_out) with nothing written, or skips
+        the table's next write."""
+        source = await _aged_out_once_written(bus)
+        reader = EpochGenerationReader(bus)
+        registry = _following(_TABLE)
+        vouched = await reader.read_vouched(_TABLE)
+        registry.generation_marks.adopt_generation(_TABLE, vouched)
+        await registry.catch_up_generation(_TABLE, await reader.read(_TABLE), changes=reader)
+        assert not registry.behind_on(_TABLE), "the log vouches for the mark: never aged_out"
+        written = await source.advance_with_change(_TABLE, [ChangedRow(ids=["m2"])])
+        await registry.catch_up_generation(_TABLE, await reader.read(_TABLE), changes=reader)
+        assert not registry.behind_on(_TABLE)
+        assert registry.generation_marks.recorded(_TABLE) == written, "the next write walked and applied"
+
+    async def test_the_empty_log_and_a_new_incarnation_vouch_their_own_newest(self, bus: _Lossy) -> None:
+        """Flips if a log that holds nothing vouches other than ``:0`` of its incarnation, or a log declared again
+        answers a position of the lost one."""
+        source = EpochGenerationSource(bus)
+        first = await source.current_vouched(_TABLE)
+        state = await _log(bus).state()
+        assert state is not None and state.last_seq == 0
+        assert first == f"{state.incarnation}:0"
+        registry = _following(_TABLE)
+        registry.generation_marks.adopt_generation(_TABLE, first)
+        await registry.catch_up_generation(_TABLE, await source.read(_TABLE), changes=source)
+        assert not registry.behind_on(_TABLE), "an empty log ages nothing out"
+        await source.advance_with_change(_KEPT, [ChangedRow(ids=["k0"])])
+        _log(bus).vanish()
+        again = EpochGenerationSource(bus)
+        token = await again.current_vouched(_TABLE)
+        now = await _log(bus).state()
+        assert now is not None and now.incarnation != state.incarnation
+        assert token == f"{now.incarnation}:{now.last_seq}"
+
+    async def test_a_write_between_the_logs_two_reads_is_the_answer(
+        self, bus: _Lossy, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the vouched read reads the table's newest before the log's state: a write of the table landing
+        between them would sit at or below the answer while the rows read after may predate it."""
+        source = await _aged_out_once_written(bus)
+        reader = EpochGenerationReader(bus)
+        changes = _log(bus)
+        last = changes.last
+        landed: list[str] = []
+
+        async def write_first(key: str) -> Any:
+            # the table's newest is read by key after the state: the write lands between the two
+            if not landed:
+                landed.append(await source.advance_with_change(_TABLE, [ChangedRow(ids=["m3"])]))
+            return await last(key)
+
+        monkeypatch.setattr(changes, "last", write_first)
+        assert await reader.read_vouched(_TABLE) == landed[0], "the write landed after the state: it is the answer"
+
+    async def test_a_write_after_the_vouched_read_before_the_rows_is_walked_never_lost(self, bus: _Lossy) -> None:
+        """Flips if a write landing after the stamp is read and before the rows are read is neither in the rows nor
+        walked by the copy marked at the stamp: it lies past the stamp, so the walk from it applies it."""
+        source = await _aged_out_once_written(bus)
+        reader = EpochGenerationReader(bus)
+        stamp = await reader.read_vouched(_TABLE)
+        assert stamp is not None
+        written = await source.advance_with_change(_TABLE, [ChangedRow(ids=["m4"])])
+        walk = await reader.changes_after(_TABLE, stamp, written)
+        assert walk.complete and [change.token for change in walk.changes] == [written]
+        registry = _following(_TABLE)
+        registry.generation_marks.adopt_generation(_TABLE, stamp)
+        await registry.catch_up_generation(_TABLE, await reader.read(_TABLE), changes=reader)
+        assert not registry.behind_on(_TABLE)
+        assert registry.generation_marks.recorded(_TABLE) == written
+
+
 def _noted(table: str, *ids: str, columns: dict[str, str | None] | None = None) -> NotedChange:
     """what the change notes of ``table`` say changed: these rows."""
     return NotedChange(table=table, rows=tuple(ChangedRow(ids=[each], columns=columns) for each in ids))

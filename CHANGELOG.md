@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: a full is stamped where the epoch log can vouch from, never before its oldest record (2026-11-28)
+
+**Fixed:** a table whose every epoch aged out of the epoch log's 24 h retention read ``incarnation:0``, like one never
+written, and the writer's rebuild of its full stamped it there. Every copy loading that full judged it ``aged_out`` (the
+log can no longer say what came after ``:0``) and waited for ever for a recovered full that no rebuild made, since a
+rebuild stamped ``:0`` again (local replay: three static geography tables, 6,853 rows each, unsettled after a pod start
+more than 24 h after their last write; any restart, new replica or rollout that long after a static table's last write).
+A rebuilt or recovered full is now stamped at a position the log vouches for: the table's newest epoch, or, when the log
+holds none of it, the log's newest sequence, read before the rows (``vouched_generation``; the epoch reader's
+``read_vouched``, the source's ``current_vouched``). ``read``'s compare-only ``:0`` is unchanged, so other tables'
+writes never move a table's token. A writer's start that finds a full whose floor the log aged past recovers it by key
+(its leftover delta files' keys; none for a table nothing wrote, so no L3 read) and publishes it at the vouched
+position, so a full left stamped ``:0`` on a volume heals at the next writer start. Same L3 statements per cold start;
+the start reads one more NATS state and newest per table its full holds quiet.
+
 ### nats: a create racing its key's expiry is the key absent, not a transport error (2026-11-28)
 
 **Fixed:** ``NatsKvBucket.create`` re-opened a healthy bucket and logged "KV operation failed on a transport error"

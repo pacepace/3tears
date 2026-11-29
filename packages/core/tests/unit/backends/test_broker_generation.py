@@ -47,7 +47,7 @@ from threetears.core.collections import (
     CollectionRegistry,
     tables_with_write_generation,
 )
-from threetears.core.collections.generation import GenerationMarks, GenerationVerdict
+from threetears.core.collections.generation import GenerationMarks, GenerationVerdict, vouched_generation
 from threetears.core.collections.schema_backed import STRING_TYPE, SchemaBackedCollection, TableSchema
 from threetears.core.collections.schema_backed import Column as SchemaColumn
 from threetears.core.config import DefaultCoreConfig
@@ -378,6 +378,32 @@ class TestCurrentReadsAndNeverMints:
     async def test_no_reader_raises(self) -> None:
         with pytest.raises(GenerationUnavailableError):
             await BrokerGenerationSource().current(_TABLE)
+
+
+class _VouchingReader(_Reader):
+    """an epoch reader whose log aged the table's every epoch out: compares at ``:0``, vouches the log's newest."""
+
+    def __init__(self, vouched: str | None) -> None:
+        super().__init__("inc:0")
+        self.vouched = vouched
+
+    async def read_vouched(self, table_name: str) -> str | None:
+        return self.vouched
+
+
+class TestAVouchedGenerationForAStamp:
+    """what a pod writer stamps a rebuilt or recovered full at (2026-11-28): never the compare-only ``:0``."""
+
+    async def test_it_reads_the_position_the_log_vouches_for(self) -> None:
+        """Flips if the pod's source stamps a full at the compare-only token of a table whose epochs aged out."""
+        source = BrokerGenerationSource(_VouchingReader("inc:41"))
+        assert await source.current(_TABLE) == "inc:0", "compare-only, unchanged"
+        assert await vouched_generation(source, _TABLE) == "inc:41"
+
+    async def test_a_reader_that_cannot_vouch_answers_its_current_and_none_still_raises(self) -> None:
+        assert await vouched_generation(BrokerGenerationSource(_Reader("inc:9")), _TABLE) == "inc:9"
+        with pytest.raises(GenerationUnavailableError, match="cannot mint"):
+            await BrokerGenerationSource(_VouchingReader(None)).current_vouched(_TABLE)
 
 
 # --------------------------------------------------------------------------------------------
