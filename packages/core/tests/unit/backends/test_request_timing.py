@@ -93,14 +93,27 @@ async def test_a_slow_build_is_encode_time(monkeypatch: pytest.MonkeyPatch) -> N
     assert timings.round_trip_s < 3 * _ANSWER_S + _SLOW_S, "the build is not inside any round trip"
 
 
-async def test_a_build_waiting_for_the_busy_copy_thread_is_encode_wait() -> None:
+async def test_a_build_waiting_for_the_busy_copy_thread_is_encode_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = copy_rows_arrow
+    builds = 0
+
+    def slow_first(*args: Any, **kwargs: Any) -> Any:
+        nonlocal builds
+        builds += 1
+        if builds == 1:
+            time.sleep(_SLOW_S)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(nats_proxy, "copy_rows_arrow", slow_first)
     hub = _Hub()
+    # the one copy build thread held by another copy's slow build, handed before this copy's (started outside the
+    # timing, so its own requests are not counted)
+    held = asyncio.ensure_future(_copy(hub))
+    await asyncio.sleep(_SLOW_S / 10)
     async with hub.proxy().acquire() as conn, conn.transaction():
-        # the one copy build thread held by another build, handed before this copy's
-        held = asyncio.get_running_loop().run_in_executor(nats_proxy._COPY_BUILDS, time.sleep, _SLOW_S)
         with timing_requests() as timings:
             await conn.copy_records_to_table("rows", records=_RECORDS, columns=_COLUMNS)
-        await held
+    await held
 
     assert timings.encode_wait_s >= _SLOW_S * 0.9
     assert timings.round_trips == 1
