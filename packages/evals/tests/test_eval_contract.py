@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Mapping
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -33,6 +34,9 @@ from threetears.evals.schema import CalibrationRating
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.quick.world import ToolRefused
 from threetears.evals.schema import StopReason
+from threetears.evals.kernel import EvalStorage
+from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.lease_support import T0
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.recorded_model_support import CALL_COST_USD, record_model
 
@@ -145,6 +149,20 @@ async def test_a_field_grader_is_the_classifier_expected_was_with_the_same_figur
     assert by_field.confusion == by_expected.confusion
     assert by_field.labels == by_expected.labels
     assert [(m.name, m.mean, m.n) for m in by_field.measures] == [(m.name, m.mean, m.n) for m in by_expected.measures]
+
+
+async def test_a_quick_launch_stamps_its_runs_on_the_clock_its_host_s_storage_was_handed() -> None:
+    store = InMemoryDocumentStore()
+    host = dataclasses.replace(callable_host([short_label], store=store), storage=EvalStorage(store, clock=lambda: T0))
+
+    launched = await launch_arms(
+        TICKETS, [CallableArm(keywords)], [short_label], scope_id="stamped", host=host, template_name="stamped", k=1
+    )
+
+    (run_id,) = launched.launched
+    run = off_loop(host.storage.load_eval_run, run_id, "stamped")
+    assert run is not None
+    assert (run.created_at, run.subject_snapshot.captured_at, run.completed_at) == (T0.isoformat(),) * 3
 
 
 async def test_every_field_after_the_first_is_a_pass_rate_of_its_own_with_its_own_confusion_matrix() -> None:

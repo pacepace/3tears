@@ -31,11 +31,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import itertools
 import threading
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -64,8 +63,8 @@ from threetears.evals.ops import OpsHost, analyses_list, job_cancel, job_poll, r
 from threetears.evals.ops import LaunchArguments, SweepArguments, sweep_launch
 from threetears.evals.ops.jobs import generation_key
 from threetears.evals.ops import sweeps
-from threetears.evals.run import EvalJobManager, LaunchGroup, sweep_abandoned_runs
-from threetears.evals.schema import EvalResult, EvalRun, IdSource, JobLease, StoreConflict
+from threetears.evals.run import EvalJobManager, LaunchGroup, start_run, sweep_abandoned_runs
+from threetears.evals.schema import EvalResult, EvalRun, JobLease, StoreConflict
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_run
 from packages.evals.tests.fixtures.toyhost.kind import TOY_SCRIPTS, ScriptedExtractionClient
@@ -87,6 +86,7 @@ from packages.evals.tests.lease_support import (
     launched_run,
     other_process,
     style_sweep,
+    supplied_ids,
     until,
 )
 from packages.evals.tests.off_loop import off_loop
@@ -779,18 +779,6 @@ def test_a_store_without_a_clock_is_read_on_this_process_clock_and_a_zoneless_cl
         EvalStorage(ZonelessClockStore()).store_time()
 
 
-def _supplied_ids() -> tuple[IdSource, list[uuid.UUID]]:
-    """An id source a test hands the engine, and every id it has handed out, in order: time-ordered uuid7s it chose."""
-    handed: list[uuid.UUID] = []
-    counted = itertools.count(1)
-
-    def ids() -> uuid.UUID:
-        handed.append(uuid.UUID(f"01900000-0000-7000-8000-{next(counted):012x}"))
-        return handed[-1]
-
-    return ids, handed
-
-
 def test_storage_given_a_clock_reads_it_where_the_store_keeps_none_and_the_store_s_where_it_keeps_one() -> None:
     later = T0 + timedelta(hours=1)
     given = EvalStorage(InMemoryDocumentStore(), clock=lambda: later)
@@ -806,7 +794,7 @@ def test_storage_given_no_clock_hands_out_this_process_s() -> None:
 
 
 def test_leases_given_an_id_source_name_their_holder_from_it_and_stamp_on_the_storage_clock() -> None:
-    ids, handed = _supplied_ids()
+    ids, handed = supplied_ids()
     leases = JobLeases(EvalStorage(InMemoryDocumentStore(), clock=lambda: T0), lease_s=30.0, ids=ids)
     assert leases.holder_id == str(handed[0]) and len(handed) == 1
     assert leases.grant() == JobLease(holder=str(handed[0]), expires_at=(T0 + timedelta(seconds=30)).isoformat())
@@ -817,12 +805,41 @@ def test_leases_given_no_id_source_mint_a_fresh_uuid7_holder() -> None:
     assert len(minted) == 2 and all(uuid.UUID(holder).version == 7 for holder in minted)
 
 
-def test_a_launch_group_given_ids_mints_its_id_from_them_and_keeps_its_clock_for_its_runs() -> None:
-    ids, handed = _supplied_ids()
-    group = LaunchGroup(candidate_models=[RUN_MODELS[0]], clock=lambda: T0, ids=ids)
-    assert (group.id, group.clock(), handed[1:]) == (str(handed[0]), T0, [])
-    assert LaunchGroup(candidate_models=[RUN_MODELS[0]], group_id="taken-up", ids=ids).id == "taken-up"
-    assert len(handed) == 1, "a group taking up a launch's id mints none"
+def test_storage_hands_on_a_supplied_clock_s_every_reading_in_utc_and_refuses_one_with_no_zone() -> None:
+    ahead = T0.astimezone(timezone(timedelta(hours=5)))
+    given = EvalStorage(InMemoryDocumentStore(), clock=lambda: ahead)
+    assert (given.clock(), given.clock().utcoffset(), given.clock().isoformat()) == (T0, timedelta(0), T0.isoformat())
+    zoneless = EvalStorage(InMemoryDocumentStore(), clock=lambda: datetime(2026, 1, 1))
+    with pytest.raises(StorageError, match="this storage's clock answered 2026-01-01T00:00:00, a time with no zone"):
+        zoneless.clock()
+
+
+def _store_at_t0() -> EvalStorage:
+    storage = EvalStorage(InMemoryDocumentStore(), clock=lambda: T0)
+    storage.save_template(toyhost_template())
+    return storage
+
+
+async def test_a_run_prepared_into_a_group_its_caller_built_is_stamped_and_named_by_the_host() -> None:
+    ids, handed = supplied_ids()
+    launch, _client = toyhost_launch_host(storage=off_loop(_store_at_t0), ids=ids)
+    # Built the way a host composing its own launch builds one: from no host's sources at all.
+    group = LaunchGroup(candidate_models=[RUN_MODELS[0]])
+    try:
+        (run,) = await start_run(
+            launch,
+            template_id=toyhost_template().id,
+            subject_id=TOYHOST_SUBJECT.subject_id,
+            models=[RUN_MODELS[0]],
+            k_runs=1,
+            scope_id=TOYHOST_SCOPE,
+            launch_group=group,
+        )
+    finally:
+        await group.abandon()
+
+    assert run.id in {str(minted) for minted in handed}
+    assert run.created_at == T0.isoformat()
 
 
 def test_a_launch_group_given_no_ids_mints_a_fresh_uuid7() -> None:
@@ -830,15 +847,9 @@ def test_a_launch_group_given_no_ids_mints_a_fresh_uuid7() -> None:
 
 
 async def test_a_launch_through_a_host_given_a_clock_and_ids_stores_its_run_with_them() -> None:
-    ids, handed = _supplied_ids()
+    ids, handed = supplied_ids()
 
-    def store() -> EvalStorage:
-        storage = EvalStorage(InMemoryDocumentStore(), clock=lambda: T0)
-        storage.save_template(toyhost_template())
-        return storage
-
-    launch, _client = toyhost_launch_host(storage=off_loop(store))
-    launch = dataclasses.replace(launch, ids=ids)
+    launch, _client = toyhost_launch_host(storage=off_loop(_store_at_t0), ids=ids)
     host = OpsHost(launch=launch)
     arguments = LaunchArguments(
         template_id=toyhost_template().id, subject_id=TOYHOST_SUBJECT.subject_id, models=[RUN_MODELS[0]], k_runs=1
@@ -852,6 +863,25 @@ async def test_a_launch_through_a_host_given_a_clock_and_ids_stores_its_run_with
     assert len({run.id, run.launch_group_id, launch.job_leases.holder_id}) == 3
     assert (run.created_at, run.completed_at) == (T0.isoformat(), T0.isoformat())
     assert run.lease is not None and run.lease.holder == launch.job_leases.holder_id
+
+
+async def test_a_sweep_through_a_host_given_a_clock_and_ids_launches_its_arms_with_them() -> None:
+    ids, handed = supplied_ids()
+    launch, _client = toyhost_launch_host(storage=off_loop(_store_at_t0), ids=ids)
+    host = OpsHost(launch=launch)
+
+    (job,) = (await sweep_launch(host, _interleaved_sweep(), TOYHOST_SCOPE, created_by="agent:test")).jobs
+
+    assert (await settled(host, job.job_id)).state == "completed"
+    sweep, _ = off_loop(
+        host.eval_host.storage.load_job_record, EvalSweep, job.job_id.removeprefix("sweep:"), TOYHOST_SCOPE
+    )
+    assert sweep is not None and sweep.launch_group_id in {str(minted) for minted in handed}
+    runs = [off_loop(_run, host, arm.run_id) for arm in sweep.arms if arm.run_id is not None]
+    assert len(runs) == len(STYLES)
+    for run in runs:
+        assert run.id in {str(minted) for minted in handed} and run.launch_group_id == sweep.launch_group_id
+        assert (run.created_at, run.completed_at) == (T0.isoformat(), T0.isoformat())
 
 
 async def test_a_launch_through_a_host_given_neither_stamps_now_and_mints_fresh_ids() -> None:

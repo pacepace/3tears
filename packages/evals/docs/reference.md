@@ -162,8 +162,12 @@ The engine's stored shapes and the ports a host implements: what is written down
 
 - **`AsyncDeliveryStatus`** · literal · Where one piece of background work stood when the cell ended.
   <br>`'delivered'` | `'failed'` | `'undelivered'`
+- **`Clock`** · *host contract* · type alias · What returns the current instant, timezone-aware (UTC). The engine's objects take one so a caller can fix it.
+  <br>`Callable[[], datetime]`
 - **`FailureOwner`** · literal · Whose failure a raised completion call was, as the host's describer reads it (`ProviderFailure.owner`): the calling `account` (refused for every model behind the key), the `provider` (it declined to serve the call at that moment: a rate limit, 429, or the provider overloaded or unavailable, 529 or 503), `unserved` (the provider does not serve the model the call named: retired, unknown, or not a valid model id, so every call naming it gets the same answer), or the `candidate` (anything else, charged to whoever made the call).
   <br>`'account'` | `'provider'` | `'unserved'` | `'candidate'`
+- **`IdSource`** · *host contract* · type alias · What returns a fresh, time-ordered id. The engine's objects take one so a caller can fix it.
+  <br>`Callable[[], uuid.UUID]`
 - **`KnownOutOfRunPurpose`** · *host contract* · literal · A value of `OutOfRunPurpose` this build knows, as a type: what a caller names (an action's argument, a filter) and what this build writes, refused outside the set as any `Literal` is.
   <br>`'variation'` | `'proposer'` | `'analysis'` | `'judge'` | `'second_judge'` | `'reviewer'`
 - **`KnownRefusalKind`** · *host contract* · literal · A value of `RefusalKind` this build knows, as a type: what a caller names (an action's argument, a filter) and what this build writes, refused outside the set as any `Literal` is.
@@ -288,7 +292,7 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 - **`Floor`** · *host contract* · model · A line a candidate is warned for crossing on one aspect: a typed clause, read on that aspect's readings.
 - **`JobFenced`** · exception · A job's write found its record no longer its own (written lost, or taken up again), so it writes nothing more.
 - **`JobLeases`** · class · The leases one process holds on its jobs' records, and the task that renews them.
-- **`JobStore`** · *host contract* · protocol · The run document's read-modify-write: what the job manager persists a run's status through.
+- **`JobStore`** · *host contract* · protocol · The run document's read-modify-write and its clock: what the job manager persists a run's status through.
 - **`MeasureFamily`** · model · One family of measures and who produces its numbers — one of the engine's own, or one a host declares.
 - **`MetricDescriptor`** · *host contract* · model · What a single measure is, independent of any particular value of it.
 - **`NamedEntity`** · model · One entity an output named: what it was called, and any fields that came with it (a host tool's pick).

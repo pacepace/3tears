@@ -41,6 +41,7 @@ from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_templa
 from packages.evals.tests.lease_support import (
     T0,
     ClockedStore,
+    HandClock,
     HeldGate,
     held_extraction,
     other_process,
@@ -469,7 +470,9 @@ async def test_a_lost_interleaved_launch_is_taken_up_as_one_group_under_its_id_i
     orders = _spied_orders(monkeypatch)
     gate = held_extraction(monkeypatch, passing=4)
     store = ClockedStore()
-    holder = off_loop(ops_fixture, store=store).host
+    # The processes' own clock, apart from the store's: what stamps each run's start, each holding and each ending.
+    clock = HandClock(T0)
+    holder = off_loop(ops_fixture, store=store, clock=clock).host
     arguments = LaunchArguments(
         template_id=toyhost_template().id, subject_id=TOYHOST_SUBJECT.subject_id, models=list(RUN_MODELS), k_runs=K
     )
@@ -496,6 +499,7 @@ async def test_a_lost_interleaved_launch_is_taken_up_as_one_group_under_its_id_i
     await until(lambda: not manager.is_task_active(launch_id) and not any(manager.is_active(i) for i in run_ids))
     resumer = other_process(holder)
     groups = _spied_groups(monkeypatch, resumer)
+    clock.at = later = T0 + timedelta(hours=1)
 
     (resumed,) = (await job_resume(resumer, job.job_id, TOYHOST_SCOPE)).jobs
 
@@ -507,6 +511,8 @@ async def test_a_lost_interleaved_launch_is_taken_up_as_one_group_under_its_id_i
     for run_id in run_ids:
         run = _run(holder, run_id)
         assert (run.status, len(run.lifetimes), len(_rows(holder, run_id))) == ("completed", 2, 3 * K)
+        assert (run.created_at, run.lifetimes[0].started_at) == (T0.isoformat(), T0.isoformat())
+        assert (run.lifetimes[1].started_at, run.completed_at) == (later.isoformat(), later.isoformat())
         (first, seed_first), (second, seed_second) = [
             (order, seed) for ordered, seed, order in orders if ordered == run_id
         ]
