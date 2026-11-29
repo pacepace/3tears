@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: the call context names its caller and its request's headers
+
+**Added:** `CallContext.identity` (`Identity | None`), the caller the server resolved and the authorizer allowed for
+the call, and `CallContext.headers` (`Mapping[str, str] | None`), the headers of the HTTP request that carried it
+(read-only, looked up in any case, `Authorization` included; the call's own POST in a stateful session; `None` over
+stdio), both read-only properties and keywords of the constructor defaulting to `None`. `Identity(..., host: Any =
+None)`: the host's own object for the caller, set by its identity provider or resolver and read by its own code
+(authorizer, `tools_for`, handlers); the package never reads it, and it takes no part in equality, hashing or
+`repr`. A host that kept its caller in a context variable of its own reads it from the call's context.
+
 ### mcp: each caller's own tools and instructions
 
 **Added:** `McpServer(..., tools_for: CallerToolProvider | None = None)`, in place of `registry=` or `tool_provider=`

@@ -49,6 +49,7 @@ from mcp.server.stdio import stdio_server as _stdio_server
 from mcp.server.subscriptions import ListenHandler
 from mcp.shared.exceptions import MCPDeprecationWarning
 from mcp.types.version import MODERN_PROTOCOL_VERSIONS
+from starlette.requests import HTTPConnection
 from threetears.observe import BuildOnce, contain, get_logger
 
 from threetears.mcp._mcp_sdk_internals import connection_of
@@ -796,7 +797,7 @@ class McpServer:
         cancelled = asyncio.Event()
         kwargs = dict(arguments)
         if tool.context_parameter is not None:
-            kwargs[tool.context_parameter] = self._call_context(tool_name, request, cancelled)
+            kwargs[tool.context_parameter] = self._call_context(tool_name, request, cancelled, identity)
         dropped: list[bool] = []
         try:
             result = await _handled(tool.handler(**kwargs), dropped)
@@ -892,6 +893,7 @@ class McpServer:
         tool_name: str,
         request: ServerRequestContext[Any, Any],
         cancelled: asyncio.Event,
+        identity: Identity,
     ) -> CallContext:
         """the :class:`CallContext` for one call, its channels bound to the SDK request it arrived on.
 
@@ -906,9 +908,14 @@ class McpServer:
         :ptype request: mcp.server.context.ServerRequestContext
         :param cancelled: the event the dispatch sets when the call is cancelled
         :ptype cancelled: asyncio.Event
+        :param identity: the caller, as resolved and authorized for the call
+        :ptype identity: Identity
         :return: the call's context
         :rtype: CallContext
         """
+        # the SDK attaches the HTTP request that carried the message (Streamable HTTP, either era); stdio has none
+        carrier = request.request
+        headers = carrier.headers if isinstance(carrier, HTTPConnection) else None
         session = request.session
         request_id = request.request_id
         meta = request.meta or {}
@@ -946,6 +953,8 @@ class McpServer:
             log_sender=_send_log,
             cancelled=cancelled,
             log_levels=allowed_levels,
+            identity=identity,
+            headers=headers,
         )
 
     def _note_undeliverable(self, tool_name: str, kind: str) -> None:

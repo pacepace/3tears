@@ -205,6 +205,8 @@ async def build(*, target: str, ctx: CallContext) -> dict:
 | `cancelled`, `wait_cancelled()` | Set when the call is cancelled: the client sent `notifications/cancelled` or went away. The handler itself sees the cancellation as `CancelledError` at its next `await`. The signal is for work the call started outside its own task, such as a worker thread or a task in a longer-lived group. `wait_cancelled()` returns only on cancellation; a call that ends normally never sets it, so whoever starts such a waiter stops it when the call returns. |
 | `log_levels` | The levels of log entry the client takes for this call (empty when it takes none); `log` sends nothing at any other. A handler that forwards the call elsewhere, over the 3tears mesh, asks for entries at these levels only. |
 | `tool_name`, `request_id` | The tool being called and the call's protocol request id. |
+| `identity` | The caller, the `Identity` the server resolved and the authorizer allowed for this call, `host` and all. `None` only in a context a test built without one. |
+| `headers` | The headers of the HTTP request that carried this call, read-only: names lower case, looked up in any case, `Authorization` included as sent. In a stateful session they are the call's own POST's. `None` over stdio. |
 
 The context holds no MCP SDK type, so a handler needs no SDK import to use it. Its parameter is
 passed by keyword, and may be annotated `CallContext | None` (or `Optional[CallContext]`) with a
@@ -218,13 +220,31 @@ of it included, or the qualified `threetears.mcp.CallContext`, is the call conte
 logged as a warning, once per tool and parameter, instead of passing it nothing in silence. An argument with the context's name, admitted by a
 schema that allows extra properties, is refused as an input validation error before the handler runs.
 A test of a handler builds its own `CallContext(tool_name=..., progress_token=..., progress_sender=...,
-log_sender=..., log_levels=...)` with senders that record what they are given (every level when `log_levels` is not
-given).
+log_sender=..., log_levels=..., identity=..., headers=...)` with senders that record what they are given (every
+level when `log_levels` is not given).
 
 A handler that serves a tool running elsewhere on the 3tears mesh hands the call its own context, and its client gets
 the remote tool's progress for its own progress token and its log entries at the levels it takes:
 `await ToolCallClient.call(name, version, arguments, updates=ctx)` (3tears-registry's README, "Updates while the call
 runs").
+
+### The host's own object on an identity
+
+`Identity(..., host=...)` carries whatever the host keeps about a caller (its user record, its session, its grants),
+from the identity provider or bearer resolver that builds the identity to the authorizer, `tools_for`, the
+instructions callable and each handler (`ctx.identity.host`). The package never reads it. It takes no part in
+equality, hashing or `repr`, so an unhashable or sensitive object is safe there, and two identities for one
+principal compare equal whatever each carries. A host that set the caller in a context variable of its own reads it
+from the call's context instead.
+
+```python
+async def resolve(token: str) -> Identity:
+    account = await accounts.by_token(token)
+    return Identity(principal_type="user", principal_id=account.id, host=account)
+
+async def whoami(*, ctx: CallContext) -> str:
+    return ctx.identity.host.handle
+```
 
 ### Progress, logging and cancellation over Streamable HTTP
 
