@@ -207,6 +207,39 @@ class TestAChangeRewritesOnlyItsParts:
         assert sorted(after) == ["GA", "NC", "PA", "VA"]
         assert all(after[state] == before[state] for state in after)
 
+    async def test_a_small_tables_change_rewrites_its_own_states_rows_and_locator_alone(
+        self, store: SharedArrowStore
+    ) -> None:
+        """Flips if a small table is held whole or packed, or its locator rewritten whole: a backend made with its
+        defaults cuts a 400-row table keyed by its race a part a state, and one state's change writes that state's
+        rows and its races' locator part, no row of another state (Pace, 2026-11-29: a change costs its own scopes'
+        rows at every size)."""
+        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": LOCATED})
+        try:
+            rows = _rows(400, 3, races=40)
+            await backend.apply([ChangePage(ROWS, "results", rows)])
+            tables = ("results", f"{_LOCATED}results")
+            before = {(table, part): held for table in tables for part, held in _files(store, table).items()}
+            assert (
+                sorted(_files(store, "results"))
+                == sorted(_files(store, f"{_LOCATED}results"))
+                == sorted(set(rows["state"].to_pylist()))
+            )
+            ga = rows.filter(pc.equal(rows["state"], "GA"))
+            moved = ga.set_column(3, "votes", pc.add(ga["votes"], 1))
+            applied = await backend.apply([ChangePage(ROWS, "results", moved)])
+            assert applied.parts["results"] == {"GA": True}
+            after = {(table, part): held for table in tables for part, held in _files(store, table).items()}
+            assert after.keys() == before.keys()
+            rewritten = {key for key, (_, inode) in after.items() if inode != before[key][1]}
+            assert ("results", "GA") in rewritten
+            # the locator's GA part at most (its races placed again where they were), never another state's file
+            assert rewritten <= {("results", "GA"), (f"{_LOCATED}results", "GA")}, sorted(rewritten)
+            counted = pa.ipc.open_file(pa.memory_map(str(after[("results", "GA")][0]))).read_all()
+            assert counted.num_rows == ga.num_rows
+        finally:
+            await backend.close()
+
 
 def _duckdb_apply(
     db: duckdb.DuckDBPyConnection, table: str, key: Sequence[str], pages: Sequence[ChangePage], whole: bool
@@ -269,7 +302,13 @@ class TestTheVersionEqualsDuckDB:
             if rule.locator is not None:
                 current = store.current
                 assert current is not None
-                assert held_parts(store.root, current.name, f"{_LOCATED}results").keys() == {WHOLE_PART}
+                # the locator is a part a state like its table (a change rewrites its own states' locator alone),
+                # each part holding the races of its state, every race the version holds placed once
+                located = held_parts(store.root, current.name, f"{_LOCATED}results")
+                assert set(held_parts(store.root, current.name, "results")) <= located.keys()
+                for state, path in located.items():
+                    pairs = pa.ipc.open_file(pa.memory_map(str(path))).read_all()
+                    assert set(pairs["part"].to_pylist()) == {state}
         finally:
             db.close()
             await backend.close()

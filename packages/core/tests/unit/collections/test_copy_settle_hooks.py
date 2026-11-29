@@ -1,7 +1,7 @@
 """The hooks a product's settle and retention plug into the shared copy
 (:mod:`threetears.core.collections.shared_copy`): rows let go after a change, by key and inside a pack; the deleted rows as held and the applied version read in the
 worker; a whole settle after a start that read L3 whole; a merge policy that sees each run's time and model; and a
-table cut again as it crosses the split floor. Each fails on the copy before these hooks (reports R-1)."""
+table cut by its declared scope from its first change, at every size. Each fails on the copy before these hooks (reports R-1)."""
 
 from __future__ import annotations
 
@@ -132,7 +132,6 @@ async def _backend(
     merges: MergePolicy | None = None,
     pack_below: int = 0,
     run_times: RunTimes | None = None,
-    declared: PartDeclaration | None = None,
 ) -> SharedCopyBackend:
     return SharedCopyBackend(
         store,
@@ -143,7 +142,6 @@ async def _backend(
         preload=(copy_hooks.__name__,),
         pack_below=pack_below,
         run_times=run_times,
-        declared=declared,
     )
 
 
@@ -492,26 +490,28 @@ def _followed(name: str) -> FollowedTable:
     return FollowedTable(name=name, key=_KEY, columns=columns, scope=("state", "state:"))
 
 
-class TestRecutAsATableGrows:
-    async def test_a_table_crossing_the_floor_is_cut_by_its_declared_scope_from_the_next_change(
+class TestCutByItsScopeFromTheStart:
+    """Pace, 2026-11-29: a scoped table is cut a part per scope value at every size, from its first change, never held
+    whole under a size floor and re-cut whole as it grows."""
+
+    async def test_a_small_scoped_table_is_cut_by_its_declared_scope_from_its_first_change(
         self, store: SharedArrowStore
     ) -> None:
-        """Flips if a table's parts are fixed as made: declared with its scope and no hardcoded list, a table under the
-        floor is one part; once a publish leaves it over the floor its rule splits it, and the next change to it cuts
-        it a part a state."""
-        declared = PartDeclaration(tables=(_followed("results"),), floor=8_000)
-        backend = await _backend(store, [("results", SCHEMA, PartRule("results", _KEY))], declared=declared)
+        """Flips if a small table is held whole: declared with its scope and no hardcoded list, its first change of
+        20 rows is cut a part a state, and the next change to one state rewrites that state's part alone."""
+        declared = PartDeclaration(tables=(_followed("results"),))
+        backend = await _backend(store, [("results", SCHEMA, declared.rules()["results"])])
         try:
-            small = await backend.apply([ChangePage(ROWS, "results", _rows("VA", 20))])
-            assert small.rules_changed == frozenset()
-            assert sorted(_inodes(store, "results")) == [WHOLE_PART]
-            grown = await backend.apply(
+            await backend.apply([ChangePage(ROWS, "results", _rows("VA", 20))])
+            assert sorted(_inodes(store, "results")) == ["VA"]
+            await backend.apply(
                 [ChangePage(ROWS, "results", pa.concat_tables([_rows(state, 200, start=100) for state in _STATES]))]
             )
-            assert grown.rules_changed == frozenset({"results"})
-            assert backend.rules["results"].split and backend.rules["results"].scope_column == "state"
+            before = _inodes(store, "results")
             await backend.apply([ChangePage(ROWS, "results", _rows("GA", 1, votes=9))])
-            assert sorted(_inodes(store, "results")) == sorted(_STATES)
+            after = _inodes(store, "results")
+            assert sorted(after) == sorted(_STATES)
+            assert {state for state in _STATES if after[state] != before[state]} == {"GA"}
             assert _held(store, "results", SCHEMA).num_rows == 20 + 1000 + 1
         finally:
             await backend.close()
@@ -521,21 +521,19 @@ class TestRecutAsATableGrows:
     ) -> None:
         # the totals L3 does not hold: a name, a key and a scope, no L3 columns
         totals = DeclaredTable(copy_hooks.TOTALS, ("state",), ("state", "state:"))
-        declared = PartDeclaration(tables=(_followed("results"), totals), floor=1)
+        rules = PartDeclaration(tables=(_followed("results"), totals)).rules()
+        assert rules[copy_hooks.TOTALS].scope_column == "state"
         backend = await _backend(
             store,
             [
-                ("results", SCHEMA, PartRule("results", _KEY)),
-                (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, PartRule(copy_hooks.TOTALS, ("state",))),
+                ("results", SCHEMA, rules["results"]),
+                (copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA, rules[copy_hooks.TOTALS]),
             ],
             hooks=copy_hooks.WholeTotals(),
-            declared=declared,
         )
         try:
-            first = await backend.apply([ChangePage(ROWS, "results", _rows("VA", 5))])
-            assert copy_hooks.TOTALS in first.rules_changed
-            assert backend.rules[copy_hooks.TOTALS].scope_column == "state"
-            assert sorted(_inodes(store, copy_hooks.TOTALS)) == [WHOLE_PART]
+            await backend.apply([ChangePage(ROWS, "results", _rows("VA", 5))])
+            assert sorted(_inodes(store, copy_hooks.TOTALS)) == ["VA"]
             await backend.apply([ChangePage(ROWS, "results", _rows("GA", 3))])
             assert sorted(_inodes(store, copy_hooks.TOTALS)) == ["GA", "VA"]
         finally:

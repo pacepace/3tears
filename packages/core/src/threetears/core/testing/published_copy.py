@@ -237,7 +237,7 @@ class SharedCopy:
     :ptype tables: Sequence[FollowedTable]
     :param workers: the query workers
     :ptype workers: int
-    :param rules: each table's parts; None holds each as one part (under the size floor)
+    :param rules: each table's parts; None cuts each by its declared scope (``copy_parts.part_rules``)
     :ptype rules: Mapping[str, PartRule] | None
     :param derived: tables the hooks derive, beside the followed ones: each one's columns and parts
     :ptype derived: Mapping[str, tuple[pa.Schema, PartRule]] | None
@@ -261,7 +261,7 @@ class SharedCopy:
         #: the store the copy publishes in
         self.store = SharedArrowStore(self._root / "shm", max_bytes=_STORE_BYTES)
         schemas = {table.name: pa.schema(list(rail_arrow_types(table.columns).items())) for table in tables}
-        held = dict(part_rules(tables, dict.fromkeys(schemas, 0)) if rules is None else rules)
+        held = dict(part_rules(tables) if rules is None else rules)
         for name, (schema, rule) in (derived or {}).items():
             schemas[name] = schema
             held[name] = rule

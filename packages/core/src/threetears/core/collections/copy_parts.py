@@ -1,14 +1,19 @@
-"""The parts a copied table is held in: one per value of its declared scope column once it is big, else one.
+"""The parts a copied table is held in: one per value of its declared scope column, at every size; one for a table
+with no scope column.
 
 **Why parts.** A copy publishes each version of a table as files, and a change rewrites the files its rows land in
 and links every other from the version before. Cut by the scope its table already declares (``delta_state_scope``,
 the copy's :attr:`~threetears.core.collections.copy_follower.FollowedTable.scope`: the state, for reports), a change
 to one state rewrites that state's rows, not the table's.
 
-**Why a size floor** (``design-copy-worker-backend.md``, decision 2). Every part is one more Arrow chunk a reader's
-DuckDB scans, at a fixed cost a chunk, so a small table cut in 51 reads slower than held whole, and saves its apply
-little: below :data:`SPLIT_FLOOR_BYTES` a table is one part (:data:`WHOLE_PART`). A table with no scope column is
-one part at every size.
+**At every size** (Pace, 2026-11-29). A scoped table under a size floor was held whole, so one state's change rewrote
+every state's rows of it: on election night's hot path, the copy's one serial apply worker, every small table and
+every table the copy derives was rewritten whole a change (reports' change-cost test: 17k rows of a one-state AP
+upload, 8,765 of them a 442-row state's geography; ~170k for one 87-row LSF run). A table is now cut by its scope
+from its first row, never held whole and re-cut as it grows, so a change costs its scopes' rows at every size. What
+the floor bought (``scripts/measure-copy-part-floor.py``, 2026-11-25): a read of a table as 51 chunks is 0.9-1.9 ms
+slower than as one, flat with size, against a rebuild of a whole small table per change. The apply worker is the
+one every page waits on; the reads spread over the query workers.
 
 **A key without the scope column.** A table keyed without its scope column (a result row keyed by its race) names,
 for a deleted key, no row that says its part. Such a table declares a locator: a key column naming one scope value
@@ -20,11 +25,12 @@ escaped (``e.`` and each other byte as ``.XX``), or for a value too long even so
 value names a part the store takes, and a part's name gives its value back (:func:`scope_of_part`; a hashed one's
 value is its rows' scope column).
 
-**Small scopes are packed** (``design-copy-worker-backend.md``, decision 2b). A split table's scope values holding
-under :data:`PACK_BELOW_BYTES` share a pack (:func:`pack_name`), filled to :data:`PACK_TARGET_BYTES`, so a version
-holds few, large files: each file is one more set of arrays a reader maps and frees, and DuckDB scans a chunk a file.
-The shared copy (``shared_copy``) cuts, routes and merges the packs; a scope value is in one pack or in parts of its
-own, never both.
+**Small scopes may be packed** (``design-copy-worker-backend.md``, decision 2b), by a copy that asks for it
+(``shared_copy.SharedCopyBackend``'s ``pack_below``; none by default): a split table's scope values holding under
+:data:`PACK_BELOW_BYTES` then share a pack (:func:`pack_name`), filled to :data:`PACK_TARGET_BYTES`, so a version
+holds fewer files. A change to one packed scope rewrites its whole pack, every other scope of it with it, so a copy
+whose changes must cost their own scopes' rows (reports') packs none. The shared copy (``shared_copy``) cuts, routes
+and merges the packs; a scope value is in one pack or in parts of its own, never both.
 
 **Arrow end to end.** Rows are split by one sort and one run-end encoding of the scope column, each part a slice of
 the sorted rows; a locator is a two-column Arrow table, matched by Arrow's hash kernels (``index_in``, ``is_in``),
@@ -50,7 +56,6 @@ __all__ = [
     "DeclaredTable",
     "TableShape",
     "PACK_TARGET_BYTES",
-    "SPLIT_FLOOR_BYTES",
     "WHOLE_PART",
     "is_pack",
     "pack_name",
@@ -65,43 +70,8 @@ __all__ = [
     "tier_part",
 ]
 
-#: the one part a table below the floor, or with no scope column, is held as
+#: the one part a table with no scope column is held as
 WHOLE_PART: Final = "all"
-
-#: a scoped table holding at least this many bytes (Arrow ``nbytes``) is cut a part per scope value; below it, one part.
-#:
-#: **Measured** 2026-11-25 (``scripts/measure-copy-part-floor.py``; Apple M4, pyarrow 25.0.1, DuckDB 1.5.6 on one
-#: thread, the fastest of 12-60 runs on a shared machine; a second run within 10-30% of these). A 7-column table (two
-#: texts and an int of key, two counts, a text, a ``timestamptz``; 76 bytes a row) over 51 scope values, and a 100-row
-#: change to one scope, half of it replacing held rows. A rebuild is the apply's: the held rows less those the change
-#: names (``arrow_keys.rows_named``), plus its rows, in key order, written as one Arrow IPC file to memory.
-#:
-#: ===========  ========  ==============  ================  ================
-#: rows         MB        whole rebuild   one part of 51    saved a change
-#: ===========  ========  ==============  ================  ================
-#: 1,000        0.07      0.26 ms         0.35 ms           none
-#: 10,000       0.74      1.35 ms         0.20 ms           1.1 ms
-#: 20,000       1.5       3.23 ms         0.24 ms           3.0 ms
-#: 50,000       3.8       7.59 ms         0.31 ms           7.3 ms
-#: 100,000      7.5       18.7 ms         0.46 ms           18.2 ms
-#: 200,000      15.1      37.0 ms         0.77 ms           36.3 ms
-#: 500,000      38.0      107 ms          3.7 ms            103 ms
-#: 1,000,000    76.0      315 ms          5.5 ms            310 ms
-#: ===========  ========  ==============  ================  ================
-#:
-#: A read of the table as 51 parts (51 chunks) against one part, over three queries (one state's group-by, every
-#: state's group-by, one race's rows): 0.9-1.9 ms slower a read from 1k to 50k rows, 0.1-1.8 ms at 100k-200k, flat with
-#: size (DuckDB's fixed cost a chunk; reports measured 2.8 against 0.7 ms at 16k rows, and Race Detail's 42 statements
-#: 20-30% faster whole), and even or faster split from 500k rows (-2.9 to +1.2 ms).
-#:
-#: **So:** a split saves each change landing in the table its whole rebuild less one part's, which grows with the
-#: table, and costs each read of it about 1.3 ms. At 16 MiB a change saves about 40 ms, the cost of some 30 reads.
-#: The saving lands on the copy's one serial apply worker, which every change waits on before any page shows it (the
-#: hot path on election night); the reads spread over the query workers. So the floor leans to the apply, short of
-#: splitting tables whose change saves only a few reads' worth (under 4 MB). 16 MB is also where reports cut by hand
-#: until now: every table it held whole was under 16 MB at the end of cobalt dev's 2026-10-30 night, and its long
-#: tables were split (``aibots_reports.pod.shared_backend.PER_STATE_TABLES``).
-SPLIT_FLOOR_BYTES: Final = 16 << 20
 
 #: a split table's scope value holding fewer bytes than this (Arrow ``nbytes``, all its runs) is packed with others
 #: (:func:`pack_name`), not held in parts of its own; one at or over it keeps its own.
@@ -111,7 +81,8 @@ SPLIT_FLOOR_BYTES: Final = 16 << 20
 #: for the replay's 2,240 files of ~200 arrays, 12.9 ms for 500 such files, 2.6 ms for 100 (the microbenchmark there:
 #: the stall grows with the arrays freed, never the bytes). Reports' long tables were a part a state, 51 parts, most
 #: of a few hundred KB (a 17 MiB table over 52 states averages 330 KB), and per-run tables a part a state and run. A
-#: part's rebuild costs its bytes (``SPLIT_FLOOR_BYTES``' table: 0.74 MB 1.35 ms, 1.5 MB 3.23 ms, 3.8 MB 7.59 ms), so a
+#: part's rebuild costs its bytes (measured 2026-11-25, ``scripts/measure-copy-part-floor.py``: 0.74 MB 1.35 ms,
+#: 1.5 MB 3.23 ms, 3.8 MB 7.59 ms), so a
 #: scope under 1 MiB held alone saves a change at most ~2 ms over a pack of :data:`PACK_TARGET_BYTES`, and costs every
 #: version a file and every read a chunk (0.9-1.9 ms a read for 51 chunks against one, the same table).
 PACK_BELOW_BYTES: Final = 1 << 20
@@ -120,7 +91,7 @@ PACK_BELOW_BYTES: Final = 1 << 20
 #: a pack holds under ``PACK_TARGET_BYTES + PACK_BELOW_BYTES``, and a change to one of its scopes rebuilds it whole.
 #:
 #: **Why 2 MiB.** The rebuild of a pack lands on the copy's one serial apply worker, which every change waits on (the
-#: hot path on election night; ``SPLIT_FLOOR_BYTES``' reasoning leans to the apply the same way): at most 3 MiB rebuilt
+#: hot path on election night): at most 3 MiB rebuilt
 #: is ~3-6 ms (1.5 MB 3.23 ms, 3.8 MB 7.59 ms measured), against ~0.3 ms for one small scope alone, and only for a
 #: change landing in a small scope. In return a table's small scopes are ``bytes / 2 MiB`` files, not one a scope: the
 #: 17 MiB table of 52 states is 9 packs at most, not 52 parts. A change replacing held rows one for one writes in place
@@ -141,10 +112,6 @@ _TIER_MARK: Final = "-r"
 #: LSF run id has 14 digits (17937446339260), and a pattern of exactly 12 read no such name as a tier, so every whole
 #: change of a per-run table failed its apply ("a merge takes tiers alone", replay of 2026-11-03, run 2026-11-27)
 _TIER: Final = re.compile(r"^(?P<scope>.+)-r(?P<first>\d{12,})-(?P<last>\d{12,})-(?P<level>\d+)$")
-
-#: a table already split stays split until it holds under the floor divided by this: a table near the floor (a
-#: retention letting runs go, the next run adding them) would otherwise flip shape, and each flip rewrites it whole
-_STAY_SPLIT_DIVISOR: Final = 2
 
 #: the longest a scope value's part name may be: the store takes a part name of 128 at most
 #: (``shared_arrow.plain_name``), and a per-run part adds its runs and level to it (:func:`tier_part`, 30 more for
@@ -259,45 +226,30 @@ class DeclaredTable:
 
 def part_rules(
     tables: Sequence[TableShape],
-    sizes: Mapping[str, int],
     *,
     locators: Mapping[str, str] = EMPTY,
     runs: Mapping[str, str] = EMPTY,
-    held: Mapping[str, PartRule] = EMPTY,
-    floor: int = SPLIT_FLOOR_BYTES,
 ) -> Mapping[str, PartRule]:
-    """each table's parts: by its declared scope column when it holds at least ``floor`` bytes, else one part; a table
-    with no scope column is one part.
-
-    A scoped table whose key lacks its scope column must be given a locator at every size, so a declaration missing
-    one is refused when it is made, not when the table first grows past the floor.
+    """each table's parts: by its declared scope column, at every size (the module's docstring: why); a table with no
+    scope column is one part.
 
     :param tables: the copied tables, each with its declared scope (:class:`TableShape`: ``FollowedTable.scope``, a
         :class:`DeclaredTable`'s)
     :ptype tables: Sequence[TableShape]
-    :param sizes: each table's bytes as the copy holds it (Arrow ``nbytes``); every table must be named
-    :ptype sizes: Mapping[str, int]
     :param locators: each table keyed without its scope column, and the key column naming its scope value
     :ptype locators: Mapping[str, str]
-    :param runs: each per-run table and its run column: split, it is cut by scope value and run, in tiers
-        (:attr:`PartRule.run_column`); held as one part, by nothing
+    :param runs: each per-run table and its run column: it is cut by scope value and run, in tiers
+        (:attr:`PartRule.run_column`)
     :ptype runs: Mapping[str, str]
-    :param held: the rules the copy holds its tables by now: a table split stays split down to half the floor
-    :ptype held: Mapping[str, PartRule]
-    :param floor: the bytes a table is split at (:data:`SPLIT_FLOOR_BYTES`)
-    :ptype floor: int
     :return: table -> its rule, read-only
     :rtype: Mapping[str, PartRule]
-    :raises ValueError: for a table with no size, a scoped table keyed without its scope and no locator, or a locator
-        for a table not given or not scoped
+    :raises ValueError: for a scoped table keyed without its scope and no locator, or a locator or run column for a
+        table not given or not scoped
     """
     named = frozenset(table.name for table in tables)
     stray = sorted((set(locators) | set(runs)) - named)
     if stray:
         raise ValueError(f"locators or run columns for tables not copied: {stray}")
-    unsized = sorted(named - set(sizes))
-    if unsized:
-        raise ValueError(f"no size for {unsized}: a table's parts follow its size")
     rules: list[tuple[str, PartRule]] = []
     for table in tables:
         key = tuple(table.key)
@@ -309,52 +261,38 @@ def part_rules(
                 )
             rules.append((table.name, PartRule(table.name, key)))
             continue
-        column = table.scope[0]
-        # the declaration is checked at every size: a locator missing is refused now, not when the table grows
-        declared = PartRule(table.name, key, scope_column=column, locator=locator, run_column=runs.get(table.name))
-        was_split = table.name in held and held[table.name].split
-        big = sizes[table.name] >= (floor // _STAY_SPLIT_DIVISOR if was_split else floor)
-        rules.append((table.name, declared if big else PartRule(table.name, key)))
+        rule = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=runs.get(table.name))
+        rules.append((table.name, rule))
     return frozen(rules)
 
 
 @dataclass(frozen=True, slots=True)
 class PartDeclaration:
-    """what a copy's tables declare about their parts, so the copy cuts them again as they grow
-    (``shared_copy.SharedCopyBackend``'s ``declared``): after each publish the copy sizes its tables and asks
-    :meth:`rules`, and a table crossing :data:`SPLIT_FLOOR_BYTES` (or falling under half of it) is held by its new rule
-    from the next change, rewritten whole in its new shape as that change lands. No table list is written by hand: a
-    table is split by the scope it declares (``FollowedTable.scope``, ``delta_state_scope``).
+    """what a copy's tables declare about their parts (:meth:`rules`): no table list is written by hand, a table is
+    cut by the scope it declares (``FollowedTable.scope``, ``delta_state_scope``) from its first row.
 
     :ivar tables: the copied tables and a product's derived tables, each by its shape (:class:`TableShape`: a name, a
         key, a scope; a derived table a :class:`DeclaredTable`)
     :ivar locators: each table keyed without its scope column, and the key column naming its scope value
     :ivar runs: each per-run table and its run column
-    :ivar floor: the bytes a table is split at
     """
 
     tables: tuple[TableShape, ...]
     locators: Mapping[str, str] = EMPTY
     runs: Mapping[str, str] = EMPTY
-    floor: int = SPLIT_FLOOR_BYTES
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
         object.__setattr__(self, "locators", frozen(self.locators))
         object.__setattr__(self, "runs", frozen(self.runs))
 
-    def rules(self, sizes: Mapping[str, int], held: Mapping[str, PartRule] = EMPTY) -> Mapping[str, PartRule]:
-        """each declared table's rule at these sizes (:func:`part_rules`); a table with no size holds nothing yet.
+    def rules(self) -> Mapping[str, PartRule]:
+        """each declared table's rule (:func:`part_rules`).
 
-        :param sizes: each table's bytes as the copy holds it
-        :ptype sizes: Mapping[str, int]
-        :param held: the rules the copy holds its tables by now (a split table stays split down to half the floor)
-        :ptype held: Mapping[str, PartRule]
         :return: table -> its rule, read-only
         :rtype: Mapping[str, PartRule]
         """
-        sized = frozen((table.name, int(sizes.get(table.name, 0))) for table in self.tables)
-        return part_rules(self.tables, sized, locators=self.locators, runs=self.runs, held=held, floor=self.floor)
+        return part_rules(self.tables, locators=self.locators, runs=self.runs)
 
 
 def tier_part(scope: str, level: int, first: int, last: int) -> str:

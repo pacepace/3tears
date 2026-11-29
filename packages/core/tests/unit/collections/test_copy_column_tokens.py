@@ -12,7 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from threetears.core.collections.copy_parts import PartRule, is_pack
+from threetears.core.collections.copy_parts import PACK_BELOW_BYTES, PartRule, is_pack
 from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, held_parts
 from threetears.core.shared_arrow import FileTokens, SharedArrowStore, file_tokens
 
@@ -118,7 +118,8 @@ class TestAVoteOnlyChangeKeepsStaticTokens:
     async def test_on_a_pack_of_small_scopes(self, store: SharedArrowStore) -> None:
         """Flips if a pack is written unstamped: a vote in one small state rewrites its pack, which keeps every static
         column's token (the pack's other states' rows unmoved); the counts' token moves."""
-        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE})
+        # packs are a copy's own ask (``pack_below``; none by default)
+        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=PACK_BELOW_BYTES)
         try:
             states = [f"S{n:02d}" for n in range(20)]
             await backend.apply(

@@ -10,18 +10,20 @@ version it applies to read-only, and it writes each part it rewrites into a resu
 version it was applied to (``SharedArrowStore.publish`` with ``base=``), each rewritten part's file linked from the
 result, never copied, and every other part's file kept as the base's own. A change costs its parts, not its table's.
 
-**The parts** follow :mod:`~threetears.core.collections.copy_parts`: a table split by its declared scope above the size
-floor is a part per scope value; a per-run table (``PartRule.run_column``) a part per scope value and run, in tiers
+**The parts** follow :mod:`~threetears.core.collections.copy_parts`: a table split by its declared scope is a part per
+scope value at every size; a per-run table (``PartRule.run_column``) a part per scope value and run, in tiers
 (:func:`~threetears.core.collections.copy_parts.tier_part`), merged by :meth:`SharedCopyBackend.merge` as a publish of
 its own (never between a change and the pages that show it, its merge job); every other table one part
 (:data:`~threetears.core.collections.copy_parts.WHOLE_PART`). A table whose held parts are not the shape its rule
-names now (it crossed the floor) is rewritten whole in the new shape. A split table keyed without its scope column is
+names (a version a copy of other rules published) is rewritten whole in its rule's shape by the next change to it. A split table keyed without its scope column is
 found through its locator (:class:`~threetears.core.collections.copy_parts.Locator`), published in the version beside
-it as ``__located__<table>`` (:data:`_LOCATED_PREFIX`), so the worker reads it with the parts and the serving process
-holds no copy of it.
+it as ``__located__<table>`` (:data:`_LOCATED_PREFIX`), a part a scope value like the table (each holding the locator
+values of its scope), so the worker reads it with the parts, the serving process holds no copy of it, and a change
+rewrites the locator parts of the scopes it lands in alone.
 
-**Few, large files a version** (decision 2b). A split table's scope values under ``copy_parts.PACK_BELOW_BYTES``
-share packs (``copy_parts.pack_name``) filled to ``copy_parts.PACK_TARGET_BYTES``, named in the version beside it as
+**Fewer files a version, when asked** (decision 2b). A copy given ``pack_below`` (none by default: a change to a
+packed scope rewrites its whole pack, every other scope of it with it) packs a split table's scope values under it into
+packs (``copy_parts.pack_name``) filled to ``copy_parts.PACK_TARGET_BYTES``, named in the version beside it as
 ``__packed__<table>`` (:data:`_PACKED_PREFIX`: each packed scope value's part name and its pack). A row of a packed
 scope lands in its pack, whatever its run; every other row as above. A whole change cuts the table afresh, packed; a
 change rewrites the packs and parts it lands in alone, a pack grown past ``PACK_TARGET_BYTES + PACK_BELOW_BYTES``
@@ -79,10 +81,6 @@ L3 does not (reports' snapshots' ``most_recent_ind``, the newest upload of each 
 version's held rows (:meth:`AppliedTables.table`, mapped), and gives back the change's rows with them computed and any
 held row whose value moved, written with the change. All are module-level objects, pickled to the worker by name.
 
-**Parts follow the declared scope as tables grow.** Given ``declared`` (``copy_parts.PartDeclaration``), the copy sizes
-its tables after each change's publish and holds each by the rule its size names (``copy_parts.part_rules``): a table
-crossing ``SPLIT_FLOOR_BYTES`` is cut by its scope from the next change to it, with no table list written by hand.
-
 **Moved from reports** (``aibots_reports.pod.follower_parts`` and ``shared_backend``): the part rewrite (``_part_rows``,
 ``_in_place``, ``_in_key_order``), tiers and their merge by count, ``held_parts``, ``file_name``, the change's publish
 on its base with its mark (:data:`MARK_TABLE`), the let-go drop (``drop_let_go``, now :class:`LetGoRows`), the whole
@@ -135,11 +133,9 @@ from threetears.core.collections.copy_pieces import (
     reload_piece_bytes,
 )
 from threetears.core.collections.copy_parts import (
-    PACK_BELOW_BYTES,
     PACK_TARGET_BYTES,
     WHOLE_PART,
     Locator,
-    PartDeclaration,
     PartRule,
     is_pack,
     pack_name,
@@ -242,7 +238,11 @@ LEAVE: Final = "leave"
 _PART_SEPARATOR: Final = "@"
 _TABLE_SUFFIX: Final = ".arrow"
 
-#: a split table's locator is published beside it as this prefix and its name, one part (:data:`WHOLE_PART`)
+#: a split table's locator is published beside it as this prefix and its name, a part a scope value (its part name,
+#: ``copy_parts.part_name``) holding that scope's locator values. WHY a part a scope: held as one part, every change
+#: rewrote the whole table's locator (550 rows of reports' extract for a 442-row state's change, 2026-11-28), against
+#: Pace's rule that a change rewrites its own scopes' rows alone. A version written with the locator as one part
+#: (:data:`WHOLE_PART`) is cut a part a scope by the next change to its table
 _LOCATED_PREFIX: Final = "__located__"
 
 #: a split table's packs index is published beside it as this prefix and its name, one part (:data:`WHOLE_PART`): each
@@ -253,9 +253,16 @@ _PACKED_PREFIX: Final = "__packed__"
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
 
 #: the most files a version of the copy holds before a merge is due to pack its small parts (every table's parts, its
-#: schema file, its locator and packs index, the mark). A version over it makes a merge due (:meth:`SharedCopyBackend.
-#: merge`) that packs every scope value under ``copy_parts.PACK_TARGET_BYTES``, not only those under
-#: ``PACK_BELOW_BYTES``, until it is under again or nothing is left to pack (said at WARNING).
+#: schema file, its locator and packs index, the mark). A version over it is said at WARNING; for a copy that packs
+#: (``pack_below``) it makes a merge due (:meth:`SharedCopyBackend.merge`) that packs every scope value under
+#: ``copy_parts.PACK_TARGET_BYTES``, not only those under ``PACK_BELOW_BYTES``, until it is under again or nothing is
+#: left to pack.
+#:
+#: **Unpacked, the default** (Pace, 2026-11-29: a change rewrites only its own scopes' rows), a version holds a file
+#: a scope value of every scoped table (and a scope's tiers, for a per-run table), so its bound is the layout's, not
+#: this number: reports' change-cost night (49 states) held 49 files a state-scoped table and ~1,200 a per-run LSF
+#: table, ~8-9.5k a version (measured 2026-11-28), over this bound, against the 2,240 files whose let-go stalled the
+#: loop 35-37 ms below. That trade is open, said at WARNING as the copy crosses the bound.
 #:
 #: **Why 512** (decision 2b; ``research-shared-arrow-free.md``). Letting a version go frees every array of its files,
 #: and glibc consolidated the small frees in one ``free()`` holding the GIL: 35-37 ms for the replay's 2,240 files
@@ -628,9 +635,6 @@ class Applied:
     :ivar let_go: what the hooks let go of it, published right after it (:class:`DerivedPages`'s ``let_go``); None for
         nothing let go, or a let-go that failed (said at ERROR: the copy keeps those rows until a later settle lets
         them go again)
-    :ivar rules_changed: the tables whose rule the copy's declaration changed after this publish (they crossed the
-        split floor, :class:`~threetears.core.collections.copy_parts.PartDeclaration`): the next change to each cuts
-        it in its new shape
     """
 
     version: str
@@ -641,7 +645,6 @@ class Applied:
     files: int = 0
     merge_due: bool = False
     let_go: LetGone | None = None
-    rules_changed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -729,8 +732,8 @@ class ApplyPlan:
         (``arrow_keys.stored_instants``)
     :ivar reloads: the tables a reload staged, put in place of the version's before the pages apply over them
         (:meth:`SharedCopyBackend.publish_reload`); none for a change
-    :ivar pack_below: a split table's scope value under this many bytes is packed (``copy_parts.PACK_BELOW_BYTES``);
-        0 packs none
+    :ivar pack_below: a split table's scope value under this many bytes is packed (``copy_parts.PACK_BELOW_BYTES``,
+        when the copy asks for packs); 0 packs none
     :ivar pack_target: a pack is filled to this many bytes (``copy_parts.PACK_TARGET_BYTES``)
     :ivar unpacked: tables cut without packs (a per-scope reload's staging: its parts swap in by scope)
     :ivar canonical: each table and its key columns held as text in one spelling, with their SQL types
@@ -749,7 +752,7 @@ class ApplyPlan:
     merges: MergePolicy = ByCount()
     instants: tuple[tuple[str, frozenset[str]], ...] = ()
     reloads: tuple[Reloaded, ...] = ()
-    pack_below: int = PACK_BELOW_BYTES
+    pack_below: int = 0
     pack_target: int = PACK_TARGET_BYTES
     unpacked: frozenset[str] = frozenset()
     canonical: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
@@ -782,7 +785,7 @@ class _MergePlan:
     rules: tuple[tuple[str, PartRule], ...]
     policy: MergePolicy
     schemas: tuple[tuple[str, pa.Schema], ...] = ()
-    pack_below: int = PACK_BELOW_BYTES
+    pack_below: int = 0
     pack_target: int = PACK_TARGET_BYTES
     max_files: int = _MAX_VERSION_FILES
     run_times: RunTimes | None = None
@@ -799,6 +802,8 @@ class _LetGoPlan:
     instants: tuple[tuple[str, frozenset[str]], ...]
     canonical: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
     let_go: tuple[tuple[str, str], ...]
+    pack_below: int = 0
+    pack_target: int = PACK_TARGET_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -828,7 +833,7 @@ class _Tables:
     whole: frozenset[str]
     merges: MergePolicy = ByCount()
     instants: Mapping[str, frozenset[str]] = EMPTY
-    pack_below: int = PACK_BELOW_BYTES
+    pack_below: int = 0
     pack_target: int = PACK_TARGET_BYTES
     unpacked: frozenset[str] = frozenset()
     canonical: Mapping[str, Mapping[str, str]] = EMPTY
@@ -1563,10 +1568,7 @@ def _apply_table(
         _write_index(result, packed, fresh_index)
         located_rows = rows if rule.locator is not None and rule.split else None
         fresh = Locator() if located_rows is None else Locator().extended(rule, located_rows)
-        if fresh.located.num_rows:
-            result.write(f"{_LOCATED_PREFIX}{table}", WHOLE_PART, fresh.located)
-        elif located:
-            result.drop(f"{_LOCATED_PREFIX}{table}", WHOLE_PART)
+        _write_locator(result, table, located, Locator(), fresh, whole=True)
         return _TableApplied(frozen(after), _concat(schema, gone), touched)
     by_part = _cut(rule, change.rows, held, index=index)
     #: the index pairs of packs this change made new or cut again
@@ -1611,7 +1613,7 @@ def _apply_table(
         kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=pa.array(repacked, pa.string()))))
         _write_index(result, packed, pa.concat_tables([kept, *recut]))
     if rule.locator is not None and rule.split and written is not None:
-        result.write(f"{_LOCATED_PREFIX}{table}", WHOLE_PART, locator.extended(rule, change.rows).located)
+        _write_locator(result, table, located, locator, locator.extended(rule, change.rows))
     return _TableApplied(frozen(after), _concat(schema, gone), touched)
 
 
@@ -1705,12 +1707,57 @@ def _apply_pages(
     return settled, after
 
 
-def _locator_of(files: Mapping[str, Any], table: str, locators: Mapping[str, Locator]) -> Locator:
-    """a table's locator: ``locators``' (a per-scope reload's), else the version's file's, else none."""
+def _locator_of(files: Mapping[str, Any], table: str, locators: Mapping[str, Locator] = EMPTY) -> Locator:
+    """a table's locator: ``locators``' (a per-scope reload's), else the version's locator parts mapped together (each
+    a scope's values, so no value is in two; their pages the store's, never copied), else none."""
     if table in locators:
         return locators[table]
     located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
-    return Locator(_map(located[WHOLE_PART])) if WHOLE_PART in located else Locator()
+    if not located:
+        return Locator()
+    return Locator(pa.concat_tables([_map(path, _INDEX) for _, path in sorted(located.items())]))
+
+
+def _write_locator(
+    result: _Result, table: str, held: Collection[str], before: Locator, after: Locator, *, whole: bool = False
+) -> None:
+    """a split table's locator parts (:data:`_LOCATED_PREFIX`) as ``after`` places its values: with ``whole``, or over
+    a locator held as one part, every scope's part written and every other held part dropped; else only the parts
+    whose values moved (a value new, or placed in another scope than ``before`` placed it: its new scope's part and its
+    old), each written with its scope's values or dropped when none is left (a drop of a part the version never held
+    is left out of its publish). One hash lookup and a filter a part written, never a Python object a value.
+
+    :param result: the job's result
+    :ptype result: _Result
+    :param table: the table
+    :ptype table: str
+    :param held: the locator parts the version holds
+    :ptype held: Collection[str]
+    :param before: the locator before the change
+    :ptype before: Locator
+    :param after: the locator after it
+    :ptype after: Locator
+    :param whole: whether every part is written afresh
+    :ptype whole: bool
+    """
+    name = f"{_LOCATED_PREFIX}{table}"
+    placed = after.located[_INDEX_PACK].combine_chunks()
+    if whole or WHOLE_PART in held:
+        affected = frozenset(pc.unique(placed).to_pylist()) | frozenset(held)
+    else:
+        values = after.located[_INDEX_SCOPE].combine_chunks()
+        at = pc.index_in(values, value_set=before.located[_INDEX_SCOPE].combine_chunks())
+        was = before.located[_INDEX_PACK].combine_chunks().take(at)
+        moved = pc.fill_null(pc.not_equal(was, placed), True)
+        affected = frozenset(pc.unique(placed.filter(moved)).to_pylist()) | frozenset(
+            pc.unique(was.filter(moved).drop_null()).to_pylist()
+        )
+    for part in sorted(affected):
+        rows = after.located.filter(pc.equal(placed, part))
+        if rows.num_rows:
+            result.write(name, part, rows.combine_chunks())
+        else:
+            result.drop(name, part)
 
 
 def _held_named(tables: _Tables, table: str, keys: pa.Table, files: Mapping[str, Any], locator: Locator) -> pa.Table:
@@ -1957,9 +2004,7 @@ def _let_go_split_parts(
     if rule.scope_column in columns:
         scopes = parts_of_keys(rule, gone)
     elif rule.locator is not None and rule.locator in columns:
-        located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
-        locator = Locator(_map(located[WHOLE_PART])) if WHOLE_PART in located else Locator()
-        scopes = parts_of_keys(rule, gone.select([rule.locator]), locator)
+        scopes = parts_of_keys(rule, gone.select([rule.locator]), _locator_of(files, table))
     if scopes is None:
         return frozenset(held)
     index = _index_of(files, table)
@@ -2060,6 +2105,8 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         whole=frozenset(),
         instants=frozen(plan.instants),
         canonical=frozen((table, frozen(columns)) for table, columns in plan.canonical),
+        pack_below=plan.pack_below,
+        pack_target=plan.pack_target,
     )
     with context.result.writing() as step:
         result = _Result(step, [], files)
@@ -2425,18 +2472,18 @@ def _reloaded(tables: _Tables, files: Mapping[str, Any], reloads: Sequence[Reloa
                 view[file_name(packed_name, WHOLE_PART)] = VersionFile(Path(path), Path(path).stat().st_size)
                 swaps.append((packed_name, WHOLE_PART, path))
         held_located = _parts_of(files, located_name)
+        staged_locator = Locator() if reload.located is None else Locator(_map(Path(reload.located), _INDEX))
         if scope is None:
-            if WHOLE_PART in held_located:
-                del view[file_name(located_name, WHOLE_PART)]
-                swaps.append((located_name, WHOLE_PART, None))
-            if reload.located is not None:
-                path = reload.located
-                view[file_name(located_name, WHOLE_PART)] = VersionFile(Path(path), Path(path).stat().st_size)
-                swaps.append((located_name, WHOLE_PART, path))
+            # a whole reload's locator is its own, staged as one file and published a part a scope
+            for part in sorted(held_located):
+                del view[file_name(located_name, part)]
+            if staged_locator.located.num_rows or held_located:
+                _write_locator(result, table, held_located, Locator(), staged_locator, whole=True)
+            locators.append((table, staged_locator))
         elif reload.located is not None:
-            now = Locator(_map(held_located[WHOLE_PART])) if WHOLE_PART in held_located else Locator()
-            merged = now.overlaid(Locator(_map(Path(reload.located))))
-            result.write(located_name, WHOLE_PART, merged.located)
+            now = _locator_of(files, table)
+            merged = now.overlaid(staged_locator)
+            _write_locator(result, table, held_located, now, merged)
             locators.append((table, merged))
     return _ReloadView(
         files=frozen(view.items()),
@@ -2693,8 +2740,9 @@ class SharedCopyBackend:
         (``arrow_keys.CANONICAL_CASTS``: a ``NUMERIC``, a UUID): kept in it, of rows and keys alike, as each change is
         applied (``copy_reads.canonical_keys`` names them from the followed tables), so a lookup spells only its keys
     :ptype canonical: Mapping[str, Mapping[str, str]]
-    :param pack_below: a split table's scope value under this many bytes is packed (``copy_parts.PACK_BELOW_BYTES``);
-        0 packs none
+    :param pack_below: a split table's scope value under this many bytes is packed (``copy_parts.PACK_BELOW_BYTES``
+        for a copy that wants fewer files); 0, the default, packs none, so a change rewrites only its own scopes' rows
+        (Pace, 2026-11-29: a change to a packed scope rewrites its whole pack)
     :ptype pack_below: int
     :param pack_target: a pack is filled to this many bytes (``copy_parts.PACK_TARGET_BYTES``)
     :ptype pack_target: int
@@ -2703,10 +2751,6 @@ class SharedCopyBackend:
     :param run_times: where the runs' times and models are held (:class:`RunTimes`), so ``merges`` sees them; None
         for none (``MergePolicy.due`` is given None)
     :ptype run_times: RunTimes | None
-    :param declared: the tables' declared scopes (``copy_parts.PartDeclaration``): after each change's publish the copy
-        sizes its tables and holds each by the rule its size names now (a table crossing ``SPLIT_FLOOR_BYTES`` is cut
-        by its scope from the next change to it). None keeps ``rules`` until :meth:`use_rules`
-    :ptype declared: PartDeclaration | None
     :param columns: columns computed over each change's rows in the apply worker before it is written
         (:class:`ColumnHooks`); None for none
     :ptype columns: ColumnHooks | None
@@ -2727,11 +2771,10 @@ class SharedCopyBackend:
         preload: Sequence[str] = (),
         instants: Mapping[str, Collection[str]] = EMPTY,
         canonical: Mapping[str, Mapping[str, str]] = EMPTY,
-        pack_below: int = PACK_BELOW_BYTES,
+        pack_below: int = 0,
         pack_target: int = PACK_TARGET_BYTES,
         max_files: int = _MAX_VERSION_FILES,
         run_times: RunTimes | None = None,
-        declared: PartDeclaration | None = None,
         columns: ColumnHooks | None = None,
     ) -> None:
         if pack_below < 0 or pack_target <= 0 or max_files <= 0:
@@ -2756,7 +2799,6 @@ class SharedCopyBackend:
                     f"the runs' times are held in {run_times.table!r}: a table the copy holds, with its columns"
                 )
         self._run_times = run_times
-        self._declared = declared
         if columns is not None:
             _check_computed(self._schemas, self._rules, columns)
         self._columns = columns
@@ -2963,17 +3005,16 @@ class SharedCopyBackend:
             outcome: _Outcome = done.value
             version = f"c-{self._next}"
             try:
-                files, sizes = await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, mark)
+                files = await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, mark)
                 self._next += 1
                 over = self._said_over(version, files)
                 if outcome.let_go and done.segment is not None:
                     # the let-go's rows are files of this change's result: held open until its publish is done
-                    let_gone, sizes, let_go_due = await self._let_go_after(version, outcome.let_go, done.segment, sizes)
+                    let_gone, let_go_due = await self._let_go_after(version, outcome.let_go, done.segment)
                     over = over or let_go_due
             finally:
                 if done.segment is not None:
                     await asyncio.to_thread(done.segment.close)
-            changed = self._regrown(sizes)
         parts: dict[str, dict[str, bool]] = {}
         for table, part, _path in outcome.staged:
             parts.setdefault(table, {})[part] = True
@@ -2989,18 +3030,17 @@ class SharedCopyBackend:
             files=files,
             merge_due=outcome.pack_due or over,
             let_go=let_gone,
-            rules_changed=changed,
         )
 
     async def _let_go_after(
-        self, version: str, let_go: tuple[tuple[str, str], ...], segment: MappedSegment, sizes: Mapping[str, int]
-    ) -> tuple[LetGone | None, Mapping[str, int], bool]:
+        self, version: str, let_go: tuple[tuple[str, str], ...], segment: MappedSegment
+    ) -> tuple[LetGone | None, bool]:
         """what a change's hooks let go, let go from its version in the apply worker and published right after it,
         under the same apply turn (the caller holds ``_applying``). A failure publishes nothing more and is said at
         ERROR: the change is published, and the copy keeps the rows until a later settle lets them go again.
 
-        :return: what was let go (None on a failure), the tables' sizes as the copy holds them now, and whether a merge
-            is due after it (small parts to pack, or more files than the bound)
+        :return: what was let go (None on a failure), and whether a merge is due after it (small parts to pack, or
+            more files than the bound)
         """
         files = segment.files
         plan = _LetGoPlan(
@@ -3010,6 +3050,8 @@ class SharedCopyBackend:
             instants=self._instants,
             canonical=self._canonical,
             let_go=tuple((table, str(files[name])) for table, name in let_go),
+            pack_below=self._pack_below,
+            pack_target=self._pack_target,
         )
         try:
             done = await self._pool.run(
@@ -3029,16 +3071,14 @@ class SharedCopyBackend:
                 extra={"version": version, "tables": sorted(table for table, _ in let_go)},
                 level="error",
             )
-            return None, sizes, False
+            return None, False
         outcome: _Outcome = done.value
         published: str | None = None
         over = False
         try:
             if outcome.parts:
                 published = f"c-{self._next}"
-                count, sizes = await asyncio.to_thread(
-                    self._publish_change, published, version, outcome, done.segment, None
-                )
+                count = await asyncio.to_thread(self._publish_change, published, version, outcome, done.segment, None)
                 self._next += 1
                 over = self._said_over(published, count)
         finally:
@@ -3053,24 +3093,8 @@ class SharedCopyBackend:
                 parts=frozen((table, frozen(done_parts)) for table, done_parts in parts.items()),
                 rows=frozen(outcome.lost),
             ),
-            sizes,
             outcome.pack_due or over,
         )
-
-    def _regrown(self, sizes: Mapping[str, int]) -> frozenset[str]:
-        """hold the tables by the rules their sizes name now (``declared``, :class:`~threetears.core.collections.
-        copy_parts.PartDeclaration`); the tables whose rule changed. On the event loop: a rule a table, no row read."""
-        if self._declared is None or not sizes:
-            return frozenset()
-        now = self._declared.rules(sizes, held=self._rules)
-        changed = frozenset(table for table, rule in now.items() if table in self._rules and self._rules[table] != rule)
-        if changed:
-            self._rules = _checked(self._schemas, {**self._rules, **{table: now[table] for table in changed}})
-            log.info(
-                "copied tables crossed the split floor: each is cut in its new shape by the next change to it",
-                extra={"extra_data": {"tables": {table: now[table].split for table in sorted(changed)}}},
-            )
-        return changed
 
     @property
     def whole_settle_due(self) -> bool:
@@ -3129,7 +3153,7 @@ class SharedCopyBackend:
             outcome: _Outcome = done.value
             version = f"c-{self._next}"
             try:
-                files, sizes = await asyncio.to_thread(
+                files = await asyncio.to_thread(
                     self._publish_change, version, current.name, outcome, done.segment, None
                 )
             finally:
@@ -3138,7 +3162,6 @@ class SharedCopyBackend:
             self._next += 1
             self._whole_due = False
             over = self._said_over(version, files)
-            changed = self._regrown(sizes)
         parts: dict[str, dict[str, bool]] = {}
         for table, part, name in outcome.parts:
             parts.setdefault(table, {})[part] = name is not None
@@ -3153,7 +3176,6 @@ class SharedCopyBackend:
             files=files,
             merge_due=outcome.pack_due or over,
             let_go=let_gone,
-            rules_changed=changed,
         )
 
     def _held_largest(self, base: str | None, pages: Sequence[ChangePage]) -> Mapping[str, int]:
@@ -3170,15 +3192,17 @@ class SharedCopyBackend:
         )
 
     def _said_over(self, version: str, files: int) -> bool:
-        """whether a version holds more files than the bound, said at WARNING as the copy crosses it."""
+        """whether a merge is due for a version holding more files than the bound: said at WARNING as the copy crosses
+        it, and due only for a copy that packs (``pack_below``): one that packs none has no merge to make of it."""
         over = files > self._max_files
         if over and not self._over:
             log.warning(
-                "the copy's version holds more files than its bound: a merge packs its small parts",
+                "the copy's version holds more files than its bound"
+                + (": a merge packs its small parts" if self._pack_below > 0 else "; it packs none"),
                 extra={"extra_data": {"version": version, "files": files, "max_files": self._max_files}},
             )
         self._over = over
-        return over
+        return over and self._pack_below > 0
 
     def reload_run(
         self,
@@ -3238,10 +3262,9 @@ class SharedCopyBackend:
 
     def _publish_change(
         self, version: str, base: str | None, outcome: _Outcome, segment: MappedSegment | None, mark: int | None
-    ) -> tuple[int, Mapping[str, int]]:
+    ) -> int:
         """publish a change's result on its base (a thread's: IO alone, each written part linked, never copied; a
-        reload's staged parts linked from where it staged them); the files the version holds, and each table's bytes
-        (its parts' files') when the copy follows its declaration (``declared``), else none."""
+        reload's staged parts linked from where it staged them); the files the version holds."""
         files = EMPTY if segment is None else segment.files
         by_table: dict[str, dict[str, Path | None]] = {}
         for table, part, path in outcome.staged:
@@ -3257,8 +3280,7 @@ class SharedCopyBackend:
         if mark is not None:
             tables[MARK_TABLE] = pa.table({"mark": pa.array([int(mark)], pa.int64())})
         self._store.publish(version, tables, base=base)
-        held = version_files(self._store.root, version)
-        return len(held), (EMPTY if self._declared is None else _table_bytes(held, self._schemas))
+        return len(version_files(self._store.root, version))
 
     def _schema_of(self, table: str) -> pa.Schema:
         if table.startswith(_LOCATED_PREFIX):
@@ -3337,17 +3359,6 @@ class SharedCopyBackend:
         :rtype: None
         """
         await self._pool.close()
-
-
-def _table_bytes(files: Mapping[str, VersionFile], schemas: Collection[str]) -> Mapping[str, int]:
-    """each table's bytes in a version: its parts' files' (``shared_arrow.version_files``' ``nbytes``), its schema
-    file and the copy's own tables (a locator, a packs index, the mark) aside; 0 for a table holding none."""
-    sizes = dict.fromkeys(schemas, 0)
-    for name, held in files.items():
-        table, separator, rest = name.partition(_PART_SEPARATOR)
-        if separator and table in sizes and rest != _TABLE_SUFFIX:
-            sizes[table] += held.nbytes
-    return frozen(sizes.items())
 
 
 def _instant_keys(

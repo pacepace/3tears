@@ -1,4 +1,5 @@
-"""A version of the shared copy holds few, large files (``design-copy-worker-backend.md``, decision 2b;
+"""A version of the shared copy that asks for packs (``pack_below``; none by default, Pace 2026-11-29: a change to a
+packed scope rewrites its whole pack) holds few, large files (``design-copy-worker-backend.md``, decision 2b;
 ``research-shared-arrow-free.md``): a split table's small scopes share packs (``copy_parts.pack_name``) filled to
 ``PACK_TARGET_BYTES``, so letting a version go frees few arrays.
 
@@ -130,7 +131,7 @@ def store(tmp_path: Path) -> SharedArrowStore:
 
 @pytest.fixture
 async def backend(store: SharedArrowStore) -> AsyncIterator[SharedCopyBackend]:
-    made = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE})
+    made = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=PACK_BELOW_BYTES)
     yield made
     await made.close()
 
@@ -156,7 +157,7 @@ class TestFewFiles:
     async def test_small_changes_keep_the_file_count_under_the_bound(self, store: SharedArrowStore) -> None:
         """Flips if each new small scope stays a file of its own: 60 changes, each bringing a state, left 60 parts a
         version. Each change lands as a part, then the lane's merge packs it: the table holds two parts at most."""
-        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE})
+        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=PACK_BELOW_BYTES)
         lane = ApplyLane(backend)
         try:
             most = 0
@@ -247,7 +248,13 @@ class TestReloads:
     async def test_a_packed_scopes_reload_replaces_its_rows_alone(self, store: SharedArrowStore) -> None:
         """Flips if a per-scope reload of a packed state drops the pack's other states, or keeps the reloaded
         state's old rows: its rows are replaced, every other state's kept."""
-        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, preload=(copy_hooks.__name__,))
+        backend = SharedCopyBackend(
+            store,
+            {"results": SCHEMA},
+            {"results": BY_STATE},
+            preload=(copy_hooks.__name__,),
+            pack_below=PACK_BELOW_BYTES,
+        )
         lane = ApplyLane(backend)
         reloads = ReloadLane(backend, lane, preload=(copy_hooks.__name__,))
         try:
@@ -274,7 +281,13 @@ class TestReloads:
         as long as it staged, and an apply beside it found less than its 16 MiB and was refused."""
         store = SharedArrowStore(tmp_path / "shm", max_bytes=512 << 20)
         gate = tmp_path / "reload-go"
-        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, preload=(copy_hooks.__name__,))
+        backend = SharedCopyBackend(
+            store,
+            {"results": SCHEMA},
+            {"results": BY_STATE},
+            preload=(copy_hooks.__name__,),
+            pack_below=PACK_BELOW_BYTES,
+        )
         lane = ApplyLane(backend)
         reloads = ReloadLane(backend, lane, check=copy_hooks.WaitFor(str(gate)), preload=(copy_hooks.__name__,))
         try:
