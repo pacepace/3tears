@@ -190,6 +190,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "schema/models.py:DeclaredMeritAxis",
         "schema/models.py:RubricAxis",
         "schema/models.py:RubricScale",
+        "schema/models.py:SpendMode",
         "schema/models.py:WorldPlacement",
         "schema/world_events.py:WorldEventCause",
         "schema/world_events.py:WorldEventKind",
@@ -241,6 +242,8 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "run/launch.py:ArmOutcome",
         "run/run_document.py:RunUpdateOutcome",
         "schema/out_of_run_spend.py:OutOfRunOutcome",
+        "schema/schedule.py:FireOutcome",
+        "schema/schedule.py:FireState",
     ),
     _DESIGN: (
         "analysis/bundle/measures.py:_Verdict",

@@ -499,7 +499,12 @@ def _served(tool: MountedTool) -> list[str]:
 #: _sheet, _answer, _close, _repeat, _get, claim_reads_list), each a help page and a help-index line with its
 #: parameters in the input schema. Diffed against the text served before: nothing else moved (the description, the
 #: topics and the primer are as they were).
-_EVALS_BYTES = "c7b19aec0194d4fd45c46743a0c28134187ae9b2a4a46bea8cd2644942c158f6"
+#: The evals tool moved again when it gained the label queue (label_queue_list and label_queue_rate, each a help page
+#: and a help-index line, their parameters in the input schema: handle, draft_by) and scheduled runs gave a launch its
+#: spend mode and its own metered-call ceiling: run_launch's and launch_estimate's spend_mode and max_metered_calls, and
+#: the RunLine run_archive and run_label return gained spend_mode. Diffed against the text served before: nothing else
+#: moved (the description, the topics and the primer are as they were).
+_EVALS_BYTES = "0979d226b40b3a5171e8c464616df674172d8ed40ff3090b1aa7eee7ad623e2c"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
