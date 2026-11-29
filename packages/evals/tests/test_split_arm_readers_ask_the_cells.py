@@ -47,6 +47,8 @@ _LISTED: Final[dict[str, str]] = {
     "analysis/report/campaign/scorecard.py::_choice_matrix": "prints a split arm's pooled rate: issue draft 8 (S5a-2)",
     "analysis/report/keys/reads.py::_passing": "reads the report input's rows, which withhold a split arm's passes",
     "analysis/report/keys/reads.py::_counts_passes": "reads the report input's rows, which withhold a split arm's passes",
+    "ops/label_queue.py::_judged_population": "queues single outputs by their own judge readings; no arm's count, "
+    "and a result judged on other wording of a criterion is left out",
     "ops/lenses.py::detectable_effects": "pools variance and says so where definitions differ: issue draft 7",
     "ops/regressions.py::_judged_results": "judge agreement for a history step; history marks a split as a boundary",
 }
