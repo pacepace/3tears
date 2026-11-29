@@ -32,9 +32,10 @@ against any module under ``threetears.mcp`` writing to
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import warnings
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast, get_args
 
@@ -55,6 +56,7 @@ from threetears.mcp.auth import (
     Authorizer,
     CallAuthorizer,
     GrantCacheUnavailableError,
+    Identity,
     IdentityProvider,
     Refusal,
     ToolCall,
@@ -92,7 +94,7 @@ from threetears.mcp.resources import (
     identify_or_refuse,
     refuse_unknown_resource,
 )
-from threetears.mcp.tool import McpTool, ToolProvider, ToolRegistry
+from threetears.mcp.tool import CallerToolProvider, McpTool, ToolProvider, ToolRegistry
 
 if TYPE_CHECKING:
     from starlette.applications import Starlette
@@ -106,6 +108,16 @@ log = get_logger(__name__)
 
 #: what a client is told when the tool provider fails; the provider's own error is logged, not sent
 _TOOLS_UNAVAILABLE_MESSAGE = "the server's tool set could not be read"
+
+#: what a client is told when the server's instructions callable fails; its own error is logged, not sent
+_INSTRUCTIONS_UNAVAILABLE_MESSAGE = "the server's instructions could not be read"
+
+#: the requests whose result carries the server's instructions: ``initialize`` on the handshake-era protocols,
+#: ``server/discover`` on 2026-07-28
+_INSTRUCTED_METHODS = frozenset({"initialize", "server/discover"})
+
+#: the server's instructions as a function of the caller, ``None`` when its identity cannot be resolved
+_InstructionsFor = Callable[[Identity | None], str | None | Awaitable[str | None]]
 
 #: how much of a refused result's structured content the refusal's log line keeps: enough for an
 #: operator to see what the call returned, without one oversized result flooding the log
@@ -176,12 +188,18 @@ class McpServer:
         construct their own via a ``build_registry()`` factory so
         registry lifetime is tied to one server process and tests get
         isolation by construction (there is no module-level default).
-        exactly one of ``registry`` and ``tool_provider`` is given
+        exactly one of ``registry``, ``tool_provider`` and ``tools_for`` is given
     :ptype registry: ToolRegistry | None
     :param tool_provider: called on every ``tools/list`` and
         ``tools/call`` for the tools as they stand, for a tool set that
         follows a live registry; in place of ``registry``
     :ptype tool_provider: ToolProvider | None
+    :param tools_for: called with the resolved caller on every ``tools/list`` and ``tools/call`` for the tools that
+        caller may see and call, in place of ``registry``: a caller is listed only what it answers, and a call naming a
+        tool it leaves out is answered ``UNKNOWN_TOOL`` as a tool no caller has. The caller is resolved first, so a
+        ``tools/list`` without one is a JSON-RPC ``IDENTITY_UNAVAILABLE`` error and a ``tools/call`` without one is
+        answered ``IDENTITY_UNAVAILABLE`` before any tool is looked up
+    :ptype tools_for: CallerToolProvider | None
     :param error_codes: the server's closed set of error codes and the exceptions mapped to them; the
         built-in codes alone when not given
     :ptype error_codes: ErrorCodes | None
@@ -196,8 +214,11 @@ class McpServer:
         before
     :ptype version: str
     :param instructions: how a client should use the server, for its model: in the ``initialize`` result on the
-        handshake-era protocols, in the ``server/discover`` result on 2026-07-28. None sends none, as before
-    :ptype instructions: str | None
+        handshake-era protocols, in the ``server/discover`` result on 2026-07-28. None sends none, as before. A
+        callable is called with the caller of the request carrying that result (its bearer, over HTTP), or ``None``
+        when that caller's identity cannot be resolved, and answers the text, or None to send none; it may answer an
+        awaitable of either. A stateful session keeps what its ``initialize`` was answered
+    :ptype instructions: str | Callable[[Identity | None], str | None | Awaitable[str | None]] | None
     """
 
     def __init__(
@@ -208,11 +229,12 @@ class McpServer:
         authorizer: Authorizer,
         registry: ToolRegistry | None = None,
         tool_provider: ToolProvider | None = None,
+        tools_for: CallerToolProvider | None = None,
         error_codes: ErrorCodes | None = None,
         resources: ResourceRegistry | None = None,
         resource_provider: ResourceProvider | None = None,
         version: str = "",
-        instructions: str | None = None,
+        instructions: str | _InstructionsFor | None = None,
     ) -> None:
         """capture deps; no I/O until :meth:`serve_stdio`.
 
@@ -226,6 +248,8 @@ class McpServer:
         :ptype registry: ToolRegistry | None
         :param tool_provider: the live tool set, in place of ``registry``
         :ptype tool_provider: ToolProvider | None
+        :param tools_for: each caller's tool set, in place of ``registry``
+        :ptype tools_for: CallerToolProvider | None
         :param error_codes: the server's error codes
         :ptype error_codes: ErrorCodes | None
         :param resources: a fixed set of resources
@@ -234,23 +258,24 @@ class McpServer:
         :ptype resource_provider: ResourceProvider | None
         :param version: the server's advertised version
         :ptype version: str
-        :param instructions: the server's instructions to a client
-        :ptype instructions: str | None
+        :param instructions: the server's instructions to a client, or what answers them for a caller
+        :ptype instructions: str | Callable[[Identity | None], str | None | Awaitable[str | None]] | None
         :return: nothing
         :rtype: None
         :raises ValueError: when ``name`` is empty, not exactly one of
-            ``registry`` and ``tool_provider`` is given, or both
+            ``registry``, ``tool_provider`` and ``tools_for`` is given, or both
             ``resources`` and ``resource_provider`` are
         """
         if not name:
             raise ValueError("server name must be non-empty")
+        if sum(source is not None for source in (registry, tool_provider, tools_for)) != 1:
+            raise ValueError(
+                "McpServer takes exactly one of registry= and tool_provider=, or tools_for= in their place"
+            )
         # a fixed registry is the provider that always answers the same tools
-        if registry is not None and tool_provider is None:
-            self._tool_provider: ToolProvider = registry.all
-        elif tool_provider is not None and registry is None:
-            self._tool_provider = tool_provider
-        else:
-            raise ValueError("McpServer takes exactly one of registry= and tool_provider=")
+        self._tool_provider: ToolProvider | None = registry.all if registry is not None else tool_provider
+        self._tools_for = tools_for
+        self._instructions_for: _InstructionsFor | None = None if isinstance(instructions, str) else instructions
         self._name = name
         self._identity_provider = identity_provider
         self._authorizer = authorizer
@@ -292,7 +317,9 @@ class McpServer:
             )
         )
         self._listen = ListenHandler(self._pushes.bus)
-        self._sdk_server: _SdkServer[Any] = self._build_sdk_server(name, version=version, instructions=instructions)
+        self._sdk_server: _SdkServer[Any] = self._build_sdk_server(
+            name, version=version, instructions=instructions if isinstance(instructions, str) else None
+        )
 
     @property
     def name(self) -> str:
@@ -329,7 +356,7 @@ class McpServer:
         """
 
         async def _on_list_tools(_ctx: Any, _params: Any) -> mcp_types.ListToolsResult:
-            return mcp_types.ListToolsResult(tools=self._tools())
+            return mcp_types.ListToolsResult(tools=await self._tools())
 
         async def _on_call_tool(ctx: ServerRequestContext[Any, Any], params: Any) -> mcp_types.CallToolResult:
             # the SDK passes arguments=None for a call that sent none. what escapes _dispatch is a
@@ -358,6 +385,8 @@ class McpServer:
                 **self._resource_handlers(),
             )
         sdk_server.middleware.append(self._track_connection)
+        if self._instructions_for is not None:
+            sdk_server.middleware.append(self._instruct_caller)
         return sdk_server
 
     def _resource_handlers(self) -> dict[str, Any]:
@@ -457,13 +486,54 @@ class McpServer:
             self._pushes.track(ctx.session)
         return await call_next(ctx)
 
+    async def _instruct_caller(self, ctx: ServerRequestContext[Any, Any], call_next: CallNext) -> HandlerResult:
+        """put the instructions for the request's caller in an ``initialize`` or ``server/discover`` result.
+
+        the caller is the one the request carrying the result names (its bearer, over HTTP); one whose identity
+        cannot be resolved is given to the callable as ``None``, since a client may read a server's instructions
+        before it has a credential.
+
+        :param ctx: the SDK's context for the message
+        :ptype ctx: mcp.server.context.ServerRequestContext
+        :param call_next: the rest of the SDK's chain
+        :ptype call_next: mcp.server.context.CallNext
+        :return: what the chain answers, with the caller's instructions when it is one of those two results
+        :rtype: mcp.server.context.HandlerResult
+        :raises RuntimeError: when the instructions callable fails, after logging it, with its exception as the
+            cause; the SDK answers the request with a JSON-RPC error
+        """
+        result = await call_next(ctx)
+        instructions_for = self._instructions_for
+        if ctx.method not in _INSTRUCTED_METHODS or instructions_for is None or not isinstance(result, dict):
+            return result
+        try:
+            identity: Identity | None = await self._identity_provider.identify()
+        except RuntimeError:
+            # the one type the IdentityProvider protocol raises for "no identity": an anonymous caller, told so
+            identity = None
+        try:
+            answered = instructions_for(identity)
+            text = await answered if inspect.isawaitable(answered) else answered
+        except Exception as exc:
+            log.exception("MCP %s: the server's instructions callable failed", ctx.method)
+            # the SDK puts the exception's text in the JSON-RPC error it answers: a fixed message keeps the
+            # callable's internals off the wire
+            raise RuntimeError(_INSTRUCTIONS_UNAVAILABLE_MESSAGE) from exc
+        if text is None:
+            result.pop("instructions", None)
+        else:
+            result["instructions"] = text
+        return result
+
     async def notify_tools_changed(self) -> None:
         """tell every connected client that the tool list changed, so it lists the tools again.
 
         sends ``notifications/tools/list_changed`` to each handshake-era connection that outlives its requests (a
         stateful Streamable-HTTP session, stdio) and on each 2026-07-28 ``subscriptions/listen`` stream that asked
         for it. a stateless request has nothing to push to: its client sees the change on its next ``tools/list``.
-        never raises for a client that cannot be reached; that is logged.
+        never raises for a client that cannot be reached; that is logged. On a server built with ``tools_for=`` every
+        client is told, whichever callers' lists changed: each lists again as itself, and a list that did not change
+        comes back the same.
 
         :return: nothing
         :rtype: None
@@ -516,31 +586,44 @@ class McpServer:
             return allowed
         return allowed & frozenset(_LOG_LEVELS[_LOG_LEVELS.index(chosen) :])
 
-    def _current_tools(self) -> dict[str, McpTool]:
+    async def _current_tools(self, identity: Identity | None) -> dict[str, McpTool]:
         """the tools as the provider answers them now, by name, in its order.
 
+        :param identity: the caller, resolved; read only by a ``tools_for`` provider, which is always given one
+        :ptype identity: Identity | None
         :return: tool by name
         :rtype: dict[str, McpTool]
         :raises ValueError: when the provider answers two tools with one name, which a client
             could not tell apart
+        :raises RuntimeError: when a ``tools_for`` provider is asked without a caller (a bug in this module)
         """
+        answered: Iterable[McpTool] | Awaitable[Iterable[McpTool]]
+        if self._tool_provider is not None:
+            answered = self._tool_provider()
+        elif self._tools_for is not None and identity is not None:
+            answered = self._tools_for(identity)
+        else:
+            raise RuntimeError("a caller's tool set was asked for without the caller")
+        listed = await answered if inspect.isawaitable(answered) else answered
         tools: dict[str, McpTool] = {}
-        for tool in self._tool_provider():
+        for tool in listed:
             if tool.name in tools:
                 raise ValueError(f"the tool provider answered two tools named {tool.name!r}")
             tools[tool.name] = tool
         return tools
 
-    def _tools(self) -> list[mcp_types.Tool]:
-        """the tool inventory, in the provider's order.
+    async def _tools(self) -> list[mcp_types.Tool]:
+        """the tool inventory, in the provider's order: for a ``tools_for`` server, the caller's.
 
         :return: one MCP tool per tool the provider answers
         :rtype: list[mcp_types.Tool]
+        :raises MCPError: ``IDENTITY_UNAVAILABLE``, for a ``tools_for`` server, when the caller cannot be resolved
         :raises RuntimeError: when the provider fails, after logging it, with the provider's
             exception as the cause; the SDK answers the ``tools/list`` with a JSON-RPC error
         """
+        identity = await identify_or_refuse(self._identity_provider) if self._tools_for is not None else None
         try:
-            tools = self._current_tools()
+            tools = await self._current_tools(identity)
         except Exception as exc:
             log.exception("MCP tools/list: the tool provider failed")
             # the SDK puts the exception's text in the JSON-RPC error it answers:
@@ -581,8 +664,15 @@ class McpServer:
         :return: the call's result, failed or not
         :rtype: mcp_types.CallToolResult
         """
+        identity: Identity | None = None
+        if self._tools_for is not None:
+            # the tools are the caller's: who it is comes first, and a caller that cannot be resolved has none
+            resolved = await self._identify(tool_name)
+            if isinstance(resolved, mcp_types.CallToolResult):
+                return resolved
+            identity = resolved
         try:
-            tool = self._current_tools().get(tool_name)
+            tool = (await self._current_tools(identity)).get(tool_name)
         except Exception as exc:
             contain(
                 exc,
@@ -619,19 +709,11 @@ class McpServer:
                 f"{tool.context_parameter!r} is not an argument of this tool", tool.context_parameter
             )
 
-        try:
-            identity = await self._identity_provider.identify()
-        except RuntimeError as exc:
-            # the one type the IdentityProvider protocol raises for "no identity"; anything else is a bug
-            contain(
-                exc,
-                log=log,
-                what="MCP dispatch: identity resolution failed",
-                extra={"tool_name": tool_name},
-            )
-            return _error_result(
-                tool_name=tool_name, code=IDENTITY_UNAVAILABLE, message="caller identity could not be resolved"
-            )
+        if identity is None:
+            resolved = await self._identify(tool_name)
+            if isinstance(resolved, mcp_types.CallToolResult):
+                return resolved
+            identity = resolved
 
         try:
             if self._call_authorizer is not None:
@@ -782,6 +864,28 @@ class McpServer:
                 )
                 return _error_result(tool_name=tool_name, code=OUTPUT_VALIDATION_ERROR, message=refusal)
         return call_result
+
+    async def _identify(self, tool_name: str) -> Identity | mcp_types.CallToolResult:
+        """the call's caller, or the call's ``IDENTITY_UNAVAILABLE`` refusal when it cannot be resolved.
+
+        :param tool_name: the tool the call names
+        :ptype tool_name: str
+        :return: the identity, or the refusal
+        :rtype: Identity | mcp_types.CallToolResult
+        """
+        try:
+            return await self._identity_provider.identify()
+        except RuntimeError as exc:
+            # the one type the IdentityProvider protocol raises for "no identity"; anything else is a bug
+            contain(
+                exc,
+                log=log,
+                what="MCP dispatch: identity resolution failed",
+                extra={"tool_name": tool_name},
+            )
+            return _error_result(
+                tool_name=tool_name, code=IDENTITY_UNAVAILABLE, message="caller identity could not be resolved"
+            )
 
     def _call_context(
         self,

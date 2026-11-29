@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: each caller's own tools and instructions
+
+**Added:** `McpServer(..., tools_for: CallerToolProvider | None = None)`, in place of `registry=` or `tool_provider=`
+(`CallerToolProvider = Callable[[Identity], Iterable[McpTool] | Awaitable[Iterable[McpTool]]]`, exported from
+`threetears.mcp`). The server resolves the caller, then asks it for that caller's tools on every `tools/list` and
+`tools/call`: a caller is listed only those, and a call naming one it leaves out answers `UNKNOWN_TOOL` word for
+word as a name nobody registered. A caller that cannot be resolved gets a JSON-RPC `IDENTITY_UNAVAILABLE` error on
+`tools/list`, and `IDENTITY_UNAVAILABLE` on `tools/call` before any lookup. `instructions=` also takes a callable of
+the caller (`Identity | None`, `None` when it cannot be resolved), answering the text or `None`, sync or async:
+called for each `initialize` (handshake era) and `server/discover` (2026-07-28) with the caller the carrying request
+names. A stateful session keeps its `initialize`'s instructions. `notify_tools_changed()` still tells every client;
+each lists again as itself. With a string, a `registry=` or a `tool_provider=`, nothing changes.
+
 ### registry, agent/tools, nats, core, mcp, tool-contract: a tool's progress and log entries travel over the mesh
 
 **Added:** a caller on the mesh can ask for a tool's updates while it runs, and an MCP face in front of it hands them

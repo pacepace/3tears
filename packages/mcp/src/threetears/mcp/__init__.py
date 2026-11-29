@@ -22,7 +22,7 @@ modules:
   :class:`McpResourceTemplate`, :class:`ResourceRegistry`, :data:`ResourceProvider`,
   :class:`ResourceContent`: MCP resources, each with a required permission
 - :mod:`threetears.mcp.tool` -- :class:`McpTool`, :class:`McpToolAnnotations`,
-  :class:`ToolRegistry`, :data:`ToolProvider`, :func:`register_tool` decorator
+  :class:`ToolRegistry`, :data:`ToolProvider`, :data:`CallerToolProvider`, :func:`register_tool` decorator
 - :mod:`threetears.mcp.http_client` -- :class:`PlatformHttpClient`
   (typed httpx with JWT login + refresh-on-401; used by both MCP
   servers and CLI scripts)
@@ -96,6 +96,7 @@ from threetears.mcp.resources import (
 )
 from threetears.mcp.server import McpServer, tool_error
 from threetears.mcp.tool import (
+    CallerToolProvider,
     McpTool,
     McpToolAnnotations,
     ToolHandler,
@@ -125,6 +126,7 @@ __all__ = [
     "BearerTokenResolver",
     "CallAuthorizer",
     "CallContext",
+    "CallerToolProvider",
     "EnvVarIdentityProvider",
     "ErrorCode",
     "ErrorCodes",

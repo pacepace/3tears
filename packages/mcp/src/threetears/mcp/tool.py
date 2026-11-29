@@ -33,9 +33,11 @@ import jsonschema
 
 from threetears.observe import BuildOnce, get_logger
 
+from threetears.mcp.auth import Identity
 from threetears.mcp.context import CallContext
 
 __all__ = [
+    "CallerToolProvider",
     "McpTool",
     "McpToolAnnotations",
     "ToolHandler",
@@ -590,6 +592,16 @@ ToolProvider = Callable[[], Iterable[McpTool]]
 live registry (one that grows, shrinks or changes a schema at runtime)
 is served as it stands at each request. tool names must be unique in
 each answer. :meth:`ToolRegistry.all` is one.
+"""
+
+
+CallerToolProvider = Callable[[Identity], Iterable[McpTool] | Awaitable[Iterable[McpTool]]]
+"""a callable answering the tools one caller may see and call right now, given the caller.
+
+:class:`~threetears.mcp.server.McpServer` (``tools_for=``) resolves the caller and calls it on every ``tools/list``
+and every ``tools/call``, so a caller is listed only what it answers, and a call naming a tool it leaves out is
+answered ``UNKNOWN_TOOL``, exactly as a tool no caller has. It may answer the tools, or an awaitable of them. Tool
+names must be unique in each answer.
 """
 
 

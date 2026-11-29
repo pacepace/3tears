@@ -49,6 +49,26 @@ server = McpServer(
 
 Both are optional. Left unset, the version is advertised empty and no instructions are sent, as before.
 
+### Instructions for the caller
+
+`instructions` may be a callable of the caller instead of a string. It is called for each `initialize` (handshake
+era) and each `server/discover` (2026-07-28) with the `Identity` the server's identity provider resolves for the
+request carrying it (over HTTP, that request's bearer), and answers the text, or `None` to send none. It may be async.
+
+```python
+def guide(identity: Identity | None) -> str | None:
+    if identity is None:
+        return "Sign in to see the tools."
+    return ADMIN_GUIDE if identity.is_admin else USER_GUIDE
+
+server = McpServer(..., instructions=guide)
+```
+
+A caller whose identity cannot be resolved (no bearer, one that no longer resolves) is given `None`: a client reads
+the instructions before it is refused anything. A stateful session keeps the instructions its `initialize` was
+answered, whatever bearer a later message carries; on stdio the caller is the server's one identity. A callable that
+raises fails the request with a JSON-RPC error that names no detail of its own, and logs the error.
+
 ## Tool metadata
 
 `McpTool` (and `register_tool`) take three optional fields, listed by `tools/list` under their
@@ -272,6 +292,30 @@ Tool names must be unique in each answer. If the provider raises, or returns two
 `tools/call` answers `TOOLS_UNAVAILABLE` and logs an error, and a `tools/list` fails with a JSON-RPC
 error. When the set changes, `await server.notify_tools_changed()` tells the clients that can be told
 (stateful mode, below); every other client sees the changed set on its next `tools/list`.
+
+### Each caller's own tools
+
+`tools_for=` in place of `registry=` takes the caller: a callable given the resolved `Identity` that answers the
+tools that caller may see and call (it may be async). The server resolves the caller first, then asks, on every
+`tools/list` and every `tools/call`:
+
+```python
+server = McpServer(
+    name="statements",
+    identity_provider=identity_provider,
+    authorizer=authorizer,
+    tools_for=lambda identity: [tool for tool in all_tools if may_use(identity, tool)],
+)
+```
+
+A caller is listed only what its answer holds, and a call naming a tool its answer leaves out is answered
+`UNKNOWN_TOOL`, word for word as a name nobody registered, its handler never run. A caller that cannot be resolved
+gets no tools: its `tools/list` is a JSON-RPC `IDENTITY_UNAVAILABLE` error, and its `tools/call` answers
+`IDENTITY_UNAVAILABLE` before any tool is looked up (with `registry=` or `tool_provider=`, an unknown tool still
+answers `UNKNOWN_TOOL` first, as before). The authorizer still decides each call the answer lets through.
+
+`notify_tools_changed()` tells every client that can be told, whichever callers' lists changed; each lists again
+as itself, so a list that did not change comes back the same.
 
 ## Resources
 
