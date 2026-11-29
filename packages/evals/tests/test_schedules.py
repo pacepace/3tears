@@ -658,12 +658,31 @@ def _watched_schedule(storage: EvalStorage, measures: Sequence[str]) -> EvalSche
     return schedule
 
 
-async def _settle_watched(*, measures: Sequence[str], later_judge: str) -> tuple[_Alerts, _Outcomes]:
+def _hand_run_between(storage: EvalStorage) -> None:
+    """A hand launch of the same contestant between the schedule's two runs, as costly as the later one."""
+    between = make_eval_run(
+        id="run-by-hand",
+        scope_id=_WATCH_SCOPE,
+        test_case_ids=_WATCH_CASES,
+        status="completed",
+        judge_model="judge-a",
+        created_at="2026-11-28T18:00:00+00:00",
+    )
+    storage.save_eval_run(between)
+    for result in _results(between, cost=0.05, transcript=1):
+        storage.save_eval_result(result)
+
+
+async def _settle_watched(
+    *, measures: Sequence[str], later_judge: str, hand_run_between: bool = False
+) -> tuple[_Alerts, _Outcomes]:
     clock = _Clock(_START.replace(hour=6, minute=40))
     host = _host(clock)
     storage = host.eval_host.storage
     schedule = off_loop(_watched_schedule, storage, measures)
     off_loop(_completed_slots, storage, schedule, later_judge=later_judge)
+    if hand_run_between:
+        off_loop(_hand_run_between, storage)
     alerts, outcomes = _Alerts(), _Outcomes()
     ticker = ScheduleTicker(
         host=host, environment=_ENV, scope_ids=[_WATCH_SCOPE], outcomes=outcomes, regressions=alerts
@@ -684,6 +703,15 @@ async def test_a_completed_scheduled_run_whose_watched_measure_regressed_raises_
         ("cost_usd", "run-b", "run-a")
     ], "the cost regressed and was raised; the transcript fell on an uncalibrated judge"
     assert "withheld" in caplog.text
+    assert outcomes.outcomes == []
+
+
+async def test_a_scheduled_run_is_compared_with_its_schedule_s_previous_run_never_a_hand_run_between() -> None:
+    alerts, outcomes = await _settle_watched(measures=("cost_usd",), later_judge="judge-a", hand_run_between=True)
+
+    assert [(alert.measure, alert.run_id, alert.previous_run_id) for alert in alerts.alerts] == [
+        ("cost_usd", "run-b", "run-a")
+    ], "the step is from the schedule's own previous run; the hand run between, as costly, is not its series"
     assert outcomes.outcomes == []
 
 

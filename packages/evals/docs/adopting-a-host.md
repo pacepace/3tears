@@ -1806,7 +1806,8 @@ Each slot ends as one of these:
 
 After `suspend_after` outcomes in a row other than `completed` (refusals included, skips and misses not), the
 schedule suspends itself. It launches nothing until `schedule_resume`, and your sink hears the suspension once. A
-completed run is checked by a `RegressionWatch` built from the schedule's `watch`, so its alerts reach your
+completed run is checked by a `RegressionWatch` built from the schedule's `watch`, against the schedule's previous
+completed run alone (never a hand launch or another schedule's run between them), so its alerts reach your
 `regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
 completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
 

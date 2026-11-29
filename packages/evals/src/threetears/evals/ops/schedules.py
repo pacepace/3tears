@@ -35,8 +35,9 @@ rather than either spending past the cap.
 a refusal, a missed day, a suspension, and the boundary a completed run lands across (a pinned input moved since the
 schedule's previous completed run: its template, case set, judge, simulator, model or rig). A completed run with no
 boundary is checked by a :class:`~threetears.evals.ops.RegressionWatch` built from the schedule's
-:class:`~threetears.evals.schema.ScheduleWatch`, whose alerts reach the host's :class:`RegressionSink`; across a
-boundary nothing is read as a regression. A sink that raises is logged, and changes no record and no later delivery.
+:class:`~threetears.evals.schema.ScheduleWatch` against that previous run alone (the schedule's own series: never a
+hand launch or another schedule's run between them), whose alerts reach the host's :class:`RegressionSink`; across a
+boundary nothing is read as a regression, and a schedule's first completed run is compared with nothing. A sink that raises is logged, and changes no record and no later delivery.
 
 **A hand run of a schedule** (:func:`schedule_run_now`) launches its stored arguments in ``apparatus`` mode: it is
 not a slot, counts toward no day cap and no suspension, and its runs record the schedule beside the mode.
@@ -855,8 +856,10 @@ class ScheduleTicker:
                 "settled_at": now.isoformat(),
             }
         )
+        previous: EvalScheduleFire | None = None
         if outcome == "completed":
-            settled = settled.model_copy(update={"boundary": await self._boundary(schedule, settled)})
+            previous = await self._previous_completed(schedule, settled)
+            settled = settled.model_copy(update={"boundary": await self._boundary(previous, settled)})
         try:
             await _off(self.host, storage.save_schedule_fire, settled, if_match=etag)
         except ConflictError:
@@ -881,17 +884,20 @@ class ScheduleTicker:
                 )
             )
             await self._mark_reported(settled, delivered)
-        else:
-            await self._watch(schedule, settled)
+        elif previous is not None:
+            await self._watch(schedule, settled, previous)
         return settled
 
-    async def _boundary(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> list[str]:
-        """The pinned inputs that moved since the schedule's previous completed slot, by name; empty when none did."""
-        storage = self.host.eval_host.storage
+    async def _previous_completed(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> EvalScheduleFire | None:
+        """The schedule's completed slot due before ``fire``, the latest of them: what its runs are compared with."""
         recent = await _off(
-            self.host, storage.query_schedule_fires, fire.scope_id, schedule_id=schedule.id, latest=_RECENT_SLOTS
+            self.host,
+            self.host.eval_host.storage.query_schedule_fires,
+            fire.scope_id,
+            schedule_id=schedule.id,
+            latest=_RECENT_SLOTS,
         )
-        previous = next(
+        return next(
             (
                 other
                 for other in recent
@@ -899,6 +905,10 @@ class ScheduleTicker:
             ),
             None,
         )
+
+    async def _boundary(self, previous: EvalScheduleFire | None, fire: EvalScheduleFire) -> list[str]:
+        """The pinned inputs that moved since the schedule's previous completed slot, by name; empty when none did."""
+        storage = self.host.eval_host.storage
         if previous is None:
             return []
         before = await _off(self.host, storage.load_eval_runs, previous.run_ids, fire.scope_id)
@@ -914,8 +924,9 @@ class ScheduleTicker:
             moved.extend(name for name in _PINNED_INPUTS if was[name] != now[name] and name not in moved)
         return moved
 
-    async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> None:
-        """Check each completed run of the slot on the schedule's watched measures, and hand on each regression."""
+    async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire, previous: EvalScheduleFire) -> None:
+        """Check each completed run of the slot on the schedule's watched measures against the schedule's previous
+        completed slot's runs, never another launch's, and hand on each regression."""
         watched: ScheduleWatch = schedule.declaration.watch
         if self.regressions is None or not watched.measures:
             return
@@ -927,7 +938,7 @@ class ScheduleTicker:
             min_relative_change=watched.min_relative_change,
         )
         for run_id in fire.run_ids:
-            await watch(run_id, fire.scope_id, "completed")
+            await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
 
     async def _suspended_if_stuck(
         self, schedule: EvalSchedule, recent: Sequence[EvalScheduleFire], report: ScheduleTick
