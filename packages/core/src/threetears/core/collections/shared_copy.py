@@ -2995,7 +2995,6 @@ class SharedCopyBackend:
         """
         with self._measured():
             self._unknown(pages, whole)
-            await self._tiered_before(pages, whole)
             return await self._applied(pages, whole, mark, ())
 
     async def _tiered_before(self, pages: Sequence[ChangePage], whole: Collection[str]) -> None:
@@ -3081,6 +3080,7 @@ class SharedCopyBackend:
         sent = [page for page in pages if page.rows.num_rows]
         let_gone: LetGone | None = None
         async with self._applying:
+            await self._tiered_before(sent, whole)
             current = self._store.current
             base = None if current is None else current.name
             done = await self._pool.run(
