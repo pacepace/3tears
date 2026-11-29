@@ -41,7 +41,33 @@ export function useTurnLine(conversationId: string, send: (frame: Record<string,
     refresh: () => void;
     reset: () => void;
 };
+/** @typedef {import("./socket.js").SocketHandlers} SocketHandlers */
+/** @typedef {import("./socket.js").SocketOptions} SocketOptions */
+/** @typedef {import("./socket.js").SocketStatus} SocketStatus */
+/** @typedef {import("./socket.js").ChatSocket} ChatSocket */
+/**
+ * The chat's WebSocket, for a page the app draws (`openChatSocket` under it):
+ * - `status`: `connecting`, `connected`, `reconnecting` (shown however the app likes)
+ * - `stale`: the server's pages are a newer build than this page (it reloads once `reload.when()` says so)
+ * - `send(frame)`: put a frame on the socket; false when it is not open (the frame went nowhere)
+ * `url` null: no socket yet (not logged in, still loading); a new url opens a new socket. The handlers and
+ * `options.reload` are read when needed, so they may be new objects every render without reopening it;
+ * the other options are read when the socket opens.
+ * @param {string | null} url
+ * @param {SocketHandlers} handlers
+ * @param {SocketOptions} [options]
+ * @returns {{ status: SocketStatus, stale: boolean, send: (frame: Record<string, unknown> | string) => boolean }}
+ */
+export function useChatSocket(url: string | null, handlers: SocketHandlers, options?: SocketOptions): {
+    status: SocketStatus;
+    stale: boolean;
+    send: (frame: Record<string, unknown> | string) => boolean;
+};
 export type Part = import("./turns.js").Part;
 export type NewPart = import("./turns.js").NewPart;
 export type Waiting = import("./line.js").Waiting;
 export type LineState = import("./line.js").LineState;
+export type SocketHandlers = import("./socket.js").SocketHandlers;
+export type SocketOptions = import("./socket.js").SocketOptions;
+export type SocketStatus = import("./socket.js").SocketStatus;
+export type ChatSocket = import("./socket.js").ChatSocket;

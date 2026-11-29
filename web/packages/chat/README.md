@@ -76,6 +76,46 @@ were, and lets a `local` part give way to its saved twin.
 | **samhla** (React, Vite) | `useChatTurns` on its chat page; its own components draw reasoning, tool rows, answers, notes, sheets and questions | its agent turn emits these events over the channels WebSocket's `stream` frames, and its history route returns the same parts |
 | **metallm** (next) | `applyEvent`/`settle` in its conversation store in place of `streamingRounds`/`withTool`/`roundDispatched`; its `ReplySteps`, `ReplyRounds` and reasoning `<details>` draw the parts | its `round_dispatched`, `service_tool_calling` and `reasoning_token` frames become `part`/`delta`/`update` events; a message's saved `rounds` become its parts |
 
+## The socket
+
+The page's WebSocket to a `threetears.channels` server: opened at the app's URL, reopened with a growing
+wait (1 s, doubling, at most 15 s) when it drops, the server's heartbeat `ping` answered with `pong` (a
+page that answers nothing is closed as gone), and each frame parsed and handed to the app by its type.
+
+A page left open for days (a phone tab) keeps running the build it loaded, while the server moves on.
+Each time the socket opens (a server restart drops it), the page compares its own module scripts with
+the ones the server's copy of the page names now (fetched past every cache; a bundler names them by
+their content's hash). When they differ the page is `stale`, and it reloads as soon as the app's
+`reload.when()` says it is safe: no turn running for this page, nothing typed. A page that reloaded for a
+build and still is not on it does not reload again.
+
+```js
+import { socketUrl } from "@3tears/web-chat";
+import { useChatSocket } from "@3tears/web-chat/react";
+
+const socket = useChatSocket(ready ? socketUrl("/api/v1/ws") : null, {
+  onOpen: () => line.refresh(),                                  // what runs and waits now
+  onStream: (f) => turns.apply(f.content),
+  onResponse: (f) => finishTurn(f),
+  onError: (f) => showProblem(f.message),
+  onFrame: (f) => line.apply(f),                                 // turn_line and the app's own frames
+}, { reload: { when: () => !busy && !composer.value.trim() } });
+socket.status;                                                   // connecting, connected, reconnecting
+socket.send({ type: "message", content: text }) || showOffline(); // false: it went nowhere
+```
+
+Without React: `openChatSocket(url, handlers, options)` returns `{ send, stop, status, stale }`.
+`reload.build` replaces how builds are told apart (`{ current(), latest() }`, two strings; null is "can't
+tell"); the default is `pageBuild()`. Also `retryDelay(tries)`, `buildOf(html)`, `parseFrame(text)`.
+
+| Handler | Called with |
+|---|---|
+| `onOpen()` | every (re)open: ask what is current, the page may have been away |
+| `onStatus(status)` | `connecting`, `connected`, `reconnecting` |
+| `onConnected`, `onStream`, `onResponse`, `onError` | the frame of that type |
+| `onFrame` | any other frame (`turn_line`, the app's own) |
+| `onStale()` | the server's pages are a newer build (once) |
+
 ## The turn line
 
 While a turn runs, the person can keep typing: each message waits, and can be taken back until it is
