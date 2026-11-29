@@ -183,6 +183,7 @@ from threetears.evals.schema.models import (
     JudgedArtifact,
     JudgeEvidence,
     SecondJudge,
+    SpendMode,
     eval_trace_doc_id,
 )
 from threetears.evals.kernel.judge_temperature import DEFAULT_TEMPERATURE_REPEATS, TemperatureSelection
@@ -390,6 +391,13 @@ class RunsListParams(EvalBaseModel):
     include_archived: IncludeArchived = False
     label: Annotated[
         str | None, Field(description="List only runs carrying this label (run_label sets them); every run if unset.")
+    ] = None
+    spend_mode_filter: Annotated[
+        SpendMode | Literal["not_stated"] | None,
+        Field(
+            description="List only runs whose launch stated this spend mode; not_stated lists the runs stored before "
+            "a launch recorded one. Every run if unset."
+        ),
     ] = None
     cursor: PageCursor = None
     limit: Limit = LIST_PAGE_SIZE
@@ -1181,6 +1189,7 @@ async def _runs_list(host: OpsHost, caller: Caller, params: RunsListParams) -> R
         status=params.status,
         include_archived=params.include_archived,
         label=params.label,
+        spend_mode=params.spend_mode_filter,
         cursor=params.cursor,
         limit=params.limit,
     )
@@ -2154,11 +2163,13 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Paged: each call reads limit stored runs (100 unless named) and returns next, the cursor for the "
                 "page after; call again with cursor=next, and the same filters, until next is None to read every "
-                "run. The status and archive filters are part of the read; the label filter runs over the page, so a "
-                "labelled page can list fewer runs than limit while next is set, and filtered says how many it left "
-                "out. A stored run this build cannot read is left out and counted in unreadable rather than failing "
-                "the listing; runs_unreadable names each with why. Its labels cannot be read, so the count is not "
-                "narrowed by label."
+                "run. The status and archive filters are part of the read; label and spend_mode_filter run over "
+                "the page, so a narrowed page can list fewer runs than limit while next is set, and filtered says "
+                "how many it left out. spend_mode_filter lists the runs launched for one purpose (apparatus, "
+                "decision, monitoring), or not_stated for the runs stored before a launch recorded one. A stored run "
+                "this build cannot read is left out and counted in unreadable rather than failing the listing; "
+                "runs_unreadable names each with why. Its labels and mode cannot be read, so the count is not "
+                "narrowed by either."
             ),
         ),
         Action(

@@ -838,7 +838,7 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`run_launch`** · async function · Admit a template's launch — one run per model — and start its arms and runs as one job.
   <br>`run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None) -> JobsStarted`
 - **`runs_list`** · function · One page of the scope's runs, newest first, how many on it this build cannot read, and the next page's cursor.
-  <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
+  <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
 - **`schedule_create`** · *host contract* · async function · Store a new schedule at version 1, active from now.
   <br>`schedule_create(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, created_by: str) -> EvalSchedule`
 - **`schedule_resume`** · *host contract* · async function · Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
@@ -1514,7 +1514,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 |---|---|---|---|
 | `templates_list` | `read` | — | List the scope's active templates — what a launch can run. |
 | `judge_configs_list` | `read` | `dim_filter?` | List the scope's judge configs — the versioned prompts a second judge or a launch can name. |
-| `runs_list` | `read` | `status?`, `include_archived?`, `label?`, `cursor?`, `limit?` | List the scope's runs, newest first. |
+| `runs_list` | `read` | `status?`, `include_archived?`, `label?`, `spend_mode_filter?`, `cursor?`, `limit?` | List the scope's runs, newest first. |
 | `runs_unreadable` | `read` | — | List the scope's stored runs this build cannot read, each with why. |
 | `case_sets_list` | `read` | `case_set_filter?` | List the scope's named case sets, every version — what a launch can target by name. |
 | `campaigns_list` | `read` | `include_archived?`, `cursor?`, `limit?` | List the scope's campaigns — the sets of runs an analysis reads. |
@@ -1781,6 +1781,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `skip` | `boolean` | The person passes on the item: no verdict or preference. A skip is an answer. |
 | `snapshot_id` | `string` or `null` | A snapshot already frozen in the scope, as report_snapshot_freeze named it. |
 | `spend_mode` | `'apparatus'` \| `'decision'` \| `'monitoring'` | What the launch spends for, recorded on every run it starts: apparatus (the default: testing the measurement itself) or decision (a powered comparison a decision rests on). monitoring is refused: only a schedule's tick launches in it. |
+| `spend_mode_filter` | `'apparatus'` \| `'decision'` \| `'monitoring'` or `string` or `null` | List only runs whose launch stated this spend mode; not_stated lists the runs stored before a launch recorded one. Every run if unset. |
 | `static` | `boolean` | With html, the static page, for a host whose policy lets a page neither run nor load anything: no script and no link, the system's fonts, and every chart shown as its table of values. Markdown and json are the same either way. |
 | `status` | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` \| `'cancelled'` \| `'budget_stopped'` \| `'exhausted'` or `null` | List only runs with this stored status. |
 | `store` | `boolean` | Store the values read again and mark the run; false (the default) reports and writes nothing. |

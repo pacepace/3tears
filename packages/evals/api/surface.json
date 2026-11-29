@@ -7448,7 +7448,7 @@
     },
     "threetears.evals.ops.RunListing": {
       "kind": "model",
-      "signature": "RunListing(runs: list[RunLine], include_archived: bool, label: str | None = None, unreadable: int, filtered: int, next: str | None)",
+      "signature": "RunListing(runs: list[RunLine], include_archived: bool, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, unreadable: int, filtered: int, next: str | None)",
       "tier": "stable"
     },
     "threetears.evals.ops.runs_compare": {
@@ -7458,7 +7458,7 @@
     },
     "threetears.evals.ops.runs_list": {
       "kind": "function",
-      "signature": "runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, cursor: str | None = None, limit: int = 100) -> RunListing",
+      "signature": "runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing",
       "tier": "stable"
     },
     "threetears.evals.ops.runs_unreadable": {

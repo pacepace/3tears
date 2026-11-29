@@ -1813,7 +1813,9 @@ completed run is reported to your outcome sink as a `boundary` instead, and no r
 **By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
 counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
 (`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch
-stating `monitoring` is refused. `spend_by_mode` totals a scope's recorded spend by mode:
+stating `monitoring` is refused. The `runs_list` action lists one mode's runs (`spend_mode_filter`, or `not_stated`
+for the runs stored before a launch recorded one), and `spend_by_mode` totals a scope's recorded spend by mode. A
+report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
 
 ```python
 from threetears.evals.ops import schedule_resume, schedule_run_now, spend_by_mode
