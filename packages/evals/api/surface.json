@@ -521,6 +521,11 @@
       "signature": "ClientRequestSettings(max_tokens: int, reasoning_max_tokens: int | None = None, reasoning_effort: StoredReasoningEffort | None = None, strict_output: bool = False, unsent_reasoning_max_tokens: int | None = None)",
       "tier": "host-contract"
     },
+    "threetears.evals.schema.Clock": {
+      "kind": "type alias",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.schema.CompletenessSource": {
       "kind": "literal",
       "signature": "",
@@ -893,6 +898,11 @@
     },
     "threetears.evals.schema.IdentityState": {
       "kind": "literal",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.schema.IdSource": {
+      "kind": "type alias",
       "signature": "",
       "tier": "provisional"
     },
@@ -2223,7 +2233,7 @@
     },
     "threetears.evals.kernel.EvalStorage": {
       "kind": "class",
-      "signature": "EvalStorage(store: DocumentStore, *, host_doc_types: Sequence[str] = ())",
+      "signature": "EvalStorage(store: DocumentStore, *, host_doc_types: Sequence[str] = (), clock: Clock | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.EvalSweep": {
@@ -2408,7 +2418,7 @@
     },
     "threetears.evals.kernel.JobLeases": {
       "kind": "class",
-      "signature": "JobLeases(store: LeaseStore, *, lease_s: float = 60.0) -> None",
+      "signature": "JobLeases(store: LeaseStore, *, lease_s: float = 60.0, ids: IdSource | None = None) -> None",
       "tier": "stable"
     },
     "threetears.evals.kernel.JobRecordStore": {
@@ -4138,12 +4148,12 @@
     },
     "threetears.evals.run.LaunchGroup": {
       "kind": "class",
-      "signature": "LaunchGroup(candidate_models: Sequence[str], *, arm_schedule: ArmSchedule | None = None, group_id: str | None = None) -> None",
+      "signature": "LaunchGroup(candidate_models: Sequence[str], *, arm_schedule: ArmSchedule | None = None, group_id: str | None = None, clock: Clock | None = None, ids: IdSource | None = None) -> None",
       "tier": "stable"
     },
     "threetears.evals.run.LaunchHost": {
       "kind": "dataclass",
-      "signature": "LaunchHost(eval_host: EvalHost, settings: Callable[[], LaunchSettings], job_timeout_factory: JobTimeoutFactory, world_placements: Callable[[EvalRun], dict[str, WorldPlacement]] | None = None, launch_pricer: LaunchPricer | None = None, max_concurrent_jobs: int = 2, cell_executor: CellExecutor | None = None, on_job_progress: Callable[[str, dict[str, Any]], None] | None = None, on_run_end: RunEndHook | None = None, run_disclosure: Callable[[], RunDisclosure] | None = None, job_lease_s: float = 60.0, job_leases: JobLeases (derived), job_manager: EvalJobManager (derived))",
+      "signature": "LaunchHost(eval_host: EvalHost, settings: Callable[[], LaunchSettings], job_timeout_factory: JobTimeoutFactory, world_placements: Callable[[EvalRun], dict[str, WorldPlacement]] | None = None, launch_pricer: LaunchPricer | None = None, max_concurrent_jobs: int = 2, cell_executor: CellExecutor | None = None, on_job_progress: Callable[[str, dict[str, Any]], None] | None = None, on_run_end: RunEndHook | None = None, run_disclosure: Callable[[], RunDisclosure] | None = None, job_lease_s: float = 60.0, ids: IdSource | None = None, job_leases: JobLeases (derived), job_manager: EvalJobManager (derived))",
       "tier": "host-contract"
     },
     "threetears.evals.run.LaunchPricer": {
@@ -6383,7 +6393,7 @@
     },
     "threetears.evals.storage.SqliteDocumentStore": {
       "kind": "class",
-      "signature": "SqliteDocumentStore(path: str | os.PathLike[str]) -> None",
+      "signature": "SqliteDocumentStore(path: str | os.PathLike[str], *, ids: IdSource | None = None) -> None",
       "tier": "host-contract"
     },
     "threetears.evals.testing.BuildConformanceHost": {

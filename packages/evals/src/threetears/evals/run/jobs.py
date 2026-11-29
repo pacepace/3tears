@@ -35,7 +35,6 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, TypeVar
 
 from threetears.evals.kernel.numbers import round_half_even
@@ -55,6 +54,7 @@ from threetears.evals.kernel.job_timeout import EvalJobTimeout, JobTimeoutFactor
 from threetears.evals.kernel.job_leases import RUN_JOB, JobLeases, LeasedJobKind
 from threetears.evals.run.run_document import update_eval_run
 from threetears.evals.schema.logs import contain, get_logger
+from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedError, ModelUnservedError
 from threetears.evals.run.runner import NothingMeasuredError
 
@@ -384,6 +384,7 @@ class EvalJobManager:
         blocking_executor: Executor | None = None,
         on_run_end: RunEndHook | None = None,
         leases: JobLeases | None = None,
+        clock: Clock | None = None,
     ):
         """Wire the job manager to storage and configure concurrency.
 
@@ -423,8 +424,12 @@ class EvalJobManager:
             (:func:`~threetears.evals.ops.job_poll`) reads as lost — for a harness that reads its runs
             through this manager alone (:meth:`wait_for`), never a host serving the job contract;
             the construction-site gate requires every non-test site to name it.
+        :param clock: What a run's ending is stamped with (``completed_at``); ``None`` reads
+            :func:`~threetears.evals.schema.stamps.system_clock`. A :class:`~threetears.evals.run.LaunchHost` passes its
+            storage's (:attr:`~threetears.evals.kernel.EvalStorage.clock`).
         """
         self._storage = storage
+        self._clock: Clock = system_clock if clock is None else clock
         self._max_concurrent = max_concurrent
         self._semaphore = asyncio.Semaphore(max_concurrent)
         # Held while a group measuring latency takes every slot — see :class:`_GroupSlot`.
@@ -1171,7 +1176,7 @@ class EvalJobManager:
         for run in runs:
             # A run taken up again ends the holding its take-up opened with it, which its model derives from these.
             run.cancellation_reason = reason
-            run.completed_at = datetime.now(UTC).isoformat()
+            run.completed_at = self._clock().isoformat()
             run.status = "cancelled"
             try:
                 self._storage.save_eval_run(run)
@@ -1486,7 +1491,7 @@ class EvalJobManager:
             # that no longer held it. A declined write is neither broadcast nor handed to the hook.
             if run.lost is not None:
                 return None
-            ended_at = datetime.now(UTC).isoformat()
+            ended_at = self._clock().isoformat()
             # A run taken up again ends its current holding with it: the run's model derives the holding's ending
             # from the fields written here (``EvalRun.lifetimes``).
             data = run.to_dict()

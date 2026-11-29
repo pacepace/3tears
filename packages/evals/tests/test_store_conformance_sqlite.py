@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import sqlite3
+import uuid
 from pathlib import Path
 
 import pytest
@@ -34,6 +36,35 @@ def test_the_sqlite_store_conforms(case: StoreConformanceCase, tmp_path: Path) -
 def test_the_sqlite_store_conforms_in_memory(case: StoreConformanceCase) -> None:
     with SqliteDocumentStore(":memory:") as store:
         case.run(store)
+
+
+def test_a_store_given_ids_stamps_every_write_s_etag_from_them() -> None:
+    counted = itertools.count(1)
+    handed: list[uuid.UUID] = []
+
+    def ids() -> uuid.UUID:
+        handed.append(uuid.UUID(f"01900000-0000-7000-8000-{next(counted):012x}"))
+        return handed[-1]
+
+    with SqliteDocumentStore(":memory:", ids=ids) as store:
+        store.upsert(_doc("r1", n=1), create_only=True)
+        assert store.get_with_etag("r1", "scope-a")[1] == handed[0].hex
+        store.upsert(_doc("r1", n=2), if_match=handed[0].hex)
+        assert store.get_with_etag("r1", "scope-a")[1] == handed[1].hex
+        assert store.merge_fields("r1", "scope-a", {"n": 3})
+        assert store.get_with_etag("r1", "scope-a") == (_doc("r1", n=3), handed[2].hex)
+        store.upsert(_doc("r2"))
+        assert store.get_with_etag("r2", "scope-a")[1] == handed[3].hex and len(handed) == 4
+
+
+def test_a_store_given_no_ids_mints_a_fresh_uuid7_for_every_etag() -> None:
+    with SqliteDocumentStore(":memory:") as store:
+        store.upsert(_doc("r1", n=1))
+        first = store.get_with_etag("r1", "scope-a")[1]
+        store.upsert(_doc("r1", n=2))
+        second = store.get_with_etag("r1", "scope-a")[1]
+    assert first is not None and second is not None and first != second
+    assert {uuid.UUID(hex=etag).version for etag in (first, second)} == {7}
 
 
 def test_a_second_connection_reads_what_the_first_wrote(tmp_path: Path) -> None:

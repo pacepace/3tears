@@ -58,7 +58,6 @@ import asyncio
 import contextvars
 import random
 import time
-import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -84,6 +83,7 @@ from threetears.evals.schema.job_lease import (
     with_fault,
 )
 from threetears.evals.schema.models import TERMINAL_RUN_STATUSES, EvalRun
+from threetears.evals.schema.stamps import IdSource, fresh_id
 from threetears.evals.schema.logs import contain, get_logger
 
 if TYPE_CHECKING:
@@ -744,12 +744,19 @@ class JobLeases:
         store: LeaseStore,
         *,
         lease_s: float = DEFAULT_JOB_LEASE_S,
+        ids: IdSource | None = None,
     ) -> None:
         """Bind the leases to the store the records live in.
+
+        Every time a lease is stamped or compared in is the store's
+        (:meth:`~threetears.evals.kernel.EvalStorage.store_time`, read on the clock the storage was built with over a
+        store that keeps none), so the leases take no clock of their own.
 
         :param store: Where every held record lives.
         :param lease_s: How long a lease lasts unless renewed, in seconds; renewed every
             :data:`~threetears.evals.schema.JOB_LEASE_RENEWAL_FRACTION` of it.
+        :param ids: Where :attr:`holder_id` is minted from, once, here; ``None`` mints it with
+            :func:`~threetears.evals.schema.stamps.fresh_id`.
         :raises ValueError: ``lease_s`` is not positive.
         """
         if not lease_s > 0:
@@ -757,7 +764,7 @@ class JobLeases:
         self._store = store
         self._lease_s = float(lease_s)
         self._executor: ThreadPoolExecutor | None = None
-        self._holder_id = str(uuid.uuid7())
+        self._holder_id = str((fresh_id if ids is None else ids)())
         self._held: dict[str, _Held] = {}
         # Records this process let go of — a renewal found them ended by another writer, or the lease lapsed by
         # this process's own count — whose jobs have not yet ended. See fenced.

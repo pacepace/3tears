@@ -2126,7 +2126,12 @@ def _launch_host(
                     judged_artifact=JudgedArtifact.UNJUDGED if judge is None else JudgedArtifact.DOCUMENT,
                 ),
             )
-        subject = SubjectSnapshot(subject_id=arm.subject, subject_label=arm.subject, state={})
+        subject = SubjectSnapshot(
+            subject_id=arm.subject,
+            subject_label=arm.subject,
+            state={},
+            captured_at=request.launch_group.clock().isoformat(),
+        )
         return await launch_run(
             launch_host,
             request,
@@ -2708,7 +2713,7 @@ async def launch_arms(
 
     async def form() -> tuple[LaunchGroup, None]:
         # Every arm's model is a candidate of the launch, which is what its judge is chosen against.
-        group = LaunchGroup(candidate_models=list(dict.fromkeys(models)))
+        group = LaunchGroup(candidate_models=list(dict.fromkeys(models)), clock=launch_host.clock, ids=launch_host.ids)
         group.play_cases_in(committed)
         launched_in.append(group)
         return group, None
