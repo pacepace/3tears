@@ -4,7 +4,7 @@ its apply lane, a reload staged in the reload worker and published through the s
 
 **Why an adapter** (``design-copy-worker-backend.md``: the step the 3T-2 changelog left for later). A
 :class:`~threetears.core.collections.copy_follower.CopyFollower` stages a change by name, page by page, beside the copy
-(``stage_rows``, ``stage_keys``, ``unstage_keys``, ``drop_stage``) from a dozen sites in the follower, its checkpoint
+(``stage_rows``, ``stage_keys``, ``unstage_keys``, ``copy_stage``, ``drop_stage``) from a dozen sites in the follower, its checkpoint
 load and the volume's fulls, then applies what it staged as one change (``apply_staged``). The worker backend takes a
 change as its pages, in the order staged (:class:`~threetears.core.collections.shared_copy.ChangePage`), with the same
 semantics as the staging tables it was moved from: a key's last page wins. So a stage here is its pages, held as given
@@ -299,6 +299,28 @@ class SharedCopyStages:
                 if stage in self._stages:
                     self._added(stage, table, [page])
         return int(keys.num_rows)
+
+    def copy_stage(self, source: str, into: str) -> None:
+        """make ``into`` a copy of ``source``: the same pages, as references (no row copied), replacing what ``into``
+        held; a ``source`` not held leaves ``into`` dropped. A stage given to the reload lane is never copied.
+
+        :param source: the stage copied
+        :ptype source: str
+        :param into: the stage made
+        :ptype into: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: for a name not a stage's, or a stage given to the reload lane
+        """
+        named, made = _named(source), _named(into)
+        with self._lock:
+            held = self._stages.get(named)
+            if held is None:
+                self._stages = without_entries(self._stages, (made,))
+                return
+            if held.prepared:
+                raise ValueError(f"stage {source!r} went to the reload lane: it is never copied")
+            self._stages = with_entry(self._stages, made, _Stage(held.table, held.pages))
 
     def drop_stage(self, *stages: str) -> None:
         """drop these stages (one not held is no error), and cancel a reload prepared from them.

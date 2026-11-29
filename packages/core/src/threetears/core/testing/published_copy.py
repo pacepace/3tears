@@ -174,6 +174,16 @@ class PublishedCopy:
         """
         return int(self.backend.unstage_keys(stages, table, key, keys))
 
+    def copy_stage(self, source: str, into: str) -> None:
+        """copy a DuckDB staging table, as :meth:`~threetears.core.cache.duckdb.DuckDBBackend.copy_stage`.
+
+        :param source: the staging table copied
+        :ptype source: str
+        :param into: the staging table made
+        :ptype into: str
+        """
+        self.backend.copy_stage(source, into)
+
     def drop_stage(self, *stages: str) -> None:
         """drop the DuckDB's staging tables, as :meth:`~threetears.core.cache.duckdb.DuckDBBackend.drop_stage`.
 

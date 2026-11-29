@@ -1399,8 +1399,8 @@ def leaving_keys_job(key: tuple[str, ...], scopes: bytes, pairs: bytes, hit: tup
 
 def without_keys_of(
     key: Sequence[str], heard: Any, scopes: Any, keys: Any
-) -> tuple[Any, Any, Any, tuple[str | None, ...]]:
-    """a keyed stage's bookkeeping less ``keys``.
+) -> tuple[Any, Any, Any, tuple[str | None, ...], Any, tuple[str | None, ...]]:
+    """a keyed stage's bookkeeping less ``keys``, and the bookkeeping of ``keys`` themselves.
 
     :param key: the table's key columns
     :ptype key: Sequence[str]
@@ -1411,21 +1411,32 @@ def without_keys_of(
     :param keys: the keys taken out (key columns as text)
     :ptype keys: pyarrow.Table
     :return: the keys taken out at the epochs they were staged from, the keys kept at theirs, the keys kept with
-        their scopes (None when ``scopes`` is), and the distinct scopes kept
-    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, tuple[str | None, ...]]
+        their scopes (None when ``scopes`` is), the distinct scopes kept, the keys taken out with their scopes (None
+        when ``scopes`` is) and the distinct scopes of those
+    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, tuple[str | None, ...], pyarrow.Table | None,
+        tuple[str | None, ...]]
     """
     key = list(key)
     texts = joined_key_texts(keys, key)
     out = pa.array(_flags_in(joined_key_texts(heard, key), texts))
     if scopes is None:
-        return heard.filter(out), heard.filter(pc.invert(out)), None, ()
-    kept = scopes.filter(pc.invert(pa.array(_flags_in(joined_key_texts(scopes, key), texts))))
-    return heard.filter(out), heard.filter(pc.invert(out)), kept, _distinct_scopes(kept.column(_SCOPE))
+        return heard.filter(out), heard.filter(pc.invert(out)), None, (), None, ()
+    leaving = pa.array(_flags_in(joined_key_texts(scopes, key), texts))
+    kept = scopes.filter(pc.invert(leaving))
+    gone = scopes.filter(leaving)
+    return (
+        heard.filter(out),
+        heard.filter(pc.invert(out)),
+        kept,
+        _distinct_scopes(kept.column(_SCOPE)),
+        gone,
+        _distinct_scopes(gone.column(_SCOPE)),
+    )
 
 
 def without_keys_job(
     key: tuple[str, ...], heard: bytes, scopes: bytes, keys: bytes
-) -> tuple[bytes, bytes, bytes, tuple[str | None, ...]]:
+) -> tuple[bytes, bytes, bytes, tuple[str | None, ...], bytes, tuple[str | None, ...]]:
     """:func:`without_keys_of`: the worker's job.
 
     :param key: the table's key columns
@@ -1436,26 +1447,30 @@ def without_keys_job(
     :ptype scopes: bytes
     :param keys: the keys taken out, IPC
     :ptype keys: bytes
-    :return: the keys going back, the pairs kept and the scopes kept (empty for none), IPC; the distinct scopes kept
-    :rtype: tuple[bytes, bytes, bytes, tuple[str | None, ...]]
+    :return: the keys going back, the pairs kept and the scopes kept (empty for none), IPC; the distinct scopes kept;
+        the keys going back with their scopes (empty for none), IPC; their distinct scopes
+    :rtype: tuple[bytes, bytes, bytes, tuple[str | None, ...], bytes, tuple[str | None, ...]]
     """
     _one_cpu()
-    back, kept, kept_scopes, scope_set = without_keys_of(key, from_ipc(heard), _table_or_none(scopes), from_ipc(keys))
-    return ipc_bytes(back), ipc_bytes(kept), _ipc_or_empty(kept_scopes), scope_set
+    back, kept, kept_scopes, scope_set, back_scopes, back_set = without_keys_of(
+        key, from_ipc(heard), _table_or_none(scopes), from_ipc(keys)
+    )
+    return ipc_bytes(back), ipc_bytes(kept), _ipc_or_empty(kept_scopes), scope_set, _ipc_or_empty(back_scopes), back_set
 
 
 def without_keys_answer(
-    answer: tuple[bytes, bytes, bytes, tuple[str | None, ...]],
-) -> tuple[Any, Any, Any, tuple[str | None, ...]]:
+    answer: tuple[bytes, bytes, bytes, tuple[str | None, ...], bytes, tuple[str | None, ...]],
+) -> tuple[Any, Any, Any, tuple[str | None, ...], Any, tuple[str | None, ...]]:
     """:func:`without_keys_job`'s answer read back.
 
     :param answer: the answer
-    :ptype answer: tuple[bytes, bytes, bytes, tuple[str | None, ...]]
+    :ptype answer: tuple[bytes, bytes, bytes, tuple[str | None, ...], bytes, tuple[str | None, ...]]
     :return: as :func:`without_keys_of`
-    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, tuple[str | None, ...]]
+    :rtype: tuple[pyarrow.Table, pyarrow.Table, pyarrow.Table | None, tuple[str | None, ...], pyarrow.Table | None,
+        tuple[str | None, ...]]
     """
-    back, kept, scopes, scope_set = answer
-    return from_ipc(back), from_ipc(kept), _table_or_none(scopes), scope_set
+    back, kept, scopes, scope_set, back_scopes, back_set = answer
+    return from_ipc(back), from_ipc(kept), _table_or_none(scopes), scope_set, _table_or_none(back_scopes), back_set
 
 
 def newest_by_scope_of(key: Sequence[str], pairs: Any, scopes: Any, unknown: str) -> tuple[tuple[str | None, str], ...]:

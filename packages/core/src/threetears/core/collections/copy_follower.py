@@ -426,6 +426,18 @@ FILE_POLL_SECONDS: Final = 5.0
 #: tuple, so 500,000 hold about 200 MB at most a table
 HELD_WHILE_WAITING_CAP: Final = 500_000
 
+#: the most rows a table's stage may carry while it keeps the keys of scopes left out of a change beside the copy
+#: (:meth:`CopyFollower._leave_out`), counted as the keys staged since the stage was last applied whole: its own keys
+#: and those of the change applied from it meanwhile (a stage's pages are kept as staged, a key applied left in place
+#: by a leave page, so they stay in memory until the kept keys apply). Past it the kept keys go back heard and the
+#: next pass stages them again from their files by key, as before 2026-11-29: never a whole read. Why: run 20 of the
+#: reports replay (2026-11-28) left 97k and 76k keys of two LSF tables out pass after pass while each load committed
+#: ~175k rows; 1,000,000 is some six such loads a scope may stay moving before its keys are read again
+KEPT_STAGE_ROWS: Final = 1_000_000
+
+#: the suffix of the stage that holds, through an apply, the keys of scopes left out of it (:meth:`CopyFollower._leave_out`)
+_KEPT_STAGE_SUFFIX: Final = "__kept"
+
 #: changes a table waiting for a delta file holds, heard while it waits: set as each batch of them is heard (one a
 #: batch, never one a key), and at 0 once it no longer waits
 _HELD_WHILE_WAITING = gauge(
@@ -986,16 +998,42 @@ class _Staged:
 class _Kept:
     """a keyed stage less some keys (:meth:`CopyFollower._leave_out`).
 
-    :ivar back: the keys taken out at the epochs they were staged from: put back pending
+    :ivar back: the keys taken out at the epochs they were staged from
     :ivar pairs: the keys kept at their epochs
     :ivar scopes: the keys kept with their scopes
     :ivar scope_set: the distinct scopes kept
+    :ivar back_scopes: the keys taken out with their scopes
+    :ivar back_scope_set: the distinct scopes of the keys taken out
     """
 
     back: Any
     pairs: Any
     scopes: Any
     scope_set: frozenset[str | None]
+    back_scopes: Any
+    back_scope_set: frozenset[str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Keeping:
+    """the keys of scopes left out of a change, kept staged beside the copy for a later change
+    (:meth:`CopyFollower._leave_out`): their stage and its bookkeeping, held aside through the apply.
+
+    :ivar change: the table's change as staged (its stages' names)
+    :ivar pairs: the keys kept at the epochs they were staged from
+    :ivar scopes: the keys kept with their scopes
+    :ivar scope_set: the distinct scopes kept
+    :ivar carry: the rows the stage carries, its own keys and those applied from it (:data:`KEPT_STAGE_ROWS`)
+    :ivar copies: each of the change's stages with the stage holding its kept keys through the apply; empty when the
+        whole stage is kept, in place, and none of it applied
+    """
+
+    change: StagedChange
+    pairs: Any
+    scopes: Any
+    scope_set: frozenset[str | None]
+    carry: int
+    copies: tuple[tuple[str, str], ...]
 
 
 def _prefix_keys(columns: Sequence[str], lead: Sequence[str], last: Sequence[str]) -> Any:
@@ -1996,6 +2034,10 @@ class FollowerStages(Protocol):
         given."""
         ...
 
+    def copy_stage(self, source: str, into: str) -> None:
+        """make stage ``into`` a copy of ``source`` (``into`` dropped when ``source`` is not held)."""
+        ...
+
     def drop_stage(self, *stages: str) -> None:
         """drop these stages."""
         ...
@@ -2167,6 +2209,17 @@ class CopyFollower:
         self._left_scopes: frozenset[str] = frozenset()
         #: the keys of each table the last :meth:`_still` left out of the change, for :meth:`_leave_out` (Arrow)
         self._leaving: Mapping[str, Any] = frozen()
+        #: the keys of each table the last :meth:`_still` left out of the change for a scope a write holds (or a commit
+        #: withheld): put back pending by :meth:`_leave_out` (Arrow)
+        self._returning: Mapping[str, Any] = frozen()
+        #: the tables every key of whose stage the last :meth:`_still` left out for a scope that only moved: kept whole,
+        #: in place (:meth:`_leave_out`)
+        self._leaving_whole: frozenset[str] = frozenset()
+        #: the keys of scopes left out of the change in hand, kept staged for the next (:class:`_Keeping`): set by
+        #: :meth:`_leave_out`, made each table's stage again once the change applied (:meth:`_keep_left_out`)
+        self._keeping: Mapping[str, _Keeping] = frozen()
+        #: the rows each table's stage carries since it was last applied whole (:data:`KEPT_STAGE_ROWS`)
+        self._kept_carry: Mapping[str, int] = frozen()
         #: the mark of the last change applied, and the stamp of each recent one (a reader's snapshot names its mark)
         self._mark = 0
         #: the mark of the change the copy holds now (the last apply that succeeded); None before the first. A pass
@@ -4203,7 +4256,8 @@ class CopyFollower:
 
         What a pass reads is staged beside the copy and kept there until a pass ends at a stamp that held still for
         every scope it staged: a pass the stamp moved under keeps its stages, and the next pass reads only the keys
-        heard since (a key named again leaves the stage and is read again). A stage holding a scope a write has since
+        heard since (a key named again leaves the stage and is read again); a scope the stamp moved under is left out
+        of the change and its keys kept staged the same way (:meth:`_leave_out`). A stage holding a scope a write has since
         taken is forgotten (its keys read again once the write commits). A pass whose apply fails keeps every stage
         and tries only the apply again -- unless the backend says the stages are gone (``LookupError``: the worker
         holding them died): then every stage is forgotten and its keys, partitions and whole reads are put back, so the
@@ -4220,6 +4274,9 @@ class CopyFollower:
         async with self._lock:
             began = time.monotonic()
             self._poked.clear()
+            if self._keeping:
+                # a pass that failed after leaving scopes out (:meth:`_leave_out`): their keys are read again
+                self._let_kept_go()
             await self._drained()
             # taken before any generation is read: every epoch at or below a mark read after it is in the copy's reach
             now = datetime.now(UTC)
@@ -4294,6 +4351,15 @@ class CopyFollower:
             # taken with the keys, no await between: every key of an epoch at or below these marks is among them
             self._staging_marks = self.marks()
             pending, whole, partitions = self._take(held, writing=writing)
+            # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
+            # 23-47 s staging and 20-36 s applying, and the logs could not say where)
+            staging = time.monotonic()
+            taken = {
+                "keys": sum(batch.num_rows for batches in pending.values() for batch in batches),
+                "whole": len(whole),
+                "partitions": sum(len(parts) for parts in partitions.values()),
+                "staged_before": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
+            }
             try:
                 await self._stage(pending, whole, held, bars)
                 await self._stage_partitions(partitions, held)
@@ -4307,10 +4373,13 @@ class CopyFollower:
                 # the table being read when it failed is read again; every table staged before it keeps its stage
                 await self._unstaged(pending, whole, partitions)
                 raise
+            staged_at = time.monotonic()
             second = await self._settled()
             # judged before the stamp is: a table reset while this pass read has its stage forgotten here
             await self._drained()
-            if not await self._still(first, second):
+            still = await self._still(first, second)
+            judged_at = time.monotonic()
+            if not still:
                 log.info(
                     "copy follower kept its stages for the next pass: the stamp moved while the change was read",
                     extra={
@@ -4319,6 +4388,12 @@ class CopyFollower:
                             "staged_tables": sorted(self._staged),
                             "partitions_waiting": self._partitions_waiting(),
                             "held": sorted(held),
+                            "taken": taken,
+                            "seconds": {
+                                "before_stage": round(staging - began, 3),
+                                "stage": round(staged_at - staging, 3),
+                                "still": round(judged_at - staged_at, 3),
+                            },
                         }
                     },
                 )
@@ -4329,6 +4404,12 @@ class CopyFollower:
             except LookupError as exc:
                 self._stages_lost()
                 raise _StagesLostError(f"the stages were lost leaving scopes out of the change: {exc}") from exc
+            left_at = time.monotonic()
+            if self._keeping and not self._staged:
+                # every stage's keys were left out, each kept whole: nothing of this pass is applied
+                await self._keep_left_out()
+                self._say(FollowerPhase.WAITING, "the stamp moved under every scope staged; the next pass tops it up")
+                return False
             versions = await self._staged_versions()
             had = bool(self._staged)
             # the last judgment before the apply, with no await between: anything heard since the stamp was read
@@ -4336,6 +4417,7 @@ class CopyFollower:
             known = await self._heard_scopes(first)
             if had and not self._staged:
                 # every stage was forgotten (a reset heard while the pass read): nothing of this pass is applied
+                await self._keep_left_out()
                 self._say(FollowerPhase.WAITING, "every stage of the pass was forgotten; the next pass reads again")
                 return False
             label = self._label(first, held, left=self._left_scopes, known=known)
@@ -4367,6 +4449,28 @@ class CopyFollower:
             except LookupError as exc:
                 self._stages_lost()
                 raise _StagesLostError(f"the stages were lost applying the change: {exc}") from exc
+            applied_at = time.monotonic()
+            log.info(
+                "copy follower pass applied",
+                extra={
+                    "extra_data": {
+                        "mark": mark,
+                        "rows": rows,
+                        "tables": len(touched),
+                        "taken": taken,
+                        "staged_keys": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
+                        "kept_keys": {name: held.pairs.num_rows for name, held in sorted(self._keeping.items())},
+                        "seconds": {
+                            "before_stage": round(staging - began, 3),
+                            "stage": round(staged_at - staging, 3),
+                            "still": round(judged_at - staged_at, 3),
+                            "leave_out": round(left_at - judged_at, 3),
+                            "apply": round(applied_at - left_at, 3),
+                            "total": round(applied_at - began, 3),
+                        },
+                    }
+                },
+            )
             self._applied_mark = mark
             self._hold_state_versions(versions)
             if self._staged_whole or any(self._partitions_staged.values()):
@@ -4388,7 +4492,8 @@ class CopyFollower:
                 )
             # a table is current at the marks taken for this pass only when nothing of it is left to read: no key left
             # pending (a scope the write holds, a table of no scope while any write is), no whole read, no partition
-            current = [name for name in self._tables if self._states[name].current]
+            # a table whose left-out keys stay staged (:meth:`_leave_out`) is not
+            current = [name for name in self._tables if self._states[name].current and name not in self._keeping]
             self._current_marks = with_entries(
                 self._current_marks, {name: self._staging_marks.get(name) for name in current}
             )
@@ -4403,6 +4508,8 @@ class CopyFollower:
             self._let_go_of_left_out()
             self._staged_scopes = frozen()
             self._partitions_staged = frozen()
+            # the left-out keys, kept aside through the apply, are each table's stage again for the next pass
+            await self._keep_left_out()
             self._rows_since_mark += rows
             self._status.stamp = label
             self._status.applied += 1
@@ -4886,11 +4993,14 @@ class CopyFollower:
         hold still for.
 
         A stamp that names no scope must be the same whole. Otherwise a staged scope that moved between the two reads,
-        or that a write in progress now holds, is left out of this change: a keyed stage loses those scopes' keys alone
-        (put back pending, read again by the next pass; :meth:`_leave_out` takes them out of the stage), the rest of it
-        is applied, and the label keeps each scope left out at the epoch the copy holds it at (:meth:`_label`). A stage
-        that cannot be split by key (a whole read's, a partition's), or that every key of would leave, is forgotten
-        whole. A table of no scope needs the whole record unmoved and no write in progress: otherwise nothing is
+        or that a write in progress now holds, is left out of this change: a keyed stage loses those scopes' keys alone,
+        the rest of it is applied, and the label keeps each scope left out at the epoch the copy holds it at
+        (:meth:`_label`). The keys of a scope that only moved (a commit, nothing held now) are kept staged beside the
+        copy for the next pass, which tops them up with the keys heard since and judges the scope again by its own
+        epoch (:meth:`_leave_out`); a keyed stage every key of is such is kept whole, in place, none of it applied.
+        Those of a scope a write now holds (or a commit withheld) go back pending, read again once the write commits,
+        as a stage holding a scope a write took always is (:meth:`_catch_up`); a keyed stage every key of is such is
+        forgotten whole. A stage that cannot be split by key (a whole read's, a partition's) is judged as a whole. A table of no scope needs the whole record unmoved and no write in progress: otherwise nothing is
         applied, and a write holding it forgets its stage (its keys read again once the write commits).
 
         Why per scope: a pass that read for minutes while an LSF load committed a state every ~13 s found some staged
@@ -4905,6 +5015,8 @@ class CopyFollower:
         :rtype: bool
         """
         self._leaving = frozen()
+        self._returning = frozen()
+        self._leaving_whole = frozenset()
         self._left_scopes = frozenset()
         a, b = _scoped(first), _scoped(second)
         if a is None or b is None:
@@ -4916,8 +5028,10 @@ class CopyFollower:
         # held_b at a settled stamp: the scopes a commit withheld, never applied until a later commit moves them
         blocked = moved | held_b
         forget: list[str] = []
+        every_left: set[str] = set()
         left: set[str] = set()
         leaving: dict[str, Any] = {}
+        returning: dict[str, Any] = {}
         whole_rule = False
         for name, scopes in list(self._staged_scopes.items()):
             if None in scopes:
@@ -4931,16 +5045,24 @@ class CopyFollower:
                 whole_rule = True
                 continue
             left.update(scope for scope in hit if scope is not None)
-            keys, every = await self._leaving_keys(
-                self._tables[name],
-                self._staged_scope_rows[name],
-                self._staged_heard.get(name, ()),
-                frozenset(scope for scope in hit if scope is not None),
-            )
-            if every:
-                forget.append(name)
-            elif keys.num_rows:
-                leaving[name] = keys
+            rows, pairs = self._staged_scope_rows[name], self._staged_heard.get(name, ())
+            # a scope a write holds now (or a commit withheld): its keys go back pending, as ever; one that only moved
+            # keeps its keys staged (:meth:`_leave_out`)
+            taken = frozenset(scope for scope in hit if scope is not None and scope in held_b)
+            moved_only = frozenset(scope for scope in hit if scope is not None and scope not in held_b)
+            if taken:
+                keys, every = await self._leaving_keys(self._tables[name], rows, pairs, taken)
+                if every:
+                    forget.append(name)
+                    continue
+                if keys.num_rows:
+                    returning[name] = keys
+            if moved_only:
+                keys, every = await self._leaving_keys(self._tables[name], rows, pairs, moved_only)
+                if every and not taken:
+                    every_left.add(name)
+                elif keys.num_rows:
+                    leaving[name] = keys
         if whole_rule:
             # nothing applies this pass: a stage holding a scope a write took is forgotten (its keys read again once
             # the write commits); one whose scope only moved is kept, its keys heard again topping it up
@@ -4955,43 +5077,182 @@ class CopyFollower:
             return False
         self._forget_tables_now(forget)
         self._leaving = frozen(leaving)
+        self._returning = frozen(returning)
+        self._leaving_whole = frozenset(every_left)
         self._left_scopes = frozenset(left)
         # a pass whose every stage was forgotten has nothing to apply; one that staged nothing (a relabel) may
         return not forget or bool(self._staged)
 
     async def _leave_out(self) -> None:
-        """take out of each stage the keys :meth:`_still` left out of the change, and put them back pending at the
-        epochs they were staged from: the next pass reads them again, at a stamp that holds their scope still.
+        """take out of each stage the keys :meth:`_still` left out of the change, and keep them staged beside the copy
+        for the next pass (:class:`_Keeping`): their stage is copied aside (the backend's pages, as references), the
+        change leaves them, the copy aside leaves every other key, and once the change applied the copy is the table's
+        stage again (:meth:`_keep_left_out`). A stage every key of is left out is held aside whole, in place. The next
+        pass tops a kept stage up with only the keys heard since (a key heard again at an epoch staged is not read
+        again, :func:`_taken`) and judges its scopes again by their own epochs, so a pass costs the change since, not
+        the backlog (reports' replay run 20, 2026-11-28: a stage unstaged and read again every pass grew to 97k keys
+        and passes of 50-70 s, AP's keys behind it past the 30 s bound).
+
+        Past :data:`KEPT_STAGE_ROWS` rows carried, a table's left-out keys go back pending at the epochs they were
+        staged from instead, the next pass staging them again from their files by key: never a whole read.
 
         :return: nothing
         :rtype: None
         """
         leaving, self._leaving = self._leaving, frozen()
+        returning, self._returning = self._returning, frozen()
+        every, self._leaving_whole = self._leaving_whole, frozenset()
+        # function-local, then read-only once set: by table, what is kept
+        keeping: dict[str, _Keeping] = dict(self._keeping)
+        returned: dict[str, int] = {}
+        for name, keys in returning.items():
+            # a scope a write holds now: its keys go back pending at the epochs they were staged from
+            if name in self._staged:
+                await self._unstage_back(name, keys)
+                returned[name] = keys.num_rows
+        for name in sorted(every):
+            change = self._staged.get(name)
+            if change is None:
+                continue
+            pairs = self._staged_heard.get(name, ())
+            carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in pairs)
+            if carry > KEPT_STAGE_ROWS:
+                returned[name] = sum(batch.num_rows for batch in pairs)
+                self._forget_tables_now([name])
+                continue
+            schema = _heard_schema(self._tables[name].key)
+            keeping[name] = _Keeping(
+                change=change,
+                pairs=_joined(pairs, schema),
+                scopes=pa.concat_tables(self._staged_scope_rows.get(name, ())),
+                scope_set=self._staged_scopes.get(name, frozenset()),
+                carry=self._kept_carry.get(name, 0),
+                copies=(),
+            )
+            # held aside: neither applied nor dropped by this change
+            self._staged = without_entry(self._staged, name)
+            self._staged_heard = without_entry(self._staged_heard, name)
+            self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
+            self._staged_scopes = without_entry(self._staged_scopes, name)
         for name, keys in leaving.items():
             change = self._staged.get(name)
             if change is None:
                 continue
+            carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in self._staged_heard.get(name, ()))
+            if carry > KEPT_STAGE_ROWS:
+                await self._unstage_back(name, keys)
+                returned[name] = returned.get(name, 0) + keys.num_rows
+                continue
             table = self._tables[name]
             stages = [stage for stage in (change.keys, change.rows) if stage is not None]
+            copies = tuple((stage, f"{stage}{_KEPT_STAGE_SUFFIX}") for stage in stages)
+            for stage, aside in copies:
+                await asyncio.to_thread(self._backend.copy_stage, stage, aside)
             await asyncio.to_thread(self._backend.unstage_keys, stages, name, table.key, keys)
             kept = await self._without_keys(
                 table, self._staged_heard.get(name, ()), self._staged_scope_rows.get(name, ()), keys
             )
-            # its epochs stay heard: the next pass stages it again from its files, never from L3
-            self._put_back(name, kept.back, keys.num_rows)
+            # the copy aside leaves every key the change applies: it holds the left-out keys alone
+            applied = kept.pairs.select(list(table.key))
+            await asyncio.to_thread(
+                self._backend.unstage_keys, [aside for _, aside in copies], name, table.key, applied
+            )
+            keeping[name] = _Keeping(
+                change=change,
+                pairs=kept.back,
+                scopes=kept.back_scopes,
+                scope_set=kept.back_scope_set,
+                carry=carry - kept.back.num_rows,
+                copies=copies,
+            )
             self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
             self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
-        if leaving:
+        self._keeping = frozen(keeping)
+        if leaving or returning or every:
             log.info(
                 "copy follower left scopes out of a change: the stamp moved under them while the change was read",
                 extra={
                     "extra_data": {
-                        "left_keys": {name: keys.num_rows for name, keys in sorted(leaving.items())},
+                        "left_keys": {
+                            name: sum(keys.num_rows for keys in (leaving.get(name), returning.get(name)) if keys)
+                            for name in sorted({*leaving, *returning})
+                        },
+                        "kept_whole": sorted(name for name in every if name in keeping),
+                        "kept_keys": {name: held.pairs.num_rows for name, held in sorted(keeping.items())},
+                        "kept_carry": {name: held.carry for name, held in sorted(keeping.items())},
+                        "put_back_keys": dict(sorted(returned.items())),
                         "left_scopes": len(self._left_scopes),
                     }
                 },
             )
+
+    async def _unstage_back(self, name: str, keys: Any) -> None:
+        """take ``keys`` out of ``name``'s stage and put them back pending at the epochs they were staged from: the next
+        pass stages them again from their files (never from L3), at a stamp that holds their scope still.
+
+        :param name: the table
+        :ptype name: str
+        :param keys: the keys (key columns as text)
+        :ptype keys: pyarrow.Table
+        :return: nothing
+        :rtype: None
+        """
+        change = self._staged[name]
+        table = self._tables[name]
+        stages = [stage for stage in (change.keys, change.rows) if stage is not None]
+        await asyncio.to_thread(self._backend.unstage_keys, stages, name, table.key, keys)
+        kept = await self._without_keys(
+            table, self._staged_heard.get(name, ()), self._staged_scope_rows.get(name, ()), keys
+        )
+        self._put_back(name, kept.back, keys.num_rows)
+        self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
+        self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
+        self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
+
+    async def _keep_left_out(self) -> None:
+        """once the change applied (or nothing of it is): each kept stage of :meth:`_leave_out` is its table's stage
+        again, with its bookkeeping, for the next pass to top up. The carry of every other table's stage ends with the
+        apply.
+
+        :return: nothing
+        :rtype: None
+        """
+        keeping, self._keeping = self._keeping, frozen()
+        for name, held in sorted(keeping.items()):
+            for stage, aside in held.copies:
+                # the change dropped the stage it applied: its copy aside, the left-out keys alone, takes its name
+                await asyncio.to_thread(self._backend.copy_stage, aside, stage)
+            if held.copies:
+                await asyncio.to_thread(self._backend.drop_stage, *(aside for _, aside in held.copies))
+            self._staged = with_entry(self._staged, name, held.change)
+            self._staged_heard = with_entry(self._staged_heard, name, (held.pairs,))
+            self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (held.scopes,))
+            self._staged_scopes = with_entry(self._staged_scopes, name, held.scope_set)
+        self._kept_carry = frozen({name: held.carry for name, held in keeping.items()})
+
+    def _let_kept_go(self, names: AbstractSet[str] | None = None) -> None:
+        """the kept stages of :meth:`_leave_out` not to be kept (a reset or reload of their table, lost stages, or a
+        pass that failed after leaving them out): their keys go back pending at the epochs they were staged from, read
+        again by key from their files, and their stages aside (or held in place) are dropped by the next pass.
+
+        :param names: the tables; None for every one kept
+        :ptype names: AbstractSet[str] | None
+        :return: nothing
+        :rtype: None
+        """
+        going = [name for name in self._keeping if names is None or name in names]
+        for name in going:
+            held = self._keeping[name]
+            self._keeping = without_entry(self._keeping, name)
+            self._put_heard_back(name, (held.pairs,))
+            dropped = (
+                [aside for _, aside in held.copies]
+                if held.copies
+                else [stage for stage in (held.change.keys, held.change.rows) if stage is not None]
+            )
+            self._dropping = self._dropping | frozenset(dropped)
+        self._kept_carry = without_entries(self._kept_carry, going)
 
     async def _staged_versions(self) -> dict[str, dict[str | None, str]]:
         """before an apply, each staged opted-in table's states at the newest epoch a staged key of each was staged
@@ -5067,7 +5328,7 @@ class CopyFollower:
         """
         schema = _heard_schema(table.key)
         if sum(rows.num_rows for rows in (*pairs, *scopes)) + keys.num_rows < INLINE_KEYS:
-            back, kept, kept_scopes, scope_set = without_keys_of(
+            back, kept, kept_scopes, scope_set, back_scopes, back_set = without_keys_of(
                 table.key, _joined(pairs, schema), pa.concat_tables(scopes) if scopes else None, keys
             )
         else:
@@ -5078,7 +5339,7 @@ class CopyFollower:
                     ipc_bytes(keys),
                 )
             )
-            back, kept, kept_scopes, scope_set = without_keys_answer(
+            back, kept, kept_scopes, scope_set, back_scopes, back_set = without_keys_answer(
                 await self._workers.run(without_keys_job, tuple(table.key), heard_ipc, scopes_ipc, keys_ipc)
             )
         return _Kept(
@@ -5086,6 +5347,8 @@ class CopyFollower:
             pairs=kept,
             scopes=pa.table({}) if kept_scopes is None else kept_scopes,
             scope_set=frozenset(scope_set),
+            back_scopes=pa.table({}) if back_scopes is None else back_scopes,
+            back_scope_set=frozenset(back_set),
         )
 
     async def _newest_by_scope(
@@ -5164,6 +5427,8 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        self._let_kept_go(frozenset(names))
+        self._kept_carry = without_entries(self._kept_carry, names)
         for name in names:
             self._staged = without_entry(self._staged, name)
             self._staged_scopes = without_entry(self._staged_scopes, name)
@@ -5192,6 +5457,7 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        self._let_kept_go()
         self._forget_tables_now(sorted(self._staged))
 
     async def _forget_tables(self, names: Sequence[str]) -> None:
