@@ -83,6 +83,7 @@ from threetears.evals.kernel.campaign import (
 )
 from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
+from threetears.evals.kernel.stored_parts import EvalAnalysisPart, EvalReportSnapshotPart
 from threetears.evals.run.judge_second import EvalSecondJudgePass
 from threetears.evals.run.judge_temperature import EvalJudgeTemperatureCheck
 from threetears.evals.schema.models import (
@@ -122,6 +123,7 @@ _BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
         CaseSet,
         EvalAnalysis,
         EvalAnalysisAttempt,
+        EvalAnalysisPart,
         EvalAnalystGap,
         EvalCassette,
         EvalGenerationSlot,
@@ -131,6 +133,7 @@ _BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
         EvalReportPlan,
         EvalReportSession,
         EvalReportSnapshot,
+        EvalReportSnapshotPart,
         EvalResult,
         EvalSecondJudgePass,
         EvalSweep,
@@ -195,7 +198,8 @@ _CLOSURE_RULES: Final[tuple[str, ...]] = (
     ),
     (
         "the campaign's analyses, the eval_report_plan documents the retired planner left, report snapshots and report"
-        " documents; each report document's sessions, each snapshot's and report document's analyst gaps"
+        " documents; the parts each analysis and snapshot too large for one row is stored in (whose head_id is its"
+        " id), each report document's sessions, each snapshot's and report document's analyst gaps"
     ),
     (
         "every insight on the campaign's SUBJECT in the scope, whichever campaign minted it (an analysis reads insights"
@@ -685,9 +689,13 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
     closure.where("eval_analysis_attempt", campaign_id=campaign_id)
     closure.where("eval_generation_slot", campaign_id=campaign_id)
     analyses = closure.where("eval_analysis", campaign_id=campaign_id)
+    for analysis in analyses:
+        closure.where("eval_analysis_part", head_id=analysis["id"])
     closure.where("eval_report_plan", campaign_id=campaign_id)
     closure.by_ids("eval_report_plan", _unique(analysis.get("report_plan_id") for analysis in analyses))
     snapshots = closure.where("eval_report_snapshot", campaign_id=campaign_id)
+    for snapshot in snapshots:
+        closure.where("eval_report_snapshot_part", head_id=snapshot["id"])
     closure.where("eval_report_doc", campaign_id=campaign_id)
     closure.by_ids("eval_report_doc", _unique(analysis.get("report_doc_id") for analysis in analyses))
     for report_doc_id in closure.ids_of("eval_report_doc"):

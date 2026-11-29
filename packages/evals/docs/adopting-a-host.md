@@ -1150,6 +1150,38 @@ when the cassette itself changes, because re-capturing a corpus calls your third
 written under another cassette version is refused, by name, and you re-capture it (a new capture run, so a new
 corpus); a replay that asks for a refused recording stops its cell with a `CassetteCorrupt` naming both versions.
 
+**A large analysis or report snapshot is stored in parts.** An analysis holds each aspect's frozen bundle, and a
+report snapshot holds its campaign's bundle and report input, so both grow with the campaign: a real one runs to
+several megabytes, nearly all of it the bundle's trials. One that fits a row of 256 KiB (characters of canonical JSON,
+which is ASCII) is stored whole, as before. A larger one is stored as several documents, none larger than that:
+
+- **a head**, of its own type and under its own id, holding what listings read (its campaign, times, archive flag,
+  generation record and digests) and `stored_parts`, a manifest: how many parts, and the sha256 of their joined text;
+- **parts**, of type `eval_analysis_part` or `eval_report_snapshot_part`, under the id `<head id>:part:<digest>:<n>`,
+  each naming its head in `head_id` and carrying its place in `ordinal` and a slice of the rest of the document, as
+  one JSON object, in `text`.
+
+The engine writes the parts before the head and reads them back by id through `get_many`, a page at a time, so your
+adapter needs nothing new: it holds more, smaller documents of two more types. Both are derived and regenerable, so a
+`RoutedDocumentStore` places them with their heads. To your store, `text` is an opaque string: if you index fields,
+index `head_id`, never `text`. A head whose parts do not join (one deleted by hand, say) is refused with
+`UnreadableRecordError`, never read short; generating the analysis or freezing the snapshot again replaces it.
+
+**Every delete removes the parts with their head**: `analysis_delete`, the freeze replacing a snapshot that no longer
+reads, `drop_all_analyses`, `drop_derived`, `reset_core` and `nuke_all_eval_data`. A head is deleted before its
+parts, so a delete that fails part way leaves only parts no head names, which `drop_derived` clears.
+
+**A document stored whole before parts existed still reads**, so deploying needs no migration. To shrink the large rows
+already stored, split them once, with the engine running or stopped: each document is replaced only if nothing wrote
+it since it was read, and running it again splits nothing.
+
+```python
+split = storage.split_stored_documents(["support"])  # {"eval_analysis": 12, "eval_report_snapshot": 9}
+```
+
+A build from before parts refuses a head (it does not know `stored_parts`), as it refuses any regenerable document it
+cannot read, and its deletes leave the parts behind; `drop_derived` from a newer build clears them.
+
 **Each version space moves on its own.** Core documents (`CORE_SCHEMA_VERSION`.`CORE_SCHEMA_MINOR`), durable documents (v16.9), regenerable documents
 (v13), cassettes (`CASSETTE_SCHEMA_VERSION`, 1), the bundle shape (the bundle's `schema_version`), the cell model
 (`CELL_MODEL_VERSION`) and the identity keys (`IDENTITY_VERSION`, 25) carry separate versions. The code-only page has none: it is rendered from the bundle, which is the versioned machine

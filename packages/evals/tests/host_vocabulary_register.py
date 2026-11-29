@@ -360,6 +360,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "kernel/spend.py": {},
     "kernel/status_filter.py": {},
     "kernel/storage.py": {},
+    "kernel/stored_parts.py": {},
     "schema/store_port.py": {},
     "schema/job_lease.py": {},
     "schema/refusal.py": {},

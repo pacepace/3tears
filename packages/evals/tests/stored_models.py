@@ -43,6 +43,7 @@ from threetears.evals.kernel.judge_profiles import EvalJudgeProfile, JudgeProfil
 from threetears.evals.kernel.campaign import EvalReportPlan, ReportPlanProvenance, report_plan_id
 from threetears.evals.kernel.analyst_gap import EvalAnalystGap, GapToolCall
 from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession, report_session_id
+from threetears.evals.kernel.stored_parts import EvalAnalysisPart, EvalReportSnapshotPart, stored_part_id
 from packages.evals.tests.report_doc_support import converted_doc
 from packages.evals.tests.fixtures.report_inputs.dataset import report_input_of
 from threetears.evals.analysis.analyst.snapshot import report_snapshot
@@ -555,6 +556,22 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
         model="report-writer-model",
         transcript_digest="8" * 64,
         created_by="agent:test",
+    ),
+    # The first part of an analysis too large for one row, as storage writes it before the analysis's head.
+    "EvalAnalysisPart": lambda: EvalAnalysisPart(
+        id=stored_part_id("01a180c7-821a-73b1-88ea-98d87dc63523", "8" * 64, 0),
+        scope_id="uni-1",
+        head_id="01a180c7-821a-73b1-88ea-98d87dc63523",
+        ordinal=0,
+        text='{"aspects":[{"label":"conversation"',
+    ),
+    # The second part of a snapshot too large for one row.
+    "EvalReportSnapshotPart": lambda: EvalReportSnapshotPart(
+        id=stored_part_id("report-snapshot:0b5b9abb32a03ae7801253cf2df6cfeb", "8" * 64, 1),
+        scope_id="uni-1",
+        head_id="report-snapshot:0b5b9abb32a03ae7801253cf2df6cfeb",
+        ordinal=1,
+        text='"trials":[]}]}',
     ),
     # The analyst's session of a report, as the store gate writes it beside its report document.
     "EvalReportSession": lambda: EvalReportSession(
