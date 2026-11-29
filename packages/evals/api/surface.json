@@ -344,7 +344,7 @@
     "threetears.evals.schema.CLAIM_DOCUMENT_BYTES": {
       "kind": "constant (int)",
       "signature": "",
-      "tier": "provisional"
+      "tier": "stable"
     },
     "threetears.evals.schema.CLAIM_LOSSES": {
       "kind": "constant (tuple)",
@@ -378,8 +378,8 @@
     },
     "threetears.evals.schema.ClaimCriterion": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "ClaimCriterion(name: DimName, guidance: str = '', grounded_in: tuple[EvidenceProvenance, ...] | None = None, web: WebBudget | None = None, pages: PageBudget, repairs: RepairBudget, judge: JudgeDeclaration)",
+      "tier": "stable"
     },
     "threetears.evals.schema.ClaimDraw": {
       "kind": "model",
@@ -388,8 +388,8 @@
     },
     "threetears.evals.schema.ClaimEvidence": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "ClaimEvidence(segmentation: str, segments: tuple[Segment, ...], documents: tuple[EvidenceDocument, ...] | None = None, session: VerbatimJsonObject | None = None)",
+      "tier": "stable"
     },
     "threetears.evals.schema.ClaimExclusion": {
       "kind": "literal",
@@ -773,8 +773,8 @@
     },
     "threetears.evals.schema.EvidenceDocument": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "EvidenceDocument(id: str, provenance: EvidenceProvenance, title: str, url: str | None = None, text: str, overrides: tuple[str, ...] = ())",
+      "tier": "stable"
     },
     "threetears.evals.schema.EvidenceProvenance": {
       "kind": "literal",
@@ -883,8 +883,8 @@
     },
     "threetears.evals.schema.GradedClaim": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "GradedClaim(segment: int, unit: int | None, claim: str, excerpt: str, start: int, end: int, scope: Literal['world', 'session'], specific: bool, hedged: bool, attributed: bool, restates: int | None = None, truth_citations: tuple[ClaimCitation, ...] = (), ground_citations: tuple[ClaimCitation, ...] = (), suspect: bool = False, nominated_by: Literal['judge'] | None = None, verdict: Literal['supported', 'contradicted', 'unverifiable', 'true_ungrounded'] | None = None, graded_against: Literal['case', 'web'] | None = None, grounded: bool | None = None, evidence_conflict: bool = False, web: Literal['checked', 'skipped_cap', 'lost', 'none'] = 'none', decided_by: int | None = None)",
+      "tier": "stable"
     },
     "threetears.evals.schema.grouped_narrowed": {
       "kind": "function",
@@ -1443,8 +1443,8 @@
     },
     "threetears.evals.schema.Segment": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Segment(text: str, unit: int | None = None, tags: dict[str, str] = dict())",
+      "tier": "stable"
     },
     "threetears.evals.schema.ServedModelAttestation": {
       "kind": "model",
@@ -1658,18 +1658,18 @@
     },
     "threetears.evals.schema.WebPage": {
       "kind": "dataclass",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "WebPage(url: str, title: str, text: str, snippet_only: bool = False)",
+      "tier": "stable"
     },
     "threetears.evals.schema.WebSearch": {
       "kind": "protocol",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "WebSearch{identity: str; price_ceiling(self) -> float | None; search(self, query: str) -> WebSearchResult}",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.WebSearchResult": {
       "kind": "dataclass",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "WebSearchResult(pages: tuple[WebPage, ...], usd: float | None = None, replayed: bool = False)",
+      "tier": "stable"
     },
     "threetears.evals.schema.WebWindow": {
       "kind": "model",
@@ -1968,13 +1968,13 @@
     },
     "threetears.evals.kernel.CellSummary": {
       "kind": "dataclass",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "CellSummary(result_id: str, test_case_id: str, model: str, k_iteration: int, outcome: ResultOutcome, termination: CellTermination, cost_usd: float | None, persisted: bool, maybe_billed_usd: float = 0.0)",
+      "tier": "stable"
     },
     "threetears.evals.kernel.claim_readings": {
       "kind": "function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "claim_readings(criterion: str, outcome: ClaimTally | ClaimLoss, *, grounded: bool | None = None) -> dict[str, float]",
+      "tier": "stable"
     },
     "threetears.evals.kernel.classifier_label_measure": {
       "kind": "function",
@@ -3088,8 +3088,8 @@
     },
     "threetears.evals.kernel.summarize_completeness": {
       "kind": "function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "summarize_completeness(run: EvalRun, cells: Sequence[CellSummary]) -> RunCompleteness",
+      "tier": "stable"
     },
     "threetears.evals.kernel.SWEEP_JOB": {
       "kind": "constant (LeasedJobKind)",
@@ -3353,8 +3353,8 @@
     },
     "threetears.evals.kernel.host.ClaimReader": {
       "kind": "type alias",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Callable[[ClaimView], 'Mapping[str, float | bool]']",
+      "tier": "host-contract"
     },
     "threetears.evals.kernel.host.ClaimReaderDefect": {
       "kind": "exception",
@@ -3363,8 +3363,8 @@
     },
     "threetears.evals.kernel.host.ClaimView": {
       "kind": "dataclass",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "ClaimView(claims: tuple[ViewedClaim, ...], segments: tuple[ViewedSegment, ...], session: Mapping[str, object] | None)",
+      "tier": "host-contract"
     },
     "threetears.evals.kernel.host.Comparability": {
       "kind": "literal",
@@ -4283,13 +4283,13 @@
     },
     "threetears.evals.run.record_witnessed_cell": {
       "kind": "async function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "record_witnessed_cell(host: EvalHost, run: EvalRun, test_case: EvalTestCase, output: CandidateOutput, *, k_iteration: int, result_id: str, scored_at: str, judged_artifact: JudgedArtifact, external_rates: ExternalRateTable | None = None, spans: CellTrace | None = None, world_events: Sequence[WorldEvent] | None = None, end_state: Mapping[str, Any] | None = None, judging: WitnessedJudging | None = None, web_search: WebSearch | None = None) -> tuple[EvalResult, EvalTrace]",
+      "tier": "stable"
     },
     "threetears.evals.run.Regrade": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "Regrade(result_id: str, run_id: str, applied: bool, changes: list[RegradedDim] = list(), checks_regraded: int = 0, kept_as_stored: dict[str, str] = dict(), checks_not_regraded: str | None = None, judge_dims: list[str] = list(), judge_errors: dict[str, str] = dict(), judges_not_regraded: str | None = None, claim_criteria: list[str] = list(), claims_pending: list[str] = list(), claim_cost_usd: float | None = None, judge_cost_usd: float | None = None)",
+      "tier": "stable"
     },
     "threetears.evals.run.regrade": {
       "kind": "async function",
@@ -4518,8 +4518,8 @@
     },
     "threetears.evals.run.stamp_witnessed_judge": {
       "kind": "function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "stamp_witnessed_judge(host: EvalHost, run: EvalRun, template: EvalTemplate, *, judge_model: str, judged_artifact: JudgedArtifact, selection: dict[str, str] | None = None, configured_max_cost_usd: float, enforcement_enabled: bool, max_cost_usd: float | None = None) -> EvalRun",
+      "tier": "stable"
     },
     "threetears.evals.run.start_run": {
       "kind": "async function",
@@ -4583,8 +4583,8 @@
     },
     "threetears.evals.run.WitnessedJudging": {
       "kind": "class",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "WitnessedJudging(run_id: str) -> None",
+      "tier": "stable"
     },
     "threetears.evals.run.WorkFn": {
       "kind": "type alias",

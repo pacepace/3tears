@@ -39,3 +39,4 @@ threetears.evals.schema.ProviderFailureDescriber | port-host-implements
 threetears.evals.schema.StoreClock | port-host-implements
 threetears.evals.schema.ToolTurnClient | port-host-implements
 threetears.evals.schema.TraceSink | port-host-implements
+threetears.evals.schema.WebSearch | port-host-implements
