@@ -132,8 +132,10 @@ _SCRUB_EVERY: Final = timedelta(minutes=1)
 #: (test_keeper_marks_plans::test_threetears_change_note_marks_at_reads_the_windows_sweep).
 _MARKS_SWEEP_PAGE: Final = 500
 
-#: a lost log's marks, in position order (two marks may share a position: the id breaks the tie)
-_MARKS_ORDER: Final = (Sort("seq"), Sort("id"))
+#: a lost log's marks, in position order (two marks may share a position: the id breaks the tie). Cast to the columns'
+#: own types (keeper_marks: seq BIGINT, id UUID): a page past a full one binds the last mark's place, and bound as text
+#: it is ``bigint >= text``, so every read of a log past 500 marks failed
+_MARKS_ORDER: Final = (Sort("seq", cast="bigint"), Sort("id", cast="uuid"))
 
 #: a log's marks newest first: the window's anchor is the first before its oldest record (keep_window_marks)
 _MARKS_NEWEST: Final = (Sort("seq", cast="bigint", descending=True), Sort("id", cast="uuid", descending=True))
