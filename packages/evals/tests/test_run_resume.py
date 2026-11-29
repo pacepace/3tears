@@ -28,19 +28,23 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import logging
+import threading
 import uuid
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
+import threetears.evals.run.resume as resume_module
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.kernel import ConflictError, EvalStorage, ValidationFailedError
 from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink
 from threetears.evals.kernel.errors import StorageError
 from threetears.evals.kernel.host import HostProfile
 from threetears.evals.kernel.identity import IDENTITY_VERSION, compute_context_key
+from threetears.evals.kernel.job_leases import RUN_JOB
 from threetears.evals.kernel.scoring import compute_pass_hat_k
 from threetears.evals.kernel.usage_capture import maybe_billed_usd
 from threetears.evals.ops import OpsHost, job_poll, run_job_id
@@ -1001,6 +1005,22 @@ async def test_a_run_an_older_build_stored_and_lost_is_taken_up_keeping_its_rows
 async def test_of_two_take_ups_racing_exactly_one_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     holder, run_id, _, _ = await _interrupted(monkeypatch, "lost")
     first, second = other_process(holder), other_process(holder)
+
+    # The race this names is two take-ups that both read the run before either writes it: then both hold one etag
+    # and the store lets exactly one write land. Left to the scheduler, a loaded box can finish one take-up before the
+    # other reads, and the late one is refused as a live run instead, which is a different rule. Hold each take-up's
+    # first read of the run until both have read (the reads run on executor threads, so a thread barrier pairs them).
+    both_read = threading.Barrier(2, timeout=30)
+    reads = itertools.count()
+    read_the_run = resume_module.read_to_take_up
+
+    def read_then_wait(*args: Any) -> Any:
+        read = read_the_run(*args)
+        if args[1] is RUN_JOB and next(reads) < 2:
+            both_read.wait()
+        return read
+
+    monkeypatch.setattr(resume_module, "read_to_take_up", read_then_wait)
 
     outcomes: list[Any] = await asyncio.gather(
         resumed_run(first.launch, run_id, TOYHOST_SCOPE),
