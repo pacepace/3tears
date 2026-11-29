@@ -1802,7 +1802,9 @@ new launch's runs at theirs.
 two processes ticking at once launch it once. A restart launches nothing twice and skips nothing silently.
 Each slot ends as one of these:
 
-- A day that passed with no tick is recorded `missed`, and no later slot catches it up.
+- A day that passed with no tick is recorded `missed`, and no later slot catches it up. A miss is recorded only where
+  the store shows the day passed undecided. A schedule whose slot records are gone (a core reset) records no backlog
+  of misses: your sink hears one `records_reset`, and the schedule is decided again from its latest due day.
 - A slot that falls due while the previous launch is still running launches nothing and is recorded `skipped`.
 - A slot over a monitoring figure or over the day's cap is `refused` before anything is spent.
 

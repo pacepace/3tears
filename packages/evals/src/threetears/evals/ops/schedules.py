@@ -21,6 +21,11 @@ restart between two ticks neither launches a slot twice nor leaves one undecided
    nor break the run). It launches nothing until an operator resumes it (:func:`schedule_resume`), and the
    suspension is handed on once.
 3. **Records each missed day** as ``missed``: a daily slot whose day passed with no tick. No later slot catches it up.
+   A miss is recorded only where the store shows the day passed undecided: a day after the schedule's latest stored
+   slot, or, where it has none, at most the one day before the latest due one. A schedule with no stored slot that
+   became active longer ago than that has lost its slot records (its core records were reset) or never had them
+   written, so the store cannot say whether those days launched: none of them is recorded, and one ``records_reset``
+   outcome says so, handed on by the tick that decides its latest slot.
 4. **Decides the latest due slot**: ``skipped`` when the schedule's previous launch is unfinished (no overlap);
    ``refused`` when its arguments pass a monitoring figure or its runs at their full caps would pass what is left of
    the day's cap, or when the launch door refuses it; else launched.
@@ -142,6 +147,7 @@ ScheduleOutcomeKind = Literal[
     "missed",
     "suspended",
     "boundary",
+    "records_reset",
 ]
 
 
@@ -153,7 +159,8 @@ class ScheduleOutcome(EvalBaseModel):
     schedule_name: str = Field(description="The schedule's name.")
     schedule_version: int = Field(description="The version the slot was decided at, or the schedule's current one.")
     slot: str | None = Field(
-        default=None, description="The slot (`daily:<date>`, `deploy:<id>`); None for a suspension."
+        default=None,
+        description="The slot (`daily:<date>`, `deploy:<id>`); None for a suspension and a records reset.",
     )
     outcome: ScheduleOutcomeKind
     reason: str = Field(description="Why, in words an operator acts on.")
@@ -650,13 +657,21 @@ class ScheduleTicker:
             return
         kind: CadenceKind = schedule.declaration.cadence.kind
         latest: tuple[str, datetime] | None
+        unrecorded: list[tuple[str, datetime]] = []
         if kind == "daily":
             days = [
                 date.fromisoformat(fire.slot.removeprefix("daily:"))
                 for fire in recent
                 if fire.slot.startswith("daily:")
             ]
-            missed, latest = _daily_slots(schedule, max(days, default=None), now)
+            last_day = max(days, default=None)
+            missed, latest = _daily_slots(schedule, last_day, now)
+            if last_day is None and len(missed) > 1:
+                # The store shows no slot of a schedule active for more than a day before its latest due one: its
+                # records were reset, or never written. Which of those days launched is unknown, so none is recorded
+                # missed, and one outcome says so once its latest slot is decided.
+                unrecorded = missed
+                missed = []
             for slot, due_at in missed:
                 await self._decide(
                     schedule, slot, due_at, now, report, outcome="missed", reason="no tick came while it was due"
@@ -679,8 +694,22 @@ class ScheduleTicker:
                 outcome="skipped",
                 reason=f"still running: its previous slot {unfinished[0].slot} has not finished",
             )
-            return
-        await self._launch(schedule, slot, due_at, now, report)
+        else:
+            await self._launch(schedule, slot, due_at, now, report)
+        if unrecorded and any(fire.id == f"{schedule.id}:{slot}" for fire in report.decided):
+            await self._deliver(
+                ScheduleOutcome(
+                    scope_id=scope_id,
+                    schedule_id=schedule.id,
+                    schedule_name=schedule.declaration.name,
+                    schedule_version=schedule.version,
+                    outcome="records_reset",
+                    reason=f"no slot record of this schedule is stored for the {len(unrecorded)} days from "
+                    f"{unrecorded[0][0].removeprefix('daily:')} to {unrecorded[-1][0].removeprefix('daily:')}, "
+                    f"though it was active from {schedule.active_since}: its records were reset or never written, "
+                    f"so those days are recorded neither missed nor launched; it is decided again from {slot}",
+                )
+            )
 
     async def _decide(
         self,

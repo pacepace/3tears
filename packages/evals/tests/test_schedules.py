@@ -253,6 +253,33 @@ async def test_across_a_restart_one_run_is_launched_a_day_and_a_missed_day_is_re
     assert outcomes.kinds() == [("missed", "daily:2026-11-30")]
 
 
+async def test_after_its_slot_records_are_reset_a_schedule_records_no_backlog_of_misses_and_says_so_once() -> None:
+    month_ago = _START - timedelta(days=30)
+    clock = _Clock(month_ago)
+    store = InMemoryDocumentStore()
+    host = _host(clock, store=store)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    await _tick(_ticker(host), clock, month_ago.replace(hour=6, minute=30))
+    assert len(_fires(host)) == 1
+
+    off_loop(host.eval_host.storage.reset_core, [TOYHOST_SCOPE])
+    reset = _host(clock, store=store)
+    assert _fires(reset) == [], "the core reset took every slot record; the schedule, durable, stands"
+    outcomes = _Outcomes()
+    ticker = _ticker(reset, outcomes)
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30))
+    await _tick(ticker, clock, _START.replace(hour=9))
+
+    assert [fire.slot for fire in _fires(reset)] == ["daily:2026-11-29"], "no day before today is recorded missed"
+    assert outcomes.kinds() == [("records_reset", None)], "one outcome says the records are gone, not one a day"
+    assert "30 days from 2026-10-30 to 2026-11-28" in outcomes.outcomes[0].reason
+
+    await _tick(ticker, clock, datetime(2026, 12, 1, 7, 0, tzinfo=UTC))
+    assert {fire.slot: fire.outcome for fire in _fires(reset)}["daily:2026-11-30"] == "missed", (
+        "a day after a stored slot is a miss the store shows"
+    )
+
+
 class _BothReadTheSlot(InMemoryDocumentStore):
     """Holds the first two reads of a slot's record until both have been made: two ticks that each found the slot
     undecided, so each goes on to claim it, as two processes ticking at once do."""
