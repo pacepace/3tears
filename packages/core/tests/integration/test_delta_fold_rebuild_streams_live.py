@@ -35,13 +35,20 @@ pc = pytest.importorskip("pyarrow.compute")
 from threetears.core.backends.protocol import L3Page  # noqa: E402
 from threetears.core.collections.complete_copy import rail_arrow_types  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, RebuildConcurrency  # noqa: E402
-from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
+from threetears.core.collections import CollectionRegistry  # noqa: E402
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
-from threetears.core.collections.volume_fulls import write_full_part  # noqa: E402
+from threetears.core.collections.volume_fulls import (  # noqa: E402
+    current_full_manifest,
+    full_table_floor,
+    write_full_part,
+)
 from threetears.core.keyset import keyset_arrow_pages  # noqa: E402
 from threetears.core.testing.calibrate import best_seconds, budget_problem  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
+from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 
 pytestmark = pytest.mark.integration
 
@@ -285,3 +292,91 @@ async def test_rebuild_streams_speed_at_real_size(db: _Db, tmp_path: Path, caplo
     )
     problem = budget_problem(f"a rebuild of {db.rows} rows at {_STREAMS.streams} streams", streamed, baseline)
     assert problem is None, problem
+
+
+# --- a full stamped where the epoch log can vouch from, on the real database (2026-11-28) ---------------------------
+
+#: two small static tables, as the geography tables a cold start rebuilt long after their last write
+_STATIC = (("static_geos", 300), ("static_candidates", 120))
+
+
+@pytest.fixture
+async def static_db(db_container: str) -> AsyncIterator[_Rail]:
+    """the two static tables in their own schema, read through the rail as a pod reads L3."""
+    schema = f"rebuild_stamp_{uuid.uuid4().hex[:8]}"
+    conn = await asyncpg.connect(db_container, command_timeout=600)
+    try:
+        await conn.execute(f"CREATE SCHEMA {schema}")
+        for name, rows in _STATIC:
+            await conn.execute(
+                f"CREATE TABLE {schema}.{name} (state TEXT, run_id BIGINT, geo_id BIGINT, quantity TEXT, value BIGINT, "
+                "note TEXT, PRIMARY KEY (state, run_id, geo_id))"
+            )
+            await conn.execute(
+                f"INSERT INTO {schema}.{name} SELECT 'S' || lpad((g % 5)::text, 2, '0'), g % 3, g, "  # noqa: S608
+                "'q', g, 'n' FROM generate_series(1, $1) g",
+                rows,
+            )
+        pool = await asyncpg.create_pool(
+            db_container, min_size=1, max_size=4, command_timeout=600, server_settings={"search_path": schema}
+        )
+        try:
+            yield _Rail(pool)
+        finally:
+            await pool.close()
+    finally:
+        await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await conn.close()
+
+
+def _static_folded() -> list[FoldedTable]:
+    return [
+        FoldedTable.of(
+            TableSchema(
+                name=name, primary_key=_KEY, columns=list(_COLUMNS), l1_eviction=TEST_L1_TABLE, delta_files=True
+            ),
+            scope=("state", "state:"),
+        )
+        for name, _ in _STATIC
+    ]
+
+
+async def test_a_cold_start_long_after_a_static_tables_last_write_stamps_its_full_where_copies_follow_it(
+    static_db: _Rail, tmp_path: Path
+) -> None:
+    """Flips if the writer's cold-start rebuild, reading the tables from the real database, stamps a table whose every
+    epoch aged out of the log at ``:0``: a copy loading that full is judged aged_out and waits for ever. The full is
+    stamped at the log's newest sequence; a copy marked at its floor is current, and walks the table's next write."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus)
+    for name, _ in _STATIC:
+        await source.advance_with_change(name, [ChangedRow(ids=["S00", "0", "1"])])
+    for each in range(3):
+        await source.advance_with_change("elsewhere", [ChangedRow(ids=[f"k{each}"])])
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    log.age_out(state.last_seq - 1)  # the static tables' epochs are gone; the other table's newest stays
+    head = f"{state.incarnation}:{state.last_seq}"
+    reader = EpochGenerationReader(bus)
+    folds = DeltaFolds(tmp_path, _static_folded(), retention="delete", copies=NO_COPIES)
+    try:
+        assert sorted(await folds.start(static_db, source, changes=reader, version=1)) == sorted(
+            name for name, _ in _STATIC
+        )
+    finally:
+        await folds.close()
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    for name, rows in _STATIC:
+        entry = manifest.tables[name]
+        assert {entry.version, *(part.version for part in entry.parts)} == {head}
+        assert sum(part.rows for part in entry.parts) == rows
+        registry = CollectionRegistry()
+        registry.follow_generation(name)
+        registry.generation_marks.adopt_generation(name, full_table_floor(name, entry))
+        await registry.catch_up_generation(name, await reader.read(name), changes=reader)
+        assert not registry.behind_on(name), "a copy loading the full is current, never aged_out"
+        written = await source.advance_with_change(name, [ChangedRow(ids=["S01", "1", "2"])])
+        await registry.catch_up_generation(name, await reader.read(name), changes=reader)
+        assert registry.generation_marks.recorded(name) == written and not registry.behind_on(name)

@@ -111,6 +111,7 @@ from threetears.core.utils.write_ledger import process_write_ledger
 
 if TYPE_CHECKING:
     from threetears.core.collections.generation import GenerationSource
+    from threetears.nats.change_log import ChangeLogState
 
 __all__ = [
     "EPOCH_CHANGE_MAX_AGE",
@@ -121,6 +122,7 @@ __all__ = [
     "EpochChange",
     "EpochChangeReader",
     "EpochLogExtent",
+    "EpochLogNewest",
     "EpochQuiet",
     "EpochWalk",
     "epoch_change_body",
@@ -139,6 +141,7 @@ __all__ = [
     "check_whole_reach",
     "epoch_change_record",
     "read_epoch_change",
+    "quiet_pass_interval",
 ]
 
 #: the one reason a whole-table record names: an operator's reset (``SchemaBackedCollection.reset``), which a follower
@@ -163,6 +166,28 @@ class WholeReach:
 #: how long a change record is kept, wherever it is kept: long enough for a partitioned pod to catch
 #: up from it. A record gone is a pod behind, never a drop.
 EPOCH_CHANGE_MAX_AGE: Final = timedelta(hours=24)
+
+#: how many quiet passes run per retention window of the change log: a follower's (``threetears.epoch.generation_tick``)
+#: and the writer's fold's (``delta_fold``, a quiet table's full moved to the log's head). A quiet table's position is
+#: moved several times before retention could take the epoch after it, so one late or failed pass is never the one
+#: that lets it age out
+_QUIET_PASSES_PER_RETENTION: Final = 4
+
+
+def quiet_pass_interval(state: ChangeLogState | None) -> timedelta:
+    """how long between quiet passes: well inside the change log's retention.
+
+    The log's own declared retention (``max_age``) over :data:`_QUIET_PASSES_PER_RETENTION`; where the log
+    does not say, the retention a source declares by default (:data:`EPOCH_CHANGE_MAX_AGE`).
+
+    :param state: the log's state, or ``None``
+    :ptype state: ChangeLogState | None
+    :return: the interval
+    :rtype: timedelta
+    """
+    retention = state.max_age if state is not None and state.max_age else EPOCH_CHANGE_MAX_AGE
+    return retention / _QUIET_PASSES_PER_RETENTION
+
 
 #: the largest record of a commit's rows. A commit whose rows would not fit in one is recorded as
 #: several consecutive records, each naming its run of the rows (:func:`changed_row_runs`); never as
@@ -672,6 +697,25 @@ class EpochQuiet:
 
     through: str | None
     aged_out: bool = False
+
+
+@runtime_checkable
+class EpochLogNewest(Protocol):
+    """a change log read in one pass: its state, then each table's newest epoch (the quiet passes' read).
+
+    :class:`threetears.epoch.EpochGenerationReader` and ``EpochGenerationSource`` are.
+    """
+
+    async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
+        """the log's state, then each table's newest epoch's sequence (``0`` for none).
+
+        :param tables: the tables
+        :ptype tables: Sequence[str]
+        :return: the state (``None`` when the broker holds no log) and each table's newest
+        :rtype: tuple[ChangeLogState | None, dict[str, int]]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
 
 
 @runtime_checkable

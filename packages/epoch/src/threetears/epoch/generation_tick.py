@@ -39,12 +39,13 @@ from datetime import timedelta
 from typing import Final, Protocol, runtime_checkable
 
 from threetears.core.collections.epoch_change import (
-    EPOCH_CHANGE_MAX_AGE,
     EpochChange,
     EpochChangeReader,
     EpochLogExtent,
+    EpochLogNewest,
     EpochQuiet,
     EpochWalk,
+    quiet_pass_interval,
 )
 from threetears.core.collections.generation import GenerationVerdict, split_generation_token
 from threetears.core.collections.registry import CollectionRegistry
@@ -265,11 +266,6 @@ async def follow_generation_key(
                 )
 
 
-#: how many quiet passes a follower runs per retention window of the change log: a quiet table's mark is
-#: moved several times before retention could take the epoch after it, so one late or failed pass is
-#: never the one that lets it age out
-_QUIET_PASSES_PER_RETENTION: Final = 4
-
 _QUIET_MOVED = counter(
     "collection_epoch_quiet_marks_moved_total",
     description=(
@@ -281,22 +277,12 @@ _QUIET_MOVED = counter(
 
 
 @runtime_checkable
-class QuietReader(EpochChangeReader, Protocol):
-    """what the quiet pass reads: the log's state and every table's newest epoch, in one pass.
+class QuietReader(EpochChangeReader, EpochLogNewest, Protocol):
+    """what the quiet pass reads: the log's state and every table's newest epoch, in one pass
+    (:meth:`~threetears.core.collections.epoch_change.EpochLogNewest.newest_epochs`), and the records it walks.
 
     :class:`~threetears.epoch.generation.EpochGenerationReader` is one.
     """
-
-    async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
-        """the log's state, then each table's newest epoch's sequence (``0`` for none).
-
-        :param tables: the tables
-        :ptype tables: Sequence[str]
-        :return: the state (``None`` when the broker holds no log) and each table's newest
-        :rtype: tuple[ChangeLogState | None, dict[str, int]]
-        :raises GenerationUnavailableError: when the log cannot be read
-        """
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,28 +292,13 @@ class QuietPass:
     :ivar moved: tables whose mark it moved to the log's head, the log holding nothing of them after it
     :ivar walked: tables the log held an epoch of after the mark, caught up through the ordinary walk
     :ivar behind: tables the registry is behind on after the pass
-    :ivar interval: how long until the next pass: the log's retention over :data:`_QUIET_PASSES_PER_RETENTION`
+    :ivar interval: how long until the next pass (:func:`quiet_pass_interval`): a fraction of the log's retention
     """
 
     moved: tuple[str, ...]
     walked: tuple[str, ...]
     behind: tuple[str, ...]
     interval: timedelta
-
-
-def quiet_pass_interval(state: ChangeLogState | None) -> timedelta:
-    """how long a follower waits between quiet passes: well inside the change log's retention.
-
-    The log's own declared retention (``max_age``) over :data:`_QUIET_PASSES_PER_RETENTION`; where the log
-    does not say, the retention a source declares by default (:data:`EPOCH_CHANGE_MAX_AGE`).
-
-    :param state: the log's state, or ``None``
-    :ptype state: ChangeLogState | None
-    :return: the interval
-    :rtype: timedelta
-    """
-    retention = state.max_age if state is not None and state.max_age else EPOCH_CHANGE_MAX_AGE
-    return retention / _QUIET_PASSES_PER_RETENTION
 
 
 class _QuietSnapshot:

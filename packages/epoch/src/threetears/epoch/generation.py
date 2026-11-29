@@ -513,6 +513,40 @@ class _ChangeLogReading:
             raise GenerationUnavailableError(f"write generation for {table_name!r} could not be read: {exc}") from exc
         return _token(state.incarnation, newest.seq if newest is not None else 0)
 
+    async def read_vouched(self, table_name: str) -> str | None:
+        """the table's generation as a position the log vouches for: what a full, or a copy's cold-start mark, is
+        stamped at, its rows read AFTER this returns.
+
+        The sequence of the table's newest epoch when the log holds one; when it holds none, the log's newest sequence
+        (``last_seq``) as the state was read before the table's newest. WHY (2026-11-28): :meth:`read` answers ``:0``
+        for a table whose every epoch aged out of the log's retention, the same as one never written. A full stamped
+        ``:0`` there sits before the log's oldest record, so every copy loading it judged ``aged_out`` (the log can no
+        longer say what came after ``:0``) and waited for ever for a recovered full no rebuild made: a rebuild stamped
+        ``:0`` again (local replay, 2026-11-28: three static geography tables, 6,853 rows each, unsettled after a pod
+        start more than 24 h after their last write). ``last_seq`` is where the log can vouch from: the state is read
+        first, so an epoch of the table appended after it is seen as its newest (and is the answer), and one appended
+        after both reads lies past ``last_seq`` and is walked as usual; the rows, read after, hold every change up to
+        it. :meth:`read` keeps its compare-only ``:0``, so another table's writes never move this table's token and a
+        follower never judges an epoch missed that was not this table's.
+
+        :param table_name: the collection's table
+        :ptype table_name: str
+        :return: the token ``incarnation:sequence``, or ``None`` when the broker holds no log
+        :rtype: str | None
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        state = await self._state()
+        if state is None:
+            return None
+        try:
+            newest = await self._newest(table_name)
+        except KvBucketNotFoundError:
+            # NOSILENT: the log went between the two reads: as absent as before the first
+            return None
+        except KvError as exc:
+            raise GenerationUnavailableError(f"write generation for {table_name!r} could not be read: {exc}") from exc
+        return _token(state.incarnation, newest.seq if newest is not None else state.last_seq)
+
     async def change(self, table_name: str, token: str) -> EpochChange | None:
         """the change of the epoch ``token``, or ``None`` when the log does not hold it.
 
@@ -971,6 +1005,25 @@ class EpochGenerationSource(_ChangeLogReading):
             raise GenerationUnavailableError("the epoch change log is lost and waits for its restore from L3")
         state = await self._declare_now()
         return _token(state.incarnation, 0)
+
+    async def current_vouched(self, table_name: str) -> str:
+        """the table's generation as a position the log vouches for (:meth:`read_vouched`), declaring the log when
+        there is none and this source may: what a writer stamps a full it rebuilds or recovers at, its rows read after.
+
+        :param table_name: the collection's table
+        :ptype table_name: str
+        :return: the generation token, ``incarnation:sequence``
+        :rtype: str
+        :raises GenerationUnavailableError: when the generation cannot be read or the log declared, or the log is
+            lost and the keeper owns putting it back
+        """
+        token = await self.read_vouched(table_name)
+        if token is not None:
+            return token
+        if self._restored_from_l3:
+            raise GenerationUnavailableError("the epoch change log is lost and waits for its restore from L3")
+        state = await self._declare_now()
+        return _token(state.incarnation, state.last_seq)
 
     async def advance(self, table_name: str) -> str:
         """move the table's generation on for a write whose rows nobody named: its keys are unknown.

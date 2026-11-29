@@ -137,7 +137,15 @@ BEHIND_REASONS: Final[dict[str, str]] = {
         "the mark is older than the restored log's covered_from, so an epoch it missed may be one no change note "
         "names; ends at a restart"
     ),
-    "aged_out": "the log's retention passed the mark; ends at a restart",
+    "aged_out": (
+        "the log's retention passed the mark, so nobody can say whether the table was written since. A copy that "
+        "starts from the delta-files volume waits for the writer's full past the mark and reloads the table from it: "
+        "the writer recovers a table whose full's floor the log aged past (found by its quiet pass: after its start, "
+        "each burst of fold rounds and each quiet pass interval) and publishes it at a position the log vouches for; "
+        "the same pass keeps a quiet table's full at the log's head, so it ages out only past a writer away longer "
+        "than the retention. Any other follower: a restart ends it only where the start takes the mark at "
+        "the head (a first sight); one restarted from a checkpoint whose mark the log aged past meets it again"
+    ),
     "notes_whole": (
         "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
         "copy) whose reach they cannot say; ends when the change-note keeper's restore of the log is labelled, "

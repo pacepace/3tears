@@ -82,6 +82,7 @@ __all__ = [
     "table_named_by_class",
     "tables_with_write_generation",
     "tenancy_of_table",
+    "vouched_generation",
 ]
 
 
@@ -127,6 +128,50 @@ class GenerationSource(Protocol):
         :raises GenerationUnavailableError: when the generation cannot be advanced
         """
         ...
+
+
+@runtime_checkable
+class _VouchedGenerationSource(Protocol):
+    """a source over a log with a retention, which can say a position the log vouches for, not only compare.
+
+    :class:`threetears.epoch.EpochGenerationSource` and a :class:`~threetears.core.backends.BrokerGenerationSource`
+    over an epoch reader are; read through :func:`vouched_generation`.
+    """
+
+    async def current_vouched(self, table_name: str) -> str:
+        """the table's generation as a position its log vouches for: its newest epoch's, or, when the log holds none
+        of the table (never written, or every epoch aged out), the log's newest sequence. What a full, or a copy's
+        cold-start mark, is stamped at, its rows read after.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the generation token
+        :rtype: str
+        :raises GenerationUnavailableError: when the generation cannot be read
+        """
+        ...
+
+
+async def vouched_generation(source: GenerationSource, table_name: str) -> str:
+    """the token a writer stamps a full it rebuilds or recovers at, read BEFORE the rows: a position the log vouches
+    for (:meth:`_VouchedGenerationSource.current_vouched`).
+
+    WHY (2026-11-28): :meth:`GenerationSource.current` is a compare-only token, ``:0`` for a table whose every epoch
+    aged out of the epoch log's 24 h retention. A full stamped there was judged ``aged_out`` by every copy loading it,
+    which then waited for ever for a recovered full (``threetears.epoch.generation``'s ``read_vouched``). A source with
+    no such method keeps no log with a retention (a counter, a test's double): its current token is its vouched one.
+
+    :param source: the writer's generation source
+    :ptype source: GenerationSource
+    :param table_name: the table
+    :ptype table_name: str
+    :return: the generation token
+    :rtype: str
+    :raises GenerationUnavailableError: when the generation cannot be read
+    """
+    if isinstance(source, _VouchedGenerationSource):
+        return await source.current_vouched(table_name)
+    return await source.current(table_name)
 
 
 async def announce_unheard_writes(

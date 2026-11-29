@@ -14,7 +14,7 @@ import shutil
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -75,6 +75,13 @@ from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+from threetears.core.collections import CollectionRegistry  # noqa: E402
+from threetears.epoch import (  # noqa: E402
+    EPOCH_CHANGES_BUCKET,
+    EpochChangeRetention,
+    EpochGenerationReader,
+    EpochGenerationSource,
+)
 
 _SCOPE = ("state", "state:")
 
@@ -2674,3 +2681,253 @@ async def test_a_copys_ask_for_a_full_has_a_started_fold_rebuild_it_with_no_comm
     await unstarted.wait()
     assert current_full_manifest(tmp_path / "other") is None
     await unstarted.close()
+
+
+# --- a full stamped where the epoch log can vouch from (2026-11-28) -------------------------------------------------
+# A table whose every epoch aged out of the log's 24 h retention read ``:0``, like one never written; the writer's
+# rebuild stamped its full there, and every copy loading it was judged aged_out and waited for ever for a recovered
+# full no rebuild made (local replay: three static geography tables unsettled after a pod start > 24 h on).
+
+
+async def _aged_out_log(retention: timedelta | None = None) -> tuple[FakeNatsClient, EpochGenerationSource]:
+    """votes and runs each written once, another table after them, then retention takes every record but the newest:
+    neither folded table has an epoch left in the log. ``retention`` declares the log's (its quiet pass interval)."""
+    bus = FakeNatsClient()
+    source = (
+        EpochGenerationSource(bus)
+        if retention is None
+        else EpochGenerationSource(bus, change_retention=EpochChangeRetention(max_age=retention))
+    )
+    await source.advance_with_change("votes", [ChangedRow(ids=["TX", "0"])])
+    await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "1"])])
+    for each in range(3):
+        await source.advance_with_change("elsewhere", [ChangedRow(ids=[f"k{each}"])])
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    log.age_out(state.last_seq - 1)
+    return bus, source
+
+
+async def _head(bus: FakeNatsClient) -> str:
+    state = await bus.change_log(EPOCH_CHANGES_BUCKET).state()
+    assert state is not None
+    return f"{state.incarnation}:{state.last_seq}"
+
+
+async def _copy_current_from_full(bus: FakeNatsClient, root: Path, table: str) -> CollectionRegistry:
+    """a copy starting from the full: its mark the full's floor (as ``CopyFollower._load_full`` adopts it), then the
+    first catch-up; it must be current, never behind."""
+    reader = EpochGenerationReader(bus)
+    manifest = current_full_manifest(root)
+    assert manifest is not None
+    registry = CollectionRegistry()
+    registry.follow_generation(table)
+    registry.generation_marks.adopt_generation(table, full_table_floor(table, manifest.tables[table]))
+    await registry.catch_up_generation(table, await reader.read(table), changes=reader)
+    assert not registry.behind_on(table), "a copy loading the full is current, never aged_out"
+    return registry
+
+
+async def test_a_table_whose_epochs_aged_out_is_rebuilt_at_the_logs_newest_and_its_copies_follow_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a cold start's rebuild stamps a table whose epochs aged out at ``:0`` (every copy loading it then
+    falls behind for ever), or if a copy marked at the stamp skips the table's next write."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    assert await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12) == ("runs", "votes")
+    assert l3.statements == Counter({"votes": 1, "runs": 1}), "one read of each table, as before"
+    head = await _head(bus)
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    for name in ("votes", "runs"):
+        entry = manifest.tables[name]
+        assert {entry.version, *(part.version for part in entry.parts)} == {head}, "stamped where the log vouches"
+    registry = await _copy_current_from_full(bus, tmp_path, "votes")
+    written = await source.advance_with_change("votes", [ChangedRow(ids=["TX", "9"])])
+    await registry.catch_up_generation("votes", await EpochGenerationReader(bus).read("votes"), changes=source)
+    assert not registry.behind_on("votes")
+    assert registry.generation_marks.recorded("votes") == written, "the next write walked and applied"
+    await folds.close()
+
+
+async def test_a_full_left_stamped_before_the_logs_oldest_record_is_recovered_at_the_writers_start(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a full already on the volume stamped ``:0`` (the old rebuild's) stays as it is at the writer's next
+    start: every copy loading it waits for a recovered full for ever. The writer recovers it by key (no leftover file:
+    nothing read from L3) and publishes it at the log's newest."""
+    bus, source = await _aged_out_log()
+    incarnation = (await _head(bus)).rpartition(":")[0]
+    stale = f"{incarnation}:0"
+    rows = pa.table({"state": ["TX"], "geo_id": [0], "votes": [3], "note": ["n"]})
+    part = write_full_part(tmp_path, "votes", "state:TX", rows, stale)
+    runs = pa.table({"state": ["TX"], "race": ["pres"], "run": [1], "votes": [10]})
+    publish_full_manifest(
+        tmp_path,
+        term=11,
+        tables={
+            "votes": FullTable(version=stale, parts=(part,)),
+            "runs": FullTable(version=stale, parts=(write_full_part(tmp_path, "runs", "state:TX", runs, stale),)),
+        },
+    )
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    assert sorted(await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)) == ["runs", "votes"]
+    assert l3.statements == Counter(), "no leftover file names a key: nothing read from L3"
+    head = await _head(bus)
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    entry = manifest.tables["votes"]
+    assert {entry.version, *(held.version for held in entry.parts)} == {head}
+    assert [held.file for held in entry.parts] == [part.file], "the part kept as it was"
+    await _copy_current_from_full(bus, tmp_path, "votes")
+    await folds.close()
+
+
+# --- a quiet table's full moves with the log (Pace, 2026-11-28, option A) -------------------------------------------
+# A full's versions are where a copy loading it walks the log from: a table nothing writes kept the version it was
+# published at, and a copy started after the log's retention passed it was judged aged_out and waited for ever.
+
+
+def _quiet_passes() -> float:
+    """the writer's quiet passes so far, every outcome."""
+    return sum(
+        REGISTRY.get_sample_value("delta_fold_quiet_rounds_total", {"outcome": outcome}) or 0.0
+        for outcome in ("advanced", "quiet", "stale", "no_full", "unreadable", "failed")
+    )
+
+
+async def _versions(root: Path, table: str) -> set[str]:
+    manifest = current_full_manifest(root)
+    assert manifest is not None
+    entry = manifest.tables[table]
+    return {entry.version, *(part.version for part in entry.parts)}
+
+
+async def _commit_runs(
+    writer: _Writer, folds: DeltaFolds, source: EpochGenerationSource, rows: Sequence[Mapping[str, Any]]
+) -> str:
+    """a commit of runs: its delta file saved, its epoch appended naming it, the fold told, its round waited for."""
+    file = writer.save(rows)
+    token = await source.advance_with_change("runs", [ChangedRow(ids=["TX", "pres", "9"])], delta_file=file)
+    folds.committed({"runs": file}, {"runs": token}, version=writer.version, in_flight_from=None)
+    await folds.wait()
+    return token
+
+
+async def _elsewhere(source: EpochGenerationSource) -> None:
+    """other tables written (another app on the shared log): the log moves on, nothing of the folded tables."""
+    for each in range(3):
+        await source.advance_with_change("elsewhere", [ChangedRow(ids=[f"later{each}"])])
+
+
+async def _retention_passes(bus: FakeNatsClient, stamp: str) -> None:
+    """retention takes every record but the newest, past ``stamp``."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    log.age_out(state.last_seq - 1)
+    state = await log.state()
+    assert state is not None and state.first_seq > int(stamp.rpartition(":")[2]) + 1, "the stamp aged out"
+
+
+async def test_a_quiet_tables_full_moves_with_the_log_so_a_copy_started_past_the_retention_is_current(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a table rebuilt at the writer's start keeps its start's version while another folded table's rounds run
+    and the log moves on: once retention passes that version, a new copy loading the full is judged aged_out and waits
+    for ever. Each burst of rounds moves the quiet table's full to the log's head, the manifest alone."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    stamp = await _head(bus)
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    parts = {part.file for part in manifest.tables["votes"].parts}
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    writer.version = 13
+    # three retention windows: other tables written, a commit of runs (its round's quiet pass), then retention takes
+    # what the window passed -- votes' start stamp first
+    for window in range(3):
+        await _elsewhere(source)
+        await _commit_runs(writer, folds, source, _runs("TX", "pres", range(10 + window, 11 + window)))
+        head = await _head(bus)
+        assert await _versions(tmp_path, "votes") == {head}, "moved to the log's head by the round's quiet pass"
+        await _retention_passes(bus, stamp)
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    assert {part.file for part in manifest.tables["votes"].parts} == parts, "the manifest alone: no part rewritten"
+    assert l3.statements == Counter({"votes": 1, "runs": 1}), "the start's reads alone: the pass reads no L3"
+    await _copy_current_from_full(bus, tmp_path, "votes")
+    await folds.close()
+
+
+async def test_a_write_after_the_quiet_move_is_applied_by_every_copy(tmp_path: Path, workers: ProcessWorkers) -> None:
+    """Flips if a write of a table landing after its full moved to the log's head is skipped by a copy loading that
+    full: it lies past the head, so every copy walks it from there."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    writer.version = 13
+    await _elsewhere(source)
+    await _commit_runs(writer, folds, source, _runs("TX", "pres", range(9, 10)))
+    head = await _head(bus)
+    assert await _versions(tmp_path, "votes") == {head}
+    copies = [await _copy_current_from_full(bus, tmp_path, "votes") for _ in range(2)]
+    written = await source.advance_with_change("votes", [ChangedRow(ids=["TX", "7"])])
+    reader = EpochGenerationReader(bus)
+    for copy in copies:
+        await copy.catch_up_generation("votes", await reader.read("votes"), changes=reader)
+        assert not copy.behind_on("votes")
+        assert copy.generation_marks.recorded("votes") == written, "every copy walked and applied the write"
+    await folds.close()
+
+
+async def test_a_table_with_a_write_open_is_never_moved_until_it_ends(tmp_path: Path, workers: ProcessWorkers) -> None:
+    """Flips if the quiet pass moves the full of a table this writer has a save in flight of (a write begun, its commit
+    not ended, of any lane): its change is not in the full, so the full is never moved past it."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    before = await _versions(tmp_path, "votes")
+    writer = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
+    writer.version = 13
+    open_write = OWN_DELTA_SAVES.saving(["votes"], versioned_write_id(13, "open"))
+    try:
+        await source.advance_with_change("elsewhere", [ChangedRow(ids=["e1"])])
+        passes = _quiet_passes()
+        await _commit_runs(writer, folds, source, _runs("TX", "pres", range(9, 10)))
+        assert _quiet_passes() == passes + 1, "the round's quiet pass ran"
+        assert await _versions(tmp_path, "votes") == before, "a write of votes is open: its full stays"
+    finally:
+        OWN_DELTA_SAVES.settled(open_write, landed=False)
+    await _commit_runs(writer, folds, source, _runs("GA", "sen", range(9, 10)))
+    assert await _versions(tmp_path, "votes") == {await _head(bus)}, "moved once the write ended"
+    await folds.close()
+
+
+async def test_an_idle_writer_keeps_its_quiet_fulls_inside_the_retention_on_the_quiet_pass_interval(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer whose loads write nothing (no commit, no round) leaves its fulls at their start's versions
+    while other tables' writes move the shared log past its retention: a new copy is then judged aged_out. The quiet
+    pass interval (a quarter of the log's declared retention, the follower's) moves them with no commit told."""
+    retention = timedelta(seconds=0.4)
+    bus, source = await _aged_out_log(retention)
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    stamp = await _head(bus)
+    await _elsewhere(source)
+    head = await _head(bus)
+    for _ in range(200):  # the interval is 0.1 s: a few passes at most
+        if await _versions(tmp_path, "votes") == {head}:
+            break
+        await asyncio.sleep(0.02)
+    assert await _versions(tmp_path, "votes") == {head}, "moved by the interval's pass, no commit told"
+    assert await _versions(tmp_path, "runs") == {head}
+    assert l3.statements == Counter({"votes": 1, "runs": 1}), "the pass reads no L3"
+    await _retention_passes(bus, stamp)
+    await _copy_current_from_full(bus, tmp_path, "votes")
+    await folds.close()
