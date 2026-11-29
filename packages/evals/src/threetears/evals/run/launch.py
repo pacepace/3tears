@@ -2233,6 +2233,7 @@ async def admit_launch(
     arm_schedule: ArmSchedule | None = None,
     spend_mode: SpendMode = "apparatus",
     schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
 ) -> AdmittedLaunch:
     """The first half of :func:`start_run`: every refusal it makes and every arm priced — no launcher run, nothing
     spent.
@@ -2245,10 +2246,16 @@ async def admit_launch(
     (:func:`~threetears.evals.ops.run_launch`), so its call waits on no model.
 
     Its parameters and refusals are :func:`start_run`'s, except the refusals a kind's launcher makes, which
-    :meth:`AdmittedLaunch.start` raises.
+    :meth:`AdmittedLaunch.start` raises; and ``launch_id``, the id the launch's group (and so its record,
+    :class:`~threetears.evals.run.EvalLaunch`) takes, minted by a caller that records it before the launch starts, so
+    a launch whose caller stopped before recording it is still found by it. None mints one; refused beside
+    ``launch_group``, whose id the group already has.
 
     :return: The admitted launch.
+    :raises ValueError: ``launch_id`` beside ``launch_group``.
     """
+    if launch_id is not None and launch_group is not None:
+        raise ValueError("a launch into a caller's group takes that group's id; name launch_id or launch_group")
     # The host's settings, read ONCE for the whole launch: every refusal and every arm's tail reads this snapshot.
     return await _admit_run(
         host,
@@ -2278,6 +2285,7 @@ async def admit_launch(
         arm_schedule=arm_schedule,
         spend_mode=spend_mode,
         schedule=schedule,
+        launch_id=launch_id,
     )
 
 
@@ -2533,6 +2541,7 @@ async def _admit_run(
     attach: Callable[[list[EvalRun]], Awaitable[None]] | None = None,
     spend_mode: SpendMode = "apparatus",
     schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
 ) -> AdmittedLaunch:
     """:func:`admit_launch` under a settings snapshot its caller read.
 
@@ -2663,7 +2672,7 @@ async def _admit_run(
         group = LaunchGroup(
             candidate_models=models,
             arm_schedule=arm_schedule,
-            group_id=str(host.ids()),
+            group_id=launch_id if launch_id is not None else str(host.ids()),
             spend_mode=spend_mode,
             schedule=schedule,
         )

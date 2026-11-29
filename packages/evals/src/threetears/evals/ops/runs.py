@@ -583,7 +583,12 @@ def run_get(host: EvalHost, run_id: str, scope_id: str) -> EvalSummary:
 
 
 async def run_launch(
-    host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None
+    host: OpsHost,
+    arguments: LaunchArguments,
+    scope_id: str,
+    *,
+    schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
 ) -> JobsStarted:
     """Admit a template's launch — one run per model — and start its arms and runs as one job.
 
@@ -598,6 +603,8 @@ async def run_launch(
     :param scope_id: The scope the template is read in and the runs live in.
     :param schedule: The schedule that launches it, recorded on the launch and its runs beside its spend mode; a
         ``monitoring`` launch is refused without one. ``None`` for a launch no schedule makes.
+    :param launch_id: The id the launch is recorded under, minted by a caller that records it before launching (a
+        schedule's slot does, so a launch whose caller stopped before recording it is still found); None mints one.
     :return: The launch's one job (``launch:<launch id>``); its target is the template. Its ``notices`` say what
         admission found and did not refuse it for: a served-model check that could not be made.
     :raises NotFoundError: The template is not in the scope.
@@ -626,6 +633,7 @@ async def run_launch(
         arm_schedule=arguments.arm_schedule,
         spend_mode=arguments.spend_mode,
         schedule=schedule,
+        launch_id=launch_id,
     )
     work = launch_job_work(
         host.launch,

@@ -7433,7 +7433,7 @@
     },
     "threetears.evals.ops.run_launch": {
       "kind": "async function",
-      "signature": "run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None) -> JobsStarted",
+      "signature": "run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted",
       "tier": "stable"
     },
     "threetears.evals.ops.RunDeleted": {

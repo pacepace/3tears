@@ -14,8 +14,10 @@ restart between two ticks neither launches a slot twice nor leaves one undecided
 
 1. **Settles** each of the schedule's unfinished slots whose launch has ended, recording how (the first of its runs
    that did not complete, in arm order, or ``completed``), with a conditional write: whichever process lands it hands
-   the outcome on. A slot claimed by a process that stopped before it launched is settled ``lost`` once
-   :attr:`ScheduleTicker.claim_timeout_s` has passed.
+   the outcome on. A slot's launch id is minted and recorded when the slot is claimed, before anything launches, so
+   a launch is always found by its slot: a slot still ``claimed`` once :attr:`ScheduleTicker.claim_timeout_s` has
+   passed is moved on to ``launched`` when its launch started (the process recording it stopped, or its write
+   failed), and settled ``lost`` only when it never started.
 2. **Suspends** a schedule whose last ``suspend_after`` settled outcomes (since it last became active) were all other
    than ``completed`` (:data:`~threetears.evals.schema.schedule.SUSPENDING_OUTCOMES`; a skip and a miss neither count
    nor break the run). It launches nothing until an operator resumes it (:func:`schedule_resume`), and the
@@ -69,10 +71,11 @@ from threetears.evals.kernel.errors import (
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id, parse_job_id
+from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
 from threetears.evals.ops.runs import LaunchArguments, run_launch
 from threetears.evals.run.launch import LaunchSettings
+from threetears.evals.run.launch_job import EvalLaunch
 from threetears.evals.run.resume import counted_spend
 from threetears.evals.run.runner import StoredCell
 from threetears.evals.schema.base import EvalBaseModel
@@ -762,8 +765,14 @@ class ScheduleTicker:
         """Claim the slot, refuse it if a figure or the day's cap would, else launch it."""
         storage = self.host.eval_host.storage
         launch = schedule.declaration.launch
+        # The launch's id is minted and recorded with the claim, before anything launches: a launch whose
+        # "launched" write never lands is still found by its slot, so its runs hold the day's cap and its outcome
+        # is settled from them, never as a launch that never started.
         claimed = self._fire(schedule, slot, due_at, now, state="claimed").model_copy(
-            update={"reserved_usd": launch.max_cost_usd * max(1, len(launch.models))}
+            update={
+                "reserved_usd": launch.max_cost_usd * max(1, len(launch.models)),
+                "launch_id": str(self.host.launch.ids()),
+            }
         )
         try:
             await _off(self.host, storage.save_schedule_fire, claimed, create_only=True)
@@ -778,25 +787,31 @@ class ScheduleTicker:
         if refusal is None:
             try:
                 started = await run_launch(
-                    self.host, _launch_arguments(schedule, "monitoring"), schedule.scope_id, schedule=stamp
+                    self.host,
+                    _launch_arguments(schedule, "monitoring"),
+                    schedule.scope_id,
+                    schedule=stamp,
+                    launch_id=claimed.launch_id,
                 )
             except (ValidationFailedError, AdmissionRefusedError, NotFoundError) as refused:
                 refusal = str(refused)
         fire, etag = await _off(self.host, storage.load_schedule_fire_with_etag, claimed.id, schedule.scope_id)
         assert fire is not None, "the slot this tick claimed is stored"
         if started is not None:
-            _kind, launch_id, _extra = parse_job_id(started.jobs[0].job_id)
             await _off(
-                self.host,
-                storage.save_schedule_fire,
-                fire.model_copy(update={"state": "launched", "launch_id": launch_id}),
-                if_match=etag,
+                self.host, storage.save_schedule_fire, fire.model_copy(update={"state": "launched"}), if_match=etag
             )
-            log.info("eval.schedule launched schedule=%s slot=%s launch=%s", schedule.id, slot, launch_id)
+            log.info("eval.schedule launched schedule=%s slot=%s launch=%s", schedule.id, slot, fire.launch_id)
             return
         assert refusal is not None
         refused_fire = fire.model_copy(
-            update={"state": "settled", "outcome": "refused", "reason": refusal, "settled_at": now.isoformat()}
+            update={
+                "state": "settled",
+                "outcome": "refused",
+                "reason": refusal,
+                "settled_at": now.isoformat(),
+                "launch_id": None,
+            }
         )
         await _off(self.host, storage.save_schedule_fire, refused_fire, if_match=etag)
         await self._hand_on(schedule, refused_fire)
@@ -874,13 +889,17 @@ class ScheduleTicker:
         outcome: FireOutcome
         reason: str | None
         run_ids: list[str] = []
-        if fire.launch_id is None:
-            if (now - datetime.fromisoformat(fire.decided_at)).total_seconds() < self.claim_timeout_s:
-                return None
+        if fire.state == "claimed" and (
+            (now - datetime.fromisoformat(fire.decided_at)).total_seconds() < self.claim_timeout_s
+        ):
+            return None
+        if fire.launch_id is None or (fire.state == "claimed" and not await self._launch_started(fire)):
             outcome, reason = "lost", _CLAIM_LAPSED
         else:
             status = await job_poll(self.host, launch_job_id(fire.launch_id), scope_id)
             if not status.done:
+                if fire.state == "claimed":
+                    await self._launched_after_all(schedule, fire)
                 return None
             run_ids = list(status.run_ids)
             runs = await _off(self.host, storage.load_eval_runs, run_ids, scope_id)
@@ -958,6 +977,35 @@ class ScheduleTicker:
                 if other.outcome == "completed" and other.id != fire.id and other.due_at < fire.due_at
             ),
             None,
+        )
+
+    async def _launch_started(self, fire: EvalScheduleFire) -> bool:
+        """Whether the launch a claimed slot recorded the id of was started: its record is stored."""
+        assert fire.launch_id is not None
+        launch, _ = await _off(
+            self.host, self.host.eval_host.storage.load_job_record, EvalLaunch, fire.launch_id, fire.scope_id
+        )
+        return launch is not None
+
+    async def _launched_after_all(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> None:
+        """Move a claimed slot whose launch started, and is still running, on to ``launched``: the write its launching
+        tick never landed."""
+        storage = self.host.eval_host.storage
+        current, etag = await _off(self.host, storage.load_schedule_fire_with_etag, fire.id, fire.scope_id)
+        if current is None or current.state != "claimed":
+            return
+        try:
+            await _off(self.host, storage.save_schedule_fire, current.model_copy(update={"state": "launched"}), if_match=etag)
+        except ConflictError:
+            # The protocol, not a failure: another tick moved the slot first.
+            log.debug("eval.schedule slot=%s of schedule=%s was moved by another tick", fire.id, schedule.id)
+            return
+        log.warning(
+            "eval.schedule slot=%s of schedule=%s was claimed and its launch=%s started, but its launch was never "
+            "recorded on it: recorded now, so its runs hold the day's cap and its outcome is settled from them",
+            fire.id,
+            schedule.id,
+            fire.launch_id,
         )
 
     async def _boundary(self, previous: EvalScheduleFire | None, fire: EvalScheduleFire) -> list[str]:

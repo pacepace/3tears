@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.kernel import EvalStorage, ValidationFailedError
+from threetears.evals.kernel import EvalStorage, StorageError, ValidationFailedError
 from threetears.evals.ops import (
     CaseSetMint,
     LaunchArguments,
@@ -53,7 +53,7 @@ from threetears.evals.schema import (
     ScheduledLaunch,
 )
 from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult
-from threetears.evals.schema.schedule import schedule_doc_id
+from threetears.evals.schema.schedule import FireState, schedule_doc_id
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
@@ -316,8 +316,11 @@ async def test_two_ticks_at_one_slot_launch_once() -> None:
     assert len(_runs(first)) == 1, "both found the slot undecided; one claim landed, and only it launched"
 
 
-def _running_launch(host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: float) -> None:
-    """A slot another process launched whose run is still running under its live lease, at its full cap."""
+def _running_launch(
+    host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: float, state: FireState = "launched"
+) -> None:
+    """A slot another process launched whose run is still running under its live lease, at its full cap; ``claimed``
+    is one whose launch started but whose ``launched`` write never landed."""
     storage = host.eval_host.storage
     lease = JobLease(holder="other-process", expires_at=(_START + timedelta(days=30)).isoformat())
     launch = EvalLaunch(
@@ -353,7 +356,7 @@ def _running_launch(host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: fl
         due_at=_START.isoformat(),
         decided_at=_START.isoformat(),
         day=_START.date().isoformat(),
-        state="launched",
+        state=state,
         launch_id=launch.id,
         reserved_usd=cap,
     )
@@ -500,6 +503,60 @@ async def test_a_slot_claimed_by_a_process_that_stopped_is_settled_lost() -> Non
     await _tick(_ticker(host, outcomes), clock, _START.replace(hour=7))
 
     assert outcomes.kinds() == [("lost", "daily:2026-11-29")]
+
+
+class _LaunchedWriteFails(InMemoryDocumentStore):
+    """Fails the first write that moves a slot to ``launched``: the launch has started, and its record of it is lost."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
+        if document.get("doc_type") == "eval_schedule_fire" and document.get("state") == "launched" and not self.failed:
+            self.failed = True
+            raise StorageError("the store dropped the write")
+        super().upsert(document, if_match=if_match, create_only=create_only)
+
+
+async def test_a_launch_whose_launched_write_failed_is_settled_from_its_runs_never_as_lost() -> None:
+    clock = _Clock(_START)
+    store = _LaunchedWriteFails()
+    host = _host(clock, store=store)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+    ticker = _ticker(host, outcomes)
+
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30), finish=False)
+    assert store.failed, "the launch started and the write recording it failed"
+    (claimed,) = _fires(host)
+    assert claimed.state == "claimed" and claimed.launch_id is not None, "the claim recorded the launch's id first"
+    await settled(host, f"launch:{claimed.launch_id}")
+    (run,) = _runs(host)
+
+    await _tick(ticker, clock, _START.replace(hour=6, minute=45))
+
+    (fire,) = _fires(host)
+    assert (fire.state, fire.outcome, fire.run_ids) == ("settled", "completed", [run.id])
+    assert outcomes.outcomes == [], "a launch that completed is no outcome to hand on, and never a loss"
+
+
+async def test_a_claimed_slot_whose_launch_is_still_running_holds_the_day_cap_and_is_moved_to_launched() -> None:
+    clock = _Clock(_START)
+    host = _host(clock, settings=_MONITORING.model_copy(update={"monitoring_day_cap_usd": 1.5}))
+    elsewhere = await schedule_create(
+        host, _declaration("on-deploy", cadence=ScheduleCadence(kind="deploy")), TOYHOST_SCOPE, created_by="ops"
+    )
+    off_loop(_running_launch, host, elsewhere, "deploy:build-1", cap=1.0, state="claimed")
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=6, minute=30), finish=False)
+
+    fires = {fire.slot: fire for fire in _fires(host)}
+    assert fires["deploy:build-1"].state == "launched", "its started launch is recorded on it, not settled lost"
+    assert fires["daily:2026-11-29"].outcome == "refused", "its running run held the day cap at its full $1"
+    assert ("lost", "deploy:build-1") not in outcomes.kinds()
 
 
 async def test_a_sink_that_raises_changes_no_record_and_stops_no_later_outcome() -> None:
