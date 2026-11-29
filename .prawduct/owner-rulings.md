@@ -98,3 +98,8 @@ session marker, and the suite had run on that exact tree.
 cf1fb6585 plus the search extract fix, #1306) now, before a release carries #1306, the owner said: "Yes agreed". That
 moves search, interfaces, observe and models from PyPI 0.77.0 to that one git commit and replaces `media-contracts`
 with `interfaces`. In the same answer the owner agreed to push the 2026-11-24 rulings onto #1305's branch.
+
+**2026-11-29.** On the four test seams Hearsay reported (sign-in values, the evals engine's clock and ids, the log
+formatter's stamp, the breaker registry's fingerprint key), asked whether to file them as issues, the owner said:
+"Don't file just fix, using subagents". Plan: `build-plan-test-seams.md`; the evals seams ride the evals line on
+`fix/evals-clock-seams`.
