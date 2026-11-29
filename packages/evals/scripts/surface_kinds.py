@@ -126,6 +126,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.run.create_template": "invoked",
         "threetears.evals.run.definition_drift": "invoked",
         "threetears.evals.run.delete_run": "invoked",
+        "threetears.evals.run.require_delete_confirmation": "invoked",
         "threetears.evals.run.drive_conversation": "invoked",
         "threetears.evals.run.estimate_judge_repeat": "invoked",
         "threetears.evals.run.execute_run": "invoked",

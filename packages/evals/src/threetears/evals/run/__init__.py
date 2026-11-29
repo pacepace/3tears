@@ -28,6 +28,7 @@ from threetears.evals.run.conversation import drive_conversation
 from threetears.evals.run.curation import (
     delete_result,
     delete_run,
+    require_delete_confirmation,
 )
 from threetears.evals.run.ratings import RatingStore, rate_result
 from threetears.evals.run.definition_seed import load_seed_corpus, seed_eval_definitions
@@ -318,6 +319,7 @@ __all__ = [
     "delete_result",
     "delete_rubric_dim",
     "delete_run",
+    "require_delete_confirmation",
     "drive_conversation",
     "execute_run",
     "fold_metered_cell",

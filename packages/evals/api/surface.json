@@ -4336,6 +4336,11 @@
       "signature": "require_candidate_model(request: LaunchRequest, default: str | None) -> str",
       "tier": "stable"
     },
+    "threetears.evals.run.require_delete_confirmation": {
+      "kind": "function",
+      "signature": "require_delete_confirmation(kind: str, object_id: str, confirm: str | None, *, cascade: str | None = None, alternative: str = 'archive it instead to exclude it from cohorts without destroying it') -> None",
+      "tier": "stable"
+    },
     "threetears.evals.run.reset_definitions": {
       "kind": "function",
       "signature": "reset_definitions(host: EvalHost, corpus: SeedCorpus, definitions: Sequence[str], *, overwrite_customized: bool = False, carry_live_cases: bool = False, seeded_digests: Mapping[str, str] | None = None) -> DefinitionReset",

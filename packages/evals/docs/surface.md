@@ -135,7 +135,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 79
+## Functions a host's code calls: 80
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -169,7 +169,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 
 - `kernel.host.check_seed`: Walk a world seed against the registry: every write it would make, checked, or the first refusal.
 
-### `run` (34)
+### `run` (35)
 
 - `run.assert_preconditions`: Assert at t=0 that the world this template presumes actually holds.
 - `run.build_judge_service`: Build the `JudgeService` for a run, with its judge attribution.
@@ -196,6 +196,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.price_subject_call_floor`: A floor under a subject arm's largest judge or simulator call, for its `LaunchableKind.price_largest_call`.
 - `run.rate_result`: Record one rater's score for one judged dimension of one result — a person's, or an agent's.
 - `run.require_candidate_model`: The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
+- `run.require_delete_confirmation`: Refuse a destructive eval delete unless the caller echoed the target's id.
 - `run.reset_definitions`: Write the corpus's content for the named definitions, each as a new revision or record, never in place.
 - `run.resolve_judge_pin`: The run-level judge pin an arm is scored under: the launch's, or the role default stepped off a candidate.
 - `run.run_blocking`: Run `fn(*args, **kwargs)` on `executor` and await its result.
@@ -805,10 +806,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 98 | a host implements it or hands it to the engine |
 | `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 95 | a function a host's own code calls, to make the engine act or do one step its way |
+| `invoked` | 96 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 263 | a value someone is handed and reads |
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 502 | |
+| all | 503 | |
 
 Of these, 22 await demotion and 4 need a shipped example
 (issue #1199), each listed in its register's section above.

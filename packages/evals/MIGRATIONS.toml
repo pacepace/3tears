@@ -339,8 +339,7 @@ to = "removed"
 names = ["action_job_work", "admit_group", "build_judge_context", "DEFAULT_ACTION_JOB_BUDGET_S", "delete_analysis",
          "delete_insight", "delete_unreadable_run", "end_record", "estimate_second_judge", "evaluate_goal_state",
          "get_result", "get_template", "InProcessCellExecutor", "JUDGE_REPEAT_ACTION", "leased_job_kind",
-         "list_judge_configs", "list_templates", "refuse_raised_ceiling", "require_delete_confirmation",
-         "resolve_case_set", "resolve_ceiling_origin", "resolve_effective_ceiling", "set_analysis_archived",
+         "list_judge_configs", "list_templates", "refuse_raised_ceiling", "resolve_case_set", "resolve_ceiling_origin", "resolve_effective_ceiling", "set_analysis_archived",
          "set_campaign_archived", "set_run_archived", "start_job_work", "TEMPLATE_FIELDS", "UnreadableRunDeleteStore",
          "validated_kind_spec"]
 why = """

@@ -1144,6 +1144,9 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.run.assert_preconditions",
         "threetears.evals.run.build_judge_service",
         "threetears.evals.run.delete_run",
+        # The id-echo confirmation every hard delete is gated by: a host composing its own delete from catalogue
+        # actions gates it by the package's rule rather than a copy.
+        "threetears.evals.run.require_delete_confirmation",
         "threetears.evals.run.drive_conversation",
         "threetears.evals.run.launchable_judge_kind",
         "threetears.evals.run.plan_judge",
