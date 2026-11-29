@@ -504,6 +504,31 @@ async def test_a_hand_launch_stating_monitoring_is_refused_and_every_launch_reco
     assert spend.runs["not_stated"] >= 1, "the corpus's runs were stored before the mode was recorded"
 
 
+async def test_a_spend_read_counts_a_run_s_spend_as_its_cost_cap_counts_it() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    storage = host.eval_host.storage
+    run = make_eval_run(id="run-counted", scope_id=TOYHOST_SCOPE, status="completed", spend_mode="monitoring")
+    off_loop(storage.save_eval_run, run)
+    rows = [
+        make_eval_result(
+            eval_run_id=run.id, scope_id=TOYHOST_SCOPE, test_case_id="tc-1", cost_usd=0.2, superseded_spend_usd=0.1
+        ),
+        # Written over an attempt nobody priced: the cap counts that attempt unpriced, so the spend read does too.
+        make_eval_result(
+            eval_run_id=run.id, scope_id=TOYHOST_SCOPE, test_case_id="tc-2", cost_usd=0.1, superseded_spend_usd=None
+        ),
+    ]
+    for row in rows:
+        off_loop(storage.save_eval_result, row)
+
+    spend = await spend_by_mode(host, TOYHOST_SCOPE)
+
+    assert spend.runs["monitoring"] == 1
+    assert spend.usd["monitoring"] == pytest.approx(0.4)
+    assert spend.unpriced == 1, "the attempt written over with no price is unpriced, as the run's cost cap counts it"
+
+
 async def test_running_a_schedule_now_is_an_apparatus_launch_of_its_stored_arguments() -> None:
     clock = _Clock(_START)
     host = _host(clock)

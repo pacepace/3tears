@@ -62,12 +62,13 @@ from threetears.evals.kernel.errors import (
 )
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
-from threetears.evals.kernel.scoring import CellSummary
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id, parse_job_id
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
 from threetears.evals.ops.runs import LaunchArguments, run_launch
 from threetears.evals.run.launch import LaunchSettings
+from threetears.evals.run.resume import counted_spend
+from threetears.evals.run.runner import StoredCell
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import (
@@ -188,7 +189,11 @@ class SpendByMode(EvalBaseModel):
         "the mode was recorded. Every key is present."
     )
     runs: dict[str, int] = Field(description="Runs counted, by the same keys.")
-    unpriced: int = Field(default=0, description="Cells whose spend nobody priced, which the dollars leave out.")
+    unpriced: int = Field(
+        default=0,
+        description="Attempts whose spend nobody priced (a cell's, or one it was written over), which the dollars "
+        "leave out.",
+    )
 
 
 async def _off[**P, T](host: OpsHost, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
@@ -437,16 +442,11 @@ async def schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStart
 
 
 def _run_spend(host: OpsHost, run_id: str, scope_id: str) -> tuple[float, int]:
-    """What a run's stored cells spent, as its cost cap counts it, and how many cells nobody priced."""
-    usd, unpriced = 0.0, 0
-    for result in iter_stored_results(host.eval_host.storage, run_id, scope_id):
-        cell = CellSummary.from_result(result, persisted=True)
-        if cell.cost_usd is None:
-            unpriced += 1
-        else:
-            usd += cell.cost_usd + cell.maybe_billed_usd
-        usd += result.superseded_spend_usd or 0.0
-    return usd, unpriced
+    """What a run's stored cells spent, as its cost cap counts it (:func:`~threetears.evals.run.resume.counted_spend`),
+    and how many of the attempts they record nobody priced."""
+    rows = (StoredCell.from_result(result) for result in iter_stored_results(host.eval_host.storage, run_id, scope_id))
+    spend = counted_spend(rows)
+    return sum(amount for amount in spend if amount is not None), sum(amount is None for amount in spend)
 
 
 def _spend_by_mode(host: OpsHost, scope_id: str, since: str | None) -> SpendByMode:
