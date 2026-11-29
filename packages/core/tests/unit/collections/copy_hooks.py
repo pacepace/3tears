@@ -419,3 +419,25 @@ class WholeRuns:
             for run in range(1, self.runs + 1)
         ]
         return DerivedPages(pages=pages, whole=frozenset({RUNS}))
+
+
+@dataclass(frozen=True, slots=True)
+class MergesNone:
+    """merges no tier: a policy keeping every run a part of its own (reports' merge by age, for the runs inside its
+    window), so only the copy's tier bound holds a scope's parts."""
+
+    def due(
+        self, rule: PartRule, parts: Sequence[tuple[int, int, int, str]], runs: pa.Table | None
+    ) -> tuple[int, Sequence[str]] | None:
+        """none.
+
+        :param rule: the table's rule (not read)
+        :ptype rule: PartRule
+        :param parts: one scope's parts (not read)
+        :ptype parts: Sequence[tuple[int, int, int, str]]
+        :param runs: the scope's held runs (not read)
+        :ptype runs: pa.Table | None
+        :return: None
+        :rtype: None
+        """
+        return None

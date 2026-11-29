@@ -32,7 +32,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from threetears.core.collections.copy_parts import PartRule, is_pack
+from threetears.core.collections.copy_parts import PACK_BELOW_BYTES, PartRule, is_pack
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion, QueryAnswer
 from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, held_parts
 from threetears.core.shared_arrow import SharedArrowStore
@@ -144,7 +144,9 @@ async def copy(tmp_path: Path) -> AsyncIterator[tuple[SharedArrowStore, SharedCo
     :rtype: AsyncIterator[tuple[SharedArrowStore, SharedCopyBackend, CopyQueries]]
     """
     store = SharedArrowStore(Path(tempfile.mkdtemp(dir=tmp_path)) / "shm", max_bytes=8 << 30)
-    backend = SharedCopyBackend(store, {"results": _SCHEMA}, {"results": _RULE})
+    # the small scopes packed as the contract's shape names (decision 2b): a copy packs only when asked since
+    # packing became opt-in (Pace, 2026-11-29), so this one asks
+    backend = SharedCopyBackend(store, {"results": _SCHEMA}, {"results": _RULE}, pack_below=PACK_BELOW_BYTES)
     queries = CopyQueries(store, workers=WORKERS, max_waiting=SCOPE_ANSWERS + BIG_ANSWERS + LOOKUPS)
     try:
         yield store, backend, queries

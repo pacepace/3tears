@@ -12,12 +12,17 @@ piece in place, the store's room checked again, failing only past ``grow_to`` or
 from __future__ import annotations
 
 import asyncio
+import gc
+import multiprocessing.connection
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pytest
@@ -296,3 +301,48 @@ class TestAStoreFreedOnItsServersThread:
         )
         assert child.returncode == 0, child.stderr
         assert child.stdout.splitlines() == ["{'piece': 1}", "stopped"], child.stdout + child.stderr
+
+
+class TestAStoreFreedOnALoop:
+    async def test_its_finalizer_wakes_its_server_off_the_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the store's finalizer wakes its piece server on the thread that freed the store: freed by a
+        collection on a serving loop, the wake's connect and handshake ran there and held the loop 0.268 s
+        (2026-11-29). Freed here on a running loop, the wake's connect comes from another thread, and the server
+        still stops."""
+        loop_thread = threading.current_thread()
+        real = multiprocessing.connection.Client
+        connected_on: list[threading.Thread] = []
+        woke = threading.Event()
+
+        def client(*args: Any, **kwargs: Any) -> Any:
+            connected_on.append(threading.current_thread())
+            if threading.current_thread() is loop_thread:
+                # never the socket on the loop: say so, and do no IO here
+                woke.set()
+                raise OSError("a socket opened on the event loop's thread")
+            try:
+                return real(*args, **kwargs)
+            finally:
+                woke.set()
+
+        monkeypatch.setattr(multiprocessing.connection, "Client", client)
+        before = set(_piece_servers())
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=64 << 20)
+        # a slot in pieces starts the store's piece server
+        store.reserve_pieces(2 << 20, minimum=1 << 20)
+        (server,) = set(_piece_servers()) - before
+        freed = weakref.ref(store)
+        del store
+        gc.collect()
+        assert freed() is None
+        assert await asyncio.to_thread(woke.wait, 10)
+        assert connected_on and all(thread is not loop_thread for thread in connected_on), connected_on
+        await asyncio.to_thread(server.join, 10)
+        assert not server.is_alive()
+
+
+def _piece_servers() -> list[threading.Thread]:
+    """the piece servers' threads running in this process."""
+    return [thread for thread in threading.enumerate() if thread.name == "shared-arrow-pieces"]

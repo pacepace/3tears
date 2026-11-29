@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a per-run table's tiers a scope are bounded, whatever its merge policy (2026-11-29)
+
+**Changed:** ``threetears.core.collections.shared_copy``'s per-run tables (``PartRule.run_column``) hold at most
+``copy_parts.TIER_LIMIT`` (24) tiers a scope value. A whole change (a start, a reload) lands a scope in what its
+``MergePolicy``'s merges leave, or, where they would leave ``TIER_MERGE_AT`` (20) or more (or take more than 8 merges
+to say), in tiers of about ``TIER_BYTES`` (2 MiB), ``TIER_TARGET`` (8) at most, the newest run a part of its own. A
+change lands a scope's new runs in one part a gap between its held tiers (a single new run its own level-0 part, as
+before), never one a run; at the limit, in the tier before the gap (the newest, for runs newer than every held one),
+renamed to cover them: the change rewrites that tier alone. ``SharedCopyBackend.merge`` first brings every scope at
+``TIER_MERGE_AT`` back to ``TIER_TARGET`` (the neighbouring tiers holding the fewest bytes, as one publish), before the
+policy's merges. New names: ``copy_parts.TIER_LIMIT``, ``TIER_MERGE_AT``, ``TIER_TARGET``, ``TIER_BYTES``.
+Why: bounded by its policy alone, a scope held a part a run wherever the policy merged none (reports' merge by age,
+inside its window): at election night's 2,009 LSF runs over 51 states a whole load was 34,154 files and 23 s against
+0.6 s held whole (25x; ~1,100 files and 4.5x with merges by count), one new run's change 2.2 s, and a change of 1,005
+runs 17,630 files (reports: 7,362 for 400); the pool ran out of file descriptors at that count. Now the load is 103
+files and 0.33 s against 0.26-0.28 s held whole (1.2-1.3x, ``test_copy_tier_bound``), one new run 0.02 s, the 1,005
+runs one part a state (0.2-0.3 s). Consumers: a whole load's tier names change (fewer, larger tiers), and a held tier
+may be renamed by a change (a part dropped and one written in the same publish); nothing to call differently.
+
+### core: a gone shared Arrow store's piece server is woken off the thread that freed it (2026-11-29)
+
+**Fixed:** ``SharedArrowStore``'s finalizer (``shared_arrow._stop_serving``) opened its multiprocessing socket client to
+wake the piece server on whichever thread the store was freed on: a collection on a serving process's event loop ran
+the connect and handshake there and held the loop 0.268 s. The wake now runs on a thread of its own
+(``_wake_server``); on the server's own thread the listener is still closed instead. Nothing to change for callers.
+
 ### core: every path that asks L3 or binds values where a faster form could have served is a slow path (2026-11-28)
 
 **Added:** seven more sites on ``threetears.observe.slow_path`` (``threetears_slow_path_total{site}`` and

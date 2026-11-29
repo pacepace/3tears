@@ -32,7 +32,10 @@ re-cut as it is rewritten; and the small parts a change leaves (a new small scop
 (:data:`_MAX_VERSION_FILES`) makes a merge due, which then packs every scope under ``PACK_TARGET_BYTES``.
 
 A whole change of a per-run table (a cold start, a reload) lands in the tiers its :class:`MergePolicy`'s merges would
-leave, never a part a run (:func:`_merged_tiers`). A part's name is its scope value's (``copy_parts.part_name``):
+leave, never a part a run (:func:`_merged_tiers`), or in tiers of about ``copy_parts.TIER_BYTES`` where they would
+leave ``copy_parts.TIER_MERGE_AT`` or more (:func:`_folded`). A change lands a scope's new runs in one part a gap
+between its held tiers, or past ``copy_parts.TIER_LIMIT`` in its newest tier, renamed to cover them
+(:func:`_placed_run_parts`); the merge on the copy's clock brings a scope back under the bound (:func:`_bound_job`). A part's name is its scope value's (``copy_parts.part_name``):
 escaped, or hashed, for a value the store would refuse as a name.
 
 **A change** is pages in the order they were staged (:class:`ChangePage`): a rows page upserts its rows, a keys page
@@ -108,6 +111,7 @@ reload publish or a whole settle, is counted by table (``shared_copy_let_go_rows
 from __future__ import annotations
 
 import asyncio
+import bisect
 import os
 import re
 from collections.abc import Collection, Coroutine, Iterator, Mapping, Sequence
@@ -125,7 +129,6 @@ import pyarrow.ipc as ipc
 from threetears.core.arrow_keys import (
     CANONICAL_CASTS,
     canonical_texts,
-    distinct_keys,
     key_codes,
     last_rows,
     rows_named,
@@ -139,6 +142,10 @@ from threetears.core.collections.copy_pieces import (
 )
 from threetears.core.collections.copy_parts import (
     PACK_TARGET_BYTES,
+    TIER_BYTES,
+    TIER_LIMIT,
+    TIER_MERGE_AT,
+    TIER_TARGET,
     WHOLE_PART,
     Locator,
     PartDeclaration,
@@ -258,6 +265,14 @@ _PACKED_PREFIX: Final = "__packed__"
 #: the prefixes of the tables a version holds beside the copy's own (a locator, a packs index): no query sees them
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
 
+#: the highest level a tier merge names: a tier's name holds its level, and the store takes a part name of 128
+#: characters at most (``copy_parts.tier_part``: a scope's name of 96 and 30 more for levels under 100)
+_TOP_LEVEL: Final = 99
+
+#: the most of its merge policy's merges a whole change's scope is cut by (:func:`_merged_tiers`); a policy due after
+#: them has the scope cut into ``copy_parts.TIER_TARGET`` tiers instead (:func:`_folded`)
+_WHOLE_MERGES: Final = 8
+
 #: the most files a version of the copy holds before a merge is due to pack its small parts (every table's parts, its
 #: schema file, its locator and packs index, the mark). A version over it is said at WARNING; for a copy that packs
 #: (``pack_below``) it makes a merge due (:meth:`SharedCopyBackend.merge`) that packs every scope value under
@@ -284,7 +299,7 @@ MARK_TABLE: Final = "__staged_mark__"
 
 #: how many neighbouring parts of one level :class:`ByCount` merges into one of the next. Moved from reports
 #: (``follower_parts.FAN_OUT``): a scope of N runs holds about ``FAN_OUT * log10(N)`` parts and each row is rewritten
-#: once a level
+#: once a level, ``copy_parts.TIER_LIMIT`` at most whatever the policy
 _FAN_OUT: Final = 10
 
 #: an apply worker holding more private memory than this after a change is replaced before the next, so what a
@@ -1034,14 +1049,22 @@ def _tiers(held: Collection[str]) -> Mapping[str, tuple[tuple[int, int, str], ..
     return frozen((scope, tuple(sorted(parts))) for scope, parts in by_scope.items())
 
 
-def _merged_tiers(rule: PartRule, policy: _Merges, scope: str, runs: Sequence[int]) -> Mapping[str, str]:
-    """each level-0 part of a scope's runs and the part the tier merges leave it in: ``policy``'s merges, in turn,
-    until none is due, as :meth:`SharedCopyBackend.merge` would make them one publish at a time.
+def _merged_tiers(
+    rule: PartRule, policy: _Merges, scope: str, runs: Sequence[int]
+) -> list[tuple[int, int, int, str]] | None:
+    """the parts ``policy``'s tier merges leave a scope's runs in, each its first run, last run, level and name, by
+    first run: the merges in turn, until none is due, as :meth:`SharedCopyBackend.merge` would make them one publish at
+    a time.
 
     **Why** (reports' ``follower_parts._whole_tiers``). A whole change of a per-run table (a cold start, a reload) cut
     a part a run wrote the full start's 68 runs as 10,880 parts, each a file written, linked and mapped, and 365 merges
-    after, one publish each, each holding the copy's next change (reports' full start measured 2026-11-17). Routed here, the change
-    lands in the parts the merges would leave, and none is due after it.
+    after, one publish each, each holding the copy's next change (reports' full start measured 2026-11-17). Routed
+    here, the change lands in the parts the merges would leave, and none is due after it. Each merge replaces its group
+    in place (its neighbours, found by their first run), never a scan of every run a merge.
+
+    A policy still due after :data:`_WHOLE_MERGES` merges leaves None: the scope is cut by :func:`_folded` instead,
+    and its merges are never asked one by one (merges by count leave ~22 tiers of 670 runs after ~73 of them, each a
+    call over every part; a scope's tiers are bounded by ``copy_parts.TIER_TARGET`` anyway).
 
     :param rule: the table's rule
     :ptype rule: PartRule
@@ -1051,35 +1074,140 @@ def _merged_tiers(rule: PartRule, policy: _Merges, scope: str, runs: Sequence[in
     :ptype scope: str
     :param runs: its runs, ascending, each once
     :ptype runs: Sequence[int]
-    :return: level-0 part -> the part it lands in (absent: its own)
-    :rtype: Mapping[str, str]
-    :raises ValueError: for a policy naming a group of fewer than two parts (it would never be done)
+    :return: the parts, by first run (function-local: one a run at most); None for a policy still due after
+        :data:`_WHOLE_MERGES` merges
+    :rtype: list[tuple[int, int, int, str]] | None
+    :raises ValueError: for a policy naming a group of fewer than two parts (it would never be done), or one that is
+        not neighbouring tiers
     """
     parts = [(run, run, 0, tier_part(scope, 0, run, run)) for run in runs]
-    into: dict[str, str] = {}
-    while (due := policy.due(rule, scope, parts)) is not None:
+    for _ in range(_WHOLE_MERGES):
+        if (due := policy.due(rule, scope, parts)) is None:
+            break
         level, group = due
         if len(group) < 2:
             raise ValueError(f"{rule.table}: a merge takes two parts at least, not {list(group)}")
         tiers = [tier for tier in (tier_of(name) for name in group) if tier is not None]
         if len(tiers) != len(group):
             raise ValueError(f"{rule.table}: a merge takes tiers alone, not {list(group)}")
-        merged = tier_part(scope, level + 1, tiers[0][2], tiers[-1][3])
-        gone = set(group)
-        for part in [part for part, to in into.items() if to in gone]:
-            into[part] = merged
-        into.update((part, merged) for part, tier in zip(group, tiers, strict=True) if tier[1] == 0)
-        parts = sorted(
-            [*(held for held in parts if held[3] not in gone), (tiers[0][2], tiers[-1][3], level + 1, merged)]
-        )
-    return frozen(into)
+        at = bisect.bisect_left(parts, (tiers[0][2],))
+        if [part[3] for part in parts[at : at + len(group)]] != list(group):
+            raise ValueError(f"{rule.table}: a merge takes neighbouring tiers, not {list(group)}")
+        first, last = tiers[0][2], tiers[-1][3]
+        parts[at : at + len(group)] = [(first, last, level + 1, tier_part(scope, level + 1, first, last))]
+    else:
+        return None
+    return parts
 
 
-def _run_parts(
-    scopes: pa.Array, runs: pa.Array, held: Collection[str], merged: tuple[PartRule, _Merges] | None = None
-) -> pa.Array:
-    """each (scope value, run)'s part: the held tier covering the run, else the run's own level-0 part; null for a
-    null scope (a key the copy never held). Named once a distinct pair, never a row.
+def _folded(scope: str, runs: np.ndarray, rows: np.ndarray, row_bytes: float) -> list[tuple[int, int, int, str]]:
+    """a scope's runs cut into tiers of about ``copy_parts.TIER_BYTES`` (``row_bytes`` a row), ``copy_parts.
+    TIER_TARGET`` at most: the newest run a part of its own, the rest in neighbouring groups of about equal rows, each
+    tier's level its age's rank (the oldest the highest), so no two neighbours share a level and no merge by level is
+    due after it.
+
+    :param scope: the scope value's part name
+    :ptype scope: str
+    :param runs: its runs, ascending, each once (two at least)
+    :ptype runs: np.ndarray
+    :param rows: each run's rows
+    :ptype rows: np.ndarray
+    :param row_bytes: a row's bytes (the change's ``nbytes`` over its rows)
+    :ptype row_bytes: float
+    :return: the tiers, each its first run, last run, level and name, by first run
+    :rtype: list[tuple[int, int, int, str]]
+    """
+    older = len(runs) - 1
+    cumulative = np.cumsum(rows[:older], dtype=np.float64)
+    wanted = int(np.ceil(cumulative[-1] * row_bytes / TIER_BYTES))
+    groups = max(1, min(TIER_TARGET - 1, older, wanted))
+    # each group's end (exclusive), but the last's: where the cumulative rows pass each equal share
+    ends = np.searchsorted(cumulative, cumulative[-1] * np.arange(1, groups) / groups, side="left") + 1
+    bounds = np.unique(np.concatenate([[0], np.clip(ends, 1, older), [older]]))
+    count = len(bounds) - 1
+    tiers = []
+    for at in range(count):
+        first, last = int(runs[bounds[at]]), int(runs[bounds[at + 1] - 1])
+        tiers.append((first, last, count - at, tier_part(scope, count - at, first, last)))
+    newest = int(runs[-1])
+    tiers.append((newest, newest, 0, tier_part(scope, 0, newest, newest)))
+    return tiers
+
+
+@dataclass(frozen=True, slots=True)
+class _RunPairs:
+    """the (scope value, run) pairs a table's rows or keys name, each once, by scope then run, in Arrow and NumPy.
+
+    :ivar runs: each pair's run
+    :ivar rows: each pair's rows
+    :ivar at: each row's pair (an index into the pairs)
+    :ivar scopes: each scope value's part name, once (the scopes' Python objects, one a scope)
+    :ivar bounds: each scope's pairs: ``bounds[i]`` to ``bounds[i + 1]``
+    """
+
+    runs: np.ndarray
+    rows: np.ndarray
+    at: np.ndarray
+    scopes: tuple[str, ...]
+    bounds: np.ndarray
+
+
+def _run_pairs(scopes: pa.Array, runs: pa.Array) -> _RunPairs:
+    """the pairs ``scopes`` and ``runs`` name (:class:`_RunPairs`): one code a pair, hashed (Arrow's ``unique`` and
+    ``index_in``, never a sort of every row: ``np.unique``'s was 40 ms of a 1M-row whole change), and one sort of the
+    distinct pairs; never a Python object a row or a pair."""
+    pairs = pa.table({"scope": pc.fill_null(scopes, _NO_SCOPE), "run": pc.cast(runs, pa.int64())})
+    (codes,) = key_codes([pairs], ["scope", "run"])
+    coded = pa.array(codes)
+    distinct_codes = pc.unique(coded)
+    inverse = pc.index_in(coded, value_set=distinct_codes).to_numpy()
+    # each distinct pair's first row: index_in over the rows finds a value's first place among them
+    first = pc.index_in(distinct_codes, value_set=coded)
+    counts = np.bincount(inverse, minlength=len(distinct_codes))
+    distinct = pairs.take(first)
+    order = pc.sort_indices(distinct, sort_keys=[("scope", "ascending"), ("run", "ascending")]).to_numpy()
+    rank = np.empty_like(order)
+    rank[order] = np.arange(len(order))
+    distinct = distinct.take(pa.array(order))
+    encoded = pc.run_end_encode(distinct["scope"].combine_chunks())
+    return _RunPairs(
+        runs=distinct["run"].to_numpy(),
+        rows=counts[order],
+        at=rank[inverse],
+        scopes=tuple(encoded.values.to_pylist()),
+        bounds=np.concatenate([[0], encoded.run_ends.to_numpy()]),
+    )
+
+
+def _named_pairs(pairs: _RunPairs, names: Sequence[str], chosen: np.ndarray) -> pa.Array:
+    """each row's part: its pair's entry of ``names`` (``chosen``, -1 for none: null), one take, no Python object a
+    row."""
+    picked = pa.array(chosen, pa.int64(), mask=chosen < 0)
+    named: pa.Array = pa.array(names, pa.string()).take(picked).take(pa.array(pairs.at))
+    return named
+
+
+def _held_tiers(
+    tiers: Sequence[tuple[int, int, str]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """a scope's held tiers' first and last runs, as NumPy, by first run."""
+    return (
+        np.array([tier[0] for tier in tiers], dtype=np.int64),
+        np.array([tier[1] for tier in tiers], dtype=np.int64),
+    )
+
+
+def _covered(runs: np.ndarray, firsts: np.ndarray, lasts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """each run's held tier (the last whose first run is at or before it) and whether that tier covers it."""
+    found = np.searchsorted(firsts, runs, side="right") - 1
+    covered = found >= 0
+    covered[covered] = runs[covered] <= lasts[found[covered]]
+    return found, covered
+
+
+def _run_parts(scopes: pa.Array, runs: pa.Array, held: Collection[str]) -> pa.Array:
+    """each (scope value, run)'s held tier: the one covering the run; null for a run no held tier covers, and for a
+    null scope (a key the copy never held). The tiers found by a search a scope over their first runs, NumPy.
 
     :param scopes: each row's scope value as text (null for none)
     :ptype scopes: pa.Array
@@ -1087,36 +1215,119 @@ def _run_parts(
     :ptype runs: pa.Array
     :param held: the table's held parts
     :ptype held: Collection[str]
-    :param merged: for a whole change (nothing held), the rule and the merges whose parts its runs land in
-        (:func:`_merged_tiers`); None for level 0
-    :ptype merged: tuple[PartRule, _Merges] | None
     :return: each row's part
     :rtype: pa.Array
     """
-    pairs = pa.table({"scope": pc.fill_null(scopes, _NO_SCOPE), "run": pc.cast(runs, pa.int64())})
-    distinct = distinct_keys(pairs, ["scope", "run"])
+    pairs = _run_pairs(scopes, runs)
     tiers = _tiers(held)
-    scope_runs = list(zip(distinct["scope"].to_pylist(), distinct["run"].to_pylist(), strict=True))
-    routed: Mapping[str, str] = EMPTY
-    if merged is not None:
-        by_scope: dict[str, list[int]] = {}
-        for scope, run in scope_runs:
-            if scope != _NO_SCOPE:
-                by_scope.setdefault(scope, []).append(run)
-        routed = frozen(
-            (part, into)
-            for scope, scope_of in sorted(by_scope.items())
-            for part, into in _merged_tiers(merged[0], merged[1], scope, sorted(set(scope_of))).items()
-        )
-    names: list[str | None] = []
-    for scope, run in scope_runs:
-        covering = [name for first, last, name in tiers.get(scope, ()) if first <= run <= last]
-        own = tier_part(scope, 0, run, run)
-        names.append(None if scope == _NO_SCOPE else covering[0] if covering else routed.get(own, own))
-    distinct_codes, row_codes = key_codes([distinct, pairs], ["scope", "run"])
-    at = pc.index_in(pa.array(row_codes), value_set=pa.array(distinct_codes))
-    named: pa.Array = pa.array(names, pa.string()).take(at)
-    return named
+    names: list[str] = []
+    chosen = np.full(len(pairs.runs), -1, dtype=np.int64)
+    for at, scope in enumerate(pairs.scopes):
+        start, end = int(pairs.bounds[at]), int(pairs.bounds[at + 1])
+        own = tiers.get(scope, ())
+        if scope == _NO_SCOPE or not own:
+            continue
+        found, covered = _covered(pairs.runs[start:end], *_held_tiers(own))
+        chosen[start:end] = np.where(covered, len(names) + found, -1)
+        names.extend(name for _, _, name in own)
+    return _named_pairs(pairs, names, chosen)
+
+
+def _placed_run_parts(scopes: pa.Array, runs: pa.Array, held: Collection[str]) -> tuple[pa.Array, Mapping[str, str]]:
+    """each written row's part (a change's rows, not a whole one's): a run a held tier covers lands in it; the runs
+    no held tier covers land, each gap between a scope's held tiers, in one part of their own (a single new run its
+    own level-0 part, as ever), while the scope holds under ``copy_parts.TIER_LIMIT`` tiers; past it, in the held tier
+    before the gap (the newest, for runs newer than every held one), renamed to cover them.
+
+    **Why** (Pace, 2026-11-29): a part a (scope, run) let one change appending 400 runs write 7,362 files, and a
+    scope's tiers had no bound but its merge policy's. A change now adds at most one part a gap a scope, never one a
+    run, and none past the limit; the merges on the copy's clock bring a scope back under it (:func:`_bound_due`).
+
+    :param scopes: each row's scope value as text
+    :ptype scopes: pa.Array
+    :param runs: each row's run
+    :ptype runs: pa.Array
+    :param held: the table's held parts
+    :ptype held: Collection[str]
+    :return: each row's part, and each held tier renamed: its new name -> its held name
+    :rtype: tuple[pa.Array, Mapping[str, str]]
+    """
+    pairs = _run_pairs(scopes, runs)
+    tiers = _tiers(held)
+    names: list[str] = []
+    renamed: list[tuple[str, str]] = []
+    chosen = np.full(len(pairs.runs), -1, dtype=np.int64)
+    for at, scope in enumerate(pairs.scopes):
+        if scope == _NO_SCOPE:
+            continue
+        start, end = int(pairs.bounds[at]), int(pairs.bounds[at + 1])
+        scope_runs = pairs.runs[start:end]
+        own = tiers.get(scope, ())
+        firsts, lasts = _held_tiers(own)
+        found, covered = _covered(scope_runs, firsts, lasts)
+        base = len(names)
+        names.extend(name for _, _, name in own)
+        picked = np.where(covered, base + found, -1)
+        # each gap's runs: gap g is after the held tier g - 1 (0: before the first), the newest gap first
+        gaps = found + 1
+        room = TIER_LIMIT - len(own)
+        reach: dict[int, tuple[int, int]] = {}
+        for gap in np.unique(gaps[~covered])[::-1]:
+            landing = ~covered & (gaps == gap)
+            low, high = int(scope_runs[landing].min()), int(scope_runs[landing].max())
+            if room > 0:
+                picked[landing] = len(names)
+                names.append(tier_part(scope, 0, low, high))
+                room -= 1
+                continue
+            into = int(gap) - 1 if gap > 0 else 0
+            was = reach.get(into, (low, high))
+            reach[into] = (min(was[0], low), max(was[1], high))
+            picked[landing] = base + into
+        for into, (low, high) in reach.items():
+            first, last, name = own[into]
+            tier = tier_of(name)
+            level = 0 if tier is None else tier[1]
+            names[base + into] = tier_part(scope, level, min(first, low), max(last, high))
+            renamed.append((names[base + into], name))
+        chosen[start:end] = picked
+    return _named_pairs(pairs, names, chosen), frozen(renamed)
+
+
+def _whole_run_parts(rule: PartRule, merges: _Merges, scopes: pa.Array, runs: pa.Array, row_bytes: float) -> pa.Array:
+    """each row's part of a whole change (nothing held): the tiers ``merges`` would leave its scope's runs in
+    (:func:`_merged_tiers`), or, where they would leave ``copy_parts.TIER_MERGE_AT`` or more (a bound merge due at
+    once) or take more than :data:`_WHOLE_MERGES` merges to find, tiers of about ``copy_parts.TIER_BYTES``, at most
+    ``copy_parts.TIER_TARGET`` (:func:`_folded`): a start's files a scope are bounded whatever the policy.
+
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param merges: the merges, and the runs' times they see
+    :ptype merges: _Merges
+    :param scopes: each row's scope value as text
+    :ptype scopes: pa.Array
+    :param runs: each row's run
+    :ptype runs: pa.Array
+    :param row_bytes: a row's bytes
+    :ptype row_bytes: float
+    :return: each row's part
+    :rtype: pa.Array
+    """
+    pairs = _run_pairs(scopes, runs)
+    names: list[str] = []
+    chosen = np.full(len(pairs.runs), -1, dtype=np.int64)
+    for at, scope in enumerate(pairs.scopes):
+        if scope == _NO_SCOPE:
+            continue
+        start, end = int(pairs.bounds[at]), int(pairs.bounds[at + 1])
+        scope_runs = pairs.runs[start:end]
+        tiers = _merged_tiers(rule, merges, scope, scope_runs.tolist())
+        if tiers is None or len(tiers) >= TIER_MERGE_AT:
+            tiers = _folded(scope, scope_runs, pairs.rows[start:end], row_bytes)
+        firsts = np.array([tier[0] for tier in tiers], dtype=np.int64)
+        chosen[start:end] = len(names) + np.searchsorted(firsts, scope_runs, side="right") - 1
+        names.extend(tier[3] for tier in tiers)
+    return _named_pairs(pairs, names, chosen)
 
 
 #: a packs index's columns (:data:`_PACKED_PREFIX`): each packed scope value's part name and its pack, a locator's shape
@@ -1148,17 +1359,22 @@ def _row_parts(
     held: Collection[str],
     merges: _Merges | None = None,
     index: pa.Table | None = None,
-) -> pa.Array:
-    """each row's part, by its own columns (a split table's rows hold its scope column); with ``merges``, a whole
-    change's runs in the tiers those merges leave (:func:`_merged_tiers`); a packed scope's in its pack (``index``)."""
+) -> tuple[pa.Array, Mapping[str, str]]:
+    """each row's part, by its own columns (a split table's rows hold its scope column), and each held tier the rows
+    rename (:func:`_placed_run_parts`); with ``merges``, a whole change's runs in the tiers those merges leave, bounded
+    (:func:`_whole_run_parts`); a packed scope's in its pack (``index``)."""
     if not rule.split:
-        return pa.repeat(pa.scalar(WHOLE_PART, pa.string()), rows.num_rows)
+        return pa.repeat(pa.scalar(WHOLE_PART, pa.string()), rows.num_rows), EMPTY
     scopes = parts_of_keys(rule, rows)
     names = scopes
+    renamed: Mapping[str, str] = EMPTY
     if rule.run_column is not None:
-        merged = None if merges is None else (rule, merges)
-        names = _run_parts(scopes, rows[rule.run_column].combine_chunks(), held, merged)
-    return _routed(names, scopes, index)
+        runs = rows[rule.run_column].combine_chunks()
+        if merges is not None:
+            names = _whole_run_parts(rule, merges, scopes, runs, rows.nbytes / max(rows.num_rows, 1))
+        else:
+            names, renamed = _placed_run_parts(scopes, runs, held)
+    return _routed(names, scopes, index), renamed
 
 
 def _key_parts(
@@ -1175,6 +1391,28 @@ def _key_parts(
     return _routed(names, scopes, index)
 
 
+def _sliced(rows: pa.Table, names: pa.Array) -> Mapping[str, pa.Table]:
+    """rows by part, each part's rows a slice in their order in ``rows``: one stable sort of each row's part's name
+    and one run-end encoding."""
+    if names.null_count:
+        raise ValueError(f"{names.null_count} rows name no part")
+    # the names as codes of their few distinct values, ordered by one stable sort of the codes: a string sort of a
+    # whole change's every row was 80 ms of a 1M-row per-run table's start (2026-11-29)
+    encoded = pc.dictionary_encode(names)
+    codes = encoded.indices.to_numpy()
+    order = np.argsort(codes, kind="stable")
+    ordered = rows.take(pa.array(order))
+    sorted_codes = codes[order]
+    ends = np.flatnonzero(np.diff(sorted_codes)) + 1
+    starts = np.concatenate([[0], ends])
+    stops = np.concatenate([ends, [len(sorted_codes)]])
+    parts = encoded.dictionary.take(pa.array(sorted_codes[starts])).to_pylist()
+    return frozen(
+        (str(part), ordered.slice(int(start), int(stop - start)))
+        for part, start, stop in zip(parts, starts, stops, strict=True)
+    )
+
+
 def _cut(
     rule: PartRule,
     rows: pa.Table,
@@ -1182,23 +1420,22 @@ def _cut(
     merges: _Merges | None = None,
     index: pa.Table | None = None,
 ) -> Mapping[str, pa.Table]:
-    """rows by part, each part's rows a slice in their order in ``rows``: one stable sort of each row's part's name
-    and one run-end encoding (a scope's part, or its tier for a per-run table); with ``merges`` (a whole
-    change), the tiers those merges leave; with ``index``, a packed scope's rows in its pack."""
+    """a whole change's rows by part (:func:`_sliced`; a scope's part, or its tier for a per-run table): with
+    ``merges``, the tiers those merges leave, bounded; with ``index``, a packed scope's rows in its pack."""
     if not rows.num_rows:
         return EMPTY
-    names = _row_parts(rule, rows, held, merges, index)
-    order = pc.sort_indices(names)
-    ordered = rows.take(order)
-    runs = pc.run_end_encode(names.take(order))
-    ends = runs.run_ends.to_numpy()
-    values = runs.values
-    cut: list[tuple[str, pa.Table]] = []
-    start = 0
-    for at, end in enumerate(ends):
-        cut.append((str(values[at].as_py()), ordered.slice(start, int(end) - start)))
-        start = int(end)
-    return frozen(cut)
+    return _sliced(rows, _row_parts(rule, rows, held, merges, index)[0])
+
+
+def _placed(
+    rule: PartRule, rows: pa.Table, held: Collection[str], index: pa.Table | None = None
+) -> tuple[Mapping[str, pa.Table], Mapping[str, str]]:
+    """a change's rows by the part each lands in over ``held`` (:func:`_sliced`), and each held tier they rename (its
+    new name -> its held name: :func:`_placed_run_parts`)."""
+    if not rows.num_rows:
+        return EMPTY, EMPTY
+    names, renamed = _row_parts(rule, rows, held, None, index)
+    return _sliced(rows, names), renamed
 
 
 def _packed_cut(rule: PartRule, rows: pa.Table, tables: _Tables) -> tuple[Mapping[str, pa.Table], pa.Table]:
@@ -1579,7 +1816,9 @@ def _apply_table(
         fresh = Locator() if located_rows is None else Locator().extended(rule, located_rows)
         _write_locator(result, table, located, Locator(), fresh, whole=True)
         return _TableApplied(frozen(after), _concat(schema, gone), touched)
-    by_part = _cut(rule, change.rows, held, index=index)
+    # a held tier the change's new runs land in past copy_parts.TIER_LIMIT is renamed to cover them: its rows are
+    # read under its held name, written under its new one, and the held name dropped
+    by_part, renamed = _placed(rule, change.rows, held, index)
     #: the index pairs of packs this change made new or cut again
     recut: list[pa.Table] = []
     if tables.packing(table):
@@ -1589,11 +1828,15 @@ def _apply_table(
     targets = set(by_part)
     if named is not None:
         named_parts = _key_parts(rule, named, held, locator, index)
-        targets |= set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)
+        moved = {was: now for now, was in renamed.items()}
+        targets |= {moved.get(part, part) for part in set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)}
     #: the packs this change emptied or cut again
     repacked: list[str] = []
     for part in sorted(targets):
-        held_rows = _map(held[part], schema) if part in held else None
+        source = renamed.get(part, part)
+        held_rows = _map(held[source], schema) if source in held else None
+        if source != part:
+            result.drop(table, source)
         if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key)) is not None:
             gone.append(found)
         rows = _part_rows(schema, held_rows, by_part.get(part), key, named)
@@ -2585,10 +2828,87 @@ def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any], merg
     return None
 
 
+def _bound_due(
+    rule: PartRule, scope: str, tiers: Sequence[tuple[int, int, str]], sizes: Mapping[str, int]
+) -> tuple[str, ...]:
+    """the tiers of a scope holding ``copy_parts.TIER_MERGE_AT`` or more that one merge takes to leave it
+    ``copy_parts.TIER_TARGET``: the neighbouring run of them, its newest aside, holding the fewest bytes (the least a
+    merge copies); none for a scope under the mark.
+
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param scope: the scope value's part name
+    :ptype scope: str
+    :param tiers: its held tiers, each its first run, last run and name, by first run
+    :ptype tiers: Sequence[tuple[int, int, str]]
+    :param sizes: each held part's file bytes
+    :ptype sizes: Mapping[str, int]
+    :return: the group, by first run; empty for none due
+    :rtype: tuple[str, ...]
+    """
+    if len(tiers) < TIER_MERGE_AT:
+        return ()
+    width = len(tiers) - TIER_TARGET + 1
+    older = np.array([sizes[name] for _, _, name in tiers[:-1]], dtype=np.int64)
+    windows = np.convolve(older, np.ones(width, dtype=np.int64), mode="valid")
+    at = int(np.argmin(windows))
+    group = tuple(name for _, _, name in tiers[at : at + width])
+    if len(group) < 2:
+        raise ValueError(f"{rule.table}: {scope}'s bound merge takes two tiers at least, not {list(group)}")
+    return group
+
+
+def _bound_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -> _MergeOutcome | None:
+    """the merge that brings a per-run table's scopes back under ``copy_parts.TIER_MERGE_AT`` tiers, whatever its
+    merge policy: every such scope of the first table holding one, each its group (:func:`_bound_due`) merged into one
+    tier one level above its highest, the group's rows copied once from their mapped files
+    (``shared_arrow.merged_rows``), as one publish. None when no scope is over the mark.
+
+    **Why** (Pace, 2026-11-29): a policy merging none of a scope's runs (reports' merge by age, inside its window) left
+    the copy a part a run; a change past ``copy_parts.TIER_LIMIT`` lands its runs in a held tier, and this merge, on
+    the copy's own clock (the lane's turn after a change), is what keeps a scope under the limit, so no change pays it.
+
+    :param context: the job's version and result slot
+    :ptype context: JobContext
+    :param plan: the tables' rules
+    :ptype plan: _MergePlan
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :return: what it wrote; None when none is due
+    :rtype: _MergeOutcome | None
+    """
+    if context.version is None or not isinstance(context.result, (PiecedSlot, SegmentSlot)):
+        raise ValueError("a merge reads a version and writes into a result slot")
+    for table, rule in sorted(plan.rules):
+        if rule.run_column is None or not rule.split:
+            continue
+        held = _parts_of(files, table)
+        sizes = frozen((part, files[file_name(table, part)].nbytes) for part in held)
+        groups = [
+            group for scope, tiers in sorted(_tiers(held).items()) if (group := _bound_due(rule, scope, tiers, sizes))
+        ]
+        if not groups:
+            continue
+        written: list[tuple[str, str]] = []
+        with context.result.writing() as step:
+            for at, group in enumerate(groups):
+                ends = [tier for tier in (tier_of(group[0]), tier_of(group[-1])) if tier is not None]
+                level = min(max(_level(part) for part in group) + 1, _TOP_LEVEL)
+                into = tier_part(ends[0][0], level, ends[0][2], ends[-1][3])
+                # stamped fresh as it streams (its rows are never held to compare), as a tier merge's
+                step({f"m{at}": stamped(merged_rows(plan.root, context.version.name, table, group)(), None)})
+                written.append((into, f"m{at}"))
+        return _MergeOutcome(
+            table=table, written=tuple(written), dropped=tuple(part for group in groups for part in group)
+        )
+    return None
+
+
 def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
-    """one merge due, written into the job's result: a tier merge, the lowest level first (the group's rows copied
-    once from their mapped files, ``shared_arrow.merged_rows``, as ``m``), else the packing of one table's small parts
-    (:func:`_pack_job`). Nothing else is read.
+    """one merge due, written into the job's result: a per-run table re-cut in its rule's shape (:func:`_recut`), else
+    the merge bringing a table's scopes back under the tier bound (:func:`_bound_job`), else a tier merge of the
+    policy's, the lowest level first (the group's rows copied once from their mapped files, ``shared_arrow.
+    merged_rows``, as ``m``), else the packing of one table's small parts (:func:`_pack_job`). Nothing else is read.
 
     :param context: the job's version and result slot
     :ptype context: JobContext
@@ -2607,6 +2927,10 @@ def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     recut = _recut(context, plan, files, merges)
     if recut is not None:
         return recut
+    # a scope over the tier bound first: it is what keeps every change's new runs a part of their own
+    bound = _bound_job(context, plan, files)
+    if bound is not None:
+        return bound
     for table, rule in sorted(plan.rules):
         if rule.run_column is None or not rule.split:
             continue

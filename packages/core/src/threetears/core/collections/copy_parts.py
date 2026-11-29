@@ -22,6 +22,14 @@ table and ~9,600 a version, and its replica started in 357-443 s against ~79 s; 
 costs (Pace), and a small table's state part is small. A table crossing the floor is cut in tiers from the next change
 to it (``shared_copy.SharedCopyBackend``'s ``declared``), once, and stays tiered down to half the floor.
 
+**A scope's tiers are bounded** (Pace, 2026-11-29), whatever the copy's merge policy: :data:`TIER_LIMIT` at most. A
+whole change (a start, a reload) lands a scope in what its policy's merges leave, or, where they would leave
+:data:`TIER_MERGE_AT` or more, in tiers of about :data:`TIER_BYTES`, :data:`TIER_TARGET` at most; a change lands a
+scope's new runs in one part of their own (one a gap between its held tiers, never one a run), or, at the limit, in
+its newest tier; and the copy's own merge (``shared_copy``'s, on its clock, never a change's apply) brings a scope at
+:data:`TIER_MERGE_AT` back to :data:`TIER_TARGET`. WHY: bounded by its policy alone, a scope held a part a run where
+the policy merged none: election night's 2,009 LSF runs were 34,154 files of one table.
+
 **A key without the scope column.** A table keyed without its scope column (a result row keyed by its race) names,
 for a deleted key, no row that says its part. Such a table declares a locator: a key column naming one scope value
 (the race names one state). :class:`Locator` holds each locator value's part, from the rows the copy held, and
@@ -63,7 +71,11 @@ __all__ = [
     "DeclaredTable",
     "TableShape",
     "PACK_TARGET_BYTES",
+    "TIER_BYTES",
     "TIER_FLOOR_BYTES",
+    "TIER_LIMIT",
+    "TIER_MERGE_AT",
+    "TIER_TARGET",
     "WHOLE_PART",
     "is_pack",
     "pack_name",
@@ -90,6 +102,39 @@ TIER_FLOOR_BYTES: Final = 16 << 20
 #: a table tiered stays tiered until it holds under the floor divided by this: a table near the floor (a retention
 #: letting runs go, the next run adding them) would otherwise flip shape, and each flip rewrites it whole
 _STAY_TIERED_DIVISOR: Final = 2
+
+#: the most tiers a tiered per-run table holds of one scope value, whatever its merge policy: a change bringing runs
+#: to a scope holding this many lands them in a tier it holds (the newest, for a run newer than every held one),
+#: never a part of their own. A version then holds at most ``TIER_LIMIT`` files a scope value of such a table.
+#:
+#: **Why** (Pace, 2026-11-29). Bounded only by its ``shared_copy.MergePolicy``, a scope held a part a run whenever the
+#: policy merged none (reports' merge by age keeps every run inside its window a part of its own): election night's
+#: ~2,009 LSF runs were ~34,000 files of one table, a whole load of them 23 s where held whole it was 0.6 s, and a
+#: change appending runs wrote a part a (state, run) (7,362 files for 400 runs in reports; measured 2026-11-29,
+#: ``test_copy_tier_bound``). 24 is about what merges by count leave a scope of 2,000 runs (``FAN_OUT *
+#: log10(runs)``, ~22), the tiering's own design.
+TIER_LIMIT: Final = 24
+
+#: a scope holding this many tiers or more makes a merge due on the copy's own clock (``shared_copy``'s merge, never a
+#: change's apply), which leaves it :data:`TIER_TARGET`: the room between is what the night's new runs take, each a
+#: part of its own, before a merge is due again, so a scope is merged once in ``TIER_MERGE_AT - TIER_TARGET`` runs,
+#: not every run
+TIER_MERGE_AT: Final = 20
+
+#: the tiers a merge on the copy's clock leaves a scope, and the most a whole change (a start, a reload) lands a scope
+#: in where its merge policy would leave :data:`TIER_MERGE_AT` or more (or takes more than a few merges to say): the
+#: scope's runs are then cut by :data:`TIER_BYTES`, into this many tiers at most, the newest run a part of its own.
+#: **Why 8**: a change to any held run then rewrites at most about a seventh of its scope's rows, and a merge leaves
+#: room for ``TIER_MERGE_AT - TIER_TARGET`` new runs, each a part of its own, before the next is due
+TIER_TARGET: Final = 8
+
+#: a whole change's tiers of a scope, past what its merge policy leaves (:data:`TIER_TARGET`), each hold about this
+#: many bytes (Arrow ``nbytes``), the newest run aside. **Why 2 MiB**: a tier's rewrite is the cost of a change to any
+#: of its runs on the copy's one apply worker, ~3-6 ms at 2 MiB (``PACK_TARGET_BYTES``' measure: 1.5 MB 3.23 ms, 3.8
+#: MB 7.59 ms); and a start writes a file a tier, ~0.6 ms each on macOS (written, linked, mapped; 2026-11-29), so a
+#: start of 2,009 runs over 51 states (50 MiB) writes ~100 files, not 408, and is held to 1.5 times the start of the
+#: table held whole (``test_copy_tier_bound``)
+TIER_BYTES: Final = 2 << 20
 
 #: a split table's scope value holding fewer bytes than this (Arrow ``nbytes``, all its runs) is packed with others
 #: (:func:`pack_name`), not held in parts of its own; one at or over it keeps its own.
@@ -165,7 +210,7 @@ class PartRule:
     :ivar run_column: with ``scope_column``, a key column of runs (an integer): a split table's rows are cut by scope
         value and run, in tiers (:func:`tier_part`): a new run is a level-0 part of its own, merged later with its
         neighbours into parts of higher levels (``shared_copy.merge_due``), so a change to the newest run rewrites
-        that run's rows alone, and a scope of N runs holds about ``FAN_OUT * log(N)`` parts
+        that run's rows alone; a scope holds :data:`TIER_LIMIT` tiers at most, whatever the merges
     """
 
     table: str
@@ -440,16 +485,19 @@ def scope_of_part(name: str) -> str | None:
 
 def _part_names(texts: pa.Array) -> pa.Array:
     """each scope value's part name (:func:`part_name`), in Arrow: a column of plain names is itself; else each
-    distinct other value is named once (one Python object a part, never a row) and every row takes its value's."""
+    distinct other value is named once (one Python object a part, never a row) and every row takes its value's.
+
+    The names are judged a distinct value, never a row: one hash of the column, then the two patterns over its few
+    values (a 1M-row per-run table's whole change spent 40 ms a call matching every row, 2026-11-29)."""
+    values: pa.Array = pc.unique(texts)
     plain = pc.and_(
-        pc.match_substring_regex(texts, _PLAIN_PART_RE2),
-        pc.and_(pc.not_equal(texts, WHOLE_PART), pc.invert(pc.match_substring_regex(texts, _TIER.pattern))),
+        pc.match_substring_regex(values, _PLAIN_PART_RE2),
+        pc.and_(pc.not_equal(values, WHOLE_PART), pc.invert(pc.match_substring_regex(values, _TIER.pattern))),
     )
     if pc.all(plain).as_py() is not False:
         return texts
-    others: pa.Array = pc.unique(texts.filter(pc.invert(plain)))
-    named = pa.array([part_name(value) for value in others.to_pylist()], pa.string())
-    found: pa.Array = pc.if_else(plain, texts, named.take(pc.index_in(texts, value_set=others)))
+    named = pa.array([part_name(value) for value in values.to_pylist()], pa.string())
+    found: pa.Array = named.take(pc.index_in(texts, value_set=values))
     return found
 
 
