@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch: the writer keeps a quiet table's full at the epoch log's head (2026-11-28)
+
+**Fixed:** a full's versions are where a copy loading it walks the epoch log from, and a table nothing writes kept the
+version it was published at: once the log's 24 h retention passed it, every copy started after (a restart, a new
+replica, a rollout) was judged ``aged_out`` and waited for ever, even with the stamp fix above. The writer's quiet pass
+(``DeltaFolds``) reads the log's state and each folded table's newest epoch (NATS, by key) and moves to the log's head
+every table the log holds no epoch of after its oldest version and with no change open in the writer (a file queued or
+in a share not folded, waiting to be confirmed, or saved by a write not yet committed, of any lane): the manifest alone,
+republished at the writer's term, every part file as it was; old manifests deleted, never a part. A write not yet in the
+log lands past that head and is walked as usual. A full the log already aged past is recovered by key and published at a
+position the log vouches for (this replaces the start's own check). The pass runs once each burst of fold rounds ends
+(after the writer's start and after each round) and every quiet pass interval, the follower's
+(``quiet_pass_interval``, now in ``threetears.core.collections.epoch_change`` and re-exported from
+``threetears.epoch``): a quarter of the log's declared retention, so a writer whose loads write nothing keeps its fulls
+inside the retention too. Cost a pass: one log state read and one newest-epoch read a folded table (NATS), one manifest
+read in the fold's worker, and one manifest written only when a version moves; no L3 read, no rows. Counted as
+``delta_fold_quiet_rounds_total{outcome}`` and ``delta_fold_quiet_fulls_moved_total{table}``.
+
 ### core, epoch: a full is stamped where the epoch log can vouch from, never before its oldest record (2026-11-28)
 
 **Fixed:** a table whose every epoch aged out of the epoch log's 24 h retention read ``incarnation:0``, like one never
