@@ -287,7 +287,7 @@ class HostProfile:
     """
 
     claim_readers: Mapping[str, ClaimReader] = field(default_factory=dict)
-    """PROVISIONAL. How this host reads each claim criterion's grade into its own readings of it, by criterion name.
+    """How this host reads each claim criterion's grade into its own readings of it, by criterion name.
     See :data:`~threetears.evals.kernel.host.measures.ClaimReader`.
 
     One reader per criterion some measure derives from (``MetricDescriptor.derived_from``), answering every such

@@ -607,7 +607,7 @@ class MetricDescriptor(EvalBaseModel):
         min_length=1,
         exclude_if=lambda value: value is None,
         description=(
-            "PROVISIONAL. The claim criterion this measure is a host's reading of, computed from the criterion's grade "
+            "The claim criterion this measure is a host's reading of, computed from the criterion's grade "
             "of each cell and the cell's claim evidence (`ClaimEvidence.session` above all) by the "
             "`ClaimReader` the host registers for that criterion on `HostProfile.claim_readers`. Such a measure is a "
             "judged reading under the criterion's key: named `<criterion>_<suffix>`, in a judge-graded family "

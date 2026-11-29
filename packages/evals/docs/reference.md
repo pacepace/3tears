@@ -396,7 +396,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`Bar`** · *host contract* · dataclass · The incumbent standard for one behavior on one measure.
 - **`BarRegistrationError`** · exception · A bar declaration contradicts what this registry promises.
 - **`BarRegistry`** · *host contract* · class · One host's registered bars, keyed by `(behavior, measure)` and validated at construction.
-- **`ClaimView`** · *host contract* · dataclass · PROVISIONAL.
+- **`ClaimView`** · *host contract* · dataclass · What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 - **`CompletionClients`** · *host contract* · protocol · The host's completion-client factory: one client per role, model and temperature.
 - **`EvalCellTimeout`** · exception · A cell outlived the wall-clock budget its timeout context was enforcing.
 - **`EvalHost`** · *host contract* · dataclass · Everything the engine reads of one consuming product, as one frozen value.
@@ -426,7 +426,7 @@ The host contract — what a consuming product declares, and what the engine nev
 
 **Types**
 
-- **`ClaimReader`** · *host contract* · type alias · PROVISIONAL.
+- **`ClaimReader`** · *host contract* · type alias · Read one cell's grade under a claim criterion into the host's own readings of it: the measures it declares with `derived_from` naming that criterion (`derived_from`), by name.
   <br>`Callable[[ClaimView], 'Mapping[str, float | bool]']`
 - **`CompletionRole`** · *host contract* · literal · The apparatus roles the engine asks a host for a completion client in.
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
@@ -836,9 +836,9 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`run_label`** · *host contract* · function · Set a run's labels, replacing any it has; an empty list clears them (#648).
   <br>`run_label(host: EvalHost, run_id: str, scope_id: str, *, labels: list[str]) -> RunLine`
 - **`run_launch`** · async function · Admit a template's launch — one run per model — and start its arms and runs as one job.
-  <br>`run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None) -> JobsStarted`
+  <br>`run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted`
 - **`runs_list`** · function · One page of the scope's runs, newest first, how many on it this build cannot read, and the next page's cursor.
-  <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
+  <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
 - **`schedule_create`** · *host contract* · async function · Store a new schedule at version 1, active from now.
   <br>`schedule_create(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, created_by: str) -> EvalSchedule`
 - **`schedule_resume`** · *host contract* · async function · Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
@@ -1069,7 +1069,7 @@ Everything the engine knows about one consuming product.
 | `action_parameters` | `ActionParameterReader \| None` | `None` | How a goal check learns which of a call's recorded parameters are closed values. |
 | `tool_actions` | `ToolActionReader \| None` | `None` | How a goal check learns which actions a tool has, so a misspelled one is refused at authoring. |
 | `measure_rereader` | `MeasureRereader \| None` | `None` | How this host reads a stored result's measures again under its current definitions. See `MeasureRereader`. |
-| `claim_readers` | `Mapping[str, ClaimReader]` | `dict()` | PROVISIONAL. How this host reads each claim criterion's grade into its own readings of it, by criterion name. See `ClaimReader`. |
+| `claim_readers` | `Mapping[str, ClaimReader]` | `dict()` | How this host reads each claim criterion's grade into its own readings of it, by criterion name. See `ClaimReader`. |
 | `kinds` | `tuple[KindContract, ...]` | `()` | What each candidate kind's runs carry beyond the engine's own fields: its overlays and its spec. |
 | `listing_elisions` | `frozenset[str]` | `frozenset()` | Paths inside `EvalRun.host_payload` that a read LISTING many runs leaves out. |
 | `release_label` | `str \| None` | `None` | The `label` sweepable whose value names the BUILD of the product that ran — an app version. |
@@ -1514,7 +1514,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 |---|---|---|---|
 | `templates_list` | `read` | — | List the scope's active templates — what a launch can run. |
 | `judge_configs_list` | `read` | `dim_filter?` | List the scope's judge configs — the versioned prompts a second judge or a launch can name. |
-| `runs_list` | `read` | `status?`, `include_archived?`, `label?`, `cursor?`, `limit?` | List the scope's runs, newest first. |
+| `runs_list` | `read` | `status?`, `include_archived?`, `label?`, `spend_mode_filter?`, `cursor?`, `limit?` | List the scope's runs, newest first. |
 | `runs_unreadable` | `read` | — | List the scope's stored runs this build cannot read, each with why. |
 | `case_sets_list` | `read` | `case_set_filter?` | List the scope's named case sets, every version — what a launch can target by name. |
 | `campaigns_list` | `read` | `include_archived?`, `cursor?`, `limit?` | List the scope's campaigns — the sets of runs an analysis reads. |
@@ -1781,6 +1781,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `skip` | `boolean` | The person passes on the item: no verdict or preference. A skip is an answer. |
 | `snapshot_id` | `string` or `null` | A snapshot already frozen in the scope, as report_snapshot_freeze named it. |
 | `spend_mode` | `'apparatus'` \| `'decision'` \| `'monitoring'` | What the launch spends for, recorded on every run it starts: apparatus (the default: testing the measurement itself) or decision (a powered comparison a decision rests on). monitoring is refused: only a schedule's tick launches in it. |
+| `spend_mode_filter` | `'apparatus'` \| `'decision'` \| `'monitoring'` or `string` or `null` | List only runs whose launch stated this spend mode; not_stated lists the runs stored before a launch recorded one. Every run if unset. |
 | `static` | `boolean` | With html, the static page, for a host whose policy lets a page neither run nor load anything: no script and no link, the system's fonts, and every chart shown as its table of values. Markdown and json are the same either way. |
 | `status` | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` \| `'cancelled'` \| `'budget_stopped'` \| `'exhausted'` or `null` | List only runs with this stored status. |
 | `store` | `boolean` | Store the values read again and mark the run; false (the default) reports and writes nothing. |

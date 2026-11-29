@@ -98,6 +98,32 @@ def test_a_label_filtered_page_is_short_says_so_and_still_names_the_next() -> No
     assert all(page.filtered == 4 - len(page.runs) - page.unreadable for page in short)
 
 
+def test_a_spend_mode_filtered_listing_lists_that_mode_and_not_stated_lists_the_runs_stored_before_it() -> None:
+    host = ops_fixture().host.eval_host
+    modes = ["monitoring", None, "apparatus", "monitoring", "decision", None, "monitoring", "apparatus"]
+    by_mode: dict[str, set[str]] = {}
+    for at, mode in zip(_TIMES, modes, strict=True):
+        run = make_eval_run(scope_id=TOYHOST_SCOPE, created_at=at, spend_mode=mode)
+        host.storage.save_eval_run(run)
+        by_mode.setdefault(mode or "not_stated", set()).add(run.id)
+    seeded = set().union(*by_mode.values())
+
+    for mode in ("monitoring", "apparatus", "decision"):
+        pages = _every_page(host, spend_mode=mode, limit=3)
+        assert {line.id for page in pages for line in page.runs} & seeded == by_mode[mode]
+        assert all(line.spend_mode == mode for page in pages for line in page.runs)
+        assert all(page.spend_mode == mode for page in pages)
+    unstated = {line.id for page in _every_page(host, spend_mode="not_stated", limit=3) for line in page.runs}
+    assert unstated & seeded == by_mode["not_stated"], "a run stored before the field reads as not stated"
+    assert all(line.spend_mode is None for page in _every_page(host, spend_mode="not_stated") for line in page.runs)
+
+    with pytest.raises(ValidationFailedError, match="no spend mode"):
+        runs_list(host, TOYHOST_SCOPE, spend_mode="overnight")  # type: ignore[arg-type]
+    first = runs_list(host, TOYHOST_SCOPE, limit=2)
+    with pytest.raises(ValidationFailedError, match="other filters"):
+        runs_list(host, TOYHOST_SCOPE, limit=2, cursor=first.next, spend_mode="monitoring")
+
+
 def test_archived_runs_newer_than_every_active_one_never_shorten_a_default_page() -> None:
     host = ops_fixture().host.eval_host
     active = _seed(host)

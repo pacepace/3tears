@@ -254,7 +254,12 @@ class EvalScheduleFire(CoreDocumentModel):
     state: FireState
     outcome: FireOutcome | None = Field(default=None, description="Set when settled.")
     reason: str | None = Field(default=None, description="Why it ended other than completed, in words.")
-    launch_id: str | None = Field(default=None, description="Its launch (`EvalLaunch.id`), once started.")
+    launch_id: str | None = Field(
+        default=None,
+        description="Its launch (`EvalLaunch.id`): minted and recorded when the slot is claimed, before anything "
+        "launches, so a launch whose `launched` write never landed is still found by it. None on a slot that "
+        "launched nothing (a skip, a miss, a refusal).",
+    )
     run_ids: list[str] = Field(default_factory=list, description="Its launch's runs, once settled.")
     reserved_usd: float = Field(
         default=0.0, ge=0.0, description="What it held of the day's cap while unfinished: its runs at their full caps."

@@ -51,6 +51,7 @@ _LISTED: Final[dict[str, str]] = {
     "and a result judged on other wording of a criterion is left out",
     "ops/lenses.py::detectable_effects": "pools variance and says so where definitions differ: issue draft 7",
     "ops/regressions.py::_judged_results": "judge agreement for a history step; history marks a split as a boundary",
+    "ops/regressions.py::_step_read": "the runs a named history step series; history marks a split as a boundary",
 }
 
 

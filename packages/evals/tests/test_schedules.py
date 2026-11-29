@@ -13,13 +13,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
-from threetears.evals.kernel import EvalStorage, ValidationFailedError
+from threetears.evals.kernel import EvalStorage, StorageError, ValidationFailedError
 from threetears.evals.ops import (
     CaseSetMint,
     LaunchArguments,
@@ -53,7 +53,7 @@ from threetears.evals.schema import (
     ScheduledLaunch,
 )
 from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult
-from threetears.evals.schema.schedule import schedule_doc_id
+from threetears.evals.schema.schedule import FireState, schedule_doc_id
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
@@ -158,6 +158,7 @@ def _declaration(
     *,
     cadence: ScheduleCadence | None = None,
     max_cost_usd: float = 1.0,
+    max_metered_calls: int | None = 10,
     suspend_after: int = 3,
     environment: str = _ENV,
 ) -> ScheduleDeclaration:
@@ -170,7 +171,7 @@ def _declaration(
             case_set_name=_CASE_SET,
             case_set_version=1,
             max_cost_usd=max_cost_usd,
-            max_metered_calls=10,
+            max_metered_calls=max_metered_calls,
         ),
         cadence=cadence or ScheduleCadence(kind="daily", at="06:00", time_zone="UTC"),
         environment=environment,
@@ -252,6 +253,33 @@ async def test_across_a_restart_one_run_is_launched_a_day_and_a_missed_day_is_re
     assert outcomes.kinds() == [("missed", "daily:2026-11-30")]
 
 
+async def test_after_its_slot_records_are_reset_a_schedule_records_no_backlog_of_misses_and_says_so_once() -> None:
+    month_ago = _START - timedelta(days=30)
+    clock = _Clock(month_ago)
+    store = InMemoryDocumentStore()
+    host = _host(clock, store=store)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    await _tick(_ticker(host), clock, month_ago.replace(hour=6, minute=30))
+    assert len(_fires(host)) == 1
+
+    off_loop(host.eval_host.storage.reset_core, [TOYHOST_SCOPE])
+    reset = _host(clock, store=store)
+    assert _fires(reset) == [], "the core reset took every slot record; the schedule, durable, stands"
+    outcomes = _Outcomes()
+    ticker = _ticker(reset, outcomes)
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30))
+    await _tick(ticker, clock, _START.replace(hour=9))
+
+    assert [fire.slot for fire in _fires(reset)] == ["daily:2026-11-29"], "no day before today is recorded missed"
+    assert outcomes.kinds() == [("records_reset", None)], "one outcome says the records are gone, not one a day"
+    assert "30 days from 2026-10-30 to 2026-11-28" in outcomes.outcomes[0].reason
+
+    await _tick(ticker, clock, datetime(2026, 12, 1, 7, 0, tzinfo=UTC))
+    assert {fire.slot: fire.outcome for fire in _fires(reset)}["daily:2026-11-30"] == "missed", (
+        "a day after a stored slot is a miss the store shows"
+    )
+
+
 class _BothReadTheSlot(InMemoryDocumentStore):
     """Holds the first two reads of a slot's record until both have been made: two ticks that each found the slot
     undecided, so each goes on to claim it, as two processes ticking at once do."""
@@ -288,8 +316,11 @@ async def test_two_ticks_at_one_slot_launch_once() -> None:
     assert len(_runs(first)) == 1, "both found the slot undecided; one claim landed, and only it launched"
 
 
-def _running_launch(host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: float) -> None:
-    """A slot another process launched whose run is still running under its live lease, at its full cap."""
+def _running_launch(
+    host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: float, state: FireState = "launched"
+) -> None:
+    """A slot another process launched whose run is still running under its live lease, at its full cap; ``claimed``
+    is one whose launch started but whose ``launched`` write never landed."""
     storage = host.eval_host.storage
     lease = JobLease(holder="other-process", expires_at=(_START + timedelta(days=30)).isoformat())
     launch = EvalLaunch(
@@ -325,7 +356,7 @@ def _running_launch(host: OpsHost, schedule: EvalSchedule, slot: str, *, cap: fl
         due_at=_START.isoformat(),
         decided_at=_START.isoformat(),
         day=_START.date().isoformat(),
-        state="launched",
+        state=state,
         launch_id=launch.id,
         reserved_usd=cap,
     )
@@ -346,6 +377,24 @@ async def test_a_tick_while_the_previous_run_is_unfinished_launches_nothing_and_
     assert outcomes.kinds() == [("skipped", "deploy:build-2")]
     assert "still running" in outcomes.outcomes[0].reason
     assert [run.id for run in _runs(host)] == ["run-elsewhere"], "nothing launched beside the unfinished run"
+
+
+async def test_a_schedule_stating_no_metered_call_ceiling_is_refused_on_a_host_with_metered_tools() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+
+    with pytest.raises(ValidationFailedError, match="states no max_metered_calls") as refused:
+        await schedule_create(host, _declaration(max_metered_calls=None), TOYHOST_SCOPE, created_by="ops")
+    assert "launch.max_metered_calls" in refused.value.remedy
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    with pytest.raises(ValidationFailedError, match="states no max_metered_calls"):
+        await schedule_update(host, _declaration(max_metered_calls=None), TOYHOST_SCOPE, version=1)
+
+    unmetered = _host(clock, settings=_MONITORING.model_copy(update={"max_metered_calls": None}))
+    declared = await schedule_create(
+        unmetered, _declaration("unmetered", max_metered_calls=None), TOYHOST_SCOPE, created_by="ops"
+    )
+    assert declared.declaration.launch.max_metered_calls is None, "a host with no metered tools takes none"
 
 
 async def test_a_launch_above_the_monitoring_cost_figure_is_refused_naming_the_setting() -> None:
@@ -456,6 +505,112 @@ async def test_a_slot_claimed_by_a_process_that_stopped_is_settled_lost() -> Non
     assert outcomes.kinds() == [("lost", "daily:2026-11-29")]
 
 
+class _OneScopeUnread(InMemoryDocumentStore):
+    """Fails every read of one scope's schedules, as a store whose partition for it is down."""
+
+    def by_doc_type(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        order_by: str | None = None,
+        descending: bool = True,
+        limit: int | None = None,
+        after: tuple[Any, str] | None = None,
+        exclude: Sequence[str] = (),
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> list[dict[str, Any]]:
+        if doc_type == "eval_schedule" and scope_id == "unreadable-scope":
+            raise StorageError("the partition holding this scope did not answer")
+        return super().by_doc_type(
+            doc_type,
+            scope_id,
+            order_by=order_by,
+            descending=descending,
+            limit=limit,
+            after=after,
+            exclude=exclude,
+            field_in=field_in,
+            **field_eq,
+        )
+
+
+async def test_a_scope_whose_schedules_cannot_be_read_is_reported_and_the_other_scopes_still_tick() -> None:
+    clock = _Clock(_START)
+    host = _host(clock, store=_OneScopeUnread())
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+    ticker = ScheduleTicker(
+        host=host, environment=_ENV, scope_ids=["unreadable-scope", TOYHOST_SCOPE], outcomes=outcomes
+    )
+    clock.at = _START.replace(hour=6, minute=30)
+
+    tick = await ticker.tick()
+    await _finish(host)
+
+    assert tick.unread == ["unreadable-scope"]
+    (unread,) = outcomes.outcomes
+    assert (unread.outcome, unread.scope_id, unread.schedule_id) == ("unread", "unreadable-scope", None)
+    assert "did not answer" in unread.reason
+    assert [fire.slot for fire in tick.decided] == ["daily:2026-11-29"], "the readable scope was still ticked"
+    assert len(_runs(host)) == 1
+
+
+class _LaunchedWriteFails(InMemoryDocumentStore):
+    """Fails the first write that moves a slot to ``launched``: the launch has started, and its record of it is lost."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
+        if document.get("doc_type") == "eval_schedule_fire" and document.get("state") == "launched" and not self.failed:
+            self.failed = True
+            raise StorageError("the store dropped the write")
+        super().upsert(document, if_match=if_match, create_only=create_only)
+
+
+async def test_a_launch_whose_launched_write_failed_is_settled_from_its_runs_never_as_lost() -> None:
+    clock = _Clock(_START)
+    store = _LaunchedWriteFails()
+    host = _host(clock, store=store)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+    ticker = _ticker(host, outcomes)
+
+    await _tick(ticker, clock, _START.replace(hour=6, minute=30), finish=False)
+    assert store.failed, "the launch started and the write recording it failed"
+    (claimed,) = _fires(host)
+    assert claimed.state == "claimed" and claimed.launch_id is not None, "the claim recorded the launch's id first"
+    await settled(host, f"launch:{claimed.launch_id}")
+    (run,) = _runs(host)
+
+    await _tick(ticker, clock, _START.replace(hour=6, minute=45))
+
+    (fire,) = _fires(host)
+    assert (fire.state, fire.outcome, fire.run_ids) == ("settled", "completed", [run.id])
+    assert outcomes.outcomes == [], "a launch that completed is no outcome to hand on, and never a loss"
+
+
+async def test_a_claimed_slot_whose_launch_is_still_running_holds_the_day_cap_and_is_moved_to_launched() -> None:
+    clock = _Clock(_START)
+    host = _host(clock, settings=_MONITORING.model_copy(update={"monitoring_day_cap_usd": 1.5}))
+    elsewhere = await schedule_create(
+        host, _declaration("on-deploy", cadence=ScheduleCadence(kind="deploy")), TOYHOST_SCOPE, created_by="ops"
+    )
+    off_loop(_running_launch, host, elsewhere, "deploy:build-1", cap=1.0, state="claimed")
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+
+    await _tick(_ticker(host, outcomes), clock, _START.replace(hour=6, minute=30), finish=False)
+
+    fires = {fire.slot: fire for fire in _fires(host)}
+    assert fires["deploy:build-1"].state == "launched", "its started launch is recorded on it, not settled lost"
+    assert fires["daily:2026-11-29"].outcome == "refused", "its running run held the day cap at its full $1"
+    assert ("lost", "deploy:build-1") not in outcomes.kinds()
+
+
 async def test_a_sink_that_raises_changes_no_record_and_stops_no_later_outcome() -> None:
     clock = _Clock(_START)
     store = InMemoryDocumentStore()
@@ -502,6 +657,31 @@ async def test_a_hand_launch_stating_monitoring_is_refused_and_every_launch_reco
     assert set(spend.usd) == {"apparatus", "decision", "monitoring", "not_stated"}
     assert spend.runs["decision"] == 1 and spend.runs["monitoring"] == 0
     assert spend.runs["not_stated"] >= 1, "the corpus's runs were stored before the mode was recorded"
+
+
+async def test_a_spend_read_counts_a_run_s_spend_as_its_cost_cap_counts_it() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    storage = host.eval_host.storage
+    run = make_eval_run(id="run-counted", scope_id=TOYHOST_SCOPE, status="completed", spend_mode="monitoring")
+    off_loop(storage.save_eval_run, run)
+    rows = [
+        make_eval_result(
+            eval_run_id=run.id, scope_id=TOYHOST_SCOPE, test_case_id="tc-1", cost_usd=0.2, superseded_spend_usd=0.1
+        ),
+        # Written over an attempt nobody priced: the cap counts that attempt unpriced, so the spend read does too.
+        make_eval_result(
+            eval_run_id=run.id, scope_id=TOYHOST_SCOPE, test_case_id="tc-2", cost_usd=0.1, superseded_spend_usd=None
+        ),
+    ]
+    for row in rows:
+        off_loop(storage.save_eval_result, row)
+
+    spend = await spend_by_mode(host, TOYHOST_SCOPE)
+
+    assert spend.runs["monitoring"] == 1
+    assert spend.usd["monitoring"] == pytest.approx(0.4)
+    assert spend.unpriced == 1, "the attempt written over with no price is unpriced, as the run's cost cap counts it"
 
 
 async def test_running_a_schedule_now_is_an_apparatus_launch_of_its_stored_arguments() -> None:
@@ -633,12 +813,31 @@ def _watched_schedule(storage: EvalStorage, measures: Sequence[str]) -> EvalSche
     return schedule
 
 
-async def _settle_watched(*, measures: Sequence[str], later_judge: str) -> tuple[_Alerts, _Outcomes]:
+def _hand_run_between(storage: EvalStorage) -> None:
+    """A hand launch of the same contestant between the schedule's two runs, as costly as the later one."""
+    between = make_eval_run(
+        id="run-by-hand",
+        scope_id=_WATCH_SCOPE,
+        test_case_ids=_WATCH_CASES,
+        status="completed",
+        judge_model="judge-a",
+        created_at="2026-11-28T18:00:00+00:00",
+    )
+    storage.save_eval_run(between)
+    for result in _results(between, cost=0.05, transcript=1):
+        storage.save_eval_result(result)
+
+
+async def _settle_watched(
+    *, measures: Sequence[str], later_judge: str, hand_run_between: bool = False
+) -> tuple[_Alerts, _Outcomes]:
     clock = _Clock(_START.replace(hour=6, minute=40))
     host = _host(clock)
     storage = host.eval_host.storage
     schedule = off_loop(_watched_schedule, storage, measures)
     off_loop(_completed_slots, storage, schedule, later_judge=later_judge)
+    if hand_run_between:
+        off_loop(_hand_run_between, storage)
     alerts, outcomes = _Alerts(), _Outcomes()
     ticker = ScheduleTicker(
         host=host, environment=_ENV, scope_ids=[_WATCH_SCOPE], outcomes=outcomes, regressions=alerts
@@ -659,6 +858,15 @@ async def test_a_completed_scheduled_run_whose_watched_measure_regressed_raises_
         ("cost_usd", "run-b", "run-a")
     ], "the cost regressed and was raised; the transcript fell on an uncalibrated judge"
     assert "withheld" in caplog.text
+    assert outcomes.outcomes == []
+
+
+async def test_a_scheduled_run_is_compared_with_its_schedule_s_previous_run_never_a_hand_run_between() -> None:
+    alerts, outcomes = await _settle_watched(measures=("cost_usd",), later_judge="judge-a", hand_run_between=True)
+
+    assert [(alert.measure, alert.run_id, alert.previous_run_id) for alert in alerts.alerts] == [
+        ("cost_usd", "run-b", "run-a")
+    ], "the step is from the schedule's own previous run; the hand run between, as costly, is not its series"
     assert outcomes.outcomes == []
 
 

@@ -1756,7 +1756,7 @@ from threetears.evals.schema import ScheduleCadence, ScheduleDeclaration, Schedu
 
 
 async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
-    await channel.send(f"{outcome.schedule_name} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
+    await channel.send(f"{outcome.schedule_name or outcome.scope_id} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
 
 
 await schedule_create(
@@ -1789,9 +1789,15 @@ async def trigger() -> None:  # started once your eval host has booted
         await ticker.tick()
 ```
 
+A tick raises nothing a store or a schedule does, so the loop needs no `try`. A scope whose schedules cannot be read is
+listed in the tick's `unread` and reaches your sink as `unread`, and the other scopes are still ticked. A schedule
+whose tick fails is logged at ERROR, and the others are still ticked.
+
 **The figures are yours.** `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` are required
 before anything launches unattended: a tick under a host that sets neither refuses every slot and says which setting
-is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. Name each
+is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. A schedule states its
+own `max_metered_calls`: on a host with metered tools one stating none is refused when it is declared, and only a host
+that declares no metered tools (`LaunchSettings.max_metered_calls` None) takes a schedule stating none. Name each
 setting in `setting_names`, so a refusal names the setting an operator changes. The day cap is held over every scope
 the ticker names: the UTC day's recorded spend of scheduled runs, plus every unfinished one at its full cap, plus the
 new launch's runs at theirs.
@@ -1800,20 +1806,25 @@ new launch's runs at theirs.
 two processes ticking at once launch it once. A restart launches nothing twice and skips nothing silently.
 Each slot ends as one of these:
 
-- A day that passed with no tick is recorded `missed`, and no later slot catches it up.
+- A day that passed with no tick is recorded `missed`, and no later slot catches it up. A miss is recorded only where
+  the store shows the day passed undecided. A schedule whose slot records are gone (a core reset) records no backlog
+  of misses: your sink hears one `records_reset`, and the schedule is decided again from its latest due day.
 - A slot that falls due while the previous launch is still running launches nothing and is recorded `skipped`.
 - A slot over a monitoring figure or over the day's cap is `refused` before anything is spent.
 
 After `suspend_after` outcomes in a row other than `completed` (refusals included, skips and misses not), the
 schedule suspends itself. It launches nothing until `schedule_resume`, and your sink hears the suspension once. A
-completed run is checked by a `RegressionWatch` built from the schedule's `watch`, so its alerts reach your
+completed run is checked by a `RegressionWatch` built from the schedule's `watch`, against the schedule's previous
+completed run alone (never a hand launch or another schedule's run between them), so its alerts reach your
 `regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
 completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
 
 **By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
 counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
 (`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch
-stating `monitoring` is refused. `spend_by_mode` totals a scope's recorded spend by mode:
+stating `monitoring` is refused. The `runs_list` action lists one mode's runs (`spend_mode_filter`, or `not_stated`
+for the runs stored before a launch recorded one), and `spend_by_mode` totals a scope's recorded spend by mode. A
+report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
 
 ```python
 from threetears.evals.ops import schedule_resume, schedule_run_now, spend_by_mode

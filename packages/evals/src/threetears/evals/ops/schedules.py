@@ -14,13 +14,20 @@ restart between two ticks neither launches a slot twice nor leaves one undecided
 
 1. **Settles** each of the schedule's unfinished slots whose launch has ended, recording how (the first of its runs
    that did not complete, in arm order, or ``completed``), with a conditional write: whichever process lands it hands
-   the outcome on. A slot claimed by a process that stopped before it launched is settled ``lost`` once
-   :attr:`ScheduleTicker.claim_timeout_s` has passed.
+   the outcome on. A slot's launch id is minted and recorded when the slot is claimed, before anything launches, so
+   a launch is always found by its slot: a slot still ``claimed`` once :attr:`ScheduleTicker.claim_timeout_s` has
+   passed is moved on to ``launched`` when its launch started (the process recording it stopped, or its write
+   failed), and settled ``lost`` only when it never started.
 2. **Suspends** a schedule whose last ``suspend_after`` settled outcomes (since it last became active) were all other
    than ``completed`` (:data:`~threetears.evals.schema.schedule.SUSPENDING_OUTCOMES`; a skip and a miss neither count
    nor break the run). It launches nothing until an operator resumes it (:func:`schedule_resume`), and the
    suspension is handed on once.
 3. **Records each missed day** as ``missed``: a daily slot whose day passed with no tick. No later slot catches it up.
+   A miss is recorded only where the store shows the day passed undecided: a day after the schedule's latest stored
+   slot, or, where it has none, at most the one day before the latest due one. A schedule with no stored slot that
+   became active longer ago than that has lost its slot records (its core records were reset) or never had them
+   written, so the store cannot say whether those days launched: none of them is recorded, and one ``records_reset``
+   outcome says so, handed on by the tick that decides its latest slot.
 4. **Decides the latest due slot**: ``skipped`` when the schedule's previous launch is unfinished (no overlap);
    ``refused`` when its arguments pass a monitoring figure or its runs at their full caps would pass what is left of
    the day's cap, or when the launch door refuses it; else launched.
@@ -35,8 +42,9 @@ rather than either spending past the cap.
 a refusal, a missed day, a suspension, and the boundary a completed run lands across (a pinned input moved since the
 schedule's previous completed run: its template, case set, judge, simulator, model or rig). A completed run with no
 boundary is checked by a :class:`~threetears.evals.ops.RegressionWatch` built from the schedule's
-:class:`~threetears.evals.schema.ScheduleWatch`, whose alerts reach the host's :class:`RegressionSink`; across a
-boundary nothing is read as a regression. A sink that raises is logged, and changes no record and no later delivery.
+:class:`~threetears.evals.schema.ScheduleWatch` against that previous run alone (the schedule's own series: never a
+hand launch or another schedule's run between them), whose alerts reach the host's :class:`RegressionSink`; across a
+boundary nothing is read as a regression, and a schedule's first completed run is compared with nothing. A sink that raises is logged, and changes no record and no later delivery.
 
 **A hand run of a schedule** (:func:`schedule_run_now`) launches its stored arguments in ``apparatus`` mode: it is
 not a slot, counts toward no day cap and no suspension, and its runs record the schedule beside the mode.
@@ -62,12 +70,14 @@ from threetears.evals.kernel.errors import (
 )
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
-from threetears.evals.kernel.scoring import CellSummary
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id, parse_job_id
+from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
 from threetears.evals.ops.runs import LaunchArguments, run_launch
 from threetears.evals.run.launch import LaunchSettings
+from threetears.evals.run.launch_job import EvalLaunch
+from threetears.evals.run.resume import counted_spend
+from threetears.evals.run.runner import StoredCell
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import (
@@ -140,6 +150,8 @@ ScheduleOutcomeKind = Literal[
     "missed",
     "suspended",
     "boundary",
+    "records_reset",
+    "unread",
 ]
 
 
@@ -147,11 +159,17 @@ class ScheduleOutcome(EvalBaseModel):
     """One outcome of a schedule a host hears about: which schedule and slot, what happened, and why."""
 
     scope_id: str = Field(description="The scope the schedule lives in.")
-    schedule_id: str = Field(description="The schedule's id.")
-    schedule_name: str = Field(description="The schedule's name.")
-    schedule_version: int = Field(description="The version the slot was decided at, or the schedule's current one.")
+    schedule_id: str | None = Field(
+        default=None, description="The schedule's id; None for an `unread` scope, whose schedules could not be read."
+    )
+    schedule_name: str | None = Field(default=None, description="The schedule's name; None for an `unread` scope.")
+    schedule_version: int | None = Field(
+        default=None,
+        description="The version the slot was decided at, or the schedule's current one; None for an `unread` scope.",
+    )
     slot: str | None = Field(
-        default=None, description="The slot (`daily:<date>`, `deploy:<id>`); None for a suspension."
+        default=None,
+        description="The slot (`daily:<date>`, `deploy:<id>`); None for a suspension and a records reset.",
     )
     outcome: ScheduleOutcomeKind
     reason: str = Field(description="Why, in words an operator acts on.")
@@ -176,6 +194,11 @@ class ScheduleTick(EvalBaseModel):
     decided: list[EvalScheduleFire] = Field(default_factory=list, description="Slots decided by this tick.")
     settled: list[EvalScheduleFire] = Field(default_factory=list, description="Slots this tick settled.")
     suspended: list[str] = Field(default_factory=list, description="Schedules this tick suspended, by id.")
+    unread: list[str] = Field(
+        default_factory=list,
+        description="Scopes whose schedules this tick could not read, by id: none of their schedules was ticked, and "
+        "each was handed to the outcome sink as `unread`. The other scopes were ticked.",
+    )
 
 
 class SpendByMode(EvalBaseModel):
@@ -188,7 +211,11 @@ class SpendByMode(EvalBaseModel):
         "the mode was recorded. Every key is present."
     )
     runs: dict[str, int] = Field(description="Runs counted, by the same keys.")
-    unpriced: int = Field(default=0, description="Cells whose spend nobody priced, which the dollars leave out.")
+    unpriced: int = Field(
+        default=0,
+        description="Attempts whose spend nobody priced (a cell's, or one it was written over), which the dollars "
+        "leave out.",
+    )
 
 
 async def _off[**P, T](host: OpsHost, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
@@ -246,6 +273,8 @@ def _figure_refusals(settings: LaunchSettings, schedule: ScheduleDeclaration, ca
             f"the host declares no monitoring day cap ({settings.name_of('monitoring_day_cap_usd')}), so nothing "
             "launches unattended"
         )
+    if (unstated := _unstated_metered_ceiling(settings, schedule)) is not None:
+        refusals.append(unstated)
     limits: tuple[tuple[str, int | None, int, str], ...] = (
         ("monitoring_max_cases", settings.monitoring_max_cases, case_count, "cases"),
         ("monitoring_max_k_runs", settings.monitoring_max_k_runs, launch.k_runs, "repeats of each case"),
@@ -259,12 +288,34 @@ def _figure_refusals(settings: LaunchSettings, schedule: ScheduleDeclaration, ca
     return refusals
 
 
+def _unstated_metered_ceiling(settings: LaunchSettings, schedule: ScheduleDeclaration) -> str | None:
+    """Why a schedule that states no metered-call ceiling is refused on a host with metered tools, or None.
+
+    An unattended run's caps are stated, never inherited: a host's later change to its own ceiling must not move what
+    a scheduled run may call. Only a host that declares no metered tools (``LaunchSettings.max_metered_calls`` None)
+    takes a schedule stating none, since its runs may make no metered call at all.
+    """
+    if settings.max_metered_calls is None or schedule.launch.max_metered_calls is not None:
+        return None
+    return (
+        f"its launch states no max_metered_calls on a host with metered tools ({settings.name_of('max_metered_calls')}),"
+        " so its runs would inherit the host's ceiling"
+    )
+
+
 def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str) -> None:
     """Refuse a declaration its host's monitoring figures would refuse at every tick, and a watch that cannot run.
 
-    :raises ValidationFailedError: As above.
+    :raises ValidationFailedError: As above; a launch stating no metered-call ceiling on a host with metered tools
+        first, with a remedy naming the field.
     """
     settings = host.launch.settings()
+    if (unstated := _unstated_metered_ceiling(settings, declaration)) is not None:
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} is refused: {unstated}",
+            remedy=f"state launch.max_metered_calls on the schedule, at most the host's "
+            f"{settings.name_of('max_metered_calls')} ({settings.max_metered_calls})",
+        )
     if refusals := _figure_refusals(settings, declaration, _case_count(host, declaration, scope_id)):
         raise ValidationFailedError(
             f"schedule {declaration.name!r} would be refused at every tick: {'; '.join(refusals)}",
@@ -291,8 +342,9 @@ async def schedule_create(
     :param scope_id: The scope it lives in, and its runs.
     :param created_by: Who declared it.
     :return: The stored schedule.
-    :raises ValidationFailedError: Its case set is not the template's or not stored, a monitoring figure refuses it,
-        or a watched measure cannot be seriesed.
+    :raises ValidationFailedError: Its case set is not the template's or not stored, its launch states no
+        ``max_metered_calls`` on a host with metered tools, a monitoring figure refuses it, or a watched measure cannot
+        be seriesed.
     :raises ConflictError: A schedule of that name already exists in the scope.
     """
     storage = host.eval_host.storage
@@ -437,16 +489,11 @@ async def schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStart
 
 
 def _run_spend(host: OpsHost, run_id: str, scope_id: str) -> tuple[float, int]:
-    """What a run's stored cells spent, as its cost cap counts it, and how many cells nobody priced."""
-    usd, unpriced = 0.0, 0
-    for result in iter_stored_results(host.eval_host.storage, run_id, scope_id):
-        cell = CellSummary.from_result(result, persisted=True)
-        if cell.cost_usd is None:
-            unpriced += 1
-        else:
-            usd += cell.cost_usd + cell.maybe_billed_usd
-        usd += result.superseded_spend_usd or 0.0
-    return usd, unpriced
+    """What a run's stored cells spent, as its cost cap counts it (:func:`~threetears.evals.run.resume.counted_spend`),
+    and how many of the attempts they record nobody priced."""
+    rows = (StoredCell.from_result(result) for result in iter_stored_results(host.eval_host.storage, run_id, scope_id))
+    spend = counted_spend(rows)
+    return sum(amount for amount in spend if amount is not None), sum(amount is None for amount in spend)
 
 
 def _spend_by_mode(host: OpsHost, scope_id: str, since: str | None) -> SpendByMode:
@@ -576,14 +623,37 @@ class ScheduleTicker:
 
         :param deploy: The build now serving, when the host calls this because a new one is: each ``deploy`` schedule
             is due once for each distinct value. ``None`` ticks only ``daily`` schedules (and settles every schedule).
-        :return: What the tick did.
+        :return: What the tick did. A scope whose schedules could not be read is in its ``unread``, and handed to
+            the outcome sink, and the other scopes are still ticked; a schedule whose tick failed is logged, and the
+            others are still ticked. Neither reaches the caller, so a host's trigger loop never stops on one.
+        :raises ValueError: ``deploy`` is blank.
         """
         if deploy is not None and not deploy.strip():
             raise ValueError("a deploy is named by a non-blank build identity")
         report = ScheduleTick()
         async with self._serial:
             for scope_id in self.scope_ids:
-                schedules = await _off(self.host, self.host.eval_host.storage.query_schedules, scope_id)
+                try:
+                    schedules = await _off(self.host, self.host.eval_host.storage.query_schedules, scope_id)
+                except Exception as unread:  # prawduct:ok-broad-except — one scope failing must not stop the rest
+                    contain(
+                        unread,
+                        log=log,
+                        what=f"eval.schedule tick could not read the schedules of scope_id={scope_id}; the other "
+                        "scopes are still ticked, and this one again at the next tick",
+                        level="error",
+                    )
+                    report.unread.append(scope_id)
+                    await self._deliver(
+                        ScheduleOutcome(
+                            scope_id=scope_id,
+                            outcome="unread",
+                            reason=f"the schedules of scope {scope_id} could not be read "
+                            f"({type(unread).__name__}: {unread}), so none of them was ticked; the next tick reads "
+                            "them again",
+                        )
+                    )
+                    continue
                 for schedule in schedules:
                     if schedule.declaration.environment != self.environment:
                         continue
@@ -624,13 +694,21 @@ class ScheduleTicker:
             return
         kind: CadenceKind = schedule.declaration.cadence.kind
         latest: tuple[str, datetime] | None
+        unrecorded: list[tuple[str, datetime]] = []
         if kind == "daily":
             days = [
                 date.fromisoformat(fire.slot.removeprefix("daily:"))
                 for fire in recent
                 if fire.slot.startswith("daily:")
             ]
-            missed, latest = _daily_slots(schedule, max(days, default=None), now)
+            last_day = max(days, default=None)
+            missed, latest = _daily_slots(schedule, last_day, now)
+            if last_day is None and len(missed) > 1:
+                # The store shows no slot of a schedule active for more than a day before its latest due one: its
+                # records were reset, or never written. Which of those days launched is unknown, so none is recorded
+                # missed, and one outcome says so once its latest slot is decided.
+                unrecorded = missed
+                missed = []
             for slot, due_at in missed:
                 await self._decide(
                     schedule, slot, due_at, now, report, outcome="missed", reason="no tick came while it was due"
@@ -653,8 +731,22 @@ class ScheduleTicker:
                 outcome="skipped",
                 reason=f"still running: its previous slot {unfinished[0].slot} has not finished",
             )
-            return
-        await self._launch(schedule, slot, due_at, now, report)
+        else:
+            await self._launch(schedule, slot, due_at, now, report)
+        if unrecorded and any(fire.id == f"{schedule.id}:{slot}" for fire in report.decided):
+            await self._deliver(
+                ScheduleOutcome(
+                    scope_id=scope_id,
+                    schedule_id=schedule.id,
+                    schedule_name=schedule.declaration.name,
+                    schedule_version=schedule.version,
+                    outcome="records_reset",
+                    reason=f"no slot record of this schedule is stored for the {len(unrecorded)} days from "
+                    f"{unrecorded[0][0].removeprefix('daily:')} to {unrecorded[-1][0].removeprefix('daily:')}, "
+                    f"though it was active from {schedule.active_since}: its records were reset or never written, "
+                    f"so those days are recorded neither missed nor launched; it is decided again from {slot}",
+                )
+            )
 
     async def _decide(
         self,
@@ -707,8 +799,14 @@ class ScheduleTicker:
         """Claim the slot, refuse it if a figure or the day's cap would, else launch it."""
         storage = self.host.eval_host.storage
         launch = schedule.declaration.launch
+        # The launch's id is minted and recorded with the claim, before anything launches: a launch whose
+        # "launched" write never lands is still found by its slot, so its runs hold the day's cap and its outcome
+        # is settled from them, never as a launch that never started.
         claimed = self._fire(schedule, slot, due_at, now, state="claimed").model_copy(
-            update={"reserved_usd": launch.max_cost_usd * max(1, len(launch.models))}
+            update={
+                "reserved_usd": launch.max_cost_usd * max(1, len(launch.models)),
+                "launch_id": str(self.host.launch.ids()),
+            }
         )
         try:
             await _off(self.host, storage.save_schedule_fire, claimed, create_only=True)
@@ -723,25 +821,31 @@ class ScheduleTicker:
         if refusal is None:
             try:
                 started = await run_launch(
-                    self.host, _launch_arguments(schedule, "monitoring"), schedule.scope_id, schedule=stamp
+                    self.host,
+                    _launch_arguments(schedule, "monitoring"),
+                    schedule.scope_id,
+                    schedule=stamp,
+                    launch_id=claimed.launch_id,
                 )
             except (ValidationFailedError, AdmissionRefusedError, NotFoundError) as refused:
                 refusal = str(refused)
         fire, etag = await _off(self.host, storage.load_schedule_fire_with_etag, claimed.id, schedule.scope_id)
         assert fire is not None, "the slot this tick claimed is stored"
         if started is not None:
-            _kind, launch_id, _extra = parse_job_id(started.jobs[0].job_id)
             await _off(
-                self.host,
-                storage.save_schedule_fire,
-                fire.model_copy(update={"state": "launched", "launch_id": launch_id}),
-                if_match=etag,
+                self.host, storage.save_schedule_fire, fire.model_copy(update={"state": "launched"}), if_match=etag
             )
-            log.info("eval.schedule launched schedule=%s slot=%s launch=%s", schedule.id, slot, launch_id)
+            log.info("eval.schedule launched schedule=%s slot=%s launch=%s", schedule.id, slot, fire.launch_id)
             return
         assert refusal is not None
         refused_fire = fire.model_copy(
-            update={"state": "settled", "outcome": "refused", "reason": refusal, "settled_at": now.isoformat()}
+            update={
+                "state": "settled",
+                "outcome": "refused",
+                "reason": refusal,
+                "settled_at": now.isoformat(),
+                "launch_id": None,
+            }
         )
         await _off(self.host, storage.save_schedule_fire, refused_fire, if_match=etag)
         await self._hand_on(schedule, refused_fire)
@@ -819,13 +923,17 @@ class ScheduleTicker:
         outcome: FireOutcome
         reason: str | None
         run_ids: list[str] = []
-        if fire.launch_id is None:
-            if (now - datetime.fromisoformat(fire.decided_at)).total_seconds() < self.claim_timeout_s:
-                return None
+        if fire.state == "claimed" and (
+            (now - datetime.fromisoformat(fire.decided_at)).total_seconds() < self.claim_timeout_s
+        ):
+            return None
+        if fire.launch_id is None or (fire.state == "claimed" and not await self._launch_started(fire)):
             outcome, reason = "lost", _CLAIM_LAPSED
         else:
             status = await job_poll(self.host, launch_job_id(fire.launch_id), scope_id)
             if not status.done:
+                if fire.state == "claimed":
+                    await self._launched_after_all(schedule, fire)
                 return None
             run_ids = list(status.run_ids)
             runs = await _off(self.host, storage.load_eval_runs, run_ids, scope_id)
@@ -855,8 +963,10 @@ class ScheduleTicker:
                 "settled_at": now.isoformat(),
             }
         )
+        previous: EvalScheduleFire | None = None
         if outcome == "completed":
-            settled = settled.model_copy(update={"boundary": await self._boundary(schedule, settled)})
+            previous = await self._previous_completed(schedule, settled)
+            settled = settled.model_copy(update={"boundary": await self._boundary(previous, settled)})
         try:
             await _off(self.host, storage.save_schedule_fire, settled, if_match=etag)
         except ConflictError:
@@ -881,17 +991,20 @@ class ScheduleTicker:
                 )
             )
             await self._mark_reported(settled, delivered)
-        else:
-            await self._watch(schedule, settled)
+        elif previous is not None:
+            await self._watch(schedule, settled, previous)
         return settled
 
-    async def _boundary(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> list[str]:
-        """The pinned inputs that moved since the schedule's previous completed slot, by name; empty when none did."""
-        storage = self.host.eval_host.storage
+    async def _previous_completed(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> EvalScheduleFire | None:
+        """The schedule's completed slot due before ``fire``, the latest of them: what its runs are compared with."""
         recent = await _off(
-            self.host, storage.query_schedule_fires, fire.scope_id, schedule_id=schedule.id, latest=_RECENT_SLOTS
+            self.host,
+            self.host.eval_host.storage.query_schedule_fires,
+            fire.scope_id,
+            schedule_id=schedule.id,
+            latest=_RECENT_SLOTS,
         )
-        previous = next(
+        return next(
             (
                 other
                 for other in recent
@@ -899,6 +1012,41 @@ class ScheduleTicker:
             ),
             None,
         )
+
+    async def _launch_started(self, fire: EvalScheduleFire) -> bool:
+        """Whether the launch a claimed slot recorded the id of was started: its record is stored."""
+        assert fire.launch_id is not None
+        launch, _ = await _off(
+            self.host, self.host.eval_host.storage.load_job_record, EvalLaunch, fire.launch_id, fire.scope_id
+        )
+        return launch is not None
+
+    async def _launched_after_all(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> None:
+        """Move a claimed slot whose launch started, and is still running, on to ``launched``: the write its launching
+        tick never landed."""
+        storage = self.host.eval_host.storage
+        current, etag = await _off(self.host, storage.load_schedule_fire_with_etag, fire.id, fire.scope_id)
+        if current is None or current.state != "claimed":
+            return
+        try:
+            await _off(
+                self.host, storage.save_schedule_fire, current.model_copy(update={"state": "launched"}), if_match=etag
+            )
+        except ConflictError:
+            # The protocol, not a failure: another tick moved the slot first.
+            log.debug("eval.schedule slot=%s of schedule=%s was moved by another tick", fire.id, schedule.id)
+            return
+        log.warning(
+            "eval.schedule slot=%s of schedule=%s was claimed and its launch=%s started, but its launch was never "
+            "recorded on it: recorded now, so its runs hold the day's cap and its outcome is settled from them",
+            fire.id,
+            schedule.id,
+            fire.launch_id,
+        )
+
+    async def _boundary(self, previous: EvalScheduleFire | None, fire: EvalScheduleFire) -> list[str]:
+        """The pinned inputs that moved since the schedule's previous completed slot, by name; empty when none did."""
+        storage = self.host.eval_host.storage
         if previous is None:
             return []
         before = await _off(self.host, storage.load_eval_runs, previous.run_ids, fire.scope_id)
@@ -914,8 +1062,9 @@ class ScheduleTicker:
             moved.extend(name for name in _PINNED_INPUTS if was[name] != now[name] and name not in moved)
         return moved
 
-    async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> None:
-        """Check each completed run of the slot on the schedule's watched measures, and hand on each regression."""
+    async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire, previous: EvalScheduleFire) -> None:
+        """Check each completed run of the slot on the schedule's watched measures against the schedule's previous
+        completed slot's runs, never another launch's, and hand on each regression."""
         watched: ScheduleWatch = schedule.declaration.watch
         if self.regressions is None or not watched.measures:
             return
@@ -927,7 +1076,7 @@ class ScheduleTicker:
             min_relative_change=watched.min_relative_change,
         )
         for run_id in fire.run_ids:
-            await watch(run_id, fire.scope_id, "completed")
+            await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
 
     async def _suspended_if_stuck(
         self, schedule: EvalSchedule, recent: Sequence[EvalScheduleFire], report: ScheduleTick

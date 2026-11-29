@@ -7433,7 +7433,7 @@
     },
     "threetears.evals.ops.run_launch": {
       "kind": "async function",
-      "signature": "run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None) -> JobsStarted",
+      "signature": "run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted",
       "tier": "stable"
     },
     "threetears.evals.ops.RunDeleted": {
@@ -7448,7 +7448,7 @@
     },
     "threetears.evals.ops.RunListing": {
       "kind": "model",
-      "signature": "RunListing(runs: list[RunLine], include_archived: bool, label: str | None = None, unreadable: int, filtered: int, next: str | None)",
+      "signature": "RunListing(runs: list[RunLine], include_archived: bool, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, unreadable: int, filtered: int, next: str | None)",
       "tier": "stable"
     },
     "threetears.evals.ops.runs_compare": {
@@ -7458,7 +7458,7 @@
     },
     "threetears.evals.ops.runs_list": {
       "kind": "function",
-      "signature": "runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, cursor: str | None = None, limit: int = 100) -> RunListing",
+      "signature": "runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing",
       "tier": "stable"
     },
     "threetears.evals.ops.runs_unreadable": {
@@ -7508,7 +7508,7 @@
     },
     "threetears.evals.ops.ScheduleOutcome": {
       "kind": "model",
-      "signature": "ScheduleOutcome(scope_id: str, schedule_id: str, schedule_name: str, schedule_version: int, slot: str | None = None, outcome: ScheduleOutcomeKind, reason: str, launch_id: str | None = None, run_ids: list[str] = list())",
+      "signature": "ScheduleOutcome(scope_id: str, schedule_id: str | None = None, schedule_name: str | None = None, schedule_version: int | None = None, slot: str | None = None, outcome: ScheduleOutcomeKind, reason: str, launch_id: str | None = None, run_ids: list[str] = list())",
       "tier": "host-contract"
     },
     "threetears.evals.ops.ScheduleOutcomeKind": {

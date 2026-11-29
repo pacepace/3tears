@@ -8,7 +8,7 @@ admits the work and returns its one job, and the job does the work and writes it
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -25,6 +25,7 @@ from threetears.evals.schema.models import (
     CaseSetRef,
     EvalRun,
     ScheduleStamp,
+    SPEND_MODES,
     SecondJudge,
     SpendMode,
 )
@@ -130,6 +131,11 @@ class RunListing(EvalBaseModel):
     runs: list[RunLine]
     include_archived: bool = Field(description="Whether archived runs were listed; they are left out by default.")
     label: str | None = Field(default=None, description="The label the runs were listed by; None lists every run.")
+    spend_mode: SpendMode | Literal["not_stated"] | None = Field(
+        default=None,
+        description="The spend mode the runs were listed by (`not_stated`: runs stored before a launch recorded one); "
+        "None lists every run.",
+    )
     unreadable: int = Field(
         ge=0,
         description=(
@@ -141,10 +147,10 @@ class RunListing(EvalBaseModel):
     filtered: int = Field(
         ge=0,
         description=(
-            "Stored runs this page read that the listing then left out: runs without the label, and runs whose "
-            "status changed as they were read (a lapsed running run reads cancelled). The status and archive "
-            "filters are part of the read; the label filter runs after it, so a labelled page can list fewer runs "
-            "than its limit while next is set. 0 when no row was left out."
+            "Stored runs this page read that the listing then left out: runs without the label or of another spend "
+            "mode, and runs whose status changed as they were read (a lapsed running run reads cancelled). The "
+            "status and archive filters are part of the read; the label and spend-mode filters run after it, so a "
+            "narrowed page can list fewer runs than its limit while next is set. 0 when no row was left out."
         ),
     )
     next: str | None = Field(description=NEXT_DESCRIPTION)
@@ -463,6 +469,7 @@ def runs_list(
     status: str | None = None,
     include_archived: bool = False,
     label: str | None = None,
+    spend_mode: SpendMode | Literal["not_stated"] | None = None,
     cursor: str | None = None,
     limit: int = LIST_PAGE_SIZE,
 ) -> RunListing:
@@ -472,8 +479,8 @@ def runs_list(
     (:func:`~threetears.evals.run.reads.list_runs_page`): the operator opening it is looking for a run, and one row
     nothing can read must not hide every other. ``unreadable`` says how many, and ``runs_unreadable`` names them.
 
-    A page reads ``limit`` stored runs matching the status and archive filters. The label filter runs over those, so a
-    labelled page can list fewer, and ``filtered`` says how many were left out; ``next`` is set whenever a run remains
+    A page reads ``limit`` stored runs matching the status and archive filters. The label and spend-mode filters run
+    over those, so a narrowed page can list fewer, and ``filtered`` says how many were left out; ``next`` is set whenever a run remains
     past the page, filtered or not, so reading until ``next`` is ``None`` reads every run once
     (:mod:`~threetears.evals.kernel.list_pages`). The cursor is bound to the filters it was read with.
 
@@ -482,11 +489,13 @@ def runs_list(
     :param status: Only runs with this stored status.
     :param include_archived: List archived runs too.
     :param label: Only runs carrying this label (:func:`run_label`); None lists every run.
+    :param spend_mode: Only runs whose launch stated this mode (``apparatus``, ``decision``, ``monitoring``), or
+        ``not_stated`` for the runs stored before a launch recorded one; None lists every run.
     :param cursor: The ``next`` of the page before; ``None`` reads the first page.
     :param limit: The stored runs a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
     :return: The page.
-    :raises ValidationFailedError: ``status`` is not a run status, ``cursor`` is not one ``runs_list`` returned under
-        these filters, or ``limit`` is out of range.
+    :raises ValidationFailedError: ``status`` is not a run status, ``spend_mode`` is not a mode nor ``not_stated``,
+        ``cursor`` is not one ``runs_list`` returned under these filters, or ``limit`` is out of range.
     :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
     """
     label = None if label is None else label.strip()
@@ -494,7 +503,12 @@ def runs_list(
         resolved = validate_status_filter(status)
     except StatusFilterError as refused:
         raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
-    filters = {"status": resolved, "include_archived": include_archived, "label": label}
+    if spend_mode is not None and spend_mode not in (*SPEND_MODES, "not_stated"):
+        raise ValidationFailedError(
+            f"spend_mode {spend_mode!r} is no spend mode",
+            remedy=f"name one of {', '.join(SPEND_MODES)}, or 'not_stated' for runs stored before a mode was recorded",
+        )
+    filters = {"status": resolved, "include_archived": include_archived, "label": label, "spend_mode": spend_mode}
     page = list_runs_page(
         host,
         scope_id,
@@ -503,11 +517,13 @@ def runs_list(
         status=resolved,
         include_archived=include_archived,
         label=label,
+        spend_mode=spend_mode,
     )
     return RunListing(
         runs=[_line(run) for run in page.runs],
         include_archived=include_archived,
         label=label,
+        spend_mode=spend_mode,
         unreadable=len(page.unreadable),
         filtered=page.rows - len(page.runs) - len(page.unreadable),
         next=None if page.after is None else encode_list_cursor("runs_list", filters, *page.after),
@@ -567,7 +583,12 @@ def run_get(host: EvalHost, run_id: str, scope_id: str) -> EvalSummary:
 
 
 async def run_launch(
-    host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None
+    host: OpsHost,
+    arguments: LaunchArguments,
+    scope_id: str,
+    *,
+    schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
 ) -> JobsStarted:
     """Admit a template's launch — one run per model — and start its arms and runs as one job.
 
@@ -582,6 +603,8 @@ async def run_launch(
     :param scope_id: The scope the template is read in and the runs live in.
     :param schedule: The schedule that launches it, recorded on the launch and its runs beside its spend mode; a
         ``monitoring`` launch is refused without one. ``None`` for a launch no schedule makes.
+    :param launch_id: The id the launch is recorded under, minted by a caller that records it before launching (a
+        schedule's slot does, so a launch whose caller stopped before recording it is still found); None mints one.
     :return: The launch's one job (``launch:<launch id>``); its target is the template. Its ``notices`` say what
         admission found and did not refuse it for: a served-model check that could not be made.
     :raises NotFoundError: The template is not in the scope.
@@ -610,6 +633,7 @@ async def run_launch(
         arm_schedule=arguments.arm_schedule,
         spend_mode=arguments.spend_mode,
         schedule=schedule,
+        launch_id=launch_id,
     )
     work = launch_job_work(
         host.launch,
