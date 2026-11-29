@@ -1862,6 +1862,27 @@ class DuckDBBackend:
                 self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
+    def copy_stage(self, source: str, into: str) -> None:
+        """make staging table ``into`` a copy of ``source`` (replacing what ``into`` held); a ``source`` that does not
+        exist leaves ``into`` dropped. A follower keeps the keys of a scope left out of a change beside the copy this
+        way, to apply them by a later change without reading them again
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._leave_out`).
+
+        :param source: the staging table copied
+        :ptype source: str
+        :param into: the staging table made
+        :ptype into: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when a name is not a staging table's
+        """
+        quoted, made = self._stage_name(source), self._stage_name(into)
+        with self._db_lock:
+            held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
+            self._db.execute(f"DROP TABLE IF EXISTS {made}")
+            if held is not None and int(held[0]):
+                self._db.execute(f"CREATE TABLE {made} AS SELECT * FROM {quoted}")  # noqa: S608
+
     def drop_stage(self, *stages: str) -> None:
         """drop staging tables; one that does not exist is no error.
 

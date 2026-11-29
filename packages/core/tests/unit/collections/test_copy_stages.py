@@ -139,6 +139,38 @@ async def test_a_key_taken_out_of_a_change_is_left_as_the_copy_holds_it() -> Non
     assert shared.rows(_TABLE) == [("IL", 3, 33), ("VA", 1, 1), ("VA", 2, 2)]
 
 
+async def test_a_stage_copied_aside_keeps_the_keys_left_out_and_a_later_change_applies_them_once() -> None:
+    """Flips if the keys a follower leaves out of a change, kept on a copy of their stage (``copy_stage``, then each
+    side leaving the other's keys), are lost, applied with the change, or applied again after a later row of a key the
+    change applied; or if copying a stage not held leaves anything held."""
+    shared = await _copy()
+    copy = shared.copy
+    keys, rows = f"{STAGE_PREFIX}k", f"{STAGE_PREFIX}r"
+    aside_keys, aside_rows = f"{keys}__kept", f"{rows}__kept"
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 1), ("IL", 3, 3)), _KEY)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows)], mark=1)
+    await _staged(shared, copy.stage_keys, keys, _TABLE, _KEY, _keys(("VA", 1), ("IL", 3)), rows_stage=rows)
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("VA", 1, 11), ("IL", 3, 33)), _KEY)
+    for stage, aside in ((keys, aside_keys), (rows, aside_rows)):
+        await _staged(shared, copy.copy_stage, stage, aside)
+    # the change leaves VA 1 (its scope moved); the copy aside leaves IL 3 (the change applies it)
+    await _staged(shared, copy.unstage_keys, [keys, rows], _TABLE, _KEY, _keys(("VA", 1)))
+    await _staged(shared, copy.unstage_keys, [aside_keys, aside_rows], _TABLE, _KEY, _keys(("IL", 3)))
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, keys=keys, rows=rows)], mark=2)
+    assert shared.rows(_TABLE) == [("IL", 3, 33), ("VA", 1, 1)]
+    for stage, aside in ((keys, aside_keys), (rows, aside_rows)):
+        await _staged(shared, copy.copy_stage, aside, stage)
+    await _staged(shared, copy.drop_stage, aside_keys, aside_rows)
+    # meanwhile IL 3 committed again: staged onto the kept stage, its row after the leave page wins
+    await _staged(shared, copy.stage_keys, keys, _TABLE, _KEY, _keys(("IL", 3)), rows_stage=rows)
+    await _staged(shared, copy.stage_rows, rows, _TABLE, _rows(("IL", 3, 34)), _KEY)
+    await copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, keys=keys, rows=rows)], mark=3)
+    assert shared.rows(_TABLE) == [("IL", 3, 34), ("VA", 1, 11)]
+    assert copy.staged_stages() == []
+    await _staged(shared, copy.copy_stage, f"{STAGE_PREFIX}absent", aside_rows)
+    assert copy.staged_stages() == []
+
+
 async def test_a_change_staged_as_many_alternating_pages_crosses_as_one_page_a_kind_and_applies_as_staged() -> None:
     """Flips if each staged page crosses to the apply worker as a file of its own (a commit of 25,000 keys in pages of
     50 ran the process out of open files), or if joining them loses the order they were staged in: a key named again

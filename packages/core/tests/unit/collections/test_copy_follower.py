@@ -1609,8 +1609,10 @@ async def test_a_scope_the_write_takes_while_a_pass_reads_is_never_applied_from_
 async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_the_rest_applies(how: str) -> None:
     """Flips if one moved scope keeps a whole change from applying: a pass that read for minutes while an LSF load
     committed a state every ~13 s found some staged scope moved on every pass, kept every stage, and the pages froze
-    for the night (reports' burst replay, 2026-11-23). Only the moved scope's keys leave the change, read again by the
-    next pass; the label keeps that scope at the epoch the copy holds it at."""
+    for the night (reports' burst replay, 2026-11-23). Only the moved scope's keys leave the change; the label keeps
+    that scope at the epoch the copy holds it at. A scope a commit moved keeps its keys staged for the next pass (which
+    reads only the keys heard since: here the one the commit named again); one a write took has its keys put back
+    pending, read again once the write commits."""
     lock = _Scopes()
     l3, log, backend, follower = _scoped_world(lock)
     l3.put(_rows("VA", 3) + _rows("IL", 3))
@@ -1641,8 +1643,13 @@ async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_
     assert stamp.epoch("state:IL") == il_epoch
     assert stamp.epoch("state:VA") == copy_va_epoch
     assert "state:VA" in stamp.held
-    assert follower.status().pending == {_TABLE: 1}
-    assert backend.staged_stages() == []
+    if how == "takes":
+        assert follower.status().pending == {_TABLE: 1}
+        assert backend.staged_stages() == []
+    else:
+        # kept staged beside the copy, nothing pending: the next pass tops the stage up (replay run 20, 2026-11-28)
+        assert follower.status().pending == {}
+        assert backend.staged_stages() == [f"{STAGE_PREFIX}{_TABLE}__keys", f"{STAGE_PREFIX}{_TABLE}__rows"]
     lock.on_read = None
     if how == "takes":
         lock.commit("state:VA")
@@ -1652,6 +1659,112 @@ async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_
     assert _copy(backend) == l3.held()
     assert l3.rows_read == 1  # the key left out, alone
     assert follower.stamp.epochs == lock.epochs
+
+
+@pytest.mark.parametrize("bound", [None, 25])
+async def test_a_scope_one_lane_moves_under_every_pass_keeps_its_stage_and_each_pass_stages_only_the_keys_since(
+    bound: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a scope left out of a change is unstaged and staged again by every pass: replay run 20 (2026-11-28) had
+    the LSF lane write back to back, each load committing mid pass, and the keys left out grew pass after pass (97k and
+    76k keys of two tables) with passes of 50-70 s, so AP's commits reached the copy 67-86 s late. Lane B loads new keys
+    of VA back to back, each load committing while a pass stages; lane A commits IL once. IL reaches the copy within
+    two passes, each pass stages only the keys heard since (flat, not growing with the passes), VA reaches lane B's
+    epoch within two passes of a commit that lands between passes, and every label holds each scope's rows exactly as
+    L3 held them at the epoch it names (no epoch skipped, none labelled past its rows).
+
+    Past ``KEPT_STAGE_ROWS`` (``bound``) a stage's left-out keys go back pending and are staged again by key, as before:
+    slower, never a whole read, every label still exact."""
+    if bound is not None:
+        monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", bound)
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 10) + _rows("IL", 10))
+    log.commit([("VA", i) for i in range(10)] + [("IL", i) for i in range(10)])
+    await follower.warm()
+    assert await follower.catch_up()
+    whole_before = {why: _whole_reads_counted(_TABLE, why) for why in WHOLE_READ_WHYS}
+    # each scope's rows as L3 held them at each epoch it committed
+    at: dict[tuple[str, int], list[tuple[Any, ...]]] = {
+        (scope, lock.epochs[scope]): _l3_of(l3, scope.removeprefix("state:")) for scope in lock.epochs
+    }
+    load_keys = 20
+    loads = {"n": 0}
+
+    def lane_b_loads() -> None:
+        # lane B's next load: new keys of VA, committed at once
+        loads["n"] += 1
+        first = 100 * loads["n"]
+        l3.put([("VA", first + i, loads["n"]) for i in range(load_keys)])
+        log.commit([("VA", first + i) for i in range(load_keys)])
+        lock.commit("state:VA")
+        at[("state:VA", lock.epochs["state:VA"])] = _l3_of(l3, "VA")
+
+    staged_now = {"rows": 0}
+    moving = {"on": True, "fired": False}
+    stage_rows = backend.stage_rows
+
+    def staging(stage: str, table: str, rows: Any, key: Sequence[str]) -> int:
+        staged_now["rows"] += rows.num_rows
+        if moving["on"] and not moving["fired"]:
+            # mid pass, between its two reads of the record: lane B's load commits
+            moving["fired"] = True
+            lane_b_loads()
+        return int(stage_rows(stage, table, rows, key))
+
+    backend.stage_rows = staging
+    labels: list[Any] = []
+    follower.on_change(labels.append)
+
+    def epoch_of(stamp: Any, scope: str) -> int:
+        return int(stamp.epoch(scope) if isinstance(stamp, PartialStamp) else stamp.epochs[scope])
+
+    def exact() -> None:
+        for scope in lock.epochs:
+            epoch = epoch_of(follower.stamp, scope)
+            assert _of(backend, scope.removeprefix("state:")) == at[(scope, epoch)], f"{scope} at {epoch}"
+
+    lane_b_loads()
+    # lane A's one commit
+    l3.put([("IL", 3, 70)])
+    log.commit([("IL", 3)])
+    lock.commit("state:IL")
+    at[("state:IL", lock.epochs["state:IL"])] = _l3_of(l3, "IL")
+    il_epoch = lock.epochs["state:IL"]
+    per_pass: list[int] = []
+    il_reached: int | None = None
+    for number in range(1, 7):
+        staged_now["rows"], moving["fired"] = 0, False
+        await follower.catch_up()
+        per_pass.append(staged_now["rows"])
+        exact()
+        if il_reached is None and epoch_of(follower.stamp, "state:IL") == il_epoch:
+            il_reached = number
+    assert il_reached is not None and il_reached <= 2, f"IL reached the copy at pass {il_reached}"
+    # the first pass stages lane B's first load and lane A's key; every later one only the load committed during the
+    # pass before it: flat, never the keys left out before staged again
+    if bound is None:
+        assert per_pass == [load_keys + 1] + [load_keys] * (len(per_pass) - 1), f"rows staged per pass: {per_pass}"
+    else:
+        # pass 1 keeps 20 keys (21 carried); pass 2's 41 is past 25: they go back, and each pass after stages them all
+        assert per_pass == [21, 20, 60, 80, 100, 120], f"rows staged per pass: {per_pass}"
+    # lane B's last load commits between passes: VA reaches its epoch within two passes
+    moving["on"] = False
+    lane_b_loads()
+    va_reached: int | None = None
+    for number in range(1, 3):
+        await follower.catch_up()
+        exact()
+        if epoch_of(follower.stamp, "state:VA") == lock.epochs["state:VA"]:
+            va_reached = number
+            break
+    assert va_reached is not None, "VA never reached lane B's epoch"
+    assert _copy(backend) == l3.held()
+    # every epoch heard: each scope's epoch never goes back, label to label
+    for scope in lock.epochs:
+        seen = [epoch_of(label, scope) for label in labels]
+        assert seen == sorted(seen), f"{scope}: {seen}"
+    assert {why: _whole_reads_counted(_TABLE, why) for why in WHOLE_READ_WHYS} == whole_before
 
 
 async def test_unstaging_keys_takes_their_rows_and_keys_out_of_each_stage_and_keeps_the_rest() -> None:
@@ -1673,6 +1786,27 @@ async def test_unstaging_keys_takes_their_rows_and_keys_out_of_each_stage_and_ke
     assert backend.unstage_keys([keys_stage, rows_stage, f"{STAGE_PREFIX}absent"], _TABLE, _KEY, leaving) == 1
     backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, keys=keys_stage, rows=rows_stage)])
     assert _copy(backend) == [("IL", 3, 7), ("VA", 1, 5)]
+
+
+async def test_a_duckdb_stage_copied_aside_holds_the_same_rows_and_a_stage_not_held_copies_to_none() -> None:
+    """Flips if the in-process copy's ``copy_stage`` loses or adds a row, shares its rows with the stage it copied (a
+    key taken out of one would leave the other), or leaves a stage behind for a source not held."""
+    backend = _backend()
+    backend.initialize(_metadata())
+    rows_stage, aside = f"{STAGE_PREFIX}t__rows", f"{STAGE_PREFIX}t__rows__kept"
+    staged = pa.table(
+        {"state": ["VA", "IL"], "geo_id": pa.array([1, 3], pa.int64()), "votes": pa.array([5, 7], pa.int64())}
+    )
+    backend.stage_rows(rows_stage, _TABLE, staged, _KEY)
+    backend.copy_stage(rows_stage, aside)
+    backend.unstage_keys([rows_stage], _TABLE, _KEY, pa.table({"state": ["VA"], "geo_id": ["1"]}))
+    backend.unstage_keys([aside], _TABLE, _KEY, pa.table({"state": ["IL"], "geo_id": ["3"]}))
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows_stage)])
+    assert _copy(backend) == [("IL", 3, 7)]
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=aside)])
+    assert _copy(backend) == [("IL", 3, 7), ("VA", 1, 5)]
+    backend.copy_stage(f"{STAGE_PREFIX}absent", aside)
+    assert backend.staged_stages() == []
 
 
 async def test_an_apply_that_fails_keeps_its_stages_and_the_next_pass_reads_nothing(world: Any) -> None:
