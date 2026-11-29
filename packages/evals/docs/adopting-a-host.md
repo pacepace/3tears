@@ -1739,6 +1739,90 @@ tiered on that subject's results alone. When the subject alone is past the budge
 run and logs it at ERROR (`eval.regression watch checked nothing on run=...`), saying nothing narrower exists
 (#996). Called directly, `watch.check` raises the refusal.
 
+### Running a schedule unattended
+
+A schedule is one launch over a pinned case-set version that your trigger re-runs with nobody watching. Its launches
+run in `monitoring` mode. The engine decides when a schedule is due, launches it through `run_launch` with every
+cap a launch has, holds a cap per day, stops a stuck schedule, and hands you every outcome other than `completed`.
+You own three things: when the trigger runs, the monitoring figures in your `LaunchSettings`, and the sinks.
+
+Declare the schedule once with `schedule_create`. Build one `ScheduleTicker` per environment at boot, once your host
+can launch, and call `tick` from your own loop. Call it once with `deploy=` when a new build is serving (each
+`deploy` schedule fires once per distinct build), and about once a minute after that:
+
+```python
+from threetears.evals.ops import ScheduleOutcome, ScheduleTicker, schedule_create
+from threetears.evals.schema import ScheduleCadence, ScheduleDeclaration, ScheduledLaunch, ScheduleWatch
+
+
+async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
+    await channel.send(f"{outcome.schedule_name} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
+
+
+await schedule_create(
+    ops_host,
+    ScheduleDeclaration(
+        name="persona-nightly",
+        launch=ScheduledLaunch(
+            template_id=template_id, subject_id=subject_id, models=[incumbent_model],
+            case_set_name="persona-monitor", case_set_version=1,   # frozen, 10 cases or fewer
+            max_cost_usd=1.0, max_metered_calls=50,                # both caps stated, never inherited
+        ),
+        cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/London"),
+        environment="prod",
+        suspend_after=3,
+        watch=ScheduleWatch(measures=["cost_usd", "composite"], min_absolute_change=0.05),
+    ),
+    scope_id,
+    created_by=operator,
+)
+
+ticker = ScheduleTicker(
+    host=ops_host, environment="prod", scope_ids=[scope_id], outcomes=post_outcome, regressions=page_the_owner
+)
+
+
+async def trigger() -> None:  # started once your eval host has booted
+    await ticker.tick(deploy=build_stamp)  # a new build is serving
+    while True:
+        await asyncio.sleep(60)
+        await ticker.tick()
+```
+
+**The figures are yours.** `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` are required
+before anything launches unattended: a tick under a host that sets neither refuses every slot and says which setting
+is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. Name each
+setting in `setting_names`, so a refusal names the setting an operator changes. The day cap is held over every scope
+the ticker names: the UTC day's recorded spend of scheduled runs, plus every unfinished one at its full cap, plus the
+new launch's runs at theirs.
+
+**Ticking is safe from anywhere.** A slot (a local day, or a deploy) is decided by one record written create-only, so
+two processes ticking at once launch it once. A restart launches nothing twice and skips nothing silently.
+Each slot ends as one of these:
+
+- A day that passed with no tick is recorded `missed`, and no later slot catches it up.
+- A slot that falls due while the previous launch is still running launches nothing and is recorded `skipped`.
+- A slot over a monitoring figure or over the day's cap is `refused` before anything is spent.
+
+After `suspend_after` outcomes in a row other than `completed` (refusals included, skips and misses not), the
+schedule suspends itself. It launches nothing until `schedule_resume`, and your sink hears the suspension once. A
+completed run is checked by a `RegressionWatch` built from the schedule's `watch`, so its alerts reach your
+`regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
+completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
+
+**By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
+counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
+(`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch
+stating `monitoring` is refused. `spend_by_mode` totals a scope's recorded spend by mode:
+
+```python
+from threetears.evals.ops import schedule_resume, schedule_run_now, spend_by_mode
+
+await schedule_resume(ops_host, "persona-nightly", scope_id)  # after a suspension, once the cause is fixed
+started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an apparatus launch: a JobsStarted
+week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...
+```
+
 ### Generating cases at launch
 
 A launch with `n_variations` > 0 asks for that many new cases from the template's variation axes,

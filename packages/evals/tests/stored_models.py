@@ -64,6 +64,15 @@ from threetears.evals.schema.blind_read import (
     BlindVerdict,
     BlindVerdictTable,
 )
+from threetears.evals.schema.schedule import (
+    EvalSchedule,
+    EvalScheduleFire,
+    ScheduleCadence,
+    ScheduleDeclaration,
+    ScheduleWatch,
+    ScheduledLaunch,
+    schedule_doc_id,
+)
 from threetears.evals.schema.claim_read import (
     ClaimAnswer,
     ClaimDraw,
@@ -215,6 +224,47 @@ _CONTROL_LEVERS = {CANDIDATE_MODEL_LEVER: SweepableValue.of("glm", display="GLM"
 #: stored model added without a row here fails :func:`test_every_stored_model_has_a_sample` rather
 #: than slipping past both refusals and the core's frozen fixtures.
 _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
+    "EvalSchedule": lambda: EvalSchedule(
+        id=schedule_doc_id("nightly"),
+        scope_id="uni-1",
+        version=2,
+        declaration=ScheduleDeclaration(
+            name="nightly",
+            launch=ScheduledLaunch(
+                template_id="t-1",
+                subject_id="s-1",
+                models=["m"],
+                case_set_name="monitor",
+                case_set_version=1,
+                max_cost_usd=1.0,
+                max_metered_calls=10,
+            ),
+            cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/Lisbon"),
+            environment="prod",
+            watch=ScheduleWatch(measures=["cost_usd"], min_absolute_change=0.01),
+        ),
+        active_since="2026-07-20T00:00:00+00:00",
+        created_by="ops",
+        created_at="2026-07-20T00:00:00+00:00",
+        updated_at="2026-07-21T00:00:00+00:00",
+    ),
+    "EvalScheduleFire": lambda: EvalScheduleFire(
+        id="schedule:nightly:daily:2026-07-20",
+        scope_id="uni-1",
+        schedule_id=schedule_doc_id("nightly"),
+        schedule_version=1,
+        slot="daily:2026-07-20",
+        due_at="2026-07-20T05:00:00+00:00",
+        decided_at="2026-07-20T05:00:01+00:00",
+        day="2026-07-20",
+        state="settled",
+        outcome="completed",
+        launch_id="launch-1",
+        run_ids=["run-1"],
+        reserved_usd=1.0,
+        settled_at="2026-07-20T06:00:00+00:00",
+        reported=True,
+    ),
     "CalibrationRating": lambda: make_calibration_rating(
         output_fingerprint=_LABEL_KEY.output_fingerprint,
         criterion_fingerprint=_LABEL_KEY.criterion_fingerprint,

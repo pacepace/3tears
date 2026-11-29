@@ -665,6 +665,18 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.schema.IntervalScale",
         "threetears.evals.schema.JudgedArtifact",
         "threetears.evals.schema.WorldSeed",
+        # Scheduled runs: the declaration a host stores, the ticker its trigger calls, what its sink is handed, and the
+        # operations an operator reaches a schedule by (docs/adopting-a-host.md, "Running a schedule unattended").
+        "threetears.evals.ops.ScheduleOutcome",
+        "threetears.evals.ops.ScheduleTicker",
+        "threetears.evals.ops.schedule_create",
+        "threetears.evals.ops.schedule_resume",
+        "threetears.evals.ops.schedule_run_now",
+        "threetears.evals.ops.spend_by_mode",
+        "threetears.evals.schema.ScheduleCadence",
+        "threetears.evals.schema.ScheduleDeclaration",
+        "threetears.evals.schema.ScheduleWatch",
+        "threetears.evals.schema.ScheduledLaunch",
         # Launching: the launch host, a kind's launch entry and wiring, and the calls that start and run a run.
         "threetears.evals.run.LaunchHost",
         "threetears.evals.run.LaunchSettings",

@@ -3182,6 +3182,40 @@ EvalRunStatus = Literal["pending", "running", "completed", "failed", "cancelled"
 #: launched under, which runs that one arm alone either way.
 ArmSchedule = Literal["interleaved", "sequential", "concurrent"]
 
+#: What a launch spends for, stated on the launch and recorded on every run it starts (``EvalRun.spend_mode``):
+#:
+#: - ``apparatus`` — testing the measurement itself (a template, a judge, a rig), held to the host's apparatus figures:
+#:   what a launch that states nothing is.
+#: - ``decision`` — a powered comparison whose result a decision rests on, launched with the owner's go.
+#: - ``monitoring`` — a fixed suite re-run under a fixed apparatus by a schedule
+#:   (:class:`~threetears.evals.schema.EvalSchedule`), held to the host's monitoring figures and its day cap. Only a
+#:   schedule's tick launches in this mode: a hand launch stating it is refused.
+SpendMode = Literal["apparatus", "decision", "monitoring"]
+
+#: Every spend mode, in the order a spend read totals them.
+SPEND_MODES: tuple[SpendMode, ...] = get_args(SpendMode)
+
+
+class ScheduleStamp(EvalBaseModel, CoreShapeModel):
+    """Which schedule, at which version, launched a run: recorded on the run and on its launch.
+
+    A schedule's tick stamps it on the monitoring launch it makes, and a hand "run it now" of the schedule stamps it on
+    its apparatus launch too, so a run says what declared it whichever mode it ran in (``EvalRun.spend_mode`` tells
+    the two apart). Never part of a run's identity or its context key.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    schedule_id: str = Field(min_length=1, description="The schedule's id (`EvalSchedule.id`).")
+    version: int = Field(ge=1, description="The schedule's version when it launched the run; an edit mints the next.")
+    fire_id: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The tick's fire that launched it (`EvalScheduleFire.id`); None for a hand launch of the schedule.",
+    )
+
+
 #: Statuses a run can still leave under its own power — it is either queued or
 #: executing, and something in-process is expected to write its terminal status.
 #: Derived by subtraction in :data:`TERMINAL_RUN_STATUSES` so a new status added
@@ -4711,6 +4745,23 @@ class EvalRun(CoreDocumentModel):
             "The named, versioned case set this run was launched against, or None for a run launched over its "
             "template's cases directly. A label on test_case_ids, which the "
             "run froze from it: the case-set identity is still those ids. History labels an epoch by it."
+        ),
+    )
+    spend_mode: SpendMode | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What the launch that started this run spent for (`SpendMode`): `apparatus`, `decision` or `monitoring`, "
+            "written by the engine from what the launch stated (a launch that states nothing is `apparatus`). None: "
+            "NOT STATED, a run stored before the field existed or assembled without a launch, never read as a mode."
+        ),
+    )
+    schedule: ScheduleStamp | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The schedule, and its version, that launched this run: by its tick (`spend_mode` `monitoring`) or by a "
+            "hand run of it (`apparatus`). None for a run no schedule launched."
         ),
     )
     cell_timeout_s: float | None = Field(

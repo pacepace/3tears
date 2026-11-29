@@ -84,21 +84,24 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 24
+PINNED_CORE_SCHEMA_MINOR = 25
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    "eval_action_job": "22cd95293beb213ecfbc1e4b570ba0e81a736ce7418dcf4eb6a734aa43e76b58",
-    "eval_analysis_attempt": "5f6d916522ee14772b6442685ddb426a46027b7dcf8eae9204bef05ded635efc",
-    "eval_generation_slot": "c1be2f90e32a338d93fff8fc4a25639a504ad7d232229ec431b6d970c18ab2a4",
-    "eval_judge_temperature_check": "4d8e401d407bc1c345e8db2ec255ef407cc3be286ee0c3ecbc999137d615c442",
-    "eval_launch": "231668558a55ada65632949e463fc611988bf64ec5756ea8b21753835e160160",
-    "eval_out_of_run_spend": "c6145bc279f1868ea5316a09b214fa44da57af58d578993cfebc0c1d225759a8",
-    "eval_result": "2f7dd745c4466f2803aef537a1be14dd4440321af211553d986483edf9d8f744",
-    "eval_run": "fcd46b5389e78e0a32c44586ef49418e50720b9e8ccf0ffe27ef9e125e1697ff",
-    "eval_second_judge_pass": "f8d98681f6379a7e5cbd540af34e0881c872c6f31293384b53d6db45365a7293",
-    "eval_sweep": "1e3b43af8cec4e082d59441517e958a6d7cf06daa37a121165188ef6c2726119",
-    "eval_trace": "f73bb14c165448f34dab1be752fa4598a592deaad2ebf765b463558b9ec78bd9",
+    # Re-taken under core 15.25: every core type's ``schema_minor`` default moved, a run and a launch gained
+    # ``spend_mode`` and ``schedule`` (``ScheduleStamp``), and a schedule's slot (``eval_schedule_fire``) is a new type.
+    "eval_action_job": "5a6c803370511054de0d4af098f86342687efbb0e75fa1bb6bda553ee8f25426",
+    "eval_analysis_attempt": "c380f6704ed7fc7b1ea3c5e3967fe335b341bdd8c15028625138595d87c3ebad",
+    "eval_generation_slot": "9c62386565f3b361793f804786eb803f3fa5d8fdd18d2aebf308588588f48c5b",
+    "eval_judge_temperature_check": "d7add7c93791a4ef74423f2fb3079a124cc3b3b7620e7ad9e41381b662ebe921",
+    "eval_launch": "fdb1b843d0eda27fe390a835fe0cd3c09be4e06af2422336a98720c2ebeed805",
+    "eval_out_of_run_spend": "34966be9c8e6f3ff3bbd10ec543fb2313355e02af4cc0b9e5955d25482305fbb",
+    "eval_result": "d0195cae0bfa58de019f28d17ea00a064e939cf7586741788d1c9301c9c8bde4",
+    "eval_run": "fd9e03231f4cc44ba0b04e5e4f61f8bf58273b74f258bdc9021dbd1912d2f44b",
+    "eval_schedule_fire": "4834e00f53ae9c7e9e77a14aa9e355b2123ea0278d4d606e4c6e71f77ecaa84e",
+    "eval_second_judge_pass": "560eab3bf787e3e5f1d02bc34a9ba854f9680e7eb02210de247cf1ec0a7bed83",
+    "eval_sweep": "e0222698a24793466fc66ed2bbeefd4dcc1e4fe52dfb44c87feb253943179baa",
+    "eval_trace": "c2ab337d4db4667df007c109cfac1cb763fa1fba2da8d00565c4d9396d6a2691",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
@@ -156,6 +159,9 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
             "cancel_request_reason",
         }
     ),
+    "eval_schedule_fire": frozenset(
+        {"id", "doc_type", "schema_version", "scope_id", "schedule_id", "state", "day", "due_at"}
+    ),
 }
 
 #: The frozen corpus: one directory per core version, one stored document per core type.
@@ -176,6 +182,8 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v15/eval_out_of_run_spend.json": "824e42313cdc4e5cc75cf3b5cf03215b42dd69be441c6471023d90b4ac5f94ef",
     "v15/eval_result.json": "667b8ceb1b0971c5a1550bedc2b16c0be976ba96e66ed63bcd3f3dd81ddbff15",
     "v15/eval_run.json": "3d9e6cebeb61e9915790c39553b2f84b5c0377445a61d54e1da43f31b4c7064d",
+    # A schedule's slot as core 15.25 first stores one: a daily slot whose launch completed, handed on.
+    "v15/eval_schedule_fire.json": "6a2ced73429e4734fd4a16fbb4c9665895378eec8471e1217068e57df21c7965",
     "v15/eval_second_judge_pass.json": "9109dc2d7ba6af78d70e159d4905fc9cb6b1272309bdaa7e7969d74e1f769ca6",
     "v15/eval_sweep.json": "bdc1dbb6e5149fe179b54e87de9707f1d84017aef01610c3d2619290b35dea92",
     "v15/eval_trace.json": "3ae2ac356dbf61a3c651713e95cf04a795c8479a028fc52f3a82ed7d74cb5927",

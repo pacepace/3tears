@@ -218,6 +218,11 @@ the document, so extending one is a major. Each, and why:
 - The reading states a stored preference carries (``ReadingState``, ``SetAsideReason``, ``WithheldReason``,
   ``NotAvailableReason``, ``Coordinate``) — the one closed set every reader shares; a new member is made in one
   module, for every reader at once.
+- On a schedule: ``SpendMode`` — which budget a launch's spend counts against (a monitoring run is held to the day's
+  cap, an apparatus or decision run is not), so a mode an older build cannot name would be counted against neither;
+  ``FireState`` and ``FireOutcome`` — whether a slot of a schedule is decided, launched or settled, and how, which its
+  overlap, its suspension and the day's cap branch on; ``CadenceKind`` and ``EvalSchedule.spend_mode`` — when a
+  schedule is due, and what its launches spend for, which a tick acts on.
 - Every ``doc_type`` — a new type is a new model, never a new value.
 
 **A minor's ledger entry asserts its additivity in words**, and review holds it there, because a schema diff
@@ -549,7 +554,18 @@ CORE_SCHEMA_VERSION: int = 15
 #:   payload holds at most ``CLAIM_TRACE_BYTES`` (3 MiB), its documents at most ``CLAIM_DOCUMENT_BYTES`` (1 MiB). An
 #:   older build reads such a trace or result under its newer-minor tolerance, keeps the fields and writes them back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 24
+#: - **v15.25** — a run and a launch state what they spent for, and which schedule launched them; and a new core type,
+#:   a schedule's slot. ``EvalRun.spend_mode`` and ``EvalLaunch.spend_mode`` (``SpendMode``, a closed vocabulary:
+#:   ``apparatus``, ``decision``, ``monitoring``; default None: not stated, a document stored before the field existed)
+#:   are written by the engine on every launch, ``apparatus`` for a launch that states nothing; ``EvalRun.schedule``
+#:   and ``EvalLaunch.schedule`` (``ScheduleStamp``: ``schedule_id``, ``version``, ``fire_id``; default None) name the
+#:   schedule that launched them. Each is left out of the document when unset, so a document setting none is stored
+#:   byte for byte as before. In no identity, key or digest. ``eval_schedule_fire`` (``EvalScheduleFire``) records
+#:   what one tick decided for one slot of a schedule and how its launch ended. An older build reads a run or launch
+#:   at this minor under its newer-minor tolerance and keeps both fields; it never reads the new type (every read
+#:   selects by ``doc_type``), and its core reset and wipe do not reach it (a new doc type's two disclosed costs).
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 25
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -708,6 +724,9 @@ CORE_ADDRESSING_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
         "eval_second_judge_pass": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},
         "eval_judge_temperature_check": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},
         "eval_action_job": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},
+        # A schedule's slots are read by schedule, by state (the unfinished ones), by day (the day cap's) and in the
+        # order they fell due.
+        "eval_schedule_fire": _ADDRESSED_EVERYWHERE | {"schedule_id", "state", "day", "due_at"},
     }
 )
 
@@ -1066,7 +1085,17 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   reads the rating as what it is stored as, an agent's, which is never counted as a person's; its agent rating
 #:   written under the same person's name replaces the confirmed draft, where this build refuses that write.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 11
+#: - **v17.12** — a new durable type, the schedule: ``eval_schedule`` (``EvalSchedule``), one stored, versioned
+#:   declaration of the launch a host's trigger re-runs unattended (``ScheduleDeclaration``: ``name``, ``launch``
+#:   (``ScheduledLaunch``, over a pinned case-set version with both per-run caps stated), ``cadence``
+#:   (``ScheduleCadence``: ``daily`` at a local time in an IANA zone, or ``deploy``), ``environment``, ``suspend_after``
+#:   and ``watch`` (``ScheduleWatch``)), with its ``version``, ``spend_mode`` (``monitoring``), ``paused``,
+#:   ``suspended`` (``ScheduleSuspension``) and ``active_since``. Stored through ``EvalStorage.save_schedule``; no
+#:   other durable shape moves, so every document v17.11 stored is stored byte for byte as before. An older build never
+#:   reads the type (every read selects by ``doc_type``); its operator wipe of durable documents leaves these in place,
+#:   and its deletes never reach them (a new doc type's two disclosed costs).
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 12
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

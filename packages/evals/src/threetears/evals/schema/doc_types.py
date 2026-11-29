@@ -108,6 +108,8 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "case_set": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_test_case": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_campaign": DocTypeFacts(origin="input", lifecycle="durable"),
+        # A schedule: the launch a host's trigger re-runs, which a person declared and versions.
+        "eval_schedule": DocTypeFacts(origin="input", lifecycle="durable"),
         # What happened.
         "eval_run": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_result": DocTypeFacts(origin="record", lifecycle="kept"),
@@ -127,6 +129,8 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "eval_second_judge_pass": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_judge_temperature_check": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_action_job": DocTypeFacts(origin="record", lifecycle="kept"),
+        # What one tick decided for one slot of a schedule, and how its launch ended.
+        "eval_schedule_fire": DocTypeFacts(origin="record", lifecycle="kept"),
         # What an analyst said it lacked, or code noticed, while a report was written: nothing makes it again, so it
         # outlives every reset and drop_derived never sweeps it.
         "eval_analyst_gap": DocTypeFacts(origin="record", lifecycle="durable"),

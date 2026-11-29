@@ -90,6 +90,7 @@ from threetears.evals.schema.doc_types import DOC_TYPE_FACTS
 from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.schema.claim_read import ClaimRead
+from threetears.evals.schema.schedule import EvalSchedule, EvalScheduleFire
 from threetears.evals.schema.models import (
     EVAL_DOC_TYPES,
     NON_TERMINAL_RUN_STATUSES,
@@ -2265,6 +2266,104 @@ class EvalStorage:
         field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
         items = self._store.by_doc_type("claim_read", scope_id, order_by="created_at", descending=False, **field_eq)
         return self._hydrate_all(ClaimRead, items)
+
+    # =========================================================================
+    # EvalSchedule — a stored, versioned launch a host's trigger re-runs — and its slots' records
+    # =========================================================================
+
+    def save_schedule(self, schedule: EvalSchedule, *, if_match: str | None = None, create_only: bool = False) -> None:
+        """Persist a schedule in the scope it names.
+
+        :param schedule: The schedule.
+        :param if_match: The etag it was loaded with: the write lands only if nothing wrote since. None for none.
+        :param create_only: Land only if nothing is stored under its id: a schedule's name is declared once.
+        :raises ConflictError: It moved since it was loaded, or (``create_only``) one is already stored.
+        :raises StorageError: Any other write failure.
+        """
+        self._save(schedule.to_dict(), if_match=if_match, create_only=create_only)
+
+    def load_schedule_with_etag(self, schedule_id: str, scope_id: str) -> tuple[EvalSchedule | None, str | None]:
+        """Load a schedule plus the token a conditional write of it must present (:meth:`save_schedule`).
+
+        :param schedule_id: Its id.
+        :param scope_id: The scope it lives in.
+        :return: ``(schedule, etag)``, or ``(None, None)`` when no schedule resolves there.
+        """
+        data, etag = self._store.get_with_etag(schedule_id, scope_id)
+        data = self._of_type(EvalSchedule, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalSchedule, data), etag
+
+    def query_schedules(self, scope_id: str) -> list[EvalSchedule]:
+        """Every schedule in a scope, oldest first.
+
+        :param scope_id: The scope to read.
+        :return: The schedules.
+        """
+        items = self._store.by_doc_type("eval_schedule", scope_id, order_by="created_at", descending=False)
+        return self._hydrate_all(EvalSchedule, items)
+
+    def save_schedule_fire(
+        self, fire: EvalScheduleFire, *, if_match: str | None = None, create_only: bool = False
+    ) -> None:
+        """Persist a schedule slot's record: create-only when a tick decides the slot, conditionally after.
+
+        :param fire: The record.
+        :param if_match: The etag it was loaded with. None for none.
+        :param create_only: Land only if nothing is stored under its id: of several ticks deciding one slot, one lands.
+        :raises ConflictError: It moved since it was loaded, or (``create_only``) the slot is already decided.
+        :raises StorageError: Any other write failure.
+        """
+        self._save(fire.to_dict(), if_match=if_match, create_only=create_only)
+
+    def load_schedule_fire_with_etag(self, fire_id: str, scope_id: str) -> tuple[EvalScheduleFire | None, str | None]:
+        """Load a slot's record plus the token a conditional write of it must present.
+
+        :param fire_id: Its id.
+        :param scope_id: The scope it lives in.
+        :return: ``(record, etag)``, or ``(None, None)`` when no slot record resolves there.
+        """
+        data, etag = self._store.get_with_etag(fire_id, scope_id)
+        data = self._of_type(EvalScheduleFire, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalScheduleFire, data), etag
+
+    def query_schedule_fires(
+        self,
+        scope_id: str,
+        *,
+        schedule_id: str | None = None,
+        states: Sequence[str] | None = None,
+        day: str | None = None,
+        latest: int | None = None,
+    ) -> list[EvalScheduleFire]:
+        """A scope's slot records, newest due first, narrowed by schedule, state and the UTC day they were decided on.
+
+        :param scope_id: The scope to read.
+        :param schedule_id: Only this schedule's.
+        :param states: Only records in one of these states (``claimed``, ``launched``, ``settled``).
+        :param day: Only records decided on this UTC date (``YYYY-MM-DD``).
+        :param latest: At most this many, the latest due first.
+        :return: The records.
+        """
+        field_eq: dict[str, Any] = {}
+        if schedule_id is not None:
+            field_eq["schedule_id"] = schedule_id
+        if day is not None:
+            field_eq["day"] = day
+        field_in = {"state": list(states)} if states is not None else None
+        items = self._store.by_doc_type(
+            "eval_schedule_fire",
+            scope_id,
+            order_by="due_at",
+            descending=True,
+            limit=latest,
+            field_in=field_in,
+            **field_eq,
+        )
+        return self._hydrate_all(EvalScheduleFire, items)
 
     # =========================================================================
     # CalibrationRating
