@@ -84,6 +84,7 @@ import multiprocessing
 import multiprocessing.connection
 import os
 import pickle
+import queue
 import resource
 import threading
 import time
@@ -117,7 +118,7 @@ from threetears.core.eviction import (
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
-from threetears.observe import FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
+from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter
 
 
@@ -2674,7 +2675,7 @@ def _serve_pieces(answer: weakref.WeakMethod[Callable[[Mapping[str, Any]], dict[
 
 def _wake_server(address: str, authkey: bytes) -> None:
     """connect to a piece server and hang up, so its accept returns and it finds its store gone: a connect and the
-    server's handshake, blocking IO, run on a thread of its own (:func:`_stop_serving`).
+    server's handshake, blocking IO, run on the process's stopper thread (:class:`_Stopper`).
 
     :param address: the server's socket
     :ptype address: str
@@ -2688,16 +2689,75 @@ def _wake_server(address: str, authkey: bytes) -> None:
         multiprocessing.connection.Client(address, family="AF_UNIX", authkey=authkey).close()
 
 
-def _stop_serving(address: str, authkey: bytes, listener: Any, server: threading.Thread) -> None:
+def _wake_servers(wakes: queue.SimpleQueue[tuple[str, bytes]]) -> None:
+    """the stopper thread: wake each gone store's piece server as its finalizer asks, one after another, for ever (a
+    daemon, it goes with the process).
+
+    :param wakes: each server to wake, its socket and key
+    :ptype wakes: queue.SimpleQueue[tuple[str, bytes]]
+    :return: nothing
+    :rtype: None
+    """
+    while True:
+        address, authkey = wakes.get()
+        _wake_server(address, authkey)
+
+
+class _Stopper:
+    """one process's stopper: a daemon thread that wakes gone stores' piece servers, and the queue their finalizers
+    hand it each server on.
+
+    **Why a thread of its own, started ahead.** A store's finalizer runs on whichever thread frees the store, a
+    serving event loop's among them, so it may do nothing that blocks: no wake there (a connect and the server's
+    handshake held a loop 0.268 s, 2026-11-29), and no thread started there either, since ``Thread.start`` waits for
+    the new thread to run (0.15-0.72 s of a loop turn under load, reports' change-cost test, 2026-11-29). So the
+    stopper is started with a piece server (:func:`_stopper_wakes`), a moment that starts a thread already, and the
+    finalizer only puts on its queue: ``SimpleQueue.put`` never blocks and is safe from a finalizer or a collection.
+
+    :ivar pid: the process the thread runs in
+    :ivar wakes: the servers to wake
+    """
+
+    __slots__ = ("pid", "wakes")
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.wakes: queue.SimpleQueue[tuple[str, bytes]] = queue.SimpleQueue()
+        threading.Thread(target=_wake_servers, args=(self.wakes,), name="shared-arrow-pieces-stop", daemon=True).start()
+
+
+#: this process's stopper, built once a process: a forked child inherits its parent's, whose thread it does not have,
+#: so one started in another pid is no longer current and the child's first piece server starts its own
+_stopper: BuildOnce[None, _Stopper] = BuildOnce(is_current=lambda stopper: stopper.pid == os.getpid())
+
+
+def _stopper_wakes() -> queue.SimpleQueue[tuple[str, bytes]]:
+    """this process's stopper's queue, starting the stopper when the process has none (its first piece server, or
+    the first after a fork).
+
+    Checked by pid on use rather than reset by an ``os.register_at_fork`` hook: a fork (the pools' forkserver and
+    fork both) is seen by the next piece server however the child was made, and nothing runs in the child at fork
+    time.
+
+    :return: the queue a finalizer puts a server's socket and key on
+    :rtype: queue.SimpleQueue[tuple[str, bytes]]
+    """
+    return _stopper.get(None, _Stopper).wakes
+
+
+def _stop_serving(
+    wakes: queue.SimpleQueue[tuple[str, bytes]], address: str, authkey: bytes, listener: Any, server: threading.Thread
+) -> None:
     """wake a gone store's piece server so it stops (it finds the store gone).
 
-    A finalizer, run on whichever thread freed the store, so it does no IO of its own there: the wake (a connect and
-    the server's handshake, :func:`_wake_server`) runs on a thread it starts. **Why**: a collection on a serving
-    process's event loop ran the wake there and held the loop 0.268 s (2026-11-29); on any thread it waits for the
-    server's answer. On the server's own thread (its answer held the store last, or a collection there freed it) a
-    wake would wait for the server's own handshake for ever, so there the listener is closed instead, and the
-    server's next accept stops it.
+    A finalizer, run on whichever thread freed the store, so it does nothing there that can block: it hands the wake
+    (a connect and the server's handshake, :func:`_wake_server`) to the process's stopper thread (:class:`_Stopper`)
+    with a put that never blocks. On the server's own thread (its answer held the store last, or a collection there
+    freed it) the listener is closed instead, and the server's next accept stops it. At interpreter shutdown a put
+    whose reader is gone is harmless, and the daemon server goes with the process.
 
+    :param wakes: the stopper's queue, from the process that started the server
+    :ptype wakes: queue.SimpleQueue[tuple[str, bytes]]
     :param address: the server's socket
     :ptype address: str
     :param authkey: its key
@@ -2712,14 +2772,7 @@ def _stop_serving(address: str, authkey: bytes, listener: Any, server: threading
     if threading.current_thread() is server:
         listener.close()
         return
-    waking = threading.Thread(
-        target=_wake_server, args=(address, authkey), name="shared-arrow-pieces-stop", daemon=True
-    )
-    try:
-        waking.start()
-    except RuntimeError as exc:
-        # NOSILENT: an interpreter shutting down starts no thread, and its daemon server goes with the process
-        contain(exc, log=log, what="a gone store's piece server could not be woken; it stops with the process")
+    wakes.put((address, authkey))
 
 
 class _PieceServer:
@@ -2736,6 +2789,8 @@ class _PieceServer:
     """
 
     def __init__(self, store: SharedArrowStore, answer: Callable[[Mapping[str, Any]], dict[str, Any]]) -> None:
+        # the stopper starts here, with the server's own thread, never in the finalizer (:class:`_Stopper`)
+        wakes = _stopper_wakes()
         self.authkey = os.urandom(32)
         listener = multiprocessing.connection.Listener(family="AF_UNIX", authkey=self.authkey)
         self.address: str = listener.address
@@ -2743,7 +2798,7 @@ class _PieceServer:
             target=_serve_pieces, args=(weakref.WeakMethod(answer), listener), name="shared-arrow-pieces", daemon=True
         )
         self._thread.start()
-        stopping = weakref.finalize(store, _stop_serving, self.address, self.authkey, listener, self._thread)
+        stopping = weakref.finalize(store, _stop_serving, wakes, self.address, self.authkey, listener, self._thread)
         # at exit the daemon thread goes with the process; waking it there would only wait on it
         stopping.atexit = False
 
