@@ -911,6 +911,11 @@
       "signature": "IntervalScale(kind: Literal['interval'] = 'interval', value: float, unit: str | None = None)",
       "tier": "host-contract"
     },
+    "threetears.evals.schema.is_pass": {
+      "kind": "function",
+      "signature": "is_pass(call: RecordedCall) -> bool",
+      "tier": "stable"
+    },
     "threetears.evals.schema.JOB_FAULTS_MAX": {
       "kind": "constant (int)",
       "signature": "",

@@ -87,6 +87,7 @@ from threetears.evals.schema.call_ledger import (
     CallLedger,
     RecordedCall,
     RefusedCall,
+    is_pass,
 )
 from threetears.evals.schema.doc_types import DOC_TYPE_FACTS, DocLifecycle, DocOrigin, DocTypeFacts
 from threetears.evals.schema.completion import (
@@ -625,6 +626,7 @@ __all__ = [
     "ProviderFailureDescriber",
     "RecordedCall",
     "RefusedCall",
+    "is_pass",
     "RequestCeiling",
     "RoleUsage",
     "RubricAxis",
