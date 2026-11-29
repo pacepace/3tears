@@ -53,6 +53,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
+from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.kernel.errors import (
     AdmissionRefusedError,
     ConflictError,
@@ -230,13 +231,15 @@ def _figure_refusals(settings: LaunchSettings, schedule: ScheduleDeclaration, ca
     launch = schedule.launch
     arms = max(1, len(launch.models))
     refusals: list[str] = []
+    # A refusal's figures are no page's: the off-page forms spell them, money in the package's one form.
+    forms = PageForms.off_page()
     cost_name = settings.name_of("monitoring_max_cost_usd")
     if settings.monitoring_max_cost_usd is None:
         refusals.append(f"the host declares no monitoring cost figure ({cost_name}), so nothing launches unattended")
     elif launch.max_cost_usd > settings.monitoring_max_cost_usd:
         refusals.append(
-            f"its runs' cost cap ${launch.max_cost_usd:g} is above the monitoring figure "
-            f"${settings.monitoring_max_cost_usd:g} ({cost_name})"
+            f"its runs' cost cap {forms.money_total(launch.max_cost_usd).text} is above the monitoring figure "
+            f"{forms.money_total(settings.monitoring_max_cost_usd).text} ({cost_name})"
         )
     if settings.monitoring_day_cap_usd is None:
         refusals.append(
@@ -760,9 +763,12 @@ class ScheduleTicker:
         assert cap is not None, "a figure refusal names a missing day cap"
         held, now_day = await _off(self.host, self._day_spend)
         if held > cap + 1e-12:
+            # The held spend at a ledger's four decimals, so a total just past the cap never reads as the cap itself.
+            forms = PageForms.off_page()
             return (
-                f"the day's monitoring spend would reach ${held:.4f} with this launch's runs at their full caps, past "
-                f"the day cap of ${cap:g} ({settings.name_of('monitoring_day_cap_usd')}) for {now_day} (UTC): the day's "
+                f"the day's monitoring spend would reach {forms.money_ledger(held).text} with this launch's runs at "
+                f"their full caps, past the day cap of {forms.money_total(cap).text} "
+                f"({settings.name_of('monitoring_day_cap_usd')}) for {now_day} (UTC): the day's "
                 "recorded spend, every unfinished scheduled run at its full cap, and this launch"
             )
         return None
