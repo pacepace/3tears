@@ -6,6 +6,29 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: every path that asks L3 or binds values where a faster form could have served is a slow path (2026-11-28)
+
+**Added:** seven more sites on ``threetears.observe.slow_path`` (``threetears_slow_path_total{site}`` and
+``threetears_slow_path_rows_total{site}``, the counters a replay fails on), each with a WARNING naming why:
+
+- ``base.no_generation_l3_read``: a miss read from L3 because the table's write generation could not be read (L2 down,
+  or a change log the pod may not read), so no recorded absence may answer it; once a read.
+- ``base.non_finite_numeric_l3_read``: a row holding a ``NaN`` or infinite ``NUMERIC``, which an exact L1 cannot hold,
+  served from L3 with no L1 copy; once a read (and once a write of such a row).
+- ``schema_backed.partitions_dropped``: a key-prefix change of a table with no delta file, its prefixes dropped here
+  for every replica's copy to read back from L3; units are the prefixes.
+- ``schema_backed.table_dropped``: a whole-table change dropping the table here (a reset, a local drop), beside
+  ``collection_whole_table_drops_total``; once a drop.
+- ``copy_follower.partition_l3_read``: a copy reading such a key-prefix change back from L3; once a table a pass, with
+  the rows L3 answered.
+- ``copy_follower.delta_file_fallback``: keys of a table that opts in to delta files read from L3 by key, beside
+  ``copy_follower_delta_file_fallback_keys_total``; with the keys.
+- ``duckdb.values_bound``: a DuckDB bulk write's values bound through ``unnest(?)`` or value by value because they do
+  not type as one Arrow table (or pyarrow is missing); with the rows.
+
+Counting only: no read, write or fallback changed. Why: each does a fast path's job a slower way and still answers
+correctly, so nothing above it could tell; the replay's gate now sees them.
+
 ### core: an L3 rail request's caller-side time, in parts (2026-11-28)
 
 **Added:** ``threetears.core.backends.request_timing``: ``timing_requests()`` opens a ``RequestTimings`` that every L3

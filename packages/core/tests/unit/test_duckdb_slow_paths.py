@@ -87,3 +87,21 @@ def test_keys_arrow_types_are_joined_uncounted_and_others_unnested_counted() -> 
     # an integer past 64 bits: Arrow cannot type the list at all
     assert _joined([[2**70, 1]]) == 2
     assert _counts(*sites) == [untyped + 1, unnested + 2]
+
+
+def _rows_carried(site: str) -> int:
+    """the rows ``site``'s slow path carried in this process (``threetears_slow_path_rows_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_rows_total", {"site": site}) or 0)
+
+
+def test_rows_that_type_as_one_arrow_table_are_inserted_uncounted_and_mixed_kinds_bound_counted(
+    backend: DuckDBBackend,
+) -> None:
+    """Flips if a bulk write whose values are not one Arrow table (an integer column given 1 and "2") is bound
+    through ``unnest(?)`` value by value without counting it (``duckdb.values_bound``), or one that is gets counted."""
+    site = "duckdb.values_bound"
+    times, rows = _slow(site), _rows_carried(site)
+    backend.upsert_many("t", [{"k": "a", "n": 1}, {"k": "b", "n": 2}], "k")
+    assert (_slow(site), _rows_carried(site)) == (times, rows)
+    backend.upsert_many("t", [{"k": "a", "n": 1}, {"k": "b", "n": "2"}], "k")
+    assert (_slow(site), _rows_carried(site)) == (times + 1, rows + 2)

@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
@@ -211,6 +212,26 @@ async def test_the_table_is_settled_by_its_prefixes_once_the_transaction_ends() 
     [change] = source.changes
     assert change.whole_table and change.rows == []
     assert change.prefixes == [{"state": "PA", "run_id": "1"}, {"state": "OH"}]
+
+
+def _slow(site: str) -> tuple[float, float]:
+    """the times ``site`` took its slow path and the units it carried (``threetears_slow_path_total``/``_rows_total``)."""
+    labels = {"site": site}
+    return (
+        REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0.0,
+        REGISTRY.get_sample_value("threetears_slow_path_rows_total", labels) or 0.0,
+    )
+
+
+async def test_prefixes_settled_on_a_table_with_no_delta_file_are_a_slow_path_with_their_count() -> None:
+    """Flips if the prefixes a table with no delta file drops (which every replica's copy then reads back from L3) are
+    not counted on ``schema_backed.partitions_dropped``, once a settle with the prefixes as its units."""
+    collection, _ = _runs(_Source())
+    times, prefixes = _slow("schema_backed.partitions_dropped")
+    conn = _Conn({("PA", 1): 4})
+    async with CallerTransaction(conn):
+        await collection.delete_prefixes([{"state": "PA", "run_id": 1}, {"state": "OH"}], conn=conn)
+    assert _slow("schema_backed.partitions_dropped") == (times + 1, prefixes + 2)
 
 
 async def test_a_rolled_back_delete_is_settled_all_the_same() -> None:
