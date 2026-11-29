@@ -1756,7 +1756,7 @@ from threetears.evals.schema import ScheduleCadence, ScheduleDeclaration, Schedu
 
 
 async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
-    await channel.send(f"{outcome.schedule_name} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
+    await channel.send(f"{outcome.schedule_name or outcome.scope_id} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
 
 
 await schedule_create(
@@ -1788,6 +1788,10 @@ async def trigger() -> None:  # started once your eval host has booted
         await asyncio.sleep(60)
         await ticker.tick()
 ```
+
+A tick raises nothing a store or a schedule does, so the loop needs no `try`. A scope whose schedules cannot be read is
+listed in the tick's `unread` and reaches your sink as `unread`, and the other scopes are still ticked. A schedule
+whose tick fails is logged at ERROR, and the others are still ticked.
 
 **The figures are yours.** `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` are required
 before anything launches unattended: a tick under a host that sets neither refuses every slot and says which setting

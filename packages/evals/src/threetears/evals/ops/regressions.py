@@ -188,9 +188,7 @@ class RegressionWatch:
             except HistoryError as e:
                 raise ValueError(f"a regression watch cannot track {measure!r}: {e}") from e
 
-    async def __call__(
-        self, run_id: str, scope_id: str, status: str, *, against: Sequence[str] | None = None
-    ) -> None:
+    async def __call__(self, run_id: str, scope_id: str, status: str, *, against: Sequence[str] | None = None) -> None:
         """Check a run that ended, and deliver each regression found, each on its own.
 
         :param run_id: The run.

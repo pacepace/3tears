@@ -314,7 +314,8 @@ async def test_runs_list_takes_a_spend_mode_filter_and_not_stated_lists_the_runs
     assert outcome.structured["spend_mode"] == "not_stated"
     assert outcome.structured["runs"], "the fixture's runs were stored before a launch recorded a mode"
     assert all(line["spend_mode"] is None for line in outcome.structured["runs"])
-    assert not (await _call(tools["evals"], {"action": "runs_list", "spend_mode_filter": "monitoring"})).structured["runs"]
+    monitoring = await _call(tools["evals"], {"action": "runs_list", "spend_mode_filter": "monitoring"})
+    assert monitoring.structured["runs"] == []
 
 
 async def test_a_missing_required_parameter_is_refused_naming_it(tools: dict[str, Any]) -> None:

@@ -7508,7 +7508,7 @@
     },
     "threetears.evals.ops.ScheduleOutcome": {
       "kind": "model",
-      "signature": "ScheduleOutcome(scope_id: str, schedule_id: str, schedule_name: str, schedule_version: int, slot: str | None = None, outcome: ScheduleOutcomeKind, reason: str, launch_id: str | None = None, run_ids: list[str] = list())",
+      "signature": "ScheduleOutcome(scope_id: str, schedule_id: str | None = None, schedule_name: str | None = None, schedule_version: int | None = None, slot: str | None = None, outcome: ScheduleOutcomeKind, reason: str, launch_id: str | None = None, run_ids: list[str] = list())",
       "tier": "host-contract"
     },
     "threetears.evals.ops.ScheduleOutcomeKind": {

@@ -151,6 +151,7 @@ ScheduleOutcomeKind = Literal[
     "suspended",
     "boundary",
     "records_reset",
+    "unread",
 ]
 
 
@@ -158,9 +159,14 @@ class ScheduleOutcome(EvalBaseModel):
     """One outcome of a schedule a host hears about: which schedule and slot, what happened, and why."""
 
     scope_id: str = Field(description="The scope the schedule lives in.")
-    schedule_id: str = Field(description="The schedule's id.")
-    schedule_name: str = Field(description="The schedule's name.")
-    schedule_version: int = Field(description="The version the slot was decided at, or the schedule's current one.")
+    schedule_id: str | None = Field(
+        default=None, description="The schedule's id; None for an `unread` scope, whose schedules could not be read."
+    )
+    schedule_name: str | None = Field(default=None, description="The schedule's name; None for an `unread` scope.")
+    schedule_version: int | None = Field(
+        default=None,
+        description="The version the slot was decided at, or the schedule's current one; None for an `unread` scope.",
+    )
     slot: str | None = Field(
         default=None,
         description="The slot (`daily:<date>`, `deploy:<id>`); None for a suspension and a records reset.",
@@ -188,6 +194,11 @@ class ScheduleTick(EvalBaseModel):
     decided: list[EvalScheduleFire] = Field(default_factory=list, description="Slots decided by this tick.")
     settled: list[EvalScheduleFire] = Field(default_factory=list, description="Slots this tick settled.")
     suspended: list[str] = Field(default_factory=list, description="Schedules this tick suspended, by id.")
+    unread: list[str] = Field(
+        default_factory=list,
+        description="Scopes whose schedules this tick could not read, by id: none of their schedules was ticked, and "
+        "each was handed to the outcome sink as `unread`. The other scopes were ticked.",
+    )
 
 
 class SpendByMode(EvalBaseModel):
@@ -612,14 +623,37 @@ class ScheduleTicker:
 
         :param deploy: The build now serving, when the host calls this because a new one is: each ``deploy`` schedule
             is due once for each distinct value. ``None`` ticks only ``daily`` schedules (and settles every schedule).
-        :return: What the tick did.
+        :return: What the tick did. A scope whose schedules could not be read is in its ``unread``, and handed to
+            the outcome sink, and the other scopes are still ticked; a schedule whose tick failed is logged, and the
+            others are still ticked. Neither reaches the caller, so a host's trigger loop never stops on one.
+        :raises ValueError: ``deploy`` is blank.
         """
         if deploy is not None and not deploy.strip():
             raise ValueError("a deploy is named by a non-blank build identity")
         report = ScheduleTick()
         async with self._serial:
             for scope_id in self.scope_ids:
-                schedules = await _off(self.host, self.host.eval_host.storage.query_schedules, scope_id)
+                try:
+                    schedules = await _off(self.host, self.host.eval_host.storage.query_schedules, scope_id)
+                except Exception as unread:  # prawduct:ok-broad-except — one scope failing must not stop the rest
+                    contain(
+                        unread,
+                        log=log,
+                        what=f"eval.schedule tick could not read the schedules of scope_id={scope_id}; the other "
+                        "scopes are still ticked, and this one again at the next tick",
+                        level="error",
+                    )
+                    report.unread.append(scope_id)
+                    await self._deliver(
+                        ScheduleOutcome(
+                            scope_id=scope_id,
+                            outcome="unread",
+                            reason=f"the schedules of scope {scope_id} could not be read "
+                            f"({type(unread).__name__}: {unread}), so none of them was ticked; the next tick reads "
+                            "them again",
+                        )
+                    )
+                    continue
                 for schedule in schedules:
                     if schedule.declaration.environment != self.environment:
                         continue
@@ -995,7 +1029,9 @@ class ScheduleTicker:
         if current is None or current.state != "claimed":
             return
         try:
-            await _off(self.host, storage.save_schedule_fire, current.model_copy(update={"state": "launched"}), if_match=etag)
+            await _off(
+                self.host, storage.save_schedule_fire, current.model_copy(update={"state": "launched"}), if_match=etag
+            )
         except ConflictError:
             # The protocol, not a failure: another tick moved the slot first.
             log.debug("eval.schedule slot=%s of schedule=%s was moved by another tick", fire.id, schedule.id)

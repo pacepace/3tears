@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -503,6 +503,58 @@ async def test_a_slot_claimed_by_a_process_that_stopped_is_settled_lost() -> Non
     await _tick(_ticker(host, outcomes), clock, _START.replace(hour=7))
 
     assert outcomes.kinds() == [("lost", "daily:2026-11-29")]
+
+
+class _OneScopeUnread(InMemoryDocumentStore):
+    """Fails every read of one scope's schedules, as a store whose partition for it is down."""
+
+    def by_doc_type(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        order_by: str | None = None,
+        descending: bool = True,
+        limit: int | None = None,
+        after: tuple[Any, str] | None = None,
+        exclude: Sequence[str] = (),
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> list[dict[str, Any]]:
+        if doc_type == "eval_schedule" and scope_id == "unreadable-scope":
+            raise StorageError("the partition holding this scope did not answer")
+        return super().by_doc_type(
+            doc_type,
+            scope_id,
+            order_by=order_by,
+            descending=descending,
+            limit=limit,
+            after=after,
+            exclude=exclude,
+            field_in=field_in,
+            **field_eq,
+        )
+
+
+async def test_a_scope_whose_schedules_cannot_be_read_is_reported_and_the_other_scopes_still_tick() -> None:
+    clock = _Clock(_START)
+    host = _host(clock, store=_OneScopeUnread())
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+    ticker = ScheduleTicker(
+        host=host, environment=_ENV, scope_ids=["unreadable-scope", TOYHOST_SCOPE], outcomes=outcomes
+    )
+    clock.at = _START.replace(hour=6, minute=30)
+
+    tick = await ticker.tick()
+    await _finish(host)
+
+    assert tick.unread == ["unreadable-scope"]
+    (unread,) = outcomes.outcomes
+    assert (unread.outcome, unread.scope_id, unread.schedule_id) == ("unread", "unreadable-scope", None)
+    assert "did not answer" in unread.reason
+    assert [fire.slot for fire in tick.decided] == ["daily:2026-11-29"], "the readable scope was still ticked"
+    assert len(_runs(host)) == 1
 
 
 class _LaunchedWriteFails(InMemoryDocumentStore):
