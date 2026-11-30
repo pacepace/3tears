@@ -35,7 +35,7 @@ from threetears.core.frozen_state import frozen
 from threetears.observe import get_logger
 
 from threetears.agent.acl.cache import ActorMembershipKey
-from threetears.agent.acl.evaluator import _group_grants, _parent_rows
+from threetears.agent.acl.evaluator import _parent_rows, read_group_grants
 from threetears.agent.acl.loader import HeldAssignmentsLoader, MembershipLoader, ParentGroupsLoader
 from threetears.agent.acl.types import MAX_GROUP_MEMBERSHIP_DEPTH, GroupMembership, MemberType
 
@@ -574,6 +574,6 @@ async def access_footprint(cache: AclCache, *, shape: AccessShape, agent_ids: Co
     if isinstance(cache.grant_loader, HeldAssignmentsLoader):
         # through the cache's group-grants layer, as the evaluator reads them: a group another answer or check
         # already read is not read again
-        held = await _group_grants(tuple(seen), cache) if seen else {}
+        held = await read_group_grants(tuple(seen), cache) if seen else {}
         roles = frozenset(role_id for entry in held.values() for role_id in entry.role_ids)
     return AccessFootprint(groups=groups, roles=roles, agents=frozenset(agent_ids))

@@ -1,4 +1,4 @@
-"""three-layer in-process cache for the rbac evaluator.
+"""four-layer in-process cache for the rbac evaluator.
 
 the evaluator is pure-functional: it never holds state across calls.
 this cache sits in front of the loaders the evaluator depends on so
@@ -248,17 +248,17 @@ class GroupTypeCustomerEntry:
 
 
 class AclCache:
-    """three-layer cache for the rbac evaluator, bundling loaders.
+    """four-layer cache for the rbac evaluator, bundling loaders.
 
     the cache carries the two loader handles the evaluator depends on
-    alongside its three in-process layers. production wiring (broker
+    alongside its four in-process layers. production wiring (broker
     + every agent pod) hands a single :class:`AclCache` instance to
     every authorization call site: the cache holds the entries, the
     loaders resolve misses, and the evaluator reads both through the
     public :attr:`membership_loader` + :attr:`grant_loader` attributes.
 
     layers are explicitly separated so invalidation can target one
-    layer without disturbing the others. all three layers share one
+    layer without disturbing the others. all four layers share one
     ``RLock`` so multi-step "lookup-or-insert" sequences run
     atomically without giving up the cache in the middle.
 

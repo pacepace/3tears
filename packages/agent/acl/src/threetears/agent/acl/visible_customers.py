@@ -23,15 +23,18 @@ from dataclasses import dataclass
 from typing import Any, Final
 from uuid import UUID
 
-from threetears.core.backends.protocol import L3_RAIL_ROW_CAP
 from threetears.core.backends.schema_sql import coerce_uuid
 from threetears.core.frozen_state import EMPTY, with_entry
 from threetears.core.keyed import AnyOf, Const, Fragment, Joined, Sort, keyset_rows, read_reached
 from threetears.core.sql_fragments import quote_identifier
+from threetears.observe import get_logger
 
+from threetears.agent.acl.rail_paging import GRANTS_OF_GROUP_ORDER, RAIL_PAGE
 from threetears.agent.acl.types import MAX_GROUP_MEMBERSHIP_DEPTH, decode_role_permissions, permissions_act_on
 
 __all__ = ["VISIBLE_LIST_PAGE", "VisibleCustomers", "visible_customers", "visible_rows"]
+
+log = get_logger(__name__)
 
 #: the rows one statement of a whole visible listing reads (:func:`visible_rows`)
 VISIBLE_LIST_PAGE: Final[int] = 500
@@ -205,11 +208,7 @@ _WALK_ID_COLUMNS: Final[tuple[str, ...]] = tuple(
 #: reaching more grants than the cap through nested groups (cobalt prod 2026-11-30: ``reports-bundle:14th`` nesting 51
 #: ``reports-state:*`` groups of 18 grants each) had their set refused, so every agent knowledge listing of theirs
 #: failed (3tears 0.95.0). A caller under it is read in the one statement still (one round trip, the speed test's bar)
-_WALK_PAGE: Final[int] = L3_RAIL_ROW_CAP - 2
-
-#: the order a reached group set's grants are paged in: idx_role_assignments_group_scope's (group_id, scope_type), the
-#: grant id the tiebreak, as RoleAssignmentCollection.load_for_groups pages them
-_GRANTS_ORDER: Final[tuple[Sort, ...]] = (Sort("group_id", "uuid"), Sort("scope_type"), Sort("assignment_id", "uuid"))
+_WALK_PAGE: Final[int] = RAIL_PAGE
 
 #: the columns a grant is read with a page at a time: the first join's (role_assignments), its group and its key
 _GRANT_COLUMNS: Final[tuple[str, ...]] = ("group_id", "assignment_id", *dict.fromkeys(_WALK_JOINS[0].columns.values()))
@@ -303,6 +302,10 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
         edges = grants = [_ids_as_uuids(row) for row in walked]
     else:
         # the answer was cut at the LIMIT: the same edges and grants, read a page at a time
+        log.info(
+            "visible customers: the caller's walk passed the L3 rail's cap; reading it a page at a time",
+            extra={"extra_data": {"user_id": f"{user_id}", "page": _WALK_PAGE}},
+        )
         edges, grants = await _walk_a_page_at_a_time(pool, user_id)
     wall = _CustomerWall(_as_uuid(user_id), edges)
     # a role is decoded and asked once a call: the walk answers it beside every grant that binds it (one role on six
@@ -400,7 +403,7 @@ async def _walk_a_page_at_a_time(pool: Any, user_id: UUID) -> tuple[list[Mapping
             "role_assignments",
             columns=_GRANT_COLUMNS,
             by={"group_id": AnyOf(groups, cast="uuid")},
-            order=_GRANTS_ORDER,
+            order=GRANTS_OF_GROUP_ORDER,
             page=_WALK_PAGE,
         )
     ]

@@ -137,6 +137,7 @@ __all__ = [
     "evaluate_file_access",
     "evaluate_many_with_trail",
     "evaluate_with_trail",
+    "read_group_grants",
 ]
 
 
@@ -761,7 +762,7 @@ async def _group_namespace_contributions(
     """what each (group, namespace) pair contributes: from the cache's pairs, else from each group's cached grants.
 
     a pair the per-namespace layer holds is served from it. the rest are computed from each group's WHOLE grants
-    (:func:`_group_grants`: the group-grants layer, and a read of only the groups it lacks), each pair walked by
+    (:func:`read_group_grants`: the group-grants layer, and a read of only the groups it lacks), each pair walked by
     :func:`_walk_assignments` exactly as a single evaluation walks it, so a check on a namespace no pair was cached
     for reads nothing when its groups' grants are held. with a grant loader that is not a
     :class:`HeldAssignmentsLoader` there is no whole-group read, and the missing pairs are read per namespace, for
@@ -792,7 +793,7 @@ async def _group_namespace_contributions(
     computed: dict[GroupNamespaceKey, GroupNamespaceEntry] = {}
     cached_at = datetime.now(UTC)
     if isinstance(loader, HeldAssignmentsLoader):
-        grants = await _group_grants(missing_groups, cache)
+        grants = await read_group_grants(missing_groups, cache)
         for key, namespace in missing.items():
             held = grants[key.group_id]
             assignments = tuple(a for a in held.assignments if a.covers(namespace))
@@ -867,7 +868,7 @@ def _contribution(
     )
 
 
-async def _group_grants(group_ids: tuple[UUID, ...], cache: AclCache) -> dict[UUID, GroupGrantsEntry]:
+async def read_group_grants(group_ids: tuple[UUID, ...], cache: AclCache) -> dict[UUID, GroupGrantsEntry]:
     """each group's whole grants, its roles and its row: from the group-grants layer, the rest read and cached.
 
     only the groups the layer lacks are read: their grants in one :class:`HeldAssignmentsLoader` read (paged under
@@ -885,7 +886,9 @@ async def _group_grants(group_ids: tuple[UUID, ...], cache: AclCache) -> dict[UU
     """
     loader = cache.grant_loader
     if not isinstance(loader, HeldAssignmentsLoader):
-        raise TypeError("_group_grants needs a HeldAssignmentsLoader: a grant loader that reads a group's whole grants")
+        raise TypeError(
+            "read_group_grants needs a HeldAssignmentsLoader: a grant loader that reads a group's whole grants"
+        )
     result = cache.get_group_grants(group_ids)
     unread = tuple(group_id for group_id in group_ids if group_id not in result)
     if not unread:

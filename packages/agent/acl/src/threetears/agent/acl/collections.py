@@ -64,9 +64,9 @@ from threetears.agent.acl.types import (
     ScopeType,
     decode_role_permissions,
 )
+from threetears.agent.acl.rail_paging import GRANTS_OF_GROUP_ORDER, RAIL_PAGE
 from threetears.agent.acl.types import Namespace as AclNamespace
 from threetears.core import keyed as k
-from threetears.core.backends.protocol import L3_RAIL_ROW_CAP
 from threetears.core.collections import DeleteCascade, DeleteRestrict
 from threetears.core.collections.delete_cascade import CascadedRows
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -144,24 +144,9 @@ _ENSURE_FIRST_WAIT: Final[float] = 0.005
 #: rows a listing's page keeps unless its caller asks for fewer
 LISTING_PAGE: Final[int] = 200
 
-#: rows each statement of a read that takes every row a prefix names keeps (:func:`keyset_rows`, ``page``): it asks one
-#: more, so each answer stays under the L3 rail's row cap, which the NATS proxy an agent pod or the registry reads
-#: through answers whole. WHY: a group set's grants read in one statement were cut at the cap and refused
-#: (``L3AnswerCutError``), so every tool call of a caller whose groups hold more than 1,000 grants was denied
-#: (3tears 0.95.0, cobalt prod 2026-11-30). A read of fewer rows is still one statement
-_RAIL_PAGE: Final[int] = L3_RAIL_ROW_CAP - 2
-
 #: rows a group delete's cascade read takes a statement, its members a page at a time: under the rail's cap (it was
 #: 1,000, so each statement asked 1,001 and the proxy cut it)
-_CASCADE_PAGE: Final[int] = _RAIL_PAGE
-
-#: the order a group set's grants are paged in: idx_role_assignments_group_scope's (group_id, scope_type), the grant
-#: id the tiebreak (row_scope, the key's partition column, places a row and never tells two apart)
-_GRANTS_OF_GROUP_ORDER: Final[tuple[Sort, ...]] = (
-    Sort("group_id", "uuid"),
-    Sort("scope_type"),
-    Sort("assignment_id", "uuid"),
-)
+_CASCADE_PAGE: Final[int] = RAIL_PAGE
 
 
 def _every_column(table: str) -> tuple[str, ...]:
@@ -784,7 +769,7 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
                     "group_id": AnyOf(list(group_ids), cast="uuid"),
                 },
                 order=(Sort("group_id", "uuid"), Sort("row_scope")),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             for row in rows:
                 data = self._coerce_row(dict(row))
@@ -924,7 +909,7 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
                 columns=("group_id", "member_type", "member_id", "customer_id", "id"),
                 by={"member_type": member_type, "member_id": AnyOf(list(member_ids), cast="uuid")},
                 order=(Sort("member_id", "uuid"), Sort("group_id", "uuid"), Sort("id", "uuid")),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             result = [
                 GroupMembership(
@@ -1034,7 +1019,7 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
                 columns=("group_id", "member_type", "member_id", "customer_id", "id"),
                 by={"group_id": AnyOf(list(group_ids), cast="uuid")},
                 order=(Sort("group_id", "uuid"), Sort("id", "uuid")),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             result = [
                 GroupMembership(
@@ -1321,7 +1306,7 @@ class RoleCollection(SchemaBackedCollection[RoleEntity]):
                 columns=("role_id", "name", "permissions", "is_builtin", "customer_id"),
                 by={"role_id": AnyOf(list(role_ids), cast="uuid")},
                 order=(Sort("role_id", "uuid"),),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             result = [
                 Role(
@@ -1763,7 +1748,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             # scope_customer_id) and 'customer' grants; the unified
             # evaluator's hot path needs every assignment regardless
             # of scope. Read a page at a time under the L3 rail's cap
-            # (_RAIL_PAGE: the why) through idx_role_assignments_group_scope
+            # (RAIL_PAGE: the why) through idx_role_assignments_group_scope
             # (group_id, scope_type), the grant id the tiebreak.
             rows = await keyset_rows(
                 self.l3_pool,
@@ -1780,8 +1765,8 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                     "scope_namespace_name",
                 ),
                 by={"group_id": AnyOf(list(group_ids), cast="uuid")},
-                order=_GRANTS_OF_GROUP_ORDER,
-                page=_RAIL_PAGE,
+                order=GRANTS_OF_GROUP_ORDER,
+                page=RAIL_PAGE,
             )
             result = [
                 RoleAssignment(
@@ -1873,7 +1858,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                 columns=_every_column("role_assignments"),
                 by={"role_id": role_id},
                 order=(Sort("scope_type"), Sort("assignment_id", "uuid")),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             result = self._promoted(rows, read_ticket)
         return result
@@ -1964,7 +1949,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                 columns=_every_column("role_assignments"),
                 by={"scope_type": scope_type.value},
                 order=(Sort("assignment_id", "uuid"),),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             result = self._promoted(rows, read_ticket)
         return result
@@ -2926,7 +2911,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 columns=_every_column("namespaces"),
                 by={"namespace_id": AnyOf(list(namespace_ids), cast="uuid")},
                 order=(Sort("namespace_id", "uuid"),),
-                page=_RAIL_PAGE,
+                page=RAIL_PAGE,
             )
             for row in rows:
                 data = self._coerce_row(dict(row))
