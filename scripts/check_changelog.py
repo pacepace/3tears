@@ -1,4 +1,4 @@
-"""Refuse a change a consumer must act on that the CHANGELOG's ``## Unreleased`` section does not name.
+"""Refuse a change a consumer must act on that the CHANGELOG's notes not yet released do not name.
 
 The hub and reports read only the CHANGELOG when they re-pin to a 3tears line, so a change they must act on and the
 CHANGELOG leaves out is one they miss. It happened: five merges into the 0.95.0 line changed agent-acl's schema, a
@@ -15,7 +15,10 @@ public error, and the retry helper every caller shares, and the Unreleased secti
 - **a new migration**: a ``migrations/vNNN_*.py`` module at ``<head>`` that ``<base>`` lacks. A consumer whose own
   migrations create the same tables (the hub) repeats its steps.
 
-Each must be named in the Unreleased section at ``<head>``: the name as a word (``WHOLE_RELOADS.gated`` names
+Each must be named in the notes not yet released at ``<head>``: the text under ``## Unreleased`` plus every
+``## vX.Y.Z -- <date>`` section whose ``vX.Y.Z`` tag does not exist in the clone (a release commit folds Unreleased
+under its version before the tag; a tagged section is released and does not count; a clone with no tag at all reads
+Unreleased alone, and the refusal says so). A name counts as a word (``WHOLE_RELOADS.gated`` names
 ``WHOLE_RELOADS``); a migration by its module name or as ``<package> vNNN`` (``agent-acl v007``, a span
 ``agent-acl v007-v011``, or a ``| v007 |`` row of a table headed ``| agent-acl |``).
 
@@ -47,6 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from threetears.enforcement.release import BaselineUnreadableError, surface_at
+from threetears.enforcement.release.notes import THREETEARS
 from threetears.enforcement.release.versions import run_git
 
 #: the commit whose CHANGELOG named every consumer action R-6 listed: a range never reaches back past it.
@@ -59,6 +63,9 @@ _MIGRATION = re.compile(r"^(?P<package>packages/(?:agent/)?[^/]+)/src/.*/migrati
 _SOURCE_ROOT = re.compile(r"^(packages/(?:agent/)?[^/]+)/pyproject\.toml$")
 _EXCUSE = re.compile(r"^Changelog-None:\s*(?P<what>[^:\s]+)\s*:\s*(?P<why>.+?)\s*$", re.MULTILINE)
 _MIN_REASON = 20
+_VERSION = re.compile(r"\d+\.\d+\.\d+")
+#: a candidate release heading; :meth:`THREETEARS.matches` decides
+_VERSION_HEADING = re.compile(rf"^## {re.escape(THREETEARS.version_prefix)}(?P<version>\d+\.\d+\.\d+)")
 
 
 class RangeUnreadableError(Exception):
@@ -128,6 +135,61 @@ def unreleased_section(changelog: str) -> str:
     """
     matched = re.search(r"^## Unreleased[ \t]*\n(.*?)(?=^## |\Z)", changelog, re.MULTILINE | re.DOTALL)
     return matched[1] if matched else ""
+
+
+def version_sections(changelog: str) -> list[tuple[str, str]]:
+    """every ``## vX.Y.Z -- <date>`` section, newest (topmost) first, as :data:`THREETEARS` spells its headings.
+
+    :param changelog: the CHANGELOG's text
+    :ptype changelog: str
+    :return: ``(version, the section's text)`` pairs, in the file's order
+    :rtype: list[tuple[str, str]]
+    """
+    sections: list[tuple[str, list[str]]] = []
+    inside = False
+    for line in changelog.splitlines(keepends=True):
+        if line.startswith("## "):
+            version = _VERSION_HEADING.match(line)
+            inside = version is not None and THREETEARS.matches(line, version["version"])
+            if inside and version is not None:
+                sections.append((version["version"], []))
+        elif inside:
+            sections[-1][1].append(line)
+    return [(version, "".join(body)) for version, body in sections]
+
+
+def version_tags(root: Path) -> set[str]:
+    """the ``X.Y.Z`` of every ``vX.Y.Z`` tag in this clone.
+
+    :param root: repository root
+    :ptype root: Path
+    :return: the tagged versions; empty when the clone holds no such tag
+    :rtype: set[str]
+    """
+    tags = _git_text(root, "tag", "--list", f"{THREETEARS.version_prefix}*").split()
+    prefix = len(THREETEARS.version_prefix)
+    return {tag[prefix:] for tag in tags if _VERSION.fullmatch(tag[prefix:])}
+
+
+def pending_notes(changelog: str, tagged: set[str]) -> str:
+    """the notes not yet released: ``## Unreleased``, plus every version section whose tag does not exist.
+
+    A release commit folds ``## Unreleased`` under ``## vX.Y.Z -- <date>`` before its tag is pushed, so on the PRs
+    that carry it (into develop, then main) the notes are under that heading. A section whose tag exists is released
+    and does not count. With no tag in *tagged* at all (a clone without tags), no version section counts: the check
+    falls back to ``## Unreleased`` alone, which can refuse but never passes more.
+
+    :param changelog: the CHANGELOG's text
+    :ptype changelog: str
+    :param tagged: the versions whose ``vX.Y.Z`` tag exists (:func:`version_tags`)
+    :ptype tagged: set[str]
+    :return: the notes' text
+    :rtype: str
+    """
+    parts = [unreleased_section(changelog)]
+    if tagged:
+        parts.extend(text for version, text in version_sections(changelog) if version not in tagged)
+    return "\n".join(parts)
 
 
 def ledger_entries(text: str) -> list[tuple[str, str]]:
@@ -327,7 +389,7 @@ def _migration_named(section: str, change: Change) -> bool:
     Never ``v007`` and the package anywhere in one paragraph: "coordination v007, mcp v003, agent_acl v006" would
     name agent-acl's v007.
 
-    :param section: the Unreleased section
+    :param section: the notes not yet released (:func:`pending_notes`)
     :ptype section: str
     :param change: the migration
     :ptype change: Change
@@ -352,9 +414,9 @@ def _migration_named(section: str, change: Change) -> bool:
 
 
 def named(section: str, change: Change) -> bool:
-    """whether the Unreleased section names *change*.
+    """whether the notes not yet released name *change*.
 
-    :param section: the Unreleased section
+    :param section: the notes not yet released (:func:`pending_notes`)
     :ptype section: str
     :param change: the change
     :ptype change: Change
@@ -369,6 +431,10 @@ def named(section: str, change: Change) -> bool:
 def effective_base(root: Path, base: str, head: str, checked_from: str) -> str:
     """*base*, or *checked_from* when that commit lies between *base* and *head*.
 
+    "Between" is read from where *head* forked from *base* (their merge base), as a pull request's diff is: a release
+    PR's base is ``main``'s tip, a merge commit that is not in the line's history, so asking whether *base* itself
+    precedes *checked_from* would always say no and reach back over the whole line.
+
     :param root: repository root
     :ptype root: Path
     :param base: the range's base
@@ -380,15 +446,17 @@ def effective_base(root: Path, base: str, head: str, checked_from: str) -> str:
     :return: the commit the check compares *head* against
     :rtype: str
     """
+    forked = run_git(root, "merge-base", base, head)
+    fork = forked.stdout.decode().strip() if forked.ok else base
     between = (
-        run_git(root, "merge-base", "--is-ancestor", base, checked_from).ok
+        run_git(root, "merge-base", "--is-ancestor", fork, checked_from).ok
         and run_git(root, "merge-base", "--is-ancestor", checked_from, head).ok
     )
     return checked_from if between else base
 
 
 def findings(root: Path, base: str, head: str, checked_from: str = CHECKED_FROM) -> list[str]:
-    """every change in ``base..head`` a consumer must act on that the Unreleased section does not name.
+    """every change in ``base..head`` a consumer must act on that the notes not yet released do not name.
 
     :param root: repository root
     :ptype root: Path
@@ -403,7 +471,7 @@ def findings(root: Path, base: str, head: str, checked_from: str = CHECKED_FROM)
     :raises RangeUnreadableError: if the range cannot be read
     """
     base = effective_base(root, _git_text(root, "rev-parse", base).strip(), head, checked_from)
-    section = unreleased_section(_show(root, head, CHANGELOG) or "")
+    section = pending_notes(_show(root, head, CHANGELOG) or "", version_tags(root))
     given = excuses(root, base, head)
     problems: list[str] = []
     for change in consumer_changes(root, base, head):
@@ -439,10 +507,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"check_changelog: {exc}. Nothing was compared (a CI checkout needs fetch-depth: 0).", file=sys.stderr)
         return 1
     if problems:
+        untagged = (
+            ""
+            if version_tags(root)
+            else (" This clone holds no vX.Y.Z tag, so only ## Unreleased was read (fetch the tags: fetch-depth: 0).")
+        )
         print(
-            f"{len(problems)} change(s) a consumer must act on that {CHANGELOG}'s ## Unreleased section does not "
-            f"name. Add an entry saying what a consumer does, or, when there is nothing to do, say why in a commit "
-            f"of the range: `Changelog-None: <name>: <why>`.\n" + "\n".join(problems),
+            f"{len(problems)} change(s) a consumer must act on that {CHANGELOG}'s ## Unreleased or a section not yet "
+            f"tagged does not name.{untagged} Add an entry saying what a consumer does, or, when there is nothing to "
+            f"do, say why in a commit of the range: `Changelog-None: <name>: <why>`.\n" + "\n".join(problems),
             file=sys.stderr,
         )
         return 1

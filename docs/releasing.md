@@ -40,6 +40,11 @@ An intra-family API addition ships in a MINOR bump
    `## vX.Y.Z -- <today>`, and relocks. It refuses a bump from an untagged version, a version
    whose tag exists, and a release with no notes. The logic is `threetears-release`, in
    `threetears.enforcement.release`, the one copy every aibots repo runs too.
+   - **The CHANGELOG check on the release PRs:** `scripts/check_changelog.py` (CI, every pull
+     request) reads the notes not yet released: `## Unreleased` plus every `## vX.Y.Z -- <date>`
+     section whose `vX.Y.Z` tag does not exist yet, so the folded notes still count on the PRs
+     into develop and main. Once the tag is pushed that section is released and counts no more.
+     A clone with no tags reads `## Unreleased` alone and says so in its refusal.
    - **A release that adds a package:** register that package's pending trusted publisher on
      PyPI first. Nothing checks for it -- `verify-dist-complete.sh` only confirms every member
      built -- and a tag pushed without it publishes the members ahead of the new one, then
