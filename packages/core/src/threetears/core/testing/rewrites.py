@@ -21,6 +21,16 @@ row's count, or an ``EXISTS (SELECT 1 ...)`` by :func:`~threetears.core.keyed.ho
 Over the same seed cases, the old statement's one value (``SELECT (<old>) AS answer``) is compared with the helper's:
 the same count, the same yes or no, an empty table included.
 
+**Paged reads** (``"shape": "rows"``): a statement read whole, whose call was later turned into
+:func:`~threetears.core.keyed.keyset_rows` so each statement keeps under the transport's row cap (the NATS proxy's).
+The entry keeps the old statement and its pins and records the call as the source writes it: ``read`` (the columns it
+reads), ``order`` (its sort, each term's column, cast, direction and NULLs), ``page`` (its page size as written).
+Over the same seed cases the old statement's rows are compared with every row the call reads page after page to the
+last at a page of five rows (the seed cases' page: their many-rows and ties cases read in several statements, each
+past the place of the one before, and their boundary cases one full statement and one past it), as multisets on the columns both read. A column the call reads beyond the statement's must be a sort column (a page's
+place needs it); one the statement read that the call does not is not compared (the call's caller reads only its own).
+:func:`record_paged` writes such an entry from the call the module now makes (the rewrite tool's ``repaged``).
+
 **Sweeps** (``"shape": "sweep"``): an expiry ``DELETE`` replaced by :func:`~threetears.core.keyed.delete_before`. Its
 table is seeded with rows expired before the cutoff, rows after it, rows on it and rows with no expiry; each statement
 runs in a transaction rolled back after it, with a batch holding every expired row and one holding fewer. With room
@@ -90,6 +100,7 @@ from threetears.core.keyed import (
     Nearest,
     Sum,
     keyset_page,
+    keyset_rows,
     Selected,
     Sort,
     aggregate_keyed,
@@ -111,7 +122,7 @@ from threetears.core.keyed import (
 from threetears.core.keyed._filters import reads_l3
 from threetears.core.testing.plans import StatementPlan, explain_statement, on_yugabyte
 from threetears.core.testing.same_results import Seeded, assert_same_results
-from threetears.interfaces.keyed.keys import stamped_table
+from threetears.interfaces.keyed.keys import declared_columns, stamped_table
 
 __all__ = [
     "assert_rewrite_same",
@@ -120,6 +131,7 @@ __all__ = [
     "explain_index_read",
     "insert_duplicate",
     "load_manifest",
+    "record_paged",
     "row_factory",
     "seed_rows",
 ]
@@ -931,6 +943,11 @@ async def assert_rewrite_same(conn: Any, entry: Mapping[str, Any], *, overrides:
     if entry.get("shape") == "write":
         await _assert_write_same(conn, entry, overrides=overrides)
         return
+    if entry.get("shape") == "rows":
+        await _assert_rows_same(conn, entry, overrides=overrides, nulled=False)
+        if any(pin["kind"] == "nullsafe" for pin in entry["pins"]):
+            await _assert_rows_same(conn, entry, overrides=overrides, nulled=True)
+        return
     if entry.get("shape") == "aggregate":
         for part in entry["parts"]:
             sub = _part_entry(entry, part)
@@ -1532,6 +1549,261 @@ async def _assert_first_same(
     )
 
 
+#: the page a paged entry's call is proven at: the seed cases' own page, so their 25 and 12 rows are read in several
+#: statements, each past the place of the one before, and their page boundary is one full statement and one past it.
+#: A page of one row proves no more (the same statements, a smaller LIMIT) and sends five times the statements: on
+#: YugabyteDB one entry's proof then ran past ten minutes (2026-11-30)
+_ROWS_PAGE: Final[int] = 5
+
+#: the keywords a paged entry's ``keyset_rows`` call may write: ``visible`` and ``with_gone`` change the rows read
+_ROWS_KEYWORDS: Final[frozenset[str]] = frozenset({"columns", "by", "order", "page", "where"})
+
+
+def _term(sort: Sort) -> dict[str, Any]:
+    """a ``Sort`` as a paged entry records it."""
+    return {
+        "column": sort.column,
+        "cast": sort.cast,
+        "descending": sort.descending,
+        "nullable": sort.nullable,
+        "nulls": sort.nulls,
+    }
+
+
+def _module_of(path: str) -> str:
+    """the importable module a repo-relative source path is (its part after ``src/``).
+
+    :raises AssertionError: when the path is under no ``src/``
+    """
+    parts = Path(path).with_suffix("").parts
+    assert "src" in parts, f"{path}: not under a src/ directory, so its module cannot be imported"
+    return ".".join(parts[len(parts) - parts[::-1].index("src") :])
+
+
+def _evaluated(path: str, written: ast.expr) -> Any:
+    """the value of an expression a module writes, evaluated in that module's namespace: a constant it names, one it
+    imports, or a call of its own (``_every_column("groups")``). The module is imported as the repo's tests import it."""
+    namespace = vars(importlib.import_module(_module_of(path)))
+    # the source's own expression, from the module the proof is of; never text from elsewhere
+    return eval(compile(ast.Expression(written), path, "eval"), dict(namespace))  # noqa: S307
+
+
+def _old_names(conn: Any, entry: Mapping[str, Any]) -> list[str] | None:
+    """the columns the old statement read, by name: its recorded columns (an expression's alias), a stamped table's
+    declared ones for ``SELECT *``, or None (every column of a table with no declaration)."""
+    if entry["columns"] is None:
+        return _compared(conn, entry)
+    return [column if isinstance(column, str) else column["alias"] for column in entry["columns"]]
+
+
+def _rows_compared(entry: Mapping[str, Any], old: Sequence[str] | None) -> list[str]:
+    """the columns a paged entry's proof compares: those the call reads that the old statement read too.
+
+    :raises AssertionError: when the call reads a column the statement did not that no sort term names (it would
+        answer what the statement never did), or nothing both read
+    """
+    read: list[str] = list(entry["read"])
+    if old is None:
+        return read
+    sorted_by = {term["column"] for term in entry["order"]}
+    beyond = [column for column in read if column not in old and column not in sorted_by]
+    assert not beyond, f"{entry['function']}: keyset_rows reads {beyond}, which the statement did not read"
+    compared = [column for column in read if column in old]
+    assert compared, f"{entry['function']}: keyset_rows reads no column the statement read"
+    return compared
+
+
+async def _assert_rows_same(conn: Any, entry: Mapping[str, Any], *, overrides: _Overrides | None, nulled: bool) -> None:
+    """a paged entry (shape ``rows``): ``keyset_rows`` read page after page to the last gives every row the old
+    statement gave, over every seed case, at :data:`_ROWS_PAGE`, compared on the columns both read."""
+    table = entry["table"]
+    await _drop_checks(conn, table)
+    shape = await _catalog(conn, table)
+    row, params = _guarded_params(shape, entry, dict((overrides or {}).get(table, {})), nulled=nulled)
+    by = _by(entry, params)
+    where = _where(entry, params)
+    order = [Sort(**term) for term in entry["order"]]
+    read = tuple(entry["read"])
+    compared = _rows_compared(entry, _old_names(conn, entry))
+    await conn.execute("SET session_replication_role = replica")
+    try:
+        cases = _clause_cases(entry["old_sql"], params, where, entry)
+        for case in cases:
+
+            async def every_page(c: Any, guards: list[Fragment] = case.where) -> list[Any]:
+                return await keyset_rows(c, table, columns=read, by=by, order=order, page=_ROWS_PAGE, where=guards)
+
+            await assert_same_results(
+                conn,
+                table=table,
+                row=row,
+                old_sql=case.old_sql,
+                params=case.params,
+                helper=every_page,
+                columns=compared,
+                ordered=False,
+                page_size=_ROWS_PAGE,
+                related=case.related,
+            )
+        await _assert_guards_decide(
+            conn,
+            entry,
+            cases[0].old_sql,
+            cases[0].params,
+            table=table,
+            row=row,
+            columns=compared,
+            ordered=False,
+            related=cases[0].related,
+        )
+    finally:
+        await conn.execute("SET session_replication_role = DEFAULT")
+
+
+def _rows_says(call: ast.Call, entry: Mapping[str, Any]) -> bool:
+    """whether a ``keyset_rows`` call is the paged entry's: its table, ``by`` pins and guards as recorded, the columns
+    and sort its ``columns=`` / ``order=`` come to in its module (written out, or a name or call there), its page as
+    written, and nothing else (no ``visible``, no ``with_gone``)."""
+    if len(call.args) != 2 or not (isinstance(call.args[1], ast.Constant) and call.args[1].value == entry["table"]):
+        return False
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+    if not set(keywords) <= _ROWS_KEYWORDS or not {"columns", "by", "order", "page"} <= set(keywords):
+        return False
+    by = keywords["by"]
+    if not isinstance(by, ast.Dict) or len(by.keys) != len(entry["pins"]):
+        return False
+    for key, value, pin in zip(by.keys, by.values, entry["pins"], strict=True):
+        if not (isinstance(key, ast.Constant) and key.value == pin["column"]) or not _pin_says(
+            value, pin, entry["args"]
+        ):
+            return False
+    if not _where_says(keywords, entry) or not _same_expression(keywords["page"], entry["page"]):
+        return False
+    try:
+        columns = _evaluated(entry["path"], keywords["columns"])
+        sorts = _evaluated(entry["path"], keywords["order"])
+    except NameError:  # NOSILENT: a local's columns or sort, which the module's namespace cannot say: not the entry's
+        return False
+    return (
+        isinstance(columns, Sequence)
+        and list(columns) == list(entry["read"])
+        and isinstance(sorts, Sequence)
+        and all(isinstance(sort, Sort) for sort in sorts)
+        and [_term(sort) for sort in sorts] == list(entry["order"])
+    )
+
+
+def _restated(entry: Mapping[str, Any], pin: Mapping[str, Any], value: ast.expr) -> tuple[str, str] | None:
+    """an ``= ANY($n::<cast>[])`` pin whose argument was a one-element list (``[group_id]``) that the call now binds as
+    its element (``by={"group_id": group_id}``): the statement restated with ``= $n`` and the element's text, the
+    same rows (an array of one value matches exactly the rows equal to it); None for any other pin."""
+    if pin["kind"] != "any":
+        return None
+    argument = ast.parse(entry["args"][pin["param"] - 1], mode="eval").body
+    if not (isinstance(argument, ast.List) and len(argument.elts) == 1):
+        return None
+    element = ast.unparse(argument.elts[0])
+    if not _same_expression(value, element):
+        return None
+    pattern = re.compile(
+        rf"\b{re.escape(pin['column'])}\s*=\s*ANY\(\s*\${pin['param']}(?!\d)(?:::\w+\[\])?\s*\)", re.IGNORECASE
+    )
+    if len(pattern.findall(entry["old_sql"])) != 1:
+        return None
+    return pattern.sub(f"{pin['column']} = ${pin['param']}", entry["old_sql"]), element
+
+
+def record_paged(repo_root: Path, entry: Mapping[str, Any]) -> dict[str, Any] | str:
+    """a read entry (shape ``point``: ``read_by``, no order) whose call the module has since turned into a
+    ``keyset_rows`` read of the same table in the same function, recorded as a paged entry (shape ``rows``) of the
+    same old statement: what the call now reads and pins, held to the statement's rows by :func:`assert_rewrite_same`.
+
+    A pin stays as recorded, written as before; an ``= ANY($n)`` pin over a one-element list now bound as its element
+    restates the statement with ``= $n`` (the same rows). Refused, with the reason: another shape, no or several
+    ``keyset_rows`` calls of the table there, a ``visible`` / ``with_gone``, a pin or guard not written as recorded, a
+    sort expression, a column read beyond the statement's that no sort term names, and a record the source check
+    then does not find.
+
+    :param repo_root: the repo
+    :ptype repo_root: Path
+    :param entry: the manifest entry
+    :ptype entry: Mapping[str, Any]
+    :return: the paged entry, or why the call cannot be recorded as one
+    :rtype: dict[str, Any] | str
+    """
+    if entry.get("shape") != "point" or entry["helper"] != "read_by" or entry.get("order") or entry.get("joins"):
+        return "not a whole read_by entry"
+    tree = ast.parse((repo_root / entry["path"]).read_text(encoding="utf-8"))
+    function = _function(tree, entry["function"])
+    if function is None:
+        return f"no function {entry['function']}"
+    calls = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "keyset_rows"
+        and len(node.args) == 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == entry["table"]
+    ]
+    if len(calls) != 1:
+        return f"{len(calls)} keyset_rows calls of {entry['table']} there"
+    (call,) = calls
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+    if not set(keywords) <= _ROWS_KEYWORDS or not {"columns", "by", "order", "page"} <= set(keywords):
+        return f"keyset_rows writes {sorted(str(name) for name in keywords)}"
+    by = keywords["by"]
+    recorded = {pin["column"]: pin for pin in entry["pins"]}
+    if not isinstance(by, ast.Dict):
+        return "its by= is not a dict of columns"
+    named = [key.value for key in by.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)]
+    if len(named) != len(by.keys):
+        return "its by= is not a dict of columns"
+    if set(named) != set(recorded):
+        return "its by= pins other columns than the statement"
+    old_sql, args, pins = entry["old_sql"], list(entry["args"]), []
+    for column, value in zip(named, by.values, strict=True):
+        pin = recorded[column]
+        if not _pin_says(value, pin, args):
+            restated = _restated({**entry, "old_sql": old_sql, "args": args}, pin, value)
+            if restated is None:
+                return f"its pin of {column} is not written as recorded"
+            old_sql, args[pin["param"] - 1] = restated
+            pin = {**pin, "kind": "param", "cast": None}
+        pins.append(dict(pin))
+    try:
+        sorts = _evaluated(entry["path"], keywords["order"])
+        read = _evaluated(entry["path"], keywords["columns"])
+    except NameError as unnamed:
+        return f"its columns or sort name a local ({unnamed})"
+    if not all(isinstance(sort, Sort) and sort.expression is None for sort in sorts):
+        return "a sort that is not a column"
+    if not all(isinstance(column, str) for column in read):
+        return "a column read by an expression"
+    paged = {
+        **entry,
+        "shape": "rows",
+        "helper": "keyset_rows",
+        "old_sql": old_sql,
+        "args": args,
+        "pins": pins,
+        "line": call.lineno,
+        "new_call": ast.unparse(call),
+        "read": list(read),
+        "order": [_term(sort) for sort in sorts],
+        "page": ast.unparse(keywords["page"]),
+    }
+    declared = declared_columns(entry["table"])
+    old = _old_names(None, entry) if entry["columns"] is not None else (None if declared is None else list(declared))
+    try:
+        _rows_compared(paged, old)
+        assert_source_says(repo_root, paged)
+    except AssertionError as refused:
+        return str(refused)
+    return paged
+
+
 def _vector_width(shape: CatalogTable, column: str) -> int:
     """the dimensions a vector column declares (``vector(1536)``)."""
     declared = shape.columns.get(column)
@@ -2037,6 +2309,8 @@ def _says(call: ast.Call, entry: Mapping[str, Any], tree: ast.Module) -> bool:
         return _sweep_says(call, entry)
     if entry.get("shape") == "write":
         return _write_says(call, entry)
+    if entry.get("shape") == "rows":
+        return _rows_says(call, entry)
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
     if entry.get("chain") and "to" in entry["chain"]:
         return _reached_says(call, entry)

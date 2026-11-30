@@ -6,6 +6,83 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.0 -- 2026-11-30
+
+### core: the 0.95.0 roll's legacy whole-record reads stay until 0.97.0
+
+**Changed:** `CopyFollower`'s reads of a whole table for a writer older than 0.95.0 (`rolling_upgrade`, Pace
+2026-11-12) were due to go at 0.96.0. 0.96.0 is an unplanned minor (public API added by this release's fixes), so
+their deadline moves to 0.97.0 (Pace, 2026-11-30); their removal is its own release. Hosts need do nothing.
+The write-mark contract step (`WRITE_MARKS_CONTRACT_RELEASE`: dropping the empty `collection_write_marks` and
+retiring `WriteBackstop.drop_leftover_write_mark_triggers`) moves to 0.97.0 with it.
+
+### interfaces: a YugabyteDB page past a cursor finds a set of keys' rows by the cursor's key
+
+**Fixed:** on YugabyteDB, a page past the first of a read by a set of keys (`by={"group_id": AnyOf(...)}`) tied the
+cursor's key in each leg as a closed range (`group_id >= $2 AND group_id <= $2`), which an index led by that key as
+its HASH column cannot take as its condition: `RoleAssignmentCollection.load_for_groups` past its first page (a caller
+holding over ~1,000 grants) scanned 2,511 of 2,980 `role_assignments` rows on cobalt dev, growing with the table, and
+`GroupMemberCollection` reads by a set of groups or members read the same way. A sort column `by` binds to a set of
+keys is now tied by an equality (`group_id = $2`), the rows unchanged; every other tied column keeps its closed
+range (3tears #86). PostgreSQL's pages, which step by the row comparison, are unchanged. Hosts need do nothing.
+
+### core: the use-the-helper proof holds a read since paged through `keyset_rows`
+
+**Added:** a rewrite manifest entry can record a read whose `read_by` call was later paged through `keyset_rows`
+(shape `rows`). The generated equivalence test holds it to the statement it replaced: every row the call reads page
+after page, in several statements past each other's places, against the statement's rows. A column the call reads
+beyond the statement's must be a sort column. `threetears.core.testing.rewrites.record_paged` writes such an entry
+from the call the module now makes; `python -m threetears.enforcement.no_whole_reads.rewrite repaged` re-records
+every manifest entry whose call was paged that way and lists any it cannot. Repos whose manifests record no paged
+read need do nothing.
+
+### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
+
+**Fixed:** `visible_customers` compared the caller (a `UUID`) with the walk's ids as the pool answered them. The NATS
+proxy an agent pod reads L3 through answers a uuid column as its text, so the cross-customer wall reached no group,
+every grant counted for nothing, and `visible_rows` saw platform rows alone: on 0.95.0 no customer playbook entry or
+concept reached any agent turn (cobalt dev and prod), while the hub's own listings, on a direct pool, were right.
+Each id of the walk is now read as a `UUID` before it is compared. Hosts need do nothing but take the release.
+
+### agent-acl: a caller whose groups hold more than 1,000 grants is authorized again
+
+**Fixed:** `RoleAssignmentCollection.load_for_groups` read every grant of a caller's groups in one statement. Through
+the NATS proxy (an agent pod, the registry) an answer stops at 1,000 rows and a cut one is refused, so every tool call
+of such a caller was denied ("authorization ... could not be decided ... L3AnswerCutError"; 0.95.0, cobalt prod). It
+now reads them a page at a time under the cap (`keyset_rows`), as do the evaluator's other reads that grow with a
+tenant: the memberships naming a caller or a level of groups, a set of groups' members, roles, groups and namespaces by
+id, a role's and a scope type's grants, and a group delete's grants (whose pages asked 1,001 rows). A read of fewer
+rows is still one statement. Hosts need do nothing but take the release.
+
+### agent-acl: each group's grants are read once a process, not once a tool
+
+**Fixed:** the evaluator cached a group's grants per (group, namespace), so each tool's first check in a process read
+every grant of the caller's whole group set again (cobalt prod: 65 groups, ~1,120 grants, ~18 report tools, so ~18
+paged reads a person a process). `AclCache` now holds each group's grants whole, with their roles and the group's
+row (`get_group_grants`/`put_group_grants`): a check on any namespace reads only the groups it has never read, so a
+later tool check, or another caller sharing the groups, reads none, and `access_footprint` reads through the same
+layer. Eviction is per group and exact, as before: a grant, a `groups` row or a role it binds evicts that group alone.
+**Added (public API, hence the minor):** `threetears.agent.acl.cache.GroupGrantsEntry` (a group's grants, their roles
+and its row); `AclCache.get_group_grants(group_ids)`, `AclCache.put_group_grants(entries, fence=)` and the
+`AclCache.group_grants_size` property; `threetears.agent.acl.evaluator.read_group_grants(group_ids, cache)`, the
+layer read through (the evaluator and `access_footprint` both call it). Hosts need do nothing but take the release.
+
+### agent-acl: an agent pod lists knowledge for a caller reaching more than 1,000 grants through nested groups
+
+**Fixed:** `visible_customers` read the caller's groups and their grants as one recursive walk answering a row a
+grant. A caller reaching more than 1,000 grants through nested groups (cobalt prod: a bundle nesting 51 state groups
+of 18 grants each) had that answer cut and refused by the NATS proxy, so every agent knowledge listing of theirs failed
+(0.95.0). The walk's statement now answers at most 999 rows (`read_reached` takes a `limit`); a caller reaching more
+is read a page at a time instead: the walk's membership edges alone, then the reached groups' grants (`keyset_rows`,
+in `idx_role_assignments_group_scope`'s order), then their roles, groups and namespaces by id, each statement under
+the cap and each grant read once. The set is the same either way; a caller under the cap is still one statement,
+and the switch to pages is logged once a call (`visible customers: the caller's walk passed the L3 rail's cap`).
+**Added (public API, hence the minor):** `threetears.core.keyed.read_reached(..., limit=)`: the walk's statement
+answers at most `limit` rows (`LIMIT`, in no promised order), only with `depth`; every row when None, as before.
+agent-acl needs core 0.96.0 for it, so the family moves a minor. `threetears.agent.acl.rail_paging`: `RAIL_PAGE` (the
+rows a paged access read keeps a statement, the rail's cap less two) and `GRANTS_OF_GROUP_ORDER` (a group set's
+grants' page order), shared by the evaluator's reads and the walk. Hosts need do nothing but take the release.
+
 ### ci: the release's unit gate runs on the testament pool
 
 **Fixed:** `release.yml`'s `unit` job ran the GitHub shards, which had not passed on a GitHub runner since the 0.95

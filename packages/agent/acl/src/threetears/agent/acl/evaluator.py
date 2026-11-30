@@ -108,6 +108,7 @@ from uuid import UUID
 from threetears.agent.acl.cache import (
     AclCache,
     ActorMembershipKey,
+    GroupGrantsEntry,
     GroupNamespaceEntry,
     GroupNamespaceKey,
 )
@@ -125,7 +126,7 @@ from threetears.agent.acl.types import (
     RoleAssignment,
     Trail,
 )
-from threetears.core.frozen_state import EMPTY, with_entry
+from threetears.core.frozen_state import EMPTY, frozen, with_entry
 from threetears.core.namespaces import build_agent_namespace_name
 from threetears.observe import get_logger, traced
 
@@ -136,6 +137,7 @@ __all__ = [
     "evaluate_file_access",
     "evaluate_many_with_trail",
     "evaluate_with_trail",
+    "read_group_grants",
 ]
 
 
@@ -757,15 +759,15 @@ async def _group_namespace_contributions(
     wanted: dict[GroupNamespaceKey, Namespace],
     cache: AclCache,
 ) -> dict[GroupNamespaceKey, tuple[frozenset[str], tuple[Trail, ...]]]:
-    """what each (group, namespace) pair contributes, from the cache or read in bulk.
+    """what each (group, namespace) pair contributes: from the cache's pairs, else from each group's cached grants.
 
-    a pair the per-namespace layer holds is served from it. the rest are computed together:
-    the groups' assignments in one read when the grant loader is a
-    :class:`HeldAssignmentsLoader` (else one read per namespace, for every missing group at
-    once), then their roles and the groups in one read each, and each pair walked by
-    :func:`_walk_assignments` exactly as a single evaluation walks it. every computed pair is
-    stored under the fence taken before the reads, so an eviction that lands meanwhile keeps
-    a stale answer out of the cache.
+    a pair the per-namespace layer holds is served from it. the rest are computed from each group's WHOLE grants
+    (:func:`read_group_grants`: the group-grants layer, and a read of only the groups it lacks), each pair walked by
+    :func:`_walk_assignments` exactly as a single evaluation walks it, so a check on a namespace no pair was cached
+    for reads nothing when its groups' grants are held. with a grant loader that is not a
+    :class:`HeldAssignmentsLoader` there is no whole-group read, and the missing pairs are read per namespace, for
+    every missing group at once, then their roles and groups in one read each. every computed pair is stored under
+    the fence taken before the reads, so an eviction that lands meanwhile keeps a stale answer out of the cache.
 
     :param wanted: each pair the evaluation needs, with its namespace
     :ptype wanted: dict[GroupNamespaceKey, Namespace]
@@ -788,46 +790,130 @@ async def _group_namespace_contributions(
     fence = cache.read_fence()
     loader = cache.grant_loader
     missing_groups = tuple(_unique_ordered(key.group_id for key in missing))
-    held: dict[tuple[UUID, UUID], tuple[RoleAssignment, ...]] = {}
+    computed: dict[GroupNamespaceKey, GroupNamespaceEntry] = {}
+    cached_at = datetime.now(UTC)
     if isinstance(loader, HeldAssignmentsLoader):
-        by_group: dict[UUID, list[RoleAssignment]] = {}
-        for assignment in await loader.load_assignments_held_by_groups(missing_groups):
-            by_group.setdefault(assignment.group_id, []).append(assignment)
+        grants = await read_group_grants(missing_groups, cache)
         for key, namespace in missing.items():
-            held[(key.group_id, key.namespace_id)] = tuple(
-                a for a in by_group.get(key.group_id, ()) if a.covers(namespace)
+            held = grants[key.group_id]
+            assignments = tuple(a for a in held.assignments if a.covers(namespace))
+            computed[key] = _contribution(
+                assignments,
+                held.roles,
+                {} if held.group is None else {key.group_id: held.group},
+                key,
+                namespace,
+                cached_at,
             )
     else:
+        held_pairs: dict[tuple[UUID, UUID], tuple[RoleAssignment, ...]] = {}
         by_namespace: dict[UUID, tuple[Namespace, list[UUID]]] = {}
         for key, namespace in missing.items():
             by_namespace.setdefault(key.namespace_id, (namespace, []))[1].append(key.group_id)
         for namespace_id, (namespace, group_ids) in by_namespace.items():
             loaded = await loader.load_assignments_for_groups(group_ids=tuple(group_ids), namespace=namespace)
             for group_id in group_ids:
-                held[(group_id, namespace_id)] = tuple(a for a in loaded if a.group_id == group_id)
-    role_ids = tuple(_unique_ordered(a.role_id for assignments in held.values() for a in assignments))
-    roles = await loader.load_roles(role_ids) if role_ids else {}
-    groups = _coerce_groups(await loader.load_groups(missing_groups))
-    computed: dict[GroupNamespaceKey, GroupNamespaceEntry] = {}
-    cached_at = datetime.now(UTC)
-    for key, namespace in missing.items():
-        assignments = held[(key.group_id, key.namespace_id)]
-        actions, trails = _walk_assignments(
-            assignments=assignments,
-            roles=roles,
-            groups=groups,
-            eligible_group_ids=frozenset((key.group_id,)),
-            namespace=namespace,
-        )
-        computed[key] = GroupNamespaceEntry(
-            actions=actions,
-            trails=trails,
-            date_cached=cached_at,
-            role_ids=frozenset(a.role_id for a in assignments),
-        )
-        result[key] = (actions, trails)
+                held_pairs[(group_id, namespace_id)] = tuple(a for a in loaded if a.group_id == group_id)
+        role_ids = tuple(_unique_ordered(a.role_id for assignments in held_pairs.values() for a in assignments))
+        roles = await loader.load_roles(role_ids) if role_ids else {}
+        groups = _coerce_groups(await loader.load_groups(missing_groups))
+        for key, namespace in missing.items():
+            computed[key] = _contribution(
+                held_pairs[(key.group_id, key.namespace_id)], roles, groups, key, namespace, cached_at
+            )
+    for key, entry in computed.items():
+        result[key] = (entry.actions, entry.trails)
     # every computed pair stored at once: the layer's snapshot built once, never once per pair
     cache.put_group_namespaces(computed, fence=fence)
+    return result
+
+
+def _contribution(
+    assignments: tuple[RoleAssignment, ...],
+    roles: Mapping[UUID, Role],
+    groups: Mapping[UUID, Group],
+    key: GroupNamespaceKey,
+    namespace: Namespace,
+    cached_at: datetime,
+) -> GroupNamespaceEntry:
+    """one (group, namespace) pair's entry, walked from the group's grants that cover the namespace.
+
+    :param assignments: the group's grants covering ``namespace``
+    :ptype assignments: tuple[RoleAssignment, ...]
+    :param roles: the roles they bind, by id
+    :ptype roles: Mapping[UUID, Role]
+    :param groups: the group's row, by id (empty when it has none)
+    :ptype groups: Mapping[UUID, Group]
+    :param key: the pair
+    :ptype key: GroupNamespaceKey
+    :param namespace: its namespace
+    :ptype namespace: Namespace
+    :param cached_at: when the pair is minted
+    :ptype cached_at: datetime
+    :return: the entry
+    :rtype: GroupNamespaceEntry
+    """
+    actions, trails = _walk_assignments(
+        assignments=assignments,
+        roles=roles,
+        groups=groups,
+        eligible_group_ids=frozenset((key.group_id,)),
+        namespace=namespace,
+    )
+    return GroupNamespaceEntry(
+        actions=actions,
+        trails=trails,
+        date_cached=cached_at,
+        role_ids=frozenset(a.role_id for a in assignments),
+    )
+
+
+async def read_group_grants(group_ids: tuple[UUID, ...], cache: AclCache) -> dict[UUID, GroupGrantsEntry]:
+    """each group's whole grants, its roles and its row: from the group-grants layer, the rest read and cached.
+
+    only the groups the layer lacks are read: their grants in one :class:`HeldAssignmentsLoader` read (paged under
+    the L3 rail's cap by the loader), their roles and their rows in one read each, and each group's share stored
+    under its own key with the fence taken before the reads -- so a second check, on any namespace, by any caller
+    reaching the same groups, reads nothing, and a change to one group's grants re-reads that group alone.
+
+    :param group_ids: the groups, distinct
+    :ptype group_ids: tuple[UUID, ...]
+    :param cache: shared :class:`AclCache`, its grant loader a :class:`HeldAssignmentsLoader`
+    :ptype cache: AclCache
+    :return: every group's entry, keyed by group (function-local)
+    :rtype: dict[UUID, GroupGrantsEntry]
+    :raises TypeError: when the cache's grant loader cannot read a group's whole grants
+    """
+    loader = cache.grant_loader
+    if not isinstance(loader, HeldAssignmentsLoader):
+        raise TypeError(
+            "read_group_grants needs a HeldAssignmentsLoader: a grant loader that reads a group's whole grants"
+        )
+    result = cache.get_group_grants(group_ids)
+    unread = tuple(group_id for group_id in group_ids if group_id not in result)
+    if not unread:
+        return result
+    fence = cache.read_fence()
+    by_group: dict[UUID, list[RoleAssignment]] = {group_id: [] for group_id in unread}
+    for assignment in await loader.load_assignments_held_by_groups(unread):
+        if assignment.group_id in by_group:
+            by_group[assignment.group_id].append(assignment)
+    role_ids = tuple(_unique_ordered(a.role_id for assignments in by_group.values() for a in assignments))
+    roles = await loader.load_roles(role_ids) if role_ids else {}
+    groups = _coerce_groups(await loader.load_groups(unread))
+    cached_at = datetime.now(UTC)
+    read: dict[UUID, GroupGrantsEntry] = {}
+    for group_id, assignments in by_group.items():
+        bound = frozenset(a.role_id for a in assignments)
+        read[group_id] = GroupGrantsEntry(
+            assignments=tuple(assignments),
+            roles=frozen((role_id, roles[role_id]) for role_id in bound if role_id in roles),
+            group=groups.get(group_id),
+            role_ids=bound,
+            date_cached=cached_at,
+        )
+    cache.put_group_grants(read, fence=fence)
+    result.update(read)
     return result
 
 
@@ -990,8 +1076,8 @@ def _filter_memberships(
 def _walk_assignments(
     *,
     assignments: tuple[RoleAssignment, ...],
-    roles: dict[UUID, Role],
-    groups: dict[UUID, Group],
+    roles: Mapping[UUID, Role],
+    groups: Mapping[UUID, Group],
     eligible_group_ids: frozenset[UUID],
     namespace: Namespace,
 ) -> tuple[frozenset[str], tuple[Trail, ...]]:
@@ -1013,9 +1099,9 @@ def _walk_assignments(
     :param roles: role_id -> Role mapping (loader may omit ids
         without a row; assignments whose role is absent are skipped
         with a debug log)
-    :ptype roles: dict[UUID, Role]
+    :ptype roles: Mapping[UUID, Role]
     :param groups: group_id -> Group mapping
-    :ptype groups: dict[UUID, Group]
+    :ptype groups: Mapping[UUID, Group]
     :param eligible_group_ids: groups whose assignments may
         contribute (set-membership lookup)
     :ptype eligible_group_ids: frozenset[UUID]

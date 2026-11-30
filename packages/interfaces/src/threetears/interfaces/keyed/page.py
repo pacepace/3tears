@@ -287,21 +287,30 @@ def _after_ranges(sort: Sort, mark: str | None) -> list[str]:
     return [beyond, f"{column} IS NULL"] if sort.nullable and not sort.descending else [beyond]
 
 
-def _tied(sort: Sort, mark: str | None) -> str:
+def _tied(sort: Sort, mark: str | None, *, keyed: bool = False) -> str:
     """the rows tied with the cursor in one sort column, as a leg states them: ``IS NULL`` for a NULL; for a value a
-    closed range (``c >= $1 AND c <= $1``), never ``c = $1``. An equality makes the column a constant to the planner,
-    which drops it from the leg's order, so an index that does not hold it answers that order too: YugabyteDB walked
-    the primary key ``(agent_id, conversation_id)`` filtering the status, 27-65 rows for a page of 9, rather than
+    closed range (``c >= $1 AND c <= $1``), not ``c = $1`` (but ``keyed``, below). An equality makes the column a
+    constant to the planner, which drops it from the leg's order, so an index that does not hold it answers that
+    order too: YugabyteDB walked the primary key ``(agent_id, conversation_id)`` filtering the status, 27-65 rows for a page of 9, rather than
     ``(agent_id, status, conversation_id)`` (3tears #86). The range keeps the column in the order: only an index
     ordered by the sort serves the leg, with every condition its range (PostgreSQL's B-tree too: a ``<=`` on a column
-    lets the next column's bound position the scan)."""
+    lets the next column's bound position the scan).
+
+    ``keyed``: a column the read's ``by`` binds to a set of keys (``group_id = ANY($1)``) is tied by an equality
+    (``c = $2``), the same lookup by one of those keys. The index serving a read by a set of keys is led by them, on
+    YugabyteDB as its HASH column, which takes an equality as its condition and never a range: the closed range left
+    ``(group_id HASH, scope_type)`` unusable, and YugabyteDB scanned 2,511 of 2,980 ``role_assignments`` rows through
+    the grant id's own index, filtering the group (RoleAssignmentCollection.load_for_groups' second page, cobalt dev
+    2026-11-30, 6.4 ms and growing with the table)."""
     if mark is None:
         return f"{sort.sorted_by} IS NULL"
+    if keyed:
+        return f"{sort.sorted_by} = {mark}"
     return f"{sort.sorted_by} >= {mark} AND {sort.sorted_by} <= {mark}"
 
 
 def _seek_legs(
-    order: Sequence[Sort], values: Sequence[Any], first: int
+    order: Sequence[Sort], values: Sequence[Any], first: int, keyed: frozenset[str] = frozenset()
 ) -> tuple[list[tuple[str, Sequence[Sort]]], list[Any]]:
     """the rows after the cursor as legs each an index reads as one range with no filter beside it: for each sort
     column, the columns before it tied with the cursor's and the column past it (``c1 >= $1 AND c1 <= $1 AND c2 < $2``,
@@ -312,11 +321,16 @@ def _seek_legs(
     the index read: the one-condition expansion (``c1 <= $1 AND (c1 < $1 OR (c1 = $1 AND c2 < $2))``) leaves its
     ``OR`` as a filter, so each page read a whole fetch (1,024 rows) for a page of 9; and the row comparison is
     rechecked the same way. Each leg reads at most its ``LIMIT``, so a page of ``n`` reads at most
-    ``n + 1`` rows a leg (two legs for a sort of two columns)."""
+    ``n + 1`` rows a leg (two legs for a sort of two columns).
+
+    ``keyed``: the sort columns the read's ``by`` binds to a set of keys, each tied by an equality (:func:`_tied`)."""
     marks, params = _marks(order, values, first)
     legs: list[tuple[str, Sequence[Sort]]] = []
     for depth in reversed(range(len(order))):
-        equal = [_tied(sort, mark) for sort, mark in zip(order[:depth], marks[:depth], strict=True)]
+        equal = [
+            _tied(sort, mark, keyed=sort.expression is None and sort.column in keyed)
+            for sort, mark in zip(order[:depth], marks[:depth], strict=True)
+        ]
         legs.extend((" AND ".join([*equal, after]), order) for after in _after_ranges(order[depth], marks[depth]))
     return legs, params
 
@@ -535,7 +549,11 @@ def page_statement(
         # (_seek_legs, _chained): on YugabyteDB, whose LIMIT reaches storage only with no filter left; and for a sort
         # led by a NULLable column on every engine, whose one-condition form gives the lead no bound an index can
         # start from (a UNION takes no row lock)
-        seeks, past_params = _seek_legs(order, past, len(params) + 1)
+        # a sort column ``by`` binds to a set of keys is tied by an equality in each leg (_tied: the WHY)
+        keyed = frozenset(
+            column for column, value in by.items() if isinstance(column, str) and isinstance(value, AnyOf)
+        )
+        seeks, past_params = _seek_legs(order, past, len(params) + 1, keyed)
         legs = [(condition, leg_order) for condition, leg_order in seeks] or [("FALSE", order)]
         params += past_params
     elif past is not None:

@@ -704,7 +704,7 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
     # declaration (14-17 ms against 645-916 ms at 100k rows)
     "l1_table_drop": frozenset({"whole-delete"}),
     # a read serving writers older than a rolling upgrade, until the release it names (``until=``): the gate refuses it
-    # once the package reaches that release (Pace 2026-11-12: rolling_upgrade until 0.96.0)
+    # once the package reaches that release (Pace 2026-11-12: rolling_upgrade until 0.96.0, moved to 0.97.0 by Pace 2026-11-30)
     "rolling_upgrade": frozenset(
         {
             "whole-delete",

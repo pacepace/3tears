@@ -23,13 +23,18 @@ from dataclasses import dataclass
 from typing import Any, Final
 from uuid import UUID
 
+from threetears.core.backends.schema_sql import coerce_uuid
 from threetears.core.frozen_state import EMPTY, with_entry
 from threetears.core.keyed import AnyOf, Const, Fragment, Joined, Sort, keyset_rows, read_reached
 from threetears.core.sql_fragments import quote_identifier
+from threetears.observe import get_logger
 
+from threetears.agent.acl.rail_paging import GRANTS_OF_GROUP_ORDER, RAIL_PAGE
 from threetears.agent.acl.types import MAX_GROUP_MEMBERSHIP_DEPTH, decode_role_permissions, permissions_act_on
 
 __all__ = ["VISIBLE_LIST_PAGE", "VisibleCustomers", "visible_customers", "visible_rows"]
+
+log = get_logger(__name__)
 
 #: the rows one statement of a whole visible listing reads (:func:`visible_rows`)
 VISIBLE_LIST_PAGE: Final[int] = 500
@@ -118,6 +123,27 @@ def _within(column: str, placeholder: str, *, platform_rows: bool) -> str:
 _USER: Final[Const] = Const("user")
 _GROUP: Final[Const] = Const("group")
 
+#: the columns the walk reads off each membership edge: who is in which group, and the customer the row names (the
+#: wall's input)
+_WALK_COLUMNS: Final[tuple[str, ...]] = ("member_id", "group_id", "customer_id")
+
+
+def _as_uuid(value: Any) -> Any:
+    """``value`` as a :class:`UUID`: one the pool already answered as a UUID (asyncpg's pgproto subclass compares and
+    hashes as the stdlib one) or None kept as it is, an id answered as its text read as one (core's ``coerce_uuid``).
+
+    WHY the UUID kept, not handed to ``coerce_uuid``: that copies a pgproto UUID into a stdlib one, which only
+    SQLite's binder needs, and the hub's direct pool would pay it on every id of every walk row for a fix only the
+    proxy's text needs; the walk is held to twice the old statement by ``test_visible_customers_speed_live``.
+
+    :param value: an id as the pool answered it
+    :ptype value: Any
+    :return: the id as a UUID, or None
+    :rtype: Any
+    """
+    return value if value is None or isinstance(value, UUID) else coerce_uuid(value)
+
+
 #: the partitions a group is written in: a grant's group is read by its id in either
 _GROUP_SCOPES: Final[tuple[str, ...]] = ("platform", "customer")
 
@@ -166,6 +192,52 @@ _WALK_JOINS: Final[tuple[Joined, ...]] = (
 )
 
 
+#: every column of the walk's rows that holds an id, each read as a :class:`UUID` before it is compared
+#: (:func:`_ids_as_uuids`): derived from the walk's own columns and each join's, every name ending ``_id``, so a column
+#: added to either is read as a UUID with no list to keep in step
+_WALK_ID_COLUMNS: Final[tuple[str, ...]] = tuple(
+    name
+    for name in (*_WALK_COLUMNS, *(alias for join in _WALK_JOINS for alias in join.columns))
+    if name.endswith("_id")
+)
+
+
+#: the rows the walk's one statement answers (it asks one more, ``LIMIT``) before the set is read a page at a time
+#: instead (:func:`_walk_a_page_at_a_time`): under the L3 rail's row cap, which the NATS proxy an agent pod reads L3
+#: through refuses an answer past (``L3AnswerCutError``). WHY: the walk answers a row a grant reached, and a caller
+#: reaching more grants than the cap through nested groups (cobalt prod 2026-11-30: ``reports-bundle:14th`` nesting 51
+#: ``reports-state:*`` groups of 18 grants each) had their set refused, so every agent knowledge listing of theirs
+#: failed (3tears 0.95.0). A caller under it is read in the one statement still (one round trip, the speed test's bar)
+_WALK_PAGE: Final[int] = RAIL_PAGE
+
+#: the columns a grant is read with a page at a time: the first join's (role_assignments), its group and its key
+_GRANT_COLUMNS: Final[tuple[str, ...]] = ("group_id", "assignment_id", *dict.fromkeys(_WALK_JOINS[0].columns.values()))
+
+
+def _ids_as_uuids(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """the walk's row with each id read as a :class:`UUID`, whatever pool answered it.
+
+    WHY: the set compares ids -- the caller against each membership edge, each group against the groups the caller
+    reaches, each customer against the ones the chain names -- and the caller arrives as a :class:`UUID`. A direct
+    asyncpg pool answers a uuid column as one, but the NATS proxy an agent pod reads L3 through answers it as its text
+    (JSON has no uuid). Compared as they came, the wall reached no group from the caller, so every grant counted for
+    nothing and every agent's knowledge listing saw platform rows alone (3tears 0.95.0, cobalt dev and prod
+    2026-11-30: no customer playbook entry or concept reached an agent turn, the hub's own listings unaffected).
+    A row whose ids are all UUIDs already (the direct pool's) is returned as it came, uncopied.
+
+    :param row: one row of the walk
+    :ptype row: Mapping[str, Any]
+    :return: the row, its ids as UUIDs (None kept)
+    :rtype: Mapping[str, Any]
+    """
+    texts = {
+        column: _as_uuid(value)
+        for column in _WALK_ID_COLUMNS
+        if not ((value := row.get(column)) is None or isinstance(value, UUID))
+    }
+    return {**row, **texts} if texts else row
+
+
 async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | None) -> VisibleCustomers:
     """the customers ``user_id``'s grants cover for ``namespace_type``: the caller's groups and their grants, by key, in
     one statement.
@@ -186,7 +258,9 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
     :data:`MAX_GROUP_MEMBERSHIP_DEPTH` groups from the caller (the evaluator's walk); each reached group's grants are
     looked up by its key (``idx_role_assignments_group_scope``), and a namespace grant's namespace by its id
     (:func:`~threetears.core.keyed.read_reached` with ``depth`` and ``joins``: the walk capped at the nesting and the
-    lookups beside it, one round trip).
+    lookups beside it, one round trip). That statement answers at most :data:`_WALK_PAGE` rows (a row a membership
+    edge and grant; the NATS proxy refuses an answer past its cap); a caller reaching more is read a page at a time
+    instead, each read keyed and under the cap (:func:`_walk_a_page_at_a_time`), to the same set.
 
     WHY one statement (2026-11-15, D5): read a level a read and the grants a read more, the set cost 3 round trips
     where the hand-written reached-CTE it replaced cost one: PostgreSQL, 5,000 groups / 20,000 members / 10,000
@@ -206,20 +280,34 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
     :return: the customers
     :rtype: VisibleCustomers
     """
-    # cache-bypass: the caller's memberships, the groups they nest in, and every reached group's grants, by key
-    rows = await read_reached(
+    # cache-bypass: the caller's memberships, the groups they nest in, and every reached group's grants, by key, in one
+    # statement while its answer stays under the rail's cap (_WALK_PAGE: the why)
+    walked = await read_reached(
         pool,
         "group_members",
         start={"member_type": _USER, "member_id": user_id},
         on="member_id",
         to="group_id",
         by={"member_type": _GROUP},
-        # each membership edge: who is in which group, and the customer the row names (the wall's input)
-        columns=("member_id", "group_id", "customer_id"),
+        columns=_WALK_COLUMNS,
         depth=MAX_GROUP_MEMBERSHIP_DEPTH,
         joins=_WALK_JOINS,
+        limit=_WALK_PAGE + 1,
     )
-    wall = _CustomerWall(user_id, rows)
+    edges: Sequence[Mapping[str, Any]]
+    grants: Sequence[Mapping[str, Any]]
+    if len(walked) <= _WALK_PAGE:
+        # one caller's grants, function-local: each id read as a UUID, as the caller is (_ids_as_uuids says why); each
+        # row is a membership edge (the wall's input) beside a grant of its group
+        edges = grants = [_ids_as_uuids(row) for row in walked]
+    else:
+        # the answer was cut at the LIMIT: the same edges and grants, read a page at a time
+        log.info(
+            "visible customers: the caller's walk passed the L3 rail's cap; reading it a page at a time",
+            extra={"extra_data": {"user_id": f"{user_id}", "page": _WALK_PAGE}},
+        )
+        edges, grants = await _walk_a_page_at_a_time(pool, user_id)
+    wall = _CustomerWall(_as_uuid(user_id), edges)
     # a role is decoded and asked once a call: the walk answers it beside every grant that binds it (one role on six
     # grants in the speed test's world: decoding each row's cost ~5 us of the set's ~25 us of Python, 2026-11-21)
     acting: dict[tuple[Any, str | None], bool] = {}
@@ -234,7 +322,7 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
 
     is_all = False
     customers: set[UUID] = set()
-    for row in rows:
+    for row in grants:
         scope = row["scope_type"]
         if scope is None:
             continue
@@ -265,6 +353,127 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
     return VisibleCustomers(is_all=is_all, customer_ids=tuple(sorted(customers, key=str)))
 
 
+async def _walk_a_page_at_a_time(pool: Any, user_id: UUID) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """the walk :func:`visible_customers` reads in one statement, for a caller whose answer passes the rail's cap
+    (:data:`_WALK_PAGE`): the caller's membership edges alone (groups, never grants: the recursive part, small), then
+    the reached groups' grants a page at a time by key (:func:`~threetears.core.keyed.keyset_rows`,
+    idx_role_assignments_group_scope), then each grant's role, granting group and namespace by id, a page at a time:
+    every statement's answer under the cap, each read keyed, none re-walking the tree.
+
+    The grants answer as the one statement's rows do, less the edge: each grant beside its group's id, its role's
+    permissions and customer, the granting group's customer and id (None when the group has no row: in either
+    partition) and a namespace grant's namespace's customer and type, each id read as a :class:`UUID`
+    (:func:`_ids_as_uuids`). A group with no grant answers no row here (the one statement's ``LEFT`` join answers it
+    once, every grant column None, which the set skips alike).
+
+    WHY a page at a time and not the one statement paged (2026-11-30): the statement's answer is one row an edge and
+    grant, and a page past a place in it re-runs the walk and every grant lookup past that place, sorted, each page:
+    the reads grow with the square of the grants. Here each grant is read once.
+
+    :param pool: anything with an asyncpg-shaped ``fetch``
+    :ptype pool: Any
+    :param user_id: the caller
+    :ptype user_id: UUID
+    :return: the membership edges, and the grants
+    :rtype: tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]
+    """
+    # cache-bypass: the caller's memberships and the groups they nest in, by key, to the configured nesting: one row
+    # an edge, no grant beside it
+    edges = [
+        _ids_as_uuids(row)
+        for row in await read_reached(
+            pool,
+            "group_members",
+            start={"member_type": _USER, "member_id": user_id},
+            on="member_id",
+            to="group_id",
+            by={"member_type": _GROUP},
+            columns=_WALK_COLUMNS,
+            depth=MAX_GROUP_MEMBERSHIP_DEPTH,
+        )
+    ]
+    groups = sorted({edge["group_id"] for edge in edges}, key=str)
+    if not groups:
+        return edges, []
+    # cache-bypass: every reached group's grants, a page at a time in idx_role_assignments_group_scope's order
+    assigned = [
+        _ids_as_uuids(row)
+        for row in await keyset_rows(
+            pool,
+            "role_assignments",
+            columns=_GRANT_COLUMNS,
+            by={"group_id": AnyOf(groups, cast="uuid")},
+            order=GRANTS_OF_GROUP_ORDER,
+            page=_WALK_PAGE,
+        )
+    ]
+    role_ids = sorted({row["role_id"] for row in assigned if row["role_id"] is not None}, key=str)
+    namespace_ids = sorted(
+        {row["scope_namespace_id"] for row in assigned if row["scope_namespace_id"] is not None}, key=str
+    )
+    # function-local lookups, each id read as a UUID: what the one statement's lateral joins find by key
+    roles: dict[UUID, Mapping[str, Any]] = {}
+    if role_ids:
+        # cache-bypass: each grant's role, by its key, a page at a time
+        for row in await keyset_rows(
+            pool,
+            "roles",
+            columns=("role_id", "permissions", "customer_id"),
+            by={"role_id": AnyOf(role_ids, cast="uuid")},
+            order=(Sort("role_id", "uuid"),),
+            page=_WALK_PAGE,
+        ):
+            roles[_as_uuid(row["role_id"])] = row
+    granting: dict[UUID, list[Mapping[str, Any]]] = {}
+    # cache-bypass: each granting group, by its key in either partition, a page at a time
+    for row in await keyset_rows(
+        pool,
+        "groups",
+        columns=("group_id", "customer_id", "row_scope"),
+        by={"row_scope": AnyOf(_GROUP_SCOPES, cast=None), "group_id": AnyOf(groups, cast="uuid")},
+        order=(Sort("group_id", "uuid"), Sort("row_scope")),
+        page=_WALK_PAGE,
+    ):
+        granting.setdefault(_as_uuid(row["group_id"]), []).append(row)
+    namespaces: dict[UUID, Mapping[str, Any]] = {}
+    if namespace_ids:
+        # cache-bypass: each namespace grant's namespace, by its key, a page at a time
+        for row in await keyset_rows(
+            pool,
+            "namespaces",
+            columns=("namespace_id", "customer_id", "namespace_type"),
+            by={"namespace_id": AnyOf(namespace_ids, cast="uuid")},
+            order=(Sort("namespace_id", "uuid"),),
+            page=_WALK_PAGE,
+        ):
+            namespaces[_as_uuid(row["namespace_id"])] = row
+    grants: list[Mapping[str, Any]] = []
+    for grant in assigned:
+        role = roles.get(grant["role_id"]) if grant["role_id"] is not None else None
+        namespace = namespaces.get(grant["scope_namespace_id"]) if grant["scope_namespace_id"] is not None else None
+        joined = {
+            "group_id": grant["group_id"],
+            **{name: grant[column] for name, column in _WALK_JOINS[0].columns.items()},
+            "role_permissions": None if role is None else role["permissions"],
+            "role_customer_id": None if role is None else role["customer_id"],
+            "namespace_customer_id": None if namespace is None else namespace["customer_id"],
+            "namespace_type": None if namespace is None else namespace["namespace_type"],
+        }
+        # a group in both partitions answers once for each, as the one statement's lookup does; none: no group row
+        found: Sequence[Mapping[str, Any] | None] = granting.get(grant["group_id"]) or (None,)
+        for group in found:
+            grants.append(
+                _ids_as_uuids(
+                    {
+                        **joined,
+                        "group_customer_id": None if group is None else group["customer_id"],
+                        "group_row_id": None if group is None else group["group_id"],
+                    }
+                )
+            )
+    return edges, grants
+
+
 class _CustomerWall:
     """the evaluator's cross-customer wall over the walk's rows: which customers' namespaces a reached grant counts on.
 
@@ -280,13 +489,13 @@ class _CustomerWall:
     it. The edges into such a group still carry the walk: the evaluator's membership walk reads no group row.
     """
 
-    def __init__(self, user_id: UUID, rows: Sequence[dict[str, Any]]) -> None:
+    def __init__(self, user_id: UUID, rows: Sequence[Mapping[str, Any]]) -> None:
         """index the walk's membership edges by member.
 
         :param user_id: the caller, the walk's first member
         :ptype user_id: UUID
         :param rows: the walk's rows, each a membership edge beside a grant of its group
-        :ptype rows: Sequence[dict[str, Any]]
+        :ptype rows: Sequence[Mapping[str, Any]]
         """
         self._user_id = user_id
         self._edges: dict[UUID, set[tuple[UUID, UUID | None]]] = {}
@@ -325,11 +534,11 @@ class _CustomerWall:
             self._reached = with_entry(self._reached, customer, frozenset(reached))
         return self._reached[customer]
 
-    def passes(self, row: dict[str, Any], customer: UUID | None) -> bool:
+    def passes(self, row: Mapping[str, Any], customer: UUID | None) -> bool:
         """whether the grant on ``row`` counts on a namespace of ``customer``.
 
         :param row: a walk row holding a grant
-        :ptype row: dict[str, Any]
+        :ptype row: Mapping[str, Any]
         :param customer: the namespace's customer, or None for a platform namespace
         :ptype customer: UUID | None
         :return: whether the wall lets it through
@@ -342,12 +551,12 @@ class _CustomerWall:
             and row["role_customer_id"] in (None, customer)
         )
 
-    def named(self, row: dict[str, Any]) -> set[UUID]:
+    def named(self, row: Mapping[str, Any]) -> set[UUID]:
         """every customer a fleet-wide grant on ``row`` can count on short of every customer: one some row of its chain
         names (a customer no row names is refused by the row naming another).
 
         :param row: a walk row holding a grant
-        :ptype row: dict[str, Any]
+        :ptype row: Mapping[str, Any]
         :return: the customers
         :rtype: set[UUID]
         """

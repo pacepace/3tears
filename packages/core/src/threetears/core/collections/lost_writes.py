@@ -34,7 +34,7 @@ NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore
 (:func:`~threetears.core.collections.table_restore.restored_tables`), which a writer that imports no class for the
 table (the hub's broker, committing a tool pod's write) reads. Until 0.95 the change-note row trigger was the switch,
 and before it the per-row write-mark trigger; the backstop takes down any write-mark trigger an older replica puts back
-mid-roll (:meth:`WriteBackstop.drop_leftover_write_mark_triggers`, until 0.96.0).
+mid-roll (:meth:`WriteBackstop.drop_leftover_write_mark_triggers`, until 0.97.0).
 """
 
 from __future__ import annotations
@@ -131,7 +131,7 @@ _WRITERS = gauge(
 )
 _LEFTOVER_MARKS = counter(
     "collection_write_mark_triggers_removed_total",
-    description="write-mark triggers an older replica put back mid-roll, taken down again (until 0.96.0)",
+    description="write-mark triggers an older replica put back mid-roll, taken down again (until 0.97.0)",
 )
 
 

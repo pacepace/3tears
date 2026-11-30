@@ -188,3 +188,40 @@ async def test_a_walk_refuses_joins_without_a_depth_or_a_depth_under_one(db: duc
             columns=("source_id",),
             depth=0,
         )
+
+
+async def test_a_capped_walk_answers_at_most_its_limit_in_the_same_statement(db: duckdb.DuckDBPyConnection) -> None:
+    """Flips if a walk given a ``limit`` answers more rows than it (a caller reading under a transport's row cap is cut
+    and refused), answers fewer than every row when they fit, or is limited without a depth or below one row."""
+
+    async def walk(limit: int | None) -> list[dict[str, object]]:
+        return await read_reached(
+            InlineDuckDB(db),
+            "sources",
+            start={"dataset_id": "d1"},
+            on="dataset_id",
+            to="source_id",
+            follow={"source_kind": "dataset"},
+            columns=("source_kind", "source_id"),
+            depth=3,
+            limit=limit,
+        )
+
+    every = await walk(None)
+    assert len(every) > 2
+    assert len(await walk(2)) == 2
+    assert {(row["source_kind"], row["source_id"]) for row in await walk(len(every) + 1)} == {
+        (row["source_kind"], row["source_id"]) for row in every
+    }
+    with pytest.raises(ValueError, match="give it a depth"):
+        await read_reached(
+            InlineDuckDB(db),
+            "sources",
+            start={"dataset_id": "d1"},
+            on="dataset_id",
+            to="source_id",
+            columns=("source_id",),
+            limit=2,
+        )
+    with pytest.raises(ValueError, match="at least one row"):
+        await walk(0)
