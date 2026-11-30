@@ -8,7 +8,7 @@ admits the work and returns its one job, and the job does the work and writes it
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -24,7 +24,10 @@ from threetears.evals.schema.models import (
     CaseSet,
     CaseSetRef,
     EvalRun,
+    ScheduleStamp,
+    SPEND_MODES,
     SecondJudge,
+    SpendMode,
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import AdmittedJob, JobsStarted, start_job
@@ -57,7 +60,15 @@ from threetears.evals.run.judge_temperature import (
 )
 from threetears.evals.run.lifecycle import get_run
 from threetears.evals.run.ratings import rate_result
-from threetears.evals.run.reads import list_runs_disclosing
+from threetears.evals.kernel.list_pages import (
+    LIST_PAGE_SIZE,
+    NEXT_DESCRIPTION,
+    check_page_limit,
+    decode_list_cursor,
+    encode_list_cursor,
+)
+from threetears.evals.kernel.status_filter import StatusFilterError, validate_status_filter
+from threetears.evals.run.reads import list_runs_page
 
 log = get_logger(__name__)
 
@@ -109,22 +120,40 @@ class RunLine(EvalBaseModel):
     created_at: str
     archived: bool
     labels: list[str] = Field(default_factory=list, description="The labels an operator gave the run, sorted.")
+    spend_mode: SpendMode | None = Field(
+        default=None, description="What the run's launch spent for; None for a run stored before it was recorded."
+    )
 
 
 class RunListing(EvalBaseModel):
-    """A scope's runs, newest first as the store lists them."""
+    """One page of a scope's runs, newest first by created_at and id."""
 
     runs: list[RunLine]
     include_archived: bool = Field(description="Whether archived runs were listed; they are left out by default.")
     label: str | None = Field(default=None, description="The label the runs were listed by; None lists every run.")
+    spend_mode: SpendMode | Literal["not_stated"] | None = Field(
+        default=None,
+        description="The spend mode the runs were listed by (`not_stated`: runs stored before a launch recorded one); "
+        "None lists every run.",
+    )
     unreadable: int = Field(
         ge=0,
         description=(
-            "Stored runs the listing matched by status that this build's model cannot read, so they are not "
-            "listed; runs_unreadable names each with why. Their archive flag and labels cannot be read, so the "
-            "archive and label filters do not narrow this count."
+            "Stored runs on this page the listing matched by status and archive flag that this build's model "
+            "cannot read, so they are not listed; runs_unreadable names each with why. Their labels cannot be read, "
+            "so the label filter does not narrow this count."
         ),
     )
+    filtered: int = Field(
+        ge=0,
+        description=(
+            "Stored runs this page read that the listing then left out: runs without the label or of another spend "
+            "mode, and runs whose status changed as they were read (a lapsed running run reads cancelled). The "
+            "status and archive filters are part of the read; the label and spend-mode filters run after it, so a "
+            "narrowed page can list fewer runs than its limit while next is set. 0 when no row was left out."
+        ),
+    )
+    next: str | None = Field(description=NEXT_DESCRIPTION)
 
 
 class UnreadableRunLine(EvalBaseModel):
@@ -201,6 +230,12 @@ class LaunchArguments(EvalBaseModel):
         description="A per-run cost cap in dollars, at or below the host's ceiling; it can only lower that ceiling, "
         "and a value above it is refused.",
     )
+    max_metered_calls: int | None = Field(
+        default=None,
+        gt=0,
+        description="A per-run metered-call ceiling, at or below the host's; it can only lower that ceiling. None "
+        "inherits the host's.",
+    )
     judge_model: str | None = Field(default=None, description="The judge model, where the kind is model-judged.")
     simulator_model: str | None = Field(default=None, description="The simulated user's model, where the kind has one.")
     cell_timeout_s: float | None = Field(
@@ -235,6 +270,15 @@ class LaunchArguments(EvalBaseModel):
             "provider's bad minute across every arm. sequential: one arm after another. concurrent: every arm side by side at its own "
             "width, the fastest, loading the providers with every arm at once, so one arm can take a provider's "
             "rationing. Latency under test runs the arms sequential and takes no other. Recorded on every run."
+        ),
+    )
+
+    spend_mode: SpendMode = Field(
+        default="apparatus",
+        description=(
+            "What the launch spends for, recorded on every run it starts: apparatus (the default: testing the "
+            "measurement itself) or decision (a powered comparison a decision rests on). monitoring is refused: only "
+            "a schedule's tick launches in it."
         ),
     )
 
@@ -317,13 +361,9 @@ def case_set_mint(host: EvalHost, arguments: CaseSetMint, scope_id: str) -> Case
     """Store the next version of a named case set: append-only, so a change is a new version, never an edit.
 
     :param host: The host whose store holds the set.
-    :ptype host: EvalHost
     :param arguments: The set, its template and its cases.
-    :ptype arguments: CaseSetMint
     :param scope_id: The scope the set lives in.
-    :ptype scope_id: str
     :return: The stored version.
-    :rtype: CaseSetLine
     :raises ValidationFailedError: Any refusal :func:`~threetears.evals.run.case_sets.mint_case_set` makes.
     :raises ConflictError: Another writer stored this version first.
     """
@@ -343,13 +383,9 @@ def case_sets_list(host: EvalHost, scope_id: str, *, name: str | None = None) ->
     """The scope's case sets — every version, or every version of one name.
 
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param name: Only this set's versions.
-    :ptype name: str | None
     :return: The listing.
-    :rtype: CaseSetListing
     """
     return CaseSetListing(case_sets=[_case_set_line(s) for s in host.storage.query_case_sets(scope_id, name=name)])
 
@@ -371,6 +407,7 @@ def _line(run: EvalRun) -> RunLine:
         created_at=run.created_at,
         archived=run.archived,
         labels=list(run.labels),
+        spend_mode=run.spend_mode,
     )
 
 
@@ -379,14 +416,10 @@ def templates_list(host: EvalHost, scope_id: str, *, archived: bool = False) -> 
     listing shows each name once, at the revision a launch by name runs.
 
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param archived: List the archived templates instead of the active ones (a reset template's older revisions among
         them).
-    :ptype archived: bool
     :return: The listing.
-    :rtype: TemplateListing
     """
     return TemplateListing(
         templates=[
@@ -409,15 +442,10 @@ def judge_configs_list(
     """The scope's judge configs — what a second judge's ``config_ids`` and a launch's ``judge_config_ids`` name.
 
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param rubric_dim_id: Only the configs asking for this dimension; None for every dimension's.
-    :ptype rubric_dim_id: str | None
     :param archived: List the archived (superseded) versions instead of the active ones.
-    :ptype archived: bool
     :return: The listing.
-    :rtype: JudgeConfigListing
     """
     return JudgeConfigListing(
         judge_configs=[
@@ -441,35 +469,64 @@ def runs_list(
     status: str | None = None,
     include_archived: bool = False,
     label: str | None = None,
+    spend_mode: SpendMode | Literal["not_stated"] | None = None,
+    cursor: str | None = None,
+    limit: int = LIST_PAGE_SIZE,
 ) -> RunListing:
-    """The scope's runs, and how many it matched that this build cannot read.
+    """One page of the scope's runs, newest first, how many on it this build cannot read, and the next page's cursor.
 
     An inventory, so a run this build's model cannot read is left out and counted rather than refusing the listing
-    (:func:`~threetears.evals.run.list_runs_disclosing`): the operator opening it is looking for a run, and one row
+    (:func:`~threetears.evals.run.reads.list_runs_page`): the operator opening it is looking for a run, and one row
     nothing can read must not hide every other. ``unreadable`` says how many, and ``runs_unreadable`` names them.
 
+    A page reads ``limit`` stored runs matching the status and archive filters. The label and spend-mode filters run
+    over those, so a narrowed page can list fewer, and ``filtered`` says how many were left out; ``next`` is set whenever a run remains
+    past the page, filtered or not, so reading until ``next`` is ``None`` reads every run once
+    (:mod:`~threetears.evals.kernel.list_pages`). The cursor is bound to the filters it was read with.
+
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param status: Only runs with this stored status.
-    :ptype status: str | None
     :param include_archived: List archived runs too.
-    :ptype include_archived: bool
     :param label: Only runs carrying this label (:func:`run_label`); None lists every run.
-    :ptype label: str | None
-    :return: The listing.
-    :rtype: RunListing
-    :raises ValidationFailedError: ``status`` is not a run status.
+    :param spend_mode: Only runs whose launch stated this mode (``apparatus``, ``decision``, ``monitoring``), or
+        ``not_stated`` for the runs stored before a launch recorded one; None lists every run.
+    :param cursor: The ``next`` of the page before; ``None`` reads the first page.
+    :param limit: The stored runs a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
+    :return: The page.
+    :raises ValidationFailedError: ``status`` is not a run status, ``spend_mode`` is not a mode nor ``not_stated``,
+        ``cursor`` is not one ``runs_list`` returned under these filters, or ``limit`` is out of range.
     :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
     """
     label = None if label is None else label.strip()
-    read = list_runs_disclosing(host, scope_id, status=status, include_archived=include_archived, label=label)
-    return RunListing(
-        runs=[_line(run) for run in read.runs],
+    try:
+        resolved = validate_status_filter(status)
+    except StatusFilterError as refused:
+        raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
+    if spend_mode is not None and spend_mode not in (*SPEND_MODES, "not_stated"):
+        raise ValidationFailedError(
+            f"spend_mode {spend_mode!r} is no spend mode",
+            remedy=f"name one of {', '.join(SPEND_MODES)}, or 'not_stated' for runs stored before a mode was recorded",
+        )
+    filters = {"status": resolved, "include_archived": include_archived, "label": label, "spend_mode": spend_mode}
+    page = list_runs_page(
+        host,
+        scope_id,
+        limit=check_page_limit(limit),
+        after=None if cursor is None else decode_list_cursor("runs_list", filters, cursor),
+        status=resolved,
         include_archived=include_archived,
         label=label,
-        unreadable=len(read.unreadable),
+        spend_mode=spend_mode,
+    )
+    return RunListing(
+        runs=[_line(run) for run in page.runs],
+        include_archived=include_archived,
+        label=label,
+        spend_mode=spend_mode,
+        unreadable=len(page.unreadable),
+        filtered=page.rows - len(page.runs) - len(page.unreadable),
+        next=None if page.after is None else encode_list_cursor("runs_list", filters, *page.after),
     )
 
 
@@ -490,11 +547,8 @@ def runs_unreadable(host: EvalHost, scope_id: str) -> UnreadableRunsListing:
 
     :param host: The host whose store is read; its listing elisions are left out of every row, which never changes
         whether a row reads.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :return: The listing.
-    :rtype: UnreadableRunsListing
     :raises StorageError: The store failed to answer.
     """
     scan = host.storage.scan_eval_runs(scope_id, elide_payload=host.profile.listing_elisions)
@@ -520,19 +574,22 @@ def run_get(host: EvalHost, run_id: str, scope_id: str) -> EvalSummary:
     """One run, summarised from its stored results.
 
     :param host: The host whose store holds the run.
-    :ptype host: EvalHost
     :param run_id: The run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :return: The summary.
-    :rtype: EvalSummary
     :raises NotFoundError: No run with that id in the scope.
     """
     return summarize_run(host, run_id, scope_id)
 
 
-async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -> JobsStarted:
+async def run_launch(
+    host: OpsHost,
+    arguments: LaunchArguments,
+    scope_id: str,
+    *,
+    schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
+) -> JobsStarted:
     """Admit a template's launch — one run per model — and start its arms and runs as one job.
 
     The call makes every refusal the launch makes before it spends and prices every arm against the cap its run is
@@ -542,13 +599,14 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
     launch (:class:`~threetears.evals.run.EvalLaunch`), whose poll names its runs once they start.
 
     :param host: The launching host.
-    :ptype host: OpsHost
     :param arguments: What the launch names.
-    :ptype arguments: LaunchArguments
     :param scope_id: The scope the template is read in and the runs live in.
-    :ptype scope_id: str
-    :return: The launch's one job (``launch:<launch id>``); its target is the template.
-    :rtype: JobsStarted
+    :param schedule: The schedule that launches it, recorded on the launch and its runs beside its spend mode; a
+        ``monitoring`` launch is refused without one. ``None`` for a launch no schedule makes.
+    :param launch_id: The id the launch is recorded under, minted by a caller that records it before launching (a
+        schedule's slot does, so a launch whose caller stopped before recording it is still found); None mints one.
+    :return: The launch's one job (``launch:<launch id>``); its target is the template. Its ``notices`` say what
+        admission found and did not refuse it for: a served-model check that could not be made.
     :raises NotFoundError: The template is not in the scope.
     :raises AdmissionRefusedError: The runs would pass the host's admission ceiling.
     :raises ValidationFailedError: Any refusal :func:`~threetears.evals.run.admit_launch` makes. A refusal a kind's
@@ -565,6 +623,7 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
         overlays=arguments.overlays,
         apparatus_settings=arguments.apparatus_settings,
         max_cost_usd=arguments.max_cost_usd,
+        max_metered_calls=arguments.max_metered_calls,
         judge_model=arguments.judge_model,
         simulator_model=arguments.simulator_model,
         scope_id=scope_id,
@@ -572,6 +631,9 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
         case_set=arguments.case_set,
         measure_latency=arguments.measure_latency,
         arm_schedule=arguments.arm_schedule,
+        spend_mode=arguments.spend_mode,
+        schedule=schedule,
+        launch_id=launch_id,
     )
     work = launch_job_work(
         host.launch,
@@ -585,22 +647,18 @@ async def run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -
         arm_schedule=resolve_arm_schedule(arguments.arm_schedule, measure_latency=arguments.measure_latency),
     )
     label = ", ".join(arguments.models) or "the kind's default model"
-    return await start_job(host, AdmittedJob(work=work, kind="launch", target_id=arguments.template_id, label=label))
+    started = await start_job(host, AdmittedJob(work=work, kind="launch", target_id=arguments.template_id, label=label))
+    return started.model_copy(update={"notices": list(admitted.notices)})
 
 
 def run_archive(host: EvalHost, run_id: str, scope_id: str, *, archived: bool) -> RunLine:
     """Archive or restore a run — reversible exclusion from every cohort.
 
     :param host: The host whose store holds the run.
-    :ptype host: EvalHost
     :param run_id: The run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param archived: ``True`` retires it, ``False`` restores it.
-    :ptype archived: bool
     :return: The run as persisted.
-    :rtype: RunLine
     :raises NotFoundError: No run with that id in the scope.
     """
     return _line(set_run_archived(host.storage, run_id, scope_id, archived=archived, profile=host.profile))
@@ -614,15 +672,10 @@ def run_label(host: EvalHost, run_id: str, scope_id: str, *, labels: list[str]) 
     context key or fingerprint is computed over it, so labelling a run moves none of them.
 
     :param host: The host whose store holds the run.
-    :ptype host: EvalHost
     :param run_id: The run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param labels: Its labels: each 1 to 64 characters once stripped, at most 16, stored sorted and each once.
-    :ptype labels: list[str]
     :return: The run as persisted.
-    :rtype: RunLine
     :raises ValidationFailedError: A label is blank or too long, or there are too many.
     :raises NotFoundError: No run with that id in the scope.
     :raises StorageError: The write did not land.
@@ -687,21 +740,13 @@ def result_rate(
     its own code calls :func:`~threetears.evals.run.rate_result` with ``rater_kind="person"`` itself.
 
     :param host: The host whose store holds the result.
-    :ptype host: EvalHost
     :param result_id: The result rated.
-    :ptype result_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param rubric_dim: The judged dimension, spelled as the result's score spells it.
-    :ptype rubric_dim: str
     :param score: The score, on the dimension's scale.
-    :ptype score: int
     :param reason: The agent's own words for the score.
-    :ptype reason: str
     :param rater: Who rated, as the calling surface names the agent.
-    :ptype rater: str
     :return: What was written.
-    :rtype: ResultRated
     :raises NotFoundError: No such result in the scope.
     :raises ValidationFailedError: The judge scored no such dimension, or the score is off its scale.
     :raises StorageError: The write failed.
@@ -771,28 +816,17 @@ def result_rate_person(
     A host check that raises is a defect in the host, not a refusal: it propagates, and nothing is written.
 
     :param host: The host whose store holds the result, and whose check attests the person.
-    :ptype host: EvalHost
     :param result_id: The result rated.
-    :ptype result_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param rubric_dim: The judged dimension, spelled as the result's score spells it.
-    :ptype rubric_dim: str
     :param score: The person's score, on the dimension's scale.
-    :ptype score: int
     :param reason: The person's own words for the score.
-    :ptype reason: str
     :param person: Who gave the rating, as the host names its people.
-    :ptype person: str
     :param source: Where the person gave it (a blind read's id).
-    :ptype source: str
     :param collected_by: The calling identity that relays it, as the host resolved it.
-    :ptype collected_by: str
     :param rated_at: When the person gave the rating, ISO-8601 with an offset and not in the future; ``None`` for
         now, the relay's own time.
-    :ptype rated_at: str | None
     :return: What was written, and what it replaced.
-    :rtype: ResultRated
     :raises EvalServiceError: Status 403: the host supplies no ``attests_person``, or it does not attest this caller
         for this person. Nothing is written.
     :raises ConflictError: ``rated_at`` is named, and the person's stored rating of the same thing was given later;
@@ -853,24 +887,15 @@ def attested_person(
     A host check that raises is a defect in the host, not a refusal: it propagates.
 
     :param host: The host whose check attests the person.
-    :ptype host: EvalHost
     :param scope_id: The scope the write would land in, as the host resolved it for the call.
-    :ptype scope_id: str
     :param collected_by: The calling identity that relays it, as the host resolved it.
-    :ptype collected_by: str
     :param person: Who the caller says it is from, in the caller's spelling.
-    :ptype person: str
     :param operation: The operation asking, as its log event names it (``eval.<operation> refused ...``).
-    :ptype operation: str
     :param what: What is relayed, as a refusal words it after "no" and "a" (``rating``, ``judge case``,
         ``reader verdict``).
-    :ptype what: str
     :param unchecked_remedy: The refusal's remedy when the host supplies no check.
-    :ptype unchecked_remedy: str
     :param refused_remedy: The refusal's remedy when the host's check refuses.
-    :ptype refused_remedy: str
     :return: The host's own name for the person, non-blank.
-    :rtype: str
     :raises EvalServiceError: Status 403: the host supplies no ``attests_person``, or it does not attest this caller
         for this person.
     :raises TypeError: The host's check returned something other than a non-blank name or ``None``: a defect in the
@@ -974,15 +999,10 @@ async def judge_repeat_estimate(
     ``would_start`` is its answer.
 
     :param host: The host: its store, its judge clients and its out-of-run cap.
-    :ptype host: OpsHost
     :param run_id: The finished run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param result_ids: The results to repeat; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :return: The estimate.
-    :rtype: JudgeRepeatEstimate
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: The run cannot be repeated.
     """
@@ -1002,16 +1022,11 @@ async def judge_repeat(
     :class:`~threetears.evals.run.JudgeRepeatReport`.
 
     :param host: The host: its store, its judge clients and its out-of-run cap.
-    :ptype host: OpsHost
     :param run_id: The finished run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param result_ids: The results to repeat; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :return: The repeat's one job (``action:<id>``, its record an :class:`~threetears.evals.run.EvalActionJob` under
         ``judge_repeat``); its label names the run.
-    :rtype: JobsStarted
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: The run cannot be repeated, or its calls are priced above the cap or cannot be
         priced under it — before any call.
@@ -1039,19 +1054,12 @@ async def judge_temperature_estimate(
     ``would_start`` is its answer.
 
     :param host: The host: its store, its judge clients and its out-of-run cap.
-    :ptype host: OpsHost
     :param run_id: The finished run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param selection: ``borderline`` (the default) or ``all`` scored dims.
-    :ptype selection: TemperatureSelection
     :param repeats: Calls per dim at each temperature.
-    :ptype repeats: int
     :param result_ids: The results to draw from; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :return: The estimate.
-    :rtype: JudgeTemperatureEstimate
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: The comparison cannot be made.
     """
@@ -1087,19 +1095,12 @@ async def judge_temperature(
     (:func:`~threetears.evals.analysis.read_judge_temperatures` over the record's answers) once it has completed.
 
     :param host: The host: its store, its judge clients, its out-of-run cap and its job manager.
-    :ptype host: OpsHost
     :param run_id: The finished run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param selection: ``borderline`` (the default) or ``all`` scored dims.
-    :ptype selection: TemperatureSelection
     :param repeats: Calls per dim at each temperature.
-    :ptype repeats: int
     :param result_ids: The results to draw from; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :return: The comparison's one job (``judge-temperature:<id>``); its target is the run.
-    :rtype: JobsStarted
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: The comparison cannot be made, or its calls are priced above the cap or cannot be
         priced under it — before any call.
@@ -1134,21 +1135,13 @@ async def judge_second_estimate(
     ``would_start`` is its answer.
 
     :param host: The host: its store, its judge clients and its out-of-run cap.
-    :ptype host: OpsHost
     :param run_id: The finished run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param judge: The second judge.
-    :ptype judge: SecondJudge
     :param sample_fraction: The share of the run's judgeable results to ask about, in ``(0, 1]``.
-    :ptype sample_fraction: float
     :param seed: The seed the share is drawn with.
-    :ptype seed: int
     :param result_ids: The results to draw from; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :return: The estimate.
-    :rtype: SecondJudgeEstimate
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: The run cannot be asked about.
     """
@@ -1185,23 +1178,14 @@ async def judge_second(
     agreement and drift its pairs read (:class:`~threetears.evals.ops.SecondJudgeRead`) — once it has completed.
 
     :param host: The host: its store, its judge clients, its out-of-run cap and its job manager.
-    :ptype host: OpsHost
     :param run_id: The finished run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param judge: The second judge: its model, its prompts, its temperature.
-    :ptype judge: SecondJudge
     :param sample_fraction: The share of the run's judgeable results to ask about, in ``(0, 1]``.
-    :ptype sample_fraction: float
     :param seed: The seed the share is drawn with.
-    :ptype seed: int
     :param result_ids: The results to draw from; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :param asked_by: The operation asking, recorded on the pass.
-    :ptype asked_by: SecondJudgeAskedBy
     :return: The pass's one job (``second-judge:<pass id>``); its target is the run.
-    :rtype: JobsStarted
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: The run cannot be asked about, or its calls are priced above the cap or cannot be
         priced under it — before any call.
@@ -1230,17 +1214,11 @@ async def judge_drift_check(
     movement between the two judges, never which one is right.
 
     :param host: The host: its store, its judge clients, its out-of-run cap and its job manager.
-    :ptype host: OpsHost
     :param run_id: The finished run whose stored evidence is re-scored.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param judge: The changed judge.
-    :ptype judge: SecondJudge
     :param result_ids: The frozen set to re-score; ``None`` for every result of the run.
-    :ptype result_ids: list[str] | None
     :return: The pass's one job, as :func:`judge_second` returns it.
-    :rtype: JobsStarted
     :raises NotFoundError: No run with that id, or a record it names does not load.
     :raises ValidationFailedError: As :func:`judge_second`.
     """
@@ -1264,15 +1242,10 @@ def run_delete(host: EvalHost, run_id: str, scope_id: str, *, confirm: str | Non
     by the run id they carry, never read, and it is refused only while a process may still hold it.
 
     :param host: The host whose store holds the run.
-    :ptype host: EvalHost
     :param run_id: The run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param confirm: Must echo ``run_id``.
-    :ptype confirm: str | None
     :return: What was removed.
-    :rtype: RunDeleted
     :raises NotFoundError: No run with that id in the scope — refused before ``confirm`` is read.
     :raises ValidationFailedError: ``confirm`` does not echo the id, or the run is still running (one this build
         cannot read: stored running under a lease that has not lapsed).

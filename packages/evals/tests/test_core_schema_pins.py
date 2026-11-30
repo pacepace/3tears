@@ -33,14 +33,17 @@ which also catches a validator tightening the JSON schema cannot show (the goal 
   its v15 fixture moved out of this released corpus the same way, unedited, its digest with it. A move is the one
   change a released corpus takes: the file leaves with its bytes, and no other frozen file is touched.
 
-The v15 corpus is the baseline of a release that has not been published: no store a released build wrote holds a
-v15 document yet, so while that is true a baseline change regenerates it in place rather than copying it. (The v14
-corpus it replaced was the pre-release baseline of ``.21`` to ``.24``, dropped with no upgrader when ``.25`` reset
-the baseline, since no release reads a pre-release store.) **A
-released version's corpus is never regenerated**: it is what an old store holds, and rewriting it would make the test
-that reads it vouch for the current build instead of for the stored past.
+The v15 corpus shipped: v0.93.0 and v0.94.0 hold it, so a store those releases wrote holds v15 documents, and it is
+frozen. (The v14 corpus it replaced was the pre-release baseline of ``.21`` to ``.24``, dropped with no upgrader when
+``.25`` reset the baseline, since no release reads a pre-release store.) **A released version's corpus is never
+regenerated**: it is what an old store holds, and rewriting it would make the test that reads it vouch for the current
+build instead of for the stored past. So an additive change (a minor) writes no fixture: bump the minor, re-pin the
+digests and ``PINNED_CORE_SCHEMA_MINOR`` here by hand (:func:`core_shape_digest` computes each), and the frozen
+corpus must still read. Only a major rebuilds the fixtures, and a major deletes every stored core document of the old
+version.
 
-**Regenerating the current corpus** is one command, from the repo root, which writes
+**Regenerating the current corpus** (after a major, or for a version no release shipped) is one command, from the
+repo root, which writes
 ``tests/fixtures/core_documents/v{CORE_SCHEMA_VERSION}/`` from :func:`~packages.evals.tests.stored_models.stored_sample`
 and re-pins ``CORE_SHAPE_DIGESTS`` and ``FIXTURE_DIGESTS`` below (it leaves ``PINNED_CORE_SCHEMA_VERSION`` and
 ``PINNED_CORE_SCHEMA_MINOR`` to the author)::
@@ -81,21 +84,24 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 11
+PINNED_CORE_SCHEMA_MINOR = 25
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    "eval_action_job": "fd38426230aa8defb5463895cf16d0f9b3c0f66e95566b37a909d31d62fd2aa5",
-    "eval_analysis_attempt": "bfe94eb9cd7432cab0ad07159fa5cab14b537c47e94fa4af93c6053519a20bf2",
-    "eval_generation_slot": "3a7d570ce32257468baa926d660dac48c1c3c5fa41e29865505c1a96c37500e1",
-    "eval_judge_temperature_check": "719c75232ce2eea8d67f3fc9d33802105aa6e80165a30626cb4bc61559f26325",
-    "eval_launch": "888bcd07010c4a41c2c0a590c09db20818c1f3caaa83956ec9b00f0d0f5c5dec",
-    "eval_out_of_run_spend": "a93d19ee8ab43310cfbd17d988166f7db00e0ba9957740d1be760b8c4aeb9427",
-    "eval_result": "23a221eaaacaeb50468c5b070f87e92a1735f7c2a4ff843c6df7f456300d8e20",
-    "eval_run": "f512f6aef2e65ac69b4b213cfc4580b9d2d0c878a8ae41e9720d6c69077bbae8",
-    "eval_second_judge_pass": "43a3955137ef0542fd708a227b10b933a5478f003fe863b7f72c387686356a0c",
-    "eval_sweep": "d29ed551352e57054eb4cc5461c93a0ee6444ef59497de668c165a06afcc8280",
-    "eval_trace": "2f70286c53130f7432af47545b751d42244f6450cede0a8e82e596c2a21ea12f",
+    # Re-taken under core 15.25: every core type's ``schema_minor`` default moved, a run and a launch gained
+    # ``spend_mode`` and ``schedule`` (``ScheduleStamp``), and a schedule's slot (``eval_schedule_fire``) is a new type.
+    "eval_action_job": "5a6c803370511054de0d4af098f86342687efbb0e75fa1bb6bda553ee8f25426",
+    "eval_analysis_attempt": "c380f6704ed7fc7b1ea3c5e3967fe335b341bdd8c15028625138595d87c3ebad",
+    "eval_generation_slot": "9c62386565f3b361793f804786eb803f3fa5d8fdd18d2aebf308588588f48c5b",
+    "eval_judge_temperature_check": "d7add7c93791a4ef74423f2fb3079a124cc3b3b7620e7ad9e41381b662ebe921",
+    "eval_launch": "fdb1b843d0eda27fe390a835fe0cd3c09be4e06af2422336a98720c2ebeed805",
+    "eval_out_of_run_spend": "34966be9c8e6f3ff3bbd10ec543fb2313355e02af4cc0b9e5955d25482305fbb",
+    "eval_result": "d0195cae0bfa58de019f28d17ea00a064e939cf7586741788d1c9301c9c8bde4",
+    "eval_run": "fd9e03231f4cc44ba0b04e5e4f61f8bf58273b74f258bdc9021dbd1912d2f44b",
+    "eval_schedule_fire": "4834e00f53ae9c7e9e77a14aa9e355b2123ea0278d4d606e4c6e71f77ecaa84e",
+    "eval_second_judge_pass": "560eab3bf787e3e5f1d02bc34a9ba854f9680e7eb02210de247cf1ec0a7bed83",
+    "eval_sweep": "e0222698a24793466fc66ed2bbeefd4dcc1e4fe52dfb44c87feb253943179baa",
+    "eval_trace": "c2ab337d4db4667df007c109cfac1cb763fa1fba2da8d00565c4d9396d6a2691",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
@@ -153,6 +159,9 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
             "cancel_request_reason",
         }
     ),
+    "eval_schedule_fire": frozenset(
+        {"id", "doc_type", "schema_version", "scope_id", "schedule_id", "state", "day", "due_at"}
+    ),
 }
 
 #: The frozen corpus: one directory per core version, one stored document per core type.
@@ -173,6 +182,8 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v15/eval_out_of_run_spend.json": "824e42313cdc4e5cc75cf3b5cf03215b42dd69be441c6471023d90b4ac5f94ef",
     "v15/eval_result.json": "667b8ceb1b0971c5a1550bedc2b16c0be976ba96e66ed63bcd3f3dd81ddbff15",
     "v15/eval_run.json": "3d9e6cebeb61e9915790c39553b2f84b5c0377445a61d54e1da43f31b4c7064d",
+    # A schedule's slot as core 15.25 first stores one: a daily slot whose launch completed, handed on.
+    "v15/eval_schedule_fire.json": "6a2ced73429e4734fd4a16fbb4c9665895378eec8471e1217068e57df21c7965",
     "v15/eval_second_judge_pass.json": "9109dc2d7ba6af78d70e159d4905fc9cb6b1272309bdaa7e7969d74e1f769ca6",
     "v15/eval_sweep.json": "bdc1dbb6e5149fe179b54e87de9707f1d84017aef01610c3d2619290b35dea92",
     "v15/eval_trace.json": "3ae2ac356dbf61a3c651713e95cf04a795c8479a028fc52f3a82ed7d74cb5927",

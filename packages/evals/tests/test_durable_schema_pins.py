@@ -1,7 +1,8 @@
 """The durable space's shape is pinned, and it is the one space where a major must ship an upgrader.
 
 ``schema/versioning.py`` splits what people author (templates, rubric dims, judge configs and their tombstones, case
-sets, test cases, calibration ratings, since durable v16 campaigns, and since a later minor the analyst's gap notes) out of
+sets, test cases, calibration ratings, since durable v16 campaigns, and since later minors the analyst's gap notes,
+blind reads and claim reads) out of
 the evidence core into a version space of its own, forked from core v15 at ``.26``. The core may reset its baseline (a stamp and a refusal, no steps); the durable space never does, so
 this file is the gate that holds it to its promise:
 
@@ -37,7 +38,6 @@ from threetears.evals.schema import versioning
 from threetears.evals.schema.base import CoreDocumentModel
 from threetears.evals.schema.versioning import (
     CORE_DOC_TYPES,
-    DURABLE_ADDRESSING_FIELDS,
     DURABLE_BASELINE_VERSION,
     DURABLE_DOC_TYPES,
     DURABLE_SCHEMA_MINOR,
@@ -55,20 +55,30 @@ NEVER_MOVES = 15
 PINNED_DURABLE_SCHEMA_VERSION = 17
 
 #: The ``DURABLE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_DURABLE_SCHEMA_MINOR = 0
+PINNED_DURABLE_SCHEMA_MINOR = 12
 
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
-    "calibration_rating": "8477ebd5e374d893776e65a7e731e0f38631146dc58ce107d5ee12e849d2ea46",
-    "case_set": "8f0165d26d157517528f3ee5d3e09cff75405025ae3643abbbf5f661f99ae197",
-    "eval_analyst_gap": "e0ac1f149ed22d466e610dff66dcc1c34af0ddc552a47dac5a153ff6e5d62836",
-    "eval_campaign": "96ceb75b5776dd0c5812054dcac4d013357131035d10087ca2b43af09b556f44",
-    "eval_template": "95d91727e479a9e99529ceb4bc2cc2c3dc0d2b62574cc3ac14a0d5cd6e1179b4",
-    "eval_test_case": "97a970e4edfe2100ff9b65de77fc83d164a133764833f35c7b792aec890be5fb",
-    "judge_config": "45695e6285c81ac8033850d9a8e62bfd227ac5cb86ab0de0e756fbb34d151faa",
-    "judge_config_tombstone": "27d8ee74be598ae29c60bd1f3e865d819bded0f623cfa58ae6b1c6f92a9ae4bc",
-    "rubric_dim": "c857ffe7dd2ce098fca9578474350074c9fb7a9f7e6e71601d85bf2a077a2793",
-    "rubric_dim_tombstone": "9737ebc5236c74117d12d9232630daf544076e0643504096675ace2dacc44507",
+    # Re-taken under durable 17.12: every durable type's ``schema_minor`` default moved, and the schedule
+    # (``eval_schedule``) is a new type. (Under 17.11 a rating's shape gained ``confirmed_draft`` (``ConfirmedDraft``);
+    # under 17.10 the claim read (``claim_read``) was a new type; under 17.9 the
+    # template's shape gained ``claim_criteria`` and ``claim_unit_names``; under 17.8 the test case's reference key gained
+    # ``context``; under 17.7 the test case's shape gained ``reference`` (``ReferenceKey``); under 17.6 the campaign's
+    # gained ``Aspect.undo`` and ``Aspect.undo_ignored``; under 17.5 the blind read's gained ``BlindPreference.shares``
+    # and ``stake_items``.)
+    "blind_read": "458419e625f61ef9edbd9b361c03fe6bf4ba2273c9edf3a7f34f10b052002f34",
+    "calibration_rating": "8c3978824da9b9dfdae539e8efe6c495ca7a6d1a78caaae1fdcb2dda813a9325",
+    "case_set": "860baa0765ea639fc7122e397c24c37ebc42145b39f231068ab57a5d46a99e98",
+    "claim_read": "0d21ae91586218612a3f6a3af7e3ec55d55ffecdc89f02372be6293ca586c2c8",
+    "eval_analyst_gap": "e28c62d3e39d8c13a6f9606276e7bde08163ffdfe4e1e8f7bdca998e4c178723",
+    "eval_campaign": "66624f4c1511ba7ce9da34b37eee3a11aee73948f1af7a58e2e96b5b908942f7",
+    "eval_schedule": "6147d2aee3fbd9f0e869ae0ac64800bd9270b811ab37b28fc7ea2be423f4d3af",
+    "eval_template": "e42af463ccba37bbebd2420f6a397d793bbe238044b98f3f9d0ec5e3fe94be16",
+    "eval_test_case": "ce3055e31cffddcf0984194eabbe5bf8ecc7f93c819cd325466982b5573b2a58",
+    "judge_config": "65b9181aca50d38098983a78f1021674868a390585c9b5661d203ca9ab4c36d8",
+    "judge_config_tombstone": "6ad5ae119c4766628313b5f684a71526a6f9d05a9d1ea517bea14031dcba0641",
+    "rubric_dim": "a407d183fbaae53318a45068167c191dfa0c8b1efd4286dbb6b31d15e2a5f407",
+    "rubric_dim_tombstone": "f6a0b266fa2554d74ceb4e97e704094f4bc3eb5c30671470f035d831a7813247",
 }
 
 #: The fields the store addresses each durable type by, pinned: a durable step may never touch one.
@@ -99,6 +109,9 @@ PINNED_DURABLE_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
         {"id", "doc_type", "schema_version", "scope_id", "subject_id", "behavior", "archived", "created_at"}
     ),
     "eval_analyst_gap": frozenset({"id", "doc_type", "schema_version", "scope_id", "created_at"}),
+    "blind_read": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "created_at"}),
+    "claim_read": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "created_at"}),
+    "eval_schedule": frozenset({"id", "doc_type", "schema_version", "scope_id", "created_at"}),
 }
 
 #: The frozen durable corpus: one directory per durable major, one stored document per durable type.
@@ -127,10 +140,17 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v16/judge_config_tombstone.json": "4831dcf1c41fa3725f578d2119d046473c832cec7fb25a3ab04fa57d5b26eea7",
     "v16/rubric_dim.json": "34a340255217cbafb3b9be7c6517d3b200b77aa07aedf77c32f06b372db3bc45",
     "v16/rubric_dim_tombstone.json": "374d32a4b7497c976dec064095209bffd224d861dac6f17b492366e60034ad09",
+    # Re-written from its stored sample (unshipped 17.4, #1208): the report now holds agreement counts for a person and
+    # a served model and a reviewer check, where it held none; its person's preference names no served model.
+    "v17/blind_read.json": "abedc5ff4965a019f10656233c0384347a4e0471aa044f51371edd6cbd2e2e71",
+    # A claim read as durable 17.10 first stores one: a supported claim drawn by truth verdict, answered by one person.
+    "v17/claim_read.json": "0a97bb900a5bea7a8846d7de6e61323e074a5ff13915afd7a1615d49666c2e20",
     "v17/calibration_rating.json": "64213ddc7847462b483759ce1ee07928b2245c1c6572deabaebe1801d3044370",
     "v17/eval_analyst_gap.json": "a3a45b37c6417984f079bc78856bfd29a852bd62a8b2971eabe91ea202220258",
     "v17/case_set.json": "60fa982745ed59772ca13d6a5637efd2abf6d8226fe101635370e0fae4a08129",
     "v17/eval_campaign.json": "0613719edaf6c065fc0a6c0a8a817201f4816b9a46228e488c7cdbc7215d9556",
+    # A schedule as durable 17.12 first stores one: a daily schedule at version 2, watching cost.
+    "v17/eval_schedule.json": "af5ebf6e76b7d113e37bc45c9b642cf53e9a68c023d670b441ee5fc9938c7e10",
     "v17/eval_template.json": "0545ce364d5b9d53bc4d43f72dcda0fe94d3c9a85df18a154c4fed2603794a33",
     "v17/eval_test_case.json": "beee7e08a6e2eb89c221f609bc0f080f5b7004427434d643f89ec14561614abd",
     "v17/judge_config.json": "7fd4653547ff67d5b376a778c16ffec8c5b822777c2e9d7a5d14665e22242743",
@@ -200,9 +220,9 @@ def test_a_change_to_a_shape_the_core_embeds_too_moves_a_durable_pin() -> None:
 
 
 def test_the_durable_addressing_fields_are_pinned_and_are_fields() -> None:
-    assert dict(DURABLE_ADDRESSING_FIELDS) == PINNED_DURABLE_ADDRESSING_FIELDS
+    assert set(PINNED_DURABLE_ADDRESSING_FIELDS) == DURABLE_DOC_TYPES
     for doc_type, model in _durable_models().items():
-        missing = DURABLE_ADDRESSING_FIELDS[doc_type] - set(model.model_fields)
+        missing = PINNED_DURABLE_ADDRESSING_FIELDS[doc_type] - set(model.model_fields)
         assert not missing, f"{model.__name__} has no field {sorted(missing)} the store addresses it by"
 
 

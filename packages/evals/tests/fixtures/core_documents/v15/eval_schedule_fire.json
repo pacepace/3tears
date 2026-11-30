@@ -1,0 +1,25 @@
+{
+  "boundary": [],
+  "day": "2026-07-20",
+  "decided_at": "2026-07-20T05:00:01+00:00",
+  "doc_type": "eval_schedule_fire",
+  "due_at": "2026-07-20T05:00:00+00:00",
+  "id": "schedule:nightly:daily:2026-07-20",
+  "launch_id": "launch-1",
+  "outcome": "completed",
+  "reason": null,
+  "reported": true,
+  "reserved_usd": 1.0,
+  "run_ids": [
+    "run-1"
+  ],
+  "schedule_id": "schedule:nightly",
+  "schedule_version": 1,
+  "schema_minor": 25,
+  "schema_version": 15,
+  "scope_id": "uni-1",
+  "settled_at": "2026-07-20T06:00:00+00:00",
+  "slot": "daily:2026-07-20",
+  "spend_mode": "monitoring",
+  "state": "settled"
+}

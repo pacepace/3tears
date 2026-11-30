@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -33,6 +33,7 @@ from threetears.evals.providers import (
     ProviderError,
     describe_failure,
 )
+from threetears.evals.kernel import RoleUsageLedger
 from threetears.evals.schema import ClientRequestSettings, ProviderFailure
 from threetears.evals.testing import (
     RecordedCompletions,
@@ -676,6 +677,59 @@ async def test_an_error_in_a_200_body_is_a_failure_not_a_reply() -> None:
         )
 
 
+#: OpenRouter's budget 403 as its errors page shows it: a guardrail, workspace or key budget spent, rejected before any
+#: provider, with when the window rolls over.
+ROUTER_BUDGET_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": (
+            "Budget limit exceeded (weekly limit). Contact your org admin. $52.00 of $50.00 used; "
+            "resets 2026-10-12T00:00:00.000Z."
+        ),
+        "metadata": {
+            "limit_source": "openrouter_guardrail_budget",
+            "scope": "workspace_default_member",
+            "limit_usd": 50,
+            "spend_usd": 52,
+            "resets_at": "2026-10-12T00:00:00.000Z",
+            "remedy_hint": "Wait for the budget window to reset (see metadata.resets_at).",
+        },
+    }
+}
+
+#: OpenRouter's guardrail 403 as its errors page shows it: the request's content matched a blocked pattern.
+ROUTER_GUARDRAIL_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": "Request blocked: prompt injection patterns detected",
+        "metadata": {"patterns": ["ignore all previous instructions"]},
+    }
+}
+
+#: OpenRouter's moderation 403, its metadata the errors page's ``ModerationErrorMetadata``.
+ROUTER_MODERATION_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": "Input was flagged",
+        "metadata": {
+            "reasons": ["violence"],
+            "flagged_input": "a passage...the rest",
+            "provider_name": "Moderator",
+            "model_slug": "vendor/m",
+        },
+    }
+}
+
+#: OpenRouter's 403 for a key that lacks a permission: its typed ``error_type`` and no content metadata.
+ROUTER_PERMISSION_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": "This key lacks the required permission",
+        "metadata": {"error_type": "permission_denied"},
+    }
+}
+
+
 @pytest.mark.parametrize(
     ("provider_name", "status", "body", "owner"),
     [
@@ -690,6 +744,29 @@ async def test_an_error_in_a_200_body_is_a_failure_not_a_reply() -> None:
             "account",
         ),
         ("openai", 429, {"error": {"message": "quota", "code": "insufficient_quota"}}, "account"),
+        # OpenRouter's 403 is the account's unless its body says the request's content was blocked: a spent budget,
+        # a key lacking a permission, a message alone, and a body that is not JSON.
+        ("openrouter", 403, ROUTER_BUDGET_403, "account"),
+        ("openrouter", 403, ROUTER_PERMISSION_403, "account"),
+        ("openrouter", 403, {"error": {"message": "flagged by moderation"}}, "account"),
+        ("openrouter", 403, "<html>Forbidden</html>", "account"),
+        ("openrouter", 403, {"error": {"code": 403, "message": "no", "metadata": "patterns"}}, "account"),
+        # A spent budget is the account's whatever else its metadata carries: no filter saw the call.
+        (
+            "openrouter",
+            403,
+            {"error": {"code": 403, "message": "Budget", "metadata": {"limit_source": "x", "patterns": ["y"]}}},
+            "account",
+        ),
+        # Another provider's 403 is the account's, content metadata or not.
+        (
+            "anthropic",
+            403,
+            {"error": {"type": "permission_error", "message": "x", "metadata": {"patterns": []}}},
+            "account",
+        ),
+        ("openai", 403, {"error": {"message": "x", "metadata": {"reasons": ["violence"]}}}, "account"),
+        ("openai", 403, {"error": {"message": "x", "metadata": {"error_type": "content_policy_violation"}}}, "account"),
         # The provider: it declined the call (rate-limited, overloaded or unavailable), which says nothing about the
         # model.
         ("openai", 429, {"error": {"message": "slow down", "code": "rate_limit_exceeded"}}, "provider"),
@@ -704,8 +781,17 @@ async def test_an_error_in_a_200_body_is_a_failure_not_a_reply() -> None:
         ),
         ("openrouter", 503, {"error": {"code": 503, "message": "No available provider"}}, "provider"),
         ("openai", 503, "<html>Service Unavailable</html>", "provider"),
-        # The candidate: everything else, charged as any failure.
-        ("openrouter", 403, {"error": {"message": "flagged by moderation"}}, "candidate"),
+        # The candidate: OpenRouter's 403 for the request's content (a guardrail's patterns, moderation's metadata,
+        # or a typed content flag or refusal, on either wire), and everything else, charged as any failure.
+        ("openrouter", 403, ROUTER_GUARDRAIL_403, "candidate"),
+        ("openrouter", 403, ROUTER_MODERATION_403, "candidate"),
+        (
+            "openrouter",
+            403,
+            {"error": {"code": 403, "message": "flagged", "metadata": {"error_type": "content_policy_violation"}}},
+            "candidate",
+        ),
+        ("openrouter", 403, {"error": {"code": 403, "message": "declined", "error_type": "refusal"}}, "candidate"),
         ("anthropic", 400, {"error": {"type": "invalid_request_error", "message": "bad request"}}, "candidate"),
         ("openai", 500, "<html>oops</html>", "candidate"),
         (
@@ -727,6 +813,69 @@ def test_whose_failure_a_providers_answer_is_read_off_its_status_and_body(
     error = error_from_response(provider_name, status, raw)
     assert error.owner == owner
     assert describe_failure(error).owner == owner
+
+
+def test_an_openrouter_budget_403_says_when_the_budget_resets_and_is_no_spent_credit() -> None:
+    """A spent budget stops the run as the account's until its window rolls over; it is not spent credit."""
+    from threetears.evals.providers.failures import error_from_response
+
+    error = error_from_response("openrouter", 403, json.dumps(ROUTER_BUDGET_403))
+    assert (error.owner, error.credit_spent) == ("account", False)
+    assert error.resets_at == datetime(2026, 10, 12, tzinfo=UTC)
+    assert str(error) == f"openrouter 403: {ROUTER_BUDGET_403['error']['message']}"
+
+
+@pytest.mark.parametrize(
+    ("resets", "expected"),
+    [
+        (None, None),  # a lifetime budget
+        ("not a time", None),
+        ("2026-10-12T02:00:00+02:00", datetime(2026, 10, 12, tzinfo=UTC)),
+        ("2026-10-12T00:00:00", datetime(2026, 10, 12, tzinfo=UTC)),
+    ],
+    ids=["lifetime", "unreadable", "offset", "naive-read-as-utc"],
+)
+def test_a_budget_403_reset_is_an_instant_in_utc_or_none(resets: str | None, expected: datetime | None) -> None:
+    from threetears.evals.providers.failures import error_from_response
+
+    body = {"error": {"code": 403, "message": "Budget", "metadata": {"limit_source": "x", "resets_at": resets}}}
+    error = error_from_response("openrouter", 403, json.dumps(body))
+    assert (error.owner, error.resets_at) == ("account", expected)
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "status", "body"),
+    [
+        ("openrouter", 403, ROUTER_GUARDRAIL_403),
+        ("openrouter", 403, ROUTER_MODERATION_403),
+        ("openrouter", 403, ROUTER_PERMISSION_403),
+        ("openrouter", 403, "<html>Forbidden</html>"),
+        (
+            "openrouter",
+            402,
+            {"error": {"code": 402, "message": "Budget", "metadata": ROUTER_BUDGET_403["error"]["metadata"]}},
+        ),
+        ("anthropic", 403, ROUTER_BUDGET_403),
+        ("openai", 403, ROUTER_BUDGET_403),
+    ],
+)
+def test_no_answer_but_an_openrouter_budget_403_names_a_reset(provider_name: Any, status: int, body: object) -> None:
+    from threetears.evals.providers.failures import error_from_response
+
+    raw = body if isinstance(body, str) else json.dumps(body)
+    assert error_from_response(provider_name, status, raw).resets_at is None
+
+
+@pytest.mark.parametrize(
+    ("body", "owner"),
+    [(ROUTER_GUARDRAIL_403, "candidate"), (ROUTER_BUDGET_403, "account"), (ROUTER_PERMISSION_403, "account")],
+)
+def test_an_openrouter_403_in_a_200_body_is_owned_by_its_metadata(body: dict[str, Any], owner: str) -> None:
+    from threetears.evals.providers.wire import read_reply
+
+    with pytest.raises(ProviderError) as raised:
+        read_reply("openrouter", "vendor/m", 200, body)
+    assert (raised.value.status, raised.value.owner) == (403, owner)
 
 
 @pytest.mark.parametrize(
@@ -915,6 +1064,76 @@ async def test_a_resend_lost_on_the_way_raises_the_decline_before_it_never_the_t
     assert describe_failure(raised.value).owner == "provider"
 
 
+async def test_a_call_the_server_dropped_with_no_response_is_sent_again_once() -> None:
+    """A completion changes nothing but what it bills, so a first send dropped with no response is sent again, once,
+    after the first wait; a call that drops on its resend too raises the first drop, from the second."""
+    status, reply = message("answered")
+    sent: list[int] = []
+
+    def dropped_then_answered(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+        return httpx.Response(status, json=reply)
+
+    waits = Waits()
+    completion = await answering(dropped_then_answered, waits).generate(system="", user="x")
+    assert len(sent) == 2 and waits.asked == [1.0] and completion.content == "answered"
+    # The first send may have been served and billed: the completion names it and counts it, and so does its usage row.
+    assert completion.resent_after == (
+        "the connection broke before any response began (RemoteProtocolError: Server disconnected without sending a "
+        "response.), so the provider may have served and billed the call",
+    )
+    assert completion.maybe_billed_sends == 1
+    ledger = RoleUsageLedger(role="judge")
+    ledger.add_llm_result(completion)
+    (row,) = ledger.rows()
+    assert (row.call_count, row.maybe_billed_sends) == (1, 1)
+    assert row.model_dump(mode="json")["maybe_billed_sends"] == 1
+
+    drops: list[httpx.RemoteProtocolError] = []
+
+    def always_dropped(request: httpx.Request) -> httpx.Response:
+        drops.append(httpx.RemoteProtocolError(f"drop {len(drops) + 1}", request=request))
+        raise drops[-1]
+
+    with pytest.raises(httpx.RemoteProtocolError) as raised:
+        await answering(always_dropped, Waits()).generate(system="", user="x")
+    assert len(drops) == 2 and raised.value is drops[0] and raised.value.__cause__ is drops[1]
+
+
+class _CutShort(httpx.AsyncByteStream):
+    """A response body the connection broke part-way through: the response began, so the call was served."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"model": "claude-haiku-5-5", "content": ['
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+async def test_a_response_cut_short_while_its_body_is_read_is_raised_never_sent_again() -> None:
+    """The same exception type as a drop with no response, but the provider served this one and billed it."""
+    sent: list[int] = []
+
+    def begun_then_cut(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=_CutShort())
+
+    waits = Waits()
+    with pytest.raises(httpx.RemoteProtocolError, match="peer closed connection"):
+        await answering(begun_then_cut, waits).generate(system="", user="x")
+    assert len(sent) == 1 and waits.asked == []
+
+
+async def test_a_call_answered_first_time_names_no_resend_and_its_row_counts_none() -> None:
+    status, reply = message("answered")
+    completion = await answering(Answers((status, reply, {})), Waits()).generate(system="", user="x")
+    assert (completion.resent_after, completion.maybe_billed_sends) == ((), 0)
+    ledger = RoleUsageLedger(role="judge")
+    ledger.add_llm_result(completion)
+    (row,) = ledger.rows()
+    assert row.maybe_billed_sends is None and "maybe_billed_sends" not in row.model_dump(mode="json")
+
+
 async def test_a_derived_model_keeps_its_retry_policy() -> None:
     status, reply = message()
     server, waits = Answers((529, _OVERLOADED, {}), (status, reply, {})), Waits()
@@ -996,9 +1215,9 @@ def test_a_failure_that_is_not_a_providers_answer_is_the_candidates(exc: BaseExc
     assert describe_failure(exc).owner == "candidate"
 
 
-def test_an_owner_outside_the_three_is_refused_at_construction() -> None:
+def test_an_owner_outside_the_four_is_refused_at_construction() -> None:
     with pytest.raises(
-        ValueError, match="ProviderFailure.owner is 'Provider'; it is one of account, provider, candidate"
+        ValueError, match="ProviderFailure.owner is 'Provider'; it is one of account, provider, unserved, candidate"
     ):
         ProviderFailure("openrouter 429: slow down", payload_withheld=False, owner="Provider")  # type: ignore[arg-type]
 
