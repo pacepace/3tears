@@ -198,6 +198,8 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # The blind read's stored shapes: a draw, a sheet, answers and what a close found. No host is named.
     "schema/blind_read.py",
     "schema/claim_read.py",
+    # A schedule and its slots' records: a launch re-run unattended, which a host fills. No host is named.
+    "schema/schedule.py",
     # The one function reading a lever id as words, which every surface naming a lever calls.
     "schema/lever_words.py",
     # A case's reference key, which a host fills, and the case material a judge reads it as. No host is named.
@@ -217,6 +219,8 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     "kernel/chart_query.py",
     # The snapshot every analyst tool reads: one report input frozen whole, in the engine's vocabulary.
     "kernel/report_snapshot.py",
+    # How a document too large for one row is stored: a head and its parts, in the engine's vocabulary.
+    "kernel/stored_parts.py",
     # The report document the analyst writes from a snapshot, and its stored form: the engine's vocabulary too.
     "kernel/report_doc.py",
     "kernel/analyst_gap.py",

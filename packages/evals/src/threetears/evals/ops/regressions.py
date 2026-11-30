@@ -17,6 +17,11 @@ runs, so a run that ended any other way is not a point on it and has no step to 
 the completed run is delivered — the step out of it into a later run, where one exists, was that later run's
 to report.
 
+**Which step.** Called as a run-end hook, the step is from the contestant's previous completed run in the subject's
+history, whoever launched it. Called with ``against`` (a schedule's tick names its previous completed run's), the
+step is from those runs alone: the series is read over them and the run, so a hand launch or another schedule's run
+of the same contestant in between is never what the run is compared with.
+
 **Which measures fire.** A code-graded measure (:func:`~threetears.evals.kernel.metrics.is_code_graded`)
 fires on its flag. A judged measure — the composite, either dual axis, or a host measure whose family a judge
 grades — fires only when every judge behind the step's scores, on both runs, is ``calibrated``
@@ -41,6 +46,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Protocol
 
 from pydantic import Field
@@ -73,6 +79,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.lenses import scope_history
 from threetears.evals.run.reads import list_runs
 from threetears.evals.schema.logs import contain, get_logger
+from threetears.evals.schema.models import EvalRun
 
 log = get_logger(__name__)
 
@@ -181,17 +188,20 @@ class RegressionWatch:
             except HistoryError as e:
                 raise ValueError(f"a regression watch cannot track {measure!r}: {e}") from e
 
-    async def __call__(self, run_id: str, scope_id: str, status: str) -> None:
+    async def __call__(self, run_id: str, scope_id: str, status: str, *, against: Sequence[str] | None = None) -> None:
         """Check a run that ended, and deliver each regression found, each on its own.
 
         :param run_id: The run.
         :param scope_id: Its scope.
         :param status: The terminal status recorded. Anything but ``completed`` is not a point on the history.
+        :param against: The runs the step is read from, as :meth:`check` takes them; None reads the subject's history.
         """
         if status != "completed":
             return
         try:
-            alerts = await run_blocking(self.host.blocking_executor, self.check, run_id, scope_id)
+            alerts = await run_blocking(
+                self.host.blocking_executor, partial(self.check, run_id, scope_id, against=against)
+            )
         except ValidationFailedError as refused:
             # The history refused the read: no measure of this run was checked, and nobody waits on a run-end hook,
             # so the operator hears it here, at ERROR, every time. In the watch's own words: the history's remedy
@@ -232,7 +242,7 @@ class RegressionWatch:
                     level="error",
                 )
 
-    def check(self, run_id: str, scope_id: str) -> list[RegressionAlert]:
+    def check(self, run_id: str, scope_id: str, *, against: Sequence[str] | None = None) -> list[RegressionAlert]:
         """The regressions on the step into ``run_id``, over every tracked measure, that may fire.
 
         Synchronous and side-effect free — it reads the store and delivers nothing — so a host can ask it
@@ -240,6 +250,9 @@ class RegressionWatch:
 
         :param run_id: The run whose step to check.
         :param scope_id: Its scope.
+        :param against: The completed runs the step is read from: the history is read over these and ``run_id`` alone,
+            so each contestant's step is from its run among them. None reads the subject's whole history, the step from
+            the contestant's previous completed run of any launch.
         :return: One alert per tracked measure and contestant whose step into the run reads ``regressed`` and may
             fire, in the order the measures were named.
         :raises ValidationFailedError: The history was refused: the run's subject alone is past the read tier's
@@ -253,27 +266,39 @@ class RegressionWatch:
         # fits. A run no longer stored reads the whole scope's history.
         run = self.host.storage.load_eval_run(run_id, scope_id)
         subject_id = run.subject_snapshot.subject_id if run is not None else None
+        step = None if against is None else self._step_read(run_id, scope_id, against)
+        # Whether a judged step's tiers were read on the subject's results alone: as its history read them, or, for a
+        # step read over named runs, as a history of the subject would have.
+        narrowed: str | None = None
         for measure in self.measures:
-            history = scope_history(
-                self.host,
-                scope_id,
-                metric=measure,
-                min_absolute_change=self.min_absolute_change,
-                min_relative_change=self.min_relative_change,
-                subject_id=subject_id,
-            )
+            if step is None:
+                history = scope_history(
+                    self.host,
+                    scope_id,
+                    metric=measure,
+                    min_absolute_change=self.min_absolute_change,
+                    min_relative_change=self.min_relative_change,
+                    subject_id=subject_id,
+                )
+            else:
+                history = self._step_history(step, measure, subject_id)
             graded_by = _graded_by(history, self.host)
             for series in history.series:
-                step = _step_into(series, run_id)
-                if step is None:
+                stepped = _step_into(series, run_id)
+                if stepped is None:
                     continue
-                previous_run_id, flag = step
+                previous_run_id, flag = stepped
                 tier: JudgedEvidenceTier | None = None
                 if graded_by == "judge":
                     if results is None:
                         # The read the history made: the whole scope when it fit the budget, else the subject's runs
-                        # alone, which the history found within it.
-                        results = self._judged_results(scope_id, subject_id, narrowed=history.narrowed_read_disclosure)
+                        # alone, which the history found within it. A step read over named runs read no scope, so its
+                        # judges are tiered as a history of the subject would have read them.
+                        if step is None:
+                            narrowed = history.narrowed_read_disclosure
+                        elif subject_id is not None and not self._scope_fits(scope_id):
+                            narrowed = "the subject's runs alone"
+                        results = self._judged_results(scope_id, subject_id, narrowed=narrowed)
                     if tiers is None:
                         tiers = judge_evidence_tiers(
                             judge_agreement(self.host.storage.query_calibration_ratings(scope_id), results),
@@ -311,12 +336,47 @@ class RegressionWatch:
                         evidence_tier=tier,
                         narrowed_read_disclosure=(
                             narrowed_read_disclosure(subject_id, budget=read_tier.READING_BUDGET, tiers=True)
-                            if graded_by == "judge" and history.narrowed_read_disclosure and subject_id is not None
+                            if graded_by == "judge"
+                            and (history.narrowed_read_disclosure if step is None else narrowed)
+                            and subject_id is not None
                             else None
                         ),
                     )
                 )
         return alerts
+
+    def _step_read(self, run_id: str, scope_id: str, against: Sequence[str]) -> _StepRead:
+        """The completed runs a named step is read over, ``against`` and ``run_id``, and their results' readings."""
+        run_ids = [*dict.fromkeys([*against, run_id])]
+        runs = [run for run in self.host.storage.load_eval_runs(run_ids, scope_id) if run.status == "completed"]
+        results: list[ResultView] = list(self.host.storage.iter_result_readings([run.id for run in runs], scope_id))
+        return _StepRead(runs=runs, results=results)
+
+    def _step_history(self, step: _StepRead, measure: str, subject_id: str | None) -> HistoryResult:
+        """One measure seriesed over a named step's runs alone, as the history lens series a scope's.
+
+        :raises ValidationFailedError: The measure cannot be seriesed.
+        """
+        try:
+            return compute_history(
+                list(step.runs),
+                step.results,
+                metric=measure,
+                min_absolute_change=self.min_absolute_change,
+                min_relative_change=self.min_relative_change,
+                subject_id=subject_id,
+                known_run_ids={run.id for run in step.runs},
+                archived_run_ids=set(),
+                profile=self.host.profile,
+            )
+        except HistoryError as refused:
+            raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
+
+    def _scope_fits(self, scope_id: str) -> bool:
+        """Whether the scope's runs promise no more results than the read tier's budget: the test a history makes
+        before it reads the scope whole."""
+        runs = list_runs(self.host, scope_id, include_archived=True)
+        return sum(read_tier.results_estimate(run) for run in runs) <= read_tier.READING_BUDGET
 
     def _judged_results(self, scope_id: str, subject_id: str | None, *, narrowed: str | None) -> list[ResultView]:
         """The results a judged step's tiers are read over: the scope's, or, when the history read one subject's runs
@@ -342,6 +402,14 @@ class RegressionWatch:
             _JUDGED_TIERS, scope_id, subject_runs, budget=budget, how=_NARROW_THE_JUDGED_TIERS, returned=len(results)
         )
         return results
+
+
+@dataclass(frozen=True)
+class _StepRead:
+    """The runs a named step is read over, completed ones alone, and their results' readings."""
+
+    runs: Sequence[EvalRun]
+    results: Sequence[ResultView]
 
 
 #: The read a judged step's evidence tiers are refused as past the read budget.

@@ -103,6 +103,8 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`CatalogRubricDim`** · model · A reusable rubric dimension in the shared catalog.
 - **`CellIdentity`** · dataclass · Which cell execution a stretch of work belongs to.
 - **`CellTrace`** · dataclass · What one cell's tracing yielded — filled by the sink, read by the engine.
+- **`ClaimCriterion`** · model · One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
+- **`ClaimEvidence`** · model · What a cell's claims are listed from and graded against, as its kind rendered it.
 - **`ClientRequestSettings`** · *host contract* · model · Request parameters for one apparatus role's LLM call: what the engine ASKED for, or what a request was SENT with.
 - **`CompletionClient`** · *host contract* · protocol · The completion port eval is constructed with.
 - **`CompletionProtocolDefect`** · *host contract* · exception · A host's completion does not meet the `CompletionResult` protocol, found while the engine read it.
@@ -118,10 +120,12 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`EvalTemplate`** · *host contract* · model · Abstract scenario blueprint — subject-agnostic, domain-level.
 - **`EvalTestCase`** · *host contract* · model · Concrete, immutable inputs generated from an `EvalTemplate`.
 - **`EvalTrace`** · *host contract* · model · The candidate's output, what its judge read, and the OTel spans — stored beside a result, not inside it.
+- **`EvidenceDocument`** · model · One document a cell's claims may be checked against: case evidence, or one the candidate itself was given.
 - **`ExternalSpend`** · dataclass · One caller's report of what a provider call (or a batch of them) consumed.
 - **`GoalCheckControl`** · model · One goal check's intent, and the end state that proves it discriminates.
 - **`GoalCheckControls`** · model · Proof, at authoring, that each of a template's goal checks can tell its outcomes apart.
 - **`GoalStateOutcome`** · model · One judge-free fact a candidate's execution established, and whether it held.
+- **`GradedClaim`** · model · One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - **`IntervalScale`** · *host contract* · model · A real number with real spacing — `0.4`, `15`, `2000ms`.
 - **`JudgeConfig`** · model · Versioned judge configuration for one rubric dimension.
 - **`JudgedArtifact`** · *host contract* · enum · What a judge reads of a kind's output — the kind's declaration, which picks the judged axes.
@@ -140,7 +144,12 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`RubricProposal`** · model · The validated DRAFT the rubric proposer returns for operator review.
 - **`RubricScore`** · model · Outcome of one rubric judge dimension.
 - **`RunDisclosure`** · model · What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
+- **`ScheduleCadence`** · *host contract* · model · When a schedule is due.
+- **`ScheduleDeclaration`** · *host contract* · model · What a person declares of a schedule: everything but its version and state.
+- **`ScheduledLaunch`** · *host contract* · model · The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
+- **`ScheduleWatch`** · *host contract* · model · The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move that counts: what `RegressionWatch` is built with for each completed run.
 - **`SecondJudge`** · model · A judge other than the one a run was scored by: a model, the prompt per dimension, and a temperature.
+- **`Segment`** · model · One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - **`StoreCalledOnEventLoop`** · *host contract* · exception · A store call was made on a thread that is running an event loop.
 - **`StoreClock`** · *host contract* · protocol · A store's own clock: the optional capability a `DocumentStore` may offer beside its methods.
 - **`StoreConflict`** · *host contract* · exception · A conditional write lost its race: the stored document no longer carries `if_match`.
@@ -156,6 +165,9 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`TurnToolSpec`** · dataclass · One tool the model may call: its name, what it does, and its arguments' JSON schema.
 - **`VariationAxis`** · model · One axis along which test cases vary for a template.
 - **`VariationCounts`** · model · How many test cases a launch asked generation for, and how many it froze.
+- **`WebPage`** · dataclass · One result a search returned, as the port read it.
+- **`WebSearch`** · *host contract* · protocol · A host's web search, which claims grading's web check sends its queries to.
+- **`WebSearchResult`** · dataclass · What one search answered: its results, and what the port knows of how it answered.
 - **`WorldSeed`** · *host contract* · model · Initial state for the eval's stateful world.
 
 **Types**
@@ -189,11 +201,13 @@ The engine's stored shapes and the ports a host implements: what is written down
 
 - **`CASSETTE_SCHEMA_VERSION`** · *host contract* · constant (int) · The version every cassette is written under, and the only one a read of one accepts.
   <br>`= 1`
+- **`CLAIM_DOCUMENT_BYTES`** · constant (int) · The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized.
+  <br>`= 1048576`
 - **`CORE_BASELINE_VERSION`** · *host contract* · constant (int) · The oldest core major this build reads: always `CORE_SCHEMA_VERSION`, since the core ships no upgrader and a core major is a baseline reset that moves both.
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - **`CORE_SCHEMA_MINOR`** · *host contract* · constant (int) · The core minor this build writes within `CORE_SCHEMA_VERSION`.
-  <br>`= 24`
+  <br>`= 25`
 - **`CORE_SCHEMA_VERSION`** · *host contract* · constant (int) · The core version this build writes. Every bump is a baseline reset, appends one line here and moves `CORE_BASELINE_VERSION` with it.
   <br>`= 15`
 - **`COST_CAP_ORIGINS`** · *host contract* · constant (tuple) · The values of `CostCapOrigin` this build knows, in the order its readers list them.
@@ -206,7 +220,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`DURABLE_DOC_TYPES`** · constant (frozenset) · What people author, by `doc_type`: the `durable` entries of `DOC_TYPE_FACTS`, derived as `CORE_DOC_TYPES` is.
 - **`DURABLE_SCHEMA_MINOR`** · *host contract* · constant (int) · The durable minor this build writes within `DURABLE_SCHEMA_VERSION`, under the core's minor rules.
-  <br>`= 10`
+  <br>`= 12`
 - **`DURABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The durable version this build writes.
   <br>`= 17`
 - **`EVAL_DOC_TYPES`** · constant (tuple) · Every `doc_type` the engine writes — the set the operator wipe sweeps.
@@ -231,6 +245,8 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 
 **Functions**
 
+- **`claim_readings`** · function · One cell's readings under one criterion, computed from its tally, or its one reading when the criterion lost it.
+  <br>`claim_readings(criterion: str, outcome: ClaimTally | ClaimLoss, *, grounded: bool | None = None) -> dict[str, float]`
 - **`confusion_cell`** · function · The value a classification reports under `confusion_cell`: `expected → predicted`.
   <br>`confusion_cell(expected: str, predicted: str) -> str`
 - **`default_job_timeout`** · *host contract* · function · Enforce a job budget with `asyncio.timeout` and nothing else.
@@ -251,6 +267,8 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
   <br>`seed_digest(seed: SeedTemplate | str) -> str`
 - **`strict_response_format`** · *host contract* · function · The strict `json_schema` directive that asks a provider for exactly `schema`'s shape.
   <br>`strict_response_format(name: str, schema: Mapping[str, Any]) -> dict[str, Any]`
+- **`summarize_completeness`** · function · Count what a finished run loop delivered against the matrix the run promised.
+  <br>`summarize_completeness(run: EvalRun, cells: Sequence[CellSummary]) -> RunCompleteness`
 - **`withhold_failure_detail`** · *host contract* · function · Describe a failure by its class and nothing else — the safe default.
   <br>`withhold_failure_detail(exc: BaseException) -> ProviderFailure`
 
@@ -273,6 +291,7 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 - **`CellCassettes`** · *host contract* · protocol · One cell's handle on its run's cassette lane, as the kind driving that cell sees it.
 - **`CellSink`** · *host contract* · protocol · One cell's record of where it stands, as the kind driving that cell reports into it.
 - **`CellSpanWindow`** · *host contract* · protocol · One cell's two tracing windows, as the kind driving that cell sees them.
+- **`CellSummary`** · dataclass · What a run retains per cell after the full result is durably persisted.
 - **`ConflictError`** · *host contract* · exception · State conflict (status 409).
 - **`ControlDeclaration`** · model · What held still, stated — because an absent control is a fact, not a null.
 - **`CostLower`** · *host contract* · model · A clause of a floor: the arm must cost less per reply than the control.
@@ -377,6 +396,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`Bar`** · *host contract* · dataclass · The incumbent standard for one behavior on one measure.
 - **`BarRegistrationError`** · exception · A bar declaration contradicts what this registry promises.
 - **`BarRegistry`** · *host contract* · class · One host's registered bars, keyed by `(behavior, measure)` and validated at construction.
+- **`ClaimView`** · *host contract* · dataclass · What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 - **`CompletionClients`** · *host contract* · protocol · The host's completion-client factory: one client per role, model and temperature.
 - **`EvalCellTimeout`** · exception · A cell outlived the wall-clock budget its timeout context was enforcing.
 - **`EvalHost`** · *host contract* · dataclass · Everything the engine reads of one consuming product, as one frozen value.
@@ -406,6 +426,8 @@ The host contract — what a consuming product declares, and what the engine nev
 
 **Types**
 
+- **`ClaimReader`** · *host contract* · type alias · Read one cell's grade under a claim criterion into the host's own readings of it: the measures it declares with `derived_from` naming that criterion (`derived_from`), by name.
+  <br>`Callable[[ClaimView], 'Mapping[str, float | bool]']`
 - **`CompletionRole`** · *host contract* · literal · The apparatus roles the engine asks a host for a completion client in.
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
 
@@ -479,7 +501,9 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`quote_launch`** · async function · What `start_run` with the same arguments would make of its arms' prices — read-only.
   <br>`quote_launch(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, case_count: int | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None) -> LaunchQuote`
 - **`rate_result`** · function · Record one rater's score for one judged dimension of one result — a person's, or an agent's.
-  <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None) -> CalibrationRating`
+  <br>`rate_result(storage: RatingStore, *, result_id: str, scope_id: str, rubric_dim: str, rater: str, rater_kind: RaterKind, score: int, reason: str, source: str | None = None, collected_by: str | None = None, rated_at: str | None = None, confirmed_draft: ConfirmedDraft | None = None) -> CalibrationRating`
+- **`record_witnessed_cell`** · async function · Record one cell a host observed — a session it witnessed, not one the engine ran — as a result and its trace.
+  <br>`record_witnessed_cell(host: EvalHost, run: EvalRun, test_case: EvalTestCase, output: CandidateOutput, *, k_iteration: int, result_id: str, scored_at: str, judged_artifact: JudgedArtifact, external_rates: ExternalRateTable | None = None, spans: CellTrace | None = None, world_events: Sequence[WorldEvent] | None = None, end_state: Mapping[str, Any] | None = None, judging: WitnessedJudging | None = None, web_search: WebSearch | None = None) -> tuple[EvalResult, EvalTrace]`
 - **`regrade`** · async function · Grade one stored result again from what its cell stored, and report every verdict that moved.
   <br>`regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None) -> Regrade`
 - **`require_candidate_model`** · function · The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
@@ -500,8 +524,10 @@ The engine's run package: launching and executing a run, judging it, metering it
   <br>`second_judge_work(host: EvalHost, run_id: str, scope_id: str, *, judge: SecondJudge, out_of_run_cap_usd: float | None, asked_by: SecondJudgeAskedBy = 'judge_second', sample_fraction: float = 1.0, seed: int = 0, result_ids: Sequence[str] | None = None) -> JobWork[EvalSecondJudgePass]`
 - **`seed_eval_definitions`** · function · Create any corpus definition whose natural key is absent from the corpus's scope.
   <br>`seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome`
+- **`stamp_witnessed_judge`** · function · A witnessed run that names the template its cells are judged against, the judge apparatus that scores them, and the ceiling it is held to.
+  <br>`stamp_witnessed_judge(host: EvalHost, run: EvalRun, template: EvalTemplate, *, judge_model: str, judged_artifact: JudgedArtifact, selection: dict[str, str] | None = None, configured_max_cost_usd: float, enforcement_enabled: bool, max_cost_usd: float | None = None) -> EvalRun`
 - **`start_run`** · *host contract* · async function · Refuse what no kind can run, admit the launch, and dispatch each arm to its kind's launcher.
-  <br>`start_run(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, launch_group: LaunchGroup | None = None, admission: AdmissionTicket | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None, margins: Mapping[str, float] | None = None, measure_latency: bool = False, arm_schedule: ArmSchedule | None = None) -> list[EvalRun]`
+  <br>`start_run(host: LaunchHost, *, template_id: str, subject_id: str, models: list[str], k_runs: int = 3, n_variations: int = 0, variation_model: str | None = None, judge_model: str | None = None, judge_config_ids: dict[str, str] | None = None, simulator_model: str | None = None, cassette_mode: str | None = 'off', cassette_corpus_id: str | None = None, overlays: Mapping[str, Any] | None = None, apparatus_settings: Mapping[str, Any] | None = None, max_cost_usd: float | None = None, max_metered_calls: int | None = None, scope_id: str, launch_group: LaunchGroup | None = None, admission: AdmissionTicket | None = None, cell_timeout_s: float | None = None, case_set: CaseSetRef | None = None, margins: Mapping[str, float] | None = None, measure_latency: bool = False, arm_schedule: ArmSchedule | None = None, spend_mode: SpendMode = 'apparatus', schedule: ScheduleStamp | None = None) -> list[EvalRun]`
 - **`sweep_abandoned_runs`** · function · Write lost every run left not ended by a process that has gone, in the scopes the host names.
   <br>`sweep_abandoned_runs(storage: ReclaimStore, scopes: Iterable[str]) -> AbandonedRunSweepReport`
 - **`update_template`** · *host contract* · function · Apply a partial update to a template and persist it.
@@ -533,6 +559,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`LaunchSettings`** · *host contract* · model · The host's launch settings, as one snapshot of values.
 - **`MeteredCallLedger`** · class · In-memory per-run ceiling on metered third-party calls.
 - **`MeteredCallTally`** · *host contract* · dataclass · What a run (or one cell's slice of it) metered, kept per provider.
+- **`Regrade`** · model · What re-grading one stored result found, and whether it was written.
 - **`RunnerOptions`** · *host contract* · dataclass · The run's own knobs that don't fit on the run document — per-run values, never host wiring.
 - **`SeedCaseSet`** · *host contract* · model · One named case set a seed corpus mints: a judge template's authored cases, listed by name, in order.
 - **`SeedCorpus`** · dataclass · A host's authored definitions for one scope, already constructed through their production models.
@@ -543,6 +570,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`TurnDriver`** · dataclass · Multi-actor round scheduler and utterance generator.
 - **`UnknownSubject`** · *host contract* · dataclass · A host's answer that it holds no subject of the id a launch named — and how its caller finds one it does.
 - **`UnpricedCall`** · *host contract* · dataclass · A call an arm's cells are bound to make that the clients they call through cannot price before launch.
+- **`WitnessedJudging`** · class · One judged witnessed run's judging in this process: its ceiling checks, one cell at a time, and what it judged unsaved.
 
 **Types**
 
@@ -808,11 +836,19 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`run_label`** · *host contract* · function · Set a run's labels, replacing any it has; an empty list clears them (#648).
   <br>`run_label(host: EvalHost, run_id: str, scope_id: str, *, labels: list[str]) -> RunLine`
 - **`run_launch`** · async function · Admit a template's launch — one run per model — and start its arms and runs as one job.
-  <br>`run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str) -> JobsStarted`
+  <br>`run_launch(host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted`
 - **`runs_list`** · function · One page of the scope's runs, newest first, how many on it this build cannot read, and the next page's cursor.
-  <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
+  <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
+- **`schedule_create`** · *host contract* · async function · Store a new schedule at version 1, active from now.
+  <br>`schedule_create(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, created_by: str) -> EvalSchedule`
+- **`schedule_resume`** · *host contract* · async function · Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
+  <br>`schedule_resume(host: OpsHost, name: str, scope_id: str) -> EvalSchedule`
+- **`schedule_run_now`** · *host contract* · async function · Run a schedule's stored launch now, by hand, as an `apparatus` launch.
+  <br>`schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStarted`
 - **`scope_history`** · *host contract* · function · One measure over time for each contestant in the scope, with its regressions flagged.
   <br>`scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed') -> HistoryResult`
+- **`spend_by_mode`** · *host contract* · async function · What a scope's runs recorded spending, totalled by the mode their launch stated.
+  <br>`spend_by_mode(host: OpsHost, scope_id: str, *, since: str | None = None) -> SpendByMode`
 - **`start_action_job`** · async function · Start a host action's work as a job whose record (`EvalActionJob`) holds its result.
   <br>`start_action_job(host: OpsHost, scope_id: str, *, action: str, run: Callable[[], Awaitable[BaseModel]], budget_s: float, label: str = '', discard: Callable[[], Awaitable[None]] | None = None) -> JobsStarted`
 - **`start_paid_call`** · async function · Start a host action's one paid model call: admitted against its cap in the call, made in a job.
@@ -843,6 +879,8 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`ReportBudget`** · class · The host's cap for one report, shared by every session that writes it: dollars, or tokens, and either with turns.
 - **`RunLine`** · model · One run, as a listing shows it.
 - **`RunListing`** · model · One page of a scope's runs, newest first by created_at and id.
+- **`ScheduleOutcome`** · *host contract* · model · One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
+- **`ScheduleTicker`** · *host contract* · dataclass · The one entry point a host's trigger calls: `tick` decides and launches whatever is due.
 - **`SessionLimits`** · dataclass · What every turn of a session is held to, so no turn's reply or prompt grows past what its budget admitted.
 - **`TemplateListing`** · model · A scope's templates.
 - **`WriterLimits`** · dataclass · What the writing loop is held to, so every report ends within bounded rounds, whatever the reviews say.
@@ -871,11 +909,11 @@ The action catalogue: every eval action, declared once, for any transport to mou
   <br>`analyst_tools(prefix: str = 'evals', *, writes: bool = True, role: Literal['analyst', 'editor'] = 'analyst') -> tuple[ToolSpec]`
 - **`definition_drift_actions`** · *host contract* · function · `definitions_drift` and `definitions_reset`, for the host's catalogue.
   <br>`definition_drift_actions(corpus: Callable[[str], SeedCorpus], *, seeded_digests: Callable[[str], Mapping[str, str]] | None = None) -> tuple[Action, Action]`
-- **`eval_catalogue`** · function · The engine's catalogue, the analyst's actions after the engine's, and the host's own after both.
+- **`eval_catalogue`** · *host contract* · function · The engine's catalogue, the analyst's actions after the engine's, and the host's own after both.
   <br>`eval_catalogue(host_actions: tuple[Action, ...] = ()) -> ActionCatalogue`
 - **`render_jobs_started`** · *host contract* · function · What a start returned: each job, and how to poll it.
   <br>`render_jobs_started(started: JobsStarted) -> str`
-- **`standard_tools`** · function · The two tools a host mounts by default: `<prefix>` and `<prefix>_admin`.
+- **`standard_tools`** · *host contract* · function · The two tools a host mounts by default: `<prefix>` and `<prefix>_admin`.
   <br>`standard_tools(prefix: str = 'evals') -> tuple[ToolSpec, ToolSpec]`
 
 **Classes**
@@ -883,7 +921,7 @@ The action catalogue: every eval action, declared once, for any transport to mou
 - **`Action`** · dataclass · One action: what it is called, what it takes and returns, who may call it, and how it reads back.
 - **`ActionCatalogue`** · class · Every action a host offers: the engine's, and any the host contributes.
 - **`ActionOutcome`** · dataclass · What one call came to: the text an agent reads, the typed result as data, and why it was refused.
-- **`Caller`** · dataclass · Who is calling, and the scope they act in — resolved by the host for every call.
+- **`Caller`** · *host contract* · dataclass · Who is calling, and the scope they act in — resolved by the host for every call.
 - **`ConformanceSample`** · dataclass · One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - **`ConformanceStage`** · dataclass · What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 - **`Refusal`** · dataclass · Why a call was refused, as data: the kind of error and the status it carries.
@@ -1007,6 +1045,11 @@ The host's launch settings, as one snapshot of values.
 | `max_out_of_run_cost_usd` | `float` | required | The most a launch's out-of-run calls — its case generation, which runs before any run exists and so under no run's cap — may together be priced at before they are made (`OutOfRunBudget`). Enforced exactly when `enforcement_enabled` is. Per LAUNCH, as `max_cost_usd` is per run: N launches may spend up to N times this out of run, as their runs may spend up to their count times their cap. An analysis generation is held to it too, per generation (`analysis_generate`): its calls run after the runs it reads, under no run's cap. |
 | `judge_alternate_model` | `str \| None` | `None` | The judge a launch's arms are scored by instead of the judge role's default when that default IS one of the launch's candidate models — a model grading its own output — provided it is itself none of them (`resolve_judge_pin`), spelled as the host's clients name the model they resolve. It never overrides a judge the launch named, nor a model a judge config pins per dim: those are choices. `None` substitutes nothing, and a run judged on a candidate's model records it among its judges (`EvalRun.effective_judges`). |
 | `max_cell_timeout_s` | `float \| None` | `None` | The longest per-cell deadline a launch may name (`cell_timeout_s`), in seconds. `None` declares no ceiling of the host's own: a launch may then only LOWER its kind's deadline (the one the kind's launcher wires, or `DEFAULT_CELL_TIMEOUT_S`), so a host that declares nothing cannot be overridden upward. |
+| `monitoring_max_cost_usd` | `float \| None` | `None` | The most a scheduled (`monitoring`) launch may cap each of its runs at, in dollars: a schedule whose `max_cost_usd` is above it is refused at its tick, naming this setting. `None` declares no monitoring figure, and every scheduled launch is refused saying so: a host runs schedules only once it has set what they may spend. |
+| `monitoring_day_cap_usd` | `float \| None` | `None` | The most every scheduled launch of the environment may spend in one UTC day, in dollars: the day's recorded spend of scheduled runs, plus every unfinished scheduled run at its full cap, plus the launch's own runs at theirs. A tick that would pass it is refused, naming this setting. `None` declares none, and every scheduled launch is refused saying so. Apparatus and decision launches never count toward it. |
+| `monitoring_max_cases` | `int \| None` | `None` | The most cases a scheduled launch's case set may hold; `None` bounds none. |
+| `monitoring_max_k_runs` | `int \| None` | `None` | The most repeats of each case a scheduled launch may ask; `None` bounds none. |
+| `monitoring_max_arms` | `int \| None` | `None` | The most arms (models) a scheduled launch may name; `None` bounds none. |
 | `setting_names` | `dict[str, str]` | `{}` | What the host calls each of the fields above, keyed by field name, so a refusal names the knob an operator turns. A field the host does not name here is called by its own name; the engine names no host setting of its own. |
 
 <a id="host-profile"></a>
@@ -1026,7 +1069,7 @@ Everything the engine knows about one consuming product.
 | `action_parameters` | `ActionParameterReader \| None` | `None` | How a goal check learns which of a call's recorded parameters are closed values. |
 | `tool_actions` | `ToolActionReader \| None` | `None` | How a goal check learns which actions a tool has, so a misspelled one is refused at authoring. |
 | `measure_rereader` | `MeasureRereader \| None` | `None` | How this host reads a stored result's measures again under its current definitions. See `MeasureRereader`. |
-| `claim_readers` | `Mapping[str, ClaimReader]` | `dict()` | PROVISIONAL. How this host reads each claim criterion's grade into its own readings of it, by criterion name. See `ClaimReader`. |
+| `claim_readers` | `Mapping[str, ClaimReader]` | `dict()` | How this host reads each claim criterion's grade into its own readings of it, by criterion name. See `ClaimReader`. |
 | `kinds` | `tuple[KindContract, ...]` | `()` | What each candidate kind's runs carry beyond the engine's own fields: its overlays and its spec. |
 | `listing_elisions` | `frozenset[str]` | `frozenset()` | Paths inside `EvalRun.host_payload` that a read LISTING many runs leaves out. |
 | `release_label` | `str \| None` | `None` | The `label` sweepable whose value names the BUILD of the product that ran — an app version. |
@@ -1471,7 +1514,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 |---|---|---|---|
 | `templates_list` | `read` | — | List the scope's active templates — what a launch can run. |
 | `judge_configs_list` | `read` | `dim_filter?` | List the scope's judge configs — the versioned prompts a second judge or a launch can name. |
-| `runs_list` | `read` | `status?`, `include_archived?`, `label?`, `cursor?`, `limit?` | List the scope's runs, newest first. |
+| `runs_list` | `read` | `status?`, `include_archived?`, `label?`, `spend_mode_filter?`, `cursor?`, `limit?` | List the scope's runs, newest first. |
 | `runs_unreadable` | `read` | — | List the scope's stored runs this build cannot read, each with why. |
 | `case_sets_list` | `read` | `case_set_filter?` | List the scope's named case sets, every version — what a launch can target by name. |
 | `campaigns_list` | `read` | `include_archived?`, `cursor?`, `limit?` | List the scope's campaigns — the sets of runs an analysis reads. |
@@ -1482,8 +1525,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 |---|---|---|---|
 | `sweep_launch` | `spend`, job | `template_id`, `subject_id`, `campaign_name`, `campaign_behavior`, `campaign_description?`, `k_runs?`, `arm_schedule?`, `judge_model?`, `simulator_model?`, `max_cost_usd?`, `cell_timeout_s?`, `case_set_name?`, `case_set_version?`, `measure_latency?`, `arms` | Launch arms that differ beyond the model into one campaign, as one job. |
 | `case_set_mint` | `write` | `case_set`, `template_id`, `test_case_ids`, `tracked?` | Store the next version of a named case set: a template's cases, frozen in order. |
-| `run_launch` | `spend`, job | `template_id`, `subject_id`, `models?`, `k_runs?`, `n_variations?`, `variation_model?`, `overlays?`, `apparatus_settings?`, `max_cost_usd?`, `judge_model?`, `simulator_model?`, `cell_timeout_s?`, `case_set_name?`, `case_set_version?`, `measure_latency?`, `arm_schedule?` | Launch a template's runs, one per model, as one job to poll: its arms prepared, its runs run. |
-| `launch_estimate` | `read` | `template_id`, `subject_id`, `models?`, `k_runs?`, `n_variations?`, `variation_model?`, `overlays?`, `apparatus_settings?`, `max_cost_usd?`, `judge_model?`, `simulator_model?`, `cell_timeout_s?`, `case_set_name?`, `case_set_version?`, `measure_latency?`, `arm_schedule?`, `n_test_cases?` | Estimate what a run_launch would cost, from what the scope's runs have spent. |
+| `run_launch` | `spend`, job | `template_id`, `subject_id`, `models?`, `k_runs?`, `n_variations?`, `variation_model?`, `overlays?`, `apparatus_settings?`, `max_cost_usd?`, `max_metered_calls?`, `judge_model?`, `simulator_model?`, `cell_timeout_s?`, `case_set_name?`, `case_set_version?`, `measure_latency?`, `arm_schedule?`, `spend_mode?` | Launch a template's runs, one per model, as one job to poll: its arms prepared, its runs run. |
+| `launch_estimate` | `read` | `template_id`, `subject_id`, `models?`, `k_runs?`, `n_variations?`, `variation_model?`, `overlays?`, `apparatus_settings?`, `max_cost_usd?`, `max_metered_calls?`, `judge_model?`, `simulator_model?`, `cell_timeout_s?`, `case_set_name?`, `case_set_version?`, `measure_latency?`, `arm_schedule?`, `spend_mode?`, `n_test_cases?` | Estimate what a run_launch would cost, from what the scope's runs have spent. |
 | `job_poll` | `read` | `job_id` | Read where a job stands — a launch, a run, a sweep, a generation, a judge pass — and its result. |
 | `job_cancel` | `write` | `job_id`, `reason?` | Ask a running job to stop; poll to see it land as cancelled. |
 | `job_resume` | `spend`, job | `job_id`, `max_cost_usd?` | Resume an interrupted run, sweep or launch as itself: lost, cancelled, or stopped by a budget. |
@@ -1554,6 +1597,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `blind_read_close` | `write` | `read_id` | Close a blind read: its answers become ratings, and what they say of the judge is read. |
 | `blind_read_get` | `read` | `read_id` | Read one blind read: what was drawn, who has answered how far, and once closed what it found. |
 | `blind_reads_list` | `read` | `campaign_id?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
+| `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
+| `label_queue_rate` | `write` | `campaign_id?`, `run_ids?`, `read_id?`, `handle`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?`, `draft_by?` | Record a person's label of one queue item, relayed by a caller the host attests for them. |
 | `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
 | `claim_read_sheet` | `read` | `claim_read_id`, `rater?` | Read a claim read's sheet: each claim, its passage and the evidence shown, for a rater to label. |
 | `claim_read_answer` | `write` | `claim_read_id`, `item`, `person`, `claim_answers?`, `skip?`, `answer_reason?` | Record a person's answer to one claim of a claim read, relayed by a caller the host attests. |
@@ -1600,7 +1645,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
 | `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `bars_propose`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
-| `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
 | `candidate` (on `writer_promotion`, `writer_pairwise`) | `string` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate` (on `blind_read_create`) | `string` or `null` | The candidate arm, by its label or its variant key; never the control. |
@@ -1631,6 +1676,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `description` (on `campaign_update`) | `string` or `null` | A longer description of the campaign. |
 | `dev_set` | `string` | The set the cases a change is tuned on join. |
 | `dim_filter` | `string` or `null` | List only the configs asking for this dimension. |
+| `draft_by` | `string` or `null` | The model whose drafted label the person confirmed, by id: recorded as a confirmed draft, kept apart from the person's own labels and never counted as one. Omitted: the person's own label. |
 | `expected` | `integer` or `'pass'` \| `'fail'` | The verdict the output must get: 'pass' or 'fail' (or 1 / 0) on a pass/fail dimension, a score from 1 to 5 on an ordinal one. Refused, naming both, when the dimension's scale cannot hold it. |
 | `exploratory` | `boolean` | True says no aspect of the campaign declares a design: someone learning to run evals, or testing an intuition with no settled question. Its report and analysis say once that its readings confirm nothing, and each aspect's design is inferred from its runs; it names no question, arm, floor or margin. Required when no aspect declares a design, and refused beside one. An assertion checked and never stored: a campaign is exploratory exactly while no aspect declares a design. |
 | `export_after_case_id` | `string` or `null` | The previous page's page.next_after_case_id, beside export_after_run_id: read the page of that run that starts after this case of it; omitted starts at the run after it. |
@@ -1645,6 +1691,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `format` | `'markdown'` \| `'json'` \| `'html'` | The report's form: markdown, json (the schema's form), html (one page; its one script is the kit's, which draws its charts). |
 | `from_labels` | `boolean` | Freeze from the scope's person labels instead of from runs: one case per output and criterion, from the content each label carries, reading no run or result, so it works after the runs are gone. A label that carries no content is skipped by name. |
 | `group` | `string` or `null` | The split group: related campaigns (one and its re-runs) named alike sit on one side. Omitted, the case is its own group. |
+| `handle` | `string` | The item labelled, by the handle label_queue_list gave it. |
 | `held_out_fraction` | `number` | The share of new groups placed on the held-out side. A group already placed keeps its side. |
 | `held_out_set` | `string` | The set the cases a change is decided on join. |
 | `include_archived` | `boolean` | List archived records too; they are left out by default. |
@@ -1668,6 +1715,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `made_by` | `'person'` \| `'model'` or `null` | Who made the call: a person (name them in person; the host must vouch that you relay their call) or a model (name it in call_model). Omitted records neither, and the call never reads as a person's. |
 | `margins` | `object` | An adopted aspect's label to its margin, in points of a 0-100 pass rate, more than 0 and less than 100: a margin declared at adoption, carrying the time it was added. |
 | `max_cost_usd` | `number` or `null` | A per-run cost cap in dollars, at or below the host's ceiling; it can only lower that ceiling, and a value above it is refused. |
+| `max_metered_calls` | `integer` or `null` | A per-run metered-call ceiling, at or below the host's; it can only lower that ceiling. None inherits the host's. |
 | `measure_definitions` | `object` or `null` | For measure_definition: measure key -> the definition digest those runs ran under, as the host computes it from the measure descriptors as they were. Omitted: the host's current definitions, for runs made since its last definition change. |
 | `measure_latency` | `boolean` | Declare latency under test: each run executes its cases one at a time, with no other run beside it. False runs several cases at once — far faster — and the latency then recorded is marked read under concurrency and never compared. |
 | `metric` | `string` or `null` | The measure to read; omitted reads the composite score. |
@@ -1687,7 +1735,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `pairwise_job` | `string` or `null` | The completed writer_pairwise job over this candidate, whose report is the primary reading; without one the read never promotes. |
 | `part` | `'record'` \| `'judge'` \| `'spans'` | Which part of the stored trace to return: record (the output the kind stored, its call ledger and end state, beside the result), judge (what the judge was sent) or spans (the stored spans). |
 | `per_stratum` | `object` or `null` | The claims planned per stratum, fixed now; a stratum left out plans none. |
-| `person` (on `result_rate_person`, `blind_read_answer`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
+| `person` (on `result_rate_person`, `blind_read_answer`, `label_queue_rate`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `person` (on `campaign_record`, `judge_case_author`) | `string` or `null` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `planned_items` | `integer` or `null` | The items the preference is read over, fixed now; omitted is all, up to 30. |
 | `predicted_cost` | `object` or `null` | A cost pivot's plan: the structured result launch_estimate returned before these runs. The cell at each priced arm's model and template then shows its predicted cost beside the cost observed. |
@@ -1700,7 +1748,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rater` | `string` or `null` | Whose progress to show (answered, next), as the host names them. |
 | `rating_reason` | `string` | Why that score, in the rater's own words. |
 | `rating_source` | `string` | Where the person gave the rating, e.g. a blind read's id. |
-| `read_id` | `string` | The blind read, by the id blind_read_create returned. |
+| `read_id` (on `blind_read_sheet`, `blind_read_answer`, `blind_read_review`, `blind_read_close`, `blind_read_get`) | `string` | The blind read, by the id blind_read_create returned. |
+| `read_id` (on `label_queue_list`, `label_queue_rate`) | `string` or `null` | The blind read, by the id blind_read_create returned. |
 | `read_name` | `string` or `null` | What the read is called. |
 | `reason` | `string` or `null` | Why, recorded on a cancelled run. |
 | `repeat_judge` | `string` or `null` | The judge's model, by id; omitted asks each run's own judge again. |
@@ -1713,7 +1762,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rubric_dim` | `string` | The judged dimension rated, spelled as the result's score spells it. |
 | `run_id` | `string` | A run's id, as runs_list or a launch's job names it. |
 | `run_ids` (on `campaign_runs_add`, `campaign_runs_remove`, `runs_attest`) | array of `string` | Runs, by id, as runs_list names them; every one in the caller's scope. |
-| `run_ids` (on `blind_read_create`, `claim_read_create`) | array of `string` or `null` | Runs, by id, as runs_list names them; every one in the caller's scope. |
+| `run_ids` (on `blind_read_create`, `label_queue_list`, `label_queue_rate`, `claim_read_create`) | array of `string` or `null` | Runs, by id, as runs_list names them; every one in the caller's scope. |
 | `run_labels` | array of `string` | The run's labels, replacing any it has; [] clears them. Each 1 to 64 characters, stored sorted and each once. A label names the run (a baseline, a production snapshot) and moves no key or fingerprint. |
 | `run_status` | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` \| `'cancelled'` \| `'budget_stopped'` \| `'exhausted'` or `string` | Read only runs with this status, or 'all'. Completed unless named: a run still going is still adding results. |
 | `sample_fraction` | `number` | The share of the run's judged results the second judge is asked about. |
@@ -1731,6 +1780,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `skill` | `string` or `null` | The skill whose notes the withheld ones are checked against, by its content digest: the one the case's arms run, which the host gives the mint. Omitted, the skill this build ships. |
 | `skip` | `boolean` | The person passes on the item: no verdict or preference. A skip is an answer. |
 | `snapshot_id` | `string` or `null` | A snapshot already frozen in the scope, as report_snapshot_freeze named it. |
+| `spend_mode` | `'apparatus'` \| `'decision'` \| `'monitoring'` | What the launch spends for, recorded on every run it starts: apparatus (the default: testing the measurement itself) or decision (a powered comparison a decision rests on). monitoring is refused: only a schedule's tick launches in it. |
+| `spend_mode_filter` | `'apparatus'` \| `'decision'` \| `'monitoring'` or `string` or `null` | List only runs whose launch stated this spend mode; not_stated lists the runs stored before a launch recorded one. Every run if unset. |
 | `static` | `boolean` | With html, the static page, for a host whose policy lets a page neither run nor load anything: no script and no link, the system's fonts, and every chart shown as its table of values. Markdown and json are the same either way. |
 | `status` | `'pending'` \| `'running'` \| `'completed'` \| `'failed'` \| `'cancelled'` \| `'budget_stopped'` \| `'exhausted'` or `null` | List only runs with this stored status. |
 | `store` | `boolean` | Store the values read again and mark the run; false (the default) reports and writes nothing. |

@@ -41,7 +41,7 @@ from threetears.evals.schema.job_lease import (
     LostField,
 )
 from threetears.evals.schema.refusal import RefusalField
-from threetears.evals.schema.models import ArmSchedule, CoreSchemaVersion, utc_now_iso
+from threetears.evals.schema.models import ArmSchedule, CoreSchemaVersion, ScheduleStamp, SpendMode, utc_now_iso
 from threetears.evals.schema.versioning import CORE_SCHEMA_VERSION
 
 #: The reason recorded on a run its launch's cancel stopped.
@@ -86,6 +86,18 @@ class EvalLaunch(CoreDocumentModel):
         default=None,
         description="How the launch's arms shared time (`ArmSchedule`), as each of its runs records it too; None for a "
         "launch stored before the field existed.",
+    )
+    spend_mode: SpendMode | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="What the launch spent for, as every run it starts records it (`SpendMode`); None for a launch "
+        "stored before the field existed: not stated.",
+    )
+    schedule: ScheduleStamp | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The schedule and version that launched it, as its runs record it; None for a launch no schedule "
+        "made.",
     )
     run_ids: list[str] = Field(
         default_factory=list, description="The runs the launch started, in arm order; empty until they start."
@@ -148,6 +160,8 @@ def launch_job_work(
         k_runs=k_runs,
         n_variations=n_variations,
         arm_schedule=arm_schedule,
+        spend_mode=admitted.group.spend_mode,
+        schedule=admitted.group.schedule,
     )
     return _launch_work(host, admitted, record)
 

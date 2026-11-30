@@ -114,8 +114,8 @@ class ViewedSegment:
 
 @dataclass(frozen=True, slots=True)
 class ClaimView:
-    """PROVISIONAL. What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade
-    or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
+    """What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or
+    evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 
     It grows by adding fields, never by exposing the grade. A host whose reader comes to read a field the view gains
     raises its measures' ``definition_revision``.
@@ -131,7 +131,7 @@ class ClaimView:
     session: Mapping[str, object] | None
 
 
-#: PROVISIONAL. Read one cell's grade under a claim criterion into the host's own readings of it: the measures it
+#: Read one cell's grade under a claim criterion into the host's own readings of it: the measures it
 #: declares with ``derived_from`` naming that criterion (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.derived_from`),
 #: by name. Pure and synchronous, and handed a frozen :class:`ClaimView` of the cell: its claims (each one's ``scope``,
 #: excerpt, tags and verdict), its segments with their ``tags``, and the run's own ``session`` record (a play order, a

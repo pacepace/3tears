@@ -574,12 +574,22 @@ def surface_entry(root: str, name: str, obj: Any) -> SurfaceEntry:
 #: (ruling R-b, 2026-11-15). Otherwise it is demoted.
 HOST_CONTRACT: frozenset[str] = frozenset(
     {
+        # Claims grading: the port a host implements to read its claim records, and the view it answers with.
+        "threetears.evals.kernel.host.ClaimReader",
+        "threetears.evals.kernel.host.ClaimView",
+        # The host's web search, which claims grading's web check sends its queries to.
+        "threetears.evals.schema.WebSearch",
         # Taught by the host guide (docs/adopting-a-host.md): a grader of the host's own skipping the pass entry, a
         # delete the host composes from catalogue actions, and a campaign form's declarable axes.
         "threetears.evals.analysis.declarable_axes",
         "threetears.evals.run.require_delete_confirmation",
         "threetears.evals.schema.CallLedger",
         "threetears.evals.schema.is_pass",
+        # Taught by the host guide's label queue: a host's own route calls the catalogue's actions in process, as the
+        # caller it resolved from its session, through the standard tool.
+        "threetears.evals.actions.Caller",
+        "threetears.evals.actions.eval_catalogue",
+        "threetears.evals.actions.standard_tools",
         # The host: the one value every entrypoint takes, and the services it is built from.
         "threetears.evals.kernel.host.EvalHost",
         "threetears.evals.kernel.host.HostProfile",
@@ -655,6 +665,18 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.schema.IntervalScale",
         "threetears.evals.schema.JudgedArtifact",
         "threetears.evals.schema.WorldSeed",
+        # Scheduled runs: the declaration a host stores, the ticker its trigger calls, what its sink is handed, and the
+        # operations an operator reaches a schedule by (docs/adopting-a-host.md, "Running a schedule unattended").
+        "threetears.evals.ops.ScheduleOutcome",
+        "threetears.evals.ops.ScheduleTicker",
+        "threetears.evals.ops.schedule_create",
+        "threetears.evals.ops.schedule_resume",
+        "threetears.evals.ops.schedule_run_now",
+        "threetears.evals.ops.spend_by_mode",
+        "threetears.evals.schema.ScheduleCadence",
+        "threetears.evals.schema.ScheduleDeclaration",
+        "threetears.evals.schema.ScheduleWatch",
+        "threetears.evals.schema.ScheduledLaunch",
         # Launching: the launch host, a kind's launch entry and wiring, and the calls that start and run a run.
         "threetears.evals.run.LaunchHost",
         "threetears.evals.run.LaunchSettings",
@@ -946,6 +968,24 @@ HOST_CONTRACT: frozenset[str] = frozenset(
 #: (``tests/test_public_surface_is_closed.py``), and promoted here when someone binds to it.
 STABLE: frozenset[str] = frozenset(
     {
+        # Claims grading: the host reads claim readings and completeness, and builds the graded-claim records and the
+        # evidence and web documents they cite.
+        "threetears.evals.kernel.CellSummary",
+        "threetears.evals.kernel.claim_readings",
+        "threetears.evals.kernel.summarize_completeness",
+        "threetears.evals.schema.CLAIM_DOCUMENT_BYTES",
+        "threetears.evals.schema.ClaimCriterion",
+        "threetears.evals.schema.ClaimEvidence",
+        "threetears.evals.schema.EvidenceDocument",
+        "threetears.evals.schema.GradedClaim",
+        "threetears.evals.schema.Segment",
+        "threetears.evals.schema.WebPage",
+        "threetears.evals.schema.WebSearchResult",
+        # Witnessed judging: the host records a witnessed cell, stamps its judge and regrades.
+        "threetears.evals.run.Regrade",
+        "threetears.evals.run.WitnessedJudging",
+        "threetears.evals.run.record_witnessed_cell",
+        "threetears.evals.run.stamp_witnessed_judge",
         # Rungs 0 and 1: the command line a TOML file or a host's own entry runs through, its exit codes, and the
         # quick path's seams beside the root's names: a grader, a world's runner and outcome, a calibration.
         "threetears.evals.quick.EXIT_FAILED",
@@ -1058,10 +1098,7 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.actions.Action",
         "threetears.evals.actions.ActionCatalogue",
         "threetears.evals.actions.ActionOutcome",
-        "threetears.evals.actions.Caller",
         "threetears.evals.actions.ConformanceStage",
-        "threetears.evals.actions.eval_catalogue",
-        "threetears.evals.actions.standard_tools",
         "threetears.evals.ops.OpsHost",
         "threetears.evals.ops.RegressionWatch",
         "threetears.evals.transports.fastmcp.CallTimedOut",

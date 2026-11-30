@@ -560,6 +560,8 @@ _RUN_NOT: Final[Mapping[str, str]] = {
     "progress": "a counter written while the run is in flight; what it delivered is completeness",
     "archived": "stated by membership: an archived member is listed by id and none of its fields is read",
     "labels": "curation: a label moves no key and no fingerprint (#648)",
+    "spend_mode": "what the launch spent for: a budget's bookkeeping, which moves no measurement",
+    "schedule": "which schedule launched it: provenance of the launch, which moves no measurement",
     "lease": "which job holds the run now: the engine's bookkeeping",
     "cancel_requested_at": "the request to stop; cancellation_reason is how it ended",
     "cancel_request_reason": "the request to stop; cancellation_reason is how it ended",
@@ -598,6 +600,9 @@ _RATING_NOT: Final[Mapping[str, str]] = {
     "source": "where the person gave it: provenance of the relay, not what they gave",
     "collected_by": "who relayed it: provenance of the relay, not what they gave",
     "rated_at": "when it was given; a rating given again replaces the one it restates",
+    "confirmed_draft": (
+        "that a person confirmed an agent's drafted label: the rating stays an agent's, read apart from people's either way"
+    ),
 }
 
 #: A prior insight's evidence: the claim the bundle hands its reader, what it rests on and which analysis minted it.

@@ -234,6 +234,7 @@ _NUMBERS_MODULES = frozenset(
         "judge_profiles",
         "judge_temperature",
         "kinds",
+        "label_queue",
         "latency_partition",
         "measurement_windows",
         "out_of_run_spend",

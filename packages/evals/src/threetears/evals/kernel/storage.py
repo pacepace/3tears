@@ -59,6 +59,17 @@ from threetears.evals.kernel.campaign import (
 from threetears.evals.kernel.analyst_gap import EvalAnalystGap
 from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession, report_session_id
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
+from threetears.evals.kernel.stored_parts import (
+    ANALYSIS_HEAD_FIELDS,
+    MANIFEST_FIELD,
+    SNAPSHOT_HEAD_FIELDS,
+    EvalAnalysisPart,
+    EvalReportSnapshotPart,
+    PartsUnjoined,
+    join_document,
+    manifest_part_ids,
+    split_document,
+)
 from threetears.evals.schema.base import EvalBaseModel, EvalDocumentModel
 from threetears.evals.kernel.errors import (
     ConflictError,
@@ -74,11 +85,12 @@ from threetears.evals.kernel.remedies import (
     UNREADABLE_JOB_RECORD,
 )
 from threetears.evals.kernel.judge_profiles import EvalJudgeProfile, JudgeProfileStore
-from threetears.evals.schema.versioning import CORE_RESET_DOC_TYPES, DURABLE_DOC_TYPES
+from threetears.evals.schema.versioning import CORE_RESET_DOC_TYPES, DURABLE_DOC_TYPES, REGENERABLE_SCHEMA_VERSION
 from threetears.evals.schema.doc_types import DOC_TYPE_FACTS
 from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.schema.claim_read import ClaimRead
+from threetears.evals.schema.schedule import EvalSchedule, EvalScheduleFire
 from threetears.evals.schema.models import (
     EVAL_DOC_TYPES,
     NON_TERMINAL_RUN_STATUSES,
@@ -1006,8 +1018,36 @@ def _require_field_in(store: DocumentStore) -> None:
 
 
 #: An analysis's fields that carry its bundles, its memo and what its readings resolved to: left out of a read that
-#: only orders analyses, so choosing one never ships the rest.
+#: only orders analyses, so choosing one never ships the rest. An analysis stored in parts holds none of them in its
+#: head; one stored whole holds them all.
 _ANALYSIS_HEAVY_FIELDS: tuple[str, ...] = ("aspects", "campaign_bundle", "document", "resolutions", "design_snapshot")
+
+#: Each type a document too large for one row is stored in parts of (``kernel/stored_parts.py``): its part model and
+#: the fields its head keeps.
+_STORED_IN_PARTS: Final[Mapping[str, tuple[type[EvalAnalysisPart | EvalReportSnapshotPart], frozenset[str]]]] = (
+    MappingProxyType(
+        {
+            "eval_analysis": (EvalAnalysisPart, ANALYSIS_HEAD_FIELDS),
+            "eval_report_snapshot": (EvalReportSnapshotPart, SNAPSHOT_HEAD_FIELDS),
+        }
+    )
+)
+
+#: The most parts one read by id asks the store for when it joins a document stored in parts: at most this many rows
+#: of ``STORED_PART_BYTES`` each arrive in one answer.
+_PARTS_PAGE: Final[int] = 16
+
+#: What a caller does about a stored document whose parts do not join.
+_UNJOINED_REMEDY: Final = (
+    "make the document again: generate the analysis again, or freeze the snapshot again (report_snapshot_freeze, which "
+    "writes a fresh one in place of one that does not read); or delete it (analysis_delete), or clear the scope's "
+    "derived documents with EvalStorage.drop_derived"
+)
+
+
+def _part_type(doc_type: str) -> str:
+    """The ``doc_type`` of the parts a document of ``doc_type`` is stored in."""
+    return str(_STORED_IN_PARTS[doc_type][0].model_fields["doc_type"].default)
 
 
 def _analysis_order(document: dict[str, Any]) -> tuple[str, str]:
@@ -1647,12 +1687,19 @@ class EvalStorage:
     # =========================================================================
 
     def save_analysis(self, analysis: EvalAnalysis) -> None:
-        """Persist an analysis in the scope it names."""
-        self._save(analysis.to_dict())
+        """Persist an analysis in the scope it names: whole when it fits one stored row, else in parts
+        (:meth:`_save_in_parts`)."""
+        self._save_in_parts(analysis.to_dict())
 
     def load_analysis(self, analysis_id: str, scope_id: str) -> EvalAnalysis | None:
-        """Load an analysis by id within a scope."""
-        return self._load(EvalAnalysis, analysis_id, scope_id)
+        """Load an analysis by id within a scope, joined from its parts when it is stored in parts.
+
+        :raises UnreadableRecordError: Its parts do not join (one is missing or altered).
+        """
+        data = self._of_type(EvalAnalysis, self._store.get(analysis_id, scope_id))
+        if data is None:
+            return None
+        return self._hydrate(EvalAnalysis, self._joined(data, scope_id))
 
     def analysis_archived(self, analysis_id: str, scope_id: str) -> bool | None:
         """Whether one stored analysis is archived, read off the document without hydrating it.
@@ -1723,13 +1770,14 @@ class EvalStorage:
         if not tied:
             # The newest was deleted or archived between the two reads: read again from the top.
             return self.load_reported_analysis(campaign_id, scope_id)
-        return self._hydrate(EvalAnalysis, max(tied, key=_analysis_order))
+        return self._hydrate(EvalAnalysis, self._joined(max(tied, key=_analysis_order), scope_id))
 
     def list_analyses_by_campaign(self, campaign_id: str, scope_id: str) -> list[EvalAnalysis]:
         """Return every analysis attached to a campaign, newest first: by ``created_at``, then the greatest id
         (:func:`_analysis_order`), so two written at one instant list in one order on every store."""
         items = self._store.by_doc_type("eval_analysis", scope_id, campaign_id=campaign_id)
-        return self._hydrate_all(EvalAnalysis, sorted(items, key=_analysis_order, reverse=True))
+        joined = [self._joined(item, scope_id) for item in sorted(items, key=_analysis_order, reverse=True)]
+        return self._hydrate_all(EvalAnalysis, joined)
 
     def iter_analyses_by_campaign(self, campaign_id: str, scope_id: str, /) -> Iterator[EvalAnalysis]:
         """Every analysis of a campaign, newest first as :meth:`list_analyses_by_campaign` orders them, read
@@ -1756,14 +1804,20 @@ class EvalStorage:
             place = {analysis_id: index for index, analysis_id in enumerate(page)}
             rows = self._store.get_many("eval_analysis", page, scope_id)
             rows.sort(key=lambda row: place.get(str(row.get("id")), len(place)))
-            analyses = self._hydrate_all(EvalAnalysis, rows)
+            analyses = self._hydrate_all(EvalAnalysis, [self._joined(row, scope_id) for row in rows])
             # Dropped before the page is handed out, so the walk holds one page's analyses and no copy of their rows.
             del rows
             yield from analyses
 
     def delete_analysis(self, analysis_id: str, scope_id: str) -> bool:
-        """Delete an analysis by id within a scope."""
-        return self._store.delete(analysis_id, scope_id)
+        """Delete an analysis by id within a scope, and its parts, raw, reporting whether the analysis was there.
+
+        The parts are found by the analysis they name and deleted after it, so a failure part way leaves only parts
+        no stored analysis names, which :meth:`drop_derived` sweeps. Parts of an analysis that is no longer there go too.
+        """
+        deleted = self._store.delete(analysis_id, scope_id)
+        self._drop_unnamed_parts("eval_analysis", analysis_id, scope_id)
+        return deleted
 
     def delete_report_plan(self, plan_id: str, scope_id: str) -> bool:
         """Delete a report plan, the retired report planner's, by id within a scope, reporting whether there was one:
@@ -1779,14 +1833,19 @@ class EvalStorage:
         :raises ConflictError: A snapshot is already stored under its id.
         :raises StorageError: Any other write failure.
         """
-        self._save(snapshot.to_dict(), create_only=True)
+        self._save_in_parts(snapshot.to_dict(), create_only=True)
 
     def load_report_snapshot(self, snapshot_id: str, scope_id: str) -> EvalReportSnapshot | None:
-        """Load a report snapshot by id within a scope, or ``None`` when none resolves.
+        """Load a report snapshot by id within a scope, joined from its parts when it is stored in parts, or ``None``
+        when none resolves.
 
         :raises ValidationError: The stored snapshot does not read under this build's model (a regenerable bump).
+        :raises UnreadableRecordError: Its parts do not join (one is missing or altered).
         """
-        return self._load(EvalReportSnapshot, snapshot_id, scope_id)
+        data = self._of_type(EvalReportSnapshot, self._store.get(snapshot_id, scope_id))
+        if data is None:
+            return None
+        return self._hydrate(EvalReportSnapshot, self._joined(data, scope_id))
 
     def report_snapshot_stored(self, snapshot_id: str, scope_id: str, /) -> bool:
         """Whether a report snapshot is stored under the id in the scope, read without shipping it.
@@ -1812,8 +1871,102 @@ class EvalStorage:
 
         Raw, so a snapshot no model of this build reads can be deleted: the freeze deletes one stored under the id
         it would write that no longer reads or no longer matches its digest, and writes the fresh one in its place.
+        Its parts go after it, as an analysis's do (:meth:`delete_analysis`).
         """
-        return self._store.delete(snapshot_id, scope_id)
+        deleted = self._store.delete(snapshot_id, scope_id)
+        self._drop_unnamed_parts("eval_report_snapshot", snapshot_id, scope_id)
+        return deleted
+
+    # =========================================================================
+    # Documents stored in parts — an analysis's, a snapshot's
+    # =========================================================================
+
+    def _save_in_parts(self, document: dict[str, Any], *, create_only: bool = False) -> None:
+        """Write a document of a type stored in parts: whole when it fits one row, else its parts, then its head.
+
+        The parts go first, each only where it is not already stored (a part's id names its content, so a stored one
+        holds the same text), and the head last, so a stored head never names a part that was not written. Then every
+        part of the head that the stored head does not name is deleted: the parts of the content it held before, or,
+        when the head was not written because one is already stored (``create_only``), the parts this write added. A
+        write that fails part way leaves parts no head names, which the next write of the same content reuses and
+        :meth:`drop_derived` sweeps.
+
+        :param document: The document, as its model's ``to_dict`` gives it.
+        :param create_only: Write the head only where nothing is stored under its id.
+        :raises ConflictError: ``create_only`` and a document is already stored under the id.
+        :raises StorageError: Any other write failure.
+        """
+        doc_type = str(document["doc_type"])
+        head, parts = split_document(
+            document, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1]
+        )
+        head_id, scope_id = str(head["id"]), str(head["scope_id"])
+        self._write_parts(doc_type, parts, scope_id)
+        try:
+            self._save(head, create_only=create_only)
+        except ConflictError:
+            self._drop_unnamed_parts(doc_type, head_id, scope_id)
+            raise
+        self._drop_unnamed_parts(doc_type, head_id, scope_id)
+
+    def _write_parts(self, doc_type: str, parts: list[dict[str, Any]], scope_id: str) -> None:
+        """Write each of a document's parts that is not already stored, each read through its part model first.
+
+        A part's id names its head, its content's digest and its place, so a part stored under the id holds the same
+        text: rewriting an unchanged document writes no part, and a write retried after a failure part way writes only
+        the parts it did not reach.
+        """
+        if not parts:
+            return
+        part_type = _part_type(doc_type)
+        wanted = [str(part["id"]) for part in parts]
+        held = {str(row["id"]) for row in self._store.get_many(part_type, wanted, scope_id, keep=("id",))}
+        part_model = _STORED_IN_PARTS[doc_type][0]
+        for part in parts:
+            if part["id"] not in held:
+                self._save(part_model.model_validate(part).to_dict())
+
+    def _joined(self, row: dict[str, Any], scope_id: str) -> dict[str, Any]:
+        """A stored row of a type stored in parts, as the whole document: itself when stored whole, else its head
+        joined to its parts, read :data:`_PARTS_PAGE` at a time.
+
+        :raises UnreadableRecordError: The head's parts do not join: one is missing, or their text is not what the
+            head digested.
+        """
+        doc_type = str(row.get("doc_type"))
+        try:
+            part_ids = manifest_part_ids(row)
+            if part_ids is None:
+                return row
+            parts: list[dict[str, Any]] = []
+            for start in range(0, len(part_ids), _PARTS_PAGE):
+                parts += self._store.get_many(_part_type(doc_type), part_ids[start : start + _PARTS_PAGE], scope_id)
+            return join_document(row, parts)
+        except PartsUnjoined as unjoined:
+            raise UnreadableRecordError(
+                f"the {doc_type} {row.get('id')!r} in scope {scope_id!r} is stored in parts that do not join: {unjoined}",
+                remedy=_UNJOINED_REMEDY,
+                details={"doc_type": doc_type, "id": row.get("id")},
+            ) from unjoined
+
+    def _drop_unnamed_parts(self, doc_type: str, head_id: str, scope_id: str) -> int:
+        """Delete every part stored for ``head_id`` that the head stored under it does not name; every one when no
+        head is stored. Returns how many were deleted."""
+        stored = self._store.get_many(doc_type, [head_id], scope_id, keep=("id", MANIFEST_FIELD))
+        try:
+            named = set(manifest_part_ids(stored[0]) or ()) if stored else set()
+        except PartsUnjoined as unjoined:
+            # A head whose manifest names nothing readable names no part: every part stored for it is unreachable.
+            log.warning(
+                "%s %s in scope=%s: its parts are deleted, as its head names none: %s",
+                doc_type,
+                head_id,
+                scope_id,
+                unjoined,
+            )
+            named = set()
+        rows = self._store.by_doc_type(_part_type(doc_type), scope_id, exclude=("text",), head_id=head_id)
+        return sum(1 for row in rows if str(row["id"]) not in named and self._store.delete(str(row["id"]), scope_id))
 
     def save_report_doc(self, report: EvalReportDoc, *, sessions: Sequence[EvalReportSession] = ()) -> None:
         """Persist a report document and the sessions that wrote it, in the scope it names, where none is stored yet.
@@ -2113,6 +2266,104 @@ class EvalStorage:
         field_eq: dict[str, Any] = {} if campaign_id is None else {"campaign_id": campaign_id}
         items = self._store.by_doc_type("claim_read", scope_id, order_by="created_at", descending=False, **field_eq)
         return self._hydrate_all(ClaimRead, items)
+
+    # =========================================================================
+    # EvalSchedule — a stored, versioned launch a host's trigger re-runs — and its slots' records
+    # =========================================================================
+
+    def save_schedule(self, schedule: EvalSchedule, *, if_match: str | None = None, create_only: bool = False) -> None:
+        """Persist a schedule in the scope it names.
+
+        :param schedule: The schedule.
+        :param if_match: The etag it was loaded with: the write lands only if nothing wrote since. None for none.
+        :param create_only: Land only if nothing is stored under its id: a schedule's name is declared once.
+        :raises ConflictError: It moved since it was loaded, or (``create_only``) one is already stored.
+        :raises StorageError: Any other write failure.
+        """
+        self._save(schedule.to_dict(), if_match=if_match, create_only=create_only)
+
+    def load_schedule_with_etag(self, schedule_id: str, scope_id: str) -> tuple[EvalSchedule | None, str | None]:
+        """Load a schedule plus the token a conditional write of it must present (:meth:`save_schedule`).
+
+        :param schedule_id: Its id.
+        :param scope_id: The scope it lives in.
+        :return: ``(schedule, etag)``, or ``(None, None)`` when no schedule resolves there.
+        """
+        data, etag = self._store.get_with_etag(schedule_id, scope_id)
+        data = self._of_type(EvalSchedule, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalSchedule, data), etag
+
+    def query_schedules(self, scope_id: str) -> list[EvalSchedule]:
+        """Every schedule in a scope, oldest first.
+
+        :param scope_id: The scope to read.
+        :return: The schedules.
+        """
+        items = self._store.by_doc_type("eval_schedule", scope_id, order_by="created_at", descending=False)
+        return self._hydrate_all(EvalSchedule, items)
+
+    def save_schedule_fire(
+        self, fire: EvalScheduleFire, *, if_match: str | None = None, create_only: bool = False
+    ) -> None:
+        """Persist a schedule slot's record: create-only when a tick decides the slot, conditionally after.
+
+        :param fire: The record.
+        :param if_match: The etag it was loaded with. None for none.
+        :param create_only: Land only if nothing is stored under its id: of several ticks deciding one slot, one lands.
+        :raises ConflictError: It moved since it was loaded, or (``create_only``) the slot is already decided.
+        :raises StorageError: Any other write failure.
+        """
+        self._save(fire.to_dict(), if_match=if_match, create_only=create_only)
+
+    def load_schedule_fire_with_etag(self, fire_id: str, scope_id: str) -> tuple[EvalScheduleFire | None, str | None]:
+        """Load a slot's record plus the token a conditional write of it must present.
+
+        :param fire_id: Its id.
+        :param scope_id: The scope it lives in.
+        :return: ``(record, etag)``, or ``(None, None)`` when no slot record resolves there.
+        """
+        data, etag = self._store.get_with_etag(fire_id, scope_id)
+        data = self._of_type(EvalScheduleFire, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalScheduleFire, data), etag
+
+    def query_schedule_fires(
+        self,
+        scope_id: str,
+        *,
+        schedule_id: str | None = None,
+        states: Sequence[str] | None = None,
+        day: str | None = None,
+        latest: int | None = None,
+    ) -> list[EvalScheduleFire]:
+        """A scope's slot records, newest due first, narrowed by schedule, state and the UTC day they were decided on.
+
+        :param scope_id: The scope to read.
+        :param schedule_id: Only this schedule's.
+        :param states: Only records in one of these states (``claimed``, ``launched``, ``settled``).
+        :param day: Only records decided on this UTC date (``YYYY-MM-DD``).
+        :param latest: At most this many, the latest due first.
+        :return: The records.
+        """
+        field_eq: dict[str, Any] = {}
+        if schedule_id is not None:
+            field_eq["schedule_id"] = schedule_id
+        if day is not None:
+            field_eq["day"] = day
+        field_in = {"state": list(states)} if states is not None else None
+        items = self._store.by_doc_type(
+            "eval_schedule_fire",
+            scope_id,
+            order_by="due_at",
+            descending=True,
+            limit=latest,
+            field_in=field_in,
+            **field_eq,
+        )
+        return self._hydrate_all(EvalScheduleFire, items)
 
     # =========================================================================
     # CalibrationRating
@@ -3825,7 +4076,8 @@ class EvalStorage:
         return counts
 
     def drop_all_analyses(self, scopes: Iterable[str]) -> int:
-        """Delete every stored analysis in the scopes named, leaving every other eval document in place.
+        """Delete every stored analysis in the scopes named, with the parts of those stored in parts, leaving every
+        other eval document in place.
 
         The operator step for a boundary that retires only the analysis shape: analyses
         regenerate from their campaigns, and nothing depends on one existing — an insight names
@@ -3836,19 +4088,76 @@ class EvalStorage:
         Callers must gate this behind explicit operator confirmation — the action is unrecoverable.
 
         :param scopes: The scopes whose analyses to drop.
-        :return: How many analyses were deleted.
+        :return: How many analyses were deleted (their parts are not counted).
         """
         deleted = 0
         for scope_id in scopes:
             dropped = self._delete_every("eval_analysis", scope_id)
+            parts = self._delete_every("eval_analysis_part", scope_id)
             deleted += dropped
-            if dropped:
-                log.warning("drop_all_analyses: dropped %d eval_analysis docs from scope=%s", dropped, scope_id)
+            if dropped or parts:
+                log.warning(
+                    "drop_all_analyses: dropped %d eval_analysis docs and %d of their parts from scope=%s",
+                    dropped,
+                    parts,
+                    scope_id,
+                )
         return deleted
 
+    def split_stored_documents(self, scopes: Iterable[str]) -> dict[str, int]:
+        """Store in parts every analysis and report snapshot in the scopes named that was stored whole and exceeds one
+        stored row's bound, leaving every other document as it is.
+
+        Every analysis and snapshot written now is stored in parts when it is larger than one row's bound
+        (``kernel/stored_parts.py``), and one stored whole, by this build or an earlier one, still reads whole. This is
+        the one-time step that shrinks the rows written whole before parts existed: each such document is read raw,
+        one at a time, its parts are written, and its head replaces the whole row only if nothing wrote it since the
+        read (``if_match``), so it is safe while the engine runs. A document already in parts, one that fits a row, and
+        one written under another regenerable version (refused on read; :meth:`drop_derived` clears it) are left as
+        they are. Running it again splits nothing it split before.
+
+        :param scopes: The scopes whose documents to split.
+        :return: How many documents of each type were split, summed over the scopes.
+        :raises StorageError: A write failed; the documents split before it stay split, and running it again resumes.
+        """
+        counts: dict[str, int] = dict.fromkeys(_STORED_IN_PARTS, 0)
+        for scope_id in scopes:
+            for doc_type in _STORED_IN_PARTS:
+                split = sum(
+                    1
+                    for doc_id in list(self._store.iter_by_doc_type(doc_type, scope_id))
+                    if self._split_whole(doc_type, doc_id, scope_id)
+                )
+                counts[doc_type] += split
+                if split:
+                    log.warning(
+                        "split_stored_documents: stored %d %s docs in parts in scope=%s", split, doc_type, scope_id
+                    )
+        return counts
+
+    def _split_whole(self, doc_type: str, doc_id: str, scope_id: str) -> bool:
+        """Store one document written whole in parts when it exceeds a row's bound; whether it was."""
+        row, etag = self._store.get_with_etag(doc_id, scope_id)
+        if row is None or row.get("doc_type") != doc_type or MANIFEST_FIELD in row:
+            return False
+        if row.get("schema_version") != REGENERABLE_SCHEMA_VERSION:
+            return False
+        head, parts = split_document(row, part_doc_type=_part_type(doc_type), head_fields=_STORED_IN_PARTS[doc_type][1])
+        if not parts:
+            return False
+        self._write_parts(doc_type, parts, scope_id)
+        try:
+            self._save(head, if_match=etag)
+        except ConflictError:
+            # Written since the read: the document stored now names its own parts, and the ones written here go.
+            self._drop_unnamed_parts(doc_type, doc_id, scope_id)
+            return False
+        return True
+
     def drop_derived(self, scopes: Iterable[str]) -> DerivedDropped:
-        """Delete every derived document in the scopes named — analyses, insights, report plans, snapshots, report
-        documents and their sessions, judge profiles — and nothing else.
+        """Delete every derived document in the scopes named — analyses, insights, report plans, snapshots, the parts
+        of analyses and snapshots stored in parts, report documents and their sessions, judge profiles — and nothing
+        else.
 
         The operator step for a regenerable bump (:data:`~threetears.evals.schema.versioning.REGENERABLE_SCHEMA_VERSION`,
         or :data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION` for report documents and their sessions):

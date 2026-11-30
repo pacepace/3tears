@@ -650,7 +650,7 @@ def _closed_vocabularies() -> dict[str, frozenset[Any]]:
     from threetears.evals.quick.guardrails import GuardrailDirection
     from threetears.evals.run.judge_second import SecondJudgeAskedBy
     from threetears.evals.run.job_work import JobOutcome
-    from threetears.evals.schema import blind_read, claim_read, models, reading_states
+    from threetears.evals.schema import blind_read, claim_read, models, reading_states, schedule
     from threetears.evals.schema.completion import StopReason
     from threetears.evals.schema.judge_attribution import JudgeAttributionSource
     from threetears.evals.schema.out_of_run_spend import OutOfRunOutcome
@@ -734,6 +734,11 @@ def _closed_vocabularies() -> dict[str, frozenset[Any]]:
         "WithheldReason": values(reading_states.WithheldReason),
         "NotAvailableReason": values(reading_states.NotAvailableReason),
         "Coordinate": values(reading_states.Coordinate),
+        "SpendMode": values(models.SpendMode),
+        "FireState": values(schedule.FireState),
+        "FireOutcome": values(schedule.FireOutcome),
+        "CadenceKind": values(schedule.CadenceKind),
+        "EvalSchedule.spend_mode": frozenset({"monitoring"}),
     }
 
 

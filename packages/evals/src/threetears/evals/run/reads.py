@@ -134,14 +134,15 @@ def list_runs_page(
     status: str | None = None,
     include_archived: bool = False,
     label: str | None = None,
+    spend_mode: str | None = None,
 ) -> RunsPage:
     """One page of every run that reads, each matched row that does not named: newest first by ``(created_at, id)``, ``limit`` stored rows a page.
 
     The status and the archive filter are predicates of the store's read
     (:meth:`~threetears.evals.kernel.EvalStorage.query_eval_runs_page`), so a default listing's pages are full but the
-    last. The label filter runs in Python over the page, as :func:`list_runs` runs it, so a labelled page can
-    list fewer runs than it read: ``rows`` minus the runs and the unreadable rows is how many it left out (with any
-    run whose settled status left the listing). ``after`` is where the next page starts whether or not this one was
+    last. The label and spend-mode filters run in Python over the page, as :func:`list_runs` runs the label, so a
+    narrowed page can list fewer runs than it read: ``rows`` minus the runs and the unreadable rows is how many it
+    left out (with any run whose settled status left the listing). ``after`` is where the next page starts whether or not this one was
     narrowed, so a caller reading every page reads every run once.
 
     :param host: As :func:`list_runs` takes it.
@@ -151,7 +152,9 @@ def list_runs_page(
     :param status: As :func:`list_runs` takes it.
     :param include_archived: As :func:`list_runs` takes it.
     :param label: As :func:`list_runs` takes it.
-    :return: The page, its runs narrowed by the label filter; ``rows`` is what the store returned.
+    :param spend_mode: Only runs whose launch stated this mode (``EvalRun.spend_mode``), or ``"not_stated"`` for the
+        runs stored before a launch recorded one; None lists every run.
+    :return: The page, its runs narrowed by the label and spend-mode filters; ``rows`` is what the store returned.
     :raises ValidationFailedError: ``status`` is not one a run can carry, nor ``"all"``.
     :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
     """
@@ -163,13 +166,18 @@ def list_runs_page(
         include_archived=include_archived,
         elide_payload=host.profile.listing_elisions,
     )
-    return page._replace(runs=_narrowed(page.runs, include_archived=True, label=label))
+    return page._replace(runs=_narrowed(page.runs, include_archived=True, label=label, spend_mode=spend_mode))
 
 
-def _narrowed(runs: list[EvalRun], *, include_archived: bool, label: str | None) -> list[EvalRun]:
-    """``runs`` narrowed by the listing's label and archive filters, which run in Python over what the store returned."""
+def _narrowed(
+    runs: list[EvalRun], *, include_archived: bool, label: str | None, spend_mode: str | None = None
+) -> list[EvalRun]:
+    """``runs`` narrowed by the listing's label, spend-mode and archive filters, which run in Python over what the
+    store returned. A run stored before its launch recorded a mode is ``not_stated``, never a default mode."""
     if label is not None:
         runs = [run for run in runs if label.strip() in run.labels]
+    if spend_mode is not None:
+        runs = [run for run in runs if (run.spend_mode or "not_stated") == spend_mode]
     if include_archived:
         return runs
     return [run for run in runs if not run.archived]

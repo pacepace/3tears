@@ -1150,6 +1150,38 @@ when the cassette itself changes, because re-capturing a corpus calls your third
 written under another cassette version is refused, by name, and you re-capture it (a new capture run, so a new
 corpus); a replay that asks for a refused recording stops its cell with a `CassetteCorrupt` naming both versions.
 
+**A large analysis or report snapshot is stored in parts.** An analysis holds each aspect's frozen bundle, and a
+report snapshot holds its campaign's bundle and report input, so both grow with the campaign: a real one runs to
+several megabytes, nearly all of it the bundle's trials. One that fits a row of 256 KiB (characters of canonical JSON,
+which is ASCII) is stored whole, as before. A larger one is stored as several documents, none larger than that:
+
+- **a head**, of its own type and under its own id, holding what listings read (its campaign, times, archive flag,
+  generation record and digests) and `stored_parts`, a manifest: how many parts, and the sha256 of their joined text;
+- **parts**, of type `eval_analysis_part` or `eval_report_snapshot_part`, under the id `<head id>:part:<digest>:<n>`,
+  each naming its head in `head_id` and carrying its place in `ordinal` and a slice of the rest of the document, as
+  one JSON object, in `text`.
+
+The engine writes the parts before the head and reads them back by id through `get_many`, a page at a time, so your
+adapter needs nothing new: it holds more, smaller documents of two more types. Both are derived and regenerable, so a
+`RoutedDocumentStore` places them with their heads. To your store, `text` is an opaque string: if you index fields,
+index `head_id`, never `text`. A head whose parts do not join (one deleted by hand, say) is refused with
+`UnreadableRecordError`, never read short; generating the analysis or freezing the snapshot again replaces it.
+
+**Every delete removes the parts with their head**: `analysis_delete`, the freeze replacing a snapshot that no longer
+reads, `drop_all_analyses`, `drop_derived`, `reset_core` and `nuke_all_eval_data`. A head is deleted before its
+parts, so a delete that fails part way leaves only parts no head names, which `drop_derived` clears.
+
+**A document stored whole before parts existed still reads**, so deploying needs no migration. To shrink the large rows
+already stored, split them once, with the engine running or stopped: each document is replaced only if nothing wrote
+it since it was read, and running it again splits nothing.
+
+```python
+split = storage.split_stored_documents(["support"])  # {"eval_analysis": 12, "eval_report_snapshot": 9}
+```
+
+A build from before parts refuses a head (it does not know `stored_parts`), as it refuses any regenerable document it
+cannot read, and its deletes leave the parts behind; `drop_derived` from a newer build clears them.
+
 **Each version space moves on its own.** Core documents (`CORE_SCHEMA_VERSION`.`CORE_SCHEMA_MINOR`), durable documents (v16.9), regenerable documents
 (v13), cassettes (`CASSETTE_SCHEMA_VERSION`, 1), the bundle shape (the bundle's `schema_version`), the cell model
 (`CELL_MODEL_VERSION`) and the identity keys (`IDENTITY_VERSION`, 25) carry separate versions. The code-only page has none: it is rendered from the bundle, which is the versioned machine
@@ -1707,6 +1739,101 @@ tiered on that subject's results alone. When the subject alone is past the budge
 run and logs it at ERROR (`eval.regression watch checked nothing on run=...`), saying nothing narrower exists
 (#996). Called directly, `watch.check` raises the refusal.
 
+### Running a schedule unattended
+
+A schedule is one launch over a pinned case-set version that your trigger re-runs with nobody watching. Its launches
+run in `monitoring` mode. The engine decides when a schedule is due, launches it through `run_launch` with every
+cap a launch has, holds a cap per day, stops a stuck schedule, and hands you every outcome other than `completed`.
+You own three things: when the trigger runs, the monitoring figures in your `LaunchSettings`, and the sinks.
+
+Declare the schedule once with `schedule_create`. Build one `ScheduleTicker` per environment at boot, once your host
+can launch, and call `tick` from your own loop. Call it once with `deploy=` when a new build is serving (each
+`deploy` schedule fires once per distinct build), and about once a minute after that:
+
+```python
+from threetears.evals.ops import ScheduleOutcome, ScheduleTicker, schedule_create
+from threetears.evals.schema import ScheduleCadence, ScheduleDeclaration, ScheduledLaunch, ScheduleWatch
+
+
+async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
+    await channel.send(f"{outcome.schedule_name or outcome.scope_id} {outcome.slot}: {outcome.outcome}: {outcome.reason}")
+
+
+await schedule_create(
+    ops_host,
+    ScheduleDeclaration(
+        name="persona-nightly",
+        launch=ScheduledLaunch(
+            template_id=template_id, subject_id=subject_id, models=[incumbent_model],
+            case_set_name="persona-monitor", case_set_version=1,   # frozen, 10 cases or fewer
+            max_cost_usd=1.0, max_metered_calls=50,                # both caps stated, never inherited
+        ),
+        cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/London"),
+        environment="prod",
+        suspend_after=3,
+        watch=ScheduleWatch(measures=["cost_usd", "composite"], min_absolute_change=0.05),
+    ),
+    scope_id,
+    created_by=operator,
+)
+
+ticker = ScheduleTicker(
+    host=ops_host, environment="prod", scope_ids=[scope_id], outcomes=post_outcome, regressions=page_the_owner
+)
+
+
+async def trigger() -> None:  # started once your eval host has booted
+    await ticker.tick(deploy=build_stamp)  # a new build is serving
+    while True:
+        await asyncio.sleep(60)
+        await ticker.tick()
+```
+
+A tick raises nothing a store or a schedule does, so the loop needs no `try`. A scope whose schedules cannot be read is
+listed in the tick's `unread` and reaches your sink as `unread`, and the other scopes are still ticked. A schedule
+whose tick fails is logged at ERROR, and the others are still ticked.
+
+**The figures are yours.** `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` are required
+before anything launches unattended: a tick under a host that sets neither refuses every slot and says which setting
+is missing. `monitoring_max_cases`, `monitoring_max_k_runs` and `monitoring_max_arms` bound the rest. A schedule states its
+own `max_metered_calls`: on a host with metered tools one stating none is refused when it is declared, and only a host
+that declares no metered tools (`LaunchSettings.max_metered_calls` None) takes a schedule stating none. Name each
+setting in `setting_names`, so a refusal names the setting an operator changes. The day cap is held over every scope
+the ticker names: the UTC day's recorded spend of scheduled runs, plus every unfinished one at its full cap, plus the
+new launch's runs at theirs.
+
+**Ticking is safe from anywhere.** A slot (a local day, or a deploy) is decided by one record written create-only, so
+two processes ticking at once launch it once. A restart launches nothing twice and skips nothing silently.
+Each slot ends as one of these:
+
+- A day that passed with no tick is recorded `missed`, and no later slot catches it up. A miss is recorded only where
+  the store shows the day passed undecided. A schedule whose slot records are gone (a core reset) records no backlog
+  of misses: your sink hears one `records_reset`, and the schedule is decided again from its latest due day.
+- A slot that falls due while the previous launch is still running launches nothing and is recorded `skipped`.
+- A slot over a monitoring figure or over the day's cap is `refused` before anything is spent.
+
+After `suspend_after` outcomes in a row other than `completed` (refusals included, skips and misses not), the
+schedule suspends itself. It launches nothing until `schedule_resume`, and your sink hears the suspension once. A
+completed run is checked by a `RegressionWatch` built from the schedule's `watch`, against the schedule's previous
+completed run alone (never a hand launch or another schedule's run between them), so its alerts reach your
+`regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
+completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
+
+**By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
+counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
+(`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch
+stating `monitoring` is refused. The `runs_list` action lists one mode's runs (`spend_mode_filter`, or `not_stated`
+for the runs stored before a launch recorded one), and `spend_by_mode` totals a scope's recorded spend by mode. A
+report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
+
+```python
+from threetears.evals.ops import schedule_resume, schedule_run_now, spend_by_mode
+
+await schedule_resume(ops_host, "persona-nightly", scope_id)  # after a suspension, once the cause is fixed
+started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an apparatus launch: a JobsStarted
+week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...
+```
+
 ### Generating cases at launch
 
 A launch with `n_variations` > 0 asks for that many new cases from the template's variation axes,
@@ -1887,6 +2014,78 @@ first; nothing but what the sheet carries; the slots A and B as given, never re-
 courier host's `courier_sheet_page` and `courier_attests` (in `packages/evals/tests/fixtures/courierhost`) are the
 smallest example of both, and the engine's own sheet check proves that page and the quick path's. The reads are
 durable documents (`blind_read`), carried by a campaign's export.
+
+### Labels through your host
+
+People's labels are what every judge is calibrated against, and they are scarce, so the label queue spends them where
+the judges disagree. Two actions serve one blind page: `label_queue_list` serves the items to label, and
+`label_queue_rate` records what the person answered. Your host supplies an authenticated route and the page; the
+package supplies the order, the blinding and the rules on who may label.
+
+| Action | Who | What |
+|---|---|---|
+| `label_queue_list` | a reader | A page of items from one source: `campaign_id` or `run_ids` (judged outputs, ranked by judge disagreement), or `read_id` (an open blind read, in its drawn order). Paged with `limit` and `offset`; `criteria` narrows judged outputs |
+| `label_queue_rate` | a writer you attest | One person's label of one item, by the item's `handle`, naming the same source: `verdicts` keyed `<slot>/<criterion>`, and on a pair `prefer` (or `skip`). `draft_by` names the model whose draft the person confirmed. Refused (403) unless your `attests_person` vouches for the caller relaying that person, before anything is read |
+
+**An item is one output on one criterion**, or a blind read's item: a single output, or a pair in slots A and B that
+also asks which is better. Each carries a `kind` (`single`, `pair`), the case material, the output or outputs as the
+judge read them, the criteria as worded with the answers each admits, what it asks, and an opaque `handle`. It carries
+no judge score and nothing that names an arm, run, result or case. Hand the handle back unread.
+
+**Judged outputs come most disputed first.** An output's disagreement is the cost Cohen's kappa charges, averaged over
+every pair of judge readings the store holds of it: a second judge against the first, a judge's repeat against its
+first score, and two results' scores of a byte-identical output. On a 1-5 criterion a 4 against a 5 costs 1/16 and a 1
+against a 5 costs 1; on pass/fail a disagreement costs 1; "can't tell" costs 1. An output read once has no pair, so it
+comes after every output read twice or more, and `measured` says how many were. A blind read keeps its drawn order,
+whose every prefix is a random sample. An item a person labelled leaves the queue, so read the first page again after
+each label rather than walking offsets; `labelled` counts what left and who labelled it.
+
+**Three kinds of label, kept apart.** A person's own label is a rating of `person` kind and counts in the judge's
+agreement with people. A model's drafted label the person confirmed (`draft_by`) is a `confirmed_draft`: stored as an
+agent's rating under the person's name with who drafted it, and never counted as a person's. An agent's own rating
+(`result_rate`) is a third kind, and leaves its item in the queue. A blind read takes no confirmed draft. Its answers
+become ratings when it closes, as any blind read's do. The result's `labelled_by` names which kind was recorded.
+
+The same page serves a pairwise read: draw a blind read over a campaign's control and a `candidate`
+(`blind_read_create`), and list it by `read_id`. Your route resolves the person from its own session and calls the
+actions as that caller:
+
+```python
+from threetears.evals.actions import Caller, eval_catalogue, standard_tools
+
+evals = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools())}["evals"]
+
+
+async def label_page(request):
+    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    source = {"read_id": request.query["read"]} if "read" in request.query else {"campaign_id": request.query["campaign"]}
+    page = await evals.call({"action": "label_queue_list", **source, "limit": 12}, host=ops_host, caller=caller)
+    return render_blind_page(page.structured["items"], instructions=page.structured["instructions"])
+
+
+async def label_submit(request):
+    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    form = await request.json()
+    outcome = await evals.call(
+        {
+            "action": "label_queue_rate",
+            **form["source"],                  # the source the page was listed from
+            "handle": form["handle"],
+            "person": request.user.login,      # your attests_person vouches for label-page relaying this login
+            "verdicts": form.get("verdicts", {}),
+            "prefer": form.get("prefer"),
+            "answer_reason": form.get("note", ""),
+        },
+        host=ops_host,
+        caller=caller,
+    )
+    if outcome.refusal is not None:
+        return json_response({"refused": outcome.text}, status=outcome.refusal.status)
+    return json_response(outcome.structured)
+```
+
+Vouch for the page's own identity relaying the logins your session authenticates, and for nothing else: a check that
+vouches for every caller makes any caller's opinion a person's label.
 
 
 ## Campaign reports: what your host supplies
