@@ -675,6 +675,7 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.ops.spend_by_mode",
         "threetears.evals.schema.ScheduleCadence",
         "threetears.evals.schema.ScheduleDeclaration",
+        "threetears.evals.schema.MeasureThreshold",
         "threetears.evals.schema.ScheduleWatch",
         "threetears.evals.schema.ScheduledLaunch",
         # What a host's regressions sink is handed: the ticker's `regressions` and a RegressionWatch's `sink` each

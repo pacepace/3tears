@@ -1755,7 +1755,9 @@ can launch, and call `tick` from your own loop. Call it once with `deploy=` when
 
 ```python
 from threetears.evals.ops import ScheduleOutcome, ScheduleTicker, schedule_create
-from threetears.evals.schema import ScheduleCadence, ScheduleDeclaration, ScheduledLaunch, ScheduleWatch
+from threetears.evals.schema import (
+    ScheduleCadence, ScheduleDeclaration, MeasureThreshold, ScheduledLaunch, ScheduleWatch,
+)
 
 
 async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
@@ -1774,7 +1776,14 @@ await schedule_create(
         cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/London"),
         environment="prod",
         suspend_after=3,
-        watch=ScheduleWatch(measures=["cost_usd", "composite"], min_absolute_change=0.05),
+        watch=ScheduleWatch(
+            measures=["composite", "cost_usd", "total_ms"],
+            thresholds={
+                "composite": MeasureThreshold(min_absolute_change=0.05),  # a score: an absolute move
+                "cost_usd": MeasureThreshold(min_relative_change=0.25),  # dollars: a relative move
+                "total_ms": MeasureThreshold(min_relative_change=0.25),  # milliseconds: a relative move
+            },
+        ),
     ),
     scope_id,
     created_by=operator,
@@ -1791,6 +1800,12 @@ async def trigger() -> None:  # started once your eval host has booted
         await asyncio.sleep(60)
         await ticker.tick()
 ```
+
+Measures share no unit, so `ScheduleWatch.thresholds` states a measure's own `min_absolute_change` and
+`min_relative_change`, by name. A measure or threshold it leaves out takes the default on `ScheduleWatch` itself
+(`min_absolute_change`, `min_relative_change`, both 0.0 unless set). A `ScheduleWatch` refuses thresholds for a measure
+it does not watch. `schedule_create` and `schedule_update` refuse one that names a measure twice or watches a measure
+your host does not declare.
 
 **In your tests.** Build the ticker with `launcher=RecordingLauncher()` from `threetears.evals.testing`. A due slot is
 then claimed, recorded `launched` and handed its launch id as in production, but nothing is admitted or run, and no

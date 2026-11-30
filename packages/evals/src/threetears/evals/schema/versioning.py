@@ -1095,7 +1095,12 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   reads the type (every read selects by ``doc_type``); its operator wipe of durable documents leaves these in place,
 #:   and its deletes never reach them (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 12
+#: - **v17.13** — a schedule's watch may state each watched measure's own thresholds: ``ScheduleWatch.thresholds``
+#:   (a map from measure name to ``MeasureThreshold``: ``min_absolute_change`` and ``min_relative_change``, each None
+#:   to take the watch's own pair; default empty), since measures share no unit. A measure with no entry is checked at
+#:   the watch's pair, as before.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 13
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

@@ -43,6 +43,7 @@ from threetears.evals.schema.schedule import (
     ScheduleDeclaration,
     ScheduleSuspension,
     ScheduleWatch,
+    MeasureThreshold,
     ScheduledLaunch,
 )
 from threetears.evals.schema.claim_read import (
@@ -584,6 +585,7 @@ __all__ = [
     "ScheduleStamp",
     "ScheduleSuspension",
     "ScheduleWatch",
+    "MeasureThreshold",
     "ScheduledLaunch",
     "SpendMode",
     "EvalTemplate",

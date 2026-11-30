@@ -132,6 +132,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>values: `'transcript'`, `'document'`, `'unjudged'`
 - **`JudgeEvidence`** · model · Everything a judge reads about one cell's candidate, rendered by the kind that ran it.
 - **`LatencyMetrics`** · model · Per-result latency decomposition: harvested OTel spans, plus what they miss.
+- **`MeasureThreshold`** · *host contract* · model · The smallest move of one watched measure that counts. A threshold left None takes the schedule-level default on `ScheduleWatch`.
 - **`ModelListing`** · *host contract* · dataclass · What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - **`OutOfRunSpend`** · model · One call the engine made outside any run, as it was admitted and as the provider reported it.
 - **`Precondition`** · model · One thing a template presumes about the world before the subject's first turn.
@@ -147,7 +148,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`ScheduleCadence`** · *host contract* · model · When a schedule is due.
 - **`ScheduleDeclaration`** · *host contract* · model · What a person declares of a schedule: everything but its version and state.
 - **`ScheduledLaunch`** · *host contract* · model · The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
-- **`ScheduleWatch`** · *host contract* · model · The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move that counts: what `RegressionWatch` is built with for each completed run.
+- **`ScheduleWatch`** · *host contract* · model · The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move of each that counts: what `RegressionWatch` is built with for each measure.
 - **`SecondJudge`** · model · A judge other than the one a run was scored by: a model, the prompt per dimension, and a temperature.
 - **`Segment`** · model · One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - **`StoreCalledOnEventLoop`** · *host contract* · exception · A store call was made on a thread that is running an event loop.
@@ -220,7 +221,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`DURABLE_DOC_TYPES`** · constant (frozenset) · What people author, by `doc_type`: the `durable` entries of `DOC_TYPE_FACTS`, derived as `CORE_DOC_TYPES` is.
 - **`DURABLE_SCHEMA_MINOR`** · *host contract* · constant (int) · The durable minor this build writes within `DURABLE_SCHEMA_VERSION`, under the core's minor rules.
-  <br>`= 12`
+  <br>`= 13`
 - **`DURABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The durable version this build writes.
   <br>`= 17`
 - **`EVAL_DOC_TYPES`** · constant (tuple) · Every `doc_type` the engine writes — the set the operator wipe sweeps.
