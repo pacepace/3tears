@@ -11,8 +11,10 @@ anything through the job that waits for them: ``check`` in ``ci.yml`` (the requi
 not off, and a pool that answers its probe). The shards run when route chose them, or when the pool
 was lost during ``unit-pool``'s run (its outcome ``unreachable``), never after a test failed there.
 ``check`` is green only when the route that ran to a verdict passed; this module pins the wiring and
-runs ``check``'s verdict step against every combination. tests/test_ci_unit_pool_script.py pins the
-script's own decisions.
+runs ``check``'s verdict step against every combination. On the pool route the loop_timing tests run
+in the pool's own ``loop_timing`` suite (``ci-unit-pool.sh run loop_timing``), and serially on
+``unit-pool``'s GitHub runner only when the pool gives that suite no verdict.
+tests/test_ci_unit_pool_script.py pins the script's own decisions.
 """
 
 from __future__ import annotations
@@ -237,24 +239,46 @@ def test_the_pool_runs_when_route_chose_it() -> None:
 _LOOP_TIMING_SESSION = "pytest packages tests -m loop_timing and not integration -n 0"
 
 
-def test_the_pool_job_runs_loop_timing_serially_unless_the_pool_was_lost() -> None:
-    """the pool run leaves the loop_timing tests out, so ``unit-pool`` runs them itself, on its own runner.
+def test_the_pool_job_runs_loop_timing_on_the_pool_and_serially_only_without_a_verdict() -> None:
+    """the pool run leaves the loop_timing tests out, so ``unit-pool`` runs them in the pool's own suite.
 
     After a pool verdict, passed or failed (one failure must not hide the other), and never after
     ``unreachable``: the shards then run the whole suite, these tests in ``rest``, and running them
-    here too would run them twice. Every step the serial run needs is gated the same way.
+    here too would run them twice. The serial run on ``unit-pool``'s own (shared) runner is the
+    fallback, only when the pool gave the loop_timing suite no verdict, and says so in its name;
+    every step it needs is gated the same way. ``unit-pool`` hands both outcomes to ``check``.
     """
-    steps = _jobs("ci.yml")["unit-pool"]["steps"]
+    jobs = _jobs("ci.yml")
+    steps = jobs["unit-pool"]["steps"]
     assert isinstance(steps, list)
     pool = _step("unit-pool", "./scripts/ci-unit-pool.sh run")
-    after = steps[steps.index(pool) + 1 :]
-    runs = [str(step.get("run", "")).strip() for step in after]
-    assert "./scripts/ci-unit-tests.sh --loop-timing -v" in runs, "unit-pool no longer runs loop_timing after the pool"
-    gate = (
+    timing = _step("unit-pool", "./scripts/ci-unit-pool.sh run loop_timing")
+    assert steps.index(timing) > steps.index(pool), "the loop_timing suite runs after the unit suite"
+    assert timing.get("if") == (
         f"!cancelled() && steps.scope.outputs.needed == 'true' && steps.{pool['id']}.outputs.outcome != 'unreachable'"
     )
-    serial = after[: runs.index("./scripts/ci-unit-tests.sh --loop-timing -v") + 1]
-    assert [step.get("run") for step in serial if step.get("if") != gate] == [], "a loop_timing step is gated otherwise"
+    env = timing["env"]
+    assert isinstance(env, dict)
+    assert env["TESTAMENT_KEY"] == _GATED_KEY, "the loop_timing run must withhold the key as the unit run does"
+    assert env["TESTAMENT_COORDINATOR"] == "${{ vars.TESTAMENT_COORDINATOR }}"
+    assert env["TESTAMENT_BRANCH"] == "${{ github.head_ref || github.ref_name }}"
+
+    fallback = _step("unit-pool", "./scripts/ci-unit-tests.sh --loop-timing -v")
+    assert "FALLBACK" in str(fallback.get("name")) and "shared" in str(fallback.get("name")), fallback.get("name")
+    after = steps[steps.index(timing) + 1 :]
+    serial = after[: after.index(fallback) + 1]
+    gate = (
+        f"!cancelled() && steps.scope.outputs.needed == 'true' && steps.{timing['id']}.outputs.outcome == 'unreachable'"
+    )
+    assert [step.get("run") for step in serial if step.get("if") != gate] == [], "a fallback step is gated otherwise"
+    runs = [str(step.get("run", "")).strip() for step in steps]
+    assert runs.count("./scripts/ci-unit-tests.sh --loop-timing -v") == 1, "loop_timing runs on the runner only once"
+
+    outputs = jobs["unit-pool"]["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["timing"] == f"${{{{ steps.{timing['id']}.outputs.outcome }}}}"
+    assert outputs["timing_why"] == f"${{{{ steps.{timing['id']}.outputs.why }}}}"
+    assert outputs["timing_fallback"] == f"${{{{ steps.{fallback['id']}.outcome }}}}"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="ci-unit-tests.sh is bash; none on this host")
@@ -343,6 +367,9 @@ def test_check_reads_both_routes() -> None:
         "POOL_RESULT": "${{ needs.unit-pool.result }}",
         "POOL_OUTCOME": "${{ needs.unit-pool.outputs.outcome }}",
         "POOL_WHY": "${{ needs.unit-pool.outputs.why }}",
+        "TIMING": "${{ needs.unit-pool.outputs.timing }}",
+        "TIMING_WHY": "${{ needs.unit-pool.outputs.timing_why }}",
+        "TIMING_FALLBACK": "${{ needs.unit-pool.outputs.timing_fallback }}",
     }
 
 
@@ -372,6 +399,30 @@ _VERDICTS = [
 ]
 
 
+def _run_verdict(env: dict[str, str], tmp_path: Path) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run ``check``'s verdict step with ``env``.
+
+    :param env: the step's environment, beyond PATH and the summary file
+    :ptype env: dict[str, str]
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: the finished step and what it wrote to the job summary
+    :rtype: tuple[subprocess.CompletedProcess[str], str]
+    """
+    _, run = _verdict_step()
+    summary = tmp_path / "summary"
+    summary.write_text("")
+    result = subprocess.run(
+        ["bash", "-e", "-c", run],
+        env={"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary), **env},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return result, summary.read_text()
+
+
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
 @pytest.mark.parametrize(("route", "outcome", "pool", "shards", "green", "ran"), _VERDICTS)
 def test_check_is_green_iff_the_route_that_ran_to_a_verdict_passed(
@@ -396,25 +447,20 @@ def test_check_is_green_iff_the_route_that_ran_to_a_verdict_passed(
     :return: nothing
     :rtype: None
     """
-    _, run = _verdict_step()
-    summary = tmp_path / "summary"
-    summary.write_text("")
-    result = subprocess.run(
-        ["bash", "-e", "-c", run],
-        env={
-            "PATH": "/usr/bin:/bin",
-            "GITHUB_STEP_SUMMARY": str(summary),
+    # after a pool verdict the loop_timing suite ran too, and passed: these rows are about the unit suite
+    timing = "passed" if route == "true" and outcome in ("passed", "failed") else ""
+    result, summary = _run_verdict(
+        {
             "ROUTE": route,
             "ROUTE_WHY": "the pool answered the probe" if route == "true" else "no TESTAMENT_KEY secret",
             "UNIT_RESULT": shards,
             "POOL_RESULT": pool,
             "POOL_OUTCOME": outcome,
             "POOL_WHY": "connection_lost: gone" if outcome == "unreachable" else "",
+            "TIMING": timing,
+            "TIMING_FALLBACK": "skipped" if timing else "",
         },
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+        tmp_path,
     )
     assert (result.returncode == 0) is green, result.stdout + result.stderr
     if ran == "no unit route":
@@ -422,9 +468,79 @@ def test_check_is_green_iff_the_route_that_ran_to_a_verdict_passed(
         return
     # the route that ran, and why, as an annotation and in the job summary: a fallback is never silent
     assert f"title=unit route::{ran}: " in result.stdout
-    assert f"### unit route: {ran}" in summary.read_text()
+    assert f"### unit route: {ran}" in summary
     if outcome == "unreachable":
         assert "::warning title=unit route::the unit shards: pool unreachable during the run" in result.stdout
+
+
+#: (unit-pool's loop_timing outcome, its fallback step's outcome, the job's result) -> check green, and what it says
+_TIMING_VERDICTS = [
+    pytest.param("passed", "skipped", "success", True, "passed on the pool", id="timing-passed-on-the-pool"),
+    pytest.param("failed", "skipped", "failure", False, "failed on the pool", id="timing-failed-on-the-pool"),
+    pytest.param("failed", "skipped", "success", False, "failed on the pool", id="timing-failed-job-green"),
+    pytest.param(
+        "unreachable",
+        "success",
+        "success",
+        True,
+        "fallback, serial on a shared GitHub runner, passed",
+        id="timing-no-verdict-fallback-passed",
+    ),
+    pytest.param(
+        "unreachable", "failure", "failure", False, "finished 'failure'", id="timing-no-verdict-fallback-failed"
+    ),
+    pytest.param(
+        "unreachable", "skipped", "success", False, "finished 'skipped'", id="timing-no-verdict-fallback-skipped"
+    ),
+    pytest.param("unreachable", "", "success", False, "finished 'not run'", id="timing-no-verdict-no-fallback"),
+    pytest.param("", "", "success", False, "never ran to a verdict", id="timing-skipped"),
+    pytest.param("", "", "failure", False, "never ran to a verdict", id="timing-step-broke"),
+]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
+@pytest.mark.parametrize(("timing", "fallback", "pool", "green", "says"), _TIMING_VERDICTS)
+def test_check_needs_a_loop_timing_verdict_after_a_pool_verdict(
+    timing: str, fallback: str, pool: str, green: bool, says: str, tmp_path: Path
+) -> None:
+    """after the pool passed the unit suite, ``check`` is green only if the loop_timing suite passed too.
+
+    On the pool, or with no verdict there and its serial fallback on unit-pool's runner a success. A
+    suite skipped or never run is red, never a pass; the fallback is named in a warning and the summary.
+
+    :param timing: unit-pool's ``timing`` output
+    :ptype timing: str
+    :param fallback: unit-pool's ``timing_fallback`` output
+    :ptype fallback: str
+    :param pool: unit-pool's job result
+    :ptype pool: str
+    :param green: whether check must pass
+    :ptype green: bool
+    :param says: what the loop_timing line must say
+    :ptype says: str
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: nothing
+    :rtype: None
+    """
+    result, summary = _run_verdict(
+        {
+            "ROUTE": "true",
+            "ROUTE_WHY": "the pool answered the probe",
+            "UNIT_RESULT": "skipped",
+            "POOL_RESULT": pool,
+            "POOL_OUTCOME": "passed",
+            "TIMING": timing,
+            "TIMING_WHY": "runners_loaded: no quiet runner" if timing == "unreachable" else "",
+            "TIMING_FALLBACK": fallback,
+        },
+        tmp_path,
+    )
+    assert (result.returncode == 0) is green, result.stdout + result.stderr
+    assert "### loop_timing" in summary and says in summary, summary
+    if timing == "unreachable":
+        assert "runners_loaded" in summary
+        assert ("::warning title=loop_timing::" if green else "::error title=loop_timing::") in result.stdout
 
 
 def test_the_release_build_waits_for_check() -> None:
