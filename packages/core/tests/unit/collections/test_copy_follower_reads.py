@@ -162,8 +162,11 @@ class _PublishedCopy:
     def unstage_keys(self, stages: Sequence[str], table: str, key: Sequence[str], keys: Any) -> int:
         return int(self.backend.unstage_keys(stages, table, key, keys))
 
-    def copy_stage(self, source: str, into: str) -> None:
-        self.backend.copy_stage(source, into)
+    def copy_stage_keys(self, source: str, into: str, table: str, key: Sequence[str], keys: Any, others: Any) -> int:
+        return int(self.backend.copy_stage_keys(source, into, table, key, keys, others))
+
+    def move_stage(self, source: str, into: str) -> None:
+        self.backend.move_stage(source, into)
 
     def drop_stage(self, *stages: str) -> None:
         self.backend.drop_stage(*stages)

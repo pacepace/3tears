@@ -178,15 +178,36 @@ class PublishedCopy:
         """
         return int(self.backend.unstage_keys(stages, table, key, keys))
 
-    def copy_stage(self, source: str, into: str) -> None:
-        """copy a DuckDB staging table, as :meth:`~threetears.core.cache.duckdb.DuckDBBackend.copy_stage`.
+    def copy_stage_keys(self, source: str, into: str, table: str, key: Sequence[str], keys: Any, others: Any) -> int:
+        """copy some keys of a DuckDB staging table, as
+        :meth:`~threetears.core.cache.duckdb.DuckDBBackend.copy_stage_keys`.
 
-        :param source: the staging table copied
+        :param source: the staging table copied from
         :ptype source: str
         :param into: the staging table made
         :ptype into: str
+        :param table: the table the stages are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Sequence[str]
+        :param keys: the keys kept
+        :ptype keys: Any
+        :param others: the source's other keys
+        :ptype others: Any
+        :return: the keys given
+        :rtype: int
         """
-        self.backend.copy_stage(source, into)
+        return int(self.backend.copy_stage_keys(source, into, table, key, keys, others))
+
+    def move_stage(self, source: str, into: str) -> None:
+        """rename a DuckDB staging table, as :meth:`~threetears.core.cache.duckdb.DuckDBBackend.move_stage`.
+
+        :param source: the staging table moved
+        :ptype source: str
+        :param into: its new name
+        :ptype into: str
+        """
+        self.backend.move_stage(source, into)
 
     def drop_stage(self, *stages: str) -> None:
         """drop the DuckDB's staging tables, as :meth:`~threetears.core.cache.duckdb.DuckDBBackend.drop_stage`.

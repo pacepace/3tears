@@ -1789,9 +1789,10 @@ async def test_unstaging_keys_takes_their_rows_and_keys_out_of_each_stage_and_ke
     assert _copy(backend) == [("IL", 3, 7), ("VA", 1, 5)]
 
 
-async def test_a_duckdb_stage_copied_aside_holds_the_same_rows_and_a_stage_not_held_copies_to_none() -> None:
-    """Flips if the in-process copy's ``copy_stage`` loses or adds a row, shares its rows with the stage it copied (a
-    key taken out of one would leave the other), or leaves a stage behind for a source not held."""
+async def test_a_duckdb_stage_copied_aside_holds_its_keys_rows_and_a_stage_not_held_copies_to_none() -> None:
+    """Flips if the in-process copy's ``copy_stage_keys`` loses or adds a row of the keys it keeps, shares its rows
+    with the stage it copied (a key taken out of one would leave the other), or leaves a stage behind for a source not
+    held."""
     backend = _backend()
     backend.initialize(_metadata())
     rows_stage, aside = f"{STAGE_PREFIX}t__rows", f"{STAGE_PREFIX}t__rows__kept"
@@ -1799,14 +1800,47 @@ async def test_a_duckdb_stage_copied_aside_holds_the_same_rows_and_a_stage_not_h
         {"state": ["VA", "IL"], "geo_id": pa.array([1, 3], pa.int64()), "votes": pa.array([5, 7], pa.int64())}
     )
     backend.stage_rows(rows_stage, _TABLE, staged, _KEY)
-    backend.copy_stage(rows_stage, aside)
-    backend.unstage_keys([rows_stage], _TABLE, _KEY, pa.table({"state": ["VA"], "geo_id": ["1"]}))
-    backend.unstage_keys([aside], _TABLE, _KEY, pa.table({"state": ["IL"], "geo_id": ["3"]}))
+    va, il = pa.table({"state": ["VA"], "geo_id": ["1"]}), pa.table({"state": ["IL"], "geo_id": ["3"]})
+    backend.copy_stage_keys(rows_stage, aside, _TABLE, _KEY, va, il)
+    backend.unstage_keys([rows_stage], _TABLE, _KEY, va)
     backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows_stage)])
     assert _copy(backend) == [("IL", 3, 7)]
     backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=aside)])
     assert _copy(backend) == [("IL", 3, 7), ("VA", 1, 5)]
-    backend.copy_stage(f"{STAGE_PREFIX}absent", aside)
+    backend.copy_stage_keys(f"{STAGE_PREFIX}absent", aside, _TABLE, _KEY, va, il)
+    assert backend.staged_stages() == []
+
+
+async def test_a_duckdb_kept_copy_holds_exactly_the_left_out_keys_and_moves_back_by_name() -> None:
+    """Flips if the in-process copy's ``copy_stage_keys`` keeps any row of a key it was not given or loses one it was
+    (it copies by key, never the stage whole), or if ``move_stage`` leaves the copy aside behind or does not replace
+    what the stage held."""
+    backend = _backend()
+    backend.initialize(_metadata())
+    rows_stage, aside = f"{STAGE_PREFIX}t__rows", f"{STAGE_PREFIX}t__rows__kept"
+    staged = pa.table(
+        {
+            "state": ["VA", "VA", "IL"],
+            "geo_id": pa.array([1, 2, 3], pa.int64()),
+            "votes": pa.array([5, 6, 7], pa.int64()),
+        }
+    )
+    va1, va2, il3 = (
+        pa.table({"state": [state], "geo_id": [geo]}) for state, geo in (("VA", "1"), ("VA", "2"), ("IL", "3"))
+    )
+    backend.stage_rows(rows_stage, _TABLE, staged, _KEY)
+    assert backend.copy_stage_keys(rows_stage, aside, _TABLE, _KEY, va1, pa.concat_tables([va2, il3])) == 1
+    assert sorted(backend.staged_stages()) == [rows_stage, aside]
+    # the copy aside alone, applied: the left-out key's row and nothing else
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=aside)])
+    assert _copy(backend) == [("VA", 1, 5)]
+    assert backend.staged_stages() == [rows_stage]
+    # kept again, then moved back over the stage it was copied from: the stage holds the kept key alone
+    backend.copy_stage_keys(rows_stage, aside, _TABLE, _KEY, va2, pa.concat_tables([va1, il3]))
+    backend.move_stage(aside, rows_stage)
+    assert backend.staged_stages() == [rows_stage]
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows_stage)])
+    assert _copy(backend) == [("VA", 1, 5), ("VA", 2, 6)]
     assert backend.staged_stages() == []
 
 

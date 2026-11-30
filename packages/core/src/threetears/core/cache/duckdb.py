@@ -1796,6 +1796,40 @@ class DuckDBBackend:
             self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
+    def _key_chunk(self, chunk: str, table: str, key: Sequence[str], keys: Any) -> None:
+        """make staging table ``chunk`` hold ``keys``, typed by ``table``'s own key columns as :meth:`stage_keys` types
+        them, for a statement to join a stage on; the caller holds the lock and drops it.
+
+        :param chunk: the staging table made, quoted
+        :ptype chunk: str
+        :param table: the table the keys are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Sequence[str]
+        :param keys: the keys, one column per key column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :return: nothing
+        :rtype: None
+        """
+        names = ", ".join(quote_identifier(column) for column in key)
+        codes = self._schema_info[table]
+        given = pa.table(
+            {
+                column: self._stored_column(keys.column(column), codes[column])
+                if codes.get(column, "").endswith("_DATETIME")
+                else keys.column(column)
+                for column in key
+            }
+        )
+        self._db.execute(
+            f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {quote_identifier(table)} WHERE FALSE"  # noqa: S608
+        )
+        self._db.register("_chunk_keys", given)
+        try:
+            self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _chunk_keys")  # noqa: S608
+        finally:
+            self._db.unregister("_chunk_keys")
+
     def unstage_keys(
         self,
         stages: Sequence[str],
@@ -1826,18 +1860,7 @@ class DuckDBBackend:
             raise ValueError(f"unknown table {table!r}")
         if keys.num_rows == 0 or not quoted:
             return 0
-        names = ", ".join(quote_identifier(column) for column in key)
-        source = quote_identifier(table)
         chunk = self._stage_name(f"{stages[0]}__unstage")
-        codes = self._schema_info[table]
-        given = pa.table(
-            {
-                column: self._stored_column(keys.column(column), codes[column])
-                if codes.get(column, "").endswith("_DATETIME")
-                else keys.column(column)
-                for column in key
-            }
-        )
         with self._db_lock:
             held = {
                 str(row[0])
@@ -1845,13 +1868,7 @@ class DuckDBBackend:
                     "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, ?)", [STAGE_PREFIX]
                 ).fetchall()
             }
-            self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
-            self._db.register("_unstaged_keys", given)
-            try:
-                # typed by the table's own key columns, as stage_keys types them
-                self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _unstaged_keys")  # noqa: S608
-            finally:
-                self._db.unregister("_unstaged_keys")
+            self._key_chunk(chunk, table, key, keys)
             try:
                 for stage, name in zip(stages, quoted, strict=True):
                     if stage not in held:
@@ -1862,15 +1879,74 @@ class DuckDBBackend:
                 self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
-    def copy_stage(self, source: str, into: str) -> None:
-        """make staging table ``into`` a copy of ``source`` (replacing what ``into`` held); a ``source`` that does not
-        exist leaves ``into`` dropped. A follower keeps the keys of a scope left out of a change beside the copy this
-        way, to apply them by a later change without reading them again
+    def copy_stage_keys(
+        self,
+        source: str,
+        into: str,
+        table: str,
+        key: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        others: Any,
+    ) -> int:
+        """make staging table ``into`` hold ``source``'s rows of ``keys`` alone (replacing what ``into`` held); a
+        ``source`` that does not exist leaves ``into`` dropped. A follower keeps the keys of a scope left out of a
+        change beside the copy this way, to apply them by a later change without reading them again
         (:meth:`~threetears.core.collections.copy_follower.CopyFollower._leave_out`).
 
-        :param source: the staging table copied
+        **Why keyed, and why ``others`` is unused here.** The in-process copy copies rows, so it copies only the keys
+        kept: one join of ``source`` on a chunk of ``keys``, as :meth:`unstage_keys` joins, never ``source`` whole
+        (``SELECT *`` of the stage, then a delete of the keys applied, was a whole read of it: no_whole_reads). The
+        shared copy holds a stage as page references and copies no row, so it keeps the same keys by naming the
+        others (``copy_stages.SharedCopyStages.copy_stage_keys``); both take both, so the follower has one call.
+
+        :param source: the staging table copied from
         :ptype source: str
         :param into: the staging table made
+        :ptype into: str
+        :param table: the table the stages are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys ``into`` keeps, one column per key column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :param others: ``source``'s other keys (the shared copy's way to the same stage); unused here
+        :ptype others: pyarrow.Table
+        :return: the keys given
+        :rtype: int
+        :raises ValueError: when ``table`` is unknown or a name is not a staging table's
+        """
+        self._stage_name(source)
+        made = self._stage_name(into)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        chunk = self._stage_name(f"{source}__kept_keys")
+        with self._db_lock:
+            held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
+            self._db.execute(f"DROP TABLE IF EXISTS {made}")
+            if held is None or not int(held[0]):
+                return 0
+            self._key_chunk(chunk, table, key, keys)
+            try:
+                # each relation spelled as the stage it is (its text names a stage, never a table: _stage_rest)
+                rest, given = self._stage_rest(source), self._stage_rest(f"{source}__kept_keys")
+                pk_join = " AND ".join(f"kept.{quote_identifier(c)} = given.{quote_identifier(c)}" for c in key)
+                self._db.execute(
+                    f'CREATE TABLE {made} AS SELECT kept.* FROM "{STAGE_PREFIX}{rest}" AS kept WHERE EXISTS '  # noqa: S608
+                    f'(SELECT 1 FROM "{STAGE_PREFIX}{given}" AS given WHERE {pk_join})'
+                )
+            finally:
+                self._db.execute(f"DROP TABLE {chunk}")
+        return int(keys.num_rows)
+
+    def move_stage(self, source: str, into: str) -> None:
+        """make staging table ``source`` the staging table ``into`` (replacing what ``into`` held), by its name alone:
+        no row is read or copied. A ``source`` that does not exist leaves ``into`` dropped. The follower's kept stage
+        becomes its table's stage again this way once the change applied
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._keep_left_out`).
+
+        :param source: the staging table moved
+        :ptype source: str
+        :param into: its new name
         :ptype into: str
         :return: nothing
         :rtype: None
@@ -1881,7 +1957,7 @@ class DuckDBBackend:
             held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
             self._db.execute(f"DROP TABLE IF EXISTS {made}")
             if held is not None and int(held[0]):
-                self._db.execute(f"CREATE TABLE {made} AS SELECT * FROM {quoted}")  # noqa: S608
+                self._db.execute(f"ALTER TABLE {quoted} RENAME TO {made}")
 
     def drop_stage(self, *stages: str) -> None:
         """drop staging tables; one that does not exist is no error.

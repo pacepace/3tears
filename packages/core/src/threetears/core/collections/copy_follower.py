@@ -2063,8 +2063,15 @@ class FollowerStages(Protocol):
         given."""
         ...
 
-    def copy_stage(self, source: str, into: str) -> None:
-        """make stage ``into`` a copy of ``source`` (``into`` dropped when ``source`` is not held)."""
+    def copy_stage_keys(self, source: str, into: str, table: str, key: Sequence[str], keys: Any, others: Any) -> int:
+        """make stage ``into`` hold ``source``'s rows and keys of ``keys`` alone, ``others`` being ``source``'s other
+        keys (``into`` dropped when ``source`` is not held): a backend that copies rows copies ``keys`` by key, one
+        that copies page references names ``others`` to leave; the keys given."""
+        ...
+
+    def move_stage(self, source: str, into: str) -> None:
+        """make stage ``source`` the stage ``into`` by name, no row read (``into`` dropped when ``source`` is not
+        held)."""
         ...
 
     def drop_stage(self, *stages: str) -> None:
@@ -5106,12 +5113,13 @@ class CopyFollower:
 
     async def _leave_out(self) -> None:
         """take out of each stage the keys :meth:`_still` left out of the change, and keep them staged beside the copy
-        for the next pass (:class:`_Keeping`): their stage is copied aside (the backend's pages, as references), the
-        change leaves them, the copy aside leaves every other key, and once the change applied the copy is the table's
-        stage again (:meth:`_keep_left_out`). A stage every key of is left out is held aside whole, in place. The next
-        pass tops a kept stage up with only the keys heard since (a key heard again at an epoch staged is not read
-        again, :func:`_taken`) and judges its scopes again by their own epochs, so a pass costs the change since, not
-        the backlog (reports' replay run 20, 2026-11-28: a stage unstaged and read again every pass grew to 97k keys
+        for the next pass (:class:`_Keeping`): their keys alone are copied aside (by key in the in-process copy, never
+        its stage whole; the shared copy's pages as references, the change's other keys left), the change leaves them,
+        and once the change applied the copy aside is moved back as the table's stage, by name
+        (:meth:`_keep_left_out`). A stage every key of is left out is held aside whole, in place. The next pass tops a
+        kept stage up with only the keys heard since (a key heard again at an epoch staged is not read again,
+        :func:`_taken`) and judges its scopes again by their own epochs, so a pass costs the change since, not the
+        backlog (reports' replay run 20, 2026-11-28: a stage unstaged and read again every pass grew to 97k keys
         and passes of 50-70 s, AP's keys behind it past the 30 s bound).
 
         Past :data:`KEPT_STAGE_ROWS` rows carried, a table's left-out keys go back pending at the epochs they were
@@ -5168,17 +5176,15 @@ class CopyFollower:
             table = self._tables[name]
             stages = [stage for stage in (change.keys, change.rows) if stage is not None]
             copies = tuple((stage, f"{stage}{_KEPT_STAGE_SUFFIX}") for stage in stages)
-            for stage, aside in copies:
-                await asyncio.to_thread(self._backend.copy_stage, stage, aside)
-            await asyncio.to_thread(self._backend.unstage_keys, stages, name, table.key, keys)
             kept = await self._without_keys(
                 table, self._staged_heard.get(name, ()), self._staged_scope_rows.get(name, ()), keys
             )
-            # the copy aside leaves every key the change applies: it holds the left-out keys alone
+            # the copy aside holds the left-out keys alone: by key in a backend that copies rows (never its stage
+            # whole), by the change's other keys left in one that copies page references (copy_stage_keys)
             applied = kept.pairs.select(list(table.key))
-            await asyncio.to_thread(
-                self._backend.unstage_keys, [aside for _, aside in copies], name, table.key, applied
-            )
+            for stage, aside in copies:
+                await asyncio.to_thread(self._backend.copy_stage_keys, stage, aside, name, table.key, keys, applied)
+            await asyncio.to_thread(self._backend.unstage_keys, stages, name, table.key, keys)
             keeping[name] = _Keeping(
                 change=change,
                 pairs=kept.back,
@@ -5243,10 +5249,9 @@ class CopyFollower:
         keeping, self._keeping = self._keeping, frozen()
         for name, held in sorted(keeping.items()):
             for stage, aside in held.copies:
-                # the change dropped the stage it applied: its copy aside, the left-out keys alone, takes its name
-                await asyncio.to_thread(self._backend.copy_stage, aside, stage)
-            if held.copies:
-                await asyncio.to_thread(self._backend.drop_stage, *(aside for _, aside in held.copies))
+                # the change dropped the stage it applied: its copy aside, the left-out keys alone, takes its name,
+                # moved by name (no row read), so no copy aside is left behind
+                await asyncio.to_thread(self._backend.move_stage, aside, stage)
             self._staged = with_entry(self._staged, name, held.change)
             self._staged_heard = with_entry(self._staged_heard, name, (held.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (held.scopes,))

@@ -4,7 +4,7 @@ its apply lane, a reload staged in the reload worker and published through the s
 
 **Why an adapter** (``design-copy-worker-backend.md``: the step the 3T-2 changelog left for later). A
 :class:`~threetears.core.collections.copy_follower.CopyFollower` stages a change by name, page by page, beside the copy
-(``stage_rows``, ``stage_keys``, ``unstage_keys``, ``copy_stage``, ``drop_stage``) from a dozen sites in the follower, its checkpoint
+(``stage_rows``, ``stage_keys``, ``unstage_keys``, ``copy_stage_keys``, ``move_stage``, ``drop_stage``) from a dozen sites in the follower, its checkpoint
 load and the volume's fulls, then applies what it staged as one change (``apply_staged``). The worker backend takes a
 change as its pages, in the order staged (:class:`~threetears.core.collections.shared_copy.ChangePage`), with the same
 semantics as the staging tables it was moved from: a key's last page wins. So a stage here is its pages, held as given
@@ -300,13 +300,64 @@ class SharedCopyStages:
                     self._added(stage, table, [page])
         return int(keys.num_rows)
 
-    def copy_stage(self, source: str, into: str) -> None:
-        """make ``into`` a copy of ``source``: the same pages, as references (no row copied), replacing what ``into``
-        held; a ``source`` not held leaves ``into`` dropped. A stage given to the reload lane is never copied.
+    def copy_stage_keys(
+        self,
+        source: str,
+        into: str,
+        table: str,
+        key: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        others: Any,
+    ) -> int:
+        """make ``into`` hold ``source``'s pages of ``keys`` alone, replacing what ``into`` held: the same pages, as
+        references (no row copied), then a leave page of ``others``, ``source``'s other keys, so a change applied from
+        ``into`` leaves them as the copy holds them. A ``source`` not held leaves ``into`` dropped. A stage given to the
+        reload lane is never copied.
 
-        :param source: the stage copied
+        **Why by the others here, and by the keys in DuckDB.** A stage here is page references, and this process does
+        no CPU on rows (module docstring): filtering each page to ``keys`` would read every row of the stage. Naming
+        the others costs one leave page and reads none, and is the path the replay proved. The in-process copy copies
+        rows, so it copies only ``keys`` (``DuckDBBackend.copy_stage_keys``); both take both, so the follower has one
+        call.
+
+        :param source: the stage copied from
         :ptype source: str
         :param into: the stage made
+        :ptype into: str
+        :param table: the table
+        :ptype table: str
+        :param key: its key columns
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys ``into`` keeps (DuckDB's way to the same stage); unused here
+        :ptype keys: pyarrow.Table
+        :param others: ``source``'s other keys, which ``into`` leaves, a column per key column, as text or typed
+        :ptype others: pyarrow.Table
+        :return: the keys kept
+        :rtype: int
+        :raises ValueError: for an unknown table, a name not a stage's, or a stage given to the reload lane
+        """
+        self._known(table)
+        named, made = _named(source), _named(into)
+        page = [ChangePage(LEAVE, table, others.select(list(key)))] if others.num_rows else []
+        with self._lock:
+            held = self._stages.get(named)
+            if held is None:
+                self._stages = without_entries(self._stages, (made,))
+                return 0
+            if held.prepared:
+                raise ValueError(f"stage {source!r} went to the reload lane: it is never copied")
+            self._stages = with_entry(self._stages, made, _Stage(held.table, held.pages))
+            self._added(made, table, page)
+        return int(keys.num_rows)
+
+    def move_stage(self, source: str, into: str) -> None:
+        """make ``source`` the stage ``into``: its pages under the new name (no row copied), replacing what ``into``
+        held, and ``source`` gone; a ``source`` not held leaves ``into`` dropped. A stage given to the reload lane is
+        never moved.
+
+        :param source: the stage moved
+        :ptype source: str
+        :param into: its new name
         :ptype into: str
         :return: nothing
         :rtype: None
@@ -319,8 +370,8 @@ class SharedCopyStages:
                 self._stages = without_entries(self._stages, (made,))
                 return
             if held.prepared:
-                raise ValueError(f"stage {source!r} went to the reload lane: it is never copied")
-            self._stages = with_entry(self._stages, made, _Stage(held.table, held.pages))
+                raise ValueError(f"stage {source!r} went to the reload lane: it is never moved")
+            self._stages = with_entry(without_entries(self._stages, (named,)), made, held)
 
     def drop_stage(self, *stages: str) -> None:
         """drop these stages (one not held is no error), and cancel a reload prepared from them.
