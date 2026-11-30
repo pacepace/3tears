@@ -1792,6 +1792,29 @@ async def trigger() -> None:  # started once your eval host has booted
         await ticker.tick()
 ```
 
+**In your tests.** Build the ticker with `launcher=RecordingLauncher()` from `threetears.evals.testing`. A due slot is
+then claimed, recorded `launched` and handed its launch id as in production, but nothing is admitted or run, and no
+model is called. The launcher records each launch a tick asked for, so your test reads what would have launched:
+
+```python
+from threetears.evals.ops import ScheduleTicker
+from threetears.evals.testing import RecordedLaunch, RecordingLauncher
+
+
+async def test_a_due_slot_launches_the_stored_launch(ops_host, scope_id, template_id) -> None:
+    launches = RecordingLauncher()
+    ticker = ScheduleTicker(host=ops_host, environment="test", scope_ids=[scope_id], launcher=launches)
+    tick = await ticker.tick()  # your store's clock past the schedule's due time
+    [launch] = launches.launches
+    assert isinstance(launch, RecordedLaunch)
+    assert launch.arguments.template_id == template_id and launch.arguments.spend_mode == "monitoring"
+    assert [fire.launch_id for fire in tick.decided] == [launch.launch_id]
+```
+
+A recorded launch never starts, and no launch record is written under its id. A later tick over the same store cannot
+settle that slot: it logs the failed read at ERROR and leaves the slot `launched`. Assert on the tick that launched
+it. In production leave `launcher` unset: it is `run_launch`.
+
 A tick raises nothing a store or a schedule does, so the loop needs no `try`. A scope whose schedules cannot be read is
 listed in the tick's `unread` and reaches your sink as `unread`, and the other scopes are still ticked. A schedule
 whose tick fails is logged at ERROR, and the others are still ticked.
@@ -2051,41 +2074,50 @@ become ratings when it closes, as any blind read's do. The result's `labelled_by
 
 The same page serves a pairwise read: draw a blind read over a campaign's control and a `candidate`
 (`blind_read_create`), and list it by `read_id`. Your route resolves the person from its own session and calls the
-actions as that caller:
+two operations from `threetears.evals.ops`, the ones the actions call. Each reads and writes your store, so run it on
+your blocking executor. A refusal is an `EvalServiceError` carrying its `status_code`: `label_queue_rate` raises one with
+status 403 when your `attests_person` does not vouch, before anything is read.
 
 ```python
-from threetears.evals.actions import Caller, eval_catalogue, standard_tools
+from functools import partial
 
-evals = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools())}["evals"]
+from threetears.evals.kernel import EvalServiceError
+from threetears.evals.ops import LabelQueue, LabelRecorded, label_queue_list, label_queue_rate
+from threetears.evals.run import run_blocking
 
 
-async def label_page(request):
-    caller = Caller(scope_id=request.scope_id, identity=f"web-session:{request.user.login}")
-    source = {"read_id": request.query["read"]} if "read" in request.query else {"campaign_id": request.query["campaign"]}
-    page = await evals.call({"action": "label_queue_list", **source, "limit": 12}, host=ops_host, caller=caller)
-    return render_blind_page(page.structured["items"], instructions=page.structured["instructions"])
+def _source(params) -> dict[str, str]:  # the page's source, which the page hands back with each label
+    return {"read_id": params["read"]} if "read" in params else {"campaign_id": params["campaign"]}
+
+
+async def label_page(request) -> LabelQueue:
+    host = ops_host.eval_host
+    list_page = partial(label_queue_list, limit=12, **_source(request.query))
+    return await run_blocking(host.blocking_executor, list_page, host, request.scope_id)
 
 
 async def label_submit(request):
-    caller = Caller(scope_id=request.scope_id, identity=f"web-session:{request.user.login}")
+    host = ops_host.eval_host
     form = await request.json()
-    outcome = await evals.call(
-        {
-            "action": "label_queue_rate",
-            **form["source"],                  # the source the page was listed from
-            "handle": form["handle"],
-            "person": request.user.login,      # the session's own login: attests_person vouches for it alone
-            "verdicts": form.get("verdicts", {}),
-            "prefer": form.get("prefer"),
-            "answer_reason": form.get("note", ""),
-        },
-        host=ops_host,
-        caller=caller,
+    rate = partial(
+        label_queue_rate,
+        collected_by=f"web-session:{request.user.login}",  # the caller relaying the label, as your session resolved it
+        person=request.user.login,                         # the session's own login: attests_person vouches for it alone
+        handle=form["handle"],
+        verdicts=form.get("verdicts", {}),
+        prefer=form.get("prefer"),
+        reason=form.get("note", ""),
+        **form["source"],                                  # the source the page was listed from
     )
-    if outcome.refusal is not None:
-        return json_response({"refused": outcome.text}, status=outcome.refusal.status)
-    return json_response(outcome.structured)
+    try:
+        recorded: LabelRecorded = await run_blocking(host.blocking_executor, rate, host, request.scope_id)
+    except EvalServiceError as refused:
+        return json_response({"refused": str(refused)}, status=refused.status_code)
+    return json_response(recorded.model_dump(mode="json"))
 ```
+
+A page renders `page.items` (each a `LabelItem`) under `page.instructions`. An agent reaches the same two operations
+through the catalogue's `label_queue_list` and `label_queue_rate` actions, as the caller your transport resolved.
 
 **Vouch per operation.** Your check is told which action asks (`operation`), so it can hold the queue's labels to
 a stricter word than your other person-tier writes: a label only from an owner's own authenticated web session, while

@@ -648,6 +648,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 - **`EvalSummary`** · *host contract* · model · One run, summarised.
 - **`GateResult`** · dataclass · What a gate read and what it came to.
 - **`OpenAxisFamily`** · model · An open family of axes: a container whose members are declarable, though not enumerable.
+- **`RegressionFlag`** · model · A descriptive verdict on the change from the previous point in the series.
 - **`Report`** · *host contract* · model · A campaign's report: one page, the bundle it was computed from, and the typed verdicts it states.
 - **`RequestSettingsReading`** · *host contract* · model · What one role asked for and what its calls were actually sent with, across the results read.
 - **`SentSettingsShare`** · *host contract* · model · One value a role's calls were sent with, and how many of the role's units carried it.
@@ -734,7 +735,9 @@ What the engine ships for an adopter's own test suite: conformance kits a host r
 - **`JobsConformanceHost`** · *host contract* · dataclass · What a host hands the kit for one case: its operations host, who calls, and its sample launch.
 - **`NegotiationConformanceFailure`** · *host contract* · exception · A host's client mishandled the router's refusals: each mistake it made, named.
 - **`RecordedCompletions`** · *host contract* · class · A completion client that records the calls an inner client answers, or replays a recording of them.
+- **`RecordedLaunch`** · *host contract* · dataclass · One launch a `RecordingLauncher` was asked for, as the ticker asked for it.
 - **`RecordedPrompt`** · *host contract* · class · One call a recording is expected to serve, as `RecordedCompletions.check_covers` is handed it.
+- **`RecordingLauncher`** · *host contract* · dataclass · A launcher (`RunLauncher`) that records each launch and starts nothing.
 - **`RecordingRefused`** · *host contract* · exception · A recording cannot serve what was asked of it: a miss, a missing or unreadable file, a newer format, a call already served to another eval, or a call refused while recording.
 - **`StoreConformanceCase`** · *host contract* · dataclass · One rule of the port, as a check over a store.
 
@@ -829,6 +832,10 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`judge_case_author(host: EvalHost, case: JudgeCaseAuthor, scope_id: str, *, collected_by: str) -> JudgeCaseFreezeReport`
 - **`judge_profiles_record`** · function · Record the profile of every judge and criterion a judge campaign's runs measured.
   <br>`judge_profiles_record(host: EvalHost, record: JudgeProfilesRecord, scope_id: str) -> JudgeProfileRecording`
+- **`label_queue_list`** · *host contract* · function · A page of the items a person should label next, from one source, each as a blind page shows it.
+  <br>`label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue`
+- **`label_queue_rate`** · *host contract* · function · Record a person's label of one queue item, relayed by a caller the host attests for them.
+  <br>`label_queue_rate(host: EvalHost, scope_id: str, *, collected_by: str, person: str, handle: str, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, verdicts: Mapping[str, str] | None = None, prefer: BlindPreferenceAnswer | None = None, skipped: bool = False, reason: str = '', draft_by: str | None = None) -> LabelRecorded`
 - **`report_read`** · function · The campaign's report, serialized in one form — the same report the command line's `report` prints.
   <br>`report_read(host: EvalHost, campaign_id: str, scope_id: str, *, format: ReportFormat, trials: TrialDetail = 'table', static: bool = False, report_doc_id: str | None = None, include_sessions: bool = False) -> ReportDocument`
 - **`run_get`** · function · One run, summarised from its stored results.
@@ -873,13 +880,19 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`JobStatus`** · model · Where one job stands, read from the record its work writes.
 - **`JudgeCaseAuthor`** · model · What authoring one judge case by hand names: the judge template, the output, its criterion and its verdict.
 - **`JudgeProfilesRecord`** · model · What recording judge profiles names: the judge campaign's runs whose trials make up the measurement.
+- **`LabelItem`** · *host contract* · model · One item as a blind page shows it: what to read, what to answer, and the handle to answer it by.
+- **`LabelQueue`** · *host contract* · model · A page of the label queue: the items, in order, and how much of the queue the page holds.
+- **`LabelRecorded`** · *host contract* · model · What a label given on the queue was recorded as.
 - **`LaunchArguments`** · model · What a launch names: the template, the subject, one arm per model, and the run's own limits.
 - **`OpsHost`** · dataclass · The host the operations, and the actions over them, work in.
+- **`RegressionAlert`** · *host contract* · model · One regression the watch found on the step into a completed run: who, which measure, which step, and why.
 - **`RegressionWatch`** · dataclass · Checks a completed run's measures against its contestant's history, and delivers each regression.
 - **`ReportBudget`** · class · The host's cap for one report, shared by every session that writes it: dollars, or tokens, and either with turns.
+- **`RunLauncher`** · protocol · What starts a launch from its arguments: `run_launch`, which a `ScheduleTicker` calls unless it is built with another (a host's test hands it the kit's `RecordingLauncher`, which launches nothing).
 - **`RunLine`** · model · One run, as a listing shows it.
 - **`RunListing`** · model · One page of a scope's runs, newest first by created_at and id.
 - **`ScheduleOutcome`** · *host contract* · model · One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
+- **`ScheduleTick`** · model · What one tick did: each slot record it wrote or moved, and each schedule it suspended.
 - **`ScheduleTicker`** · *host contract* · dataclass · The one entry point a host's trigger calls: `tick` decides and launches whatever is due.
 - **`SessionLimits`** · dataclass · What every turn of a session is held to, so no turn's reply or prompt grows past what its budget admitted.
 - **`TemplateListing`** · model · A scope's templates.

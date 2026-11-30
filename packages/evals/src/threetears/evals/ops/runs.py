@@ -8,7 +8,7 @@ admits the work and returns its one job, and the job does the work and writes it
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, Protocol
 
 from pydantic import Field, model_validator
 
@@ -584,6 +584,32 @@ def run_get(host: EvalHost, run_id: str, scope_id: str) -> EvalSummary:
     :raises NotFoundError: No run with that id in the scope.
     """
     return summarize_run(host, run_id, scope_id)
+
+
+class RunLauncher(Protocol):
+    """What starts a launch from its arguments: :func:`run_launch`, which a :class:`~threetears.evals.ops.ScheduleTicker`
+    calls unless it is built with another (a host's test hands it the kit's
+    :class:`~threetears.evals.testing.RecordingLauncher`, which launches nothing)."""
+
+    async def __call__(
+        self,
+        host: OpsHost,
+        arguments: LaunchArguments,
+        scope_id: str,
+        *,
+        schedule: ScheduleStamp | None = None,
+        launch_id: str | None = None,
+    ) -> JobsStarted:
+        """Start one launch, as :func:`run_launch` does.
+
+        :param host: The launching host.
+        :param arguments: What the launch names.
+        :param scope_id: The scope the runs live in.
+        :param schedule: The schedule that launches it, or None.
+        :param launch_id: The id the launch is recorded under; None mints one.
+        :return: The launch's one job.
+        """
+        ...  # pragma: no cover — protocol
 
 
 async def run_launch(
@@ -1274,6 +1300,7 @@ def run_delete(host: EvalHost, run_id: str, scope_id: str, *, confirm: str | Non
 
 __all__ = [
     "RESULT_RATE_PERSON_ACTION",
+    "RunLauncher",
     "CaseSetLine",
     "CaseSetListing",
     "CaseSetMint",
