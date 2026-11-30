@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from datetime import timedelta
 from typing import Any
@@ -96,26 +97,37 @@ async def test_a_slow_build_is_encode_time(monkeypatch: pytest.MonkeyPatch) -> N
 async def test_a_build_waiting_for_the_busy_copy_thread_is_encode_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     real = copy_rows_arrow
     builds = 0
+    building = threading.Event()
+    let_go: list[float] = []
 
     def slow_first(*args: Any, **kwargs: Any) -> Any:
         nonlocal builds
         builds += 1
         if builds == 1:
+            building.set()
             time.sleep(_SLOW_S)
+            let_go.append(time.perf_counter())
         return real(*args, **kwargs)
 
     monkeypatch.setattr(nats_proxy, "copy_rows_arrow", slow_first)
     hub = _Hub()
-    # the one copy build thread held by another copy's slow build, handed before this copy's (started outside the
-    # timing, so its own requests are not counted)
-    held = asyncio.ensure_future(_copy(hub))
-    await asyncio.sleep(_SLOW_S / 10)
     async with hub.proxy().acquire() as conn, conn.transaction():
+        # the one copy build thread held by another copy's slow build (started outside the timing, so its own requests
+        # are not counted). This copy is asked only once that build is on the thread: asked a fixed moment after the
+        # other copy began, its wait was the hold less that moment and less the other's begin, and the bar sat at
+        # exactly that difference (0.0434 s against 0.045 s on the pool, 2026-11-30)
+        held = asyncio.ensure_future(_copy(hub))
+        assert await asyncio.to_thread(building.wait, 5.0), "the other copy's build never reached the thread"
+        asked = time.perf_counter()
         with timing_requests() as timings:
             await conn.copy_records_to_table("rows", records=_RECORDS, columns=_COLUMNS)
     await held
 
-    assert timings.encode_wait_s >= _SLOW_S * 0.9
+    # what the thread was really held for after this copy was asked: the wait reported is held to that, not to a
+    # nominal sleep the ask's own lateness eats into
+    held_for = let_go[0] - asked
+    assert held_for >= _SLOW_S / 2, "this copy was asked while the thread was still held for most of the build"
+    assert timings.encode_wait_s >= held_for * 0.9
     assert timings.round_trips == 1
 
 
