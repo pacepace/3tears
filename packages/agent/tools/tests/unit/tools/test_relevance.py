@@ -961,12 +961,42 @@ async def test_tool_search_for_a_family_that_is_not_there_names_the_families_tha
     assert tool_result_status(result_text) == "no_change" and hits == []
 
 
-async def test_tool_search_with_neither_a_query_nor_a_family_is_an_error() -> None:
+async def test_tool_search_with_neither_a_query_nor_a_family_lists_every_tool_and_hands_none_over() -> None:
+    """A model asked to look at its tools had no way to see them all (metallm, production, 2026-11-29)."""
+    catalog = [
+        *_family_catalog(),
+        _make_tool("email_send", "Send mail. It goes out at once, from the mailbox named."),
+    ]
     index = ToolRelevanceIndex(embedder=_FakeEmbeddings({}), top_k=2)
+    hits: list[list[BaseTool]] = []
     search_tool = create_tool_search_tool(
-        index=index, full_catalog_provider=_family_catalog, on_hit=lambda _m: None, group_of=_family_of
+        index=index, full_catalog_provider=lambda: catalog, on_hit=hits.append, limit=2, group_of=_family_of
     )
-    assert (await search_tool.ainvoke({})).startswith("[TOOL ERROR] tool_search: say what you need")
+
+    listed = await search_tool.ainvoke({})
+
+    assert listed.splitlines() == [
+        "7 tools in 2 families. None of them is handed to you by this list: search for one by what it does, or "
+        "pass its family, and call it after that search returns.",
+        "calendar:",
+        "- calendar_list: list a calendar event",
+        "- calendar_create: create a calendar event",
+        "- calendar_move: move a calendar event",
+        "mail:",
+        "- email_search: search mail",
+        "- email_read: read mail",
+        "- email_send: Send mail.",
+        "other:",
+        "- ping: check it is up",
+    ], "every tool, past the limit, each by its first sentence"
+    assert hits == [], "a listing of every tool binds none of them"
+    assert tool_result_status(listed) == "ok"
+
+
+async def test_tool_search_without_families_still_needs_a_query() -> None:
+    index = ToolRelevanceIndex(embedder=_FakeEmbeddings({}), top_k=2)
+    search_tool = create_tool_search_tool(index=index, full_catalog_provider=_family_catalog, on_hit=lambda _m: None)
+    assert (await search_tool.ainvoke({"query": "  "})).startswith("[TOOL ERROR] tool_search: say what you need")
 
 
 def test_tool_search_offers_a_family_only_when_the_catalog_has_families() -> None:
@@ -979,7 +1009,8 @@ def test_tool_search_offers_a_family_only_when_the_catalog_has_families() -> Non
     assert set(plain.args) == {"query", "limit"} and set(grouped.args) == {"query", "limit", "family"}
     assert "family" not in plain.description
     assert grouped.description == (
-        plain.description + " Pass family to search one family of tools, or family alone to list it."
+        plain.description
+        + " Pass family to search one family of tools, family alone to list it, or nothing to list every tool."
     )
     assert plain.tool_call_schema.model_json_schema()["required"] == ["query"]
 

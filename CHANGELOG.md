@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-tools: `tool_search` with neither a query nor a family lists every tool
+
+**Added:** over a catalog with families (`group_of` given), `tool_search` called with no query and no family answers
+with every tool it can reach: the families in name order, each tool as its name and the first sentence of its
+description, and the tools no family claims last under `other`. It hands none of them over (`on_hit` is not called),
+so a listing never binds the whole catalog; the model searches for the one it wants after. Before, the call was a
+`[TOOL ERROR]`, and a model asked to look at its tools had no way to see them all (metallm, production, 2026-11-29).
+The tool's description and the `query` field's say so. A catalog without families still needs a query.
+
+**Consumers:** a description held verbatim elsewhere (metallm's `tool_descriptions_manifest`) moves with the pin.
+
 ### agent-acl: a list shows a row only through a grant whose role acts where its scope needs it to
 
 **Fixed:** `caller_visible_customer_clause` (and the `customer_scope_visibility_clause` and
