@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### ci: the unit shards run on ubuntu-24.04, where the locked playwright can install Chromium
+
+**Fixed:** GitHub moved `ubuntu-latest` to ubuntu-26.04 on 2026-11-25, and the locked playwright (1.60.0, held
+below 1.61 by `3tears-scrape` for camoufox) cannot install `chromium-headless-shell` there, so every evals shard
+failed at its browser install in about 30 seconds. The `unit` job in `ci.yml` and in `release.yml` now names
+`ubuntu-24.04`. Every other job stays on `ubuntu-latest`. Hosts need do nothing.
+
 ## v0.95.0 -- 2026-11-29
 
 - epoch: `RowFollower(key_reads=...)` hands a composite-key table's row read its WHOLE primary key (`tuple(message.ids)`, in the key's declared order), so a cache keyed by `(customer_id, id)` applies one row by its full key instead of re-reading its tenant; `reads` keep getting the key's first column, and a table takes one of the two.
