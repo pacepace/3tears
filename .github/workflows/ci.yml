@@ -492,4 +492,9 @@ jobs:
         # queries (`list_owned_by`, `schema_in_use`) a consumer drops schemas on. tests/integration is the repo's
         # own: the use-the-helper rewrite and hand-conversion equivalence proofs (old statement vs helper call, row for
         # row, on a schema every rewritten package's migrations build; pgvector for memory's), PostgreSQL half.
-        run: uv run pytest packages/core packages/nats packages/epoch packages/scheduled-jobs packages/agent/acl tests/integration -m integration -v
+        # `not loop_timing`: an integration test that bounds its own time (a real-size speed test) needs a quiet host
+        # with cores to spare, and this shared runner has neither: test_rebuild_streams_speed_at_real_size read at 6
+        # streams only 1.19x one stream's rate here (2026-11-30; it holds 2.0x on the pool). They run in the pool's
+        # integration_timing suites (scripts/test-integration.sh, part of scripts/check-all.sh), as the unit
+        # loop_timing tests run in the pool's loop_timing suite above.
+        run: uv run pytest packages/core packages/nats packages/epoch packages/scheduled-jobs packages/agent/acl tests/integration -m "integration and not loop_timing" -v
