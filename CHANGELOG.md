@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.95.1 -- 2026-11-30
+
 ### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
 
 **Fixed:** `visible_customers` compared the caller (a `UUID`) with the walk's ids as the pool answered them. The NATS
