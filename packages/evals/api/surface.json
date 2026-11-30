@@ -5973,8 +5973,8 @@
     },
     "threetears.evals.analysis.RegressionFlag": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "RegressionFlag(label: ChangeLabel, delta: float | None = None, relative_delta: float | None = None, significant: bool | None = None, exceeds_threshold: bool | None = None, hedges_g: float | None = None, p: float | None = None, equivalence_p: float | None = None, equivalence_margin: float | None = None, equivalence_untested_reason: str | None = None, not_separated_reason: str | None = None, n_pairs: int = 0, crosses_epoch: bool = False, crosses_cassette_mode: bool = False, attribution_withheld: bool = False, test: str, min_absolute_change: float, min_relative_change: float)",
+      "tier": "stable"
     },
     "threetears.evals.analysis.RemainderState": {
       "kind": "literal",
@@ -6566,6 +6566,11 @@
       "signature": "RecordedCompletions(path: Path, *, inner: CompletionClient | None, settings: ClientRequestSettings | None, recorded: Mapping[str, tuple[ClientRequestSettings | None, Sequence[ReplayedCompletion]]], rerecord: str | None = None) -> None",
       "tier": "host-contract"
     },
+    "threetears.evals.testing.RecordedLaunch": {
+      "kind": "dataclass",
+      "signature": "RecordedLaunch(arguments: LaunchArguments, scope_id: str, schedule: ScheduleStamp | None, launch_id: str)",
+      "tier": "host-contract"
+    },
     "threetears.evals.testing.RecordedPrompt": {
       "kind": "class",
       "signature": "RecordedPrompt(system: str, user: str, response_format: dict[str, Any] | None = None)",
@@ -6580,6 +6585,11 @@
       "kind": "class",
       "signature": "",
       "tier": "provisional"
+    },
+    "threetears.evals.testing.RecordingLauncher": {
+      "kind": "dataclass",
+      "signature": "RecordingLauncher(launches: list[RecordedLaunch] = list())",
+      "tier": "host-contract"
     },
     "threetears.evals.testing.RecordingRefused": {
       "kind": "exception",
@@ -7266,6 +7276,31 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.ops.label_queue_list": {
+      "kind": "function",
+      "signature": "label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.label_queue_rate": {
+      "kind": "function",
+      "signature": "label_queue_rate(host: EvalHost, scope_id: str, *, collected_by: str, person: str, handle: str, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, verdicts: Mapping[str, str] | None = None, prefer: BlindPreferenceAnswer | None = None, skipped: bool = False, reason: str = '', draft_by: str | None = None) -> LabelRecorded",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.LabelItem": {
+      "kind": "model",
+      "signature": "LabelItem(handle: str, kind: Literal['single', 'pair'], case_material: str, outputs: list[SheetOutput], criteria: list[SheetCriterion], ask: SheetAsk)",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.LabelQueue": {
+      "kind": "model",
+      "signature": "LabelQueue(source: Literal['judged', 'blind_read'], order: Literal['judge_disagreement', 'drawn_order'], instructions: str, items: list[LabelItem], total: int, offset: int, next_offset: int | None, measured: int | None, labelled: dict[LabelledBy, int], excluded: dict[str, int])",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.LabelRecorded": {
+      "kind": "model",
+      "signature": "LabelRecorded(handle: str, labelled_by: LabelledBy, recorded: Literal['rating', 'blind_read_answer'], replaced: bool | None)",
+      "tier": "host-contract"
+    },
     "threetears.evals.ops.launch_estimate": {
       "kind": "async function",
       "signature": "",
@@ -7328,8 +7363,8 @@
     },
     "threetears.evals.ops.RegressionAlert": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "RegressionAlert(scope_id: str, run_id: str, previous_run_id: str, subject_id: str, subject_label: str, variant_key: str, variant_identity_version: int, model: str, measure: str, regression: RegressionFlag, graded_by: GradedBy, evidence_tier: JudgedEvidenceTier | None, narrowed_read_disclosure: str | None = None)",
+      "tier": "host-contract"
     },
     "threetears.evals.ops.RegressionSink": {
       "kind": "protocol",
@@ -7441,6 +7476,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.ops.RunLauncher": {
+      "kind": "protocol",
+      "signature": "RunLauncher{__call__(self, host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted}",
+      "tier": "stable"
+    },
     "threetears.evals.ops.RunLine": {
       "kind": "model",
       "signature": "RunLine(id: str, status: str, candidate_model: str, template_id: str | None, created_at: str, archived: bool, labels: list[str] = list(), spend_mode: SpendMode | None = None)",
@@ -7528,12 +7568,12 @@
     },
     "threetears.evals.ops.ScheduleTick": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "ScheduleTick(decided: list[EvalScheduleFire] = list(), settled: list[EvalScheduleFire] = list(), suspended: list[str] = list(), unread: list[str] = list())",
+      "tier": "stable"
     },
     "threetears.evals.ops.ScheduleTicker": {
       "kind": "dataclass",
-      "signature": "ScheduleTicker(host: OpsHost, environment: str, scope_ids: Sequence[str], outcomes: ScheduleSink | None = None, regressions: RegressionSink | None = None, claim_timeout_s: float = 600.0, _serial: asyncio.Lock (derived))",
+      "signature": "ScheduleTicker(host: OpsHost, environment: str, scope_ids: Sequence[str], outcomes: ScheduleSink | None = None, regressions: RegressionSink | None = None, claim_timeout_s: float = 600.0, launcher: RunLauncher = …, _serial: asyncio.Lock (derived))",
       "tier": "host-contract"
     },
     "threetears.evals.ops.scope_export": {

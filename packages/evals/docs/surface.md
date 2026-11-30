@@ -35,9 +35,9 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 103 names a host implements or hands the engine
+## The host's contract: 104 names a host implements or hands the engine
 
-### Ports a host implements (20)
+### Ports a host implements (21)
 
 - `schema.AsyncDocumentStore`: `DocumentStore`, every method awaited: the port for a host whose database driver is async.
 - `schema.AsyncStoreClock`: `StoreClock` for an `AsyncDocumentStore`: the store's own time, awaited.
@@ -58,6 +58,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.host.ModelListingReader`: A completion-client factory that also reads its providers' lists of the models they serve: the optional half of `CompletionClients`.
 - `run.CellExecutor`: Runs a run's cells, at most `width` at once, starting them in the order given.
 - `run.KindFactory`: Builds the candidate kind for one cell.
+- `ops.RunLauncher`: What starts a launch from its arguments: `run_launch`, which a `ScheduleTicker` calls unless it is built with another (a host's test hands it the kit's `RecordingLauncher`, which launches nothing).
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
 ### What a host builds and hands the engine (83)
@@ -269,7 +270,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `negotiation.read_router_refusal`: Whether OpenRouter's answer refuses a request for a setting it carried, which, and in what words.
 - `negotiation.wire_settings_for`: What a client asks for when it is asked for `settings` at `temperature`: the engine's values, as wire ones.
 
-## The functions behind actions: 13
+## The functions behind actions: 15
 
 Each is `action`: the function an action of the catalogue (below) runs, under the same name. An agent or an
 operator invokes the action by name; a host's code may also call the function.
@@ -280,6 +281,8 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.job_cancel`: Ask a running job to stop — from any process — then report where it stands.
 - `ops.job_poll`: Where a job stands, read from the record its work writes — the same answer in every process.
 - `ops.judge_profiles_record`: Record the profile of every judge and criterion a judge campaign's runs measured.
+- `ops.label_queue_list`: A page of the items a person should label next, from one source, each as a blind page shows it.
+- `ops.label_queue_rate`: Record a person's label of one queue item, relayed by a caller the host attests for them.
 - `ops.report_read`: The campaign's report, serialized in one form — the same report the command line's `report` prints.
 - `ops.run_get`: One run, summarised from its stored results.
 - `ops.run_label`: Set a run's labels, replacing any it has; an empty list clears them (#648).
@@ -423,7 +426,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 
 - `capability_gap`: Note a capability you needed and no tool gave, or a result that looks wrong, and the workaround you go on with.
 
-## A host's own tests: 17 kits, recorders and guards
+## A host's own tests: 19 kits, recorders and guards
 
 - `kernel.host.check_world_conformance`: Run every obligation this registry's declarations imply, against the host's own handles.
 - `run.FidelityContract`: One shared construction path and the callers required to reach it.
@@ -435,7 +438,9 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `testing.JobsConformanceHost`: What a host hands the kit for one case: its operations host, who calls, and its sample launch.
 - `testing.NegotiationConformanceFailure`: A host's client mishandled the router's refusals: each mistake it made, named.
 - `testing.RecordedCompletions`: A completion client that records the calls an inner client answers, or replays a recording of them.
+- `testing.RecordedLaunch`: One launch a `RecordingLauncher` was asked for, as the ticker asked for it.
 - `testing.RecordedPrompt`: One call a recording is expected to serve, as `RecordedCompletions.check_covers` is handed it.
+- `testing.RecordingLauncher`: A launcher (`RunLauncher`) that records each launch and starts nothing.
 - `testing.RecordingRefused`: A recording cannot serve what was asked of it: a miss, a missing or unreadable file, a newer format, a call already served to another eval, or a call refused while recording.
 - `testing.RouterTransport`: A scripted router: the JSON body a client would POST in, the status and JSON body the router answers with out.
 - `testing.STORE_CONFORMANCE_CASES`: Every case, in the order the port states its rules: scoping, the strip on read, projection, querying, optimistic concurrency (with the re-read that recovers a lost race), merge, delete — and last, that every `doc_type` the engine writes is one the store stores.
@@ -443,7 +448,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 275 values a reader is handed
+## Shapes: 281 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -488,7 +493,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.RunLine`: One run, as a listing shows it.
 - `ops.RunListing`: One page of a scope's runs, newest first by created_at and id.
 
-### Judges, graders and labels (20)
+### Judges, graders and labels (23)
 
 - `schema.CalibrationRating`: A rater's score for one judged dimension of one result — a person's, or an agent's.
 - `schema.CatalogRubricDim`: A reusable rubric dimension in the shared catalog.
@@ -510,6 +515,9 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `quick.JudgeCalibration`: How a judge's scores on one dimension agree with a person's labels, and the evidence tier that bears.
 - `ops.JudgeCaseAuthor`: What authoring one judge case by hand names: the judge template, the output, its criterion and its verdict.
 - `ops.JudgeProfilesRecord`: What recording judge profiles names: the judge campaign's runs whose trials make up the measurement.
+- `ops.LabelItem`: One item as a blind page shows it: what to read, what to answer, and the handle to answer it by.
+- `ops.LabelQueue`: A page of the label queue: the items, in order, and how much of the queue the page holds.
+- `ops.LabelRecorded`: What a label given on the queue was recorded as.
 
 ### Campaigns and comparisons (27)
 
@@ -685,7 +693,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (11)
+### Other (14)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
@@ -697,7 +705,10 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
 - `run.Regrade`: What re-grading one stored result found, and whether it was written.
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
+- `analysis.RegressionFlag`: A descriptive verdict on the change from the previous point in the series.
+- `ops.RegressionAlert`: One regression the watch found on the step into a completed run: who, which measure, which step, and why.
 - `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
+- `ops.ScheduleTick`: What one tick did: each slot record it wrote or moved, and each schedule it suspended.
 
 ### Constants (63)
 
@@ -839,12 +850,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 109 | a host implements it or hands it to the engine |
-| `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
+| `bound` | 110 | a host implements it or hands it to the engine |
+| `action` | 19 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 106 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 275 | a value someone is handed and reads |
-| `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 536 | |
+| `received` | 281 | a value someone is handed and reads |
+| `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
+| all | 547 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.
@@ -861,7 +872,7 @@ lists every declared name the tree alone does not hold; `tests/test_declared_hol
 
 | Reason | What holds the name | Names |
 |---|---|---|
-| `port-host-implements` | A protocol a host implements and hands the engine | 20 |
+| `port-host-implements` | A protocol a host implements and hands the engine | 21 |
 | `protocol-engine-provides` | A protocol the engine implements and hands a host, or its storage satisfies | 10 |
 | `unreached` | Nothing | 0 |
 

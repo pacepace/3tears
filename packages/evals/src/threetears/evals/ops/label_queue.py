@@ -23,8 +23,8 @@ is its own kind: stored as an agent's rating under the person's name, carrying w
 (:class:`~threetears.evals.schema.ConfirmedDraft`), and never counted as a person's. A blind read takes no confirmed
 draft: its answers are a person's or its declared model's.
 
-These are the catalogue's operations (``label_queue_list``, ``label_queue_rate``), called by name through the action
-catalogue: neither is exported from :mod:`threetears.evals.ops`.
+These are the catalogue's operations (``label_queue_list``, ``label_queue_rate``): the catalogue calls them by name,
+and a host's own route calls them from :mod:`threetears.evals.ops`, where they and their result shapes are exported.
 """
 
 from __future__ import annotations
@@ -527,4 +527,11 @@ def label_queue_rate(
     return LabelRecorded(handle=handle, labelled_by=rating.labelled_by, recorded="rating", replaced=prior)
 
 
-__all__ = ["LABEL_QUEUE_RATE_ACTION", "LabelQueue", "LabelRecorded", "label_queue_list", "label_queue_rate"]
+__all__ = [
+    "LABEL_QUEUE_RATE_ACTION",
+    "LabelItem",
+    "LabelQueue",
+    "LabelRecorded",
+    "label_queue_list",
+    "label_queue_rate",
+]

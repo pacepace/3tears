@@ -73,7 +73,7 @@ from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
-from threetears.evals.ops.runs import LaunchArguments, run_launch
+from threetears.evals.ops.runs import LaunchArguments, RunLauncher, run_launch
 from threetears.evals.run.launch import LaunchSettings
 from threetears.evals.run.launch_job import EvalLaunch
 from threetears.evals.run.resume import counted_spend
@@ -597,6 +597,8 @@ class ScheduleTicker:
         recorded on its slot).
     :ivar regressions: Where a completed scheduled run's regressions are handed; ``None`` checks none.
     :ivar claim_timeout_s: How long a slot claimed and never launched waits before it is settled ``lost``.
+    :ivar launcher: What starts a due slot's launch: :func:`run_launch`, with every cap a launch has. A host's test
+        hands it :class:`~threetears.evals.testing.RecordingLauncher`, which records the launch and starts nothing.
     """
 
     host: OpsHost
@@ -605,6 +607,7 @@ class ScheduleTicker:
     outcomes: ScheduleSink | None = None
     regressions: RegressionSink | None = None
     claim_timeout_s: float = _CLAIM_TIMEOUT_S
+    launcher: RunLauncher = run_launch
     _serial: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -820,7 +823,7 @@ class ScheduleTicker:
         started: JobsStarted | None = None
         if refusal is None:
             try:
-                started = await run_launch(
+                started = await self.launcher(
                     self.host,
                     _launch_arguments(schedule, "monitoring"),
                     schedule.scope_id,
