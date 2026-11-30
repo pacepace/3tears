@@ -409,7 +409,7 @@ def _sysctl(name: str) -> str:
                 else:
                     answer = f"{int.from_bytes(raw, sys.byteorder)}"
     # NOSILENT: no C library to ask, or no such call in it (not macOS): the host has no such value, which is ""
-    except (OSError, AttributeError, TypeError):
+    except OSError, AttributeError, TypeError:
         answer = ""
     return answer
 
