@@ -269,7 +269,8 @@ class TestTheLoopRunsWhileAKeyedReadReadsItsRows:
 
 def _read_steps(hub: _Hub) -> tuple[float, int]:
     """what the old reads' per-reply steps alone take here, done as the loop once did them: each reply's JSON decoded
-    and its rows read; and the statements."""
+    and its rows read; and the statements. Timed on the calling thread: run on a worker thread, never the loop the
+    test times (on the loop it held one turn 0.3-0.4 s, the loop-stall guard's red, 2026-11-30)."""
     replies = list(hub.replies.values())
     gc.disable()
     try:
@@ -309,7 +310,7 @@ class TestTheLoopRunsWhileARealSizeKeyedReadIsRead:
         kept: list[Any] = []
         # the hub's replies built once, outside any window
         await _keyed_read(hub.proxy())
-        one_pass, statements = _read_steps(hub)
+        one_pass, statements = await asyncio.to_thread(_read_steps, hub)
         # the old reads ran these steps on the loop, each reply's (up to 10 MB) in one stretch: held 190-215 ms (a
         # 10-core Apple host, 2026-11-16). Whatever a reply's size, the reads hold the loop no longer than a GIL switch
         # interval, 5 ms

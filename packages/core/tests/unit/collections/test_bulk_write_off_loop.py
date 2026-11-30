@@ -178,24 +178,29 @@ def _wire(value: Any) -> Any:
     return value
 
 
-class _ReturningHub(_Hub):
-    """:class:`_Hub` whose ``tx.fetch`` answers each ``DELETE ... RETURNING`` with the next batch of ``rows``, encoded
-    before the write starts, as the broker would serialize them."""
+def _returning_replies(rows: list[dict[str, Any]], *, batch: int = 1000) -> list[bytes]:
+    """each ``DELETE ... RETURNING``'s reply over ``rows``, a batch of them each, as the broker would serialize them.
+    Blocking, a Python pass a row (1.2 s CPU on a GitHub runner at :data:`_REAL` rows): the test's own setup, made on a
+    thread, never on the loop it times."""
+    stamped = [{**row, "date_created": _AT, "date_updated": _AT} for row in rows]
+    return [
+        json.dumps(
+            {
+                "success": True,
+                "rows": [{name: _wire(value) for name, value in row.items()} for row in stamped[start : start + batch]],
+            }
+        ).encode()
+        for start in range(0, len(stamped), batch)
+    ]
 
-    def __init__(self, rows: list[dict[str, Any]], *, batch: int = 1000) -> None:
+
+class _ReturningHub(_Hub):
+    """:class:`_Hub` whose ``tx.fetch`` answers each ``DELETE ... RETURNING`` with the next of ``replies``
+    (:func:`_returning_replies`), encoded before the write starts."""
+
+    def __init__(self, replies: list[bytes]) -> None:
         super().__init__(door=False)
-        stamped = [{**row, "date_created": _AT, "date_updated": _AT} for row in rows]
-        self.replies = [
-            json.dumps(
-                {
-                    "success": True,
-                    "rows": [
-                        {name: _wire(value) for name, value in row.items()} for row in stamped[start : start + batch]
-                    ],
-                }
-            ).encode()
-            for start in range(0, len(stamped), batch)
-        ]
+        self.replies = replies
         self.fetched = 0
 
     async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta | None = None) -> bytes:
@@ -298,12 +303,12 @@ def _rehydrated(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _returned_steps(rows: list[dict[str, Any]]) -> float:
+def _returned_steps(rows: list[dict[str, Any]], encoded: list[bytes]) -> float:
     """what a returning delete's per-row steps alone take here, done as the loop once did them: each row the delete
-    returned read from the broker's JSON, its key bound, its values coerced as read, and its key enrolled then restated
-    with it."""
-    hub = _ReturningHub(rows)
-    replies = [json.loads(reply)["rows"] for reply in hub.replies]
+    returned (``encoded``: :func:`_returning_replies`) read from the broker's JSON, its key bound, its values coerced
+    as read, and its key enrolled then restated with it. Timed on the calling thread: run on a worker thread, never
+    the loop the test times."""
+    replies = [json.loads(reply)["rows"] for reply in encoded]
     transaction = CallerTransaction(MagicMock())
     key_columns = [_SCHEMA.column(name) for name in _KEY]
     gc.disable()
@@ -470,7 +475,7 @@ class TestADeleteReturningItsRowsLeavesTheLoop:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         rows = await asyncio.to_thread(_rows_of, 2500)
-        hub = await asyncio.to_thread(_ReturningHub, rows)
+        hub = _ReturningHub(await asyncio.to_thread(_returning_replies, rows))
         backend = hub.proxy()
         collection = _Kept(CollectionRegistry(), DefaultCoreConfig(), None)
         collection.l3_pool = backend
@@ -509,7 +514,7 @@ class TestADeleteReturningItsRowsLeavesTheLoop:
         # rows are read and restated, not once they all are (the old delete read each statement's 1,000 rows and
         # restated all 33,786 in stretches the ticker never ran inside)
         rows = await asyncio.to_thread(_rows)
-        hub = await asyncio.to_thread(_ReturningHub, rows)
+        hub = _ReturningHub(await asyncio.to_thread(_returning_replies, rows))
         backend = hub.proxy()
         collection = _Kept(CollectionRegistry(), DefaultCoreConfig(), None)
         collection.l3_pool = backend
@@ -685,8 +690,11 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
 
     async def test_a_ticker_is_never_held_while_33786_keys_are_deleted_returning_their_rows(self) -> None:
         rows = await asyncio.to_thread(_rows)
-        keys = [_key(row) for row in range(_REAL)]
-        one_pass = _returned_steps(rows)
+        # the broker's replies encoded, the keys made and the per-row steps timed on a thread: the test's own setup,
+        # a Python pass a row each, held the loop 1.4-2.1 s in one turn (the loop-stall guard, 2026-11-30)
+        replies = await asyncio.to_thread(_returning_replies, rows)
+        keys = await asyncio.to_thread(lambda: [_key(row) for row in range(_REAL)])
+        one_pass = await asyncio.to_thread(_returned_steps, rows, replies)
         # the old delete ran these steps on the loop, each statement's 1,000 rows (its reply decoded, its rows read) in
         # one stretch and every key enrolled and restated in one more: held 35.6 ms (a 10-core Apple host, 2026-11-16).
         # Half of one statement's share of the steps is a step back; 5 ms at the least, a GIL switch interval. What is
@@ -698,7 +706,7 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
             await collection.delete_rows(keys, conn=conn)
 
         ticks, host = await trusted(
-            lambda: _written(delete, door=False, hub=_ReturningHub(rows), kind=_Kept),
+            lambda: _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept),
             lambda measured: measured,
             host_may_be_late=bound,
         )

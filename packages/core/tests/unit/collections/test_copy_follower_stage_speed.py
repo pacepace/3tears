@@ -262,7 +262,9 @@ def _loaded(volume: Path, l3: _L3, log: _Log, lock: _Scopes, scopes: int, rows: 
 async def _world(scopes: int, rows: int) -> tuple[_L3, _Log, _Scopes, SharedCopy, CopyFollower]:
     """the follower over the shared copy, holding a night of ``scopes`` scopes of ``rows`` rows each."""
     l3, log, lock = _L3(), _Log(), _Scopes(scopes)
-    await asyncio.to_thread(l3.put, _night(scopes, rows))
+    # the night built on the thread as well: built on the loop, its 200,000 rows held one turn 0.3 s (the loop-stall
+    # guard, 2026-11-30)
+    await asyncio.to_thread(lambda: l3.put(_night(scopes, rows)))
     log.count += 1
     log.records[f"inc:{log.count}"] = EpochChange(table=_TABLE, token=f"inc:{log.count}", whole_table=True)
     shared = await SharedCopy([_FOLLOWED]).started()
