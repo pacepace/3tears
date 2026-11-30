@@ -34,6 +34,7 @@ from threetears.agent.tools.platform_migrations import register as register_tool
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
+from threetears.core.data.migrations.stamp_tables import StampingTable, stamp_existing_tables
 from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.same_results import Seeded, assert_same_results
 
@@ -69,6 +70,10 @@ _ANCHORS = (_LINKED, _PLATFORM, _UNLINKED, _named("ds-elsewhere"))
 
 #: a bound table that exists, and one that does not (a concept bound to it reads no name)
 _TABLE, _GONE_TABLE = _named("table"), _named("gone-table")
+
+#: the hub's two tables the listing reads, each keyed as threetears.datasources.stamp_tables.STAMPED_TABLES freezes it
+#: (hub v190 stamps them by that list); named here, the knowledge package not depending on the datasources one
+_HUB_STAMPED = (StampingTable("datasources", (("id", "uuid"),)), StampingTable("datasource_tables", (("id", "uuid"),)))
 
 
 class _Store:
@@ -150,6 +155,10 @@ async def conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
             "CREATE TABLE datasource_tables (id uuid PRIMARY KEY, schema_name text NOT NULL, table_name text NOT NULL)"
         )
         await connection.execute("INSERT INTO datasource_tables VALUES ($1, 'public', 'users')", _TABLE)
+        # stamped as hub v190 leaves them (ROW_STAMPED: their epoch, gone flag, bucket and index): a process that
+        # imported threetears.datasources.collections reads them through the live guard (``NOT t.gone``), and the
+        # origin's ``NOT gone`` names datasources' own flag, never the outer concept's
+        await stamp_existing_tables(_Store(connection), _HUB_STAMPED)
         await _grant(connection, "type_customer", scope_customer_id=_TYPE_GRANTED, scope_namespace_type="knowledge")
         await _grant(connection, "type_customer", scope_customer_id=_OTHER_TYPE, scope_namespace_type="datasource")
         namespace = uuid.uuid4()
