@@ -1,4 +1,4 @@
-"""pytest plugin: a test module's table declarations are seen by that module's tests alone.
+"""pytest plugin: a test module's table declarations and collection classes are seen by that module's tests alone.
 
 The keyed reads judge a table by what the process's declarations registered for its name
 (``threetears.interfaces.keyed.keys``: its keys, indexes, stated predicates, versioned and stamped declarations).
@@ -7,7 +7,11 @@ Those registrations are per process, made as a declaration is built, and a test 
 other module's declarations of the same name: CI's integration step (one ``pytest`` over whole packages, unit modules
 collected beside the integration ones) read ``test_row_hash_live``'s own bare ``results`` table by the keys four
 other test modules declared for theirs, and refused the read (2026-11-30). The pool's batches hold fewer modules, so
-the same test passed there, until a batch put two of them together.
+the same test passed there, until a batch put two of them together. The collection classes a process defines are held
+the same way (``threetears.core.collections.generation``'s class registries, read by the table they name): epoch's
+unit module defines two classes naming ``role_assignments`` keyed by ``id``, and in that same CI process
+:func:`~threetears.core.collections.generation.primary_key_of_table` found them disagreeing with acl's
+``RoleAssignmentCollection`` and answered None, so acl's namespace delete read none of the grants it cascades to.
 
 So a registration is held to the test module that made it:
 
@@ -37,24 +41,32 @@ import inspect
 import os
 import sys
 import types
+import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
 import pytest
 
+from threetears.core.collections import generation
+from threetears.core.collections.generation import CollectionClasses, collection_classes, restore_collection_classes
 from threetears.interfaces.keyed import keys
 from threetears.interfaces.keyed.keys import Declarations, declarations, restore_declarations
 
 __all__: list[str] = []
 
-#: the registering functions held to the test module that calls them
-_REGISTERS: Final[tuple[tuple[types.ModuleType, str], ...]] = (
-    (keys, "register_table_keys"),
-    (keys, "register_table_indexes"),
-    (keys, "register_partial_predicates"),
-    (keys, "register_versioned_table"),
-    (keys, "register_stamped_table"),
+#: the registering functions held to the test module that calls them, each with whether it notes a class (held
+#: weakly, as the registry holds it: a class a test defines and drops leaves with it)
+_REGISTERS: Final[tuple[tuple[types.ModuleType, str, bool], ...]] = (
+    (keys, "register_table_keys", False),
+    (keys, "register_table_indexes", False),
+    (keys, "register_partial_predicates", False),
+    (keys, "register_versioned_table", False),
+    (keys, "register_stamped_table", False),
+    (generation, "note_generation_class", True),
+    (generation, "note_l2_first_class", True),
+    (generation, "note_schema_class", True),
+    (generation, "note_tenancy_class", True),
 )
 
 #: this plugin's own file, whose frames are skipped when reading who made a call
@@ -66,15 +78,39 @@ _INSTALLED: Final = tuple({os.path.realpath(sys.prefix), os.path.realpath(sys.ba
 
 @dataclass(frozen=True)
 class _Call:
-    """one registering call, as made: the original function and its arguments."""
+    """one registering call, as made: the original function and its arguments, a noted class held weakly."""
 
     function: Callable[..., Any]
     args: tuple[Any, ...]
     kwargs: tuple[tuple[str, Any], ...]
+    noted: weakref.ref[type] | None = None
 
     def make(self) -> None:
-        """make the call again."""
-        self.function(*self.args, **dict(self.kwargs))
+        """make the call again (a noted class only while it lives)."""
+        if self.noted is None:
+            self.function(*self.args, **dict(self.kwargs))
+            return
+        cls = self.noted()
+        if cls is not None:
+            self.function(cls)
+
+
+@dataclass(frozen=True)
+class _Saved:
+    """the registrations and classes when a window opened."""
+
+    declarations: Declarations
+    classes: CollectionClasses
+
+    @staticmethod
+    def now() -> _Saved:
+        """the registrations and classes now."""
+        return _Saved(declarations(), collection_classes())
+
+    def restore(self) -> None:
+        """put them back."""
+        restore_declarations(self.declarations)
+        restore_collection_classes(self.classes)
 
 
 @dataclass
@@ -87,7 +123,7 @@ class _Window:
     """
 
     owner: str | None
-    saved: Declarations
+    saved: _Saved
     kept: tuple[_Call, ...] = ()
 
 
@@ -170,21 +206,27 @@ def _note(owner: str, call: _Call) -> None:
         _STATE.made = types.MappingProxyType({**_STATE.made, owner: (*made, call)})
 
 
-def _held(function: Callable[..., Any]) -> Callable[..., Any]:
+def _held(function: Callable[..., Any], notes: bool) -> Callable[..., Any]:
     """``function``, its calls held to the test module that makes them (the module docstring).
 
     :param function: the registering function
     :ptype function: Callable[..., Any]
+    :param notes: whether it notes a class (its one argument), held weakly
+    :ptype notes: bool
     :return: the wrapper
     :rtype: Callable[..., Any]
     """
 
     @functools.wraps(function)
     def held(*args: Any, **kwargs: Any) -> Any:
-        args = tuple(_kept(value) for value in args)
-        kwargs = {name: _kept(value) for name, value in kwargs.items()}
-        call = _Call(function, args, tuple(kwargs.items()))
-        result = function(*args, **kwargs)
+        if notes:
+            result = function(*args, **kwargs)
+            call = _Call(function, (), (), noted=weakref.ref(args[0] if args else kwargs["cls"]))
+        else:
+            args = tuple(_kept(value) for value in args)
+            kwargs = {name: _kept(value) for name, value in kwargs.items()}
+            call = _Call(function, args, tuple(kwargs.items()))
+            result = function(*args, **kwargs)
         owner = _owner()
         window = _STATE.windows[-1] if _STATE.windows else None
         if owner is None:
@@ -206,11 +248,11 @@ def _held(function: Callable[..., Any]) -> Callable[..., Any]:
 
 def _install() -> None:
     """put the held functions in place of the registering ones, wherever a loaded module holds one."""
-    for module, name in _REGISTERS:
+    for module, name, notes in _REGISTERS:
         original = getattr(module, name)
         if getattr(original, "__wrapped__", None) is not None:
             continue
-        wrapper = _held(original)
+        wrapper = _held(original, notes)
         for loaded in list(sys.modules.values()):
             held = getattr(loaded, "__dict__", None)
             if not isinstance(held, dict):
@@ -221,8 +263,8 @@ def _install() -> None:
 
 _install()
 
-#: the registrations when the plugin was installed, before any call it holds
-_INSTALLED_DECLARATIONS: Final = declarations()
+#: the registrations and classes when the plugin was installed, before any call it holds
+_INSTALLED_STATE: Final = _Saved.now()
 
 
 def _open(owner: str | None) -> _Window:
@@ -236,10 +278,10 @@ def _open(owner: str | None) -> _Window:
     """
     if _STATE.stray:
         _STATE.stray = False
-        restore_declarations(_INSTALLED_DECLARATIONS)
+        _INSTALLED_STATE.restore()
         for call in _STATE.process:
             call.make()
-    window = _Window(owner=owner, saved=declarations())
+    window = _Window(owner=owner, saved=_Saved.now())
     _STATE.windows = (*_STATE.windows, window)
     return window
 
@@ -253,7 +295,7 @@ def _close(window: _Window) -> None:
     :rtype: None
     """
     _STATE.windows = tuple(open_ for open_ in _STATE.windows if open_ is not window)
-    restore_declarations(window.saved)
+    window.saved.restore()
     for call in window.kept:
         call.make()
 

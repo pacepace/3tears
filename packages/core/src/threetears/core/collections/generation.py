@@ -58,6 +58,7 @@ __all__ = [
     "L2_WRITE_GENERATION",
     "WRITE_GENERATION",
     "WRITE_GENERATION_UNDECLARED",
+    "CollectionClasses",
     "GenerationMarks",
     "GenerationSource",
     "GenerationVerdict",
@@ -69,11 +70,13 @@ __all__ = [
     "WriteGenerationDeclaration",
     "advance_for_write",
     "announce_unheard_writes",
+    "collection_classes",
     "note_generation_class",
     "primary_key_of_table",
     "note_l2_first_class",
     "note_schema_class",
     "note_tenancy_class",
+    "restore_collection_classes",
     "schema_of_table",
     "has_write_generation",
     "written_l2_first",
@@ -1042,6 +1045,57 @@ def note_tenancy_class(cls: type) -> None:
     global _TENANCY_CLASSES
     with _CLASSES_LOCK:
         _TENANCY_CLASSES = _TENANCY_CLASSES.with_item(cls)
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionClasses:
+    """every collection class the four class registries hold, as one value: what :func:`restore_collection_classes`
+    puts back.
+
+    A test harness holds a test module's own classes to that module's tests
+    (``threetears.core.testing.declaration_isolation``): the registries are per process, so a class one test module
+    defines at import naming a table (``role_assignments``, keyed by ``id``) answered for that table in every other
+    module the same process collects: two classes disagreeing, :func:`primary_key_of_table` gave None, and acl's
+    namespace delete read no grant it cascades to (CI's integration step, 2026-11-30).
+
+    :ivar generation: :func:`note_generation_class`'s
+    :ivar l2_first: :func:`note_l2_first_class`'s
+    :ivar schema: :func:`note_schema_class`'s
+    :ivar tenancy: :func:`note_tenancy_class`'s
+    """
+
+    generation: FrozenWeakSet[type]
+    l2_first: FrozenWeakSet[type]
+    schema: FrozenWeakSet[type]
+    tenancy: FrozenWeakSet[type]
+
+
+def collection_classes() -> CollectionClasses:
+    """every class the registries hold now, as one value.
+
+    :return: the registries
+    :rtype: CollectionClasses
+    """
+    with _CLASSES_LOCK:
+        return CollectionClasses(_GENERATION_CLASSES, _L2_FIRST_CLASSES, _SCHEMA_CLASSES, _TENANCY_CLASSES)
+
+
+def restore_collection_classes(saved: CollectionClasses) -> None:
+    """put back the registries :func:`collection_classes` returned, dropping every class noted since.
+
+    :param saved: the registries to put back
+    :ptype saved: CollectionClasses
+    :return: nothing
+    :rtype: None
+    """
+    global _GENERATION_CLASSES, _L2_FIRST_CLASSES, _SCHEMA_CLASSES, _TENANCY_CLASSES
+    with _CLASSES_LOCK:
+        _GENERATION_CLASSES, _L2_FIRST_CLASSES, _SCHEMA_CLASSES, _TENANCY_CLASSES = (
+            saved.generation,
+            saved.l2_first,
+            saved.schema,
+            saved.tenancy,
+        )
 
 
 def tenancy_of_table(table_name: str) -> Tenancy:
