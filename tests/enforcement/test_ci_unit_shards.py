@@ -1,10 +1,14 @@
-"""Enforcement: the CI unit shards run the whole suite, and the gate waits for all of them.
+"""Enforcement: the unit gates of CI and the release run the whole suite, and their checks wait for it.
 
 ``scripts/ci-unit-tests.sh --shard <name>`` runs one piece of the unit + enforcement suite;
-``ci.yml`` and ``release.yml`` run the pieces as a ``unit`` matrix. A shard missing from a matrix
-is a slice of the suite that silently never runs, with every job green. And the shards only gate
-anything through the job that waits for them: ``check`` in ``ci.yml`` (the required status) and
-``check`` in ``release.yml`` (which ``build`` needs). This module pins both.
+``ci.yml`` runs the pieces as a ``unit`` matrix. A shard missing from the matrix is a slice of the
+suite that silently never runs, with every job green. And the shards only gate anything through the
+job that waits for them, ``check`` (the required status).
+
+``release.yml`` has no shards (2026-11-30): its ``unit`` job runs both pool suites,
+``ci-unit-pool.sh run`` and ``run loop_timing``, and fails unless both passed, never falling back to
+a GitHub runner, since a release needs a verdict. Its ``check`` needs that job, and ``build`` needs
+``check``. This module pins both workflows.
 
 ``ci.yml`` has a second route: ``unit-pool`` runs the same suite on the testament pool when
 ``route`` chose it (``scripts/ci-unit-pool.sh route``: the key, a same-repo event, ``TESTAMENT_CI``
@@ -90,7 +94,7 @@ def test_the_evals_shards_are_every_group_of_the_split() -> None:
     assert (_REPO_ROOT / ".test_durations").is_file(), "the evals split balances by .test_durations"
 
 
-@pytest.mark.parametrize("workflow", ["ci.yml", "release.yml"])
+@pytest.mark.parametrize("workflow", ["ci.yml"])
 def test_the_unit_matrix_runs_every_shard(workflow: str) -> None:
     """every shard the script knows is in the matrix, and the job runs the selected one.
 
@@ -114,7 +118,7 @@ def test_the_unit_matrix_runs_every_shard(workflow: str) -> None:
     )
 
 
-@pytest.mark.parametrize("workflow", ["ci.yml", "release.yml"])
+@pytest.mark.parametrize("workflow", ["ci.yml"])
 def test_the_evals_shards_install_chromium_and_require_it(workflow: str) -> None:
     """the evals render tests (the ``browser`` marker) run in the evals shards: each installs headless Chromium
     before its test step, and that step sets THREETEARS_REQUIRE_CHROMIUM, so a failed install fails the tests rather
@@ -156,7 +160,8 @@ def test_the_evals_shards_install_chromium_and_require_it(workflow: str) -> None
 
 @pytest.mark.parametrize("workflow", ["ci.yml", "release.yml"])
 def test_check_waits_for_the_shards_and_fails_unless_all_passed(workflow: str) -> None:
-    """``check`` needs ``unit``, always reports, and its first step refuses anything but success.
+    """``check`` needs ``unit`` (the shards in ci.yml, the pool job in release.yml), always reports, and its first
+    step refuses anything but success.
 
     :param workflow: the file name under .github/workflows
     :ptype workflow: str
@@ -164,12 +169,12 @@ def test_check_waits_for_the_shards_and_fails_unless_all_passed(workflow: str) -
     :rtype: None
     """
     check = _jobs(workflow)["check"]
-    assert "unit" in _needs(check), f"{workflow}: check must need the unit shards"
+    assert "unit" in _needs(check), f"{workflow}: check must need the unit job"
     assert check.get("if") == "always()", f"{workflow}: check must report even when a shard failed"
     steps = check["steps"]
     assert isinstance(steps, list)
     first = steps[0]
-    assert "needs.unit.result" in str(first.get("env", "")), f"{workflow}: check's first step must read the shards"
+    assert "needs.unit.result" in str(first.get("env", "")), f"{workflow}: check's first step must read unit"
     assert '!= "success"' in str(first.get("run", "")) and "exit 1" in str(first.get("run", ""))
 
 
@@ -541,6 +546,134 @@ def test_check_needs_a_loop_timing_verdict_after_a_pool_verdict(
     if timing == "unreachable":
         assert "runners_loaded" in summary
         assert ("::warning title=loop_timing::" if green else "::error title=loop_timing::") in result.stdout
+
+
+def _release_unit_steps() -> list[dict[str, object]]:
+    """Return release.yml's ``unit`` job steps.
+
+    :return: the steps
+    :rtype: list[dict[str, object]]
+    """
+    steps = _jobs("release.yml")["unit"]["steps"]
+    assert isinstance(steps, list)
+    return steps
+
+
+def test_the_release_runs_both_suites_on_the_pool_and_no_shards() -> None:
+    """release.yml's ``unit`` runs the unit suite, then the loop_timing suite, on the pool, as the release's ref.
+
+    No matrix, no ``ci-unit-tests.sh`` (no shards, no serial run on a GitHub runner), no cache, no browser
+    install: the pool's image carries the browser. The loop_timing run follows whatever the unit run ended.
+    """
+    unit = _jobs("release.yml")["unit"]
+    assert "strategy" not in unit, "release.yml's unit job must not be a shard matrix"
+    assert _needs(unit) == ["tag-on-main"]
+    steps = _release_unit_steps()
+    runs = [str(step.get("run", "")).strip() for step in steps]
+    assert not [run for run in runs if "ci-unit-tests.sh" in run or "playwright" in run], runs
+    assert not [step for step in steps if str(step.get("uses", "")).startswith("actions/cache")]
+    pool = [step for step in steps if str(step.get("run", "")).strip() == "./scripts/ci-unit-pool.sh run"]
+    timing = [step for step in steps if str(step.get("run", "")).strip() == "./scripts/ci-unit-pool.sh run loop_timing"]
+    assert len(pool) == 1 and len(timing) == 1, runs
+    assert steps.index(pool[0]) < steps.index(timing[0])
+    assert timing[0].get("if") == "!cancelled()", "the loop_timing suite must run whatever the unit suite ended"
+    for step in (pool[0], timing[0]):
+        env = step["env"]
+        assert isinstance(env, dict)
+        assert env["TESTAMENT_KEY"] == "${{ secrets.TESTAMENT_KEY }}"
+        assert env["TESTAMENT_COORDINATOR"] == "${{ vars.TESTAMENT_COORDINATOR }}"
+        assert env["TESTAMENT_BRANCH"] == "${{ github.ref_name }}"
+        assert "TESTAMENT_CONSOLE" in env and "OUT" in env
+    checkout = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkout) == 1
+    assert checkout[0]["with"] == {"persist-credentials": False, "fetch-depth": 0}
+
+
+def _release_verdict_step() -> dict[str, object]:
+    """Return release.yml's ``unit`` step that turns both suites' outcomes into the job's verdict.
+
+    :return: the step
+    :rtype: dict[str, object]
+    """
+    steps = _release_unit_steps()
+    pool = next(step for step in steps if str(step.get("run", "")).strip() == "./scripts/ci-unit-pool.sh run")
+    timing = next(
+        step for step in steps if str(step.get("run", "")).strip() == "./scripts/ci-unit-pool.sh run loop_timing"
+    )
+    found = [step for step in steps if isinstance(env := step.get("env"), dict) and "UNIT_OUTCOME" in env]
+    assert len(found) == 1, "release.yml's unit job has no step reading both suites' outcomes"
+    step = found[0]
+    assert steps.index(step) > steps.index(timing)
+    assert step.get("if") == "!cancelled()", "the verdict must be read whatever the suites ended"
+    assert step["env"] == {
+        "UNIT_OUTCOME": f"${{{{ steps.{pool['id']}.outputs.outcome }}}}",
+        "UNIT_WHY": f"${{{{ steps.{pool['id']}.outputs.why }}}}",
+        "TIMING_OUTCOME": f"${{{{ steps.{timing['id']}.outputs.outcome }}}}",
+        "TIMING_WHY": f"${{{{ steps.{timing['id']}.outputs.why }}}}",
+    }
+    return step
+
+
+#: (the unit suite's outcome, the loop_timing suite's) -> the release's unit job green
+_RELEASE_VERDICTS = [
+    pytest.param("passed", "passed", True, id="both-passed"),
+    pytest.param("failed", "passed", False, id="unit-failed"),
+    pytest.param("passed", "failed", False, id="timing-failed"),
+    pytest.param("unreachable", "passed", False, id="unit-no-verdict"),
+    pytest.param("passed", "unreachable", False, id="timing-no-verdict"),
+    pytest.param("unreachable", "unreachable", False, id="pool-down"),
+    pytest.param("passed", "", False, id="timing-never-ran"),
+    pytest.param("", "passed", False, id="unit-never-ran"),
+]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
+@pytest.mark.parametrize(("unit", "timing", "green"), _RELEASE_VERDICTS)
+def test_a_release_needs_a_verdict_from_both_suites(unit: str, timing: str, green: bool, tmp_path: Path) -> None:
+    """runs the release's verdict step: green only when both suites passed on the pool.
+
+    ``ci-unit-pool.sh`` exits 0 for ``unreachable`` (CI falls back then); a release refuses it and says to
+    re-run when the pool answers, rather than falling back to a shared runner.
+
+    :param unit: the unit suite's outcome
+    :ptype unit: str
+    :param timing: the loop_timing suite's outcome
+    :ptype timing: str
+    :param green: whether the step must pass
+    :ptype green: bool
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: nothing
+    :rtype: None
+    """
+    run = str(_release_verdict_step()["run"])
+    summary = tmp_path / "summary"
+    summary.write_text("")
+    result = subprocess.run(
+        ["bash", "-e", "-c", run],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "UNIT_OUTCOME": unit,
+            "UNIT_WHY": "runners_loaded: no quiet runner" if unit == "unreachable" else "",
+            "TIMING_OUTCOME": timing,
+            "TIMING_WHY": "runners_loaded: no quiet runner" if timing == "unreachable" else "",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert (result.returncode == 0) is green, result.stdout + result.stderr
+    said = summary.read_text()
+    assert "### unit" in said and "### loop_timing" in said, said
+    if "unreachable" in (unit, timing):
+        assert (
+            "the pool gave no verdict (runners_loaded: no quiet runner); a release does not fall back to a shared "
+            "runner: re-run when the pool answers"
+        ) in result.stdout
+    if not green:
+        assert "::error title=" in result.stdout
 
 
 def test_the_release_build_waits_for_check() -> None:
