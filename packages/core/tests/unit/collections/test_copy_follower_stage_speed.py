@@ -45,6 +45,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     Column,
     rail_arrow_types,
 )
+from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
 from threetears.core.testing.loop_lateness import HostTicker, Tick, trusted  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
@@ -76,7 +77,11 @@ _LOADED = _LOAD_SCOPES * _LOAD_ROWS
 #: ms a record, each its state read and a named consumer made, read and deleted; this is under it)
 _ROUND_TRIP = 0.040
 
-#: the wire's speed: a pass may take this a 1,000 rows of its change, staging and applying (about 12 s at 175,000)
+#: the wire's speed on the reference host: a pass may take this a 1,000 rows of its change, staging and applying
+#: (about 12 s at 175,000). On another host the bound is this times the host's measured factor
+#: (``threetears.core.testing.host_factor``, the probe the loop-stall guard scales by, capped as it is): the same pass
+#: took 8.0 s on markpace-mbp, 12.95 s on a GitHub-hosted runner and 19.26 s on brooks-nas (2026-11-30), so a bound in
+#: bare seconds measured the runner, not the code (Pace, 2026-11-30)
 _SECONDS_PER_1K_ROWS = 0.07
 
 #: the most the host's idle loop may be late over the pass for its time to say anything about the code
@@ -359,7 +364,7 @@ async def test_a_pass_stages_and_applies_a_load_of_many_epochs_at_wire_speed(
     _volume: Path, record_property: Callable[[str, object], None]
 ) -> None:
     """Flips if one pass of a 175,000-row load over 560 scopes, an epoch and a file each, takes past 0.07 s a 1,000
-    rows staging and applying (12.3 s): its change records read one an epoch, a round trip each, took 22 s of waits
+    rows staging and applying (12.3 s on the reference host, scaled by the host's factor): its change records read one an epoch, a round trip each, took 22 s of waits
     alone at the 40 ms a read the replay ran under."""
     measured: dict[str, Any] = {}
 
@@ -373,7 +378,11 @@ async def test_a_pass_stages_and_applies_a_load_of_many_epochs_at_wire_speed(
     record_property("pass_seconds", round(seconds, 3))
     print(f"pass {seconds:.2f} s, reads {measured['reads']}, phases {measured['lines']}")
     assert measured["same"], "the copy does not hold L3's rows after the pass"
-    assert seconds <= _SECONDS_PER_1K_ROWS * _LOADED / 1_000, (
-        f"the pass took {seconds:.2f} s for {_LOADED} rows (past {_SECONDS_PER_1K_ROWS} s a 1,000): "
-        f"reads {measured['reads']}, phases {measured['lines']}"
+    host = HostFactor()
+    host.sample_if_due()
+    limit = limit_for(_SECONDS_PER_1K_ROWS * _LOADED / 1_000, host.reading())
+    record_property("pass_limit_seconds", round(limit.seconds, 3))
+    assert seconds <= limit.seconds, (
+        f"the pass took {seconds:.2f} s for {_LOADED} rows (past {_SECONDS_PER_1K_ROWS} s a 1,000 on the reference "
+        f"host; the limit is {limit.told()}): reads {measured['reads']}, phases {measured['lines']}"
     )
