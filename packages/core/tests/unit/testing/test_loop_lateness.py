@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import itertools
+import json
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import time
 import inspect
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -497,3 +499,190 @@ async def test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_a
             await trusted(_nothing, _window, host_may_be_late=1.0, threads=path)
     finally:
         stop()
+
+
+# -- the host's sysctl values, read through the C library ------------------------------------------------------------
+#
+# The module reads macOS sysctl values through the C library's sysctlbyname (never by running ``sysctl``) for two
+# things a caller sees: the performance cores a spin runs on (``hw.perflevel0.logicalcpu``, the threads ``probe`` is
+# asked for) and the CPU model in the host's record key (``machdep.cpu.brand_string``, the record file's
+# ``<host>|<model>|<threads>``). A broken read answers "" and falls back silently (every usable core; the platform's
+# own names), so these tests read both through ``trusted`` and compare them with the ``sysctl`` program's answers.
+
+
+def _recorded(tmp_path: Path) -> tuple[str, int]:
+    """the CPU model and spin threads of the one host record key ``trusted`` wrote under ``tmp_path``."""
+    records = list(tmp_path.rglob("*.json"))
+    assert len(records) == 1, f"one host record expected under {tmp_path}: {records}"
+    keys = list(json.loads(records[0].read_text(encoding="utf-8")))
+    assert len(keys) == 1, f"one record key expected: {keys}"
+    rest, threads = keys[0].rsplit("|", 1)
+    return rest.split("|", 1)[1], int(threads)
+
+
+def _sysctl_program(name: str) -> str:
+    """the value the ``sysctl`` program answers for ``name`` (the independent source), "" for none."""
+    return subprocess.run(
+        ["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, check=False, timeout=30
+    ).stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sysctlbyname is macOS's: elsewhere the module reads no sysctl")
+async def test_the_performance_cores_read_through_the_c_library_are_the_sysctl_program_s(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+    tmp_path: Path,
+) -> None:
+    """Flips if the integer read breaks: a spin is asked for, and recorded under, ``hw.perflevel0.logicalcpu``
+    threads as the ``sysctl`` program reads it, never every usable core (what a broken read falls back to)."""
+    usable = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    answered = _sysctl_program("hw.perflevel0.logicalcpu")
+    if not answered.isdigit() or int(answered) >= usable:
+        pytest.skip(f"perflevel0 is {answered!r} of {usable} usable cores: a broken read would answer the same")
+    scripted([0.0])
+    probe, asked = spin([0.010] * 3)
+
+    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=64, probe=probe, disk_waits=lambda: 0)
+
+    assert asked == [int(answered)] * 3
+    assert _recorded(tmp_path)[1] == int(answered)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sysctlbyname is macOS's: elsewhere the model is /proc/cpuinfo's")
+async def test_the_cpu_model_read_through_the_c_library_is_the_sysctl_program_s(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+    tmp_path: Path,
+) -> None:
+    """Flips if the string read breaks: the host record's key names ``machdep.cpu.brand_string`` as the ``sysctl``
+    program reads it -- whole, no NUL, never the platform's own names a broken read falls back to."""
+    brand = _sysctl_program("machdep.cpu.brand_string")
+    assert brand, "the sysctl program names no CPU model on this macOS host"
+    scripted([0.0])
+    probe, _ = spin([0.010] * 3)
+
+    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe, disk_waits=lambda: 0)
+
+    model = _recorded(tmp_path)[0]
+    assert "\0" not in model
+    assert model == brand
+
+
+#: a fresh process (the reads are cached a process, so an earlier test's read would answer instead) that runs
+#: ``trusted`` twice on 64 threads with a scripted probe and a quiet host loop, the C library as ``argv[1]`` says:
+#: ``missing`` one with no sysctlbyname (Linux's own; on macOS a stand-in), ``unknown`` macOS's asked every name as one
+#: the host has none of, ``real`` as it is. The module's macOS branch is taken on any host. Prints, a run each, the
+#: threads the probe was asked for and the C library loads so far.
+_SYSCTL_CHILD = r"""
+import asyncio, ctypes, ctypes.util, json, sys, time
+
+from threetears.core.testing import loop_lateness
+from threetears.core.testing.loop_lateness import trusted
+
+mode, host = sys.argv[1], sys.platform
+libc = ctypes.util.find_library("c")
+real = ctypes.CDLL
+loads = []
+
+
+class NoSysctl:
+    "a C library with no sysctlbyname"
+
+
+class UnknownNames:
+    "the C library, asked every name as one the host has none of"
+
+    def __init__(self, held):
+        self.held = held
+
+    def sysctlbyname(self, name, *rest):
+        return self.held.sysctlbyname(b"threetears.no.such.name", *rest)
+
+
+def cdll(name, *args, **kwargs):
+    held = real(name, *args, **kwargs)
+    if name != libc:
+        return held
+    loads.append(name)
+    if mode == "missing" and host == "darwin":
+        return NoSysctl()
+    if mode == "unknown":
+        return UnknownNames(held)
+    return held
+
+
+class QuietHost:
+    "a host idle loop on time over every block it ticks beside"
+
+    def __enter__(self):
+        self.began = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc):
+        ended = time.perf_counter()
+        self.ticks = [(self.began, ended + 0.001), (ended + 0.001, ended + 0.002)]
+
+
+async def nothing():
+    return [], []
+
+
+ctypes.CDLL = cdll
+loop_lateness.HostTicker = QuietHost
+sys.platform = "darwin"
+runs = []
+for _ in range(2):
+    asked = []
+
+    def probe(threads, asked=asked):
+        asked.append(threads)
+        return 0.010
+
+    asyncio.run(
+        trusted(nothing, lambda m: m, host_may_be_late=0.020, threads=64, probe=probe, disk_waits=lambda: 0)
+    )
+    runs.append({"asked": asked, "loads": len(loads)})
+print(json.dumps(runs))
+"""
+
+
+def _sysctl_child(mode: str, tmp_path: Path) -> list[dict[str, Any]]:
+    """run :data:`_SYSCTL_CHILD` in ``mode``; its two runs."""
+    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-c", _SYSCTL_CHILD, mode], capture_output=True, text=True, env=env, check=False, timeout=120
+    )
+    assert done.returncode == 0, f"the {mode} read raised:\n{done.stderr}"
+    runs: list[dict[str, Any]] = json.loads(done.stdout.strip().splitlines()[-1])
+    return runs
+
+
+def test_a_c_library_with_no_sysctlbyname_answers_nothing_and_never_raises(tmp_path: Path) -> None:
+    """Flips if a C library with no sysctlbyname (Linux's, here on Linux; a stand-in on macOS) raises out of the
+    read, or answers anything but nothing: the spin then runs on every usable core."""
+    usable = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+
+    runs = _sysctl_child("missing", tmp_path)
+
+    assert [run["asked"] for run in runs] == [[min(64, usable)] * 3] * 2
+    assert runs[0]["loads"] >= 1, "the read never loaded the C library: nothing was tested"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS's C library answers sysctlbyname for a name")
+def test_a_name_the_host_has_none_of_answers_nothing(tmp_path: Path) -> None:
+    """Flips if a name macOS has no value for (the C library answers ENOENT) is read as anything but nothing: the
+    spin then runs on every usable core, never on a count read from a failed call's buffer."""
+    usable = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+
+    runs = _sysctl_child("unknown", tmp_path)
+
+    assert [run["asked"] for run in runs] == [[min(64, usable)] * 3] * 2
+
+
+def test_a_sysctl_value_is_read_once_a_process(tmp_path: Path) -> None:
+    """Flips if the read is not cached: a second ``trusted`` in the same process loads the C library no more times
+    than the first did (a host's cores and model do not change under a process)."""
+    runs = _sysctl_child("real", tmp_path)
+
+    assert runs[0]["loads"] >= 1, "the read never loaded the C library: nothing was tested"
+    assert runs[1]["loads"] == runs[0]["loads"]
