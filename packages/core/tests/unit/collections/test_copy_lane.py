@@ -24,7 +24,7 @@ from threetears.core.collections.copy_lane import (
     ApplyWorkerDied,
     EarlierChangeFailed,
 )
-from threetears.core.collections.copy_parts import PACK_BELOW_BYTES, PartRule, tier_part
+from threetears.core.collections.copy_parts import PartRule, tier_part
 from threetears.core.collections.shared_copy import (
     MARK_TABLE,
     ROWS,
@@ -34,6 +34,7 @@ from threetears.core.collections.shared_copy import (
     held_parts,
 )
 from threetears.core.shared_arrow import PiecedSlot, SegmentSlot, SharedArrowStore, read_version
+from threetears.core.testing.published_copy import TEST_PACK_BELOW_BYTES
 
 SCHEMA = pa.schema(
     [
@@ -124,7 +125,7 @@ async def _backend(
     hooks: ApplyHooks | None = None,
     *,
     runs: bool = False,
-    pack_below: int = PACK_BELOW_BYTES,
+    pack_below: int = TEST_PACK_BELOW_BYTES,
 ) -> SharedCopyBackend:
     table, schema, rule = ("runs", RUN_SCHEMA, BY_RUN) if runs else ("results", SCHEMA, BY_STATE)
     return SharedCopyBackend(

@@ -33,7 +33,6 @@ import pytest
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_parts import (
-    PACK_BELOW_BYTES,
     PACK_TARGET_BYTES,
     PartRule,
     is_pack,
@@ -48,6 +47,7 @@ from threetears.core.collections.shared_copy import (
     held_parts,
 )
 from threetears.core.shared_arrow import SharedArrowStore, read_version, version_files
+from threetears.core.testing.published_copy import TEST_PACK_BELOW_BYTES
 
 #: the most files a version holds by default (``SharedCopyBackend``'s ``max_files``)
 _MAX_VERSION_FILES = 512
@@ -131,7 +131,7 @@ def store(tmp_path: Path) -> SharedArrowStore:
 
 @pytest.fixture
 async def backend(store: SharedArrowStore) -> AsyncIterator[SharedCopyBackend]:
-    made = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=PACK_BELOW_BYTES)
+    made = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=TEST_PACK_BELOW_BYTES)
     yield made
     await made.close()
 
@@ -157,7 +157,7 @@ class TestFewFiles:
     async def test_small_changes_keep_the_file_count_under_the_bound(self, store: SharedArrowStore) -> None:
         """Flips if each new small scope stays a file of its own: 60 changes, each bringing a state, left 60 parts a
         version. Each change lands as a part, then the lane's merge packs it: the table holds two parts at most."""
-        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=PACK_BELOW_BYTES)
+        backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": BY_STATE}, pack_below=TEST_PACK_BELOW_BYTES)
         lane = ApplyLane(backend)
         try:
             most = 0
@@ -210,7 +210,7 @@ class TestAChangeRewritesOnlyItsParts:
         await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
         assert all(is_pack(part) for part in _parts(store))
         grown = _rows(_state(5), 120_000, start=1_000)
-        assert grown.nbytes >= PACK_TARGET_BYTES + PACK_BELOW_BYTES
+        assert grown.nbytes >= PACK_TARGET_BYTES + TEST_PACK_BELOW_BYTES
         await backend.apply([ChangePage(ROWS, "results", grown)])
         parts = _parts(store)
         assert _state(5) in parts, sorted(parts)
@@ -253,7 +253,7 @@ class TestReloads:
             {"results": SCHEMA},
             {"results": BY_STATE},
             preload=(copy_hooks.__name__,),
-            pack_below=PACK_BELOW_BYTES,
+            pack_below=TEST_PACK_BELOW_BYTES,
         )
         lane = ApplyLane(backend)
         reloads = ReloadLane(backend, lane, preload=(copy_hooks.__name__,))
@@ -286,7 +286,7 @@ class TestReloads:
             {"results": SCHEMA},
             {"results": BY_STATE},
             preload=(copy_hooks.__name__,),
-            pack_below=PACK_BELOW_BYTES,
+            pack_below=TEST_PACK_BELOW_BYTES,
         )
         lane = ApplyLane(backend)
         reloads = ReloadLane(backend, lane, check=copy_hooks.WaitFor(str(gate)), preload=(copy_hooks.__name__,))

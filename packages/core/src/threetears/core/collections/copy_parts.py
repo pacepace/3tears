@@ -41,8 +41,8 @@ value names a part the store takes, and a part's name gives its value back (:fun
 value is its rows' scope column).
 
 **Small scopes may be packed** (``design-copy-worker-backend.md``, decision 2b), by a copy that asks for it
-(``shared_copy.SharedCopyBackend``'s ``pack_below``; none by default): a split table's scope values holding under
-:data:`PACK_BELOW_BYTES` then share a pack (:func:`pack_name`), filled to :data:`PACK_TARGET_BYTES`, so a version
+(``shared_copy.SharedCopyBackend``'s ``pack_below``, where the size and its measure are; none by default): a split
+table's scope values holding under it then share a pack (:func:`pack_name`), filled to :data:`PACK_TARGET_BYTES`, so a version
 holds fewer files. A change to one packed scope rewrites its whole pack, every other scope of it with it, so a copy
 whose changes must cost their own scopes' rows (reports') packs none. The shared copy (``shared_copy``) cuts, routes
 and merges the packs; a scope value is in one pack or in parts of its own, never both.
@@ -67,7 +67,6 @@ import pyarrow.compute as pc
 from threetears.core.frozen_state import EMPTY, frozen
 
 __all__ = [
-    "PACK_BELOW_BYTES",
     "DeclaredTable",
     "TableShape",
     "PACK_TARGET_BYTES",
@@ -136,22 +135,9 @@ TIER_TARGET: Final = 8
 #: table held whole (``test_copy_tier_bound``)
 TIER_BYTES: Final = 2 << 20
 
-#: a split table's scope value holding fewer bytes than this (Arrow ``nbytes``, all its runs) is packed with others
-#: (:func:`pack_name`), not held in parts of its own; one at or over it keeps its own.
-#:
-#: **Why** (decision 2b; ``research-shared-arrow-free.md``, 2026-11-25). Freeing a version's files frees each file's
-#: arrays' small C++ objects, and glibc consolidated the pile of them in one ``free()`` under the GIL: 35-37 ms on Linux
-#: for the replay's 2,240 files of ~200 arrays, 12.9 ms for 500 such files, 2.6 ms for 100 (the microbenchmark there:
-#: the stall grows with the arrays freed, never the bytes). Reports' long tables were a part a state, 51 parts, most
-#: of a few hundred KB (a 17 MiB table over 52 states averages 330 KB), and per-run tables a part a state and run. A
-#: part's rebuild costs its bytes (measured 2026-11-25, ``scripts/measure-copy-part-floor.py``: 0.74 MB 1.35 ms,
-#: 1.5 MB 3.23 ms, 3.8 MB 7.59 ms), so a
-#: scope under 1 MiB held alone saves a change at most ~2 ms over a pack of :data:`PACK_TARGET_BYTES`, and costs every
-#: version a file and every read a chunk (0.9-1.9 ms a read for 51 chunks against one, the same table).
-PACK_BELOW_BYTES: Final = 1 << 20
-
 #: a pack is filled with small scope values (in their parts' name order) until it holds this many bytes, then closed:
-#: a pack holds under ``PACK_TARGET_BYTES + PACK_BELOW_BYTES``, and a change to one of its scopes rebuilds it whole.
+#: a pack holds under ``PACK_TARGET_BYTES`` plus the copy's ``pack_below``, and a change to one of its scopes rebuilds
+#: it whole.
 #:
 #: **Why 2 MiB.** The rebuild of a pack lands on the copy's one serial apply worker, which every change waits on (the
 #: hot path on election night): at most 3 MiB rebuilt

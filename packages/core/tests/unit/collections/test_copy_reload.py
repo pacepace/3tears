@@ -20,7 +20,7 @@ import pytest
 
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.collections.copy_lane import ApplyLane, ReloadCancelled, ReloadOverrun
-from threetears.core.collections.copy_parts import PACK_BELOW_BYTES, PartRule
+from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.copy_reload import ReloadLane, ReloadWorkerDied
 from threetears.core.collections.shared_copy import (
     KEYS,
@@ -33,6 +33,7 @@ from threetears.core.collections.shared_copy import (
     held_parts,
 )
 from threetears.core.shared_arrow import SharedArrowStore, read_version
+from threetears.core.testing.published_copy import TEST_PACK_BELOW_BYTES
 
 SCHEMA = pa.schema(
     [
@@ -122,7 +123,7 @@ async def _copy(
     hooks: ApplyHooks | None = None,
     check: ApplyHooks | None = None,
     max_replay_bytes: int = 1 << 20,
-    pack_below: int = PACK_BELOW_BYTES,
+    pack_below: int = TEST_PACK_BELOW_BYTES,
 ) -> Copy:
     backend = SharedCopyBackend(
         store,

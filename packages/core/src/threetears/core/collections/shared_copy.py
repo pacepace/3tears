@@ -26,7 +26,7 @@ packed scope rewrites its whole pack, every other scope of it with it) packs a s
 packs (``copy_parts.pack_name``) filled to ``copy_parts.PACK_TARGET_BYTES``, named in the version beside it as
 ``__packed__<table>`` (:data:`_PACKED_PREFIX`: each packed scope value's part name and its pack). A row of a packed
 scope lands in its pack, whatever its run; every other row as above. A whole change cuts the table afresh, packed; a
-change rewrites the packs and parts it lands in alone, a pack grown past ``PACK_TARGET_BYTES + PACK_BELOW_BYTES``
+change rewrites the packs and parts it lands in alone, a pack grown past ``PACK_TARGET_BYTES + pack_below``
 re-cut as it is rewritten; and the small parts a change leaves (a new small scope, a pack emptied) are packed by
 :meth:`SharedCopyBackend.merge`, a publish of its own, like a tier merge. A version holding more files than its bound
 (:data:`_MAX_VERSION_FILES`) makes a merge due, which then packs every scope under ``PACK_TARGET_BYTES``.
@@ -277,7 +277,7 @@ _WHOLE_MERGES: Final = 8
 #: the most files a version of the copy holds before a merge is due to pack its small parts (every table's parts, its
 #: schema file, its locator and packs index, the mark). A version over it is said at WARNING; for a copy that packs
 #: (``pack_below``) it makes a merge due (:meth:`SharedCopyBackend.merge`) that packs every scope value under
-#: ``copy_parts.PACK_TARGET_BYTES``, not only those under ``PACK_BELOW_BYTES``, until it is under again or nothing is
+#: ``copy_parts.PACK_TARGET_BYTES``, not only those under ``pack_below``, until it is under again or nothing is
 #: left to pack.
 #:
 #: **Unpacked, the default** (Pace, 2026-11-29: a change rewrites only its own scopes' rows), a version holds a file
@@ -757,8 +757,8 @@ class ApplyPlan:
         (``arrow_keys.stored_instants``)
     :ivar reloads: the tables a reload staged, put in place of the version's before the pages apply over them
         (:meth:`SharedCopyBackend.publish_reload`); none for a change
-    :ivar pack_below: a split table's scope value under this many bytes is packed (``copy_parts.PACK_BELOW_BYTES``,
-        when the copy asks for packs); 0 packs none
+    :ivar pack_below: a split table's scope value under this many bytes is packed (the copy's ``pack_below``,
+        :class:`SharedCopyBackend`, when it asks for packs); 0 packs none
     :ivar pack_target: a pack is filled to this many bytes (``copy_parts.PACK_TARGET_BYTES``)
     :ivar unpacked: tables cut without packs (a per-scope reload's staging: its parts swap in by scope)
     :ivar canonical: each table and its key columns held as text in one spelling, with their SQL types
@@ -3116,9 +3116,20 @@ class SharedCopyBackend:
         (``arrow_keys.CANONICAL_CASTS``: a ``NUMERIC``, a UUID): kept in it, of rows and keys alike, as each change is
         applied (``copy_reads.canonical_keys`` names them from the followed tables), so a lookup spells only its keys
     :ptype canonical: Mapping[str, Mapping[str, str]]
-    :param pack_below: a split table's scope value under this many bytes is packed (``copy_parts.PACK_BELOW_BYTES``
-        for a copy that wants fewer files); 0, the default, packs none, so a change rewrites only its own scopes' rows
-        (Pace, 2026-11-29: a change to a packed scope rewrites its whole pack)
+    :param pack_below: a split table's scope value under this many bytes (Arrow ``nbytes``, all its runs) is packed
+        with others (``copy_parts.pack_name``), not held in parts of its own; 0, the default, packs none, so a change
+        rewrites only its own scopes' rows (Pace, 2026-11-29: a change to a packed scope rewrites its whole pack).
+
+        **The size to give, measured** (decision 2b; ``research-shared-arrow-free.md``, 2026-11-25): **1 MiB**
+        (``1 << 20``). Freeing a version's files frees each file's arrays' small C++ objects, and glibc consolidated
+        the pile of them in one ``free()`` under the GIL: 35-37 ms on Linux for the replay's 2,240 files of ~200
+        arrays, 12.9 ms for 500 such files, 2.6 ms for 100 (the stall grows with the arrays freed, never the bytes).
+        Reports' long tables were a part a state, 51 parts, most of a few hundred KB (a 17 MiB table over 52 states
+        averages 330 KB), and per-run tables a part a state and run. A part's rebuild costs its bytes (measured
+        2026-11-25, ``scripts/measure-copy-part-floor.py``: 0.74 MB 1.35 ms, 1.5 MB 3.23 ms, 3.8 MB 7.59 ms), so a
+        scope under 1 MiB held alone saves a change at most ~2 ms over a pack of ``copy_parts.PACK_TARGET_BYTES``,
+        and costs every version a file and every read a chunk (0.9-1.9 ms a read for 51 chunks against one, the same
+        table)
     :ptype pack_below: int
     :param pack_target: a pack is filled to this many bytes (``copy_parts.PACK_TARGET_BYTES``)
     :ptype pack_target: int

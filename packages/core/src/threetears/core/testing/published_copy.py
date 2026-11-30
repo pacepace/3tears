@@ -41,9 +41,13 @@ from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.rows import DeclaredKey
 from threetears.observe import get_logger, remove_tree
 
-__all__ = ["PublishedCopy", "SharedCopy", "close_published_copies", "copy_rows"]
+__all__ = ["TEST_PACK_BELOW_BYTES", "PublishedCopy", "SharedCopy", "close_published_copies", "copy_rows"]
 
 log = get_logger(__name__)
+
+#: a test's ``pack_below`` for a copy that packs (``shared_copy.SharedCopyBackend``, whose ``pack_below`` says why
+#: 1 MiB is the measured size to give): packing is off by default, so a test that turns it on passes this
+TEST_PACK_BELOW_BYTES = 1 << 20
 
 #: the bytes a test's store may hold: every version a test publishes, with room for the follower's checkpoint jobs
 _STORE_BYTES = 1 << 30
