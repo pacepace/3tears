@@ -39,6 +39,8 @@ avoid excluding them.
 
 from __future__ import annotations
 
+import re
+
 import asyncio
 import functools
 import hashlib
@@ -611,6 +613,56 @@ def tool_hit_line(tool: BaseTool) -> str:
     return "\n".join(under(tool.description or "", "  ", first=head))
 
 
+#: The heading of the tools no family claims, in a listing of every tool.
+_NO_FAMILY = "other"
+
+_FIRST_SENTENCE = re.compile(r"(.+?[.!?])(?=\s|$)", re.DOTALL)
+
+
+def _first_sentence(text: str) -> str:
+    """The first sentence of ``text``, on one line; all of it when it has no sentence end.
+
+    :param text: a tool's description
+    :ptype text: str
+    :return: its first sentence
+    :rtype: str
+    """
+    flat = " ".join(text.split())
+    found = _FIRST_SENTENCE.match(flat)
+    return found.group(1) if found else flat
+
+
+def _catalog_overview(catalog: Sequence[BaseTool], group_of: Callable[[BaseTool], str | None]) -> str:
+    """Every tool in ``catalog`` by family, each as its name and the first sentence of what it does.
+
+    What ``tool_search`` answers when it is asked for neither a query nor a family: a
+    model asked to look at its tools had no way to see them all, and said it would look
+    and stopped (metallm, production, 2026-11-29). The families come in name order, each
+    family's tools in catalog order, and the tools no family claims last, under
+    :data:`_NO_FAMILY`. Nothing is handed over: a listing of every tool would bind them all.
+
+    :param catalog: the tools
+    :ptype catalog: Sequence[BaseTool]
+    :param group_of: a tool's family, or ``None`` when it has none
+    :ptype group_of: Callable[[BaseTool], str | None]
+    :return: the listing
+    :rtype: str
+    """
+    families = tool_families(catalog, group_of)
+    loose = [tool for tool in catalog if not group_of(tool)]
+    groups = [(name, families[name]) for name in sorted(families)] + ([(_NO_FAMILY, loose)] if loose else [])
+    tools = "tool" if len(catalog) == 1 else "tools"
+    named = "family" if len(families) == 1 else "families"
+    lines = [
+        f"{len(catalog)} {tools} in {len(families)} {named}. None of them is handed to you by this list: "
+        "search for one by what it does, or pass its family, and call it after that search returns."
+    ]
+    for name, members in groups:
+        lines.append(f"{name}:")
+        lines += [f"- {tool.name}: {_first_sentence(tool.description or '')}" for tool in members]
+    return "\n".join(lines)
+
+
 def tool_families(catalog: Sequence[BaseTool], group_of: Callable[[BaseTool], str | None]) -> dict[str, list[BaseTool]]:
     """The catalog by family, each family's tools in catalog order; a tool with no family is left out.
 
@@ -689,7 +741,10 @@ class ToolSearchFamilyInput(ToolSearchInput):
 
     query: str = Field(
         default="",
-        description="What you need the tool to do, in plain words. Leave it out to list a whole family.",
+        description=(
+            "What you need the tool to do, in plain words. Leave it out to list a whole family, or with no "
+            "family to list every tool."
+        ),
     )
     family: str | None = Field(
         default=None,
@@ -726,7 +781,8 @@ def create_tool_search_tool(
     the call that follows the search needs no second look at the tool.
 
     With ``group_of`` the catalog has families. The model may then pass
-    ``family`` to search one family, or ``family`` with no query to list it;
+    ``family`` to search one family, ``family`` with no query to list it, or
+    neither to list every tool (:func:`_catalog_overview`);
     a family that does not exist is answered with the families that do; and
     a hit list ends by naming each hit's family's other tools
     (:func:`also_in_family`).
@@ -819,6 +875,9 @@ def create_tool_search_tool(
                     [f"The rest: {', '.join(t.name for t in catalog[wanted:])}."] if len(shown) < len(catalog) else []
                 )
                 return "\n".join([f"The {family_name} family has {count}. {_CALL_AFTER}", *rest, *shown_lines])
+        if not query and family is None and group_of is not None:
+            _log.info("tool_search: every tool listed", extra={"extra_data": {"catalog_size": len(whole_catalog)}})
+            return _catalog_overview(whole_catalog, group_of)
         if not query:
             return "[TOOL ERROR] tool_search: say what you need the tool to do."
 
@@ -916,7 +975,9 @@ def create_tool_search_tool(
         "returns, not alongside it."
     )
     if group_of is not None:
-        description += " Pass family to search one family of tools, or family alone to list it."
+        description += (
+            " Pass family to search one family of tools, family alone to list it, or nothing to list every tool."
+        )
     return StructuredTool.from_function(
         coroutine=_search,
         name="tool_search",
