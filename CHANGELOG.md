@@ -6,7 +6,7 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-## v0.95.1 -- 2026-11-30
+## v0.96.0 -- 2026-11-30
 
 ### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
 
@@ -34,7 +34,10 @@ paged reads a person a process). `AclCache` now holds each group's grants whole,
 row (`get_group_grants`/`put_group_grants`): a check on any namespace reads only the groups it has never read, so a
 later tool check, or another caller sharing the groups, reads none, and `access_footprint` reads through the same
 layer. Eviction is per group and exact, as before: a grant, a `groups` row or a role it binds evicts that group alone.
-Hosts need do nothing but take the release.
+**Added (public API, hence the minor):** `threetears.agent.acl.cache.GroupGrantsEntry` (a group's grants, their roles
+and its row); `AclCache.get_group_grants(group_ids)`, `AclCache.put_group_grants(entries, fence=)` and the
+`AclCache.group_grants_size` property; `threetears.agent.acl.evaluator.read_group_grants(group_ids, cache)`, the
+layer read through (the evaluator and `access_footprint` both call it). Hosts need do nothing but take the release.
 
 ### agent-acl: an agent pod lists knowledge for a caller reaching more than 1,000 grants through nested groups
 
@@ -44,8 +47,13 @@ of 18 grants each) had that answer cut and refused by the NATS proxy, so every a
 (0.95.0). The walk's statement now answers at most 999 rows (`read_reached` takes a `limit`); a caller reaching more
 is read a page at a time instead: the walk's membership edges alone, then the reached groups' grants (`keyset_rows`,
 in `idx_role_assignments_group_scope`'s order), then their roles, groups and namespaces by id, each statement under
-the cap and each grant read once. The set is the same either way; a caller under the cap is still one statement.
-Hosts need do nothing but take the release.
+the cap and each grant read once. The set is the same either way; a caller under the cap is still one statement,
+and the switch to pages is logged once a call (`visible customers: the caller's walk passed the L3 rail's cap`).
+**Added (public API, hence the minor):** `threetears.core.keyed.read_reached(..., limit=)`: the walk's statement
+answers at most `limit` rows (`LIMIT`, in no promised order), only with `depth`; every row when None, as before.
+agent-acl needs core 0.96.0 for it, so the family moves a minor. `threetears.agent.acl.rail_paging`: `RAIL_PAGE` (the
+rows a paged access read keeps a statement, the rail's cap less two) and `GRANTS_OF_GROUP_ORDER` (a group set's
+grants' page order), shared by the evaluator's reads and the walk. Hosts need do nothing but take the release.
 
 ### ci: the release's unit gate runs on the testament pool
 

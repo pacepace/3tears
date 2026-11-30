@@ -58,10 +58,11 @@
 # callers.
 
 [[release]]
-version = "0.95.1"
+version = "0.96.0"
 since = "v0.95.0"
 summary = """
-An agent-acl fix only. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+Agent-acl fixes and a per-group grants cache only. No public name of 3tears-evals moved or was removed, and no judge
+wording changed.
 """
 notes = []
 
