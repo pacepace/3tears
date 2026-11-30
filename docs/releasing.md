@@ -108,6 +108,15 @@ An intra-family API addition ships in a MINOR bump
    ./scripts/test-live-claude-cli.sh` on a clean checkout of the commit.
 5. Tag from `main`.
 
+**The release's unit gate runs on the testament pool.** `release.yml`'s `unit (testament pool)` job
+runs `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing` on the
+tagged commit, as CI does, and `check`, and through it `build`, waits for it. Unlike CI it never
+falls back: a failed suite, or one the pool gave no verdict on, fails the job and publishes nothing.
+When the pool gave no verdict, re-run the job once the pool answers (`testament status`). The GitHub
+shards left the release on 2026-11-30: they had not run green on a GitHub runner since the 0.95 line
+began, and v0.95.0's run failed there on loop_timing bounds and a long serial session's stale
+transaction, tests that pass on the pool.
+
 Do not cut a release tag on a plain develop-to-main sync that is not meant to ship.
 
 **"Tag from main" means push a tag.** Run `git tag -a vX.Y.Z <commit on main>` then

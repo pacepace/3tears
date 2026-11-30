@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### ci: the release's unit gate runs on the testament pool
+
+**Fixed:** `release.yml`'s `unit` job ran the GitHub shards, which had not passed on a GitHub runner since the 0.95
+line began (v0.95.0's run: loop_timing bounds missed on the shared runner, and a long serial session's transaction
+too old). It now runs `ci-unit-pool.sh run` and `run loop_timing` on the pool, as CI does, and fails when either
+suite failed or got no verdict: a release never falls back to a shared runner. Hosts need do nothing.
+
 ### ci: the unit shards run on ubuntu-24.04, where the locked playwright can install Chromium
 
 **Fixed:** GitHub moved `ubuntu-latest` to ubuntu-26.04 on 2026-11-25, and the locked playwright (1.60.0, held
