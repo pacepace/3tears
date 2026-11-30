@@ -73,7 +73,7 @@ from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
-from threetears.evals.ops.runs import LaunchArguments, run_launch
+from threetears.evals.ops.runs import LaunchArguments, RunLauncher, run_launch
 from threetears.evals.run.launch import LaunchSettings
 from threetears.evals.run.launch_job import EvalLaunch
 from threetears.evals.run.resume import counted_spend
@@ -322,9 +322,35 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
             remedy="lower the schedule's caps, cases, repeats or arms to the monitoring figures, or ask the host's "
             "operator to set them",
         )
-    if declaration.watch.measures:
+    named = declaration.watch.measures
+    if repeated := sorted({measure for measure in named if named.count(measure) > 1}):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} watches each measure once, and {repeated} repeat",
+            remedy="name each measure once in watch.measures",
+            details={"measures": repeated},
+        )
+    own = declaration.watch.thresholds
+    if both := sorted(set(named) & set(own)):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} watches {both} both in watch.measures and in watch.thresholds",
+            remedy="leave a measure with figures of its own out of watch.measures",
+            details={"measures": both},
+        )
+    # A watch edited by model_copy was validated by nothing, and a figure the stored read refuses makes the schedule
+    # unreadable, which leaves every schedule in its scope unticked.
+    stated = [
+        ("watch", declaration.watch.min_absolute_change, declaration.watch.min_relative_change),
+        *((measure, at.min_absolute_change, at.min_relative_change) for measure, at in own.items()),
+    ]
+    if bad := sorted(name for name, absolute, relative in stated if not (absolute >= 0.0 and relative >= 0.0)):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} states a regression figure that is not a size of move: {bad}",
+            remedy="state each min_absolute_change and min_relative_change as 0 or more",
+            details={"figures": bad},
+        )
+    if every := [*named, *own]:
         try:
-            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=declaration.watch.measures)
+            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=every)
         except ValueError as unseriesable:
             raise ValidationFailedError(
                 f"schedule {declaration.name!r} watches a measure its runs cannot be checked on: {unseriesable}",
@@ -597,6 +623,8 @@ class ScheduleTicker:
         recorded on its slot).
     :ivar regressions: Where a completed scheduled run's regressions are handed; ``None`` checks none.
     :ivar claim_timeout_s: How long a slot claimed and never launched waits before it is settled ``lost``.
+    :ivar launcher: What starts a due slot's launch: :func:`run_launch`, with every cap a launch has. A host's test
+        hands it :class:`~threetears.evals.testing.RecordingLauncher`, which records the launch and starts nothing.
     """
 
     host: OpsHost
@@ -605,6 +633,7 @@ class ScheduleTicker:
     outcomes: ScheduleSink | None = None
     regressions: RegressionSink | None = None
     claim_timeout_s: float = _CLAIM_TIMEOUT_S
+    launcher: RunLauncher = run_launch
     _serial: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -820,7 +849,7 @@ class ScheduleTicker:
         started: JobsStarted | None = None
         if refusal is None:
             try:
-                started = await run_launch(
+                started = await self.launcher(
                     self.host,
                     _launch_arguments(schedule, "monitoring"),
                     schedule.scope_id,
@@ -1065,18 +1094,20 @@ class ScheduleTicker:
     async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire, previous: EvalScheduleFire) -> None:
         """Check each completed run of the slot on the schedule's watched measures against the schedule's previous
         completed slot's runs, never another launch's, and hand on each regression."""
-        watched: ScheduleWatch = schedule.declaration.watch
-        if self.regressions is None or not watched.measures:
+        stated: ScheduleWatch = schedule.declaration.watch
+        if self.regressions is None:
             return
-        watch = RegressionWatch(
-            host=self.host.eval_host,
-            sink=self.regressions,
-            measures=watched.measures,
-            min_absolute_change=watched.min_absolute_change,
-            min_relative_change=watched.min_relative_change,
-        )
-        for run_id in fire.run_ids:
-            await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
+        # Measures held to the same figures share one watch, so the judged results it tiers are read once for them all.
+        for (absolute, relative), measures in stated.watched().items():
+            watch = RegressionWatch(
+                host=self.host.eval_host,
+                sink=self.regressions,
+                measures=measures,
+                min_absolute_change=absolute,
+                min_relative_change=relative,
+            )
+            for run_id in fire.run_ids:
+                await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
 
     async def _suspended_if_stuck(
         self, schedule: EvalSchedule, recent: Sequence[EvalScheduleFire], report: ScheduleTick

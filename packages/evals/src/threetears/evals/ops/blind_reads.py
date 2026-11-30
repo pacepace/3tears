@@ -99,6 +99,10 @@ from threetears.evals.schema.reading_states import Maker, SampleKind, StateOf
 
 log = get_logger(__name__)
 
+#: The catalogue action that records a person's blind-read answer: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+BLIND_READ_ANSWER_ACTION: Final = "blind_read_answer"
+
 #: Where a caller finds a read's id.
 FIND_BLIND_READ: Final = "blind_reads_list names this scope's blind reads"
 
@@ -741,6 +745,7 @@ def blind_read_answer(
     prefer: BlindPreferenceAnswer | None = None,
     skipped: bool = False,
     reason: str = "",
+    operation: str = BLIND_READ_ANSWER_ACTION,
 ) -> BlindReadLine:
     """Record a person's answer to one item, relayed by a caller the host attests for them.
 
@@ -758,6 +763,8 @@ def blind_read_answer(
     :param prefer: Of a pair: the better slot, or tie.
     :param skipped: The person passed on the item; then no verdict or preference.
     :param reason: The person's own words for the answer, where given.
+    :param operation: The catalogue action the caller called, which the host's check is asked about: this one's
+        own, or ``label_queue_rate`` when the label queue answers a read's item through it.
     :return: The read as stored, with the person's progress; no check, preference or tally while it is open.
     :raises EvalServiceError: Status 403: the host supplies no ``attests_person``, or does not attest this caller for
         this person; nothing is written.
@@ -770,7 +777,7 @@ def blind_read_answer(
         scope_id=scope_id,
         collected_by=collected_by,
         person=person,
-        operation="blind_read_answer",
+        operation=operation,
         what="blind-read answer",
         unchecked_remedy=_UNCHECKED_REMEDY,
         refused_remedy=_REFUSED_REMEDY,
@@ -1205,6 +1212,7 @@ def blind_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None =
 
 
 __all__ = [
+    "BLIND_READ_ANSWER_ACTION",
     "BlindReadLine",
     "BlindReadListing",
     "blind_read_answer",

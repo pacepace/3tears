@@ -196,14 +196,21 @@ class AttestsPerson(Protocol):
     author's rating, so a caller authors one only for a person the host attests it for, itself included. Attest a
     caller as itself only when its identity is a person's own account: a check that attests every caller as itself
     makes an agent's verdict a person's.
+
+    Every call names the operation asking: the catalogue action the caller called (``result_rate_person``,
+    ``label_queue_rate``, ``blind_read_answer``, ``claim_read_answer``, ``campaign_record``, ``judge_case_author``).
+    So a host vouches a person differently per operation: the label queue's ratings only for a person's own
+    authenticated session, say, while it relays other person-tier writes in good faith.
     """
 
-    def __call__(self, *, scope_id: str, caller: str, person: str) -> str | None:
+    def __call__(self, *, scope_id: str, caller: str, person: str, operation: str) -> str | None:
         """The person's name as the host knows them, when it vouches that ``caller`` relays that person's rating.
 
         :param scope_id: The scope the rating is written in, as the host resolved it for the call.
         :param caller: The calling identity, as the host resolved it for the call (``Caller.identity``).
         :param person: Who the caller says gave the rating (or the judge case's verdict), in the caller's spelling.
+        :param operation: The catalogue action asking, by its name (``label_queue_rate``, ``result_rate_person``,
+            ...); one the check does not know is the host's to refuse.
         :return: The host's own name for that person (one name however the caller spells them: the rating is stored
             under it, so an alias or a case-folded email is the same rater); ``None`` refuses, and nothing is written.
             A check that raises is a defect in the host: it propagates, and nothing is written.
@@ -285,8 +292,9 @@ class EvalHost:
     :ivar template_checks: The host's checks on a template (:class:`TemplateChecks`), which every path that admits a
         template reads from here. ``None`` for a product that authors no template through the engine (a quick
         ``Eval`` stores its own), and an entrypoint that admits one refuses rather than admitting it unchecked.
-    :ivar attests_person: The host's check that a caller relays a person's rating (:class:`AttestsPerson`), read by
-        the two operations that record a person's verdict for a caller (``result_rate_person``, and
+    :ivar attests_person: The host's check that a caller relays a person's rating (:class:`AttestsPerson`), asked by
+        every operation that records a person's verdict for a caller, which it names (``result_rate_person``,
+        ``label_queue_rate``, ``blind_read_answer``, ``claim_read_answer``, ``campaign_record``, and
         ``judge_case_author``, whose case's verdict is its author's label). ``None`` for a host that vouches for no
         one, and those operations then refuse every call: the engine never takes a verdict as a person's on a
         caller's word.

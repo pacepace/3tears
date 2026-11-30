@@ -128,9 +128,9 @@ class _FakeClaimsJudge:
         self.closed += 1
 
 
-def _attests(*, scope_id: str, caller: str, person: str) -> str | None:
-    """The host's check: it vouches for :data:`CALLER` relaying anyone, under its own spelling of their name."""
-    return person.lower() if caller == CALLER.identity else None
+def _attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """The host's check: it vouches for :data:`CALLER` relaying anyone through ``claim_read_answer``."""
+    return person.lower() if (caller, operation) == (CALLER.identity, "claim_read_answer") else None
 
 
 def _with(host: OpsHost, **changes: Any) -> OpsHost:

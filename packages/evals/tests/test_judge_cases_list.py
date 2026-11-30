@@ -45,9 +45,9 @@ def _judge_template() -> EvalTemplate:
     )
 
 
-def _vouches_for_itself(*, scope_id: str, caller: str, person: str) -> str | None:
-    """A host's check that attests each caller authoring as itself, and for no one else."""
-    return person if person == caller else None
+def _vouches_for_itself(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """A host's check that attests each caller authoring a judge case as itself, and for no one else."""
+    return person if person == caller and operation == "judge_case_author" else None
 
 
 def _author(host: Any, expected: int, output: str, template_id: str | None = None) -> JudgeCaseFreezeReport:

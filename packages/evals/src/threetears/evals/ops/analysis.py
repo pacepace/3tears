@@ -135,6 +135,10 @@ from threetears.evals.kernel.remedies import FIND_CAMPAIGN, FIND_INSIGHT, FIND_R
 
 log = get_logger(__name__)
 
+#: The catalogue action that records a campaign call: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+CAMPAIGN_RECORD_ACTION: Final = "campaign_record"
+
 
 #: The most characters a campaign's name may hold when it is created or renamed: a qualifier beside the title code
 #: builds (:func:`campaign_title`), as short as any declared short name. A name stored longer before the cap still
@@ -1348,7 +1352,7 @@ def campaign_record(
             scope_id=scope_id,
             collected_by=called_by,
             person=person,
-            operation="campaign_record",
+            operation=CAMPAIGN_RECORD_ACTION,
             what="campaign call",
             unchecked_remedy=(
                 "record the call as a model's (made_by=model, model=<its id>, on_behalf_of=<who it acted for>); a "
@@ -2797,6 +2801,7 @@ def insight_delete(host: EvalHost, insight_id: str, scope_id: str, *, confirm: s
 
 
 __all__ = [
+    "CAMPAIGN_RECORD_ACTION",
     "ReportWriterCall",
     "AnalysisDeleted",
     "AnalysisGenerationEstimate",

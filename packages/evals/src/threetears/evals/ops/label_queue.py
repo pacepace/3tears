@@ -23,8 +23,8 @@ is its own kind: stored as an agent's rating under the person's name, carrying w
 (:class:`~threetears.evals.schema.ConfirmedDraft`), and never counted as a person's. A blind read takes no confirmed
 draft: its answers are a person's or its declared model's.
 
-These are the catalogue's operations (``label_queue_list``, ``label_queue_rate``), called by name through the action
-catalogue: neither is exported from :mod:`threetears.evals.ops`.
+These are the catalogue's operations (``label_queue_list``, ``label_queue_rate``): the catalogue calls them by name,
+and a host's own route calls them from :mod:`threetears.evals.ops`, where they and their result shapes are exported.
 """
 
 from __future__ import annotations
@@ -63,6 +63,10 @@ from threetears.evals.schema.models import (
 )
 
 log = get_logger(__name__)
+
+#: The catalogue action that records a person's label of a queue item: its ``Action`` name, and the
+#: ``operation`` the host's ``attests_person`` check is asked about.
+LABEL_QUEUE_RATE_ACTION: Final = "label_queue_rate"
 
 #: What a page tells the person labelling judged outputs, in one paragraph.
 LABEL_INSTRUCTIONS: Final = (
@@ -478,6 +482,7 @@ def label_queue_rate(
             prefer=prefer,
             skipped=skipped,
             reason=reason,
+            operation=LABEL_QUEUE_RATE_ACTION,
         )
         log.info("eval.label_queue_rate read=%s item=%s collected_by=%s", read_id, handle, collected_by)
         return LabelRecorded(handle=handle, labelled_by="person", recorded="blind_read_answer", replaced=None)
@@ -486,7 +491,7 @@ def label_queue_rate(
         scope_id=scope_id,
         collected_by=collected_by,
         person=person,
-        operation="label_queue_rate",
+        operation=LABEL_QUEUE_RATE_ACTION,
         what="label",
         unchecked_remedy=_UNCHECKED_REMEDY,
         refused_remedy=_REFUSED_REMEDY,
@@ -522,4 +527,11 @@ def label_queue_rate(
     return LabelRecorded(handle=handle, labelled_by=rating.labelled_by, recorded="rating", replaced=prior)
 
 
-__all__ = ["LabelQueue", "LabelRecorded", "label_queue_list", "label_queue_rate"]
+__all__ = [
+    "LABEL_QUEUE_RATE_ACTION",
+    "LabelItem",
+    "LabelQueue",
+    "LabelRecorded",
+    "label_queue_list",
+    "label_queue_rate",
+]

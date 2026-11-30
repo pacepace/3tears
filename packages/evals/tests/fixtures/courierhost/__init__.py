@@ -43,7 +43,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Final
 
 from threetears.evals.kernel import default_job_timeout
 from threetears.evals.kernel import (
@@ -330,12 +330,19 @@ class RoutePlannerKind:
 COURIER_DISPATCH_DESK = "courier:dispatch-desk"
 
 
-def courier_attests(*, scope_id: str, caller: str, person: str) -> str | None:
+#: The operations the courier's dispatch desk relays a dispatcher's word through.
+_COURIER_RELAYS: Final = frozenset({"blind_read_answer", "campaign_record"})
+
+
+def courier_attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
     """Whether the courier vouches that ``caller`` relays ``person``'s blind-read answer or campaign call.
 
-    Only its dispatch desk does, only in its depot's scope, and the courier names a dispatcher by their lower-cased
-    login, whatever spelling the desk sent: the name the engine records the answer under (``attests_person``).
+    Only its dispatch desk does, only in its depot's scope, only for those two operations (``blind_read_answer``,
+    ``campaign_record``), and the courier names a dispatcher by their lower-cased login, whatever spelling the desk
+    sent: the name the engine records the answer under (``attests_person``).
     """
+    if operation not in _COURIER_RELAYS:
+        return None
     if scope_id != COURIER_SCOPE or caller != COURIER_DISPATCH_DESK or not person.strip():
         return None
     return person.strip().lower()
