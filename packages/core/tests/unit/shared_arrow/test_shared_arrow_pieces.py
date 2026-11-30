@@ -35,7 +35,6 @@ from threetears.core.shared_arrow import (
     SharedArrowFullError,
     SharedArrowPool,
     SharedArrowStore,
-    _PieceServer,
     read_version,
 )
 from threetears.core.testing.loop_lateness import turn_holds
@@ -346,12 +345,19 @@ class TestAStoreFreedOnALoop:
         assert not server.is_alive()
 
 
-class _Store:
-    """a store's stand-in for its piece server: its answer, and nothing that holds it in a cycle, so ``del`` frees it
-    (and runs its server's finalizer) at once on the thread that drops it."""
+def _served_store(root: Path) -> tuple[SharedArrowStore, threading.Thread, str]:
+    """a store with its piece server started (a slot in pieces starts it), the server's thread and its socket. The
+    store is held in no cycle, so ``del`` of the last reference frees it (and runs its server's finalizer) at once on
+    the thread that drops it.
 
-    def answer(self, request: Any) -> dict[str, Any]:
-        return {"piece": 1}
+    :return: the store, its piece server's thread and the server's socket
+    :rtype: tuple[SharedArrowStore, threading.Thread, str]
+    """
+    before = set(_piece_servers())
+    store = SharedArrowStore(root, max_bytes=64 << 20)
+    slot = store.reserve_pieces(2 << 20, minimum=1 << 20)
+    (server,) = set(_piece_servers()) - before
+    return store, server, slot.address
 
 
 #: how long a gone store's server may take to stop once its finalizer ran: the stopper's connect and the server's
@@ -359,21 +365,22 @@ class _Store:
 _STOPS_WITHIN_SECONDS = 10.0
 
 
-def _stops(server: _PieceServer) -> bool:
-    """whether ``server`` stopped within the bound and its socket is gone."""
+def _stops(server: threading.Thread, address: str) -> bool:
+    """whether the piece server on thread ``server`` stopped within the bound and its socket ``address`` is gone."""
     deadline = time.monotonic() + _STOPS_WITHIN_SECONDS
-    while server.serving and time.monotonic() < deadline:
+    while server.is_alive() and time.monotonic() < deadline:
         time.sleep(0.01)
-    return not server.serving and not os.path.exists(server.address)
+    return not server.is_alive() and not os.path.exists(address)
 
 
 class TestAStoresFinalizerNeverBlocks:
-    def test_it_starts_no_thread_and_the_server_still_stops(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_it_starts_no_thread_and_the_server_still_stops(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Flips if the finalizer starts a thread: ``Thread.start`` waits for the new thread to run, and on a
         serving loop that wait held a turn 0.15-0.72 s (reports' change-cost test, 2026-11-29). Started here, a
         thread start would be counted (and refused); none is, and the stopper started with the server stops it."""
-        store = _Store()
-        server = _PieceServer(store, store.answer)  # type: ignore[arg-type]
+        store, server, address = _served_store(tmp_path / "shm")
         started: list[str] = []
 
         def start(thread: threading.Thread) -> None:
@@ -384,13 +391,14 @@ class TestAStoresFinalizerNeverBlocks:
         del store
         monkeypatch.undo()
         assert started == []
-        assert _stops(server)
+        assert _stops(server, address)
 
-    def test_many_stores_gone_at_once_all_stop_on_one_stopper(self) -> None:
-        stores = [_Store() for _ in range(32)]
-        servers = [_PieceServer(store, store.answer) for store in stores]  # type: ignore[arg-type]
-        del stores
-        assert all(_stops(server) for server in servers)
+    def test_many_stores_gone_at_once_all_stop_on_one_stopper(self, tmp_path: Path) -> None:
+        served = [_served_store(tmp_path / f"shm{at}") for at in range(32)]
+        stores = [store for store, _, _ in served]
+        servers = [(server, address) for _, server, address in served]
+        del served, stores
+        assert all(_stops(server, address) for server, address in servers)
         stoppers = [thread for thread in threading.enumerate() if thread.name == "shared-arrow-pieces-stop"]
         assert len(stoppers) == 1, stoppers
 
@@ -403,9 +411,8 @@ _DROP_TURN_MAX_SECONDS = 0.05
 # bounds its own time on the host (turn_holds): run apart, never beside other work (tests/timing_suite.py)
 @pytest.mark.loop_timing
 class TestAStoreDroppedOnALoopHoldsNoTurn:
-    async def test_the_drop_holds_no_turn_long_and_the_server_stops(self) -> None:
-        store = _Store()
-        server = await asyncio.to_thread(_PieceServer, store, store.answer)  # type: ignore[arg-type]
+    async def test_the_drop_holds_no_turn_long_and_the_server_stops(self, tmp_path: Path) -> None:
+        store, server, address = await asyncio.to_thread(_served_store, tmp_path / "shm")
         dropped = asyncio.Event()
 
         def drop() -> None:
@@ -418,7 +425,7 @@ class TestAStoreDroppedOnALoopHoldsNoTurn:
             await dropped.wait()
         longest = max(seconds for seconds, _ in holds)
         assert longest < _DROP_TURN_MAX_SECONDS, f"a turn held the loop {longest * 1000:.1f} ms as a store was dropped"
-        assert await asyncio.to_thread(_stops, server)
+        assert await asyncio.to_thread(_stops, server, address)
 
 
 #: a forked child's first piece server: the stopper it inherited has no thread there, so the child starts its own

@@ -24,7 +24,6 @@ from threetears.core.collections.epoch_change import ChangedRow, EpochChange, Ep
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
 from threetears.epoch import EpochGenerationReader, EpochGenerationSource
-import threetears.epoch.generation as generation
 from threetears.nats.subjects import set_default_namespace
 
 _TABLE = "changes_of_results"
@@ -77,16 +76,13 @@ async def test_a_runs_records_are_change_s_in_the_order_asked_in_one_read(reads:
     assert len(reads) == 1, reads
 
 
-async def test_epochs_further_apart_than_the_gap_are_a_read_each_run(
-    reads: list[tuple[int, int]], monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_epochs_further_apart_than_the_gap_are_a_read_each_run(reads: list[tuple[int, int]]) -> None:
     """Flips if a run walks past more than the gap of records not asked for, or if runs cost more reads than epochs."""
-    monkeypatch.setattr(generation, "_EPOCH_RUN_GAP", 4)
     bus = FakeNatsClient()
     source = EpochGenerationSource(bus)
     await source.start_log()
     tokens = [await _written(source, _TABLE, f"k{at}") for at in range(30)]
-    reader = EpochGenerationReader(bus)
+    reader = EpochGenerationReader(bus, epoch_run_gap=4)
     reads.clear()
     together = await reader.changes_of(_TABLE, [tokens[0], tokens[2], tokens[3], tokens[20], tokens[29]])
     assert _keys(together) == ["k0", "k2", "k3", "k20", "k29"]
