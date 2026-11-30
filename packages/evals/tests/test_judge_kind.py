@@ -1219,9 +1219,9 @@ def test_a_freeze_naming_no_run_no_labels_and_no_authored_case_is_refused() -> N
         freeze_judge_cases(host.storage, template=_judge_template(), scope_id=TOYHOST_SCOPE)
 
 
-def _vouches_for_itself(*, scope_id: str, caller: str, person: str) -> str | None:
-    """A host's check that attests each caller authoring as itself, and for no one else."""
-    return person if person == caller else None
+def _vouches_for_itself(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """A host's check that attests each caller authoring a judge case as itself, and for no one else."""
+    return person if person == caller and operation == "judge_case_author" else None
 
 
 async def test_the_author_operation_writes_a_case_on_a_template_s_dimension_as_the_caller() -> None:

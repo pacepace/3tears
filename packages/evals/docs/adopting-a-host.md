@@ -177,9 +177,12 @@ pass it to every entrypoint. It holds:
   store, and returns the admitted template or raises the refusal;
 - if callers relay people's ratings, blind-read answers or campaign calls (an agent carrying a person's verdicts),
   your word on who may (it is the one check every such action asks; see "Blind reads through your host" below):
-  `attests_person=<check>`, called as `check(scope_id=, caller=, person=)` (`AttestsPerson`, from
+  `attests_person=<check>`, called as `check(scope_id=, caller=, person=, operation=)` (`AttestsPerson`, from
   `threetears.evals.kernel.host`). It returns your own name for that person when that caller relays their ratings,
-  and `None` otherwise. The `result_rate_person` action asks it before it reads anything, and stores the rating under
+  and `None` otherwise. `operation` is the catalogue action asking (`result_rate_person`, `label_queue_rate`,
+  `blind_read_answer`, `claim_read_answer`, `campaign_record`, `judge_case_author`), so you may vouch a person for one
+  and not another ("Labels through your host" below); it is required, so a check written without it raises
+  `TypeError` on the first call, and nothing is written. The `result_rate_person` action asks it before it reads anything, and stores the rating under
   the name you return, so two spellings you know as one person are one rater. On `None`, or with no check (`None`, the
   default), the call is refused (`refused`, 403), a warning names the caller, the person and the scope, and nothing
   is written. A check that raises propagates as your defect, and nothing is written. The `judge_case_author` action
@@ -2057,21 +2060,21 @@ evals = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools()
 
 
 async def label_page(request):
-    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    caller = Caller(scope_id=request.scope_id, identity=f"web-session:{request.user.login}")
     source = {"read_id": request.query["read"]} if "read" in request.query else {"campaign_id": request.query["campaign"]}
     page = await evals.call({"action": "label_queue_list", **source, "limit": 12}, host=ops_host, caller=caller)
     return render_blind_page(page.structured["items"], instructions=page.structured["instructions"])
 
 
 async def label_submit(request):
-    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    caller = Caller(scope_id=request.scope_id, identity=f"web-session:{request.user.login}")
     form = await request.json()
     outcome = await evals.call(
         {
             "action": "label_queue_rate",
             **form["source"],                  # the source the page was listed from
             "handle": form["handle"],
-            "person": request.user.login,      # your attests_person vouches for label-page relaying this login
+            "person": request.user.login,      # the session's own login: attests_person vouches for it alone
             "verdicts": form.get("verdicts", {}),
             "prefer": form.get("prefer"),
             "answer_reason": form.get("note", ""),
@@ -2084,8 +2087,22 @@ async def label_submit(request):
     return json_response(outcome.structured)
 ```
 
-Vouch for the page's own identity relaying the logins your session authenticates, and for nothing else: a check that
-vouches for every caller makes any caller's opinion a person's label.
+**Vouch per operation.** Your check is told which action asks (`operation`), so it can hold the queue's labels to
+a stricter word than your other person-tier writes: a label only from an owner's own authenticated web session, while
+an agent you trust still relays a person's rating, blind-read answer or campaign call in good faith. A refusal names
+the operation refused, and nothing is written for it:
+
+```python
+def attests_person(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    if operation == "label_queue_rate":
+        # a label is vouched only for an owner's own authenticated session, never relayed
+        own_session = caller == f"web-session:{person}"
+        return person if own_session and accounts.owns(scope_id, person) else None
+    # every other person-tier write: relayed in good faith by an agent you trust, under your name for the person
+    return accounts.canonical(person) if caller in trusted_relays else None
+```
+
+A check that vouches for every caller makes any caller's opinion a person's label.
 
 
 ## Campaign reports: what your host supplies

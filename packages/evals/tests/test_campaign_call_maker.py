@@ -28,9 +28,9 @@ MODEL = "anthropic/claude-opus"
 MISSED_BAR = "extract_invoice_fields/field_accuracy"
 
 
-def _attests(*, scope_id: str, caller: str, person: str) -> str | None:
-    """The host's check: it vouches for :data:`CALLER` relaying anyone, under its own spelling of their name."""
-    return person.lower() if caller == CALLER.identity else None
+def _attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """The host's check: it vouches for :data:`CALLER` relaying anyone through ``campaign_record``."""
+    return person.lower() if (caller, operation) == (CALLER.identity, "campaign_record") else None
 
 
 def _choice(attests: Any = _attests) -> tuple[OpsHost, OpsFixture, str]:

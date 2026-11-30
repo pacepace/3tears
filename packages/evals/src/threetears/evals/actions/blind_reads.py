@@ -19,6 +19,7 @@ from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
 from threetears.evals.actions.params import CampaignId
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.blind_reads import (
+    BLIND_READ_ANSWER_ACTION,
     BlindReadLine,
     BlindReadListing,
     blind_read_answer,
@@ -256,7 +257,7 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="blind_read_answer",
+            name=BLIND_READ_ANSWER_ACTION,
             summary="Record a person's answer to one item of a blind read, relayed by a caller the host attests.",
             workflow=workflow,
             permission="write",

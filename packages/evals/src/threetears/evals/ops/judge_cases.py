@@ -15,7 +15,7 @@ all a judge template is.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Annotated, Literal, Self
+from typing import Annotated, Final, Literal, Self
 
 from pydantic import Field, model_validator
 
@@ -152,6 +152,10 @@ class JudgeCaseAuthor(EvalBaseModel):
     person: str | None = Field(default=None, min_length=1, description=PERSON_DESCRIPTION)
 
 
+#: The catalogue action that authors a judge case for a person: its ``Action`` name, and the ``operation`` the
+#: host's ``attests_person`` check is asked about.
+JUDGE_CASE_AUTHOR_ACTION: Final = "judge_case_author"
+
 #: What a caller authoring a judge case does when the host vouches for no one.
 _AUTHOR_UNCHECKED_REMEDY = (
     "ask this host's operator to attest the people who author judge cases (attests_person=<its check>); until then "
@@ -212,7 +216,7 @@ def judge_case_author(
         scope_id=scope_id,
         collected_by=collected_by,
         person=case.person if case.person is not None else collected_by,
-        operation="judge_case_author",
+        operation=JUDGE_CASE_AUTHOR_ACTION,
         what="judge case",
         unchecked_remedy=_AUTHOR_UNCHECKED_REMEDY,
         refused_remedy=_AUTHOR_REFUSED_REMEDY,
@@ -443,6 +447,7 @@ def kind_template_create(
 
 
 __all__ = [
+    "JUDGE_CASE_AUTHOR_ACTION",
     "JudgeCaseAuthor",
     "JudgeCaseEntry",
     "JudgeCaseListing",

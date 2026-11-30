@@ -23,6 +23,7 @@ from threetears.evals.kernel.claims.grading import grade_tally
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.claim_reads import (
+    CLAIM_READ_ANSWER_ACTION,
     ClaimReadLine,
     ClaimReadListing,
     ClaimSheet,
@@ -368,7 +369,7 @@ def claim_read_actions(workflow: str) -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="claim_read_answer",
+            name=CLAIM_READ_ANSWER_ACTION,
             summary="Record a person's answer to one claim of a claim read, relayed by a caller the host attests.",
             workflow=workflow,
             permission="write",

@@ -89,9 +89,9 @@ DIM = RubricDim(
 INTERNAL_WORDS = ("anchor", "standing", "tier", "ordinal_", "null")
 
 
-def _attests(*, scope_id: str, caller: str, person: str) -> str | None:
-    """The host's check: it vouches for :data:`CALLER` relaying anyone, under its own spelling of their name."""
-    return person.lower() if caller == CALLER.identity else None
+def _attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """The host's check: it vouches for :data:`CALLER` relaying anyone through ``blind_read_answer``."""
+    return person.lower() if (caller, operation) == (CALLER.identity, "blind_read_answer") else None
 
 
 def _with(host: OpsHost, **changes: Any) -> OpsHost:
@@ -978,9 +978,21 @@ async def test_the_courier_vouches_for_its_dispatch_desk_alone() -> None:
     read = off_loop(host.eval_host.storage.load_blind_read_with_etag, line["read_id"], TOYHOST_SCOPE)[0]
     assert read is not None
 
-    assert courier_attests(scope_id=COURIER_SCOPE, caller=COURIER_DISPATCH_DESK, person=" Dana ") == "dana"
-    assert courier_attests(scope_id=COURIER_SCOPE, caller="agent:someone", person="dana") is None
-    assert courier_attests(scope_id=TOYHOST_SCOPE, caller=COURIER_DISPATCH_DESK, person="dana") is None
+    answer = "blind_read_answer"
+    assert (
+        courier_attests(scope_id=COURIER_SCOPE, caller=COURIER_DISPATCH_DESK, person=" Dana ", operation=answer)
+        == "dana"
+    )
+    assert courier_attests(scope_id=COURIER_SCOPE, caller="agent:someone", person="dana", operation=answer) is None
+    assert (
+        courier_attests(scope_id=TOYHOST_SCOPE, caller=COURIER_DISPATCH_DESK, person="dana", operation=answer) is None
+    )
+    assert (
+        courier_attests(
+            scope_id=COURIER_SCOPE, caller=COURIER_DISPATCH_DESK, person="dana", operation="label_queue_rate"
+        )
+        is None
+    ), "an operation the desk does not relay"
     refused = await _call(
         _with(host, attests_person=courier_attests),
         "blind_read_answer",

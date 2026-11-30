@@ -38,7 +38,7 @@ from threetears.evals.kernel import EvalStorage, ResultOutcome, ValidationFailed
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema import KnownOutOfRunPurpose
 from threetears.evals.schema.reading_states import AttestableCoordinate
-from threetears.evals.ops.analysis import CAMPAIGN_NAME_CHARS
+from threetears.evals.ops.analysis import CAMPAIGN_NAME_CHARS, CAMPAIGN_RECORD_ACTION
 from threetears.evals.ops import (
     EXPORT_PAGE_RESULTS,
     CampaignExport,
@@ -161,7 +161,7 @@ from threetears.evals.ops.lenses import runs_compared_text
 from threetears.evals.kernel.declaration import Margin, OverriddenBar
 from threetears.evals.ops.analysis import MEMBERSHIP_ASPECT_DESCRIPTION
 from threetears.evals.ops.cases import CaseRenamed, case_rename
-from threetears.evals.ops.judge_cases import JudgeCaseListing, judge_cases_list
+from threetears.evals.ops.judge_cases import JUDGE_CASE_AUTHOR_ACTION, JudgeCaseListing, judge_cases_list
 from threetears.evals.ops.report_writer.writer_bank import (
     MintedWriterCase,
     WriterCaseMint,
@@ -174,7 +174,7 @@ from threetears.evals.ops.report_writer.writer_bank import (
 )
 from threetears.evals.ops.report_writer.writer_pairwise import writer_pairwise
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion, writer_promotion
-from threetears.evals.ops.runs import PERSON_DESCRIPTION
+from threetears.evals.ops.runs import PERSON_DESCRIPTION, RESULT_RATE_PERSON_ACTION
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.identity import resolve_variant_identity
 from threetears.evals.schema.models import (
@@ -2541,7 +2541,7 @@ def _engine_actions() -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="campaign_record",
+            name=CAMPAIGN_RECORD_ACTION,
             summary="Record a call on a campaign: the arm decided, why, who made it, and each warning it overrides.",
             workflow=ANALYSE,
             permission="write",
@@ -3012,7 +3012,7 @@ def _engine_actions() -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="judge_case_author",
+            name=JUDGE_CASE_AUTHOR_ACTION,
             summary="Write a judge case by hand: an output, the rubric dimension it is judged on, and its verdict.",
             workflow=ANALYSE,
             permission="write",
@@ -3370,7 +3370,7 @@ def _engine_actions() -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="result_rate_person",
+            name=RESULT_RATE_PERSON_ACTION,
             summary="Record a person's rating of one judged dimension, relayed by a caller the host attests for them.",
             workflow=CURATE,
             permission="write",

@@ -61,9 +61,9 @@ DIM = RubricDim(
 INTERNAL_WORDS = ("anchor", "standing", "tier", "ordinal_", "null")
 
 
-def _attests(*, scope_id: str, caller: str, person: str) -> str | None:
-    """The host's check: it vouches for :data:`CALLER` relaying anyone, under its own spelling of their name."""
-    return person.lower() if caller == CALLER.identity else None
+def _attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """The host's check: it vouches for :data:`CALLER` relaying anyone through ``label_queue_rate``."""
+    return person.lower() if (caller, operation) == (CALLER.identity, "label_queue_rate") else None
 
 
 def _with(host: OpsHost, **changes: Any) -> OpsHost:
@@ -516,6 +516,75 @@ async def test_a_blind_read_s_answer_is_refused_unattested_and_a_closed_read_is_
     assert not closed.is_error, closed.text
     gone = await _call(host, "label_queue_list", read_id=read_id)
     assert gone.is_error and gone.refusal.status == 409, gone.text
+
+
+# --- per operation -------------------------------------------------------------------------------------------------
+
+
+def _queue_for_own_session_only(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """A host's check that vouches the label queue only for a person's own session, and relays the rest in good
+    faith: :data:`CALLER` may relay anyone's rating or blind-read answer, never their queue label."""
+    if operation == "label_queue_rate":
+        return person if caller == person else None
+    return person.lower() if caller == CALLER.identity else None
+
+
+async def test_a_host_vouching_one_operation_and_not_another_refuses_the_first_and_records_the_second() -> None:
+    host, fixture = _world()
+    host = _with(host, attests_person=_queue_for_own_session_only)
+    judged = sorted(_results(host, fixture), key=lambda result: result.id)[0]
+    read_id = await _pair_read(host, fixture)
+    (item, *_) = (await _queue(host, read_id=read_id, limit=1))["items"]
+    answer = {"verdicts": {f"A/{DIM.name}": "2", f"B/{DIM.name}": "4"}, "prefer": "B"}
+
+    judged_label = {"campaign_id": fixture.campaign.id, "handle": _handle(judged), "verdicts": {f"A/{DIM.name}": "2"}}
+    for label in (judged_label, {"read_id": read_id, "handle": item["handle"], **answer}):
+        refused = await _call(host, "label_queue_rate", person=PERSON, **label)
+        assert refused.is_error and refused.refusal.status == 403, refused.text
+        assert "label_queue_rate" in refused.text, "the refusal names the operation refused"
+    read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    assert _ratings(host) == [] and read.answers == [], "nothing is written for the refused operation"
+
+    rated = await _call(
+        host,
+        "result_rate_person",
+        result_id=judged.id,
+        rubric_dim=DIM.name,
+        score=2,
+        rating_reason="two fields out of place",
+        person=PERSON,
+        rating_source="review-desk",
+    )
+    answered = await _call(host, "blind_read_answer", read_id=read_id, item=item["handle"], person=PERSON, **answer)
+
+    assert not rated.is_error, rated.text
+    assert not answered.is_error, answered.text
+    (rating,) = _ratings(host)
+    assert (rating.result_id, rating.rater, rating.rater_kind) == (judged.id, PERSON, "person")
+    read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    (recorded,) = read.answers
+    assert (recorded.item, recorded.rater, recorded.collected_by) == (item["handle"], PERSON, CALLER.identity)
+
+
+async def test_a_person_s_own_session_labels_through_the_queue_where_a_relay_may_not() -> None:
+    host, fixture = _world()
+    host = _with(host, attests_person=_queue_for_own_session_only)
+    own = Caller(scope_id=TOYHOST_SCOPE, identity=PERSON)
+    handle = (await _queue(host, campaign_id=fixture.campaign.id, limit=1))["items"][0]["handle"]
+
+    rated = await _call(
+        host,
+        "label_queue_rate",
+        own,
+        campaign_id=fixture.campaign.id,
+        handle=handle,
+        person=PERSON,
+        verdicts={f"A/{DIM.name}": "3"},
+    )
+
+    assert not rated.is_error, rated.text
+    (rating,) = _ratings(host)
+    assert (rating.rater, rating.rater_kind, rating.collected_by) == (PERSON, "person", PERSON)
 
 
 # --- the actions ---------------------------------------------------------------------------------------------------

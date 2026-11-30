@@ -118,8 +118,8 @@ def test_a_seeded_case_is_the_case_judge_case_author_writes_and_a_second_boot_wr
     # content, so it names the seeded case.
     relay = "agent:relay"
 
-    def attests(*, scope_id: str, caller: str, person: str) -> str | None:
-        return person if (caller, person) == (relay, seed.author) else None
+    def attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+        return person if (caller, person, operation) == (relay, seed.author, "judge_case_author") else None
 
     report = judge_case_author(
         replace(toyhost_host(storage=storage), attests_person=attests),
