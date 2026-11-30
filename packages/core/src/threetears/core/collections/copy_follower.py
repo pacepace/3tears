@@ -5123,8 +5123,9 @@ class CopyFollower:
         leaving, self._leaving = self._leaving, frozen()
         returning, self._returning = self._returning, frozen()
         every, self._leaving_whole = self._leaving_whole, frozenset()
-        # function-local, then read-only once set: by table, what is kept
-        keeping: dict[str, _Keeping] = dict(self._keeping)
+        # function-local, then read-only once set: by table, what this call keeps, set on what is kept now once the
+        # awaits below are done (a copy of ``_keeping`` taken here would bring back anything let go meanwhile)
+        keeping: dict[str, _Keeping] = {}
         returned: dict[str, int] = {}
         for name, keys in returning.items():
             # a scope a write holds now: its keys go back pending at the epochs they were staged from
@@ -5189,7 +5190,7 @@ class CopyFollower:
             self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
             self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
             self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
-        self._keeping = frozen(keeping)
+        self._keeping = with_entries(self._keeping, keeping)
         if leaving or returning or every:
             log.info(
                 "copy follower left scopes out of a change: the stamp moved under them while the change was read",
