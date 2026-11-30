@@ -14,7 +14,7 @@ time. Pace's ruling B (2026-11-11):
   filters. date_updated moves on every message, so one index is all the
   per-message write pays for it.
 - message_count gets none: that sort is deprecated (answered by date_updated,
-  the reply's sorted_by says so; removed in 0.96.0).
+  the reply's sorted_by says so; removed in 0.97.0).
 
 Every index leads with ``agent_id``: each read binds it by equality (a
 per-agent schema holds one agent's rows), so YugabyteDB's hash on the first

@@ -13,6 +13,8 @@ packages (bumped in lock-step).
 **Changed:** `CopyFollower`'s reads of a whole table for a writer older than 0.95.0 (`rolling_upgrade`, Pace
 2026-11-12) were due to go at 0.96.0. 0.96.0 is an unplanned minor (public API added by this release's fixes), so
 their deadline moves to 0.97.0 (Pace, 2026-11-30); their removal is its own release. Hosts need do nothing.
+The write-mark contract step (`WRITE_MARKS_CONTRACT_RELEASE`: dropping the empty `collection_write_marks` and
+retiring `WriteBackstop.drop_leftover_write_mark_triggers`) moves to 0.97.0 with it.
 
 ### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
 
