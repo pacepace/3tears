@@ -383,24 +383,84 @@ def restore_floor(mark_ms: int) -> int:
     return max(0, mark_ms - _RESTORE_MARGIN_MS) << _LOGICAL_BITS
 
 
+def _scopes_locked_first(quoted_table: str, scopes: str) -> str:
+    """the ``WHERE`` that makes a scope epochs upsert's ``SELECT`` lock its rows first, in order: a count of the rows
+    ``scopes`` names that exist, read ``FOR UPDATE`` sorted by scope (true whatever it is). The scalar subquery runs
+    once, before the ``SELECT`` makes its first row, so every existing row is locked, one after another in one order,
+    before the upsert writes any. WHY a subquery in ``FROM`` and not a ``WITH``: a ``WITH``'s name is a relation to the
+    hub's broker, whose gate over another agent's data admits only declared tables (``agent_data_grants``: "a CTE's own
+    name counts as a relation too"), so a tool pod's touch would be refused; this form names the target table alone, as
+    the plain upsert did.
+
+    :param quoted_table: the scope epochs table, quoted
+    :ptype quoted_table: str
+    :param scopes: the parameter naming the scopes, as ``$n``
+    :ptype scopes: str
+    :return: the ``WHERE ...`` the upsert's ``SELECT`` ends with
+    :rtype: str
+    """
+    return (
+        f"WHERE (SELECT count(*) FROM (SELECT scope FROM {quoted_table} WHERE scope = ANY({scopes}::text[]) "  # noqa: S608 - a quoted identifier
+        "ORDER BY scope FOR UPDATE) AS locked) >= 0"
+    )
+
+
 def touch_last_epoch_sql(quoted_table: str) -> str:
     """the statement that touches scopes of a scope epochs table with a transaction's highest stamp, just before its
     COMMIT: each scope's ``last_epoch`` raised to it (never lowered), the scope's row made when it has none.
 
-    ``$1`` is the stamp, ``$2`` the scopes (``text[]``), unnested in the select list (no ``FROM``, so the broker's
-    inspector names no table but the target). A row it makes carries epoch 0 and no pending mark: to a reader exactly a
-    scope no write has changed (``EpochSnapshot.epoch`` answers 0 for one), so only the restore and the next writer's
-    ``begin``, which read ``last_epoch``, see it. WHY an upsert and not ``UPDATE``: the scope a writer forgot to touch
-    may have no row, and an ``UPDATE`` of none would miss it again without a word.
+    ``$1`` is the stamp, ``$2`` the scopes (``text[]``). A row it makes carries epoch 0 and no pending mark: to a reader
+    exactly a scope no write has changed (``EpochSnapshot.epoch`` answers 0 for one), so only the restore and the next
+    writer's ``begin``, which read ``last_epoch``, see it. WHY an upsert and not ``UPDATE``: the scope a writer forgot to
+    touch may have no row, and an ``UPDATE`` of none would miss it again without a word.
+
+    **It locks the rows first, in order** (:func:`_scopes_locked_first`): the insert's ``SELECT`` is gated on a count of
+    every named scope's existing row read ``FOR UPDATE``, sorted by scope (true whatever it is), so the rows are locked
+    one after another in one order before any is written; the upsert then writes rows it already holds. WHY
+    (two election-night replays failed on it, 2026-11-29): on YugabyteDB the plain upsert writes a row and its
+    ``(last_epoch, scope)`` index entry in parallel, to two tablets, so two READ COMMITTED transactions stamping the
+    same scopes with different stamps could each win one and wait on the other: ``DeadlockDetectedError`` (40P01, "query
+    layer retry isn't possible ... some data was already sent to the user", the transaction having written before it).
+    Holding the row first, the second transaction waits on the row and never reaches the index. Measured on YugabyteDB
+    2026.1.0.0-b118 (dlrepro, a one-tablet hash key on scope and that index, a write before the touch in each
+    transaction, every stamp different): the plain upsert deadlocked 167 and 276 of 1,200 transactions (3 sessions, 2
+    scopes) and 242 of 1,600 (4 sessions, 4 scopes); one row a statement, sorted, 191 of 1,200; locked first 0 of
+    1,200 and 0 of 1,600 (this form, 4 sessions x 400, 4 scopes: plain 271 of 1,600 in 14.0 s wall, locked first 0 in
+    5.3 s, the deadlocks' detection and aborts gone). Same-stamp touches never deadlocked: the database skips an update
+    that changes nothing. The cost with no contention (one connection, median of 200, each committed alone, server
+    time): 1 scope 1.59 -> 2.81 ms, 4 scopes 2.10 -> 3.39 ms, 51 scopes 5.14 -> 7.25 ms. That is 1.2-2.1 ms more a
+    statement, paid for never aborting a commit. On PostgreSQL the plain upsert never deadlocked in the same test
+    (``tests/integration/test_touch_last_epoch_concurrency_live.py``; YugabyteDB there: 5 and 8 of 600).
+
+    **It holds on a ONE-tablet table**, which every scope epochs table is in a data space (the hub's pod-upgrade steps
+    create each table and index ``SPLIT INTO 1 TABLETS``). YugabyteDB takes ``FOR UPDATE`` locks in scan order, across
+    tablets in parallel, not in the ``ORDER BY``'s order: the same table split into 3 tablets deadlocked 577 of 1,600
+    locked first (plain 566), and 871 with ``yb_explicit_row_locking_batch_size = 1``. A table of several tablets needs
+    every touch to serialize on one key instead.
+
+    WHY one statement and not a ``SELECT ... FOR UPDATE`` before the upsert (also 0 deadlocks): every caller transaction
+    sends it before its COMMIT, a batch of scopes a statement, so a second statement would be a round trip a batch on
+    every commit, pod and hub. A transaction's batches go in scope order (``CallerTransaction._touch_scopes`` sorts
+    them), so its locks across batches keep the one order too. The scopes stay unnested in the select list, as before, and the statement names the target
+    table alone, so the hub's broker classifies and admits it exactly as it did the plain upsert (an insert of that one
+    table, needing write access, which a row lock needs too).
+
+    **The limit:** a scope with no row yet has nothing to lock ahead. Two transactions making the SAME new scope at
+    once both insert it; the second waits on the first's key and, when it commits, takes ``ON CONFLICT`` 's update
+    path and raises the row it now finds. Measured (``test_two_transactions_making_the_same_new_scope_at_once_both_
+    commit``, 40 rounds of two transactions, each naming one existing scope and one new one): no error on PostgreSQL or
+    YugabyteDB, the row holding the greater stamp (the plain upsert: 14 deadlocks of 80 transactions on YugabyteDB).
+    Only a new scope's first stamps can meet that way; every later touch finds the row and locks it.
 
     :param quoted_table: the scope epochs table, quoted
     :ptype quoted_table: str
     :return: the statement
     :rtype: str
     """
+    read_lock = _scopes_locked_first(quoted_table, "$2")
     return (
         f"INSERT INTO {quoted_table} (scope, epoch, last_epoch, date_created, date_updated) "  # noqa: S608 - a quoted identifier
-        "SELECT unnest($2::text[]), 0, $1::bigint, now(), now() ON CONFLICT (scope) DO UPDATE SET "
+        f"SELECT unnest($2::text[]), 0, $1::bigint, now(), now() {read_lock} ON CONFLICT (scope) DO UPDATE SET "
         f"last_epoch = GREATEST(COALESCE({quoted_table}.last_epoch, 0), EXCLUDED.last_epoch)"
     )
 
@@ -462,8 +522,9 @@ def _lane_touch_sql(quoted_table: str) -> str:
     mark marked pending by the write (as ``ScopeEpochs.touch(..., lane=...)`` marks it) and its ``last_epoch`` raised to
     the load's stamp (as the transaction's touch raises a lane's marks), the mark made when it has none.
 
-    ``$1`` is the stamp, ``$2`` the marks (``text[]``), ``$3`` the write's version, unnested in the select list (no
-    ``FROM``, as :func:`touch_last_epoch_sql`). WHY the marks and not the scopes' own rows: a lane's commit moves exactly
+    ``$1`` is the stamp, ``$2`` the marks (``text[]``), ``$3`` the write's version, unnested in the select list. The
+    marks' rows are locked first, sorted, as :func:`touch_last_epoch_sql` locks the scopes' (the same deadlock: loads of
+    one lane run at once, each raising the same marks' ``last_epoch`` to its own stamp). WHY the marks and not the scopes' own rows: a lane's commit moves exactly
     the scopes its marks name (a scope with no row yet made then) and folds their ``last_epoch`` into the version row,
     so a load stamped on the scope's own row was never moved by its lane's commit, nor heard by the next ``begin``.
 
@@ -479,9 +540,10 @@ def _lane_touch_sql(quoted_table: str) -> str:
     :rtype: str
     """
     t = quoted_table
+    read_lock = _scopes_locked_first(t, "$2")
     return (
         f"INSERT INTO {t} (scope, epoch, pending, last_epoch, date_created, date_updated) "  # noqa: S608 - a quoted identifier
-        "SELECT unnest($2::text[]), 0, $3::bigint, $1::bigint, now(), now() ON CONFLICT (scope) DO UPDATE SET "
+        f"SELECT unnest($2::text[]), 0, $3::bigint, $1::bigint, now(), now() {read_lock} ON CONFLICT (scope) DO UPDATE SET "
         f"pending = GREATEST(COALESCE({t}.pending, 0), EXCLUDED.pending), "
         f"last_epoch = GREATEST(COALESCE({t}.last_epoch, 0), EXCLUDED.last_epoch), date_updated = now()"
     )

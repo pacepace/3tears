@@ -33,6 +33,13 @@ TABLE: Final = "scope_epochs"
 #: a locked keyed read's clause, as ``Lock.of`` writes it
 _LOCKED: Final = re.compile(r" FOR (UPDATE|SHARE) OF t( NOWAIT)?$")
 
+#: the lock a touch takes first on its scopes' rows, inside its one statement (``row_epoch.touch_last_epoch_sql``,
+#: the lane touch): DuckDB refuses a locking clause inside a statement, so the clause is cut before the statement
+#: runs. The lock itself is judged as PostgreSQL would: the statement is a write, and a write here takes an update
+#: lock on every ``*``-led key it names (below), which is every row that subquery locks. The real engines' locking
+#: is held by ``tests/integration/test_touch_last_epoch_concurrency_live.py``.
+_LOCKS_FIRST: Final = " FOR UPDATE) AS locked)"
+
 #: the columns of the table as :func:`~threetears.core.collections.scope_epochs.scope_epochs_schema` declares it.
 #: ``scope`` is in a linguistic collation (ICU ``en_us``), as PostgreSQL's default database collation (``en_US.utf8``)
 #: is: there ``'*lane:ap|state:TX' < '*lane:ap}'`` is false, so a range by bare bounds that holds in code-point order
@@ -114,6 +121,7 @@ class EpochsDb:
         elif not sql.lstrip().upper().startswith(("SELECT", "(SELECT", "WITH")):
             for key in _named_keys(params):
                 self._lock(conn_id, key, "update", nowait=False)
+            sql = sql.replace(_LOCKS_FIRST, ") AS locked)")
         try:
             found = cursor.execute(sql, list(params))
         except duckdb.TransactionException as exc:

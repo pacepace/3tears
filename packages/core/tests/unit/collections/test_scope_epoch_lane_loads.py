@@ -176,7 +176,10 @@ async def test_a_lane_s_load_sends_as_many_touch_statements_as_a_default_load(tm
     await _load(pool, _file(tmp_path, ["TX", "AZ", "GA"]), stamp, lane=LSF, write_version=version)
     [(_, sql, params)] = db.statements(since)
     assert params == (stamp, ["*lane:lsf|lsf:state:AZ", "*lane:lsf|lsf:state:GA", "*lane:lsf|lsf:state:TX"], version)
-    assert sql.startswith(f"INSERT INTO {_QUOTED} ") and "pending = GREATEST" in sql and " FROM " not in sql
+    assert sql.startswith(f"INSERT INTO {_QUOTED} ") and "pending = GREATEST" in sql
+    # the marks locked first, in key order, inside the one statement (two touches of the same marks otherwise
+    # deadlock on YugabyteDB: row_epoch.touch_last_epoch_sql says why)
+    assert "ORDER BY scope FOR UPDATE) AS locked) >= 0" in sql
 
 
 async def test_a_default_load_sends_exactly_today_s_touch(tmp_path: Path) -> None:
