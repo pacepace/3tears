@@ -561,7 +561,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`MeteredCallTally`** · *host contract* · dataclass · What a run (or one cell's slice of it) metered, kept per provider.
 - **`Regrade`** · model · What re-grading one stored result found, and whether it was written.
 - **`RunnerOptions`** · *host contract* · dataclass · The run's own knobs that don't fit on the run document — per-run values, never host wiring.
-- **`SeedCaseSet`** · *host contract* · model · One named case set a seed corpus mints: a judge template's authored cases, listed by name, in order.
+- **`SeedCaseSet`** · *host contract* · model · One named case set a seed corpus mints over one template's cases, listed by name, in order.
 - **`SeedCorpus`** · dataclass · A host's authored definitions for one scope, already constructed through their production models.
 - **`SeedJudgeCase`** · *host contract* · model · One authored judge case a seed corpus writes: `judge_case_author`'s arguments, its templates named by name.
 - **`SeedOutcome`** · dataclass · What one seeding pass did, per doc type.

@@ -2380,6 +2380,23 @@ scope holds no version of is minted over their stored ids through `mint_case_set
 and reported under `case_set` as `<name> v1`; a scope holding any version keeps it (the next version is
 `case_set_mint`'s), so a host's own minting script over `case_set_mint` can be dropped.
 
+**A set over a template's own cases seeds the same way.** A standing suite over a template's own cases (a monitoring
+suite a schedule launches by name and version) lists them under `template_cases` instead of `judge_cases`, by the
+template's corpus name and the cases' names (a case file's name without `.json`, or its own `name`):
+
+```json
+{"name": "persona-monitor", "template": "support-persona", "template_cases": ["calm-buyer", "hurried-buyer"]}
+```
+
+The list a set fills names its source, and a file listing only `judge_cases` reads as it always has. A set listing
+both, a name the template's corpus cases do not hold, or a name twice refuses the whole corpus when it is built,
+naming each. The seed resolves each name to the case's stored id on the template's current revision, a case it
+writes in the same pass or one already present, and mints `<name> v1` over them in order under the same slot rule:
+a scope holding any version keeps it, and a set listing a case the seed withholds under `needs_reset` is withheld
+with it. `definitions_drift` reads it as `case_set/<name>`, as it reads a set over judge cases, so an edited list
+reads stale, and a definitions reset mints its next version: alone when its cases are current, or over the
+template's new revision when the template resets.
+
 **The seed, and a reset, give a stored template the corpus's presentation names it lacks.** The template digest a
 reset reads leaves `goal_check_names` and `stratum_names` out, so a name your corpus later declares for a template the
 store already holds never makes it stale, and a reset never writes it a new revision for one. The seed fills it

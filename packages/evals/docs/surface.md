@@ -580,7 +580,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `kernel.SeedSection`: One section of a seeded prompt template.
 - `kernel.SeedTemplate`: A seeded prompt template: an ordered set of sections and its identity.
 - `run.DefinitionReset`: What a reset wrote, and how the corpus reads after it.
-- `run.SeedCaseSet`: One named case set a seed corpus mints: a judge template's authored cases, listed by name, in order.
+- `run.SeedCaseSet`: One named case set a seed corpus mints over one template's cases, listed by name, in order.
 - `run.SeedCorpus`: A host's authored definitions for one scope, already constructed through their production models.
 - `run.SeedOutcome`: What one seeding pass did, per doc type.
 - `run.SeedTemplateCase`: One of a template's own cases a seed corpus writes with it: a stimulus the host authored, under a name.
