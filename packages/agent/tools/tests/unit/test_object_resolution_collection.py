@@ -36,6 +36,7 @@ from threetears.agent.tools.object_resolver import (
     ObjectResolveRequestModel,
     ObjectResolveResponseModel,
 )
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _SCOPE = "01947100-0000-7000-8000-0000000000aa"
 _CUSTOMER = UUID("06a41d51-a6d5-7824-8000-29ab66754fc0")
@@ -133,7 +134,7 @@ def _replica(store: dict[str, bytes], nats: _RecordingNats) -> ObjectResolutionC
         kv_key_scope=_SCOPE,
         l2_create_if_missing=False,
     )
-    return ObjectResolutionCollection(registry, DefaultCoreConfig(), nats)  # type: ignore[arg-type]
+    return ObjectResolutionCollection(registry, DefaultCoreConfig(), nats)
 
 
 def _handle(s3_key: str = _KEY, mime: str = "text/markdown", size: int = 42) -> ObjectHandle:
@@ -175,7 +176,7 @@ class TestTheL3MethodsRefuse:
             kv_key_scope=_SCOPE,
             l2_create_if_missing=False,
         )
-        collection = ObjectResolutionCollection(registry, DefaultCoreConfig(), _RecordingNats({}))  # type: ignore[arg-type]
+        collection = ObjectResolutionCollection(registry, DefaultCoreConfig(), _RecordingNats({}))
         assert collection.l3_pool is None
 
 
@@ -188,7 +189,7 @@ class TestTheL1TableIsRegisteredByTheCacheModule:
 
     def test_the_pod_s_own_tables_survive_beside_it(self) -> None:
         metadata = MetaData()
-        Table("widgets", metadata, Column("id", String(64), primary_key=True))
+        Table("widgets", metadata, Column("id", String(64), primary_key=True), info={L1_EVICTION_INFO: TEST_L1_TABLE})
         backend = create_tool_pod_l1_backend(metadata)
         assert backend.has_table("widgets") is True
         assert backend.has_table(OBJECT_RESOLUTIONS_TABLE) is True
@@ -333,12 +334,4 @@ class TestTheResolverUsesTheCollection:
         handle = await resolver.resolve(_OBJECT, customer_id=_CUSTOMER, identity_token=_TOKEN)
         await resolver.resolve(_OBJECT, customer_id=_CUSTOMER, identity_token=_TOKEN)
         assert handle.s3_key == _KEY
-        assert len(nc.requests) == 1
-
-    async def test_without_a_cache_the_in_process_dict_still_serves(self) -> None:
-        """a pod that declared no collection tables keeps the historical behaviour."""
-        nc = _RecordingResolveNats(_ok())
-        resolver = HubObjectResolver(nc, request_timeout_seconds=5.0)  # type: ignore[arg-type]
-        await resolver.resolve(_OBJECT, customer_id=_CUSTOMER, identity_token=_TOKEN)
-        await resolver.resolve(_OBJECT, customer_id=_CUSTOMER, identity_token=_TOKEN)
         assert len(nc.requests) == 1

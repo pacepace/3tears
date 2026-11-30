@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -15,10 +17,19 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from threetears.core.shared_arrow import HandedTables, JobContext, MappedTables, MappedVersion
+from threetears.core.shared_arrow import HandedTables, JobContext, MappedTables, MappedVersion, Parts
 
 #: how long a job waits on the test's signal file before it gives up
 _WAIT_SECONDS = 60.0
+
+#: the process that holds a dead worker's hand-off lock until the test's go (:func:`die_heard_before_its_lock_goes`):
+#: its descriptors are inherited, so it holds the very lock the worker took; it gives up after the job's own wait
+_HOLDER = """
+import os, sys, time
+deadline = time.monotonic() + float(sys.argv[2])
+while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
+    time.sleep(0.01)
+"""
 
 #: memory a job keeps between jobs, so the worker's private memory grows
 _KEPT: list[bytearray] = []
@@ -136,6 +147,45 @@ def process_id(context: JobContext) -> int:
     return os.getpid()
 
 
+def process_name(context: JobContext) -> str:
+    """the worker's name as Linux says it (``/proc/self/comm``); empty elsewhere.
+
+    :return: the name
+    :rtype: str
+    """
+    comm = Path("/proc/self/comm")
+    return comm.read_text(encoding="utf-8").strip() if comm.exists() else ""
+
+
+def process_and_parent(context: JobContext) -> tuple[int, int]:
+    """the worker's process id and its parent's (the fork server's, for a pool's worker).
+
+    :return: the ids
+    :rtype: tuple[int, int]
+    """
+    return os.getpid(), os.getppid()
+
+
+def note_start(context: JobContext, started: str, name: str) -> None:
+    """append ``name`` to the file ``started`` as the job starts: the order jobs were given their workers.
+
+    :return: nothing
+    :rtype: None
+    """
+    with open(started, "a", encoding="utf-8") as noted:
+        noted.write(f"{name}\n")
+
+
+def note_start_then_wait(context: JobContext, started: str, name: str, signals: str) -> None:
+    """:func:`note_start`, then hold the worker until the test's go.
+
+    :return: nothing
+    :rtype: None
+    """
+    note_start(context, started, name)
+    _wait_for(Path(signals) / "go")
+
+
 def grow(context: JobContext, nbytes: int) -> int:
     """keep ``nbytes`` of private memory past the job, touched, and answer the worker's process id.
 
@@ -186,7 +236,8 @@ def filter_version(context: JobContext, table: str, column: str, below: int) -> 
     finally:
         connection.close()
     context.result.write({"kept": kept})
-    return kept.num_rows
+    rows: int = kept.num_rows
+    return rows
 
 
 def write_then_fail(context: JobContext) -> None:
@@ -273,7 +324,8 @@ def hold_handed_on_signal(handed: HandedTables, signals: str) -> int:
     with handed.mapped() as mapped:
         (where / "mapped").touch()
         _wait_for(where / "go")
-        return next(iter(mapped.tables.values())).num_rows
+        rows: int = next(iter(mapped.tables.values())).num_rows
+        return rows
 
 
 def handed_on_signal(context: JobContext, signals: str) -> int:
@@ -299,36 +351,38 @@ def die_holding_handed(context: JobContext) -> None:
     os._exit(19)
 
 
-def die_heard_before_its_lock_goes(context: JobContext, root: str) -> None:
-    """close every descriptor but the hand-off's own files, the pipe whose closing tells the pool its worker is gone
-    among them, then wait to be killed, the hand-off's lock still held: a worker whose death the pool hears before the
-    kernel lets its lock go. A dying process's descriptors close in no order the pool can rely on, so this is the
-    order the slowest exit can take, held open.
+def die_heard_before_its_lock_goes(context: JobContext, root: str, signals: str) -> None:
+    """die at once while a process of the job's own holds the hand-off's lock on, until the test's go: a worker whose
+    death the pool hears before the lock goes.
+
+    The pool hears a worker's death from the fork server once it has reaped the worker, after the kernel closed the
+    worker's descriptors, so a dying worker alone never shows the pool its lock still held; a process holding the
+    worker's own lock description (its files inherited) does, for as long as the test says.
 
     :param root: the store's directory
     :ptype root: str
+    :param signals: the test's signal directory: ``go`` lets the lock go
+    :ptype signals: str
     :return: never
     :rtype: None
     """
     assert context.tables is not None
     handoff = Path(root) / "handoffs" / context.tables.name
     files = {(found.st_dev, found.st_ino) for found in (entry.stat() for entry in os.scandir(handoff))}
-    listed = [int(name) for name in os.listdir("/dev/fd")]
     kept: list[int] = []
-    for descriptor in listed:
+    for name in os.listdir("/dev/fd"):
         try:
-            found = os.fstat(descriptor)
+            found = os.fstat(int(name))
         except OSError:
             # NOSILENT: the listing's own descriptor, closed once it was listed
             continue
         if (found.st_dev, found.st_ino) in files:
-            kept.append(descriptor)
-    start = 3
-    for descriptor in sorted(kept):
-        os.closerange(start, descriptor)
-        start = descriptor + 1
-    os.closerange(start, max(listed) + 1)
-    time.sleep(_WAIT_SECONDS)
+            kept.append(int(name))
+    assert kept, "the worker maps its hand-off"
+    # returns once the holder runs, its inherited descriptors open
+    subprocess.Popen(
+        [sys.executable, "-c", _HOLDER, str(Path(signals) / "go"), str(_WAIT_SECONDS)], pass_fds=kept, close_fds=True
+    )
     os._exit(19)
 
 
@@ -340,3 +394,84 @@ def handed_rows(context: JobContext) -> int:
     """
     assert context.tables is not None
     return sum(table.num_rows for table in context.tables.tables.values())
+
+
+def part_rows(value: int, rows: int) -> pa.Table:
+    """one part's rows: ``a`` is ``value`` in every row, a short text beside it.
+
+    :return: the rows
+    :rtype: pa.Table
+    """
+    return pa.table({"a": pa.array([value] * rows, pa.int64()), "s": pa.array([f"r{value}"] * rows)})
+
+
+def write_parts(context: JobContext, table: str, parts: int, rows: int) -> int:
+    """write a result of ``parts`` parts of ``table``, ``rows`` rows each, in one step.
+
+    :return: the parts written
+    :rtype: int
+    """
+    assert context.result is not None
+    schema = part_rows(0, 1).schema
+    with context.result.writing() as write:
+        write(
+            {table: Parts(schema=schema, parts={f"p{value + 1}": part_rows(value + 1, rows) for value in range(parts)})}
+        )
+    return parts
+
+
+def hammer_version(root: str, version: str, table: str, column: str, signals: str) -> dict[str, Any]:
+    """map ``version`` with no lease, again and again until ``signals``/``stop`` exists, and judge each try: a whole
+    read (every row's ``column`` summed as the version holds it), a clean miss (``LookupError``), or anything else (a
+    torn read). It touches ``signals``/``started`` after its first try and ``signals``/``missed`` at its first miss.
+
+    Run in a process of its own while the serving process evicts the version: what an eviction must never give a
+    reader that races it is a part of the version, or an error that is not a miss.
+
+    :return: ``whole`` and ``missed`` counts, the ``sums`` seen, and ``torn``: each other error's text
+    :rtype: dict[str, Any]
+    """
+    whole = 0
+    missed = 0
+    sums: set[int] = set()
+    torn: list[str] = []
+    here = Path(signals)
+    while not (here / "stop").exists():
+        try:
+            with MappedVersion(root, version) as mapped:
+                sums.add(int(pc.sum(mapped.tables[table].column(column)).as_py()))
+                whole += 1
+        except LookupError:
+            missed += 1
+            (here / "missed").touch()
+        except Exception as exc:  # noqa: BLE001 -- the test's verdict: any error but a miss is a torn read
+            torn.append(f"{type(exc).__name__}: {exc}")
+        (here / "started").touch()
+    return {"whole": whole, "missed": missed, "sums": sorted(sums), "torn": torn[:5]}
+
+
+def mapped_identities(context: JobContext) -> dict[str, Any]:
+    """this worker's process id, and each file of its mapped version by its identity (its manifest line) with the id of
+    the table it is mapped as: the same id across two jobs is the same table object, taken over as it was, never
+    mapped again.
+
+    :return: ``pid`` and ``tables``: identity -> table id
+    :rtype: dict[str, Any]
+    """
+    return {
+        "pid": os.getpid(),
+        "tables": {str(identity): id(table) for identity, table in _version(context).by_inode.items()},
+    }
+
+
+def identities_on_signal(context: JobContext, signals: str) -> dict[str, Any]:
+    """:func:`mapped_identities`, after saying it has mapped its version (``signals``/``started``) and waiting for the
+    test's go (``signals``/``go``): a worker busy on a version while the next is published.
+
+    :return: as :func:`mapped_identities`
+    :rtype: dict[str, Any]
+    """
+    where = Path(signals)
+    (where / "started").touch()
+    _wait_for(where / "go")
+    return mapped_identities(context)

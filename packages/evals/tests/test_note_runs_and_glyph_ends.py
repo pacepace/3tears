@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,7 +23,7 @@ from threetears.evals.analysis.report.forms import PageForms
 from packages.evals.tests.report_kit_support import chromium_unavailable, rendered, report_page
 
 #: Outcome bars whose notes each wrap at a phone's width, each a share passed and its count of its arm's trials.
-_NOTED_BARS = {
+_NOTED_BARS: dict[str, Any] = {
     "rows": [
         {"label": "control", "value": 21.0, "note": "21% passed · 96 of 456"},
         {"label": "candidate-a", "value": 23.0, "note": "23% passed · 87 of 380"},
@@ -38,7 +39,7 @@ _SPAN = re.compile(r"<tspan[^>]*>([^<]*)</tspan>")
 
 def _note_lines(drawn: list[list[str]]) -> list[list[str]]:
     """The drawn texts that are a note, by their lines."""
-    notes = {row["note"] for row in _NOTED_BARS["rows"]}  # type: ignore[index]
+    notes = {row["note"] for row in _NOTED_BARS["rows"]}
     return [lines for lines in drawn if " ".join(lines) in notes]
 
 
@@ -61,6 +62,23 @@ def test_a_static_outcome_note_breaks_at_its_dot_never_inside_its_count() -> Non
     assert all(_broken_at_the_dot_or_whole(lines) for lines in notes), notes
     assert ["21% passed ·", "96 of 456"] in notes, notes
     assert ["21% passed · 96 of 456"] in notes, notes
+
+
+#: A bar whose note runs to three parts, too long for two lines at a phone's width: its first part holds the figure
+#: with its unit, so the note may break after it.
+_THREE_RUNS = "21% passed of all trials · 96 of 456 · 12 lost"
+
+
+def test_a_note_of_three_runs_breaks_where_its_longer_line_is_shortest() -> None:
+    """A note of three runs or more set two runs on its first line wherever it broke, since the split kept a note's
+    first two words together, which a run's first part already does (#1136): at a phone's width it now breaks after
+    its first run, where the longer of its two lines is shortest."""
+    data = {"rows": [{"label": "control", "value": 21.0, "note": _THREE_RUNS}], "domain": [0, 100], "fmt": "pct"}
+    block = ChartBlock.model_validate({"section": "memo", "title": "Outcomes", "chart": "bars", "data": data})
+    drawing = chart_drawing(block)
+    assert drawing is not None
+    notes = [lines for lines in (_SPAN.findall(spans) for spans in _LINES.findall(drawing)) if len(lines) > 1]
+    assert ["21% passed of all trials ·", "96 of 456 · 12 lost"] in notes, notes
 
 
 #: Each bar chart text set in lines, its lines in order.

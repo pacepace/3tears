@@ -68,11 +68,13 @@ async def _read_back(
     memory_id: uuid.UUID,
 ) -> MemoryEntity:
     """
-    read one memory back through the collection's raw-SELECT scope read.
+    read one memory back through the collection's raw-SELECT owner read.
 
     ``find_by_scope`` is the production path that selects the explicit column
     list over the codec-less pool, so a column the migration chain added but the
     read path forgot (or cannot decode) shows up here as a missing or wrong field.
+    It reads one user's memories (0.95.0); a memory of the agent or customer grain
+    (no user) is read back by its key through ``get``.
 
     :param conn: live asyncpg connection, search_path set to the agent schema
     :ptype conn: asyncpg.Connection
@@ -92,7 +94,16 @@ async def _read_back(
         config=DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables=""),
         authorizer=authorizer,
     )
-    matches = [entity for entity in await collection.find_by_scope(agent_id) if entity.memory_id == memory_id]
+    owner = await conn.fetchrow(
+        "SELECT customer_id, user_id FROM memories WHERE agent_id = $1 AND memory_id = $2", agent_id, memory_id
+    )
+    assert owner is not None, f"memory {memory_id} was never written"
+    if owner["user_id"] is None:
+        entity = await collection.get((agent_id, memory_id))
+        assert entity is not None, f"memory {memory_id} not read back by its key"
+        return entity
+    found = await collection.find_by_scope(agent_id, owner["customer_id"], owner["user_id"])
+    matches = [entity for entity in found if entity.memory_id == memory_id]
     assert len(matches) == 1, f"memory {memory_id} not read back through find_by_scope"
     return matches[0]
 
@@ -232,7 +243,7 @@ class TestFullChainApplies:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            count = await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            count = await runner.apply_for_agent_schema(store)
             assert count > 0
 
             # memories table reconciled — transcript-chunks-task-A
@@ -346,7 +357,7 @@ class TestFullChainApplies:
             )
 
             # re-apply is a no-op
-            count2 = await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            count2 = await runner.apply_for_agent_schema(store)
             assert count2 == 0
         finally:
             await conn.close()
@@ -375,7 +386,7 @@ class TestUnifiedMemoryParentFks:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             # confdeltype: 'a' = NO ACTION, 'r' = RESTRICT, 'c' = CASCADE,
             # 'n' = SET NULL, 'd' = SET DEFAULT.
@@ -405,7 +416,7 @@ class TestUnifiedMemoryParentFks:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             row = await conn.fetchrow(
                 """
@@ -437,7 +448,7 @@ class TestUnifiedMemoryParentFks:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import uuid
             from datetime import UTC, datetime
@@ -515,7 +526,7 @@ class TestUnifiedMemoryParentFks:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import uuid
             from datetime import UTC, datetime
@@ -614,7 +625,7 @@ class TestUnifiedMemoryParentFks:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import uuid
             from datetime import UTC, datetime
@@ -670,7 +681,7 @@ class TestScopeRelaxationAndSalience:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import uuid
             from datetime import UTC, datetime
@@ -720,7 +731,7 @@ class TestScopeRelaxationAndSalience:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import uuid
             from datetime import UTC, datetime
@@ -777,12 +788,12 @@ class TestSearchVectorGinIndexesDropped:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store, target=26)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store, target=26)
             for index_name in _DROPPED_SEARCH_VECTOR_GIN_INDEXES:
                 assert await _index_exists(conn, schema, index_name), f"{index_name} missing at v026"
             assert await _index_exists(conn, schema, "idx_memories_tags")
 
-            applied = await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            applied = await runner.apply_for_agent_schema(store)
             assert applied >= 1
 
             for index_name in _DROPPED_SEARCH_VECTOR_GIN_INDEXES:
@@ -803,7 +814,7 @@ class TestSearchVectorGinIndexesDropped:
 
             # replay is a no-op: nothing pending, and the DROP ... IF EXISTS
             # body itself tolerates indexes that are already gone.
-            assert await runner.apply_for_agent_schema(store) == 0  # type: ignore[arg-type]
+            assert await runner.apply_for_agent_schema(store) == 0
             await drop_search_vector_gin_indexes(store)  # type: ignore[arg-type]
             assert await _index_exists(conn, schema, "idx_memories_tags")
         finally:
@@ -830,7 +841,7 @@ class TestMemoryTags:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import json
             import uuid
@@ -919,7 +930,7 @@ class TestFtsTriggerPopulatesVector:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             import uuid
             from datetime import UTC, datetime

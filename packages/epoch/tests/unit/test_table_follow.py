@@ -7,6 +7,7 @@ followed with no watch has nothing to judge its mark, so a missed broadcast woul
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -26,7 +27,7 @@ async def _listening_registry() -> CollectionRegistry:
     bus = FakeNatsClient()
     registry = CollectionRegistry()
     registry.configure(l2_client=bus, kv_key_scope="pod")
-    await registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(bus)
     return registry
 
 
@@ -107,9 +108,14 @@ async def test_a_watch_that_keeps_failing_backs_off_to_a_cap_and_reports_unhealt
         await follower.stop()
     gaps = [later - earlier for earlier, later in zip(watches.started, watches.started[1:], strict=False)]
     # 10ms, 20ms, 40ms, then held at the 40ms cap. Each gap is held to its own floor rather than to a ratio of two
-    # measured gaps: the first failure's logging (a cold traceback) can outlast a 10ms backoff, and a sleep never ends
-    # early, so a floor is exact where a ratio is noise.
-    assert gaps[0] >= 0.010 and gaps[1] >= 0.020 and all(gap >= 0.040 for gap in gaps[2:]), gaps
+    # measured gaps: the first failure's logging (a cold traceback) can outlast a 10ms backoff, and a floor is exact
+    # where a ratio is noise. A sleep ends early by at most one tick of the loop's clock: the loop runs a timer once it
+    # is due within that resolution, which is 1 ms on some hosts (a 40 ms sleep measured 39.9 ms there, #1008).
+    early = time.get_clock_info("monotonic").resolution
+    assert gaps[0] >= 0.010 - early and gaps[1] >= 0.020 - early and all(gap >= 0.040 - early for gap in gaps[2:]), (
+        gaps,
+        early,
+    )
     assert all(gap < 0.04 * 3 for gap in gaps)
     health = follower.health["groups"]
     assert health.consecutive_failures >= 5
@@ -127,7 +133,7 @@ class _Silent:
 
 
 async def test_a_watch_on_a_key_never_written_is_watching_but_not_yet_healthy() -> None:
-    follower = TableFollower(await _listening_registry(), _Silent(), _TABLES)  # type: ignore[arg-type]
+    follower = TableFollower(await _listening_registry(), _Silent(), _TABLES)
     assert not follower.watching
     follower.start()
     try:
@@ -184,7 +190,7 @@ async def test_a_watch_whose_connection_closed_stops_instead_of_retrying() -> No
     reader = _ClosedConnection()
     follower = TableFollower(
         await _listening_registry(),
-        reader,  # type: ignore[arg-type]
+        reader,
         ("groups",),
         restart_delay=timedelta(milliseconds=1),
     )
@@ -279,8 +285,8 @@ async def test_the_registry_trusts_a_followed_table_only_while_its_watch_runs(
 async def test_a_second_follower_of_a_table_neither_hides_nor_withdraws_the_first() -> None:
     watches = _Silent()
     registry = await _listening_registry()
-    first = follow_tables(registry, watches, ("concepts",))  # type: ignore[arg-type]
-    second = follow_tables(registry, watches, ("concepts",))  # type: ignore[arg-type]
+    first = follow_tables(registry, watches, ("concepts",))
+    second = follow_tables(registry, watches, ("concepts",))
     try:
         assert registry.tables_trusted(("concepts",))
         await second.stop()

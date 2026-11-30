@@ -28,6 +28,7 @@ from threetears.conversations.entity import Conversation
 from threetears.conversations.folder_collection import FolderCollection
 from threetears.core.testing import entity_collection_stub
 from threetears.conversations.folder_entity import Folder
+from threetears.core.collections.base import ScanReadTicket
 from threetears.core.collections.flush import FlushStrategy
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
@@ -58,6 +59,8 @@ class _BackendlessFolderCollection(FolderCollection):
         self,
         data: dict[str, Any],
         primary_key: str | tuple[str, ...] | None = None,
+        *,
+        read_since: ScanReadTicket | None = None,
     ) -> bool:
         """no-op L1 write so entity construction falls back to _changes.
 
@@ -65,6 +68,8 @@ class _BackendlessFolderCollection(FolderCollection):
         :ptype data: dict[str, Any]
         :param primary_key: pk override (ignored)
         :ptype primary_key: str | tuple[str, ...] | None
+        :param read_since: the scan the row was read in (ignored)
+        :ptype read_since: ScanReadTicket | None
         :return: always ``False`` (no L1 backend)
         :rtype: bool
         """
@@ -150,11 +155,13 @@ class _CoherentConversationsCollection(ConversationsCollection):
         self._l2_writes.append(data)
         return True
 
-    async def _publish_invalidation(self, entity_id: Any) -> None:
+    async def _publish_invalidation(self, entity_id: Any, **_: object) -> None:
         """no-op cross-pod invalidation publish (no NATS in the harness).
 
         :param entity_id: composite pk (ignored)
         :ptype entity_id: Any
+        :param _: the base's keyword options (ignored)
+        :ptype _: object
         :return: nothing
         :rtype: None
         """
@@ -481,9 +488,9 @@ class TestFolderFindByUser:
 
         pg.fetch.assert_called_once()
         sql, *params = pg.fetch.call_args.args
-        assert "agent_id = $1" in sql
-        assert "user_id = $2" in sql
-        assert "ORDER BY name ASC" in sql
+        assert 't."agent_id" = $1' in sql
+        assert 't."user_id" = $2' in sql
+        assert 'ORDER BY t."name" ASC' in sql
         assert params[0] == agent_id
         assert params[1] == user_id
 
@@ -588,7 +595,12 @@ class TestConversationFolderId:
             l3[str(row["conversation_id"])] = dict(row)
 
         pg = _make_conversation_pg_mock(l3)
-        pg.fetch = AsyncMock(return_value=rows)
+
+        async def fetch(sql: str, *_params: Any) -> list[dict[str, Any]]:
+            # a pool answers its database's version (the ordered read's YugabyteDB probe) as PostgreSQL's
+            return [{"v": "PostgreSQL 16.4"}] if sql.startswith("SELECT version()") else rows
+
+        pg.fetch = AsyncMock(side_effect=fetch)
 
         # record the rows pushed to L2 so the test can prove the
         # cache-coherent write path ran (not just a raw L3 UPDATE).
@@ -615,10 +627,11 @@ class TestConversationFolderId:
             assert data["folder_id"] is None
 
     async def test_count_by_folder_pins_partition_and_folder(self) -> None:
-        """count_by_folder issues a COUNT(*) pinned to the partition
-        column (agent_id $1) + folder_id ($2) and returns the count."""
+        """count_by_folder issues one count(*) (the keyed aggregate's) pinned
+        to the partition column (agent_id $1) + folder_id ($2) and returns the
+        count."""
         pg = AsyncMock()
-        pg.fetchval = AsyncMock(return_value=3)
+        pg.fetch = AsyncMock(return_value=[{"n": 3}])
         collection = ConversationsCollection.__new__(ConversationsCollection)
         collection.l3_pool = pg
 
@@ -627,18 +640,19 @@ class TestConversationFolderId:
         count = await collection.count_by_folder(agent_id, folder_id)
 
         assert count == 3
-        pg.fetchval.assert_called_once()
-        sql, *params = pg.fetchval.call_args.args
-        assert "SELECT COUNT(*) FROM conversations" in sql
-        assert "agent_id = $1" in sql
-        assert "folder_id = $2" in sql
+        pg.fetch.assert_called_once()
+        sql, *params = pg.fetch.call_args.args
+        assert "count(*)" in sql.lower() and 'FROM "conversations"' in sql, sql
+        assert '"agent_id" = $1' in sql, sql
+        assert '"folder_id" = $2' in sql, sql
         assert params[0] == agent_id
         assert params[1] == folder_id
 
     async def test_count_by_folder_returns_zero_when_none(self) -> None:
-        """a NULL/None COUNT result coerces to 0 (defensive)."""
+        """no count answered coerces to 0 (defensive): a store answering no
+        row reads as no conversation (count(*) itself is never NULL)."""
         pg = AsyncMock()
-        pg.fetchval = AsyncMock(return_value=None)
+        pg.fetch = AsyncMock(return_value=[])
         collection = ConversationsCollection.__new__(ConversationsCollection)
         collection.l3_pool = pg
 
@@ -658,10 +672,12 @@ class TestConversationFolderId:
         result = await collection.find_by_folder(agent_id, folder_id)
 
         assert result == []
-        pg.fetch.assert_called_once()
-        sql, *params = pg.fetch.call_args.args
-        assert "agent_id = $1" in sql
-        assert "folder_id = $2" in sql
-        assert "ORDER BY date_created DESC" in sql
+        # an ordered read asks the pool's database once (a YugabyteDB probe, keyed.yugabyte_index_hint): the read is
+        # the one statement besides it
+        (read,) = [call for call in pg.fetch.call_args_list if not call.args[0].startswith("SELECT version()")]
+        sql, *params = read.args
+        assert 't."agent_id" = $1' in sql
+        assert 't."folder_id" = $2' in sql
+        assert 'ORDER BY t."date_created" DESC' in sql
         assert params[0] == agent_id
         assert params[1] == folder_id

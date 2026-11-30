@@ -3,7 +3,8 @@
 ``World(tools=[...])(agent)`` hands the agent the case and its tools. With no recording every call is live. With
 ``recording=``, a file that is not there is recorded — every call live, its first answer kept — and a file that is
 there is replayed, the tool never called; ``RECORD=1`` records it again. An ask the recording does not hold, or holds
-fewer times, excludes the cell as the rig's failure — even when the agent catches the miss itself. Graders read the
+fewer times, is a replay miss — even when the agent catches the miss itself: its cell is recorded as the rig's failure,
+never scored, and the run fails, since the next cell reads the same recording (owner ruling, #1162). Graders read the
 agent's answer, and the calls it made, on the :class:`~threetears.evals.quick.world.WorldOutcome`. Every arm of a
 comparison is served the same recording.
 """
@@ -19,6 +20,7 @@ import pytest
 
 from threetears.evals import Eval, World
 from threetears.evals.quick.tools import ToolRecordingMiss
+from packages.evals.tests.unchecked import unchecked
 
 CASES = [{"n": 1}, {"n": 2}, {"n": 3}]
 
@@ -44,7 +46,7 @@ class Dice:
 
 async def adds_a_roll(case: Mapping[str, Any], tools: Mapping[str, Any]) -> int:
     """Add a d20 roll to the case's number."""
-    return int(case["n"]) + await tools["roll"](sides=20)
+    return int(case["n"]) + int(await tools["roll"](sides=20))
 
 
 def total(case: Mapping[str, Any], out: Any) -> float:
@@ -60,7 +62,7 @@ async def test_an_agent_is_handed_its_tools_live_with_no_recording_sync_and_asyn
     async def both(case: Mapping[str, Any], tools: Mapping[str, Any]) -> int:
         """Look up, then roll."""
         found = await tools["lookup"](key=str(case["n"]))
-        return int(found["key"]) * 10 + await tools["roll"](sides=6)
+        return int(found["key"]) * 10 + int(await tools["roll"](sides=6))
 
     dice = Dice()
     world = World(tools=[dice.roll, lookup])
@@ -111,24 +113,31 @@ async def test_record_set_to_one_records_the_file_again_live(tmp_path: Path, mon
     assert dice.calls == 6 and replay.summary.measures[0].mean == again.summary.measures[0].mean
 
 
-async def test_an_ask_the_recording_does_not_hold_excludes_the_cell_as_the_rigs_failure_and_stays_offline(
+async def test_an_ask_the_recording_does_not_hold_on_one_case_fails_the_run_naming_the_call_and_stays_offline(
     tmp_path: Path,
 ) -> None:
+    """The recording serves two of the three cases, and the third asks what it does not hold. That cell once was
+    excluded and the run completed on the two others, so a replay read on fewer cells in silence. A replay miss means
+    the recording cannot serve the run, so the run now fails: the cell is recorded as the rig's failure, naming the call, and
+    never scored."""
     dice = Dice()
     world = World(tools=[dice.roll], recording=tmp_path / "rolls.jsonl")
     await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
 
     async def rolls_bigger_on_two(case: Mapping[str, Any], tools: Mapping[str, Any]) -> int:
         """Roll a d100 on two."""
-        return int(case["n"]) + await tools["roll"](sides=100 if case["n"] == 2 else 20)
+        return int(case["n"]) + int(await tools["roll"](sides=100 if case["n"] == 2 else 20))
 
     replay = (await Eval(CASES, world(rolls_bigger_on_two), [total], k=1).run(store=":memory:")).summary
     assert dice.calls == 3
-    assert (replay.status, replay.n_scored, replay.n_candidate_failed, replay.n_excluded) == ("completed", 2, 0, 1)
-    assert len(replay.errors) == 1 and "ToolRecordingMiss" in replay.errors[0]
+    assert (replay.status, replay.n_scored, replay.n_candidate_failed, replay.n_excluded) == ("failed", 2, 0, 1)
+    # The cell's record and the run's failure, each naming the call that missed.
+    cell, failed = replay.errors
+    assert cell.startswith("case 1: apparatus: ToolRecordingMiss: ")
+    assert 'roll({"sides": 100}) asked 1 time(s)' in cell and 'roll({"sides": 100}) asked 1 time(s)' in failed
 
 
-async def test_a_miss_the_agent_swallows_still_excludes_the_cell(tmp_path: Path) -> None:
+async def test_a_miss_the_agent_swallows_still_fails_the_run_never_scoring_the_cell(tmp_path: Path) -> None:
     dice = Dice()
     world = World(tools=[dice.roll], recording=tmp_path / "rolls.jsonl")
     await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
@@ -136,12 +145,12 @@ async def test_a_miss_the_agent_swallows_still_excludes_the_cell(tmp_path: Path)
     async def shrugs_off_failures(case: Mapping[str, Any], tools: Mapping[str, Any]) -> int:
         """Roll a d12, and answer 0 on any failure."""
         try:
-            return int(case["n"]) + await tools["roll"](sides=12)  # never recorded
+            return int(case["n"]) + int(await tools["roll"](sides=12))  # never recorded
         except Exception:  # noqa: BLE001 — the point: an agent that absorbs every tool failure
             return 0
 
     replay = (await Eval(CASES, world(shrugs_off_failures), [total], k=1).run(store=":memory:")).summary
-    # Every cell missed, so the rig measured nothing: the run fails, and no cell is scored as the agent's 0.
+    # Every cell missed: the run fails, and no cell is scored as the agent's 0.
     assert dice.calls == 3
     assert (replay.status, replay.n_scored, replay.n_candidate_failed, replay.n_excluded) == ("failed", 0, 0, 3)
 
@@ -158,7 +167,7 @@ async def test_asking_more_often_than_the_recording_did_is_a_miss_not_a_neighbou
 
     replay = (await Eval(CASES, world(rolls_twice_on_three), [total], k=1).run(store=":memory:")).summary
     assert dice.calls == 3
-    assert (replay.n_scored, replay.n_excluded) == (2, 1)
+    assert (replay.status, replay.n_scored, replay.n_excluded) == ("failed", 2, 1)
     assert "ToolRecordingMiss" in replay.errors[0] and "asked 2 time(s)" in replay.errors[0]
 
 
@@ -200,9 +209,14 @@ async def test_a_tool_that_raises_is_the_agents_to_handle() -> None:
     assert "TimeoutError: the service timed out" in summary.errors[0]
 
 
-def _untyped(sides):
+def _untyped(sides: int) -> int:
     """A tool whose parameter has no type."""
     return sides
+
+
+# What is under test is a def written with no type on its parameter: the annotation is dropped from the function itself,
+# so the refusal reads exactly what such a def holds.
+del _untyped.__annotations__["sides"]
 
 
 @pytest.mark.parametrize(
@@ -227,7 +241,7 @@ async def test_a_synchronous_agent_handed_a_worlds_tools_is_refused_before_anyth
         return 1
 
     with pytest.raises(ValueError, match="must be one: its tools are async functions"):
-        await Eval(CASES, World(tools=[Dice().roll])(sync_agent), [total], k=1).run(store=":memory:")
+        await Eval(CASES, unchecked(World(tools=[Dice().roll]))(sync_agent), [total], k=1).run(store=":memory:")
 
 
 async def test_every_arm_of_a_comparison_is_served_one_recording(tmp_path: Path) -> None:
@@ -239,7 +253,7 @@ async def test_every_arm_of_a_comparison_is_served_one_recording(tmp_path: Path)
     def arm(name: str, offset: int) -> Any:
         async def agent(case: Mapping[str, Any], tools: Mapping[str, Any]) -> int:
             """Roll a d20 and add an offset."""
-            roll = await tools["roll"](sides=20)
+            roll = int(await tools["roll"](sides=20))
             rolled.setdefault(name, []).append(roll)
             return int(case["n"]) + roll + offset
 
@@ -251,4 +265,5 @@ async def test_every_arm_of_a_comparison_is_served_one_recording(tmp_path: Path)
     assert dice.calls == 3
     assert sorted(rolled["base"]) == sorted(rolled["plus"])
     means = {name: summary.measures[0].mean for name, summary in result.arms.items()}
-    assert means["plus"] == pytest.approx(means["base"] + 1)
+    base = means["base"]
+    assert base is not None and means["plus"] == pytest.approx(base + 1)

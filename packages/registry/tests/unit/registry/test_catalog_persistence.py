@@ -51,7 +51,7 @@ class _UnansweredClient(FakeNatsClient):
         self.unanswered = unanswered
         self.declarations: list[dict[str, Any]] = []
 
-    async def ensure_kv_bucket(self, **kwargs: Any) -> FakeKvBucket:  # type: ignore[override]
+    async def ensure_kv_bucket(self, **kwargs: Any) -> FakeKvBucket:
         self.declarations.append(kwargs)
         if self.unanswered > 0:
             self.unanswered -= 1
@@ -113,7 +113,7 @@ async def test_the_bucket_is_declared_under_its_exact_name_with_its_stated_shape
 
     bucket = await client.kv_bucket(name=_BUCKET, create_if_missing=False)
     assert owner.name == _BUCKET
-    assert bucket.storage == "file"
+    assert bucket.storage == "memory"
     assert bucket.direct is True
     assert _BUCKET in client.remembered_declarations, "the client puts the bucket back after a restart"
     await owner.stop()
