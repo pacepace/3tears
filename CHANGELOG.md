@@ -6,6 +6,34 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a follower's stages backend keeps left-out keys by key and moves a stage by name; ``copy_stage`` goes (2026-11-29)
+
+**Changed:** the follower's stage interface (``threetears.core.collections.copy_follower.FollowerStages``, which
+``FollowerBackend`` extends) no longer has ``copy_stage(source, into)``. Every backend implements
+``copy_stage_keys(source, into, table, key, keys, others) -> int`` (make ``into`` hold ``source``'s rows of ``keys``
+alone, ``others`` being ``source``'s other keys; ``into`` dropped when ``source`` is not held; answers the keys given)
+and ``move_stage(source, into)`` (``source`` becomes ``into`` by name, no row read; ``into`` dropped when ``source`` is
+not held). ``DuckDBBackend`` copies only the kept keys and moves by ``ALTER TABLE ... RENAME``;
+``copy_stages.SharedCopyStages`` copies the stage's page references plus a leave page of ``others`` and moves by
+renaming its entry; ``testing.published_copy.PublishedCopy`` forwards both. Why: ``copy_stage`` copied a stage whole
+(in DuckDB ``CREATE TABLE AS SELECT *``, a whole read the ``no_whole_reads`` gate named). Consumers: a product with its
+own stages backend replaces ``copy_stage`` with these two methods; callers of the shipped backends change nothing.
+
+### core: ``epoch_change.EpochChangesReader`` is private; read many epochs through ``read_changes`` (2026-11-29)
+
+**Changed:** ``threetears.core.collections.epoch_change.EpochChangesReader`` is now ``_EpochChangesReader`` and out of
+``__all__``: nothing outside ``read_changes`` used it. Consumers: call ``read_changes(reader, table_name, tokens)``,
+which reads the epochs together when the reader has ``changes_of`` (as ``threetears.epoch.EpochGenerationReader``
+does) and one at a time otherwise; a reader of one's own needs no change, its ``changes_of`` is still found.
+
+### core: a copy packs small scopes only when given a size; ``copy_parts.PACK_BELOW_BYTES`` goes (2026-11-29)
+
+**Removed:** ``threetears.core.collections.copy_parts.PACK_BELOW_BYTES``. ``SharedCopyBackend``'s ``pack_below``
+defaults to 0 (packs none, so a change rewrites only its own scopes' rows) and nothing in production passes it; the
+measured size to give, 1 MiB (``1 << 20``), and why, are now in ``pack_below``'s documentation. Tests that pack pass
+``threetears.core.testing.published_copy.TEST_PACK_BELOW_BYTES`` (1 MiB). Consumers: an import of
+``PACK_BELOW_BYTES`` goes; a copy that wants packs passes ``pack_below=1 << 20`` itself.
+
 ### core: a per-run table's tiers a scope are bounded, whatever its merge policy (2026-11-29)
 
 **Changed:** ``threetears.core.collections.shared_copy``'s per-run tables (``PartRule.run_column``) hold at most
@@ -31,6 +59,28 @@ may be renamed by a change (a part dropped and one written in the same publish);
 wake the piece server on whichever thread the store was freed on: a collection on a serving process's event loop ran
 the connect and handshake there and held the loop 0.268 s. The wake now runs on a thread of its own
 (``_wake_server``); on the server's own thread the listener is still closed instead. Nothing to change for callers.
+
+### core: a per-run table is cut in tiers from ``copy_parts.TIER_FLOOR_BYTES``, a part a scope under it (2026-11-28)
+
+**Added:** ``threetears.core.collections.copy_parts.TIER_FLOOR_BYTES`` (16 MiB, Arrow ``nbytes``). A per-run table
+(``PartRule.run_column``) holding at least that is cut by scope and run, in tiers; under it, a part a scope with all
+its runs, and once tiered it stays tiered down to half the floor. ``part_rules`` takes ``sizes``, ``held`` and
+``floor`` (default ``TIER_FLOOR_BYTES``), and ``SharedCopyBackend`` takes ``declared`` again: it sizes its tables after
+each publish, a change that takes a table over the floor is cut in tiers itself, and a table tiered after a reload
+landed it is re-cut by a merge of its own. Why: cut in tiers at every size, reports' change-cost night held ~9,600 files
+a version and its replica started 4-5x slower (357-443 s against ~79 s). Consumers: a product declaring its per-run
+tables passes the floor from this name (reports' ``followed_tables.part_declaration`` does).
+
+### core: a scoped copied table is cut a part per scope at every size; ``copy_parts.SPLIT_FLOOR_BYTES`` goes (2026-11-28)
+
+**Removed:** ``threetears.core.collections.copy_parts.SPLIT_FLOOR_BYTES``. ``part_rules`` cuts every scoped table by its
+scope from its first row: no size floor, no re-cut as it grows. A split table's
+locator is published a part a scope, so a change rewrites its own scopes' locator alone. Small scopes are packed only
+by a copy that passes ``pack_below`` (the default became 0 here), and the version file bound makes a merge due only
+for such a copy. Why: a scoped table under the 16 MiB floor was held whole, so one state's change rewrote every
+state's rows of it on election night's hot path (reports' change-cost test: 17k rows for a one-state AP upload).
+Consumers: an import of ``SPLIT_FLOOR_BYTES`` goes; the earlier entry "a copied table's parts follow its declared
+scope, above a measured size floor" no longer holds for the floor. A version holds more, smaller parts.
 
 ### core: every path that asks L3 or binds values where a faster form could have served is a slow path (2026-11-28)
 
