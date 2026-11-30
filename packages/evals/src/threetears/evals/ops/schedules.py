@@ -326,6 +326,7 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
     if repeated := sorted({measure for measure in named if named.count(measure) > 1}):
         raise ValidationFailedError(
             f"schedule {declaration.name!r} watches each measure once, and {repeated} repeat",
+            remedy="name each measure once in watch.measures; its own figures go in watch.thresholds",
             details={"measures": repeated},
         )
     if named:

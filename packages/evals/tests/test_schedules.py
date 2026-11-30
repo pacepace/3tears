@@ -707,7 +707,9 @@ _WATCH_SCOPE = "uni-1"
 _WATCH_CASES = [f"c{i}" for i in range(12)]
 
 
-def _results(run: EvalRun, *, cost: float, transcript: int, ms: float = 1000.0) -> list[EvalResult]:
+def _results(
+    run: EvalRun, *, cost: float, transcript: int, ms: float = 1000.0, ms_per_case: float = 3.0
+) -> list[EvalResult]:
     return [
         make_eval_result(
             id=f"{run.id}-{case}",
@@ -715,7 +717,7 @@ def _results(run: EvalRun, *, cost: float, transcript: int, ms: float = 1000.0) 
             scope_id=_WATCH_SCOPE,
             test_case_id=case,
             cost_usd=cost + index * 0.0001,
-            latency=LatencyMetrics(total_ms=ms + index * 3),
+            latency=LatencyMetrics(total_ms=ms + index * ms_per_case),
             transcript_score=RubricScore(
                 dim=TRANSCRIPT_DIM_ID,
                 score=transcript,
@@ -751,7 +753,11 @@ def _completed_slots(storage: EvalStorage, schedule: EvalSchedule, *, later_judg
     for run, cost in ((earlier, 0.01), (later, 0.05)):
         storage.save_eval_run(run)
         for result in _results(
-            run, cost=cost, transcript=5 if run is earlier else 1, ms=1000.0 if run is earlier else 1400.0
+            run,
+            cost=cost,
+            transcript=5 if run is earlier else 1,
+            ms=1000.0 if run is earlier else 1400.0,
+            ms_per_case=3.0 if run is earlier else 8.0,  # one move for every case is never called separated
         ):
             storage.save_eval_result(result)
     base = dict(scope_id=_WATCH_SCOPE, schedule_id=schedule.id, schedule_version=1)
@@ -914,7 +920,7 @@ async def test_a_daily_cadence_is_due_at_its_local_time() -> None:
 
 
 async def test_each_watched_measure_is_checked_at_its_own_thresholds() -> None:
-    """Cost moved 0.04 and latency 400 ms, both past the 0.01 default; each is held to its own figure."""
+    """Cost moved 0.04 and latency 400 ms or more on every case, both past the 0.01 default; each is held to its own figure."""
     alerts, _ = await _settle_watched(
         measures=("cost_usd", "total_ms"),
         thresholds={"total_ms": MeasureThreshold(min_absolute_change=1000.0)},
