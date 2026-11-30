@@ -37,7 +37,8 @@ class _Conn:
 
         :param grants: what the group's grants cover: ``is_all``, and ``customer_ids`` (each a ``type_customer``
             grant on the ``knowledge`` type), each through a role reading ``knowledge``; ``role`` the permissions of
-            the role every grant binds instead; ``group_absent`` the group has no row (the walk's lookup finds none)
+            the role every grant binds instead; ``group_absent`` the group has no row (the walk's lookup finds none);
+            ``ids_as_text`` the walk answers each id as its text, as the NATS proxy an agent pod reads through does
         :ptype grants: dict[str, Any]
         :param pages: each page read's rows, in turn
         :ptype pages: list[list[dict[str, Any]]]
@@ -102,7 +103,14 @@ class _Conn:
                 "group_customer_id": None,
                 "group_row_id": group_row_id,
             }
-            return [{**edge, "namespace_customer_id": None, **grant} for grant in self._grant_rows()]
+            rows = [{**edge, "namespace_customer_id": None, **grant} for grant in self._grant_rows()]
+            if self.grants.get("ids_as_text"):
+                # the NATS proxy (an agent pod's L3 pool) answers every uuid column as its text: JSON has no uuid
+                rows = [
+                    {name: str(value) if isinstance(value, UUID) else value for name, value in row.items()}
+                    for row in rows
+                ]
+            return rows
         self.page_reads.append((sql, params))
         return self.pages.pop(0) if self.pages else []
 
@@ -274,3 +282,25 @@ def test_the_role_rule_is_permissions_act_on_narrower_than_the_evaluators() -> N
     assert not permissions_act_on(decode_role_permissions({"tool": []}), None)
     assert decode_role_permissions('"{\\"knowledge\\": [\\"read\\"]}"') == {"knowledge": frozenset({"read"})}
     assert decode_role_permissions(None) == {}
+
+
+async def test_a_walk_answered_through_the_nats_proxy_covers_what_a_direct_pool_does() -> None:
+    """Flips if the set compares the walk's ids by type: the NATS proxy an agent pod reads L3 through answers every
+    uuid column as its text, while the caller is bound as a :class:`UUID`. Read so, the wall reached no group from
+    the caller, every grant counted for nothing, and every agent's knowledge listing saw platform rows alone (3tears
+    0.95.0 on cobalt dev and prod: no customer playbook entry or concept reached any agent turn)."""
+    caller, first, second = uuid4(), UUID(int=2), UUID(int=1)
+    direct = await visible_customers(
+        _Conn({"is_all": False, "customer_ids": [first, second]}, []), user_id=caller, namespace_type="knowledge"
+    )
+    proxied = await visible_customers(
+        _Conn({"is_all": False, "customer_ids": [first, second], "ids_as_text": True}, []),
+        user_id=caller,
+        namespace_type="knowledge",
+    )
+    assert direct == VisibleCustomers(is_all=False, customer_ids=(second, first))
+    assert proxied == direct
+    every = await visible_customers(
+        _Conn({"is_all": True, "customer_ids": [], "ids_as_text": True}, []), user_id=caller, namespace_type="knowledge"
+    )
+    assert every == VisibleCustomers(is_all=True, customer_ids=())

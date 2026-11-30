@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 from uuid import UUID
 
+from threetears.core.backends.schema_sql import coerce_uuid
 from threetears.core.frozen_state import EMPTY, with_entry
 from threetears.core.keyed import AnyOf, Const, Fragment, Joined, Sort, keyset_rows, read_reached
 from threetears.core.sql_fragments import quote_identifier
@@ -118,6 +119,39 @@ def _within(column: str, placeholder: str, *, platform_rows: bool) -> str:
 _USER: Final[Const] = Const("user")
 _GROUP: Final[Const] = Const("group")
 
+#: every column of the walk's rows that holds an id, each read as a :class:`UUID` before it is compared (:func:`_ids_as_uuids`)
+_WALK_ID_COLUMNS: Final[tuple[str, ...]] = (
+    "member_id",
+    "group_id",
+    "customer_id",
+    "scope_customer_id",
+    "scope_namespace_id",
+    "role_id",
+    "role_customer_id",
+    "group_customer_id",
+    "group_row_id",
+    "namespace_customer_id",
+)
+
+
+def _ids_as_uuids(row: Mapping[str, Any]) -> dict[str, Any]:
+    """the walk's row with each id read as a :class:`UUID`, whatever pool answered it.
+
+    WHY: the set compares ids -- the caller against each membership edge, each group against the groups the caller
+    reaches, each customer against the ones the chain names -- and the caller arrives as a :class:`UUID`. A direct
+    asyncpg pool answers a uuid column as one, but the NATS proxy an agent pod reads L3 through answers it as its text
+    (JSON has no uuid). Compared as they came, the wall reached no group from the caller, so every grant counted for
+    nothing and every agent's knowledge listing saw platform rows alone (3tears 0.95.0, cobalt dev and prod
+    2026-11-30: no customer playbook entry or concept reached an agent turn, the hub's own listings unaffected).
+
+    :param row: one row of the walk
+    :ptype row: Mapping[str, Any]
+    :return: the row, its ids as UUIDs (None kept)
+    :rtype: dict[str, Any]
+    """
+    return {**row, **{column: coerce_uuid(row[column]) for column in _WALK_ID_COLUMNS if column in row}}
+
+
 #: the partitions a group is written in: a grant's group is read by its id in either
 _GROUP_SCOPES: Final[tuple[str, ...]] = ("platform", "customer")
 
@@ -207,7 +241,7 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
     :rtype: VisibleCustomers
     """
     # cache-bypass: the caller's memberships, the groups they nest in, and every reached group's grants, by key
-    rows = await read_reached(
+    walked = await read_reached(
         pool,
         "group_members",
         start={"member_type": _USER, "member_id": user_id},
@@ -219,7 +253,9 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
         depth=MAX_GROUP_MEMBERSHIP_DEPTH,
         joins=_WALK_JOINS,
     )
-    wall = _CustomerWall(user_id, rows)
+    # one caller's grants, function-local: each id read as a UUID, as the caller is (_ids_as_uuids says why)
+    rows = [_ids_as_uuids(row) for row in walked]
+    wall = _CustomerWall(UUID(str(user_id)), rows)
     # a role is decoded and asked once a call: the walk answers it beside every grant that binds it (one role on six
     # grants in the speed test's world: decoding each row's cost ~5 us of the set's ~25 us of Python, 2026-11-21)
     acting: dict[tuple[Any, str | None], bool] = {}

@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
+
+**Fixed:** `visible_customers` compared the caller (a `UUID`) with the walk's ids as the pool answered them. The NATS
+proxy an agent pod reads L3 through answers a uuid column as its text, so the cross-customer wall reached no group,
+every grant counted for nothing, and `visible_rows` saw platform rows alone: on 0.95.0 no customer playbook entry or
+concept reached any agent turn (cobalt dev and prod), while the hub's own listings, on a direct pool, were right.
+Each id of the walk is now read as a `UUID` before it is compared. Hosts need do nothing but take the release.
+
 ### ci: the release's unit gate runs on the testament pool
 
 **Fixed:** `release.yml`'s `unit` job ran the GitHub shards, which had not passed on a GitHub runner since the 0.95
