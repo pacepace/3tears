@@ -1,5 +1,8 @@
 """
-enforcement: a change a consumer must act on is named in the CHANGELOG's Unreleased section, or a commit says why.
+enforcement: a change a consumer must act on is named in the CHANGELOG's notes not yet released, or a commit says why.
+
+The notes not yet released are ``## Unreleased`` plus every ``## vX.Y.Z -- <date>`` section whose tag does not exist:
+a release commit folds Unreleased under its version before the tag is pushed.
 
 ``scripts/check_changelog.py`` holds it over a pull request's range in CI (Critic R-6, 2026-11-26: five merges into
 the 0.95.0 line changed agent-acl's schema, a public error and the shared retry helper, and the Unreleased section
@@ -94,6 +97,7 @@ def repo(tmp_path: Path) -> Path:
         },
         "base",
     )
+    _git(tmp_path, "tag", "v0.1.0")  # the section the changelog calls released is released
     return tmp_path
 
 
@@ -123,7 +127,48 @@ class TestNames:
     def test_a_name_in_a_released_section_does_not_count(self, repo: Path) -> None:
         base = _git(repo, "rev-parse", "HEAD")
         _commit(repo, _add_name("old_name"))
+        assert _git(repo, "tag", "--list", "v0.1.0") == "v0.1.0"
         assert len(_findings(repo, base)) == 1
+
+
+class TestReleaseFold:
+    """a release commit moves Unreleased under ``## vX.Y.Z -- <date>``; until that tag exists, those are the notes."""
+
+    _FOLDED = (
+        "# Changelog\n\n## Unreleased\n\n## v0.2.0 -- 2026-02-01\n\n**Added:** `brand_new`, which the hub calls.\n\n"
+        "## v0.1.0 -- 2026-01-01\n\nold_name\n"
+    )
+
+    def test_a_name_under_a_version_not_yet_tagged_passes(self, repo: Path) -> None:
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit(repo, {**_add_name("brand_new"), "CHANGELOG.md": self._FOLDED}, "release: v0.2.0")
+        assert _findings(repo, base) == []
+
+    def test_the_same_name_once_that_version_is_tagged_is_refused(self, repo: Path) -> None:
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit(repo, {**_add_name("brand_new"), "CHANGELOG.md": self._FOLDED}, "release: v0.2.0")
+        _git(repo, "tag", "v0.2.0")
+        found = _findings(repo, base)
+        assert len(found) == 1 and f"{_API}:brand_new is new" in found[0], found
+
+    def test_a_clone_with_no_tags_reads_unreleased_alone_and_says_so(self, repo: Path) -> None:
+        """no tag at all cannot tell released from not: never pass more, refuse naming why."""
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit(repo, {**_add_name("brand_new"), "CHANGELOG.md": self._FOLDED}, "release: v0.2.0")
+        _git(repo, "tag", "-d", "v0.1.0")
+        assert len(_findings(repo, base)) == 1
+        done = subprocess.run(  # noqa: S603 - fixed argv, a test repository
+            [sys.executable, str(_SCRIPT), f"{base}..HEAD", "--checked-from", _NOT_A_COMMIT],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 1 and "holds no vX.Y.Z tag" in done.stderr, done.stderr
+
+    def test_a_heading_that_only_starts_like_a_version_is_not_one(self) -> None:
+        sections = _CHECK.version_sections("## v0.2.0 -- 2026-02-01\n\na\n\n## v0.2.0rc1\n\nb\n\n## Notes\n\nc\n")
+        assert sections == [("0.2.0", "\na\n\n")], sections
 
     def test_a_word_containing_the_name_does_not_count(self, repo: Path) -> None:
         base = _git(repo, "rev-parse", "HEAD")
@@ -208,6 +253,18 @@ class TestTheRange:
         assert len(found) == 1 and "landed_before changed" in found[0], found
         assert len(_findings(repo, base, _NOT_A_COMMIT)) == 1  # new since base, so held as new
 
+    def test_a_base_merged_in_off_the_line_reads_between_from_the_fork(self, repo: Path) -> None:
+        """a release PR's base is main's tip, a merge commit the line never contains; the fork is what precedes."""
+        fork = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "-q", "-b", "release-main")
+        _commit(repo, {"main-only.txt": "x\n"}, "main's own commit, as its merge commits are")
+        main_tip = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "-q", "main")
+        checked_from = _commit(repo, _add_name("landed_before"))
+        assert _git(repo, "merge-base", main_tip, "HEAD") == fork
+        assert _findings(repo, main_tip, checked_from) == []
+        assert len(_findings(repo, main_tip, _NOT_A_COMMIT)) == 1
+
     def test_a_checked_from_commit_outside_the_range_moves_nothing(self, repo: Path) -> None:
         base = _git(repo, "rev-parse", "HEAD")
         _git(repo, "checkout", "-q", "-b", "elsewhere")
@@ -252,4 +309,18 @@ class TestTheGate:
     def test_the_check_reads_the_ledger_the_caller_gate_reads(self) -> None:
         assert (_REPO_ROOT / _CHECK.LEDGER).is_file()
         assert (_REPO_ROOT / _CHECK.CHANGELOG).is_file()
-        assert _CHECK.unreleased_section((_REPO_ROOT / _CHECK.CHANGELOG).read_text()).strip(), "no Unreleased section"
+        changelog = (_REPO_ROOT / _CHECK.CHANGELOG).read_text()
+        tagged = _CHECK.version_tags(_REPO_ROOT)
+        if not tagged:
+            pytest.skip("this clone holds no vX.Y.Z tag (a shallow clone); the check would read Unreleased alone")
+        sections = _CHECK.version_sections(changelog)
+        assert sections, "the CHANGELOG has no ## vX.Y.Z -- <date> section the check can read"
+        versions = [version for version, _ in sections]
+        newest_tag = max(tagged, key=lambda version: tuple(int(part) for part in version.split(".")))
+        assert newest_tag in versions, f"the newest tag v{newest_tag} has no section the check reads"
+        newest, newest_text = sections[0]
+        pending = _CHECK.pending_notes(changelog, tagged)
+        if newest in tagged:  # between releases: no released section leaks into what the check reads
+            assert pending.strip() == _CHECK.unreleased_section(changelog).strip()
+        else:  # a release commit: the newest section, not yet tagged, is what the check reads
+            assert newest_text.strip() and newest_text in pending, f"v{newest} is untagged but its notes are not read"

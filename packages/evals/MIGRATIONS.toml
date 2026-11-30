@@ -58,9 +58,10 @@
 # callers.
 
 [[release]]
-version = "unreleased"
+version = "0.95.0"
 since = "v0.94.0"
 summary = """
+An L2 failure a collection falls through on is counted by reason, and a full KV bucket raises its own type.
 The report kit (none of it is in a final release): a generation is written by the report
 planner, and a planned analysis's page is the page its stored plan draws. An arm and a template's strata may declare
 the names a page prints for them, a reporter case may judge a report plan, and a campaign's report input may be
@@ -428,14 +429,6 @@ why = """
 They named the rows of the world conformance kit's obligations table for a package test, and the kit read neither:
 it derives each dimension's checks from its declared shape (obligations). Port: call obligations, or read the
 dimension's verdicts on WorldConformanceReport.for_dimension.
-"""
-
-[[release]]
-version = "0.95.0"
-since = "v0.94.0"
-summary = """
-An L2 failure a collection falls through on is counted by reason, and a full KV bucket raises its own type: no
-3tears-evals name has moved or been removed since 0.94.0, and no judge wording changed.
 """
 
 [[release]]
