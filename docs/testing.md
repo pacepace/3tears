@@ -147,7 +147,8 @@ every run for its own reasons, for example `env_build_failed` on every branch, o
 refused after the probe. Then set the repo variable `TESTAMENT_CI` to `off` (*Settings → Secrets
 and variables → Actions → Variables*) and re-run the checks. Delete it when the pool is back.
 
-**Releasing.** Unchanged: `release.yml` runs the GitHub shards and never uses the pool.
+**Releasing.** `release.yml` runs the unit gate on the pool only, both suites, and never falls back
+to the shards or a GitHub runner: with the pool down a release waits for it (`docs/releasing.md`).
 
 **On another machine.**
 - With no testament installed, `test.sh` runs locally, as it always has, and so does
@@ -382,8 +383,8 @@ handover or a credentialed package; without the credential a `secrets` test skip
 and agent/acl against Postgres and NATS service containers.
 
 The evals render tests are not here. They need headless Chromium, not Docker, so they carry the
-`browser` marker and run in the unit suite: on the testament pool and on the GitHub evals shards of
-`ci.yml` and `release.yml` (above).
+`browser` marker and run in the unit suite: on the testament pool (CI and the release) and on
+`ci.yml`'s GitHub evals shards when CI falls back to them (above).
 A local run without Chromium skips them; `-m "not browser"` leaves them out.
 
 **Run them before any PR** (`check-all.sh` does, where the pool is reachable). Cross-pod behaviour lives entirely there.
