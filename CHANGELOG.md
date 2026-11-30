@@ -16,6 +16,16 @@ their deadline moves to 0.97.0 (Pace, 2026-11-30); their removal is its own rele
 The write-mark contract step (`WRITE_MARKS_CONTRACT_RELEASE`: dropping the empty `collection_write_marks` and
 retiring `WriteBackstop.drop_leftover_write_mark_triggers`) moves to 0.97.0 with it.
 
+### interfaces: a YugabyteDB page past a cursor finds a set of keys' rows by the cursor's key
+
+**Fixed:** on YugabyteDB, a page past the first of a read by a set of keys (`by={"group_id": AnyOf(...)}`) tied the
+cursor's key in each leg as a closed range (`group_id >= $2 AND group_id <= $2`), which an index led by that key as
+its HASH column cannot take as its condition: `RoleAssignmentCollection.load_for_groups` past its first page (a caller
+holding over ~1,000 grants) scanned 2,511 of 2,980 `role_assignments` rows on cobalt dev, growing with the table, and
+`GroupMemberCollection` reads by a set of groups or members read the same way. A sort column `by` binds to a set of
+keys is now tied by an equality (`group_id = $2`), the rows unchanged; every other tied column keeps its closed
+range (3tears #86). PostgreSQL's pages, which step by the row comparison, are unchanged. Hosts need do nothing.
+
 ### core: the use-the-helper proof holds a read since paged through `keyset_rows`
 
 **Added:** a rewrite manifest entry can record a read whose `read_by` call was later paged through `keyset_rows`
