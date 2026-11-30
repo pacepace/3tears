@@ -149,7 +149,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Final, TypeVar
@@ -157,8 +156,9 @@ from typing import Any, Final, TypeVar
 import asyncpg
 
 from threetears.core.sql_fragments import FilterValue
+from threetears.core.declared import whole_read
 from threetears.core.fingerprint import postgres_fingerprint_sql
-from threetears.core.config import DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS, DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS
+from threetears.core.frozen_state import EMPTY, with_newest
 from threetears.core.utils.pg_pool_kwargs import (
     PoolStartupTimeoutError,
     create_pool_with_startup_timeout,
@@ -169,6 +169,9 @@ from threetears.datasources.config import (
     PostgresConnectionConfig,
     YugabyteConnectionConfig,
 )
+from threetears.datasources.bounded_rows import DEFAULT_PAGE_ROWS, BoundedRows, RowBudget, start_budget
+from threetears.datasources.reply_arrow import ArrowBudget, BoundedArrow, records_table, start_arrow_budget
+from threetears.datasources.drivers.statement_rows import rows_from_command_tag
 from threetears.datasources.drivers.sql_fragments import (
     translate_placeholders,
     build_equality_filter,
@@ -208,29 +211,32 @@ __all__ = [
     "AsyncpgDriver",
     "DriverCancellationError",
     "DriverQueryError",
+    "bind_as_declared",
 ]
 
 log = get_logger(__name__)
 
 
-def _pool_start_budget_seconds(pool_min_size: int) -> float:
-    """the startup budget for an owned pool of ``pool_min_size`` connections.
+def _pool_start_budget_seconds(config: PostgresConnectionConfig | YugabyteConnectionConfig) -> float:
+    """the startup budget for an owned pool of ``config.pool_min_size`` connections.
 
     under a connect guard the pool's logins run one at a time, so a fixed budget fails a pool of
     slow logins that each fit their own bound: four warehouse logins of nine seconds need 36s, more
-    than the platform's 30s. the budget is one per-login bound
-    (:data:`DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS`) for each of ``pool_min_size`` logins plus one
-    more -- the headroom the start needs above its last login, and what keeps the budget longer
-    than a single login's bound -- and never less than the platform's
-    :data:`DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS`. the driver's logins are not retried (its
-    connect guard turns every failure into a ``DriverConnectError``), so no retry headroom is needed.
+    than the platform's 30s. the budget is one per-login bound (``connect_timeout_seconds``, by
+    default :data:`threetears.core.config.DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS`) for each of
+    ``pool_min_size`` logins plus one more -- the headroom the start needs above its last login,
+    and what keeps the budget longer than a single login's bound -- and never less than
+    ``pool_startup_timeout_seconds`` (by default the platform's
+    :data:`threetears.core.config.DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS`). the driver's logins are
+    not retried (its connect guard turns every failure into a ``DriverConnectError``), so no retry
+    headroom is needed.
 
-    :param pool_min_size: connections the pool opens when it starts
-    :ptype pool_min_size: int
+    :param config: the datasource's connection config
+    :ptype config: PostgresConnectionConfig | YugabyteConnectionConfig
     :return: the budget in seconds
     :rtype: float
     """
-    return max(DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS, DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS * (pool_min_size + 1))
+    return max(config.pool_startup_timeout_seconds, config.connect_timeout_seconds * (config.pool_min_size + 1))
 
 
 # ---------------------------------------------------------------------------
@@ -253,10 +259,18 @@ def _pool_start_budget_seconds(pool_min_size: int) -> float:
 #: carries the OID, and for an OID that no longer exists the check answers NULL -- that relation
 #: is simply left out (``tests/integration/test_asyncpg_driver_live.py`` drops one mid-read).
 #:
+#: AND THE SCHEMA'S USAGE. a SELECT grant on a table in a schema the user has no USAGE on still
+#: answers true, and ``information_schema`` lists that table, but every read of it raises 42501;
+#: so the table counts only with its schema's USAGE (asked by the namespace's OID, which never
+#: raises). Redshift's check raises outright there instead (see its driver's ``_SELECTABLE``).
+#:
 #: the answer is a column (``selectable``: true, false, or NULL for vanished), not a WHERE
 #: filter, so the driver can say which relations it left out for want of a grant
 #: (:func:`~threetears.datasources.drivers.base.log_unselectable_relations`).
-_SELECTABLE = "has_table_privilege(current_user, rel.oid, 'SELECT')"
+_SELECTABLE = (
+    "(has_schema_privilege(current_user, rel.relnamespace, 'USAGE') "
+    "AND has_table_privilege(current_user, rel.oid, 'SELECT'))"
+)
 
 #: the snapshot's ``pg_class`` row behind an ``information_schema`` row aliased ``src``
 _RELATION_JOIN = (
@@ -476,8 +490,9 @@ _CAST_FROM_TEXT: Final[frozenset[str]] = frozenset(
 )
 
 #: the statements whose refused text parameters were bound as their declared types, most recent last: each is
-#: logged once while it is among the last :data:`_RETRIED_SHAPES_KEPT`, so the record stays bounded
-_RETRIED_SHAPES: Final[OrderedDict[str, None]] = OrderedDict()
+#: logged once while it is among the last :data:`_RETRIED_SHAPES_KEPT`, so the record stays bounded. A read-only map in
+#: least-recently-used order, replaced whole (frozen_state.with_newest), never changed in place
+_RETRIED_SHAPES: Mapping[str, None] = EMPTY
 _RETRIED_SHAPES_KEPT: Final = 1024
 
 _BoundT = TypeVar("_BoundT")
@@ -548,12 +563,11 @@ def _note_typed_retry(sql: str) -> None:
     :return: nothing
     :rtype: None
     """
-    if sql in _RETRIED_SHAPES:
-        _RETRIED_SHAPES.move_to_end(sql)
+    global _RETRIED_SHAPES
+    seen = sql in _RETRIED_SHAPES
+    _RETRIED_SHAPES = with_newest(_RETRIED_SHAPES, sql, None, limit=_RETRIED_SHAPES_KEPT)
+    if seen:
         return
-    _RETRIED_SHAPES[sql] = None
-    while len(_RETRIED_SHAPES) > _RETRIED_SHAPES_KEPT:
-        _RETRIED_SHAPES.popitem(last=False)
     log.info(
         "a statement's text parameters were refused and bound as their declared types; each such call pays "
         "a prepare and a cast round trip",
@@ -561,13 +575,18 @@ def _note_typed_retry(sql: str) -> None:
     )
 
 
-async def _bound_as_declared(
+async def bind_as_declared(
     conn: Any,
     sql: str,
     params: Sequence[Any],
     run: Callable[[Sequence[Any]], Awaitable[_BoundT]],
 ) -> _BoundT:
     """run a statement; when asyncpg refuses a text parameter, once more with each cast to its declared type.
+
+    The one place a text value meets a typed placeholder on asyncpg: every :class:`AsyncpgDriver` path binds through
+    it, and so may a caller holding a raw connection (a test's rail, say) that hands a page's last key back as text --
+    ``2026-11-04 05:33:12`` for a timestamp, ``7`` for an integer -- rather than rewriting placeholders to ``::text``.
+    The statement's own declared parameter types decide (``prepare().get_parameters()``), never the caller.
 
     Only asyncpg's own bind refusal is retried (:func:`_refused_bind`): it is raised before the statement is
     sent, so a transaction it runs in is unharmed and the statement has not run. A server's error is raised
@@ -793,9 +812,10 @@ class AsyncpgDriver(Driver):
         the pool starts through
         :func:`threetears.core.utils.pg_pool_kwargs.create_pool_with_startup_timeout`
         with :meth:`_connect_one` as its connect hook: each login is
-        bounded at the platform's per-connect timeout, the start at the
-        platform's startup budget, and a start that fails on one of its
-        ``min_size`` connects closes the connections the others opened.
+        bounded at the config's ``connect_timeout_seconds``, the start at
+        the budget :func:`_pool_start_budget_seconds` sizes from the
+        config, and a start that fails on one of its ``min_size``
+        connects closes the connections the others opened.
 
         the password is resolved through
         :meth:`config.resolve_password` which returns
@@ -865,8 +885,8 @@ class AsyncpgDriver(Driver):
             # ``DriverConnectError`` from ``_connect_one`` is neither retried nor wrapped.
             pool = await create_pool_with_startup_timeout(
                 pool_name=f"datasource_{self._datasource_name}",
-                startup_timeout=_pool_start_budget_seconds(cfg.pool_min_size),
-                connect_timeout=DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS,
+                startup_timeout=_pool_start_budget_seconds(cfg),
+                connect_timeout=cfg.connect_timeout_seconds,
                 host=cfg.host,
                 port=cfg.port,
                 database=cfg.database,
@@ -876,6 +896,8 @@ class AsyncpgDriver(Driver):
                 max_size=cfg.pool_max_size,
                 command_timeout=cfg.command_timeout_seconds,
                 connect=self._connect_one,
+                # a datasource's database is not the platform's: it gets only the settings its config names
+                platform_settings=False,
                 **connect_kwargs,
                 **get_pg_pool_kwargs(),
             )
@@ -1146,7 +1168,7 @@ class AsyncpgDriver(Driver):
         # consistent across drivers.
         translated = translate_placeholders(sql, "asyncpg")
         records = await self._acquire_and_run(
-            lambda conn: _bound_as_declared(conn, translated, params, lambda bound: conn.fetch(translated, *bound)),
+            lambda conn: bind_as_declared(conn, translated, params, lambda bound: conn.fetch(translated, *bound)),
             timeout_seconds=timeout_seconds,
         )
         result: list[dict[str, Any]] = [dict(r) for r in records]
@@ -1185,9 +1207,7 @@ class AsyncpgDriver(Driver):
         async def _bounded(conn: Any) -> Any:
             # a cursor lives in a transaction; nested in the timeout's own one, this is a savepoint
             async with conn.transaction():
-                cursor = await _bound_as_declared(
-                    conn, translated, params, lambda bound: conn.cursor(translated, *bound)
-                )
+                cursor = await bind_as_declared(conn, translated, params, lambda bound: conn.cursor(translated, *bound))
                 return await cursor.fetch(max_rows)
 
         records = await self._acquire_and_run(_bounded, timeout_seconds=timeout_seconds)
@@ -1196,7 +1216,157 @@ class AsyncpgDriver(Driver):
 
     @traced
     @observed(driver_type="asyncpg")
-    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> None:
+    async def fetch_within(
+        self,
+        sql: str,
+        *params: Any,
+        max_bytes: int,
+        encode: Callable[[list[dict[str, Any]]], bytes],
+        max_rows: int | None = None,
+        page_rows: int = DEFAULT_PAGE_ROWS,
+        timeout_seconds: int | None = None,
+    ) -> BoundedRows:
+        """run a SELECT through a server-side cursor, a page at a time, until its rows pass ``max_bytes``.
+
+        The cursor (a portal in its own transaction, as :meth:`fetch_at_most` opens it) is asked for
+        ``page_rows`` rows at a time; each page is turned into rows and encoded in a worker thread, never on
+        the event loop, and the first row that does not fit ends the read. The rows past that page are never
+        sent; the cursor closes with the transaction and the connection goes back to the pool.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param max_bytes: the most bytes the kept rows' JSON array may take, at least 2
+        :ptype max_bytes: int
+        :param encode: rows to their JSON array, as the caller's reply will carry them
+        :ptype encode: Callable[[list[dict[str, Any]]], bytes]
+        :param max_rows: the most rows kept, at least 1; None for no row bound
+        :ptype max_rows: int | None
+        :param page_rows: the rows a page reads, at least 1
+        :ptype page_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the rows kept, their encodings, and whether the result had more
+        :rtype: BoundedRows
+        :raises ValueError: if a bound is out of range, or ``timeout_seconds`` is not a positive int
+        :raises RuntimeError: if the driver was previously closed
+        """
+        budget = start_budget(max_bytes=max_bytes, encode=encode, max_rows=max_rows, page_rows=page_rows)
+        if self._closed:
+            raise RuntimeError("AsyncpgDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql, "asyncpg")
+
+        async def _paged(conn: Any) -> None:
+            async with conn.transaction():
+                cursor = await bind_as_declared(conn, translated, params, lambda bound: conn.cursor(translated, *bound))
+                going = True
+                while going:
+                    wanted = budget.wanted(page_rows)
+                    page = await cursor.fetch(wanted)
+                    going = await asyncio.to_thread(_take_records, budget, page) and len(page) == wanted
+
+        await self._acquire_and_run(_paged, timeout_seconds=timeout_seconds)
+        return budget.result()
+
+    @traced
+    @observed(driver_type="asyncpg")
+    async def fetch_arrow_at_most(
+        self, sql: str, *params: Any, schema: Any, max_rows: int, timeout_seconds: int | None = None
+    ) -> Any:
+        """:meth:`fetch_at_most`, its records made one Arrow table on a thread, a column at a time
+        (:func:`~threetears.datasources.reply_arrow.records_table`): never a dict a row, never on the event loop.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param schema: each column asked for and its Arrow type, in order
+        :ptype schema: pyarrow.Schema
+        :param max_rows: the most rows to fetch, at least 1
+        :ptype max_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: at most ``max_rows`` rows
+        :rtype: pyarrow.Table
+        :raises ValueError: if ``max_rows`` is below 1, or ``timeout_seconds`` is not a positive int
+        :raises RuntimeError: if the driver was previously closed
+        :raises ReplyNotArrowError: when a column's values are not of its type
+        """
+        check_max_rows(max_rows)
+        if self._closed:
+            raise RuntimeError("AsyncpgDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql, "asyncpg")
+
+        async def _bounded(conn: Any) -> Any:
+            async with conn.transaction():
+                cursor = await bind_as_declared(conn, translated, params, lambda bound: conn.cursor(translated, *bound))
+                return await cursor.fetch(max_rows)
+
+        records = await self._acquire_and_run(_bounded, timeout_seconds=timeout_seconds)
+        return await asyncio.to_thread(records_table, records, schema)
+
+    @traced
+    @observed(driver_type="asyncpg")
+    async def fetch_arrow_within(
+        self,
+        sql: str,
+        *params: Any,
+        schema: Any,
+        max_bytes: int,
+        max_rows: int | None = None,
+        page_rows: int = DEFAULT_PAGE_ROWS,
+        timeout_seconds: int | None = None,
+    ) -> BoundedArrow:
+        """:meth:`fetch_within` as Arrow: the same cursor and pages, each page's records made Arrow on a thread and kept
+        while the kept rows' buffers fit ``max_bytes`` (:class:`~threetears.datasources.reply_arrow.ArrowBudget`).
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param schema: each column asked for and its Arrow type, in order
+        :ptype schema: pyarrow.Schema
+        :param max_bytes: the most bytes the kept rows may take, at least 1
+        :ptype max_bytes: int
+        :param max_rows: the most rows kept, at least 1; None for no row bound
+        :ptype max_rows: int | None
+        :param page_rows: the rows a page reads, at least 1
+        :ptype page_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the rows kept, whether the result had more, and their bytes
+        :rtype: BoundedArrow
+        :raises ValueError: if a bound is out of range, or ``timeout_seconds`` is not a positive int
+        :raises RuntimeError: if the driver was previously closed
+        :raises ReplyNotArrowError: when a column's values are not of its type
+        """
+        budget = start_arrow_budget(schema=schema, max_bytes=max_bytes, max_rows=max_rows, page_rows=page_rows)
+        if self._closed:
+            raise RuntimeError("AsyncpgDriver is closed")
+        if timeout_seconds is not None:
+            build_set_local_statement_timeout_sql(timeout_seconds)
+        translated = translate_placeholders(sql, "asyncpg")
+
+        async def _paged(conn: Any) -> None:
+            async with conn.transaction():
+                cursor = await bind_as_declared(conn, translated, params, lambda bound: conn.cursor(translated, *bound))
+                going = True
+                while going:
+                    wanted = budget.wanted(page_rows)
+                    page = await cursor.fetch(wanted)
+                    going = await asyncio.to_thread(_take_arrow_records, budget, page) and len(page) == wanted
+
+        await self._acquire_and_run(_paged, timeout_seconds=timeout_seconds)
+        return budget.result()
+
+    @traced
+    @observed(driver_type="asyncpg")
+    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> int | None:
         """run a DML / DDL statement; discard any returned rows.
 
         :param sql: SQL text with ``$1``-style placeholders
@@ -1206,8 +1376,9 @@ class AsyncpgDriver(Driver):
         :param timeout_seconds: per-statement timeout override in
             seconds; see :meth:`fetch`
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement's command tag reports (``INSERT 0 5``, ``SELECT 120`` for a ``CREATE TABLE
+            AS``), or ``None`` for one that reports none
+        :rtype: int | None
         :raises asyncio.CancelledError: propagated to the caller. the
             backend statement is NOT guaranteed to have stopped
         :raises RuntimeError: if the driver was previously closed
@@ -1218,10 +1389,11 @@ class AsyncpgDriver(Driver):
         if timeout_seconds is not None:
             build_set_local_statement_timeout_sql(timeout_seconds)
         translated = translate_placeholders(sql, "asyncpg")
-        await self._acquire_and_run(
-            lambda conn: _bound_as_declared(conn, translated, params, lambda bound: conn.execute(translated, *bound)),
+        status = await self._acquire_and_run(
+            lambda conn: bind_as_declared(conn, translated, params, lambda bound: conn.execute(translated, *bound)),
             timeout_seconds=timeout_seconds,
         )
+        return rows_from_command_tag(status)
 
     # -------------------------------------------------------------------
     # Driver ABC: transaction surface (DSD-01-01 / DSD-01-02)
@@ -1295,7 +1467,7 @@ class AsyncpgDriver(Driver):
         translated = translate_placeholders(sql, "asyncpg")
         await self._apply_transaction_timeout(checkout, timeout_seconds)
         records = await self._with_cancellation(
-            lambda: _bound_as_declared(
+            lambda: bind_as_declared(
                 checkout.conn, translated, params, lambda bound: checkout.conn.fetch(translated, *bound)
             ),
             cancel_callback=self._observe_cancellation,
@@ -1309,7 +1481,7 @@ class AsyncpgDriver(Driver):
         sql: str,
         params: tuple[Any, ...],
         timeout_seconds: int | None,
-    ) -> None:
+    ) -> int | None:
         """run a DML / DDL statement on the transaction's pinned connection.
 
         :param checkout: the pinned checkout
@@ -1320,20 +1492,21 @@ class AsyncpgDriver(Driver):
         :ptype params: tuple[Any, ...]
         :param timeout_seconds: per-statement override, or None
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement's command tag reports, or ``None``
+        :rtype: int | None
         :raises asyncio.CancelledError: propagated to the caller. the
             backend statement is NOT guaranteed to have stopped
         :raises ValueError: if ``timeout_seconds`` is not a positive int
         """
         translated = translate_placeholders(sql, "asyncpg")
         await self._apply_transaction_timeout(checkout, timeout_seconds)
-        await self._with_cancellation(
-            lambda: _bound_as_declared(
+        status = await self._with_cancellation(
+            lambda: bind_as_declared(
                 checkout.conn, translated, params, lambda bound: checkout.conn.execute(translated, *bound)
             ),
             cancel_callback=self._observe_cancellation,
         )
+        return rows_from_command_tag(status)
 
     async def _apply_transaction_timeout(
         self,
@@ -1551,7 +1724,17 @@ class AsyncpgDriver(Driver):
         if self._closed:
             raise RuntimeError("AsyncpgDriver is closed")
         filters, values = build_equality_filter(where)
-        sql = translate_placeholders(postgres_fingerprint_sql(relation, key, filters), "asyncpg")
+        # the warehouse reads the relation whole and answers one row: the fingerprint is that aggregate, by design
+        sql = translate_placeholders(
+            whole_read(
+                postgres_fingerprint_sql(relation, key, filters),
+                kind="unbounded_by_warehouse",
+                reason="a client's warehouse relation fingerprinted for a change probe: it keeps no change record of ours, and the count and key digest are one aggregate the warehouse answers in one row",
+                ruling="Pace 2026-11-12: unbounded_by_warehouse; coordinator 2026-11-14: a driver's fingerprint of a datasource relation takes it (our speed bar is our side, not the warehouse's)",
+                proof="packages/datasources/tests/unit/test_fingerprint_reach.py::test_a_fingerprint_is_read_only_by_a_driver_over_its_datasources_warehouse_relation",
+            ),
+            "asyncpg",
+        )
         record = await self._acquire_and_run(lambda conn: conn.fetchrow(sql, *values))
         return RelationFingerprint(row_count=int(record["row_count"]), digest=str(record["digest"]))
 
@@ -1587,7 +1770,17 @@ class AsyncpgDriver(Driver):
         if self._closed:
             raise RuntimeError("AsyncpgDriver is closed")
         filters, values = build_filter(where, where_in)
-        sql = translate_placeholders(postgres_fingerprint_sql(relation, key, filters, group_by=group_by), "asyncpg")
+        # the warehouse reads the relation whole and answers a row a group: the fingerprints are that aggregate
+        sql = translate_placeholders(
+            whole_read(
+                postgres_fingerprint_sql(relation, key, filters, group_by=group_by),
+                kind="unbounded_by_warehouse",
+                reason="a client's warehouse relation fingerprinted for a change probe: it keeps no change record of ours, and the count and key digest are one aggregate the warehouse answers in one row",
+                ruling="Pace 2026-11-12: unbounded_by_warehouse; coordinator 2026-11-14: a driver's fingerprint of a datasource relation takes it (our speed bar is our side, not the warehouse's)",
+                proof="packages/datasources/tests/unit/test_fingerprint_reach.py::test_a_fingerprint_is_read_only_by_a_driver_over_its_datasources_warehouse_relation",
+            ),
+            "asyncpg",
+        )
         records = await self._acquire_and_run(lambda conn: conn.fetch(sql, *values))
         return {
             (None if r["g"] is None else str(r["g"])): RelationFingerprint(
@@ -1716,3 +1909,29 @@ class AsyncpgDriver(Driver):
 # alone which driver module is loaded. DEBUG so production logging
 # configurations stay quiet by default.
 log.debug("threetears.datasources.drivers.asyncpg_driver module loaded")
+
+
+def _take_arrow_records(budget: ArrowBudget, records: Sequence[Any]) -> bool:
+    """one page of asyncpg records, made Arrow a column at a time, into the budget (run in a worker thread).
+
+    :param budget: the read's budget
+    :ptype budget: ArrowBudget
+    :param records: the page's records
+    :ptype records: Sequence[Any]
+    :return: whether the read may go on
+    :rtype: bool
+    """
+    return budget.take(records_table(records, budget.schema))
+
+
+def _take_records(budget: RowBudget, records: Sequence[Any]) -> bool:
+    """one page of asyncpg records into the budget (run in a worker thread: it encodes every row).
+
+    :param budget: the read's budget
+    :ptype budget: RowBudget
+    :param records: the page's records
+    :ptype records: Sequence[Any]
+    :return: whether the read may go on
+    :rtype: bool
+    """
+    return budget.take(dict(record) for record in records)

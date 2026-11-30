@@ -31,17 +31,21 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import Executor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeVar
 
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.errors import AdmissionRefusedError, ConflictError, JobFenced, StorageError
 from threetears.evals.schema.models import (
     TERMINAL_RUN_STATUSES,
     BudgetStop,
     EvalRun,
+    KnownExhaustedBecause,
     KnownFailedBecause,
 )
 from threetears.evals.kernel.scoring import summarize_completeness
@@ -52,7 +56,7 @@ from threetears.evals.kernel.job_timeout import EvalJobTimeout, JobTimeoutFactor
 from threetears.evals.kernel.job_leases import RUN_JOB, JobLeases, LeasedJobKind
 from threetears.evals.run.run_document import update_eval_run
 from threetears.evals.schema.logs import contain, get_logger
-from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedError
+from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedError, ModelUnservedError
 from threetears.evals.run.runner import NothingMeasuredError
 
 log = get_logger(__name__)
@@ -454,7 +458,9 @@ class EvalJobManager:
         self._semaphore = asyncio.Semaphore(max_concurrent)
         # Held while a group measuring latency takes every slot — see :class:`_GroupSlot`.
         self._exclusive_turn = asyncio.Lock()
-        self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Every map and set below is keyed by an in-flight job (bounded by the slots and the launches in flight: tens),
+        # so each is a frozen value rebuilt whole on each change: a reader across an await never sees one move.
+        self._tasks: Mapping[str, asyncio.Task[None]] = MappingProxyType({})
         self._on_progress = on_progress
         self._job_timeout_s = job_timeout_s
         self._job_timeout_factory: JobTimeoutFactory = job_timeout_factory or default_job_timeout
@@ -464,35 +470,35 @@ class EvalJobManager:
         # The terminal status each in-flight run's write actually recorded, keyed by run id: set by
         # _set_status when a terminal write lands, read once by _run_job as the job ends, so the
         # hook hears the stored status and only one that was stored.
-        self._recorded_end: dict[str, str] = {}
+        self._recorded_end: Mapping[str, str] = MappingProxyType({})
         # Operator-supplied cancellation reasons keyed by job id. Written by
         # cancel_job, consumed (popped) by the job's own CancelledError
         # boundary — the only frame that can attach the reason to the
         # terminal status write.
-        self._cancel_reasons: dict[str, str] = {}
+        self._cancel_reasons: Mapping[str, str] = MappingProxyType({})
         # Whether each in-flight run's work function has started, keyed by run id.
         # Set False when the job is admitted and True immediately before the work
         # function is awaited, so a terminal status write can tell "this run never
         # got going" from "this run ran and its own record is the authority" —
         # see _set_status, which derives the empty-matrix stamp from this rather
         # than taking it from each except-branch.
-        self._work_ran: dict[str, bool] = {}
+        self._work_ran: Mapping[str, bool] = MappingProxyType({})
         # Runs inside a concurrency slot right now, as against queued for one. A launch group's
         # members share one slot and execute side by side inside it, so each member counts.
-        self._executing: set[str] = set()
+        self._executing: frozenset[str] = frozenset()
         # Runs admitted by a launch that has not yet handed them over — see AdmissionTicket.
         self._reserved = 0
         # Detached tasks (start_task), kept apart from ``_tasks`` because everything that reads
         # ``_tasks`` means RUNS: admission counts it against the run limit and a run with no live
         # task there is repaired as abandoned. ``_task_keys`` holds each live task's exclusivity key.
-        self._detached: dict[str, asyncio.Task[None]] = {}
-        self._task_keys: dict[str, str] = {}
+        self._detached: Mapping[str, asyncio.Task[None]] = MappingProxyType({})
+        self._task_keys: Mapping[str, str] = MappingProxyType({})
         # Exclusivity keys held by work running in its CALLER's frame rather than as a task (see
         # hold), keyed by holder id. Read beside ``_task_keys`` wherever a key's holders are asked for.
-        self._held_keys: dict[str, str] = {}
+        self._held_keys: Mapping[str, str] = MappingProxyType({})
         # Releases of what a task's work was handed, for a task that ended before its work began (start_task's
         # ``discard``): held so none is collected while it runs.
-        self._discarding: set[asyncio.Future[None]] = set()
+        self._discarding: frozenset[asyncio.Future[None]] = frozenset()
 
     def _safe_broadcast(self, job_id: str, payload: dict[str, Any]) -> None:
         """Invoke ``self._on_progress`` defensively.
@@ -657,12 +663,12 @@ class EvalJobManager:
         if task is None or task.done():
             return False
         if reason is not None:
-            self._cancel_reasons[job_id] = reason
+            self._cancel_reasons = MappingProxyType({**self._cancel_reasons, job_id: reason})
         task.cancel()
         return True
 
     async def shutdown(self, timeout: float = SHUTDOWN_SETTLE_TIMEOUT_S) -> list[str]:
-        """Cancel all active jobs and wait up to ``timeout`` for each to settle.
+        """Cancel all active jobs and wait for them to settle, the whole shutdown bounded by ``timeout``.
 
         A cancelled job settles as it unwinds. One whose writes outlast ``timeout`` is given up on,
         logged by id and returned rather than folded into a success: runs and tasks apart, since a
@@ -672,29 +678,45 @@ class EvalJobManager:
         **Every job this process holds a lease on ends lost first** (:meth:`JobLeases.shut_down
         <threetears.evals.kernel.job_leases.JobLeases.shut_down>`), its cause the shutdown, its lease released: its
         record reads lost at once in every process, rather than ``running`` until the lease lapses. The jobs are
-        cancelled after, and the endings they write as they unwind are refused — the record has ended. So what a
-        shutdown records of a run it held is the loss alone: ``cancelled``, ``completed_at`` the store's time as
-        it shut down, ``cancellation_reason`` ``lost: process shut down``; nothing is broadcast for it and the
-        run-end hook is not called, since no ending of the run's own was recorded. A run whose loss could not be
-        written (logged) keeps its own ending as it unwinds, which is recorded and heard as any other.
+        cancelled once those losses are written, or once half of ``timeout`` has passed without the store taking
+        them, whichever is first, so a store that hangs keeps no job spending past that; the endings the jobs write
+        as they unwind are refused where the loss landed — the record has ended. So what a shutdown records of a
+        run it held is the loss alone: ``cancelled``, ``completed_at`` the store's time as it shut down,
+        ``cancellation_reason`` ``lost: process shut down``; nothing is broadcast for it and the run-end hook is not
+        called, since no ending of the run's own was recorded. A run whose loss could not be written (logged) keeps
+        its own ending as it unwinds, which is recorded and heard as any other. A lease expiry already under way is
+        let finish within the same bound, the jobs unwinding meanwhile, and nothing here waits past ``timeout``.
 
-        :param timeout: Seconds to wait for every cancelled job to finish.
+        :param timeout: Seconds the whole shutdown may take: the losses, the expiries under way, and every cancelled
+            job finishing.
         :ptype timeout: float
         :return: The ids of the jobs still unfinished when the wait ended; empty when all settled.
         :rtype: list[str]
         """
+        deadline = time.monotonic() + timeout
+        cancelled: set[asyncio.Task[None]] = set()
+
+        def cancel_every() -> None:
+            # Detached tasks are cancelled with the runs: each records its own ending as it unwinds
+            # (a generation writes a `cancelled` attempt), which is the settling this waits for. Each once: a
+            # second cancel would land inside the unwinding of the first, cutting its ending's write short.
+            for task in [*self._tasks.values(), *self._detached.values()]:
+                if not task.done() and task not in cancelled:
+                    cancelled.add(task)
+                    task.cancel()
+
         if self._leases is not None:
-            ended = await self._leases.shut_down()
+            try:
+                ended = await self._leases.shut_down(within=timeout, then=cancel_every)
+            finally:
+                cancel_every()  # however the leases' shutdown ended; a task it already cancelled is not cancelled again
             if ended:
                 log.info("eval.shutdown wrote %d held job(s) lost: %s", len(ended), ", ".join(ended))
-        # Detached tasks are cancelled with the runs: each records its own ending as it unwinds
-        # (a generation writes a `cancelled` attempt), which is the settling this waits for.
-        every = {**self._tasks, **self._detached}
-        for task in list(every.values()):
-            if not task.done():
-                task.cancel()
+        else:
+            cancel_every()
+        every = [*self._tasks.values(), *self._detached.values()]
         if every:
-            await asyncio.wait(list(every.values()), timeout=timeout)
+            await asyncio.wait(every, timeout=max(0.0, deadline - time.monotonic()))
         unsettled_runs = [job_id for job_id, task in self._tasks.items() if not task.done()]
         unsettled_tasks = [job_id for job_id, task in self._detached.items() if not task.done()]
         if unsettled_runs:
@@ -715,9 +737,9 @@ class EvalJobManager:
                 ", ".join(unsettled_tasks),
             )
         unsettled = unsettled_runs + unsettled_tasks
-        self._tasks.clear()
-        self._detached.clear()
-        self._task_keys.clear()
+        self._tasks = MappingProxyType({})
+        self._detached = MappingProxyType({})
+        self._task_keys = MappingProxyType({})
         return unsettled
 
     def start_task(
@@ -774,13 +796,26 @@ class EvalJobManager:
         :ptype epoch: int
         :return: ``job_id``.
         :rtype: str
-        :raises ConflictError: A live task already holds ``key``.
+        :raises ConflictError: A live task already holds ``key``, or the process is shutting down, which holds no
+            lease meanwhile (:meth:`JobLeases.hold <threetears.evals.kernel.job_leases.JobLeases.hold>`): no task is
+            started, and ``discard`` is the caller's to await, as for any refusal here.
         :raises ValueError: ``record`` is given to a manager with no leases.
         """
         if key is not None:
             self._refuse_held(key)
         if record is not None and self._leases is None:
             raise ValueError(f"task {job_id!r} names a leased record, but this manager holds no leases")
+        if record is not None and self._leases is not None:
+            # Held before the task exists, so a hold refused (a shutdown under way) leaves no task running unleased.
+            kind, scope_id = record
+            self._leases.hold(
+                kind,
+                job_id,
+                scope_id,
+                cancel=lambda _reason: self.cancel_task(job_id),
+                stop=lambda: self.cancel_task(job_id),
+                epoch=epoch,
+            )
         began: list[bool] = []
 
         async def begun() -> None:
@@ -792,19 +827,9 @@ class EvalJobManager:
             # On the TASK's end, not in the coroutine: a task cancelled before its first step runs none of its
             # body, so nothing in it could hand back what its work was given.
             task.add_done_callback(lambda _task: None if began else self._discard(job_id, discard))
-        self._detached[job_id] = task
+        self._detached = MappingProxyType({**self._detached, job_id: task})
         if key is not None:
-            self._task_keys[job_id] = key
-        if record is not None and self._leases is not None:
-            kind, scope_id = record
-            self._leases.hold(
-                kind,
-                job_id,
-                scope_id,
-                cancel=lambda _reason: self.cancel_task(job_id),
-                stop=lambda: self.cancel_task(job_id),
-                epoch=epoch,
-            )
+            self._task_keys = MappingProxyType({**self._task_keys, job_id: key})
         return job_id
 
     def _discard(self, job_id: str, discard: Callable[[], Awaitable[None]]) -> None:
@@ -825,8 +850,12 @@ class EvalJobManager:
                 )
 
         releasing = asyncio.ensure_future(release())
-        self._discarding.add(releasing)
-        releasing.add_done_callback(self._discarding.discard)
+        self._discarding = self._discarding | {releasing}
+        releasing.add_done_callback(self._discarded)
+
+    def _discarded(self, releasing: asyncio.Future[None]) -> None:
+        """Forget a release that ended (:meth:`_discard`)."""
+        self._discarding = self._discarding - {releasing}
 
     def is_task_active(self, job_id: str) -> bool:
         """Whether a :meth:`start_task` task is tracked and not yet done."""
@@ -874,11 +903,13 @@ class EvalJobManager:
         :raises ConflictError: A live task or another holder already holds ``key``.
         """
         self._refuse_held(key)
-        self._held_keys[holder_id] = key
+        self._held_keys = MappingProxyType({**self._held_keys, holder_id: key})
         try:
             yield
         finally:
-            self._held_keys.pop(holder_id, None)
+            self._held_keys = MappingProxyType(
+                {held: value for held, value in self._held_keys.items() if held != holder_id}
+            )
 
     def _refuse_held(self, key: str) -> None:
         """Refuse a new holder of ``key`` while anything holds it — the one check :meth:`start_task` and :meth:`hold` share."""
@@ -912,7 +943,9 @@ class EvalJobManager:
             log.error(
                 "Task %s timed out after %.0fs (attribution=%s)", job_id, timed_out.elapsed_s, timed_out.attribution
             )
-            await self._end_task_record(job_id, f"its task ran out of its {timed_out.elapsed_s:.0f}s budget")
+            await self._end_task_record(
+                job_id, f"its task ran out of its {round_half_even(timed_out.elapsed_s, 0)}s budget"
+            )
         # prawduct:ok-broad-except — top-level task boundary: the work records its own ending; one it did not is written lost
         except Exception as broke:
             # NOSILENT: its record is written lost below, its cause this error, unless its work ended it first.
@@ -921,8 +954,10 @@ class EvalJobManager:
         finally:
             # Only after the work has returned or raised: a caller reading "not active" must find
             # the work's own record already written.
-            self._detached.pop(job_id, None)
-            self._task_keys.pop(job_id, None)
+            self._detached = MappingProxyType({held: value for held, value in self._detached.items() if held != job_id})
+            self._task_keys = MappingProxyType(
+                {held: value for held, value in self._task_keys.items() if held != job_id}
+            )
             if self._leases is not None:
                 self._leases.release(job_id)
                 self._leases.forget(job_id)
@@ -977,6 +1012,9 @@ class EvalJobManager:
         :raises ValueError: ``members`` is empty.
         :raises asyncio.CancelledError: The caller was cancelled while the runs were being saved; they
             were settled ``cancelled`` and none started.
+        :raises ConflictError: The process began shutting down while the runs were being saved, and holds no lease
+            meanwhile (:meth:`JobLeases.hold <threetears.evals.kernel.job_leases.JobLeases.hold>`): they were settled
+            ``cancelled`` with that cause, and none started.
         """
         if not members:
             raise ValueError("a launch group needs at least one run")
@@ -1026,9 +1064,22 @@ class EvalJobManager:
                 task.add_done_callback(lambda _task: slot.leave())
                 if on_member_end is not None:
                     task.add_done_callback(functools.partial(_tell_member_end, on_member_end, run.id))
-                self._tasks[run.id] = task
+                self._tasks = MappingProxyType({**self._tasks, run.id: task})
                 started.add(run.id)
-        except BaseException:
+        except BaseException as failed:
+            if isinstance(failed, ConflictError):
+                # A hold refused by a shutdown under way (JobLeases.hold): the loop awaits nothing, so it is refused
+                # before any member started. Every run left without a task is settled `cancelled` with that cause,
+                # rather than left `pending` for a slot nothing gives it.
+                unstarted = [run for run in runs if run.id not in started]
+                await _finish_even_if_cancelled(
+                    run_blocking(
+                        self._blocking_executor,
+                        self._settle_unstarted,
+                        unstarted,
+                        f"its launch was refused before it started: {failed.message}",
+                    )
+                )
             # A member left without a task is never told ended by its task, so whatever its siblings wait on from it
             # (an interleaved launch's turns) is told here, before the failure goes on.
             if on_member_end is not None:
@@ -1137,13 +1188,13 @@ class EvalJobManager:
         # to, and the run would go terminal carrying nothing. This lives on the
         # manager rather than in a local so every terminal write below derives it,
         # including branches added after this was written.
-        self._work_ran[run_id] = False
+        self._work_ran = MappingProxyType({**self._work_ran, run_id: False})
         try:
             async with slot.hold() if slot is not None else self._semaphore:
                 # Counted as executing only while it holds the slot, and uncounted as it leaves,
                 # before any terminal write outside it: a run queued behind this one may start the
                 # moment the slot is released, and must not see this one as still running.
-                self._executing.add(run_id)
+                self._executing = self._executing | {run_id}
                 try:
                     await self._set_status(run_id, scope_id, "running")
 
@@ -1151,12 +1202,12 @@ class EvalJobManager:
                         await self._update_progress(run_id, scope_id, progress)
 
                     async with self._job_timeout_factory(budget_s):
-                        self._work_ran[run_id] = True
+                        self._work_ran = MappingProxyType({**self._work_ran, run_id: True})
                         with job_running(run_id):
                             await work(progress_fn)
                     await self._set_status(run_id, scope_id, "completed")
                 finally:
-                    self._executing.discard(run_id)
+                    self._executing = self._executing - {run_id}
 
         except asyncio.CancelledError:
             # The reason goes to its own channel, not to ``error_details``: a human
@@ -1204,9 +1255,35 @@ class EvalJobManager:
             # stops do: nobody configured the account to run dry, and an operator has to act on it
             # (top up, raise the key's limit) before another launch can measure anything. The
             # message carries the spend the run had already incurred.
+            # The cost cap's record rides beside it when the cap set a running cell's judging aside after the
+            # refusal, so the cells it left unjudged are counted on the run however it stopped.
             # NOSILENT: written below as the run's ``exhausted`` status, the refusal in its error_details.
             log.warning("Job %s stopped: %s", run_id, exhausted)
-            await self._set_status(run_id, scope_id, "exhausted", error=str(exhausted))
+            await self._set_status(
+                run_id,
+                scope_id,
+                "exhausted",
+                error=str(exhausted),
+                budget_stops=list(exhausted.stops) or None,
+                exhausted_because="account_refused",
+            )
+        except ModelUnservedError as unserved:
+            # The provider does not serve the model the run's candidate names: every call naming it meets the same
+            # answer. Delivered results are persisted, the unserved cells among them, each lost to the test setup and
+            # never judged. The account's status, for the account's reasons: neither the harness nor the candidate
+            # failed, and the run is resumable once the model is served. ``exhausted_because`` tells the two apart,
+            # and ``error_details`` names the model and quotes the provider, since an operator has to act on it.
+            # NOSILENT: written below as the run's ``exhausted`` status, the model and the provider's words in its
+            # error_details.
+            log.warning("Job %s stopped: %s", run_id, unserved)
+            await self._set_status(
+                run_id,
+                scope_id,
+                "exhausted",
+                error=str(unserved),
+                budget_stops=list(unserved.stops) or None,
+                exhausted_because="model_unserved",
+            )
         except EvalJobTimeout as timed_out:
             # A designed stop, on the cost cap's terms: the budget is sized to the run's matrix
             # (``adaptive_job_timeout_s``, clamped to a cap an operator sets), and when it binds the
@@ -1247,12 +1324,17 @@ class EvalJobManager:
         finally:
             if self._leases is not None:
                 self._leases.release(run_id)
-            ended = self._recorded_end.pop(run_id, None)
+            ended = self._recorded_end.get(run_id)
+            self._recorded_end = MappingProxyType(
+                {held: value for held, value in self._recorded_end.items() if held != run_id}
+            )
             if ended is not None:
                 await self._tell_run_end(run_id, scope_id, ended)
-            self._tasks.pop(run_id, None)
-            self._cancel_reasons.pop(run_id, None)
-            self._work_ran.pop(run_id, None)
+            self._tasks = MappingProxyType({held: value for held, value in self._tasks.items() if held != run_id})
+            self._cancel_reasons = MappingProxyType(
+                {held: value for held, value in self._cancel_reasons.items() if held != run_id}
+            )
+            self._work_ran = MappingProxyType({held: value for held, value in self._work_ran.items() if held != run_id})
             if self._leases is not None:
                 self._leases.forget(run_id)
 
@@ -1289,11 +1371,13 @@ class EvalJobManager:
         budget_stop_reason: str | None = None,
         budget_stops: list[BudgetStop] | None = None,
         failed_because: KnownFailedBecause | None = None,
+        exhausted_because: KnownExhaustedBecause | None = None,
     ) -> None:
         """Update an EvalRun's status in storage.
 
         ``failed_because`` is written beside a ``failed`` status by the branch that knows the kind of failure
-        (:attr:`~threetears.evals.schema.EvalRun.failed_because`).
+        (:attr:`~threetears.evals.schema.EvalRun.failed_because`), and ``exhausted_because`` beside an ``exhausted``
+        one by the branch that knows what gave out (:attr:`~threetears.evals.schema.EvalRun.exhausted_because`).
 
         ``error``, ``cancellation_reason`` and ``budget_stop_reason`` are separate
         channels and the caller picks one, at the boundary where it knows which
@@ -1403,6 +1487,8 @@ class EvalJobManager:
                 data["budget_stops"] = [stop.model_dump(mode="json") for stop in budget_stops]
             if failed_because is not None:
                 data["failed_because"] = failed_because
+            if exhausted_because is not None:
+                data["exhausted_because"] = exhausted_because
             if record_empty_matrix and run.completeness is None:
                 data["completeness"] = summarize_completeness(run, []).to_dict()
             if status in TERMINAL_RUN_STATUSES:
@@ -1455,7 +1541,7 @@ class EvalJobManager:
                 status,
             )
         elif status in TERMINAL_RUN_STATUSES:
-            self._recorded_end[run_id] = status
+            self._recorded_end = MappingProxyType({**self._recorded_end, run_id: status})
 
         self._safe_broadcast(run_id, {"status": status})
 

@@ -26,6 +26,7 @@ from threetears.agent.intention.embedding_width import (
 )
 from threetears.agent.intention.migrations import register as register_intention
 from threetears.conversations.migrations import register as register_conversations
+from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationFailedError, MigrationRunner
@@ -42,7 +43,7 @@ async def _migrate(url: str, schema: str, **register_kwargs: Any) -> None:
     conn = await asyncpg.connect(url)
     try:
         await conn.execute(f'SET search_path TO "{schema}", public')
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
+        await runner.apply_for_agent_schema(AsyncpgStore(conn))
     finally:
         await conn.close()
 
@@ -128,7 +129,7 @@ class TestAConfiguredWidth:
         conn = await _connect(url, schema)
         try:
             assert await _column_type(conn, schema) == "vector(1536)"
-            await verify_embedding_width(AsyncpgStore(conn), 1536)  # type: ignore[arg-type]
+            await verify_embedding_width(AsyncpgStore(conn), 1536)
         finally:
             await conn.close()
         pool = await make_pool(url, schema)
@@ -145,7 +146,22 @@ class TestAConfiguredWidth:
             await pool.close()
 
     async def test_postgres_refuses_a_width_above_two_thousand_before_any_ddl(self, pg_schema: tuple[str, str]) -> None:
+        # YugabyteDB's ybhnsw indexes up to 16,000 dimensions, so there the same width is taken and indexed
         url, schema = pg_schema
+        conn = await _connect(url, schema)
+        try:
+            on_yugabyte = await known_on_yugabyte(conn)
+        finally:
+            await conn.close()
+        if on_yugabyte:
+            await _migrate(url, schema, embedding_dim=2001)
+            conn = await _connect(url, schema)
+            try:
+                assert await _column_type(conn, schema) == "vector(2001)"
+                assert await _embedding_index_definitions(conn, schema), "the 2,001-wide column was not indexed"
+            finally:
+                await conn.close()
+            return
         with pytest.raises(MigrationFailedError) as raised:
             await _migrate(url, schema, embedding_dim=2001)
         cause = raised.value.__cause__
@@ -166,9 +182,9 @@ class TestAnExistingSchema:
         conn = await _connect(url, schema)
         try:
             store = AsyncpgStore(conn)
-            await verify_embedding_width(store, 1024)  # type: ignore[arg-type]
+            await verify_embedding_width(store, 1024)
             with pytest.raises(EmbeddingWidthMismatch) as raised:
-                await verify_embedding_width(store, 1536)  # type: ignore[arg-type]
+                await verify_embedding_width(store, 1536)
         finally:
             await conn.close()
         assert raised.value.table == "intentions"
@@ -186,7 +202,7 @@ class TestAnExistingSchema:
             assert set(before) == {"ix_intentions_embedding_hnsw"}
             options_before = await _embedding_index_options(conn, schema)
 
-            cleared = await resize_embedding_width(AsyncpgStore(conn), 1536)  # type: ignore[arg-type]
+            cleared = await resize_embedding_width(AsyncpgStore(conn), 1536)
 
             assert cleared == 1
             assert await _column_type(conn, schema) == "vector(1536)"

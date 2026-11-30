@@ -34,8 +34,8 @@ JSON_OBJECT_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
 #: (re-sends of a severed body, SDK retries, their back-off sleeps). The host answers it, because only
 #: the host knows its client: how many calls one request can become, how long it sleeps between them,
 #: and how slowly a finishing call may write. Every wall-clock ceiling the engine derives over a
-#: request (``Ceilings().generation_ceiling_s``, ``Ceilings().judge_phase_ceiling_s``
-#: of :class:`~threetears.evals.run.Ceilings`, and :func:`~threetears.evals.analysis.reporter_cell_timeout_s`) is a count of requests times this, so
+#: request (``Ceilings().writer_ceiling_s`` and ``Ceilings().judge_phase_ceiling_s`` of
+#: :class:`~threetears.evals.run.Ceilings`) is a count of requests times this, so
 #: an answer below the client's real worst case cancels requests that were still going to finish,
 #: after they were billed. On the package's ``Model``, the resends of a declined call all end within
 #: one request's timeout of the first attempt (:class:`~threetears.evals.providers.DeclinedRetry`), so
@@ -196,11 +196,15 @@ class CompletionProtocolDefect(TypeError):
         self.calls = 0
         self.model: str | None = None
         self.served_model: str | None = None
+        self.served_provider: str | None = None
         self.input_tokens: int | None = None
         self.output_tokens: int | None = None
         self.reasoning_tokens: int | None = None
         self.cost_usd: float | None = None
         self.price_source: str | None = None
+        #: Sends of those calls that broke before any response began and were resent, which the provider may have
+        #: billed and ``cost_usd`` does not hold; ``None`` when none was counted.
+        self.maybe_billed_sends: int | None = None
         problem = (
             f"{self.completion_type}'s optional `{member}` is not what the CompletionResult protocol documents: {why}"
             if optional
@@ -289,6 +293,13 @@ class CompletionClient(Protocol):
     provider that enforces it, or translates to the nearest mode its provider has (JSON mode, a tool's input
     schema); the engine validates the reply on return either way. ``None`` lets the provider default apply.
 
+    **A client that is not the shipped ``Model`` prices its own calls.** The pricing port
+    (``threetears.evals.providers.Pricer``) covers every ``Model`` call, which is every client the engine
+    ships. A host's own client is its own pricer: its ``price_ceiling``, where it has one, is the bound the engine
+    holds each call to (``None``, or no such member, is a call it cannot bound), and its completion's ``cost_usd``
+    and ``price_source`` are recorded exactly as reported. A missing cost is recorded and read as unpriced, never as
+    ``$0``.
+
     **``generate`` must be safe to call concurrently on one instance.** The judge
     caches one client per ``(model, temperature)`` and scores a result's dimensions
     at once on it (``eval.judge_concurrency``), so an implementation that binds a
@@ -352,8 +363,14 @@ class BoundCompletionClient(CompletionClient, Protocol):
     call rather than a re-derivation of the host's cascade.
     """
 
-    #: The model this client calls, as the host resolved it.
-    model_name: str
+    @property
+    def model_name(self) -> str:
+        """The model this client calls, as the host resolved it.
+
+        Read-only to the engine, so a client may hold it as a plain attribute or answer it from a property (a
+        recording client names the model its recording holds).
+        """
+        ...
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         """The most one :meth:`generate` with this prompt pair can cost, in dollars, or ``None`` when it cannot say.
@@ -377,16 +394,22 @@ class PricedCompletion(Protocol):
     :class:`BoundCompletionClient` and :class:`VariationLLM` both satisfy it.
     """
 
-    #: The model this client calls, as the host resolved it — what the call is priced and recorded as.
-    model_name: str
+    @property
+    def model_name(self) -> str:
+        """The model this client calls, as the host resolved it — what the call is priced and recorded as.
+
+        Read-only to the engine, so a client may hold it as a plain attribute or answer it from a property.
+        """
+        ...
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         """The most one :meth:`generate` with this prompt pair can cost, in dollars, or ``None`` when it cannot say.
 
-        A CEILING, not an estimate: the host's rate for :attr:`model_name` applied to a bound on the
-        prompt's tokens and to the output cap it built this client with, reasoning included, times
+        A ceiling on the rates it is built from: the host's rate for :attr:`model_name` applied to a bound on
+        the prompt's tokens and to the output cap it built this client with, reasoning included, times
         every attempt the client makes for one request (a re-sent severed body is billed twice). A
-        figure below what the call can cost lets a call past the cap it was admitted under.
+        figure below what the call can cost at those rates lets a call past the cap it was admitted under.
+        The shipped ``Model`` says when those rates are an estimate (``Model.ceiling_is_estimate``).
 
         ``None`` is "this client cannot bound the call" — no rate for its model — and an out-of-run
         call under an enforced cap is then refused rather than made, since unknown is not $0.
@@ -455,8 +478,14 @@ class VariationLLM(SimulatorLLM, Protocol):
     (:data:`~threetears.evals.kernel.host.eval_host.CompletionRole`) satisfies it.
     """
 
-    #: The model this client calls, as the host resolved it.
-    model_name: str
+    @property
+    def model_name(self) -> str:
+        """The model this client calls, as the host resolved it.
+
+        Read-only to the engine, so a client may hold it as a plain attribute or answer it from a property (a
+        recording client names the model its recording holds).
+        """
+        ...
 
     def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
         """The most one :meth:`generate` with this prompt pair can cost — see :meth:`PricedCompletion.price_ceiling`.
@@ -469,9 +498,13 @@ class VariationLLM(SimulatorLLM, Protocol):
 #: Whose failure a raised completion call was, as the host's describer reads it
 #: (:attr:`ProviderFailure.owner`): the calling ``account`` (refused for every model behind
 #: the key), the ``provider`` (it declined to serve the call at that moment: a rate limit, 429, or
-#: the provider overloaded or unavailable, 529 or 503), or the ``candidate`` (anything else,
-#: charged to whoever made the call).
-FailureOwner = Literal["account", "provider", "candidate"]
+#: the provider overloaded or unavailable, 529 or 503), ``unserved`` (the provider does not serve the
+#: model the call named: retired, unknown, or not a valid model id, so every call naming it gets the
+#: same answer), or the ``candidate`` (anything else, charged to whoever made the call).
+#:
+#: ``unserved`` is an option a host's own describer may return, never one it must: a describer that
+#: never returns it keeps working, and a retired model's calls are then charged as the candidate's.
+FailureOwner = Literal["account", "provider", "unserved", "candidate"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,7 +539,10 @@ class ProviderFailure:
     answer, and a caller excludes the cell and stops the run (``CandidateOutput.account_refused``).
     ``"provider"``: the provider declined to serve the call at that moment — a rate limit (429), or
     the provider overloaded or unavailable (529, 503) — which says nothing about the model and would
-    meet any request, so a caller excludes the cell and the run goes on. ``"candidate"``:
+    meet any request, so a caller excludes the cell and the run goes on. ``"unserved"``: the provider
+    does not serve the model the call named (retired, unknown, not a valid model id), so every call
+    naming that model meets the same answer: the cell is lost to the test setup, never judged, and a
+    run whose cells keep meeting it stops (``CandidateOutput.model_unserved``). ``"candidate"``:
     anything else, charged to whoever made the call. It is a field of the port rather than a
     type eval matches on because only the host knows its client's error types; a describer that
     cannot tell says ``"candidate"``, and the failure is then charged as any other. An owner
@@ -524,6 +560,37 @@ class ProviderFailure:
             raise ValueError(
                 f"ProviderFailure.owner is {self.owner!r}; it is one of {', '.join(get_args(FailureOwner))}"
             )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ModelListing:
+    """What a provider's own list of the models it serves said of one model, read as a launch was admitted.
+
+    The answer a host's client factory gives when it offers ``async model_listing(model, *, role)``: the engine asks
+    it of every model an arm names before the arm is priced, and refuses an arm naming a model its provider no longer
+    lists, since every call to it would fail. ``listed`` is ``None`` when the list could not be read now: the launch
+    goes ahead and says the check was skipped, and why. A factory answers ``None`` instead of a listing for a model
+    whose provider it reads no list of, and a factory without the method answers nothing: there is no check to make.
+    A price taken from past runs never stands in for a listing.
+
+    :ivar provider: The provider whose list was read, as the factory names it.
+    :ivar listed: Whether the list names the model; ``None`` when no current list could be read.
+    :ivar detail: The list and when it was read, or why no current one could be.
+    """
+
+    provider: str
+    listed: bool | None
+    detail: str
+
+    def __post_init__(self) -> None:
+        """Refuse a listing that names no provider or says nothing.
+
+        :raises ValueError: ``provider`` or ``detail`` is blank.
+        """
+        if not self.provider.strip():
+            raise ValueError("a model listing names the provider whose list was read; provider is blank")
+        if not self.detail.strip():
+            raise ValueError("a model listing says which list it read, or why none could be; detail is blank")
 
 
 class ProviderFailureDescriber(Protocol):
@@ -558,6 +625,7 @@ __all__ = [
     "CompletionResult",
     "FailureOwner",
     "JSON_OBJECT_RESPONSE_FORMAT",
+    "ModelListing",
     "OPTIONAL_COMPLETION_ATTRIBUTES",
     "PricedCompletion",
     "ProviderFailure",

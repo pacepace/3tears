@@ -42,10 +42,12 @@ import asyncio
 import dataclasses
 import json
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import aclosing
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
+from uuid import uuid7
 
 from nats.errors import ConnectionClosedError as _NatsConnectionClosedError
 from nats.errors import Error as NatsError
@@ -61,43 +63,74 @@ from nats.js.api import (
     StreamConfig,
     StreamInfo,
 )
-from nats.js.errors import APIError, KeyNotFoundError, KeyWrongLastSequenceError, ServiceUnavailableError
-from threetears.observe import contain, get_logger
+from nats.js.errors import (
+    APIError,
+    KeyDeletedError,
+    KeyNotFoundError,
+    KeyWrongLastSequenceError,
+    ServiceUnavailableError,
+)
+from nats.js.errors import NoStreamResponseError as NatsNoStreamResponseError
+from nats.js.errors import NotFoundError as NatsNotFoundError
+from threetears.observe import BuildOnce, contain, get_logger
 from threetears.observe.resilience import retry_bounded
 
 from threetears.nats.diagnostics import kv_grant_remedy, kv_timeout_remedy
 from threetears.nats._stream_listing import stream_subjects
-from threetears.nats._publish import run_bounded
+from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.errors import (
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
+    KvFullError,
+    KvReadRefusedError,
+    KvStoreExhaustedError,
+    KvValueTooLargeError,
     NatsClientError,
+    PublishError,
     PublishTimeoutError,
     StreamSubjectsOverlapError,
 )
 from threetears.nats import kv_watch
+from threetears.nats.capabilities import ChangeLogBinder, KvPublisher, TypedSubscriber
+from threetears.nats.change_log import (
+    CHANGE_LOG_CLEANUP_FLOOR_METADATA,
+    CHANGE_LOG_CONTINUES_METADATA,
+    CHANGE_LOG_RESTORING_METADATA,
+    CHANGE_LOG_COVERED_FROM_METADATA,
+    CHANGE_LOG_INCARNATION_METADATA,
+    ChangeLogEntry,
+    ChangeLogState,
+    cleanup_floor_metadata,
+    published_cleanup_floor,
+)
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
 from threetears.nats.own_consumer import delivered_by_own_consumer, random_consumer_name
-from threetears.nats.raw_errors import is_bucket_not_found
+from threetears.nats.raw_errors import api_description, api_err_code, is_bucket_not_found
 from threetears.nats.subject_permissions import kv_stream_name
 
 if TYPE_CHECKING:
+    from nats.aio.client import Client as _NatsPyClient
     from nats.aio.msg import Msg
     from nats.aio.subscription import Subscription as _NatsSubscription
     from nats.js.kv import KeyValue
 
-    from threetears.nats.client import NatsClient
+    from threetears.nats.client import NatsClient, PublishPin
+    from threetears.nats.subjects import Subject
 
 __all__ = [
     "DEFAULT_KV_TIMINGS",
+    "AgedMarkerPurge",
     "RECONCILED_KV_STREAM_FIELDS",
     "REQUESTABLE_KV_STREAM_FIELDS",
     "KvDeclaring",
     "KvDeclaringClient",
     "KvRestoredHook",
+    "KvStreamClient",
     "KvStreamOpening",
     "KvTimings",
+    "NatsChangeLog",
+    "NatsClientLike",
     "NatsKvBucket",
     "build_kv_stream_config",
     "kv_stream_differences",
@@ -124,6 +157,9 @@ _KV_DUPLICATE_WINDOW_SECONDS = 120.0
 #: not make that distinction -- it falls through to ``update_stream`` for every
 #: non-overlap failure, refusals included -- so the arm is built here.
 _JS_ERR_STREAM_NAME_IN_USE = 10058
+
+#: JetStream's "replicas > 1 not supported in non-clustered mode": a single-node broker
+_JS_ERR_REPLICAS_UNSUPPORTED: Final = 10074
 
 #: JetStream API error codes that say the server is up but cannot serve the stream RIGHT NOW: the
 #: answers a broker gives while it restarts or rolls, until the stream's replicas recover and a
@@ -354,6 +390,37 @@ _KEY_WATCH_CONSUMER_PREFIX: Final[str] = "kw_"
 #: how many keys one listing reads at once, each by the read :meth:`NatsKvBucket.get` makes
 _KEY_READS_IN_FLIGHT: Final[int] = 32
 
+#: the most keys one batched direct get names (``multi_last``): a few hundred bytes each, far under a request's
+#: payload, and the server answers each key's message as its own reply
+_KEYS_A_BATCH_GET: Final = 500
+
+#: how long a bucket's first batched direct get waits for its first reply before it is taken as refused: a
+#: publish the connection's grant refuses is never answered, and the read would otherwise wait out its deadline
+_BATCH_GET_PROBE_SECONDS: Final = 1.0
+
+#: the buckets whose batched direct get went unanswered in this process: read one key at a time from then on
+_BATCH_GET_REFUSED: BuildOnce[str, bool] = BuildOnce()
+
+#: the buckets whose batched direct get has been answered in this process: no probe deadline from then on
+_BATCH_GET_ANSWERED: BuildOnce[str, bool] = BuildOnce()
+
+
+def _say_batch_get_refused(bucket: str) -> bool:
+    """WARN, once per bucket (through :data:`_BATCH_GET_REFUSED`), that its batched reads go unanswered.
+
+    :param bucket: the bucket's full name
+    :ptype bucket: str
+    :return: True, the mark that it is read a key at a time from now on
+    :rtype: bool
+    """
+    log.warning(
+        "a batched KV read went unanswered (the connection's grant refuses the body-carried "
+        "direct get); reading this bucket a key at a time from now on",
+        extra={"extra_data": {"bucket": bucket}},
+    )
+    return True
+
+
 #: Characters that make a subject token a wildcard or split it. A watched key must be literal: the
 #: grant names it literally, and a wildcard filter would be a different consumer from the one granted.
 _KEY_WATCH_FORBIDDEN: Final[frozenset[str]] = frozenset({"*", ">", " ", "\t", "\r", "\n"})
@@ -362,8 +429,9 @@ _KEY_WATCH_FORBIDDEN: Final[frozenset[str]] = frozenset({"*", ">", " ", "\t", "\
 #:
 #: Module-level because :class:`NatsKvBucket` declares ``__slots__`` and because the
 #: throttle should hold across bucket handles for the same name -- a re-open mints a new
-#: instance, and a reconnect loop must not reset the throttle on every attempt.
-_last_timeout_remedy_log: dict[str, float] = {}
+#: instance, and a reconnect loop must not reset the throttle on every attempt. Replaced whole, never changed in place
+#: (decision 46).
+_last_timeout_remedy_log: Mapping[str, float] = MappingProxyType({})
 
 
 def _msg_ttl_seconds(ttl: timedelta | None) -> float | None:
@@ -410,11 +478,65 @@ _BOUNDED_CALL_FAILURES: Final[tuple[type[Exception], ...]] = (*_NATS_CALL_FAILUR
 _OPERATION_FAILURES: Final[tuple[type[Exception], ...]] = (*_BOUNDED_CALL_FAILURES, KvError)
 
 
+#: JetStream's generic "stream store failed", which carries the store's own error as its description.
+_JS_ERR_STORE_FAILED: Final = 10077
+
+#: the store error a stream at its ``max_bytes`` reports, as the description of a store failure. KV
+#: streams discard NEW, so a write past the bound is refused rather than evicting an older key.
+_MAX_BYTES_EXCEEDED: Final = "maximum bytes exceeded"
+
+#: an account's own storage limit, for file and for memory storage, and its overall resource limit:
+#: a configured bound reached, like the bucket's own ``max_bytes``. From nats-server's
+#: ``server/errors.json``: ``10047`` ``JSStorageResourcesExceededErr``, ``10028``
+#: ``JSMemoryResourcesExceededErr``, ``10002`` ``JSAccountResourcesExceededErr``.
+_JS_ERR_ACCOUNT_LIMIT_REACHED: Final[frozenset[int]] = frozenset({10002, 10028, 10047})
+
+#: ``10023`` ``JSInsufficientResourcesErr``: the server's JetStream has no storage left at all.
+_JS_ERR_INSUFFICIENT_RESOURCES: Final = 10023
+
+#: ``10054`` ``JSStreamMessageExceedsMaximumErr``: a message over the stream's ``max_msg_size``.
+_JS_ERR_MESSAGE_TOO_LARGE: Final = 10054
+
+
+type _RoomOrSizeRefusal = type[KvFullError] | type[KvStoreExhaustedError] | type[KvValueTooLargeError]
+
+
+def _refusal_for_its_room_or_size(cause: BaseException) -> _RoomOrSizeRefusal | None:
+    """the typed error a write refused for want of room, or for its size, raises; ``None`` for anything else.
+
+    These refusals are the server answering, or the client measuring, so a re-open and a retry
+    meet the same answer: :meth:`NatsKvBucket._run_with_reopen` raises them at once.
+
+    :param cause: what the KV call raised
+    :ptype cause: BaseException
+    :return: :class:`KvFullError`, :class:`KvStoreExhaustedError` or :class:`KvValueTooLargeError`,
+        or ``None`` when ``cause`` is none of those refusals
+    :rtype: _RoomOrSizeRefusal | None
+    """
+    if isinstance(cause, _NatsMaxPayloadError):
+        return KvValueTooLargeError
+    if not isinstance(cause, APIError):
+        return None
+    code = api_err_code(cause)
+    description = api_description(cause).lower()
+    if code == _JS_ERR_STORE_FAILED and _MAX_BYTES_EXCEEDED in description:
+        return KvFullError
+    if code in _JS_ERR_ACCOUNT_LIMIT_REACHED:
+        return KvFullError
+    if code == _JS_ERR_INSUFFICIENT_RESOURCES:
+        return KvStoreExhaustedError
+    if code == _JS_ERR_MESSAGE_TOO_LARGE:
+        return KvValueTooLargeError
+    return None
+
+
 def _kv_error(message: str, *, bucket: str, cause: BaseException) -> KvError:
     """the typed error a failed KV call surfaces as: an absent bucket gets its own type.
 
     Built here for every operation that runs through :meth:`NatsKvBucket._run_op` -- the reads, the
-    writes and ``date_created`` -- and for a key listing's consumer create. Other paths build their
+    writes and ``date_created`` -- and for a key listing's consumer create. A write refused for want
+    of room, or for its size, gets its own type too (:func:`_refusal_for_its_room_or_size`), so a
+    full bucket never reads as an outage. Other paths build their
     own error, each naming a remedy only it knows: the opens (:func:`open_kv_stream`,
     :func:`_bind_when_declared`, :func:`_live_stream_config`) name the declarer, or the remedy
     :func:`_failure_remedy` chooses for what the server answered, a key
@@ -434,9 +556,17 @@ def _kv_error(message: str, *, bucket: str, cause: BaseException) -> KvError:
     :return: the error to raise
     :rtype: KvError
     """
+    error: KvError
     if is_bucket_not_found(cause):
-        return KvBucketNotFoundError(message, bucket=bucket)
-    return KvError(message)
+        error = KvBucketNotFoundError(message, bucket=bucket)
+    else:
+        refusal = _refusal_for_its_room_or_size(cause)
+        error = KvError(message) if refusal is None else refusal(message, bucket=bucket)
+    if isinstance(cause, APIError):
+        error.server_error_code = api_err_code(cause)
+    elif isinstance(cause, KvError):
+        error.server_error_code = cause.server_error_code
+    return error
 
 
 def build_kv_stream_config(
@@ -978,7 +1108,18 @@ async def reconcile_kv_stream(
         or a concurrent process recreated the bucket with a storage other than the declared one
     :raises StreamSubjectsOverlapError: a recreate found the bucket's subjects owned by another stream
     """
-    live = await _live_stream_config(js=js, full_name=full_name, stream=config.name)
+    try:
+        live = await _live_stream_config(js=js, full_name=full_name, stream=config.name)
+    except KvBucketNotFoundError:
+        if not owns_bucket:
+            raise
+        # an owner's create found the name taken, and the stream is gone by the time it reads it: a concurrent
+        # owner deleted it to recreate it, and is between its delete and its create. the bucket is coming back,
+        # so this owner creates it with the declared shape -- or, when the other owner's create lands first,
+        # re-reads it and reconciles what it finds
+        created, live = await _create_owned_after_concurrent_delete(js=js, full_name=full_name, config=config)
+        if created:
+            return True
     differences = kv_stream_differences(requested=config, actual=live)
     recreated = False
     if owns_bucket and any(field in differences for field in _OWNED_RECREATE_KV_STREAM_FIELDS):
@@ -1009,6 +1150,46 @@ async def reconcile_kv_stream(
         reconciled_fields=reconciled_fields,
     )
     return recreated
+
+
+async def _create_owned_after_concurrent_delete(
+    *, js: Any, full_name: str, config: StreamConfig
+) -> tuple[bool, StreamConfig]:
+    """create an owned bucket a concurrent owner deleted mid-recreate, or read the one its create made.
+
+    :param js: connected JetStream context
+    :ptype js: Any
+    :param full_name: fully-qualified bucket name
+    :ptype full_name: str
+    :param config: the declared config
+    :ptype config: StreamConfig
+    :return: whether this call created the stream, and the stream's config (the declared one when it did, the
+        live one the concurrent owner's create made when it did not)
+    :rtype: tuple[bool, StreamConfig]
+    :raises KvError: the create was refused for any reason but the name being taken again
+    :raises StreamSubjectsOverlapError: another stream owns the bucket's subjects
+    """
+    created = True
+    live = config
+    try:
+        await js.add_stream(config)
+    except _NATS_CALL_FAILURES as exc:
+        _raise_if_subjects_overlap(exc, full_name=full_name, config=config)
+        if getattr(exc, "err_code", None) != _JS_ERR_STREAM_NAME_IN_USE:
+            raise _kv_error(
+                f"declaring KV bucket {full_name!r} failed: a concurrent declarer deleted its stream to recreate "
+                f"it, and creating it here was refused: {exc}. {_refusal_remedy(exc, full_name=full_name)}",
+                bucket=full_name,
+                cause=exc,
+            ) from exc
+        # the concurrent owner's create landed first: its bucket is the one that stands, reconciled from here
+        created = False
+        live = await _live_stream_config(js=js, full_name=full_name, stream=config.name)
+    log.info(
+        "JetStream KV bucket was mid-recreate by a concurrent declarer when this declarer read it",
+        extra={"extra_data": {"bucket": full_name, "created_here": created}},
+    )
+    return created, live
 
 
 async def _recreate_owned_kv_stream(
@@ -1224,8 +1405,8 @@ def _is_stream_temporarily_unavailable(exc: BaseException | None) -> bool:
     :rtype: bool
     """
     return isinstance(exc, APIError) and (
-        exc.err_code in _JS_ERR_STREAM_TEMPORARILY_UNAVAILABLE
-        or (isinstance(exc, ServiceUnavailableError) and exc.err_code is None)
+        api_err_code(exc) in _JS_ERR_STREAM_TEMPORARILY_UNAVAILABLE
+        or (isinstance(exc, ServiceUnavailableError) and api_err_code(exc) is None)
     )
 
 
@@ -1401,6 +1582,30 @@ def _render_differences(differences: dict[str, tuple[Any, Any]]) -> str:
     )
 
 
+@runtime_checkable
+class KvStreamClient(Protocol):
+    """What a bucket holds its client for: the slice of :class:`~threetears.nats.NatsClient` that
+    :meth:`NatsKvBucket.open`, the bucket's own operations and its key watches use.
+
+    The bucket binds a nats-py KV handle through the client's current connection (``raw``), runs its
+    stream and consumer calls on a JetStream context (``jetstream_context``), re-binds when ``raw`` has
+    moved to a successor connection, and asks ``is_closed`` whether a watch's closed connection means
+    the client itself is gone; listing its keys and removal markers asks the stream's subjects with a raw
+    request (``request_raw``). A caller that opens a bucket by its full name types its client by this
+    (with whatever other slices it uses) rather than by the whole client.
+    """
+
+    @property
+    def raw(self) -> _NatsPyClient: ...
+
+    @property
+    def is_closed(self) -> bool: ...
+
+    def jetstream_context(self) -> Any: ...
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta = ...) -> bytes: ...
+
+
 class _KvHandleBinding(NamedTuple):
     """what one open of a bucket produces, before it is put on a :class:`NatsKvBucket`.
 
@@ -1418,7 +1623,7 @@ class _KvHandleBinding(NamedTuple):
 
 async def _bind_kv_handle(
     *,
-    client: NatsClient,
+    client: KvStreamClient,
     full_name: str,
     ttl: timedelta | None,
     storage: str,
@@ -1438,7 +1643,7 @@ async def _bind_kv_handle(
     :meth:`NatsKvBucket._reopen`, which refreshes an existing bucket in place with it.
 
     :param client: connected wrapper client
-    :ptype client: NatsClient
+    :ptype client: KvStreamClient
     :param full_name: fully-qualified bucket name
     :ptype full_name: str
     :param ttl: TTL for entries; ``None`` for no expiry
@@ -1507,6 +1712,27 @@ async def _bind_kv_handle(
     return _KvHandleBinding(kv=opening.kv, entry_ttl=entry_ttl, bound_to=bound_to, created=opening.created)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class AgedMarkerPurge:
+    """what one page of :meth:`NatsKvBucket.purge_aged_removal_markers` read and purged.
+
+    :ivar read: the messages the page read, the one that stopped it included
+    :ivar purged: the removal markers stored before the cutoff that it purged (without ``apply``, found)
+    :ivar oldest_marker: when the oldest of those markers was stored; ``None`` when the page found none
+    :ivar next_sequence: the stream sequence the next page starts at. Every message below it the page read
+        is a value it kept or a marker it purged, and a marker is never written below a sequence already read
+        (a delete appends), so a walk resumed here misses no marker the cutoff covers
+    :ivar done: the page reached the end of the stream or a message stored at or after the cutoff, past which
+        every message is younger; ``False`` when it stopped at its message budget with more left to read
+    """
+
+    read: int
+    purged: int
+    oldest_marker: datetime | None
+    next_sequence: int
+    done: bool
+
+
 class NatsKvBucket:
     """one JetStream KV bucket.
 
@@ -1515,7 +1741,7 @@ class NatsKvBucket:
     lifetime; do not cache across client recreations.
 
     :param client: connected wrapper client owning this bucket
-    :ptype client: NatsClient
+    :ptype client: KvStreamClient
     :param full_name: fully-qualified bucket name (``{namespace}-{suffix}``)
     :ptype full_name: str
     :param kv: underlying nats-py KeyValue handle
@@ -1568,7 +1794,7 @@ class NatsKvBucket:
     def __init__(
         self,
         *,
-        client: NatsClient,
+        client: KvStreamClient,
         full_name: str,
         kv: KeyValue,
         ttl: timedelta | None,
@@ -1653,7 +1879,7 @@ class NatsKvBucket:
     async def open(
         cls,
         *,
-        client: NatsClient,
+        client: KvStreamClient,
         full_name: str,
         ttl: timedelta | None,
         storage: str,
@@ -1682,7 +1908,7 @@ class NatsKvBucket:
         form and racing whatever startup hook reconciles it.
 
         :param client: connected wrapper client
-        :ptype client: NatsClient
+        :ptype client: KvStreamClient
         :param full_name: fully-qualified bucket name
         :ptype full_name: str
         :param ttl: TTL for entries; ``None`` for no expiry
@@ -1871,7 +2097,17 @@ class NatsKvBucket:
             # PublishTimeoutError, not this line.
             self._log_timeout_remedy()
             raise
+        except KeyNotFoundError, KeyDeletedError:
+            # A key's absence is the server's answer about the key, never a transport failure: a re-open finds the
+            # same bucket and the same absence, after a misleading "transport error" line. An operation that expects
+            # it passes it through; one that does not gets it as its KvError, without the re-open.
+            raise
         except _NATS_CALL_FAILURES as exc:  # transport failure: self-heal once, then let it surface
+            if _refusal_for_its_room_or_size(exc) is not None:
+                # a full bucket, an exhausted server or a value over the stream's size limit: the
+                # server ANSWERED, and answers the same after a re-open. The caller's KvError wrap
+                # gives it its type.
+                raise
             contain(
                 exc, log=log, what="KV operation failed on a transport error; reopening the bucket and retrying once"
             )
@@ -1917,6 +2153,7 @@ class NatsKvBucket:
         :return: nothing
         :rtype: None
         """
+        global _last_timeout_remedy_log
         now = time.monotonic()
         last = _last_timeout_remedy_log.get(self._full_name)
         # ABSENCE means never logged, not ``0.0``. ``time.monotonic()`` is time since
@@ -1928,7 +2165,7 @@ class NatsKvBucket:
         if last is not None and now - last < self._timings.timeout_remedy_log_interval_seconds:
             log.debug("KV operation timed out on %s (remedy already logged)", self._full_name)
             return
-        _last_timeout_remedy_log[self._full_name] = now
+        _last_timeout_remedy_log = MappingProxyType({**_last_timeout_remedy_log, self._full_name: now})
         log.error(kv_timeout_remedy(self._full_name), extra={"extra_data": {"bucket": self._full_name}})
 
     async def _bounded(self, op: Any) -> Any:
@@ -2038,6 +2275,105 @@ class NatsKvBucket:
         revision = int(entry.revision) if entry.revision is not None else 0
         return (bytes(entry.value) if entry.value is not None else None, revision)
 
+    async def get_latest_many(
+        self, *, keys: Sequence[str], batched: bool = False
+    ) -> dict[str, tuple[bytes | None, int]]:
+        """:meth:`get_latest` of many keys: a few at a time, or, ``batched``, a batched direct get of each key's
+        latest message.
+
+        Batched, one ``$JS.API.DIRECT.GET`` request names up to :data:`_KEYS_A_BATCH_GET` keys (``multi_last``)
+        and the server answers every one's latest message, then an end-of-batch status: a request a few hundred
+        keys, not one a key (NATS 2.11 and later, on a bucket that allows direct gets; 1,000 keys in 16 ms against
+        103 ms read 32 at a time, measured). **Only for a connection granted the body-carried read:** the batched
+        request names its keys in the body, on ``$JS.API.DIRECT.GET.<stream>`` with no subject tail, which a pod's
+        scoped grant refuses by design (:mod:`threetears.nats.user_jwt`), and a refused publish is never answered:
+        the read would wait out its deadline. Where the server or the bucket answers it cannot (an older server,
+        a bucket without direct gets), or the handle has no connection of the client's, each key is read with
+        :meth:`get_latest`: the same answers, more requests.
+
+        :param keys: the keys to read
+        :ptype keys: Sequence[str]
+        :param batched: read in batched direct gets; only on a connection granted the body-carried read
+        :ptype batched: bool
+        :return: each key -> ``(value, revision)`` exactly as :meth:`get_latest` answers it
+        :rtype: dict[str, tuple[bytes | None, int]]
+        :raises KvError: on transport failure
+        """
+        named = list(dict.fromkeys(keys))
+        found: dict[str, tuple[bytes | None, int]] = {}
+        for start in range(0, len(named), _KEYS_A_BATCH_GET):
+            chunk = named[start : start + _KEYS_A_BATCH_GET]
+            usable = batched and self._bound_to is not None and _BATCH_GET_REFUSED.peek(self._full_name) is None
+            answered = await self._batch_get_latest(chunk) if usable else None
+            if answered is None:
+                limit = asyncio.Semaphore(_KEY_READS_IN_FLIGHT)
+
+                async def one(key: str) -> tuple[str, tuple[bytes | None, int]]:
+                    async with limit:
+                        return key, await self.get_latest(key=key)
+
+                answered = dict(await asyncio.gather(*(one(key) for key in chunk)))
+            found.update(answered)
+        return found
+
+    async def _batch_get_latest(self, keys: Sequence[str]) -> dict[str, tuple[bytes | None, int]] | None:
+        """one batched direct get of ``keys``' latest messages, or ``None`` when the server answers it cannot.
+
+        :param keys: the keys, at most :data:`_KEYS_A_BATCH_GET`
+        :ptype keys: Sequence[str]
+        :return: each key -> ``(value, revision)``; ``None`` to read them one at a time instead
+        :rtype: dict[str, tuple[bytes | None, int]] | None
+        :raises KvError: on transport failure
+        """
+        prefix = f"$KV.{self._full_name}."
+        request = json.dumps({"multi_last": [prefix + key for key in keys], "batch": len(keys)}).encode()
+
+        async def ask() -> dict[str, tuple[bytes | None, int]] | None:
+            connection = self._bound_to
+            if connection is None:
+                return None
+            replies: asyncio.Queue[Any] = asyncio.Queue()
+            inbox = connection.new_inbox()
+            # sender-posture: request-reply -- the batch's replies, on an inbox made for it and ended with it
+            subscription = await connection.subscribe(inbox, cb=replies.put)
+            try:
+                await connection.publish(f"$JS.API.DIRECT.GET.KV_{self._full_name}", request, reply=inbox)
+                answered: dict[str, tuple[bytes | None, int]] = dict.fromkeys(keys, (None, 0))
+                probing = _BATCH_GET_ANSWERED.peek(self._full_name) is None
+                while True:
+                    if probing:
+                        # the first reply of a bucket's first batch is a probe: a refused publish is never
+                        # answered, so it is waited for briefly
+                        try:
+                            message = await asyncio.wait_for(replies.get(), _BATCH_GET_PROBE_SECONDS)
+                        except TimeoutError:
+                            _BATCH_GET_REFUSED.get(self._full_name, lambda: _say_batch_get_refused(self._full_name))
+                            return None
+                        _BATCH_GET_ANSWERED.get(self._full_name, lambda: True)
+                        probing = False
+                    else:
+                        message = await replies.get()
+                    headers = message.headers or {}
+                    status = headers.get("Status")
+                    if status in ("204", "404"):
+                        # the end of the batch, or no key of it holds a message
+                        return answered
+                    if status is not None:
+                        # a server or bucket that cannot answer a batch: the keys are read one at a time
+                        return None
+                    subject = str(headers.get("Nats-Subject", ""))
+                    revision = int(headers.get("Nats-Sequence", 0))
+                    removed = headers.get("KV-Operation") in ("DEL", "PURGE")
+                    if subject.startswith(prefix):
+                        answered[subject[len(prefix) :]] = (None if removed else bytes(message.data), revision)
+            finally:
+                await subscription.unsubscribe()
+
+        result: dict[str, tuple[bytes | None, int]] | None = await self._run_op(
+            ask, passthrough=(), failure=f"KV batched get failed: bucket={self._full_name} keys={len(keys)}"
+        )
+        return result
+
     async def put(self, *, key: str, value: bytes, ttl: timedelta | None = None) -> int:
         """unconditional write. returns new revision.
 
@@ -2120,9 +2456,20 @@ class NatsKvBucket:
         try:
             revision = await self._run_op(
                 _do_create,
-                passthrough=(KeyWrongLastSequenceError,),
+                passthrough=(KeyWrongLastSequenceError, KeyNotFoundError),
                 failure=f"KV create failed: bucket={self._full_name} key={key}",
             )
+        except KeyNotFoundError:
+            # NOSILENT: the key is absent now, and the create is retried once. nats-py's create (2.16) writes
+            # expecting no message; refused, it reads the key to tell a deleted key from a live one, and when the
+            # key's last message expired between the two (a lease's TTL) that read raises KeyNotFoundError out of
+            # create. The retry writes expecting no message again, directly: a refusal now is a key written since,
+            # the lost create below.
+            log.debug(
+                "KV create met the key's last message expiring; retrying it as absent",
+                extra={"extra_data": {"bucket": self._full_name, "key": key}},
+            )
+            return await self.update(key=key, value=value, revision=0, ttl=ttl)
         except KeyWrongLastSequenceError:
             # A lost create is a documented result (None), but a burst of them is contention on
             # one key -- two writers racing a lock or a leader election -- which only shows up
@@ -2217,7 +2564,7 @@ class NatsKvBucket:
                 failure=failure,
             )
         except APIError as exc:
-            if exc.err_code in _JS_ERR_WRONG_LAST_SEQUENCE:
+            if api_err_code(exc) in _JS_ERR_WRONG_LAST_SEQUENCE:
                 log.debug(
                     "KV update lost: revision mismatch",
                     extra={"extra_data": {"bucket": self._full_name, "key": key, "expected_revision": revision}},
@@ -2280,7 +2627,7 @@ class NatsKvBucket:
         except APIError as exc:
             # nats-py maps a lost compare-and-set to KeyWrongLastSequenceError on put and update
             # but not on delete, where the server's refusal arrives as a bare BadRequestError
-            if exc.err_code in _JS_ERR_WRONG_LAST_SEQUENCE:
+            if api_err_code(exc) in _JS_ERR_WRONG_LAST_SEQUENCE:
                 log.debug(
                     "KV delete lost: revision mismatch",
                     extra={"extra_data": {"bucket": self._full_name, "key": key, "expected_revision": revision}},
@@ -2323,7 +2670,7 @@ class NatsKvBucket:
                 failure=failure,
             )
         except APIError as exc:
-            if exc.err_code in _JS_ERR_WRONG_LAST_SEQUENCE:
+            if api_err_code(exc) in _JS_ERR_WRONG_LAST_SEQUENCE:
                 log.debug(
                     "KV delete lost: revision mismatch",
                     extra={"extra_data": {"bucket": self._full_name, "key": key, "expected_revision": revision}},
@@ -2332,14 +2679,14 @@ class NatsKvBucket:
             log.warning(
                 "KV delete: the stream refused the lapsing purge marker (err_code=%s: %s), so the key is "
                 "deleted plainly and its marker stays until the bucket's owner sweeps it",
-                exc.err_code,
-                exc.description,
+                api_err_code(exc),
+                api_description(exc),
                 extra={
                     "extra_data": {
                         "bucket": self._full_name,
                         "key": key,
-                        "err_code": exc.err_code,
-                        "description": exc.description,
+                        "err_code": api_err_code(exc),
+                        "description": api_description(exc),
                     }
                 },
             )
@@ -2377,6 +2724,7 @@ class NatsKvBucket:
         key: str,
         heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
+        token_wildcards: bool = False,
     ) -> AsyncGenerator[KvKeyUpdate]:
         """the key's latest message, then every later one, until the caller stops iterating.
 
@@ -2416,7 +2764,8 @@ class NatsKvBucket:
             when five consumers in a row (:data:`_KEY_WATCH_MAX_UNSEQUENCED`) each ended on a message
             whose stream sequence could not be read -- each replacement waits ``retry`` first
         """
-        if not key or any(char in _KEY_WATCH_FORBIDDEN for char in key):
+        forbidden = _KEY_WATCH_FORBIDDEN - {"*"} if token_wildcards else _KEY_WATCH_FORBIDDEN
+        if not key or any(char in forbidden for char in key):
             raise ValueError(f"watch_key needs one literal key, got {key!r}")
         subject = f"$KV.{self._full_name}.{key}"
         stream = kv_stream_name(self._full_name)
@@ -2755,6 +3104,91 @@ class NatsKvBucket:
         )
         return len(markers)
 
+    async def purge_aged_removal_markers(
+        self, *, before: datetime, from_sequence: int = 1, max_messages: int, apply: bool = True
+    ) -> AgedMarkerPurge:
+        """purge the delete and purge markers stored before ``before``, one page of the stream walked by sequence.
+
+        The paged form of :meth:`purge_removal_markers` for a bucket whose markers must outlive every read that
+        may still hold their revision (the collections L2: :mod:`threetears.core.collections.marker_purge`), and
+        whose keys are too many to list at once. ``STREAM.INFO``'s subject listing of a 180,000-key bucket is two
+        answers of up to 9 MB, each one ``json.loads`` of about 40 ms on the caller's event loop; this walk asks for
+        one message at a time instead (a ``DIRECT.GET`` of the next message at or after a sequence), so no reply
+        is larger than one entry and the loop runs between every two.
+
+        In a bucket keeping one revision per key every message is its key's latest, so a marker met by sequence
+        is the key's marker. Messages are stored in sequence order, so the walk stops at the first message stored
+        at or after ``before``: every message past it is younger. Each marker is purged by its exact subject and
+        only below its own sequence plus one, so a write that lands on the key after the walk read it has a
+        higher sequence and is kept.
+
+        A stream purge is a management verb only the bucket's OWNER is granted (the hub, for the pod buckets);
+        the reads are ``DIRECT.GET``, which the bucket must allow (every bucket the platform declares does).
+
+        :param before: markers stored before this instant are purged; it must carry a timezone
+        :ptype before: datetime
+        :param from_sequence: the stream sequence to start at: ``1``, or the ``next_sequence`` of the page before
+        :ptype from_sequence: int
+        :param max_messages: the most messages this page reads
+        :ptype max_messages: int
+        :param apply: purge; ``False`` only counts what would be purged
+        :ptype apply: bool
+        :return: what the page read and purged, and where the next page starts
+        :rtype: AgedMarkerPurge
+        :raises ValueError: when ``before`` is naive or ``max_messages`` is under one
+        :raises KvError: when a read or a purge fails, or the server answers a message with no timestamp
+        """
+        if before.tzinfo is None:
+            raise ValueError("purge_aged_removal_markers needs a timezone-aware cutoff")
+        if max_messages < 1:
+            raise ValueError(f"purge_aged_removal_markers reads at least one message, got {max_messages}")
+        stream = kv_stream_name(self._full_name)
+        subjects = f"$KV.{self._full_name}.>"
+        js = self._client.jetstream_context()
+        sequence = max(1, from_sequence)
+        read = purged = 0
+        oldest: datetime | None = None
+        done = False
+        while read < max_messages:
+            try:
+                message = await self._run_op(
+                    lambda sequence=sequence: js.get_msg(
+                        stream, seq=sequence, subject=subjects, next=True, direct=True
+                    ),
+                    passthrough=(NatsNotFoundError,),
+                    failure=f"KV marker walk failed: bucket={self._full_name} sequence={sequence}",
+                )
+            except NatsNotFoundError:
+                # NOSILENT: no message at or after this sequence -- the walk reached the stream's end
+                done = True
+                break
+            read += 1
+            stored = message.time
+            if stored is None:
+                raise KvError(f"KV marker walk: {self._full_name} answered sequence {message.seq} with no timestamp")
+            if stored >= before:
+                # stored in sequence order: this and every message after it is younger than the cutoff,
+                # and the next page starts at it
+                sequence = int(message.seq)
+                done = True
+                break
+            sequence = int(message.seq) + 1
+            if (message.headers or {}).get(_KV_OPERATION_HEADER) not in _KV_REMOVAL_OPERATIONS:
+                continue
+            if oldest is None:
+                oldest = stored
+            if apply:
+                subject = str(message.subject)
+                # below the marker's own sequence plus one: the marker and anything older, never a write that
+                # landed on the key since the marker was read
+                await self._run_op(
+                    lambda subject=subject, sequence=sequence: js.purge_stream(stream, subject=subject, seq=sequence),
+                    passthrough=(),
+                    failure=f"KV marker purge failed: bucket={self._full_name} subject={subject}",
+                )
+            purged += 1
+        return AgedMarkerPurge(read=read, purged=purged, oldest_marker=oldest, next_sequence=sequence, done=done)
+
 
 class _KeyWatchConsumer:
     """one named push consumer on one key, and the inbox subscription it delivers to.
@@ -2773,7 +3207,7 @@ class _KeyWatchConsumer:
     :param heartbeat: the consumer's idle heartbeat
     :ptype heartbeat: timedelta
     :param client: the wrapper client, asked whether it outlives the consumer's connection
-    :ptype client: NatsClient
+    :ptype client: KvStreamClient
     :param pending: how many messages the consumer held for delivery when it was created -- the
         latest message of each matching key, which a prefix watch counts down to know it has caught up
     :ptype pending: int
@@ -2798,7 +3232,7 @@ class _KeyWatchConsumer:
         stream: str,
         subject: str,
         heartbeat: timedelta,
-        client: NatsClient,
+        client: KvStreamClient,
         pending: int = 0,
     ) -> None:
         self._subscription = subscription
@@ -2832,13 +3266,14 @@ class _KeyWatchConsumer:
     async def open(
         cls,
         *,
-        client: NatsClient,
+        client: KvStreamClient,
         stream: str,
         subject: str,
         heartbeat: timedelta,
         retry: timedelta,
         op_timeout_seconds: float,
         absence: _StreamAbsence,
+        start_seq: int | None = None,
     ) -> _KeyWatchConsumer | None:
         """subscribe a fresh inbox, then create a freshly named consumer delivering to it.
 
@@ -2851,7 +3286,7 @@ class _KeyWatchConsumer:
         failure is logged as before, naming the grant to check.
 
         :param client: the connected wrapper client
-        :ptype client: NatsClient
+        :ptype client: KvStreamClient
         :param stream: the bucket's backing stream
         :ptype stream: str
         :param subject: the watched key's subject
@@ -2864,6 +3299,9 @@ class _KeyWatchConsumer:
         :ptype op_timeout_seconds: float
         :param absence: the watch's record of its bucket being absent, kept across its creates
         :ptype absence: _StreamAbsence
+        :param start_seq: deliver every message from this stream sequence on, instead of each subject's
+            latest; for a bounded read of a key's records after a mark
+        :ptype start_seq: int | None
         :return: the consumer, or ``None`` when it could not be created
         :rtype: _KeyWatchConsumer | None
         :raises KvError: when the NATS connection is closed
@@ -2879,7 +3317,8 @@ class _KeyWatchConsumer:
             name=name,
             deliver_subject=inbox,
             filter_subject=subject,
-            deliver_policy=DeliverPolicy.LAST_PER_SUBJECT,
+            deliver_policy=DeliverPolicy.LAST_PER_SUBJECT if start_seq is None else DeliverPolicy.BY_START_SEQUENCE,
+            opt_start_seq=start_seq,
             ack_policy=AckPolicy.NONE,
             idle_heartbeat=heartbeat.total_seconds(),
             inactive_threshold=_KEY_WATCH_INACTIVE_THRESHOLD_SECONDS,
@@ -3360,3 +3799,578 @@ class JetStreamPublisher(Protocol):
     """
 
     async def jetstream_publish(self, *, subject: Any, payload: bytes) -> None: ...
+
+
+@runtime_checkable
+class NatsClientLike(KvDeclaring, KvPublisher, TypedSubscriber, JetStreamPublisher, ChangeLogBinder, Protocol):
+    """What a holder of the whole client uses of it: :class:`NatsClient` and the testing fake both satisfy it.
+
+    For a consumer that keeps one client and hands it on -- a registry holding the client its
+    collections, coordination buckets and listeners are bound with -- rather than taking one slice
+    for one call. A field typed by this takes a :class:`NatsClient` in production and
+    :class:`threetears.core.testing.kv.FakeNatsClient` in a test, with no cast: the declaring and
+    opening of KV buckets, a typed or raw publish and a typed subscription, a JetStream publish, a
+    change log, the namespace subjects are built under, the reconnect hook a bucket's declarer
+    re-runs after the broker comes back, and a health probe's round trip (``ping``). A consumer that also needs what the fake does not serve
+    (requests, durable consumers, object stores) types that one call by its own capability.
+    """
+
+    @property
+    def namespace(self) -> str:
+        """the subject namespace prefix the client was bound with.
+
+        :return: namespace prefix
+        :rtype: str
+        """
+        ...
+
+    async def publish_raw(
+        self,
+        *,
+        subject: Subject,
+        payload: bytes,
+        reply_to: Subject | None = None,
+        pin: PublishPin | None = None,
+    ) -> None:
+        """publish raw bytes to a subject.
+
+        :param subject: target subject
+        :ptype subject: Subject
+        :param payload: pre-serialized message bytes
+        :ptype payload: bytes
+        :param reply_to: optional reply subject
+        :ptype reply_to: Subject | None
+        :param pin: keeps this publish on the connection a run's first publish used, or ``None``
+        :ptype pin: PublishPin | None
+        :return: None
+        :rtype: None
+        """
+        ...
+
+    def add_reconnect_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
+        """register an async hook run after each successful reconnect.
+
+        :param callback: an argument-less coroutine function
+        :ptype callback: Callable[[], Awaitable[None]]
+        :return: None
+        :rtype: None
+        """
+        ...
+
+    async def reconnect(self) -> None:
+        """reconnect, then run every registered hook in registration order.
+
+        :return: None
+        :rtype: None
+        """
+        ...
+
+    async def ping(self, *, timeout: float = 2.0) -> bool:
+        """a round trip to the broker: whether it answered within ``timeout`` (a health probe's question; the
+        connection's own state can say connected long after the broker has gone).
+
+        :param timeout: seconds to wait for the answer
+        :ptype timeout: float
+        :return: whether the broker answered in time
+        :rtype: bool
+        """
+        ...
+
+
+# ---------------------------------------------------------------------------
+# The change log: a KV-shaped stream every key of which keeps its whole history
+# ---------------------------------------------------------------------------
+
+#: how long the broker remembers a published ``Nats-Msg-Id``, so a publish retried inside it records once
+_CHANGE_LOG_DEDUP_WINDOW_SECONDS: Final = 120.0
+
+#: the records a change log keeps per key: none is ever replaced by a later one of its key
+_CHANGE_LOG_HISTORY: Final = 1_000_000_000
+
+#: the per-call deadline of a change log operation
+_CHANGE_LOG_OP_TIMEOUT_SECONDS: Final = 5.0
+
+
+class NatsChangeLog:
+    """an append-only log of keyed records over one JetStream stream, whose sequence numbers each record.
+
+    Shaped like a KV bucket -- stream ``KV_{bucket}``, subjects ``$KV.{bucket}.{key}`` -- so a principal's
+    ordinary grant on the bucket reads it, but every key keeps its whole history: an append never replaces
+    the key's last record, and the sequence the stream assigns an append is that record's number.
+    Appends never contend: there is no compare-and-swap, only the broker's own ordering. Memory
+    storage, discard-new under ``max_bytes`` (a full log refuses an append, loudly, and evicts nothing),
+    and a dedup window, so an append retried with the same ``msg_id`` records once.
+
+    Never created by an append: a log the broker lost stays absent until its declarer (or a restore)
+    puts it back, so an append to it fails rather than starting a log no reader can follow.
+    """
+
+    def __init__(self, client: NatsClient, name: str, bucket: str) -> None:
+        """bind a change log by its bucket name; no I/O.
+
+        :param client: the connected wrapper client
+        :ptype client: NatsClient
+        :param name: the bucket's name as :meth:`NatsClient.kv_bucket` takes it, before the namespace
+        :ptype name: str
+        :param bucket: the namespace-prefixed bucket name
+        :ptype bucket: str
+        :return: nothing
+        :rtype: None
+        """
+        self._client = client
+        self._name = name
+        self._bucket = bucket
+        self._stream = f"KV_{bucket}"
+
+    @property
+    def bucket(self) -> str:
+        """the bucket name the log is shaped as.
+
+        :return: the name
+        :rtype: str
+        """
+        return self._bucket
+
+    def _subject(self, key: str) -> str:
+        """the subject ``key``'s records are appended on.
+
+        :param key: the key
+        :ptype key: str
+        :return: ``$KV.{bucket}.{key}``
+        :rtype: str
+        """
+        return f"$KV.{self._bucket}.{key}"
+
+    async def _call(self, op: Callable[[], Coroutine[Any, Any, Any]], what: str) -> Any:
+        """run one nats-py call under the log's deadline.
+
+        :param op: the call
+        :ptype op: Callable[[], Coroutine[Any, Any, Any]]
+        :param what: what it does, for the deadline's error
+        :ptype what: str
+        :return: what the call returned
+        :rtype: Any
+        """
+        return await run_bounded(op, timeout=_CHANGE_LOG_OP_TIMEOUT_SECONDS, what=f"{what} on {self._stream}")
+
+    async def declare(
+        self,
+        *,
+        max_age: timedelta,
+        max_bytes: int,
+        replicas: int | None,
+        incarnation: str | None = None,
+        first_seq: int | None = None,
+        continues: tuple[str, int | None] | None = None,
+        restoring: str | None = None,
+    ) -> ChangeLogState:
+        """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        :param max_age: how long a record is kept
+        :ptype max_age: timedelta
+        :param max_bytes: the most it holds
+        :ptype max_bytes: int
+        :param replicas: how many servers hold it; ``None`` one. A broker that is not clustered
+            cannot hold more, and gets one, said at WARNING
+        :ptype replicas: int | None
+        :param incarnation: the incarnation to create it under; ``None`` mints one
+        :ptype incarnation: str | None
+        :param first_seq: the first sequence it assigns, for a restore that puts records back at their
+            old numbers; ``None`` starts at one
+        :ptype first_seq: int | None
+        :param continues: for a restore, the lost log's incarnation and its sequence from which the restore's
+            notes cover every epoch; ``None`` for that sequence when they cover none
+        :ptype continues: tuple[str, int | None] | None
+        :param restoring: for a restore not yet finished, the lost log's incarnation; it continues nothing
+            until :meth:`label_restored`
+        :ptype restoring: str | None
+        :return: what it holds
+        :rtype: ChangeLogState
+        :raises KvError: when it can be neither created nor read
+        """
+        live = await self.state()
+        if live is not None:
+            return live
+        js = self._client.jetstream_context()
+
+        def config(count: int) -> StreamConfig:
+            """the stream's configuration on ``count`` replicas."""
+            return StreamConfig(
+                name=self._stream,
+                subjects=[f"$KV.{self._bucket}.>"],
+                storage=StorageType.MEMORY,
+                num_replicas=count,
+                max_age=max_age.total_seconds(),
+                max_bytes=max_bytes,
+                discard=DiscardPolicy.NEW,
+                # every record a key was given is kept: a KV bind needs a positive history, and one
+                # past any table's records in a retention window is a log, not a latest value
+                max_msgs_per_subject=_CHANGE_LOG_HISTORY,
+                allow_direct=True,
+                allow_rollup_hdrs=False,
+                deny_delete=True,
+                duplicate_window=_CHANGE_LOG_DEDUP_WINDOW_SECONDS,
+                first_seq=first_seq,
+                metadata={
+                    CHANGE_LOG_INCARNATION_METADATA: incarnation or str(uuid7()),
+                    **(
+                        {}
+                        if continues is None
+                        else {
+                            CHANGE_LOG_CONTINUES_METADATA: continues[0],
+                            CHANGE_LOG_COVERED_FROM_METADATA: "" if continues[1] is None else str(continues[1]),
+                        }
+                    ),
+                    **({} if restoring is None else {CHANGE_LOG_RESTORING_METADATA: restoring}),
+                },
+            )
+
+        wanted = replicas or 1
+        try:
+            await self._call(lambda: js.add_stream(config(wanted)), "change log create")
+        except APIError as exc:
+            if api_err_code(exc) == _JS_ERR_REPLICAS_UNSUPPORTED and wanted > 1:
+                log.warning(
+                    "the broker is not clustered; the change log is created on one replica",
+                    extra={"extra_data": {"stream": self._stream}},
+                )
+                await self._call(lambda: js.add_stream(config(1)), "change log create")
+            elif api_err_code(exc) != _JS_ERR_STREAM_NAME_IN_USE:
+                raise KvError(f"change log {self._stream} could not be created: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} could not be created: {exc}") from exc
+        state = await self.state()
+        if state is None:
+            raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was created", bucket=self._bucket)
+        return state
+
+    async def state(self) -> ChangeLogState | None:
+        """what the log holds, or ``None`` when the broker holds no such stream.
+
+        :return: the state
+        :rtype: ChangeLogState | None
+        :raises KvError: when the stream cannot be read
+        """
+        js = self._client.jetstream_context()
+        try:
+            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
+        except NatsNotFoundError:
+            # NOSILENT: an absent log is an answer, not a failure
+            return None
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+        metadata = info.config.metadata or {}
+        incarnation = metadata.get(CHANGE_LOG_INCARNATION_METADATA) or f"created-{info.created}"
+        max_bytes = info.config.max_bytes
+        continues = metadata.get(CHANGE_LOG_CONTINUES_METADATA) or None
+        covered = metadata.get(CHANGE_LOG_COVERED_FROM_METADATA) or ""
+        restoring = metadata.get(CHANGE_LOG_RESTORING_METADATA) or None
+        return ChangeLogState(
+            first_seq=int(info.state.first_seq or 0),
+            last_seq=int(info.state.last_seq or 0),
+            bytes=int(info.state.bytes or 0),
+            max_bytes=int(max_bytes) if max_bytes and max_bytes > 0 else None,
+            incarnation=str(incarnation),
+            continues=str(continues) if continues else None,
+            covered_from=int(covered) if continues and covered.isdigit() else None,
+            max_age=timedelta(seconds=float(info.config.max_age)) if info.config.max_age else None,
+            restoring=str(restoring) if restoring else None,
+            cleanup_floor=published_cleanup_floor(metadata.get(CHANGE_LOG_CLEANUP_FLOOR_METADATA), str(incarnation)),
+        )
+
+    async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
+        """say the restore is whole: the log now continues ``continues``, and is no longer being restored.
+
+        Written only after a restore's last append, so a follower carries its mark over only to a log that
+        holds everything the notes name. Idempotent.
+
+        :param continues: the lost log's incarnation and its sequence from which the notes cover every epoch
+        :ptype continues: tuple[str, int | None]
+        :return: what it holds after
+        :rtype: ChangeLogState
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the stream cannot be read or updated
+        """
+
+        def labelled(metadata: dict[str, str], _incarnation: str) -> dict[str, str]:
+            """the metadata with the restore's label in place of its being restored."""
+            kept = {key: value for key, value in metadata.items() if key != CHANGE_LOG_RESTORING_METADATA}
+            kept[CHANGE_LOG_CONTINUES_METADATA] = continues[0]
+            kept[CHANGE_LOG_COVERED_FROM_METADATA] = "" if continues[1] is None else str(continues[1])
+            return kept
+
+        return await self._relabel(labelled, "labelled restored")
+
+    async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
+        """publish the restore window's cleanup floor F in the log's metadata, for its current incarnation
+        (:data:`~threetears.nats.change_log.CHANGE_LOG_CLEANUP_FLOOR_METADATA`): what a reader that may not read the
+        log by sequence (a pod) reads F from, in the ``STREAM.INFO`` it already reads (:meth:`state`). Only the log's
+        owner calls it (a stream update is a management verb no pod is granted), and only when F moved.
+
+        :param floor: F
+        :ptype floor: int
+        :return: what it holds after
+        :rtype: ChangeLogState
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the stream cannot be read or updated
+        """
+
+        def published(metadata: dict[str, str], incarnation: str) -> dict[str, str]:
+            """the metadata publishing F for the log's incarnation."""
+            return {**metadata, CHANGE_LOG_CLEANUP_FLOOR_METADATA: cleanup_floor_metadata(floor, incarnation)}
+
+        return await self._relabel(published, "labelled with its cleanup floor")
+
+    async def _relabel(self, change: Callable[[dict[str, str], str], dict[str, str]], what: str) -> ChangeLogState:
+        """rewrite the stream's metadata through ``change`` (given it and the log's incarnation), and say what it holds.
+
+        :param change: the metadata wanted, from the metadata held and the incarnation
+        :ptype change: Callable[[dict[str, str], str], dict[str, str]]
+        :param what: what the change does, for errors
+        :ptype what: str
+        :return: what it holds after
+        :rtype: ChangeLogState
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the stream cannot be read or updated
+        """
+        js = self._client.jetstream_context()
+        try:
+            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
+        except NatsNotFoundError as exc:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+        held = dict(info.config.metadata or {})
+        incarnation = held.get(CHANGE_LOG_INCARNATION_METADATA) or f"created-{info.created}"
+        updated = dataclasses.replace(info.config, metadata=change(held, str(incarnation)))
+        try:
+            await self._call(lambda: js.update_stream(updated), "change log label")
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} could not be {what}: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} could not be {what}: {exc}") from exc
+        state = await self.state()
+        if state is None:
+            raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was {what}", bucket=self._bucket)
+        return state
+
+    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+        """append one record under ``key``, and say the sequence the stream gave it.
+
+        :param key: the key
+        :ptype key: str
+        :param value: the record
+        :ptype value: bytes
+        :param msg_id: the append's identity: an append retried with it inside the dedup window records once
+        :ptype msg_id: str
+        :return: the record's sequence
+        :rtype: int
+        :raises KvBucketNotFoundError: when the broker holds no such stream; nothing is created
+        :raises KvFullError: when the log is at its bound
+        :raises KvError: when the append failed otherwise, or its outcome is unknown
+        """
+        js = self._client.jetstream_context()
+        try:
+            ack = await publish_bounded(
+                js,
+                self._subject(key),
+                value,
+                timeout=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
+                headers={"Nats-Msg-Id": msg_id},
+            )
+        except NatsNoStreamResponseError as exc:
+            raise KvBucketNotFoundError(
+                f"change log {self._stream} is absent; the append was not recorded", bucket=self._bucket
+            ) from exc
+        except APIError as exc:
+            refusal = _refusal_for_its_room_or_size(exc)
+            if refusal is not None:
+                raise refusal(f"change log {self._stream} refused an append: {exc}", bucket=self._bucket) from exc
+            raise KvError(f"change log {self._stream} refused an append: {exc}") from exc
+        except PublishError as exc:
+            raise KvError(f"change log {self._stream} append failed: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} append failed: {exc}") from exc
+        return int(ack.seq)
+
+    def _entry(self, raw: Any) -> ChangeLogEntry:
+        """the entry one nats-py stream message is.
+
+        :param raw: the message
+        :ptype raw: Any
+        :return: the entry
+        :rtype: ChangeLogEntry
+        """
+        subject = str(raw.subject)
+        prefix = f"$KV.{self._bucket}."
+        return ChangeLogEntry(
+            seq=int(raw.seq),
+            key=subject[len(prefix) :] if subject.startswith(prefix) else subject,
+            value=raw.data or b"",
+        )
+
+    async def last(self, key: str) -> ChangeLogEntry | None:
+        """the newest record under ``key``, or ``None`` when the log holds none.
+
+        :param key: the key
+        :ptype key: str
+        :return: the record
+        :rtype: ChangeLogEntry | None
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the log cannot be read
+        """
+        js = self._client.jetstream_context()
+        # a direct get's request subject names the key's subject after the stream, so a refusal names the key
+        return await self._read(
+            lambda: js.get_last_msg(self._stream, self._subject(key), direct=True),
+            "last record",
+            refused_on=f"{self._stream}.{self._subject(key)}",
+        )
+
+    async def at(self, seq: int) -> ChangeLogEntry | None:
+        """the record at ``seq``, or ``None`` when the log holds none there.
+
+        Only the log's owner (the hub) may call it: a message get by sequence carries its subject in the request
+        body, which no grant can narrow, so no pod is granted it (``subject_permissions``); a pod reads by key
+        (:meth:`records_after`). ``tests/enforcement/test_pods_read_the_change_log_by_key.py`` holds the callers.
+
+        :param seq: the sequence
+        :ptype seq: int
+        :return: the record
+        :rtype: ChangeLogEntry | None
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the log cannot be read
+        """
+        js = self._client.jetstream_context()
+        return await self._read(lambda: js.get_msg(self._stream, seq=seq), "record by sequence")
+
+    async def next_after(self, key: str, seq: int) -> ChangeLogEntry | None:
+        """the first record under ``key`` after ``seq``, or ``None`` when the log holds none.
+
+        A message get whose subject rides in the request body, as :meth:`at`'s does: no pod is granted it, so only
+        the log's owner may call it; a pod reads by :meth:`records_after`.
+
+        :param key: the key
+        :ptype key: str
+        :param seq: the sequence to look past
+        :ptype seq: int
+        :return: the record
+        :rtype: ChangeLogEntry | None
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the log cannot be read
+        """
+        js = self._client.jetstream_context()
+        return await self._read(
+            lambda: js.get_msg(self._stream, seq=seq + 1, subject=self._subject(key), next=True), "next record"
+        )
+
+    async def _read(
+        self, op: Callable[[], Coroutine[Any, Any, Any]], what: str, *, refused_on: str | None = None
+    ) -> ChangeLogEntry | None:
+        """run one read, telling a missing message from a missing log, and a refused read from a slow one.
+
+        :param op: the nats-py read
+        :ptype op: Callable[[], Coroutine[Any, Any, Any]]
+        :param what: what it reads, for errors
+        :ptype what: str
+        :param refused_on: the part of the read's request subject a refusal of it names; the stream's name
+            when ``None``
+        :ptype refused_on: str | None
+        :return: the entry, or ``None`` when the log holds no such message
+        :rtype: ChangeLogEntry | None
+        :raises KvBucketNotFoundError: when the log is absent
+        :raises KvReadRefusedError: when the server refused this connection the read (its grant does not name
+            the subject): the request went unanswered and the client heard the violation on its subject
+        :raises KvError: when the read failed otherwise
+        """
+        sent = time.monotonic()
+        try:
+            raw = await self._call(op, f"change log {what}")
+        except NatsNotFoundError:
+            # NOSILENT: no such message, or no such stream: told apart by asking for the stream
+            if await self.state() is None:
+                raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from None
+            return None
+        except _BOUNDED_CALL_FAILURES as exc:
+            refused = self._client.publish_refused_since(refused_on or self._stream, sent)
+            if refused is not None:
+                raise KvReadRefusedError(
+                    f"change log {self._stream} {what} was refused: this connection's grant does not name {refused!r}",
+                    subject=refused,
+                ) from exc
+            raise KvError(f"change log {self._stream} {what} failed: {exc}") from exc
+        return self._entry(raw)
+
+    async def watch(self, key: str) -> AsyncGenerator[KvKeyUpdate]:
+        """``key``'s newest record, then every later one, through the bucket's key watch.
+
+        :param key: the key
+        :ptype key: str
+        :return: the records, as key updates whose revision is the record's sequence
+        :rtype: AsyncGenerator[KvKeyUpdate]
+        :raises KvError: when the log cannot be bound
+        """
+        bucket = await self._client.kv_bucket(name=self._name, ttl=None, create_if_missing=False)
+        # sender-posture: own-consumer -- a record counts only through the KV key watch, which takes an update only with its own consumer's ack reply
+        async with aclosing(bucket.watch_key(key=key, token_wildcards="*" in key)) as updates:
+            async for update in updates:
+                yield update
+
+    async def records_after(self, key: str, seq: int, upto: int) -> list[ChangeLogEntry]:
+        """every record under ``key`` (a key, or a filter with ``*`` tokens) after ``seq`` and up to ``upto``.
+
+        Read through a NAMED push consumer whose filter rides in its create subject, delivering from
+        ``seq + 1``: the one read shape a grant narrowed to some keys admits (a message get by sequence
+        names its subject only in the request body, where no grant can narrow it). Bounded: it stops at the
+        last message the consumer held when created, or at ``upto``.
+
+        :param key: the key or filter
+        :ptype key: str
+        :param seq: the sequence to read past
+        :ptype seq: int
+        :param upto: the last sequence wanted
+        :ptype upto: int
+        :return: the records, in sequence order
+        :rtype: list[ChangeLogEntry]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the records cannot be read
+        """
+        if upto <= seq:
+            return []
+        subject = self._subject(key)
+        absence = _StreamAbsence(subject=subject, stream=self._stream)
+        consumer = await _KeyWatchConsumer.open(
+            client=self._client,
+            stream=self._stream,
+            subject=subject,
+            heartbeat=DEFAULT_KEY_WATCH_HEARTBEAT,
+            retry=DEFAULT_KEY_WATCH_RETRY,
+            op_timeout_seconds=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
+            absence=absence,
+            start_seq=seq + 1,
+        )
+        if consumer is None:
+            if await self.state() is None:
+                raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
+            raise KvError(f"change log {self._stream} records after {seq} on {key} could not be read")
+        records: list[ChangeLogEntry] = []
+        passed = False
+        try:
+            wanted = consumer.pending
+            if wanted:
+                prefix = f"$KV.{self._bucket}."
+                async with aclosing(consumer.updates(key=None, key_prefix=prefix)) as updates:
+                    async for update in updates:
+                        if update.revision > upto:
+                            passed = True
+                            break
+                        records.append(ChangeLogEntry(seq=update.revision, key=update.key, value=update.value or b""))
+                        if len(records) >= wanted:
+                            break
+                # a record past ``upto`` proves the range read whole, even with none in it (a keyed read of one
+                # sequence that is another key's: generation.change)
+                if not passed and len(records) < wanted and (not records or records[-1].seq < upto):
+                    raise KvError(f"change log {self._stream}: the read of {key} after {seq} ended early")
+        finally:
+            await consumer.close()
+        return records

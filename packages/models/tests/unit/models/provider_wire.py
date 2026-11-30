@@ -29,6 +29,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import openrouter
+from threetears.models import DEFAULT_CHAT_MODEL
+from threetears.models.providers.anthropic import create_anthropic_chat
+from threetears.models.providers.openai import create_openai_chat
+from threetears.models.providers.openrouter import create_openrouter_chat
 
 __all__ = [
     "AnthropicMessagesWire",
@@ -44,6 +49,11 @@ __all__ = [
 ]
 
 _CREATED = 1790000000
+
+#: How often a served wire's ``serve_forever`` looks for a shutdown request. The stdlib's default is half a
+#: second, and ``server.shutdown()`` blocks until the loop next looks, so every served block ended up to half a
+#: second after its last request.
+_SHUTDOWN_POLL_S = 0.01
 
 
 def text_deltas(*parts: str) -> list[dict[str, Any]]:
@@ -186,8 +196,6 @@ def openai_model(wire: ChatCompletionsWire, model_name: str = "gpt-4o", **settin
     :return: the chat model
     :rtype: Any
     """
-    from threetears.models.providers.openai import create_openai_chat
-
     transport = httpx.MockTransport(wire.handle)
     return create_openai_chat(
         model_name,
@@ -213,10 +221,6 @@ def openrouter_model(
     :return: the chat model
     :rtype: Any
     """
-    import openrouter
-
-    from threetears.models.providers.openrouter import create_openrouter_chat
-
     transport = httpx.MockTransport(wire.handle)
     sdk = openrouter.OpenRouter(
         api_key="sk-or-test",
@@ -363,7 +367,7 @@ class AnthropicMessagesWire:
                 del format, args
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": _SHUTDOWN_POLL_S}, daemon=True)
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -385,9 +389,6 @@ def anthropic_model(base_url: str, model_name: str | None = None, **settings: An
     :return: the chat model
     :rtype: Any
     """
-    from threetears.models import DEFAULT_CHAT_MODEL
-    from threetears.models.providers.anthropic import create_anthropic_chat
-
     return create_anthropic_chat(
         model_name or DEFAULT_CHAT_MODEL, "sk-ant-api03-test", base_url=base_url, max_retries=0, **settings
     )
@@ -426,7 +427,7 @@ def serve_http_handler(handler: Callable[[httpx.Request], httpx.Response]) -> It
             del format, args
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": _SHUTDOWN_POLL_S}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"

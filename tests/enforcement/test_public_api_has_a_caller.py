@@ -25,6 +25,11 @@ an exported class is reached through the class and is not held.
 any tests tree outside the enforcement package itself (owner ruling, 2026-10-25). Its own unit tests
 do not count: a runner no other package's tests adopt still has no caller.
 
+**So are the test-support modules' (``threetears.core.testing``: fakes, the plan check, the calibration
+helpers).** They exist for test suites, so a reference in any tests tree counts, except the support's own unit
+tests (``packages/core/tests/unit/testing/``): a helper only its own tests call still has no caller (owner
+ruling via the 0.95.0 load-path audit, 2026-11-09, extending the enforcement package's).
+
 **The ledger stays honest.** An entry must name a name some module exports, give a reason, and be
 one the scan still finds without a caller in this repo; an entry whose name gained one here is
 stale and must go.
@@ -39,8 +44,8 @@ from pathlib import Path
 
 import pytest
 
-from threetears.enforcement.common import parse_python_path
-from threetears.enforcement.release import release_tags, surface_at, surface_now
+from tests.enforcement.scan_cache import ScanCache, module_names, referenced_and_defined, surfaces_at, surfaces_now
+from threetears.enforcement.release import release_tags
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _LEDGER = _REPO_ROOT / "tests" / "enforcement" / "_public_api_consumers.txt"
@@ -51,6 +56,12 @@ _ENFORCEMENT_SRC = "packages/enforcement/src/"
 
 #: the enforcement package's own tests, which exercise a domain but do not adopt it.
 _ENFORCEMENT_TESTS = "packages/enforcement/tests/"
+
+#: the test-support package, whose public names are a test-suite API as the enforcement package's are
+_TEST_SUPPORT_SRC = "packages/core/src/threetears/core/testing/"
+
+#: the test-support package's own tests, which exercise a helper but are not its callers
+_TEST_SUPPORT_TESTS = "packages/core/tests/unit/testing/"
 
 #: every tests tree whose references count as a caller of an enforcement name.
 _TEST_ROOTS = ("tests", "packages/*/tests", "packages/agent/*/tests")
@@ -65,23 +76,13 @@ _SOURCE_ROOTS = tuple(
     )
 )
 
-#: modules this release moved, as (module path at the baseline tag, module path now). The 3tears-interfaces
-#: consolidation folded 3tears-media-contracts into threetears.interfaces.media, renaming no name. A name public
-#: at the baseline under the mapped old module, with the same name, was released before and is not new; every
-#: other name in the new modules answers to the gate as usual. Only the modules holding a moved name that stays
-#: public with no caller in this repo are listed: EXTRACTION_STATUS_NONE, the default of the closed six-value
-#: extraction-status vocabulary (tests/enforcement/test_extraction_status_vocabulary.py holds the set), and its
-#: re-export. Every other moved name has a caller, so it needs no entry.
-_MOVED_MODULES: tuple[tuple[str, str], ...] = (
-    (
-        "packages/media-contracts/src/threetears/media/contracts/__init__.py",
-        "packages/interfaces/src/threetears/interfaces/media/__init__.py",
-    ),
-    (
-        "packages/media-contracts/src/threetears/media/contracts/protocols.py",
-        "packages/interfaces/src/threetears/interfaces/media/protocols.py",
-    ),
-)
+#: modules the release in progress moved, as (module path at the baseline tag, module path now). A name public at
+#: the baseline under the mapped old module, with the same name, was released before and is not new; every other
+#: name in the new modules answers to the gate as usual. List only the modules holding a moved name that stays
+#: public with no caller in this repo, and empty the map once the release that made the move is the baseline:
+#: the baseline then holds the new modules, and the pool ships release tags' trees, not the history between them.
+#: The 3tears-interfaces consolidation (media-contracts into threetears.interfaces.media) shipped in v0.93.0.
+_MOVED_MODULES: tuple[tuple[str, str], ...] = ()
 
 
 def _public_at_baseline(
@@ -140,55 +141,32 @@ class _Scan:
         """
         if any(name in used and path != module and name not in self.defines[path] for path, used in self.uses.items()):
             return True
-        return module.startswith(_ENFORCEMENT_SRC) and any(name in used for used in self.test_uses.values())
-
-
-def _names(tree: ast.Module, *, re_exports: bool) -> tuple[frozenset[str], frozenset[str]]:
-    """the names a module references, and the names it defines at top level.
-
-    :param tree: the module
-    :ptype tree: ast.Module
-    :param re_exports: whether a ``from ... import`` counts as a reference (not in a package ``__init__``)
-    :ptype re_exports: bool
-    :return: references, definitions
-    :rtype: tuple[frozenset[str], frozenset[str]]
-    """
-    used: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            used.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            used.add(node.attr)
-        elif isinstance(node, ast.ImportFrom) and re_exports:
-            used.update(alias.name for alias in node.names)
-    defined: set[str] = set()
-    for statement in tree.body:
-        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            defined.add(statement.name)
-        elif isinstance(statement, ast.Assign | ast.AnnAssign):
-            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-            defined.update(target.id for target in targets if isinstance(target, ast.Name))
-    return frozenset(used), frozenset(defined)
+        if module.startswith(_ENFORCEMENT_SRC):
+            return any(name in used for used in self.test_uses.values())
+        if module.startswith(_TEST_SUPPORT_SRC):
+            return any(
+                name in used for path, used in self.test_uses.items() if not path.startswith(_TEST_SUPPORT_TESTS)
+            )
+        return False
 
 
 @pytest.fixture(scope="module")
-def scan() -> _Scan:
+def scan(scan_cache: ScanCache) -> _Scan:
     tags = release_tags(_REPO_ROOT)
     if not tags:
         pytest.fail("no vX.Y.Z release tag is visible (`git fetch --tags`); without a baseline nothing is compared")
     baseline = max(tags.items(), key=lambda item: item[1])[0]
     exported: set[tuple[str, str]] = set()
     added: set[tuple[str, str]] = set()
-    uses: dict[str, frozenset[str]] = {}
-    defines: dict[str, frozenset[str]] = {}
     # a moved module's baseline surface lives under its old source root, which no longer exists in the tree
     moved_roots = {old.partition("/src/")[0] + "/src" for old, _ in _MOVED_MODULES}
     before: dict[str, frozenset[str] | set[str]] = {}
-    for source_root in sorted(set(_SOURCE_ROOTS) | moved_roots):
-        before.update(surface_at(_REPO_ROOT, baseline, source_root).modules)
+    for modules in surfaces_at(scan_cache, _REPO_ROOT, baseline, sorted(set(_SOURCE_ROOTS) | moved_roots)).values():
+        before.update(modules)
+    now = surfaces_now(scan_cache, _REPO_ROOT, _SOURCE_ROOTS)
+    src_modules: list[tuple[str, bool]] = []
     for source_root in _SOURCE_ROOTS:
-        now = surface_now(_REPO_ROOT, source_root)
-        for module, names in now.modules.items():
+        for module, names in now[source_root].items():
             for name in names:
                 if "." in name or " " in name:
                     continue
@@ -196,15 +174,20 @@ def scan() -> _Scan:
                 if not _public_at_baseline(module, name, before, _MOVED_MODULES):
                     added.add((module, name))
         for path in sorted((_REPO_ROOT / source_root).rglob("*.py")):
-            relative = path.relative_to(_REPO_ROOT).as_posix()
-            uses[relative], defines[relative] = _names(parse_python_path(path), re_exports=path.name != "__init__.py")
-    test_uses: dict[str, frozenset[str]] = {}
+            src_modules.append((path.relative_to(_REPO_ROOT).as_posix(), path.name != "__init__.py"))
+    test_modules: list[tuple[str, bool]] = []
     for pattern in _TEST_ROOTS:
         for root in _REPO_ROOT.glob(pattern):
             for path in sorted(root.rglob("*.py")):
                 relative = path.relative_to(_REPO_ROOT).as_posix()
                 if not relative.startswith(_ENFORCEMENT_TESTS):
-                    test_uses[relative], _ = _names(parse_python_path(path), re_exports=True)
+                    test_modules.append((relative, True))
+    scanned = module_names(scan_cache, _REPO_ROOT, [*src_modules, *test_modules])
+    uses: dict[str, frozenset[str]] = {}
+    defines: dict[str, frozenset[str]] = {}
+    for src_module in src_modules:
+        uses[src_module[0]], defines[src_module[0]] = scanned[src_module]
+    test_uses = {test_module[0]: scanned[test_module][0] for test_module in test_modules}
     return _Scan(frozenset(exported), frozenset(added), uses, test_uses, defines, baseline)
 
 
@@ -259,6 +242,20 @@ class TestPublicApiHasACaller:
         )
         assert not unadopted.has_caller(enforcement, "run_demo")
 
+    def test_a_functions_own_local_of_the_same_spelling_is_no_caller(self) -> None:
+        """Flips if a local variable spelled like a public name (evals' ``smallest = max(...)``) counts as calling it,
+        or if a call of that name in another function stops counting."""
+        local, _ = referenced_and_defined(
+            ast.parse("def f(a):\n    smallest = max(a)\n    return smallest\n"), re_exports=False
+        )
+        assert "smallest" not in local
+        called, _ = referenced_and_defined(
+            ast.parse("from m import smallest\n\ndef f(a):\n    x = a\n    return smallest(x)\n"), re_exports=False
+        )
+        assert "smallest" in called
+        argument, _ = referenced_and_defined(ast.parse("def f(smallest):\n    return smallest\n"), re_exports=False)
+        assert "smallest" not in argument
+
     def test_a_moved_name_is_not_new_and_a_new_name_in_a_moved_module_still_is(self) -> None:
         """the move map excuses only a name released under the mapped old module, under the same name."""
         old = "packages/old/src/threetears/old/contracts.py"
@@ -274,20 +271,28 @@ class TestPublicApiHasACaller:
     def test_every_moved_module_is_a_real_move(self, scan: _Scan) -> None:
         """guard the guard: a map entry with a mistyped path would excuse nothing, silently.
 
-        The old path is gone from the tree and was in history at or before the baseline (still true once a
-        later tag is the baseline); the new path is in the tree.
+        The old path is gone from the tree and was released: it is a file in the tree of some release tag at or
+        before the baseline, by version (still true once a later tag is the baseline); the new path is in the tree.
+        Read from the tags' trees alone, not from history, since a testament runner's checkout carries the release
+        tags (``.testament.toml``'s ``[git] tags``) as refs to their trees but no commits or ancestry. The map
+        empties once its release is the baseline, so an empty map passes.
         """
+        tags = release_tags(_REPO_ROOT)
+        released = sorted(tag for tag, version in tags.items() if version <= tags[scan.baseline])
         for old, new in _MOVED_MODULES:
             assert not (_REPO_ROOT / old).exists(), f"{old} is still in the tree; it did not move"
             assert (_REPO_ROOT / new).is_file(), f"{new} is not in the tree"
-            history = subprocess.run(
-                ["git", "rev-list", "-1", scan.baseline, "--", old],
+            # one read for every tag: `<tag>:<path>` answers `<sha> blob <size>`, or `<tag>:<path> missing`
+            found = subprocess.run(
+                ["git", "cat-file", "--batch-check"],
                 cwd=_REPO_ROOT,
+                input="".join(f"{tag}:{old}\n" for tag in released),
                 capture_output=True,
                 text=True,
                 check=True,
             )
-            assert history.stdout.strip(), f"{old} never existed at or before {scan.baseline}"
+            kinds = [line.split()[1] for line in found.stdout.splitlines() if not line.endswith(" missing")]
+            assert "blob" in kinds, f"{old} is in no release tag's tree at or before {scan.baseline}"
 
     def test_every_name_added_since_the_last_release_has_a_caller_or_names_one(self, scan: _Scan) -> None:
         ledger = _ledger()

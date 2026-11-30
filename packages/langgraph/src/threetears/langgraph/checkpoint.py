@@ -55,32 +55,39 @@ one implementation with no parallel path.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from array import array
+from dataclasses import dataclass, replace
+from operator import itemgetter
 from typing import Any, Final, cast
 from uuid import UUID
 
 from langchain_core.runnables import RunnableConfig
-
-from langgraph.checkpoint.base import (
-    WRITES_IDX_MAP,
-    BaseCheckpointSaver,
-    ChannelVersions,
-    Checkpoint,
-    CheckpointMetadata,
-    CheckpointTuple,
-    get_checkpoint_id,
-    get_checkpoint_metadata,
+from threetears.core import packed_keys
+from threetears.core.keyed import (
+    AnyOf,
+    Count,
+    Fragment,
+    KeyBatch,
+    Sort,
+    Sum,
+    aggregate_keyed,
+    delete_keyed,
+    keyset_page,
+    keyset_rows,
+    read_by,
+    read_row,
+    update_keyed,
 )
-
+from threetears.core.operator import operator_command
 from threetears.langgraph.anonymize import (
     METADATA_CHANNEL,
     CheckpointAnonymization,
+    MetadataKeyClassification,
     UnreadableCheckpointBlob,
-    anonymize_checkpoint_value,
-    unclassified_metadata_keys,
+    metadata_key_classification,
 )
+from threetears.langgraph.anonymize_workers import BlobOutcome, StoredBlob, anonymize_in_workers
 from threetears.langgraph.checkpoint_scope import CheckpointScope
 from threetears.langgraph.protocols import (
     AsyncQueryExecutor,
@@ -94,13 +101,33 @@ from threetears.langgraph.protocols import (
 from threetears.langgraph.serde import UUIDSafeSerializer
 from threetears.observe import contain, get_logger
 
+from langgraph.checkpoint.base import (
+    WRITES_IDX_MAP,
+    BaseCheckpointSaver,
+    ChannelVersions,
+    Checkpoint,
+    CheckpointMetadata,
+    CheckpointTuple,
+    get_checkpoint_id,
+    get_checkpoint_metadata,
+)
+
 __all__ = [
+    "CHECKPOINT_BLOB_BYTES",
+    "DELTA_COUNTERS_METADATA_KEY",
+    "WRITE_BLOB_BYTES",
     "CheckpointCacheError",
+    "CheckpointPruneResult",
     "CheckpointPurgeIncompleteError",
+    "KeepLatestCounts",
     "ThreeTierCheckpointSaver",
+    "keep_latest_counts",
 ]
 
 log = get_logger(__name__)
+
+#: a thread's checkpoints newest first: their key's last column, descending (checkpoint ids sort by time)
+_NEWEST_FIRST: Final = (Sort("checkpoint_id", cast=None, descending=True),)
 
 
 class CheckpointCacheError(RuntimeError):
@@ -119,9 +146,9 @@ class CheckpointCacheError(RuntimeError):
 class CheckpointPurgeIncompleteError(CheckpointCacheError):
     """a purge deleted the durable rows, but at least one cache delete or sweep failed.
 
-    raised by :meth:`ThreeTierCheckpointSaver.adelete_thread` and
-    :meth:`~ThreeTierCheckpointSaver.adelete_customer_threads` once every tier has been
-    tried, so an erasure that left cached bundles behind says so instead of reporting
+    raised by :meth:`ThreeTierCheckpointSaver.adelete_thread`,
+    :meth:`~ThreeTierCheckpointSaver.adelete_customer_threads` and
+    :meth:`~ThreeTierCheckpointSaver.aprune` once every tier has been tried, so an erasure that left cached bundles behind says so instead of reporting
     success. it is a :class:`CheckpointCacheError`, and told apart from a failed READ by its
     type and :attr:`l3_committed`.
 
@@ -162,6 +189,251 @@ _DEFAULT_L2_BUCKET = "checkpoints"
 #: oldest is dropped with a WARNING naming it, and reads of it may again meet what L2 still holds.
 _L2_WRITE_BYPASS_LIMIT: Final = 4096
 
+
+#: a bypass chunk of at most this many keys is searched as one substring (C, a few KB); a bigger one by bisection
+_BYPASS_SCAN_ROWS: Final = 32
+
+
+@dataclass(frozen=True, slots=True)
+class _BypassChunk:
+    """some of the write bypass's keys as packed batches (:mod:`threetears.core.packed_keys`), never changed once built.
+
+    A key is not cut out of the batches when it leaves: the oldest leave by ``head`` moving past them, any other by
+    being named in ``lifted``; the chunk is rebuilt from its live keys once fewer than half are left.
+
+    :ivar order: the keys' texts, oldest first
+    :ivar order_offsets: :func:`~threetears.core.packed_keys.offsets_of` of ``order``
+    :ivar by_text: the same texts sorted, searched by bisection
+    :ivar by_text_offsets: :func:`~threetears.core.packed_keys.offsets_of` of ``by_text``
+    :ivar order_rows: each sorted text's row in ``order``
+    :ivar head: the rows of ``order`` before this have left
+    :ivar lifted: texts at or past ``head`` that have left
+    :ivar dead: how many those are
+    """
+
+    order: str
+    order_offsets: array[int]
+    by_text: str
+    by_text_offsets: array[int]
+    order_rows: array[int]
+    head: int = 0
+    lifted: str = packed_keys.NO_KEYS
+    dead: int = 0
+
+    @property
+    def rows(self) -> int:
+        """how many texts the chunk was built with.
+
+        :return: the count
+        :rtype: int
+        """
+        return len(self.order_offsets) - 1
+
+    @property
+    def live(self) -> int:
+        """how many of the chunk's keys are still bypassed.
+
+        :return: the count
+        :rtype: int
+        """
+        return self.rows - self.head - self.dead
+
+    def holds(self, text: str) -> bool:
+        """whether the chunk still bypasses the key whose text is ``text``.
+
+        :param text: the key's :func:`~threetears.core.packed_keys.key_text`
+        :ptype text: str
+        :return: ``True`` when it does
+        :rtype: bool
+        """
+        if self.rows <= _BYPASS_SCAN_ROWS:
+            found = packed_keys.names(self.order[self.order_offsets[self.head] :], text)
+        else:
+            at = packed_keys.find_sorted(self.by_text, self.by_text_offsets, text)
+            found = at >= 0 and self.order_rows[at] >= self.head
+        return found and (self.dead == 0 or not packed_keys.names(self.lifted, text))
+
+    def live_texts(self) -> list[str]:
+        """the texts still bypassed, oldest first (a list for the caller's own use).
+
+        :return: the texts
+        :rtype: list[str]
+        """
+        every = packed_keys.texts(self.order)[self.head :]
+        if self.dead == 0:
+            return every
+        gone = frozenset(packed_keys.texts(self.lifted))
+        return [text for text in every if text not in gone]
+
+    def settled(self) -> _BypassChunk | None:
+        """this chunk, rebuilt from its live keys once fewer than half are left; ``None`` once none is.
+
+        :return: the chunk, or ``None``
+        :rtype: _BypassChunk | None
+        """
+        if self.live == 0:
+            return None
+        return _bypass_chunk(self.live_texts()) if 2 * self.live < self.rows else self
+
+    def without(self, text: str) -> _BypassChunk | None:
+        """this chunk with ``text`` lifted.
+
+        :param text: a text the chunk holds
+        :ptype text: str
+        :return: the new chunk, or ``None`` once none is left
+        :rtype: _BypassChunk | None
+        """
+        return replace(self, lifted=packed_keys.with_text(self.lifted, text), dead=self.dead + 1).settled()
+
+    def appended(self, text: str) -> _BypassChunk:
+        """this small chunk (no sorted index) with ``text`` its newest key.
+
+        :param text: a key text it does not hold
+        :ptype text: str
+        :return: the new chunk
+        :rtype: _BypassChunk
+        """
+        offsets = array("q", self.order_offsets)
+        offsets.append(len(self.order) + len(text))
+        return replace(self, order=packed_keys.with_text(self.order, text), order_offsets=offsets)
+
+    def oldest(self) -> tuple[str, _BypassChunk | None]:
+        """the oldest text still bypassed, and this chunk with it dropped.
+
+        :return: the text and the chunk without it (``None`` once none is left)
+        :rtype: tuple[str, _BypassChunk | None]
+        """
+        head, lifted, dead = self.head, self.lifted, self.dead
+        text = packed_keys.text_at(self.order, self.order_offsets, head)
+        while dead and packed_keys.names(lifted, text):
+            lifted = packed_keys.without_text(lifted, text)
+            dead -= 1
+            head += 1
+            text = packed_keys.text_at(self.order, self.order_offsets, head)
+        return text, replace(self, head=head + 1, lifted=lifted, dead=dead).settled()
+
+
+def _bypass_chunk(texts: list[str]) -> _BypassChunk:
+    """a chunk of ``texts``, oldest first.
+
+    :param texts: distinct key texts, oldest first
+    :ptype texts: list[str]
+    :return: the chunk
+    :rtype: _BypassChunk
+    """
+    if len(texts) <= _BYPASS_SCAN_ROWS:
+        # searched as one substring: no sorted index
+        return _BypassChunk(
+            packed_keys.packed(texts), packed_keys.offsets_of(texts), packed_keys.NO_KEYS, array("q"), array("q")
+        )
+    rows = sorted(range(len(texts)), key=texts.__getitem__)
+    by_text = [texts[row] for row in rows]
+    return _BypassChunk(
+        packed_keys.packed(texts),
+        packed_keys.offsets_of(texts),
+        packed_keys.packed(by_text),
+        packed_keys.offsets_of(by_text),
+        array("q", rows),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _WriteBypass:
+    """the L2 keys a saver reads from L3 alone, oldest first, as immutable chunks replaced whole.
+
+    A key added joins the newest chunk while that is small (searched as one substring); a full one is sealed with a
+    sorted index and merged log-structured -- a chunk no bigger than the one after it is merged into it -- so the
+    bypass holds O(log keys) chunks and a check is a bisection of each. Past ``limit`` keys the oldest is dropped.
+
+    :ivar chunks: the chunks, oldest first
+    :ivar held: how many keys they still bypass
+    """
+
+    chunks: tuple[_BypassChunk, ...] = ()
+    held: int = 0
+
+    def _holding(self, text: str) -> int:
+        """which chunk still bypasses ``text``, newest first.
+
+        :param text: a key text
+        :ptype text: str
+        :return: the chunk's place, or ``-1``
+        :rtype: int
+        """
+        for at in range(len(self.chunks) - 1, -1, -1):
+            if self.chunks[at].holds(text):
+                return at
+        return -1
+
+    def holds(self, key: str) -> bool:
+        """whether ``key`` is bypassed.
+
+        :param key: an L2 key
+        :ptype key: str
+        :return: ``True`` when it is
+        :rtype: bool
+        """
+        return bool(self.chunks) and self._holding(packed_keys.key_text((key,))) >= 0
+
+    def without(self, key: str) -> _WriteBypass:
+        """the bypass with ``key`` lifted; this one when it does not hold it.
+
+        :param key: an L2 key
+        :ptype key: str
+        :return: the bypass
+        :rtype: _WriteBypass
+        """
+        if not self.chunks:
+            return self
+        text = packed_keys.key_text((key,))
+        at = self._holding(text)
+        if at < 0:
+            return self
+        kept = self.chunks[at].without(text)
+        chunks = (*self.chunks[:at], *((kept,) if kept is not None else ()), *self.chunks[at + 1 :])
+        return _WriteBypass(chunks, self.held - 1)
+
+    def with_newest(self, key: str, limit: int) -> tuple[_WriteBypass, list[str]]:
+        """the bypass with ``key`` its newest key (held once), and the oldest dropped past ``limit``.
+
+        :param key: an L2 key
+        :ptype key: str
+        :param limit: the most keys it holds
+        :ptype limit: int
+        :return: the bypass and the texts it dropped, oldest first (a list for the caller's own use)
+        :rtype: tuple[_WriteBypass, list[str]]
+        """
+        lifted = self.without(key)
+        chunks = lifted.chunks
+        text = packed_keys.key_text((key,))
+        if chunks and chunks[-1].rows < _BYPASS_SCAN_ROWS and not chunks[-1].dead:
+            newest = chunks[-1].appended(text)
+            chunks = chunks[:-1]
+        else:
+            newest = _bypass_chunk([text])
+        if newest.rows >= _BYPASS_SCAN_ROWS:
+            while chunks and chunks[-1].live <= newest.live:
+                newest = _bypass_chunk([*chunks[-1].live_texts(), *newest.live_texts()])
+                chunks = chunks[:-1]
+        chunks = (*chunks, newest)
+        held = lifted.held + 1
+        dropped: list[str] = []
+        while held > limit:
+            text, rest = chunks[0].oldest()
+            dropped.append(text)
+            chunks = (*((rest,) if rest is not None else ()), *chunks[1:])
+            held -= 1
+        return _WriteBypass(chunks, held), dropped
+
+    def keys(self) -> tuple[str, ...]:
+        """every bypassed key's text, oldest first (status and tests; O(keys)).
+
+        :return: the texts
+        :rtype: tuple[str, ...]
+        """
+        return tuple(text for chunk in self.chunks for text in chunk.live_texts())
+
+
 #: separates the customer from the caller's own thread id inside a stored
 #: ``thread_id``. a UUID's text form contains no ``/``, so the split point is
 #: unambiguous and a customer prefix can never be forged by a thread id.
@@ -177,8 +449,228 @@ _MAX_THREAD_ID_LENGTH = 255
 #: rows read per page when anonymizing a thread's checkpoints or pending writes.
 _DEFAULT_ANONYMIZE_BATCH = 200
 
-#: below every ``checkpoint_writes.idx``, control channels' negative ones included.
-_MIN_WRITE_IDX = -(2**31)
+#: a thread's checkpoints in their key's order (namespace, then id), as anonymization pages them; each typed, since a
+#: page past a cursor binds the cursor's text cast back to its column's type
+_CHECKPOINT_KEY_ORDER: Final = (Sort("checkpoint_ns", cast="text"), Sort("checkpoint_id", cast="text"))
+
+#: a thread's pending writes in their key's order, as anonymization pages them (``idx`` an integer)
+_WRITE_KEY_ORDER: Final = (
+    Sort("checkpoint_ns", cast="text"),
+    Sort("checkpoint_id", cast="text"),
+    Sort("task_id", cast="text"),
+    Sort("idx", cast="integer"),
+)
+
+#: the strategies :meth:`ThreeTierCheckpointSaver.aprune` accepts, LangGraph's two names.
+_PRUNE_STRATEGIES: Final = ("keep_latest", "delete")
+
+#: the turn-metadata key LangGraph writes while a ``DeltaChannel`` holds updates that the checkpoint
+#: itself does not: such a channel is rebuilt by walking the checkpoint's ancestors and their writes,
+#: so the ancestors of a checkpoint carrying this key must not be pruned. LangGraph drops the key once
+#: every delta channel has been snapshotted. The serializer writes map keys as their UTF-8 text (msgpack
+#: and JSON alike), so the stored ``metadata_`` bytes contain it verbatim and SQL can test for it
+#: without decoding a row.
+DELTA_COUNTERS_METADATA_KEY: Final = "counters_since_delta_snapshot"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointPruneResult:
+    """what one :meth:`ThreeTierCheckpointSaver.aprune` call deleted.
+
+    LangGraph's ``aprune`` returns ``None``; returning this instead is compatible with every
+    caller written against that signature and lets an operator say what a prune bought.
+
+    :ivar strategy: ``"keep_latest"`` or ``"delete"``
+    :ivar threads: distinct threads named in the call
+    :ivar checkpoints_deleted: ``checkpoints`` rows deleted
+    :ivar writes_deleted: ``checkpoint_writes`` rows deleted
+    :ivar namespaces_held: namespaces ``keep_latest`` left whole because their newest checkpoint
+        still needs its ancestors (:data:`DELTA_COUNTERS_METADATA_KEY`); always 0 for ``delete``
+    """
+
+    strategy: str
+    threads: int
+    checkpoints_deleted: int
+    writes_deleted: int
+    namespaces_held: int
+
+
+#: a row's blob bytes as stored (after compression), the figure a prune frees inside the table: a checkpoint's
+#: checkpoint and metadata, read as ``t``
+CHECKPOINT_BLOB_BYTES: Final = "pg_column_size(t.checkpoint) + coalesce(pg_column_size(t.metadata_), 0)"
+
+#: a pending write's blob bytes as stored, read as ``t``
+WRITE_BLOB_BYTES: Final = "pg_column_size(t.blob)"
+
+#: ``kept`` is its namespace's newest checkpoint, which ``keep_latest`` keeps, and carries no
+#: :data:`DELTA_COUNTERS_METADATA_KEY` (``$1``, as bytes), so its ancestors may go. "Newest" is the largest
+#: ``checkpoint_id`` -- the column and collation :meth:`ThreeTierCheckpointSaver.aget_tuple` and
+#: :meth:`~ThreeTierCheckpointSaver.alist` order by (``ORDER BY checkpoint_id DESC``), so "the one kept" and "the one a
+#: resume reads" cannot disagree
+_KEPT_PRUNES: Final = (
+    "(kept.metadata_ IS NULL OR position($1::bytea IN kept.metadata_) = 0) "
+    "AND NOT EXISTS (SELECT 1 FROM checkpoints newer WHERE newer.thread_id = kept.thread_id "
+    "AND newer.checkpoint_ns = kept.checkpoint_ns AND newer.checkpoint_id > kept.checkpoint_id)"
+)
+
+#: a row ``t`` (of either table) ``keep_latest`` removes: its namespace's kept checkpoint is newer, and lets its
+#: ancestors go. Decided when the statement runs, by the keys of ``t``'s own namespace
+_PRUNED_ROW: Final = (
+    "EXISTS (SELECT 1 FROM checkpoints kept WHERE kept.thread_id = t.thread_id "
+    f"AND kept.checkpoint_ns = t.checkpoint_ns AND kept.checkpoint_id > t.checkpoint_id AND {_KEPT_PRUNES})"
+)
+
+#: the same guard on the deleted ``checkpoints`` row, named by its table as a keyed delete writes it
+_PRUNED_CHECKPOINT: Final = (
+    "EXISTS (SELECT 1 FROM checkpoints kept WHERE kept.thread_id = checkpoints.thread_id "
+    "AND kept.checkpoint_ns = checkpoints.checkpoint_ns AND kept.checkpoint_id > checkpoints.checkpoint_id "
+    f"AND {_KEPT_PRUNES})"
+)
+
+#: the same guard on the deleted ``checkpoint_writes`` row
+_PRUNED_WRITE: Final = (
+    "EXISTS (SELECT 1 FROM checkpoints kept WHERE kept.thread_id = checkpoint_writes.thread_id "
+    "AND kept.checkpoint_ns = checkpoint_writes.checkpoint_ns AND kept.checkpoint_id > checkpoint_writes.checkpoint_id "
+    f"AND {_KEPT_PRUNES})"
+)
+
+#: a namespace ``keep_latest`` leaves whole: ``t`` is its newest checkpoint and carries
+#: :data:`DELTA_COUNTERS_METADATA_KEY` (``$1``, as bytes)
+_HELD_NEWEST: Final = (
+    "position($1::bytea IN t.metadata_) > 0 "
+    "AND NOT EXISTS (SELECT 1 FROM checkpoints newer WHERE newer.thread_id = t.thread_id "
+    "AND newer.checkpoint_ns = t.checkpoint_ns AND newer.checkpoint_id > t.checkpoint_id)"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class KeepLatestCounts:
+    """what ``keep_latest`` would remove from some threads, counted by the guards the prune deletes by.
+
+    :ivar checkpoint_rows: ``checkpoints`` rows it removes
+    :ivar write_rows: ``checkpoint_writes`` rows it removes
+    :ivar bytes: their blob bytes as stored (:data:`CHECKPOINT_BLOB_BYTES`, :data:`WRITE_BLOB_BYTES`)
+    :ivar namespaces_held: namespaces it leaves whole, their newest checkpoint still needing its ancestors
+    """
+
+    checkpoint_rows: int
+    write_rows: int
+    bytes: int
+    namespaces_held: int
+
+
+def _number(value: Any) -> int:
+    """an aggregate's answer as an integer: a sum of no row is None (0), a ``bigint`` sum a ``Decimal``.
+
+    :param value: the answer
+    :ptype value: Any
+    :return: the integer
+    :rtype: int
+    """
+    return 0 if value is None else int(value)
+
+
+async def _held_namespaces(executor: AsyncQueryExecutor, storage_thread_ids: Sequence[str]) -> int:
+    """the namespaces of the named threads that ``keep_latest`` leaves whole, read by thread.
+
+    :param executor: the database
+    :ptype executor: AsyncQueryExecutor
+    :param storage_thread_ids: stored thread ids
+    :ptype storage_thread_ids: Sequence[str]
+    :return: the namespaces held
+    :rtype: int
+    """
+    [held] = await aggregate_keyed(
+        executor,
+        "checkpoints",
+        aggregates={"held": Count()},
+        by={"thread_id": AnyOf(list(storage_thread_ids))},
+        where=[Fragment(_HELD_NEWEST, (DELTA_COUNTERS_METADATA_KEY.encode(),))],
+    )
+    return _number(held["held"])
+
+
+async def keep_latest_counts(executor: AsyncQueryExecutor, storage_thread_ids: Sequence[str]) -> KeepLatestCounts:
+    """what :meth:`ThreeTierCheckpointSaver.aprune` with ``keep_latest`` would remove from the named threads.
+
+    Read by thread, with the guards the prune's deletes carry (one definition each), so a report's "would remove" is
+    what the prune removes from an unchanged table.
+
+    :param executor: the database holding the checkpoint tables
+    :ptype executor: AsyncQueryExecutor
+    :param storage_thread_ids: the stored thread ids to measure
+    :ptype storage_thread_ids: Sequence[str]
+    :return: the rows and bytes it removes, and the namespaces it holds
+    :rtype: KeepLatestCounts
+    """
+    if not storage_thread_ids:
+        return KeepLatestCounts(checkpoint_rows=0, write_rows=0, bytes=0, namespaces_held=0)
+    threads = {"thread_id": AnyOf(list(storage_thread_ids))}
+    pruned = [Fragment(_PRUNED_ROW, (DELTA_COUNTERS_METADATA_KEY.encode(),))]
+    [checkpoints] = await aggregate_keyed(
+        executor,
+        "checkpoints",
+        aggregates={"row_count": Count(), "bytes": Sum(CHECKPOINT_BLOB_BYTES)},
+        by=threads,
+        where=pruned,
+    )
+    [writes] = await aggregate_keyed(
+        executor,
+        "checkpoint_writes",
+        aggregates={"row_count": Count(), "bytes": Sum(WRITE_BLOB_BYTES)},
+        by=threads,
+        where=pruned,
+    )
+    return KeepLatestCounts(
+        checkpoint_rows=_number(checkpoints["row_count"]),
+        write_rows=_number(writes["row_count"]),
+        bytes=_number(checkpoints["bytes"]) + _number(writes["bytes"]),
+        namespaces_held=await _held_namespaces(executor, storage_thread_ids),
+    )
+
+
+class _CountedTags:
+    """an executor whose every ``execute`` answer must carry its row count (:func:`_affected_rows`): a keyed delete
+    reads a tag naming no count as 0, and a prune never reports a number it did not read."""
+
+    def __init__(self, executor: AsyncQueryExecutor) -> None:
+        """wrap ``executor``.
+
+        :param executor: the database
+        :ptype executor: AsyncQueryExecutor
+        """
+        self._executor = executor
+        self.binds_native_arrays = getattr(executor, "binds_native_arrays", None)
+
+    async def execute(self, query: str, *args: Any) -> str:
+        """run a statement, refusing an answer that carries no row count.
+
+        :param query: SQL text
+        :ptype query: str
+        :param args: its parameters
+        :ptype args: Any
+        :return: the status tag
+        :rtype: str
+        :raises ValueError: when the tag carries no count
+        """
+        tag = await self._executor.execute(query, *args)
+        _affected_rows(tag)
+        return tag
+
+
+def _affected_rows(tag: str) -> int:
+    """the row count at the end of an asyncpg-style status tag such as ``"DELETE 3"``.
+
+    :param tag: the status tag :meth:`AsyncQueryExecutor.execute` returned
+    :ptype tag: str
+    :return: rows the statement affected
+    :rtype: int
+    :raises ValueError: when the tag carries no count, so a prune never reports a number it did not read
+    """
+    count = tag.rsplit(" ", 1)[-1]
+    if not count.isdigit():
+        raise ValueError(f"the executor's status tag {tag!r} carries no row count")
+    return int(count)
 
 
 #: what an unreadable blob's report says, for a serializer that cannot decode or re-encode it
@@ -186,25 +678,6 @@ _UNREADABLE_BLOB: Final = (
     "a stored checkpoint blob cannot be anonymized and is left as it is; the erasure is incomplete "
     "for this row until it is repaired or removed"
 )
-
-
-def _reported_unreadable(
-    exc: Exception, where: UnreadableCheckpointBlob, unreadable: list[UnreadableCheckpointBlob]
-) -> UnreadableCheckpointBlob:
-    """add a blob the serializer could not decode or re-encode to the run's report.
-
-    :param exc: what the serializer raised
-    :ptype exc: Exception
-    :param where: the blob's location
-    :ptype where: UnreadableCheckpointBlob
-    :param unreadable: the run's report, appended to
-    :ptype unreadable: list[UnreadableCheckpointBlob]
-    :return: the row as reported, its ``error_type`` filled in
-    :rtype: UnreadableCheckpointBlob
-    """
-    reported = replace(where, error_type=type(exc).__name__)
-    unreadable.append(reported)
-    return reported
 
 
 def _unreadable_fields(reported: UnreadableCheckpointBlob) -> dict[str, Any]:
@@ -476,11 +949,14 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         # purge: stored thread ids whose purge deleted L3 but could not clear a cache. an erased
         # thread is never served from cache, so only a purge of it that succeeds lifts this; a
         # write never does (a write cannot clear the namespaces a failed sweep left behind).
-        self._cache_bypassed_threads: set[str] = set()
+        # a frozenset replaced whole: changed only by a purge, never by a read or write
+        self._cache_bypassed_threads: frozenset[str] = frozenset()
         # write: L2 keys whose put and then delete both failed, so the key may still hold an older
         # checkpoint. lifted by the next put or delete of that key that lands; bounded by
-        # _L2_WRITE_BYPASS_LIMIT, oldest first.
-        self._l2_write_bypassed: OrderedDict[str, None] = OrderedDict()
+        # _L2_WRITE_BYPASS_LIMIT, oldest first. Immutable packed chunks replaced whole, merged
+        # log-structured, so a change or a check costs O(log keys) and a reader holding it never
+        # sees it change.
+        self._l2_write_bypassed = _WriteBypass()
         if l2_cache is not None and not isinstance(l2_cache, CheckpointL2RevisionCache):
             # said once per saver, not per read: such a cache is never refilled from an L3 read
             log.info(
@@ -491,6 +967,26 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
     # ------------------------------------------------------------------
     # Tenancy helpers
     # ------------------------------------------------------------------
+
+    @property
+    def scope(self) -> CheckpointScope:
+        """the tenancy decision this saver was built with.
+
+        :return: the scope passed at construction
+        :rtype: CheckpointScope
+        """
+        return self._scope
+
+    @property
+    def l2_write_bypass(self) -> tuple[str, ...]:
+        """the L2 keys this saver reads from L3 alone after their write and delete both failed, oldest first.
+
+        Built on each call from the immutable bypass (O(keys)): for status and tests, not a hot path.
+
+        :return: the bypassed L2 keys' texts
+        :rtype: tuple[str, ...]
+        """
+        return self._l2_write_bypassed.keys()
 
     def customer_for_config(self, config: Mapping[str, Any] | None) -> UUID | None:
         """the customer a config-bearing call addresses, per this saver's scope.
@@ -791,7 +1287,7 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
                 contain(exc, log=log, what="L2 checkpoint write failed; deleting the cached entry so readers use L3")
             else:
                 # the key now holds the newest checkpoint
-                self._l2_write_bypassed.pop(key, None)
+                self._l2_write_bypassed = self._l2_write_bypassed.without(key)
                 return
         try:
             await self.l2_delete(thread_id, checkpoint_ns, customer=customer)
@@ -811,10 +1307,9 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :return: nothing
         :rtype: None
         """
-        self._l2_write_bypassed[key] = None
-        self._l2_write_bypassed.move_to_end(key)
-        if len(self._l2_write_bypassed) > _L2_WRITE_BYPASS_LIMIT:
-            dropped, _ = self._l2_write_bypassed.popitem(last=False)
+        # a key already bypassed moves to the newest end, held once
+        self._l2_write_bypassed, gone = self._l2_write_bypassed.with_newest(key, _L2_WRITE_BYPASS_LIMIT)
+        for dropped in gone:
             log.warning(
                 "L2 write bypass is full; the oldest key returns to the caches and may meet an older checkpoint",
                 extra={"l2_bucket": self._l2_bucket, "l2_key": dropped, "limit": _L2_WRITE_BYPASS_LIMIT},
@@ -850,7 +1345,7 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         except Exception as exc:
             raise CheckpointCacheError(f"L2 checkpoint delete failed ({type(exc).__name__})") from exc
         # the key holds nothing now, so nothing older can be read from it
-        self._l2_write_bypassed.pop(key, None)
+        self._l2_write_bypassed = self._l2_write_bypassed.without(key)
 
     async def l2_delete_prefix(self, prefix: str) -> bool:
         """sweep every L2 key under ``prefix``, reporting whether it happened.
@@ -1026,9 +1521,9 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
 
         # a thread whose purge could not clear a cache is read from L3 alone: what the cache
         # still holds is the erased thread
-        bypassed = (
-            self.storage_thread_id(thread_id, customer=customer) in self._cache_bypassed_threads
-            or self.l2_key(thread_id, checkpoint_ns, customer=customer) in self._l2_write_bypassed
+        l2_key = self.l2_key(thread_id, checkpoint_ns, customer=customer)
+        bypassed = self.storage_thread_id(thread_id, customer=customer) in self._cache_bypassed_threads or (
+            self._l2_write_bypassed.holds(l2_key)
         )
         # the L2 key's revision as read BEFORE the L3 query; the refill after that query lands
         # only if the key is unchanged since (:meth:`_refill_l2`). None: no refill.
@@ -1219,26 +1714,24 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         storage_thread_id = self.storage_thread_id(thread_id, customer=customer)
 
         if checkpoint_id:
-            row = await self._exec.fetchrow(
-                "SELECT checkpoint_id, parent_checkpoint_id, type, "
-                "checkpoint, metadata_ "
-                "FROM checkpoints "
-                "WHERE thread_id = $1 AND checkpoint_ns = $2 "
-                "AND checkpoint_id = $3",
-                storage_thread_id,
-                checkpoint_ns,
-                checkpoint_id,
+            row = await read_row(
+                self._exec,
+                "checkpoints",
+                by={"thread_id": storage_thread_id, "checkpoint_ns": checkpoint_ns, "checkpoint_id": checkpoint_id},
+                columns=("checkpoint_id", "parent_checkpoint_id", "type", "checkpoint", "metadata_"),
+                records=True,
             )
         else:
-            row = await self._exec.fetchrow(
-                "SELECT checkpoint_id, parent_checkpoint_id, type, "
-                "checkpoint, metadata_ "
-                "FROM checkpoints "
-                "WHERE thread_id = $1 AND checkpoint_ns = $2 "
-                "ORDER BY checkpoint_id DESC LIMIT 1",
-                storage_thread_id,
-                checkpoint_ns,
+            # the thread's newest checkpoint: the first page of one, newest first by the key
+            latest = await keyset_page(
+                self._exec,
+                "checkpoints",
+                columns=("checkpoint_id", "parent_checkpoint_id", "type", "checkpoint", "metadata_"),
+                by={"thread_id": storage_thread_id, "checkpoint_ns": checkpoint_ns},
+                order=_NEWEST_FIRST,
+                limit=1,
             )
+            row = latest.rows[0] if latest.rows else None
 
         if row is None:
             return None
@@ -1255,18 +1748,17 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
             (self.serde.loads_typed((cp_type or "msgpack", md_blob)) if md_blob and md_blob != b"\x00" else {}),
         )
 
-        write_rows = await self._exec.fetch(
-            "SELECT task_id, channel, type, blob "
-            "FROM checkpoint_writes "
-            "WHERE thread_id = $1 AND checkpoint_ns = $2 "
-            "AND checkpoint_id = $3 "
-            "ORDER BY idx",
-            storage_thread_id,
-            checkpoint_ns,
-            cp_id,
+        # the checkpoint's writes by its key, in their idx order as the statement ordered them (ties between tasks in
+        # the order read)
+        write_rows = await read_by(
+            self._exec,
+            "checkpoint_writes",
+            by={"thread_id": storage_thread_id, "checkpoint_ns": checkpoint_ns, "checkpoint_id": cp_id},
+            columns=("task_id", "idx", "channel", "type", "blob"),
+            records=True,
         )
         pending_writes: list[tuple[str, str, Any]] = []
-        for wr in write_rows:
+        for wr in sorted(write_rows, key=itemgetter("idx")):
             pending_writes.append(
                 (
                     wr["task_id"],
@@ -1355,25 +1847,37 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         thread_id: str = config["configurable"]["thread_id"]
         checkpoint_ns: str = config["configurable"].get("checkpoint_ns", "")
 
-        query = (
-            "SELECT checkpoint_id, parent_checkpoint_id, type, "
-            "checkpoint, metadata_ "
-            "FROM checkpoints "
-            "WHERE thread_id = $1 AND checkpoint_ns = $2"
+        # the thread's checkpoints by its key, newest first: a page of ``limit``, or every one page by page
+        storage_thread_id = self.storage_thread_id(thread_id, customer=customer)
+        where = (
+            [Fragment('t."checkpoint_id" < $1', (before_id,))]
+            if before and (before_id := get_checkpoint_id(before))
+            else []
         )
-        params: list[Any] = [self.storage_thread_id(thread_id, customer=customer), checkpoint_ns]
-
-        if before and (before_id := get_checkpoint_id(before)):
-            query += f" AND checkpoint_id < ${len(params) + 1}"
-            params.append(before_id)
-
-        query += " ORDER BY checkpoint_id DESC"
-
-        if limit is not None:
-            query += f" LIMIT ${len(params) + 1}"
-            params.append(limit)
-
-        rows = await self._exec.fetch(query, *params)
+        columns = ("checkpoint_id", "parent_checkpoint_id", "type", "checkpoint", "metadata_")
+        rows: list[dict[str, Any]]
+        if limit is None:
+            rows = await keyset_rows(
+                self._exec,
+                "checkpoints",
+                columns=columns,
+                by={"thread_id": storage_thread_id, "checkpoint_ns": checkpoint_ns},
+                order=_NEWEST_FIRST,
+                where=where,
+            )
+        elif limit < 1:
+            rows = []
+        else:
+            page = await keyset_page(
+                self._exec,
+                "checkpoints",
+                columns=columns,
+                by={"thread_id": storage_thread_id, "checkpoint_ns": checkpoint_ns},
+                order=_NEWEST_FIRST,
+                limit=limit,
+                where=where,
+            )
+            rows = page.rows
 
         for row in rows:
             cp_id = row["checkpoint_id"]
@@ -1894,50 +2398,229 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         resolved = self._scope.customer_for_operation(customer, operation="adelete_thread")
         storage_thread_id = self.storage_thread_id(thread_id, customer=resolved)
 
-        await self._exec.execute(
-            "DELETE FROM checkpoint_writes WHERE thread_id = $1",
-            storage_thread_id,
-        )
-        await self._exec.execute(
-            "DELETE FROM checkpoints WHERE thread_id = $1",
-            storage_thread_id,
-        )
+        await delete_keyed(self._exec, "checkpoint_writes", by={"thread_id": storage_thread_id})
+        await delete_keyed(self._exec, "checkpoints", by={"thread_id": storage_thread_id})
 
-        # L2 is exact-key, so the root-namespace entry needs its own delete and
-        # every ``thread.checkpoint_ns`` entry needs a sweep. A cache that
-        # cannot sweep leaves those namespaced bundles cached -- the gap this
-        # method carried as a comment until an L2 was actually wired in front of
-        # it. It is reported rather than assumed away: a purge that answers an
-        # erasure request has to say what it could not reach.
-        # every cache step is tried; their failures are raised together once all have run, so one
-        # failed delete never leaves another tier holding the thread too
         failures: list[CheckpointCacheError] = []
+        swept = await self._evict_thread_caches(thread_id, storage_thread_id, customer=resolved, failures=failures)
+        if not swept:
+            log.warning(
+                "L2 cache cannot sweep by prefix; bundles cached under a non-empty checkpoint_ns "
+                "survive this purge. Give the cache a delete_prefix (CheckpointL2PrefixCache) to close it.",
+                extra={"l2_bucket": self._l2_bucket},
+            )
+        if failures:
+            raise CheckpointPurgeIncompleteError(f"purge of thread {thread_id!r}", failures)
+
+    async def _evict_thread_caches(
+        self,
+        thread_id: str,
+        storage_thread_id: str,
+        *,
+        customer: UUID | None,
+        failures: list[CheckpointCacheError],
+    ) -> bool:
+        """drop every cached bundle of one thread after its L3 rows changed, collecting failures.
+
+        L2 is exact-key, so the root-namespace entry needs its own delete and
+        every ``thread.checkpoint_ns`` entry needs a sweep. A cache that
+        cannot sweep leaves those namespaced bundles cached; the return value
+        says so, and the caller reports it rather than assuming it away: a purge
+        that answers an erasure request has to say what it could not reach. L1
+        drops the thread across every namespace by its own protocol.
+
+        Every step is tried; a failure is appended to ``failures`` rather than
+        raised, so one failed delete never leaves another tier holding the
+        thread too. The thread is put on this saver's purge bypass when any step
+        failed (it is then read from L3 alone) and taken off it when all
+        succeeded -- the bypass is lifted only by an eviction that lands.
+
+        :param thread_id: the thread as the caller knows it
+        :ptype thread_id: str
+        :param storage_thread_id: its stored id
+        :ptype storage_thread_id: str
+        :param customer: the resolved customer
+        :ptype customer: UUID | None
+        :param failures: the purge's cache failures, appended to
+        :ptype failures: list[CheckpointCacheError]
+        :return: False when a wired L2 cannot sweep by prefix, so namespaced bundles may survive;
+            True otherwise
+        :rtype: bool
+        """
+        failed_before = len(failures)
         try:
             swept = await self.l2_delete_prefix(f"{storage_thread_id}.")
         except CheckpointCacheError as exc:
             failures.append(exc)
             swept = True
         try:
-            await self.l2_delete(thread_id, "", customer=resolved)
+            await self.l2_delete(thread_id, "", customer=customer)
         except CheckpointCacheError as exc:
             failures.append(exc)
-        if not swept and self._l2 is not None:
-            log.warning(
-                "L2 cache cannot sweep by prefix; bundles cached under a non-empty checkpoint_ns "
-                "survive this purge. Give the cache a delete_prefix (CheckpointL2PrefixCache) to close it.",
-                extra={"l2_bucket": self._l2_bucket},
-            )
-
-        # L1 drops the thread across every namespace by its own protocol.
         try:
-            await self.l1_delete(thread_id, customer=resolved)
+            await self.l1_delete(thread_id, customer=customer)
         except CheckpointCacheError as exc:
             failures.append(exc)
-        if failures:
-            self._cache_bypassed_threads.add(storage_thread_id)
-            raise CheckpointPurgeIncompleteError(f"purge of thread {thread_id!r}", failures)
-        self._cache_bypassed_threads.discard(storage_thread_id)
+        if len(failures) > failed_before:
+            self._cache_bypassed_threads = self._cache_bypassed_threads | {storage_thread_id}
+        elif storage_thread_id in self._cache_bypassed_threads:
+            self._cache_bypassed_threads = self._cache_bypassed_threads - {storage_thread_id}
+        return swept or self._l2 is None
 
+    async def aprune(  # type: ignore[override] # LangGraph's returns None; a caller ignoring the result is unaffected
+        self,
+        thread_ids: Sequence[str],
+        *,
+        strategy: str = "keep_latest",
+        customer: UUID | None = None,
+    ) -> CheckpointPruneResult:
+        """prune the named threads' checkpoints at every tier: LangGraph's ``aprune`` contract.
+
+        - ``keep_latest`` keeps, in every namespace of every named thread (the root and each
+          nested subgraph namespace), the newest checkpoint and the pending writes recorded
+          against it, and deletes every older checkpoint and every write recorded against one.
+          "Newest" is the largest ``checkpoint_id``, the order :meth:`aget_tuple` and
+          :meth:`alist` read in, so a paused run resumes from the checkpoint kept, with its
+          interrupt and resume writes. What goes is history: ``alist`` / ``get_state_history``
+          and a read pinned to a pruned ``checkpoint_id`` no longer find it.
+        - ``delete`` calls :meth:`adelete_thread` for each thread, so the purge is that method's,
+          statements and cache eviction alike. The counts it reports are read just before, by the
+          same stored ids; a write landing between the count and the purge is deleted uncounted.
+
+        **DeltaChannel.** LangGraph warns that a naive ``keep_latest`` corrupts a graph using
+        ``DeltaChannel``: such a channel is rebuilt by walking the kept checkpoint's ancestors and
+        their writes, so dropping them reconstructs it as empty with no error. A namespace whose
+        newest checkpoint still needs its ancestors carries :data:`DELTA_COUNTERS_METADATA_KEY` in
+        its metadata, and ``keep_latest`` leaves such a namespace whole and counts it in
+        ``namespaces_held``. A graph without delta channels never writes the key.
+
+        **Keyed, set-based** (``keep_latest``). The writes go first, then the checkpoints, each a keyed
+        ``DELETE`` by thread (a batch of threads a statement), matching :meth:`adelete_thread`'s order. Each
+        statement's guard decides "newest", within the row's own namespace, at the moment it runs,
+        so a checkpoint written between the two can only make the second delete a checkpoint whose writes the first kept: those
+        writes then belong to no checkpoint, read by nothing, and the next prune removes them. The
+        other order could leave a stored checkpoint without its writes. Plain ``DELETE``
+        statements rather than one data-modifying CTE because the executor's proxied transport
+        routes a statement by its leading verb.
+
+        **Caches.** After the L3 rows are gone every named thread's cached bundles are evicted
+        -- by :meth:`adelete_thread` itself under ``delete``, and under ``keep_latest`` by the
+        eviction it uses: the L2 root key, the L2 namespaced keys by prefix sweep, and this pod's
+        L1. Failures are collected and raised together once every thread and tier was tried. Under ``keep_latest`` a cached bundle is normally the kept checkpoint already, but
+        an L1 that missed another pod's write can hold an older one; evicting means the next read
+        refills from L3 rather than serving a pruned checkpoint. Another pod's L1 is not reached
+        (the protocol has no broadcast).
+
+        **Customer.** LangGraph hands this method no ``RunnableConfig``, so the customer arrives
+        as a keyword-only argument reconciled against the scope exactly as on
+        :meth:`adelete_thread`: required under ``from_config``, optional and checked under
+        ``for_customer``, refused under ``unscoped``.
+
+        :param thread_ids: the threads, as the caller knows them
+        :ptype thread_ids: Sequence[str]
+        :param strategy: ``"keep_latest"`` (the default) or ``"delete"``
+        :ptype strategy: str
+        :param customer: whose threads these are; required under a config-resolved scope,
+            refused when it contradicts any other scope
+        :ptype customer: UUID | None
+        :return: how many rows each table lost, and how many namespaces were left whole
+        :rtype: CheckpointPruneResult
+        :raises TypeError: when thread_ids is a bare string, or customer is neither None nor a UUID
+        :raises ValueError: when the strategy is unknown, or the customer cannot be reconciled with
+            the scope
+        :raises CheckpointPurgeIncompleteError: when a cache eviction failed; raised after every tier
+            was tried, the L3 rows deleted. retrying is safe, and until a retry succeeds this saver
+            reads the affected threads from L3 alone
+        """
+        if isinstance(thread_ids, str):
+            raise TypeError(f"thread_ids must be a collection of thread ids, not the bare string {thread_ids!r}")
+        if strategy not in _PRUNE_STRATEGIES:
+            raise ValueError(f"unknown prune strategy {strategy!r}; expected one of {', '.join(_PRUNE_STRATEGIES)}")
+        resolved = self._scope.customer_for_operation(customer, operation="aprune")
+        # caller id -> stored id, each thread once
+        threads = {thread_id: self.storage_thread_id(thread_id, customer=resolved) for thread_id in thread_ids}
+        storage_thread_ids = list(threads.values())
+        held = writes_deleted = checkpoints_deleted = 0
+        failures: list[CheckpointCacheError] = []
+        if storage_thread_ids and strategy == "delete":
+            # counted before the purge, by the same stored ids, so the result says what went
+            threads_named = {"thread_id": AnyOf(storage_thread_ids)}
+            [checkpoints] = await aggregate_keyed(
+                self._exec, "checkpoints", aggregates={"rows": Count()}, by=threads_named
+            )
+            [writes] = await aggregate_keyed(
+                self._exec, "checkpoint_writes", aggregates={"rows": Count()}, by=threads_named
+            )
+            checkpoints_deleted, writes_deleted = _number(checkpoints["rows"]), _number(writes["rows"])
+            for thread_id in threads:
+                try:
+                    await self.adelete_thread(thread_id, customer=resolved)
+                except CheckpointPurgeIncompleteError as exc:
+                    # every thread is still purged; the cache failures are raised together below
+                    failures.extend(exc.failures)
+        elif storage_thread_ids:
+            held = await _held_namespaces(self._exec, storage_thread_ids)
+            # by thread, a batch of keys a statement; each row's namespace decided when the statement runs
+            marker = (DELTA_COUNTERS_METADATA_KEY.encode(),)
+            counted = _CountedTags(self._exec)
+            writes_deleted = (
+                await delete_keyed(
+                    counted,
+                    "checkpoint_writes",
+                    keys=KeyBatch(("thread_id",), [list(storage_thread_ids)]),
+                    where=[Fragment(_PRUNED_WRITE, marker)],
+                )
+            ).count
+            checkpoints_deleted = (
+                await delete_keyed(
+                    counted,
+                    "checkpoints",
+                    keys=KeyBatch(("thread_id",), [list(storage_thread_ids)]),
+                    where=[Fragment(_PRUNED_CHECKPOINT, marker)],
+                )
+            ).count
+            swept_all = True
+            for thread_id, storage_thread_id in threads.items():
+                swept = await self._evict_thread_caches(
+                    thread_id, storage_thread_id, customer=resolved, failures=failures
+                )
+                swept_all = swept_all and swept
+            if not swept_all:
+                log.warning(
+                    "L2 cache cannot sweep by prefix; bundles cached under a non-empty checkpoint_ns "
+                    "survive this prune. Give the cache a delete_prefix (CheckpointL2PrefixCache) to close it.",
+                    extra={"l2_bucket": self._l2_bucket},
+                )
+        result = CheckpointPruneResult(
+            strategy=strategy,
+            threads=len(threads),
+            checkpoints_deleted=checkpoints_deleted,
+            writes_deleted=writes_deleted,
+            namespaces_held=held,
+        )
+        log.info(
+            "checkpoint threads pruned",
+            extra={
+                "strategy": strategy,
+                "threads": result.threads,
+                "checkpoints_deleted": result.checkpoints_deleted,
+                "writes_deleted": result.writes_deleted,
+                "namespaces_held": result.namespaces_held,
+                "cache_failures": len(failures),
+            },
+        )
+        if failures:
+            raise CheckpointPurgeIncompleteError(
+                f"prune ({strategy}) of {result.threads} thread(s), {result.checkpoints_deleted} checkpoint(s) "
+                f"and {result.writes_deleted} write(s) deleted",
+                failures,
+            )
+        return result
+
+    @operator_command(
+        "tenant offboarding: erases every checkpoint thread of one customer, by its thread-key prefix",
+        proof="packages/langgraph/tests/test_checkpoint_tenancy.py::test_adelete_customer_threads_refuses_without_a_customer",
+    )
     async def adelete_customer_threads(self, *, customer: UUID | None = None) -> None:
         """delete every checkpoint and write belonging to this saver's customer.
 
@@ -1962,9 +2645,11 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         - ``unscoped`` -- refused either way, for the reason it always was: the
           pattern would match every row in the table.
 
-        The L3 half matches on the customer's key prefix. A UUID's text form
-        contains neither ``%`` nor ``_``, so the pattern needs no ``ESCAPE``
-        clause and cannot widen beyond the one customer.
+        The L3 half deletes the rows whose ``customer_id`` is the customer: the
+        column langgraph v002 adds, set from the stored thread id's customer
+        prefix by a trigger on every write (and backfilled for older rows), so
+        it names exactly the rows the prefix names, through its partial index
+        rather than a read of every row.
 
         Caches are best-effort and say so. L2 is swept when it can be; L1's
         protocol deletes one thread at a time with no way to enumerate a
@@ -1985,9 +2670,8 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :raises CheckpointPurgeIncompleteError: when the L2 prefix sweep failed; raised after the
             L3 rows are deleted, so this customer's bundles may still be cached. retrying is safe
         """
-        prefix = self._customer_prefix(
-            self._scope.customer_for_operation(customer, operation="adelete_customer_threads"),
-        )
+        resolved = self._scope.customer_for_operation(customer, operation="adelete_customer_threads")
+        prefix = self._customer_prefix(resolved)
         if prefix is None:
             raise ValueError(
                 "adelete_customer_threads() needs a saver built with CheckpointScope.for_customer(...), "
@@ -1996,16 +2680,10 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
                 "and the pattern would match every thread in the table.",
             )
 
-        pattern = f"{prefix}%"
-
-        await self._exec.execute(
-            "DELETE FROM checkpoint_writes WHERE thread_id LIKE $1",
-            pattern,
-        )
-        await self._exec.execute(
-            "DELETE FROM checkpoints WHERE thread_id LIKE $1",
-            pattern,
-        )
+        # every row whose thread id starts with the customer's prefix: the rows whose customer_id (set from that
+        # prefix by langgraph v002's trigger, and backfilled) is this customer, read through its partial index
+        await delete_keyed(self._exec, "checkpoint_writes", by={"customer_id": resolved})
+        await delete_keyed(self._exec, "checkpoints", by={"customer_id": resolved})
 
         failures: list[CheckpointCacheError] = []
         try:
@@ -2058,6 +2736,14 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         order, and only a row whose decoded value actually changes is written, so a
         second run reads everything and writes nothing. There is no transaction over a
         thread (the executor protocol declares none).
+
+        **Where the work runs.** The event loop does only the database I/O. Each page's
+        blobs are decoded, anonymized and re-encoded in worker processes
+        (:mod:`threetears.langgraph.anonymize_workers`), handed over as their type tags and
+        bytes with this process's classification, and answered as bytes. The saver's
+        serializer is re-made there from its class, which must therefore be importable by
+        name and take no arguments (:class:`~threetears.langgraph.serde.UUIDSafeSerializer`
+        does).
 
         **Failures.** Two kinds, handled differently because rerunning cures only one:
 
@@ -2112,8 +2798,9 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :raises TypeError: when thread_ids is a bare string, or customer is neither None nor a UUID
         :raises ValueError: when the customer cannot be reconciled with the scope, or when
             ``batch_size`` is below 1
-        :raises Exception: whatever the executor or a cache eviction raises, noted with the
-            thread and stage
+        :raises Exception: whatever the executor, a cache eviction or the rule (in its
+            worker) raises, noted with the thread and stage; ``BrokenProcessPool`` when a
+            worker died
         """
         if isinstance(thread_ids, str):
             raise TypeError(f"thread_ids must be a collection of thread ids, not the bare string {thread_ids!r}")
@@ -2124,16 +2811,18 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         swept_all: bool | None = None if self._l2 is None else True
         unreadable: list[UnreadableCheckpointBlob] = []
         unclassified: set[str] = set()
+        # taken once, here: a declaration is visible only in the process that makes it, so the workers apply this
+        classification = metadata_key_classification()
         for thread_id in thread_ids:
             storage_thread_id = self.storage_thread_id(thread_id, customer=resolved)
             stage = "checkpoints"
             try:
                 thread_checkpoints = await self._anonymize_checkpoint_rows(
-                    thread_id, storage_thread_id, batch_size, unreadable, unclassified
+                    thread_id, storage_thread_id, batch_size, classification, unreadable, unclassified
                 )
                 stage = "writes"
                 thread_writes = await self._anonymize_write_rows(
-                    thread_id, storage_thread_id, batch_size, unreadable, unclassified
+                    thread_id, storage_thread_id, batch_size, classification, unreadable, unclassified
                 )
                 stage = "eviction"
                 swept = await self._evict_anonymized(thread_id, storage_thread_id, customer=resolved)
@@ -2191,79 +2880,50 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
             unclassified_metadata_keys=unclassified_keys,
         )
 
+    @staticmethod
     def _rewritten_or_reported(
-        self,
-        type_tag: str,
-        blob: bytes,
-        where: UnreadableCheckpointBlob,
-        unreadable: list[UnreadableCheckpointBlob],
-        unclassified: set[str],
-        *,
-        is_metadata: bool = False,
+        outcome: BlobOutcome, type_tag: str, where: UnreadableCheckpointBlob, unreadable: list[UnreadableCheckpointBlob]
     ) -> bytes | None:
-        """the anonymized re-encoding of one stored blob, with a blob the rule cannot be applied to reported.
+        """one blob's new bytes as its worker answered them, with a blob the rule could not be applied to reported.
 
-        only the serializer is guarded. ``self.serde`` is langgraph's substitution point and
-        its protocol names no errors: the default raises ``ValueError``, ``TypeError`` or
-        ``NotImplementedError`` on bytes it cannot handle, and revives stored types through
-        langchain and pydantic constructors that raise what they raise. a failure there is one
-        row that fails the same way on every run, so it is reported and the run goes on. the
-        rule itself runs outside that guard: a bug in it is not an unreadable row, and it
-        propagates.
-
+        :param outcome: the worker's answer for the blob
+        :ptype outcome: BlobOutcome
         :param type_tag: the stored serde type tag
         :ptype type_tag: str
-        :param blob: the stored bytes
-        :ptype blob: bytes
-        :param where: the blob's location, its ``error_type`` filled in on failure
+        :param where: the blob's location
         :ptype where: UnreadableCheckpointBlob
-        :param unreadable: the run's report, appended to on failure
+        :param unreadable: the run's report, appended to when the blob could not be rewritten
         :ptype unreadable: list[UnreadableCheckpointBlob]
-        :param unclassified: the run's unclassified metadata keys, added to from this blob
-        :ptype unclassified: set[str]
-        :param is_metadata: whether the blob is a write to the metadata channel, so its whole
-            value is turn metadata
-        :ptype is_metadata: bool
         :return: the new bytes, or None when unchanged or reported
         :rtype: bytes | None
         """
-        try:
-            decoded = self.serde.loads_typed((type_tag, blob))
-        except Exception as exc:  # prawduct:allow prawduct/broad-except -- the serde protocol has no error contract; every failure here is one row reported, never silent
-            reported = _reported_unreadable(exc, where, unreadable)
-            contain(exc, log=log, what=_UNREADABLE_BLOB, extra=_unreadable_fields(reported), level="error")
-            return None
-        unclassified |= unclassified_metadata_keys(decoded, is_metadata=is_metadata)
-        rewritten = anonymize_checkpoint_value(decoded)
-        if rewritten is decoded:
-            return None
-        try:
-            new_type, new_blob = self.serde.dumps_typed(rewritten)
-        except Exception as exc:  # prawduct:allow prawduct/broad-except -- the serde protocol has no error contract; every failure here is one row reported, never silent
-            reported = _reported_unreadable(exc, where, unreadable)
-            contain(exc, log=log, what=_UNREADABLE_BLOB, extra=_unreadable_fields(reported), level="error")
-            return None
-        if new_type != type_tag:
-            # rewriting it would leave a row the graph reads with the wrong decoder
-            reported = replace(where, error_type=ValueError.__name__)
-            unreadable.append(reported)
+        new_blob, error_type, rewritten_type = outcome
+        if not error_type:
+            return new_blob
+        reported = replace(where, error_type=error_type)
+        unreadable.append(reported)
+        if rewritten_type:
             log.error(
                 "anonymizing a stored checkpoint blob would change its serde type, so it is left as it is; the "
                 "erasure is incomplete for this row until it is repaired or removed",
-                extra={**_unreadable_fields(reported), "stored_type": type_tag, "rewritten_type": new_type},
+                extra={**_unreadable_fields(reported), "stored_type": type_tag, "rewritten_type": rewritten_type},
             )
-            return None
-        return new_blob
+        else:
+            # the serializer's failure, absorbed in the worker: its type only, since a decoder's message can echo
+            # the bytes it could not read
+            log.error(_UNREADABLE_BLOB, extra={"extra_data": {**_unreadable_fields(reported), "exc_type": error_type}})
+        return None
 
     async def _anonymize_checkpoint_rows(
         self,
         thread_id: str,
         storage_thread_id: str,
         batch_size: int,
+        classification: MetadataKeyClassification,
         unreadable: list[UnreadableCheckpointBlob],
         unclassified: set[str],
     ) -> int:
-        """rewrite one thread's checkpoint rows, a page at a time.
+        """rewrite one thread's checkpoint rows, a page at a time, each page's blobs worked in the workers.
 
         :param thread_id: the thread as the caller named it, for the report
         :ptype thread_id: str
@@ -2271,6 +2931,8 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :ptype storage_thread_id: str
         :param batch_size: rows per page
         :ptype batch_size: int
+        :param classification: the classification this process holds, applied in the workers
+        :ptype classification: MetadataKeyClassification
         :param unreadable: the run's report of blobs the rule could not be applied to
         :ptype unreadable: list[UnreadableCheckpointBlob]
         :param unclassified: the run's report of metadata keys no rule classifies
@@ -2279,18 +2941,28 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :rtype: int
         """
         rewritten = 0
-        cursor: tuple[str, str] = ("", "")
+        cursor: str | None = None
         while True:
-            rows = await self._exec.fetch(
-                "SELECT checkpoint_ns, checkpoint_id, type, checkpoint, metadata_ "
-                "FROM checkpoints WHERE thread_id = $1 "
-                "AND (checkpoint_ns > $2 OR (checkpoint_ns = $2 AND checkpoint_id > $3)) "
-                "ORDER BY checkpoint_ns, checkpoint_id LIMIT $4",
-                storage_thread_id,
-                cursor[0],
-                cursor[1],
-                batch_size,
+            page = await keyset_page(
+                self._exec,
+                "checkpoints",
+                columns=("checkpoint_ns", "checkpoint_id", "type", "checkpoint", "metadata_"),
+                by={"thread_id": storage_thread_id},
+                order=_CHECKPOINT_KEY_ORDER,
+                limit=batch_size,
+                cursor=cursor,
             )
+            rows = page.rows
+            blobs: list[StoredBlob] = []
+            for row in rows:
+                type_tag = row["type"] or "msgpack"
+                blobs.append((type_tag, bytes(row["checkpoint"]), False))
+                metadata_blob = bytes(row["metadata_"]) if row["metadata_"] is not None else b""
+                if metadata_blob and metadata_blob != b"\x00":
+                    blobs.append((type_tag, metadata_blob, False))
+            outcomes, page_unclassified = await anonymize_in_workers(type(self.serde), classification, blobs)
+            unclassified |= page_unclassified
+            answered = iter(outcomes)
             for row in rows:
                 type_tag = row["type"] or "msgpack"
                 checkpoint_blob = bytes(row["checkpoint"])
@@ -2305,25 +2977,29 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
                     idx=None,
                     error_type="",
                 )
-                new_checkpoint = self._rewritten_or_reported(type_tag, checkpoint_blob, where, unreadable, unclassified)
+                new_checkpoint = self._rewritten_or_reported(next(answered), type_tag, where, unreadable)
                 has_metadata = bool(metadata_blob) and metadata_blob != b"\x00"
                 new_metadata = (
                     self._rewritten_or_reported(
-                        type_tag, metadata_blob, replace(where, column="metadata_"), unreadable, unclassified
+                        next(answered), type_tag, replace(where, column="metadata_"), unreadable
                     )
                     if has_metadata
                     else None
                 )
                 if new_checkpoint is not None or new_metadata is not None:
                     try:
-                        await self._exec.execute(
-                            "UPDATE checkpoints SET checkpoint = $1, metadata_ = $2 "
-                            "WHERE thread_id = $3 AND checkpoint_ns = $4 AND checkpoint_id = $5",
-                            new_checkpoint if new_checkpoint is not None else checkpoint_blob,
-                            new_metadata if new_metadata is not None else row["metadata_"],
-                            storage_thread_id,
-                            row["checkpoint_ns"],
-                            row["checkpoint_id"],
+                        await update_keyed(
+                            self._exec,
+                            "checkpoints",
+                            values={
+                                "checkpoint": new_checkpoint if new_checkpoint is not None else checkpoint_blob,
+                                "metadata_": new_metadata if new_metadata is not None else row["metadata_"],
+                            },
+                            by={
+                                "thread_id": storage_thread_id,
+                                "checkpoint_ns": row["checkpoint_ns"],
+                                "checkpoint_id": row["checkpoint_id"],
+                            },
                         )
                     except (
                         Exception
@@ -2331,9 +3007,9 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
                         exc.add_note(f"writing checkpoint ns={row['checkpoint_ns']!r} id={row['checkpoint_id']!r}")
                         raise
                     rewritten += 1
-            if len(rows) < batch_size:
+            if page.next_cursor is None:
                 break
-            cursor = (rows[-1]["checkpoint_ns"], rows[-1]["checkpoint_id"])
+            cursor = page.next_cursor
         return rewritten
 
     async def _anonymize_write_rows(
@@ -2341,10 +3017,11 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         thread_id: str,
         storage_thread_id: str,
         batch_size: int,
+        classification: MetadataKeyClassification,
         unreadable: list[UnreadableCheckpointBlob],
         unclassified: set[str],
     ) -> int:
-        """rewrite one thread's pending-write rows, a page at a time.
+        """rewrite one thread's pending-write rows, a page at a time, each page's blobs worked in the workers.
 
         :param thread_id: the thread as the caller named it, for the report
         :ptype thread_id: str
@@ -2352,6 +3029,8 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :ptype storage_thread_id: str
         :param batch_size: rows per page
         :ptype batch_size: int
+        :param classification: the classification this process holds, applied in the workers
+        :ptype classification: MetadataKeyClassification
         :param unreadable: the run's report of blobs the rule could not be applied to
         :ptype unreadable: list[UnreadableCheckpointBlob]
         :param unclassified: the run's report of metadata keys no rule classifies
@@ -2360,19 +3039,25 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         :rtype: int
         """
         rewritten = 0
-        cursor: tuple[str, str, str, int] = ("", "", "", _MIN_WRITE_IDX)
+        cursor: str | None = None
         while True:
-            rows = await self._exec.fetch(
-                "SELECT checkpoint_ns, checkpoint_id, task_id, idx, channel, type, blob "
-                "FROM checkpoint_writes WHERE thread_id = $1 "
-                "AND (checkpoint_ns > $2 OR (checkpoint_ns = $2 AND (checkpoint_id > $3 "
-                "OR (checkpoint_id = $3 AND (task_id > $4 OR (task_id = $4 AND idx > $5)))))) "
-                "ORDER BY checkpoint_ns, checkpoint_id, task_id, idx LIMIT $6",
-                storage_thread_id,
-                *cursor,
-                batch_size,
+            page = await keyset_page(
+                self._exec,
+                "checkpoint_writes",
+                columns=("checkpoint_ns", "checkpoint_id", "task_id", "idx", "channel", "type", "blob"),
+                by={"thread_id": storage_thread_id},
+                order=_WRITE_KEY_ORDER,
+                limit=batch_size,
+                cursor=cursor,
             )
-            for row in rows:
+            rows = page.rows
+            outcomes, page_unclassified = await anonymize_in_workers(
+                type(self.serde),
+                classification,
+                [(row["type"] or "msgpack", bytes(row["blob"]), row["channel"] == METADATA_CHANNEL) for row in rows],
+            )
+            unclassified |= page_unclassified
+            for row, outcome in zip(rows, outcomes, strict=True):
                 where = UnreadableCheckpointBlob(
                     thread_id=thread_id,
                     table="checkpoint_writes",
@@ -2383,25 +3068,20 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
                     idx=row["idx"],
                     error_type="",
                 )
-                new_blob = self._rewritten_or_reported(
-                    row["type"] or "msgpack",
-                    bytes(row["blob"]),
-                    where,
-                    unreadable,
-                    unclassified,
-                    is_metadata=row["channel"] == METADATA_CHANNEL,
-                )
+                new_blob = self._rewritten_or_reported(outcome, row["type"] or "msgpack", where, unreadable)
                 if new_blob is not None:
                     try:
-                        await self._exec.execute(
-                            "UPDATE checkpoint_writes SET blob = $1 WHERE thread_id = $2 AND checkpoint_ns = $3 "
-                            "AND checkpoint_id = $4 AND task_id = $5 AND idx = $6",
-                            new_blob,
-                            storage_thread_id,
-                            row["checkpoint_ns"],
-                            row["checkpoint_id"],
-                            row["task_id"],
-                            row["idx"],
+                        await update_keyed(
+                            self._exec,
+                            "checkpoint_writes",
+                            values={"blob": new_blob},
+                            by={
+                                "thread_id": storage_thread_id,
+                                "checkpoint_ns": row["checkpoint_ns"],
+                                "checkpoint_id": row["checkpoint_id"],
+                                "task_id": row["task_id"],
+                                "idx": row["idx"],
+                            },
                         )
                     except (
                         Exception
@@ -2412,10 +3092,9 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
                         )
                         raise
                     rewritten += 1
-            if len(rows) < batch_size:
+            if page.next_cursor is None:
                 break
-            last = rows[-1]
-            cursor = (last["checkpoint_ns"], last["checkpoint_id"], last["task_id"], last["idx"])
+            cursor = page.next_cursor
         return rewritten
 
     async def _evict_anonymized(self, thread_id: str, storage_thread_id: str, *, customer: UUID | None) -> bool:
@@ -2546,4 +3225,19 @@ class ThreeTierCheckpointSaver(BaseCheckpointSaver[int]):
         """
         raise NotImplementedError(
             "ThreeTierCheckpointSaver is async-only. Use adelete_thread().",
+        )
+
+    def prune(self, thread_ids: Sequence[str], *, strategy: str = "keep_latest") -> None:
+        """not supported. use :meth:`aprune`.
+
+        :param thread_ids: ignored
+        :ptype thread_ids: Sequence[str]
+        :param strategy: ignored
+        :ptype strategy: str
+        :return: never returns
+        :rtype: None
+        :raises NotImplementedError: always
+        """
+        raise NotImplementedError(
+            "ThreeTierCheckpointSaver is async-only. Use aprune().",
         )

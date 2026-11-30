@@ -763,7 +763,7 @@ class TestCreatePoolWithStartupTimeout:
                 max_size=1,
             )
         (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
-        extra = record.extra_data
+        extra = record.__dict__["extra_data"]
         assert extra["pool_name"] == "keys"
         assert extra["connection_identity"] == f"u@127.0.0.1:{silent_server.port}/d"
         assert extra["error_class"] == "ClientConfigurationError"
@@ -789,11 +789,15 @@ class TestCreatePoolWithStartupTimeout:
     ) -> None:
         """a ``ClientConfigurationError`` subclass that cannot be built from one message is raised as the base."""
 
-        class NeedsTwoArguments(asyncpg.exceptions.ClientConfigurationError):
-            """a client configuration error with a constructor of its own."""
+        def two_arguments(self: Exception, option: str, value: str) -> None:
+            asyncpg.exceptions.ClientConfigurationError.__init__(self, f"{option}={value}")
 
-            def __init__(self, option: str, value: str) -> None:
-                super().__init__(f"{option}={value}")
+        # built by type(): asyncpg ships no types, so a class statement would subclass Any
+        NeedsTwoArguments = type(
+            "NeedsTwoArguments",
+            (asyncpg.exceptions.ClientConfigurationError,),
+            {"__init__": two_arguments, "__doc__": "a client configuration error with a constructor of its own."},
+        )
 
         async def odd_error_hook(*args: object, **kwargs: object) -> asyncpg.Connection:
             raise NeedsTwoArguments("password", "se@cret")
@@ -903,10 +907,12 @@ class TestCreatePoolWithStartupTimeout:
 
         real_getaddrinfo = asyncio.get_running_loop().getaddrinfo
 
-        async def resolve_loopback_only(host: object, *args: object, **kwargs: object) -> list[object]:
+        async def resolve_loopback_only(
+            host: bytes | str | None, port: bytes | str | int | None, **options: int
+        ) -> list[object]:
             if host == "127.0.0.1":
-                return list(await real_getaddrinfo(host, *args, **kwargs))
-            return await no_such_name(host, *args, **kwargs)
+                return list(await real_getaddrinfo(host, port, **options))
+            return await no_such_name(host, port, **options)
 
         monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_loopback_only)
         raised: BaseException | None = None
@@ -1066,3 +1072,73 @@ class TestCreatePoolWithStartupTimeout:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert await silent_server.all_closed(within=2.0)
+
+
+class _Stop(Exception):
+    """a connect hook's own error: the wrapper neither retries nor wraps it, so a start ends at the first connect."""
+
+
+class TestPlatformServerSettings:
+    """every platform pool starts its sessions with the platform's settings under the caller's own."""
+
+    #: the platform's startup settings: the HNSW iterative scan the nearest read's recall rests on, and custom plans
+    #: every run (a keyed read's generic plan from the sixth run collapsed)
+    platform = {"hnsw.iterative_scan": "relaxed_order", "plan_cache_mode": "force_custom_plan"}
+
+    async def _settings_sent(
+        self, *, platform_settings: bool = True, server_settings: dict[str, str] | None = None
+    ) -> object:
+        """the ``server_settings`` the first connect of a pool started with these received.
+
+        ``server_settings=None`` passes none, as a caller with no settings of its own does.
+        """
+        sent: list[object] = []
+
+        async def hook(*_args: object, **connect_kwargs: object) -> asyncpg.Connection:
+            sent.append(connect_kwargs.get("server_settings"))
+            raise _Stop
+
+        dsn = "postgresql://u:p@127.0.0.1:1/d"
+        with pytest.raises(_Stop):
+            if server_settings is None:
+                await create_pool_with_startup_timeout(
+                    dsn, startup_timeout=2.0, min_size=1, max_size=1, connect=hook, platform_settings=platform_settings
+                )
+            else:
+                await create_pool_with_startup_timeout(
+                    dsn,
+                    startup_timeout=2.0,
+                    min_size=1,
+                    max_size=1,
+                    connect=hook,
+                    platform_settings=platform_settings,
+                    server_settings=server_settings,
+                )
+        return sent[0]
+
+    async def test_a_pool_with_no_settings_of_its_own_starts_with_the_platforms(self) -> None:
+        """Flips if a platform pool's sessions start without the HNSW iterative scan (a small owner beside a heavy one
+        then gets fewer nearest rows than it asked for) or without forced custom plans (a keyed read then plans
+        generically from its sixth run)."""
+        assert await self._settings_sent() == self.platform
+
+    async def test_the_callers_settings_are_kept_and_win(self) -> None:
+        """Flips if the caller's search_path is dropped, or the platform's value overrides one the caller names."""
+        sent = await self._settings_sent(server_settings={"search_path": "s1", "hnsw.iterative_scan": "strict_order"})
+        assert sent == {
+            "hnsw.iterative_scan": "strict_order",
+            "plan_cache_mode": "force_custom_plan",
+            "search_path": "s1",
+        }
+        assert await self._settings_sent(server_settings={"search_path": "s2"}) == {
+            **self.platform,
+            "search_path": "s2",
+        }
+
+    async def test_a_database_the_platform_does_not_own_gets_only_its_callers_settings(self) -> None:
+        """Flips if ``platform_settings=False`` still sends the platform's settings (a datasource behind a pooler may
+        refuse an unknown startup parameter)."""
+        assert await self._settings_sent(platform_settings=False) is None
+        assert await self._settings_sent(platform_settings=False, server_settings={"search_path": "s"}) == {
+            "search_path": "s"
+        }

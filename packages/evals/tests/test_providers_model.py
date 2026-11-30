@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -31,6 +33,7 @@ from threetears.evals.providers import (
     ProviderError,
     describe_failure,
 )
+from threetears.evals.kernel import RoleUsageLedger
 from threetears.evals.schema import ClientRequestSettings, ProviderFailure
 from threetears.evals.testing import (
     RecordedCompletions,
@@ -225,6 +228,7 @@ async def test_openrouter_sends_a_strict_schema_enforced_with_reasoning_and_usag
 async def test_a_router_model_no_endpoint_of_which_takes_a_schema_is_sent_json_mode_unenforced() -> None:
     provider = Scripted(chat("{}"))
     completion = await model("z-ai/glm-5.3-flashx", provider).generate(system="", user="hi", response_format=STRICT)
+    assert isinstance(completion, Completion)
     [body] = provider.bodies
     assert body["response_format"] == {"type": "json_object"}
     assert body["provider"] == {"require_parameters": False}
@@ -270,17 +274,20 @@ async def test_a_reasoning_budget_goes_as_a_budget_where_the_provider_takes_one(
     routed = await model("deepseek/deepseek-v4-flash", router, effort=8192, max_tokens=10240).generate(
         system="", user="x"
     )
+    assert isinstance(routed, Completion)
     assert router.bodies[0]["reasoning"] == {"max_tokens": 8192}
     assert routed.sent_settings == ClientRequestSettings(max_tokens=10240, reasoning_max_tokens=8192)
     thought = await model("claude-sonnet-4-6", claude, provider="anthropic", effort=8192, max_tokens=10240).generate(
         system="", user="x"
     )
+    assert isinstance(thought, Completion)
     assert claude.bodies[0]["thinking"] == {"type": "enabled", "budget_tokens": 8192}
     assert claude.bodies[0]["max_tokens"] == 10240 and "output_config" not in claude.bodies[0]
     assert thought.sent_settings == ClientRequestSettings(max_tokens=10240, reasoning_max_tokens=8192)
     worded = await model("gpt-5-nano", direct, provider="openai", effort=8192, max_tokens=10240).generate(
         system="", user="x"
     )
+    assert isinstance(worded, Completion)
     assert direct.bodies[0]["reasoning_effort"] == "high" and "reasoning" not in direct.bodies[0]
     assert worded.sent_settings == ClientRequestSettings(
         max_tokens=10240, reasoning_effort="high", unsent_reasoning_max_tokens=8192
@@ -294,6 +301,7 @@ async def test_a_router_model_catalogued_without_reasoning_is_sent_no_budget_and
     completion = await model(
         "vendor/plain", provider, effort=8192, max_tokens=10240, catalogue=catalogue(rows)
     ).generate(system="", user="x")
+    assert isinstance(completion, Completion)
     assert "reasoning" not in provider.bodies[0]
     assert completion.sent_settings == ClientRequestSettings(max_tokens=10240, unsent_reasoning_max_tokens=8192)
 
@@ -351,6 +359,7 @@ async def test_an_openai_shaped_stop_maps_onto_the_engines_words(
     if native is not None:
         answer[1]["choices"][0]["native_finish_reason"] = native
     completion = await model("vendor/m", Scripted(answer)).generate(system="", user="x")
+    assert isinstance(completion, Completion)
     assert (completion.stop_reason, completion.provider_stop_reason) == (stop, raw)
 
 
@@ -377,12 +386,13 @@ async def test_an_anthropic_stop_maps_onto_the_engines_words(raw: str | None, st
     completion = await model("claude-x", Scripted(message(stop=raw)), provider="anthropic").generate(
         system="", user="x"
     )
+    assert isinstance(completion, Completion)
     assert (completion.stop_reason, completion.provider_stop_reason) == (stop, raw)
 
 
 async def test_counts_are_none_when_unreported_and_cache_reads_count_as_input() -> None:
-    bare = chat()
-    bare[1]["usage"] = {}
+    status, body = chat()
+    bare: Answer = (status, {**body, "usage": {}})
     silent = await model("vendor/m", Scripted(bare)).generate(system="", user="x")
     assert (silent.input_tokens, silent.output_tokens, silent.reasoning_tokens) == (None, None, None)
     split = await model(
@@ -397,6 +407,7 @@ async def test_counts_are_none_when_unreported_and_cache_reads_count_as_input() 
 async def test_an_alias_echoed_back_names_no_served_model_and_the_upstream_is_kept() -> None:
     alias = "~deepseek/deepseek-flash-latest"
     echoed = await model(alias, Scripted(chat(served=alias, provider="DeepInfra"))).generate(system="", user="x")
+    assert isinstance(echoed, Completion)
     named = await model("deepseek/deepseek-v4-flash", Scripted(chat(provider="DeepInfra"))).generate(
         system="", user="x"
     )
@@ -435,6 +446,7 @@ async def test_openrouter_is_priced_by_its_own_figure_and_absent_is_unpriced_nev
     usage: dict[str, Any], cost: float | None, source: str | None, why: str | None
 ) -> None:
     completion = await model("deepseek/deepseek-v4-flash", Scripted(chat(usage=usage))).generate(system="", user="x")
+    assert isinstance(completion, Completion)
     assert completion.cost_usd == pytest.approx(cost) if cost is not None else completion.cost_usd is None
     assert completion.price_source == source
     assert (completion.pricing_failure is None) if why is None else why in (completion.pricing_failure or "")
@@ -449,11 +461,11 @@ async def test_the_client_writes_exactly_the_price_source_words_a_host_compares_
     direct = await model("claude-haiku-5-5", Scripted(message()), provider="anthropic").generate(system="", user="x")
 
     assert upstream.price_source is PriceSource.OPENROUTER_REPORTED_UPSTREAM
-    assert PriceSource.OPENROUTER_REPORTED_UPSTREAM == "openrouter:reported+upstream", "the stored word is stable"
+    assert PriceSource.OPENROUTER_REPORTED_UPSTREAM.value == "openrouter:reported+upstream", "the stored word is stable"
     assert reported.price_source is PriceSource.OPENROUTER_REPORTED
-    assert PriceSource.OPENROUTER_REPORTED == "openrouter:reported"
+    assert PriceSource.OPENROUTER_REPORTED.value == "openrouter:reported"
     assert direct.price_source == f"{PriceSource.OPENROUTER_CATALOGUE}:anthropic/claude-haiku-5.5"
-    assert PriceSource.OPENROUTER_CATALOGUE == "openrouter-catalogue"
+    assert PriceSource.OPENROUTER_CATALOGUE.value == "openrouter-catalogue"
     assert {source.value for source in PriceSource} == {
         "openrouter:reported",
         "openrouter:reported+upstream",
@@ -472,6 +484,7 @@ async def test_a_direct_call_is_priced_by_the_matching_catalogue_row() -> None:
 
 async def test_a_direct_call_the_catalogue_cannot_price_is_returned_unpriced_saying_why() -> None:
     unlisted = await model("claude-opus-9", Scripted(message()), provider="anthropic").generate(system="", user="x")
+    assert isinstance(unlisted, Completion)
     assert unlisted.cost_usd is None and "matches 'claude-opus-9'" in (unlisted.pricing_failure or "")
 
     def down(_: httpx.Request) -> httpx.Response:
@@ -481,6 +494,7 @@ async def test_a_direct_call_the_catalogue_cannot_price_is_returned_unpriced_say
     answered = await model("claude-haiku-5-5", Scripted(message()), provider="anthropic", catalogue=unread).generate(
         system="", user="x"
     )
+    assert isinstance(answered, Completion)
     assert answered.content == "hello" and answered.cost_usd is None
     assert "could not be read (HTTPStatusError" in (answered.pricing_failure or "")
 
@@ -523,7 +537,9 @@ async def test_the_catalogue_refreshes_on_the_first_call_after_it_expires_and_no
     shared = expiring.catalogue(timedelta(0))
     haiku = model("claude-haiku-5-5", Scripted(message()), provider="anthropic", catalogue=shared)
     before = await haiku.generate(system="", user="x")
+    assert isinstance(before, Completion)
     after = await haiku.generate(system="", user="x")
+    assert isinstance(after, Completion)
     assert expiring.fetches == 2, "an expired catalogue is fetched again on the next call"
     assert before.cost_usd == pytest.approx(10 * 0.000001 + 4 * 0.000005)
     assert after.cost_usd == pytest.approx(10 * 0.000002 + 4 * 0.000005), "the refreshed rates price the call"
@@ -539,6 +555,7 @@ async def test_a_failed_refresh_keeps_the_last_rates_and_marks_the_pricing_stale
     read_by = datetime.now(UTC)
 
     stale = await haiku.generate(system="", user="x")
+    assert isinstance(stale, Completion)
 
     assert stale.content == "hello" and stale.cost_usd == fresh.cost_usd, "the last rates price it"
     assert stale.pricing_stale_since is not None and stale.pricing_stale_since <= read_by
@@ -547,10 +564,12 @@ async def test_a_failed_refresh_keeps_the_last_rates_and_marks_the_pricing_stale
     router = await model(
         "deepseek/deepseek-v4-flash", Scripted(chat(usage={"cost": 0.001, "is_byok": False})), catalogue=shared
     ).generate(system="", user="x")
+    assert isinstance(router, Completion)
     assert shared.stale_since is not None, "the second refresh failed too"
     assert router.pricing_stale_since is None, "OpenRouter's own figure priced it, not the stale rates"
 
     recovered = await haiku.generate(system="", user="x")
+    assert isinstance(recovered, Completion)
     assert server.fetches == 4 and recovered.pricing_stale_since is None and shared.stale_since is None
     assert shared.refresh_failure is None
     assert recovered.cost_usd == pytest.approx(10 * 0.000002 + 4 * 0.000005)
@@ -588,6 +607,7 @@ async def test_a_router_refusal_is_resent_without_the_temperature_and_learned_ac
     first = await model("openai/gpt-5-nano", provider, temperature=0.2, catalogue=shared).generate(
         system="", user="x", response_format=STRICT
     )
+    assert isinstance(first, Completion)
     assert ["temperature" in body for body in provider.bodies] == [True, False]
     assert first.temperature is None and first.sent_settings is not None and first.sent_settings.strict_output
     second = await model("openai/gpt-5-nano", provider, temperature=0.2, catalogue=shared).generate(
@@ -913,6 +933,78 @@ async def test_a_resend_lost_on_the_way_raises_the_decline_before_it_never_the_t
     assert describe_failure(raised.value).owner == "provider"
 
 
+async def test_a_call_the_server_dropped_with_no_response_is_sent_again_once() -> None:
+    """A completion changes nothing but what it bills, so a first send dropped with no response is sent again, once,
+    after the first wait; a call that drops on its resend too raises the first drop, from the second."""
+    status, reply = message("answered")
+    sent: list[int] = []
+
+    def dropped_then_answered(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.", request=request)
+        return httpx.Response(status, json=reply)
+
+    waits = Waits()
+    completion = await answering(dropped_then_answered, waits).generate(system="", user="x")
+    assert isinstance(completion, Completion)
+    assert len(sent) == 2 and waits.asked == [1.0] and completion.content == "answered"
+    # The first send may have been served and billed: the completion names it and counts it, and so does its usage row.
+    assert completion.resent_after == (
+        "the connection broke before any response began (RemoteProtocolError: Server disconnected without sending a "
+        "response.), so the provider may have served and billed the call",
+    )
+    assert completion.maybe_billed_sends == 1
+    ledger = RoleUsageLedger(role="judge")
+    ledger.add_llm_result(completion)
+    (row,) = ledger.rows()
+    assert (row.call_count, row.maybe_billed_sends) == (1, 1)
+    assert row.model_dump(mode="json")["maybe_billed_sends"] == 1
+
+    drops: list[httpx.RemoteProtocolError] = []
+
+    def always_dropped(request: httpx.Request) -> httpx.Response:
+        drops.append(httpx.RemoteProtocolError(f"drop {len(drops) + 1}", request=request))
+        raise drops[-1]
+
+    with pytest.raises(httpx.RemoteProtocolError) as raised:
+        await answering(always_dropped, Waits()).generate(system="", user="x")
+    assert len(drops) == 2 and raised.value is drops[0] and raised.value.__cause__ is drops[1]
+
+
+class _CutShort(httpx.AsyncByteStream):
+    """A response body the connection broke part-way through: the response began, so the call was served."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"model": "claude-haiku-5-5", "content": ['
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+async def test_a_response_cut_short_while_its_body_is_read_is_raised_never_sent_again() -> None:
+    """The same exception type as a drop with no response, but the provider served this one and billed it."""
+    sent: list[int] = []
+
+    def begun_then_cut(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=_CutShort())
+
+    waits = Waits()
+    with pytest.raises(httpx.RemoteProtocolError, match="peer closed connection"):
+        await answering(begun_then_cut, waits).generate(system="", user="x")
+    assert len(sent) == 1 and waits.asked == []
+
+
+async def test_a_call_answered_first_time_names_no_resend_and_its_row_counts_none() -> None:
+    status, reply = message("answered")
+    completion = await answering(Answers((status, reply, {})), Waits()).generate(system="", user="x")
+    assert isinstance(completion, Completion)
+    assert (completion.resent_after, completion.maybe_billed_sends) == ((), 0)
+    ledger = RoleUsageLedger(role="judge")
+    ledger.add_llm_result(completion)
+    (row,) = ledger.rows()
+    assert row.maybe_billed_sends is None and "maybe_billed_sends" not in row.model_dump(mode="json")
+
+
 async def test_a_derived_model_keeps_its_retry_policy() -> None:
     status, reply = message()
     server, waits = Answers((529, _OVERLOADED, {}), (status, reply, {})), Waits()
@@ -994,9 +1086,9 @@ def test_a_failure_that_is_not_a_providers_answer_is_the_candidates(exc: BaseExc
     assert describe_failure(exc).owner == "candidate"
 
 
-def test_an_owner_outside_the_three_is_refused_at_construction() -> None:
+def test_an_owner_outside_the_four_is_refused_at_construction() -> None:
     with pytest.raises(
-        ValueError, match="ProviderFailure.owner is 'Provider'; it is one of account, provider, candidate"
+        ValueError, match="ProviderFailure.owner is 'Provider'; it is one of account, provider, unserved, candidate"
     ):
         ProviderFailure("openrouter 429: slow down", payload_withheld=False, owner="Provider")  # type: ignore[arg-type]
 
@@ -1078,6 +1170,7 @@ async def test_a_judge_named_by_id_is_built_from_the_judges_request_settings(mon
     judge = clients("judge", None, temperature=0.0)
     assert judge.price_ceiling(system="", user="x") is None  # the catalogue is not loaded yet
     completion = await judge.generate(system="", user="x")
+    assert isinstance(completion, Completion)
     [body] = provider.bodies
     # JUDGE_REQUEST_SETTINGS: a 10240 cap and an 8192 budget, which a router takes as a budget.
     assert (body["max_tokens"], body["reasoning"], body["temperature"]) == (10240, {"max_tokens": 8192}, 0.0)
@@ -1124,3 +1217,60 @@ async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_th
     assert [json.loads(line)["result"]["content"] for line in lines] == ["new", "newer"]
     replay = RecordedCompletions.replay(path, settings=ClientRequestSettings(max_tokens=8192))
     assert (await replay.generate(system="", user="x")).content == "new"
+
+
+def test_importing_the_model_module_reads_no_clock() -> None:
+    script = (
+        "import time\n"
+        "def refuse(*a, **k):\n"
+        "    raise AssertionError('the clock was read at import')\n"
+        "time.time = refuse\n"
+        "import threetears.evals.providers.model\n"
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "triage.jsonl"
+    monkeypatch.delenv("RECORD", raising=False)
+    await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
+    os.utime(path, (time.time() - 3600, time.time() - 3600))
+    monkeypatch.setenv("RECORD", "1")
+    await model("vendor/m", Scripted(chat("first")), recording=path).text("x")
+    stamp = path.stat().st_mtime
+    # a later call within the same run keeps what was written since the first check
+    await model("vendor/m", Scripted(chat("second")), recording=path).text("x")
+    assert path.stat().st_mtime >= stamp
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+#: A fresh process recording one file twice under ``RECORD=1``: the first model creates it, the second is built ten
+#: seconds later, as a second eval deriving the same model is, and the count of lines the file kept is printed.
+_RECORDS_A_NEW_FILE_TWICE: Final = """
+import asyncio, os, sys, time
+from pathlib import Path
+os.environ["RECORD"] = "1"
+from packages.evals.tests.test_providers_model import Scripted, chat, model
+path = Path(sys.argv[1])
+async def record() -> None:
+    await model("vendor/m", Scripted(chat("first")), recording=path).text("x")
+    clock = time.time
+    time.time = lambda: clock() + 10
+    await model("vendor/m", Scripted(chat("second")), recording=path).text("x")
+asyncio.run(record())
+print(len(path.read_text(encoding="utf-8").splitlines()))
+"""
+
+
+def test_a_file_this_run_created_is_never_read_as_an_earlier_run_s(tmp_path: Path) -> None:
+    # A fresh process, so the run's start is unread when the first model is built, and the file does not exist yet.
+    done = subprocess.run(
+        [sys.executable, "-c", _RECORDS_A_NEW_FILE_TWICE, str(tmp_path / "new.jsonl")],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=Path(__file__).resolve().parents[3],
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "2", "the second model kept the first's line: the file is this run's"

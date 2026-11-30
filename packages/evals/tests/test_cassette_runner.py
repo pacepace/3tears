@@ -139,7 +139,7 @@ class _FakeSession:
 
     @property
     def action_seam(self) -> ActionSeam | None:
-        return self  # type: ignore[return-value]
+        return self
 
     @property
     def delivery_seams(self) -> Mapping[str, DeliverySeam]:
@@ -162,6 +162,7 @@ class _FakeGmKind:
     """
 
     judged_artifact = JudgedArtifact.UNJUDGED
+    max_concurrent_cells: int | None = 1
 
     def __init__(self, *, wire: bool = True, report: str = "honest") -> None:
         self._wire = wire
@@ -212,8 +213,12 @@ class _FakeGmKind:
 
 # No goal checks: the fake kinds here grade none, and the runner refuses a completed cell that left a
 # template's checks ungraded.
-_TEMPLATE = make_template(id="tpl-ambush", candidate_kind=DEFAULT_KIND, goal_state_checks=[])
-_CASES = [make_test_case(id=f"case-{n}", template_id=_TEMPLATE.id) for n in (1, 2)]
+# Stamped here, not by the clock: building a constant at import must read no clock.
+_STAMP = "2026-08-01T00:00:00+00:00"
+_TEMPLATE = make_template(
+    id="tpl-ambush", candidate_kind=DEFAULT_KIND, goal_state_checks=[], created_at=_STAMP, updated_at=_STAMP
+)
+_CASES = [make_test_case(id=f"case-{n}", template_id=_TEMPLATE.id, created_at=_STAMP) for n in (1, 2)]
 
 
 def _run(*, model: str = "gm/a", **cassette: Any) -> EvalRun:

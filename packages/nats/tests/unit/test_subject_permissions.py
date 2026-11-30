@@ -16,8 +16,10 @@ user JWT from :func:`build_permissions`:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import uuid
+from typing import TypedDict
 
 import pytest
 from nats.js.api import StorageType
@@ -26,6 +28,8 @@ from threetears.nats.subject_permissions import (
     retired_subscriptions,
     AGENT_POD_PLATFORM_BUCKET_SUFFIXES,
     CROSS_PLATFORM_CACHE_INVALIDATE,
+    DELTA_FILES_FORWARD_FAMILY,
+    WRITER_BEAT_KEY_SCOPE,
     SERVER_USER_INFO_SUBJECT,
     TOOL_POD_OBJECTS_BUCKET_SUFFIX,
     TOOL_POD_POINTERS_BUCKET_SUFFIX,
@@ -77,8 +81,17 @@ _POD_B = "01947100-0000-7000-8000-0000000000bb"
 _POD_X = "01947100-0000-7000-8000-0000000000cc"
 _POD_VICTIM = "01947100-0000-7000-8000-0000000000dd"
 
+
 #: representative ids so every principal resolves to a concrete allow-list.
-_IDS: dict[Principal, dict[str, str]] = {
+class _Ids(TypedDict, total=False):
+    """the scoping ids a principal connects with, as ``build_permissions`` takes them."""
+
+    agent_id: str
+    pod_id: str
+    conn_id: str
+
+
+_IDS: dict[Principal, _Ids] = {
     Principal.AGENT_POD: {"agent_id": _AGENT_1, "pod_id": _POD_1},
     Principal.TOOL_POD: {"pod_id": _POD_1},
     Principal.REGISTRY: {"conn_id": "reg-1"},
@@ -240,11 +253,14 @@ class TestIdentityIsolation:
         # tool grant onto a peer agent's identity -- the connect name simply does not feed these.
         p1 = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1)
         p2 = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_VICTIM)
-        tool_subjects = lambda perm: sorted(  # noqa: E731 -- terse local for the assertion
-            s
-            for s in _all_subjects(perm)
-            if ".tools.internal." in s or ".tools.probe." in s or ".tools.heartbeat." in s
-        )
+
+        def tool_subjects(perm: PrincipalPermissions) -> list[str]:
+            return sorted(
+                s
+                for s in _all_subjects(perm)
+                if ".tools.internal." in s or ".tools.probe." in s or ".tools.heartbeat." in s
+            )
+
         assert (
             tool_subjects(p1)
             == tool_subjects(p2)
@@ -422,6 +438,32 @@ class TestBootCompleteness:
         """
         assert str(Subjects.l3_load_files()) in _build(Principal.HUB).subscribe
         assert str(Subjects.l3_load_files()) not in _build(Principal.REGISTRY).publish
+
+    def test_a_lane_load_has_its_own_door_only_the_hub_answers_and_every_pod_may_send(self) -> None:
+        """Flips if a lane's load (``l3.load_lane_files``) is not granted to the pods that load, answered by the hub
+        alone, or granted to the registry: its own subject is what keeps a hub before lanes from ignoring the lane
+        and stamping the scopes' own rows.
+
+        :return: none
+        :rtype: None
+        """
+        subject = str(Subjects.l3_load_lane_files())
+        assert subject in _build(Principal.HUB).subscribe
+        assert subject in _build(Principal.AGENT_POD).publish
+        assert subject in build_permissions(Principal.TOOL_POD, pod_id=_POD_X).publish
+        assert subject not in _build(Principal.REGISTRY).publish
+
+    def test_a_pod_asks_the_notes_for_a_large_commits_keys_and_only_the_hub_answers(self) -> None:
+        """a pod following its own tables reads a keys-unknown commit's keys through the broker; the registry
+        follows none, so it is not given the request.
+
+        :return: none
+        :rtype: None
+        """
+        assert str(Subjects.l3_noted_keys()) in build_permissions(Principal.TOOL_POD, pod_id=_POD_X).publish
+        assert str(Subjects.l3_noted_keys()) in _build(Principal.HUB).subscribe
+        assert str(Subjects.l3_noted_keys()) not in _build(Principal.REGISTRY).publish
+        assert str(Subjects.l3_noted_keys()) not in _build(Principal.TOOL_POD).subscribe
 
     def test_tool_pod_may_run_a_transaction(self) -> None:
         """a write of more than one statement needs the tx subjects too.
@@ -962,10 +1004,10 @@ class TestPrincipalRoster:
 
     @pytest.mark.parametrize("principal", list(Principal))
     def test_every_member_answers_a_legal_scope(self, principal: Principal) -> None:
-        ids = {k: v for k, v in _IDS[principal].items() if k in {"agent_id", "pod_id"}}
-        if principal is Principal.AGENT_POD:
-            ids.pop("pod_id")  # refused for this principal: the pod id is spoofable here
-        scope = kv_key_scope_for(principal, **ids)
+        ids = _IDS[principal]
+        # the pod id is refused for an agent pod: it is spoofable there
+        pod_id = None if principal is Principal.AGENT_POD else ids.get("pod_id")
+        scope = kv_key_scope_for(principal, agent_id=ids.get("agent_id"), pod_id=pod_id)
         assert scope
 
 
@@ -1074,13 +1116,12 @@ class TestScopedCollectionsGrant:
     @pytest.mark.parametrize("principal", list(Principal))
     def test_the_collections_grant_carries_the_scope_the_process_writes(self, principal: Principal) -> None:
         resource = self._collections(principal)
-        ids = {k: v for k, v in _IDS[principal].items() if k in {"agent_id", "pod_id"}}
-        if principal is Principal.AGENT_POD:
-            ids.pop("pod_id")
+        ids = _IDS[principal]
+        pod_id = None if principal is Principal.AGENT_POD else ids.get("pod_id")
         # pinned as a PAIR: the mint and the writing process must derive the identical value from
         # the identical inputs, or the principal reads and writes keys its own grant does not cover
         # -- and that failure is a deadline, not a refusal anyone sees.
-        assert resource.scope == kv_key_scope_for(principal, **ids)  # type: ignore[attr-defined]
+        assert resource.scope == kv_key_scope_for(principal, agent_id=ids.get("agent_id"), pod_id=pod_id)  # type: ignore[attr-defined]
 
     @pytest.mark.parametrize("principal", list(Principal))
     def test_no_other_bucket_is_scoped(self, principal: Principal) -> None:
@@ -1102,9 +1143,10 @@ class TestScopedCollectionsGrant:
             assert resource.scope is None, f"{principal}: {resource.name} would deny its own reads"
             # a pod binds what the hub declared and holds no stream verb; an infra identity that
             # declares what it opens keeps the management grant. The registry binds the epoch
-            # bucket the hub declared, read only, to follow the access tables' generations.
+            # bucket the hub declared, read only, to follow the access tables' generations, and the
+            # epoch change log beside it, to apply an epoch whose broadcasts it missed.
             binds_only = principal in _POD_PRINCIPALS or (
-                principal is Principal.REGISTRY and resource.name == f"{_NS}-epochs"
+                principal is Principal.REGISTRY and resource.name in (f"{_NS}-epochs", f"{_NS}-epoch-changes")
             )
             expected = JsCapability.KV_BUCKET_KEYS if binds_only else JsCapability.FULL
             assert resource.capability is expected, f"{principal}: {resource.name}"
@@ -2794,6 +2836,59 @@ class TestToolPodObjectStore:
             assert subject not in agent.publish
 
 
+class TestToolPodDeltaFileRecreates:
+    """a tool pod whose row opts in asks and serves delta-file recreates (docs/design-pod-delta-files.md decisions 29, 30).
+
+    The grant is the ``delta-files`` forward family on publish and subscribe, its family token exact and only the key
+    wildcarded, in this namespace; a pod not opted in, and every other principal, holds none of it.
+    """
+
+    _FAMILY = f"{_NS}.forward.{hashlib.sha256(b'delta-files').hexdigest()}.*"
+
+    def test_the_family_is_the_one_delta_recreate_rides(self) -> None:
+        assert DELTA_FILES_FORWARD_FAMILY == "delta-files"
+        assert str(Subjects.forward_scoped_wildcard(DELTA_FILES_FORWARD_FAMILY)) == self._FAMILY
+
+    def test_an_opted_in_pod_holds_the_family_on_publish_and_subscribe_and_no_other_forward(self) -> None:
+        pod = build_permissions(Principal.TOOL_POD, pod_id=_POD_X, delta_files=True)
+        assert self._FAMILY in pod.publish
+        assert self._FAMILY in pod.subscribe
+        assert {s for s in (*pod.publish, *pod.subscribe) if ".forward." in s} == {self._FAMILY}
+
+    def test_the_grant_adds_only_the_family_and_a_read_of_the_writer_beats(self) -> None:
+        """Flips if the opt-in grants more than the family and a read of the writer beat keys (a load's intent record
+        is confirmed once its loading writer's beat is gone: 3tears delta_recreate), or the beats as writable."""
+        plain = build_permissions(Principal.TOOL_POD, pod_id=_POD_X)
+        pod = build_permissions(Principal.TOOL_POD, pod_id=_POD_X, delta_files=True)
+        assert set(pod.publish) - set(plain.publish) == {self._FAMILY}
+        assert set(pod.subscribe) - set(plain.subscribe) == {self._FAMILY}
+        added = [resource for resource in pod.js_resources if resource not in plain.js_resources]
+        assert added == [JsResource.kv_owner_keys(f"{_NS}-leases", scope=WRITER_BEAT_KEY_SCOPE, writable=False)]
+        assert len(pod.js_resources) == len(plain.js_resources) + 1
+
+    def test_a_pod_that_has_not_opted_in_holds_no_forward_family(self) -> None:
+        plain = build_permissions(Principal.TOOL_POD, pod_id=_POD_X, object_store=True)
+        assert not [s for s in (*plain.publish, *plain.subscribe) if ".forward." in s]
+
+    def test_the_grant_follows_the_bound_namespace(self) -> None:
+        set_default_namespace("prod7")
+        pod = build_permissions(Principal.TOOL_POD, pod_id=_POD_X, delta_files=True)
+        family = f"prod7.forward.{hashlib.sha256(b'delta-files').hexdigest()}.*"
+        assert family in pod.publish
+        assert family in pod.subscribe
+
+    @pytest.mark.parametrize("principal", [p for p in Principal if p is not Principal.TOOL_POD])
+    def test_only_a_tool_pod_may_opt_in(self, principal: Principal) -> None:
+        with pytest.raises(ValueError):
+            build_permissions(principal, delta_files=True, **_IDS[principal])
+
+    @pytest.mark.parametrize("principal", [p for p in Principal if p is not Principal.TOOL_POD])
+    def test_no_other_principal_holds_the_family(self, principal: Principal) -> None:
+        perm = build_permissions(principal, **_IDS[principal])
+        assert self._FAMILY not in perm.publish
+        assert self._FAMILY not in perm.subscribe
+
+
 class TestCollectionKeysPurgeRequest:
     """every tool pod may ask the hub to purge its retired collection keys; only the hub answers."""
 
@@ -2870,3 +2965,40 @@ class TestGatewayDoorProofLedger:
 
         bucket = f"{_NS}-{GATEWAY_DOOR_PROOF_NONCE_BUCKET}"
         assert not [r for r in _build(principal).js_resources if r.name == bucket], principal
+
+
+class TestTheEpochChangeLogIsGrantedBesideTheEpochBucket:
+    """a principal that reads or writes a table's generation reads or writes its epochs' change records too.
+
+    A follower that misses a row broadcast applies that epoch's change record; without a read of the
+    log it is behind on the table for good. A writer advances a generation and then stores the
+    record; without a write of the log every advance fails after its commit.
+    """
+
+    @pytest.mark.parametrize("principal", list(Principal))
+    def test_the_log_carries_the_epoch_buckets_capability(self, principal: Principal) -> None:
+        resources = {resource.name: resource for resource in _build(principal).js_resources}
+        epochs = resources.get(f"{_NS}-epochs")
+        changes = resources.get(f"{_NS}-epoch-changes")
+        if epochs is None:
+            assert changes is None, f"{principal}: the change log without the epoch bucket"
+            return
+        assert changes is not None, f"{principal}: follows or advances generations with no grant on their change log"
+        assert (changes.capability, changes.writable) == (epochs.capability, epochs.writable), principal
+
+    def test_the_writers_write_it_and_the_followers_only_read_it(self) -> None:
+        writers = {
+            principal
+            for principal in Principal
+            for resource in _build(principal).js_resources
+            if resource.name == f"{_NS}-epoch-changes" and resource.writable
+        }
+        readers = {
+            principal
+            for principal in Principal
+            for resource in _build(principal).js_resources
+            if resource.name == f"{_NS}-epoch-changes" and not resource.writable
+        }
+        assert writers == {Principal.HUB, Principal.GATEWAY}
+        assert Principal.AGENT_POD in readers
+        assert Principal.REGISTRY in readers

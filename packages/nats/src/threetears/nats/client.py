@@ -76,7 +76,7 @@ import uuid
 from collections.abc import Mapping
 from enum import StrEnum
 from datetime import UTC, datetime, timedelta
-from types import TracebackType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Final, NamedTuple, TypeVar
 
 from nats.aio.client import (
@@ -111,14 +111,18 @@ from threetears.observe.resilience import retry_until_done
 
 from threetears.nats.diagnostics import permissions_violation_remedy
 from threetears.nats._nats_py_internals import (
+    UNJOINED_FROM_BYTES,
     force_reconnect,
     install_csprng_nuid,
+    publish_unjoined,
     pull_subscription_inbox,
+    request_unjoined,
     send_unsubscribe,
     take_queued_messages,
     write_pending_then_ping,
 )
 from threetears.nats._publish import as_payload_too_large, publish_bounded, raise_as_publish_error
+from threetears.nats.raw_errors import api_err_code
 from threetears.nats.receipt import ReceiptBacklog
 from threetears.nats.credential_refusal import CredentialRefusal
 from threetears.nats.renewal_request import CredentialRenewalRequest
@@ -146,7 +150,13 @@ from threetears.nats.errors import (
     StreamSubjectsOverlapError,
     SubscribeError,
 )
-from threetears.nats.kv import DEFAULT_KV_TIMINGS, NatsKvBucket, build_kv_stream_config, reconcile_kv_stream
+from threetears.nats.kv import (
+    DEFAULT_KV_TIMINGS,
+    NatsChangeLog,
+    NatsKvBucket,
+    build_kv_stream_config,
+    reconcile_kv_stream,
+)
 from threetears.nats.object_store import NatsObjectStore, object_store_stream_name
 from threetears.nats.own_consumer import delivered_by_own_consumer, random_consumer_name
 from threetears.nats.result_delivery import SYNC_REPLY_BUDGET_SECONDS
@@ -231,6 +241,7 @@ if TYPE_CHECKING:
     from nats.aio.client import Server as _NatsServer
     from nats.aio.msg import Msg as _NatsMsg
 
+    from threetears.nats.capabilities import SubscriptionHandle
     from threetears.nats.kv import KvRestoredHook, KvTimings
     from threetears.nats.transport import RawMessageCallback
 
@@ -441,6 +452,15 @@ _HANDOVER_DRAIN_BOUND_SECONDS: Final[float] = REAUTH_RETIRE_DRAIN_SECONDS + 2 * 
 #: then drops it. A second is two orders of magnitude past the traced gap.
 _LATE_DELIVERY_GRACE_SECONDS: Final[float] = 1.0
 
+#: how long a move off a server in lame-duck mode keeps each subscription's old half in its group beside its
+#: successor (:meth:`_SubscriptionFeed.release`). A renewal holds it for the longest request, because its old
+#: connection lives on. A lame-duck server closes the old connection itself once its grace period is over
+#: (``lame_duck_grace_period``, 10 s by default), and a member still in its group then loses whatever was being
+#: routed to it as the server closed it. So the old half leaves well inside the grace, but only once a match
+#: made before its successor joined has been delivered: traced at 8 ms under load, so a second is two orders of
+#: magnitude past it.
+_LAME_DUCK_HOLD_SECONDS: Final[float] = 1.0
+
 #: the prefix of the queue group a subscription joins when its caller names none. Each such
 #: subscription gets a group of its OWN, of which it is the only member -- see
 #: :class:`Subscription` for why a subscription is never plain.
@@ -488,6 +508,10 @@ _PERMISSIONS_VIOLATION_PATTERN: Final[re.Pattern[str]] = re.compile(
 #: server wording -> the word an operator reads. "subscription" becomes "subscribe" so the two
 #: refusals read as the two operations a subject grant is split into.
 _VIOLATION_OPERATIONS: Final[dict[str, str]] = {"subscription": "subscribe", "publish": "publish"}
+
+#: the most refused publish subjects a client remembers (:meth:`NatsClient.publish_refused_since`), the oldest
+#: dropped first: a caller asks within one request's deadline of the refusal, so only the latest matter
+_REFUSED_PUBLISHES_KEPT: Final = 256
 
 #: what a refusal actually COSTS, per operation -- the half of the message that says a capability
 #: just went dead rather than merely that an error occurred.
@@ -596,11 +620,21 @@ def _make_reconnect_to_server_handler(
     nats-py calls the returned handler on EVERY reconnect attempt (``_attempt_reconnect``), passing a
     snapshot of the eligible servers (each carrying its own ``reconnects`` count) and the current
     server info, and expects back ``(selected_server, callback_delay)``; it then sleeps
-    ``callback_delay`` before connecting. the handler selects the first eligible server (the pool is
-    already shuffled by nats-py before the call, so this matches the default round-robin selection) and
-    returns a FULL-JITTER capped-exponential delay keyed on THAT server's ``reconnects`` -- so the
-    per-attempt count drives the backoff and a mass reconnect spreads across the window rather than
-    synchronizing. the handler is sync because nats-py calls it un-awaited.
+    ``callback_delay`` before connecting. the handler selects the eligible server tried least since it
+    last connected -- the first of them in the pool's order, which nats-py shuffles once per reconnect --
+    and returns a FULL-JITTER capped-exponential delay keyed on THAT server's ``reconnects`` -- so each
+    server's own retries back off exponentially and a mass reconnect spreads across the window rather
+    than synchronizing. the handler is sync because nats-py calls it un-awaited.
+
+    the least-tried server, not simply the first: nats-py shuffles the pool once per reconnect, not per
+    attempt, and passes it in the same order every attempt, so the first server stays first. a client
+    whose shuffle put a dead server first -- a node that left the cluster, a lame-duck server that
+    closed its listener -- would retry it forever (``max_reconnect_attempts`` is unbounded) and never
+    try the live servers beside it. each failed attempt counts against its server, so the least-tried
+    one rotates through the pool as nats-py's own round-robin does. the price: across a pool of N
+    servers that are all down, the ceiling doubles once every N failures rather than every failure,
+    so the client reaches the cap after about N times as many attempts. each server still sees its
+    own retries back off exponentially, which is what keeps a reconnecting fleet off a server.
 
     :param base: base backoff (seconds) for :func:`_full_jitter_backoff`
     :ptype base: float
@@ -614,9 +648,12 @@ def _make_reconnect_to_server_handler(
         servers: list[_NatsServer],
         server_info: dict[str, Any],
     ) -> tuple[_NatsServer | None, float]:
-        """select the next server and return a full-jitter backoff delay keyed on its reconnect count."""
+        """select the least-tried server and return a full-jitter backoff delay keyed on its reconnect count."""
         selected = servers[0] if servers else None
         try:
+            if servers:
+                # min keeps the first of equals, so ties go to the pool's (shuffled) order
+                selected = min(servers, key=lambda server: server.reconnects)
             attempt = selected.reconnects if selected is not None else 0
             delay = _full_jitter_backoff(attempt, base=base, cap=cap)
         except Exception as exc:
@@ -678,10 +715,11 @@ class _SubscriptionFeed:
         self._subject = subject
         self._note_reply = note_reply
         self._current: Any = None
-        self._receivers: set[asyncio.Task[None]] = set()
+        # frozensets replaced whole (one or two receivers per feed): a reader holding one never sees it change
+        self._receivers: frozenset[asyncio.Task[None]] = frozenset()
         #: the nats-py subscriptions a receiver runs for (the objects, never their ids: an id is reused once its
         #: object is gone, and a new subscription taken for an old one would get no receiver)
-        self._receiving: set[Any] = set()
+        self._receiving: frozenset[Any] = frozenset()
 
     def receive_from(self, raw_subscription: Any, connection: Any) -> None:
         """start receiving from ``raw_subscription`` into the backlog, without making it current.
@@ -699,14 +737,26 @@ class _SubscriptionFeed:
         """
         if raw_subscription in self._receiving:
             return
-        self._receiving.add(raw_subscription)
+        self._receiving = self._receiving | {raw_subscription}
         task = asyncio.create_task(
             self._receive(raw_subscription, connection),
             name=f"nats-receive:{self._subject.path}",
         )
-        self._receivers.add(task)
-        task.add_done_callback(self._receivers.discard)
-        task.add_done_callback(lambda _: self._receiving.discard(raw_subscription))
+        self._receivers = self._receivers | {task}
+        task.add_done_callback(lambda done: self._receiver_ended(done, raw_subscription))
+
+    def _receiver_ended(self, task: asyncio.Task[None], raw_subscription: Any) -> None:
+        """forget a receiver that ended and the subscription it ran for.
+
+        :param task: the receiver that ended
+        :ptype task: asyncio.Task[None]
+        :param raw_subscription: the nats-py subscription it received from
+        :ptype raw_subscription: Any
+        :return: nothing
+        :rtype: None
+        """
+        self._receivers = self._receivers - {task}
+        self._receiving = self._receiving - {raw_subscription}
 
     def attach(self, raw_subscription: Any, connection: Any) -> None:
         """make ``raw_subscription`` the current receiver, receiving from it if it is not already.
@@ -750,6 +800,13 @@ class _SubscriptionFeed:
         :rtype: None
         """
         await asyncio.sleep(hold)
+        if connection.is_closed:
+            # the server dropped the connection, and every member it held with it: nothing is left in a group.
+            log.info(
+                "a superseded subscription's connection closed before it left its group; the server dropped it",
+                extra={"extra_data": {"subject": self._subject.path}},
+            )
+            return
         try:
             # bounded: a connection that stopped answering would otherwise hold the handover forever.
             await asyncio.wait_for(_stop_routing(raw_subscription, connection), timeout=_HANDOVER_DRAIN_BOUND_SECONDS)
@@ -2108,6 +2165,51 @@ async def round_trip(connection: Any, *, timeout: float = _NATS_FLUSH_TIMEOUT_SE
     await _round_trip(connection, timeout=timeout)
 
 
+async def _publish_on(connection: Any, subject: str, payload: bytes, *, reply: str | None = None) -> None:
+    """publish on ``connection``; from :data:`UNJOINED_FROM_BYTES` without copying the payload on the loop.
+
+    nats-py's own ``publish`` concatenates the command line, the payload and CRLF into one
+    ``bytes`` on the event loop; a payload of megabytes then holds the loop for the copy. From the
+    threshold :func:`publish_unjoined` queues the payload itself; below it nats-py publishes.
+
+    :param connection: the nats-py client to publish on
+    :ptype connection: Any
+    :param subject: the subject
+    :ptype subject: str
+    :param payload: the message data
+    :ptype payload: bytes
+    :param reply: the reply subject, ``None`` for none
+    :ptype reply: str | None
+    :return: nothing
+    :rtype: None
+    """
+    if len(payload) >= UNJOINED_FROM_BYTES:
+        await publish_unjoined(connection, subject, payload, reply=reply or "")
+    elif reply is None:
+        await connection.publish(subject, payload)
+    else:
+        await connection.publish(subject, payload, reply=reply)
+
+
+async def _request_on(connection: Any, subject: str, payload: bytes, *, timeout: float) -> Any:
+    """a request on ``connection``; from :data:`UNJOINED_FROM_BYTES` without copying the payload on the loop.
+
+    :param connection: the nats-py client to request on
+    :ptype connection: Any
+    :param subject: the subject
+    :ptype subject: str
+    :param payload: the request data
+    :ptype payload: bytes
+    :param timeout: seconds nats-py waits for the reply
+    :ptype timeout: float
+    :return: the nats-py reply message
+    :rtype: Any
+    """
+    if len(payload) >= UNJOINED_FROM_BYTES:
+        return await request_unjoined(connection, subject, payload, timeout)
+    return await connection.request(subject, payload, timeout=timeout)
+
+
 async def _stop_routing(raw_subscription: Any, connection: Any) -> None:
     """remove the server's interest in a subscription, keeping it registered here and still received.
 
@@ -2265,6 +2367,46 @@ class _ConnectionState:
         self.connected_at = time.monotonic()
 
 
+def with_reply_route(
+    routes: Mapping[str, _NatsPyClient], reply_subject: str, connection: _NatsPyClient
+) -> Mapping[str, _NatsPyClient]:
+    """``routes`` with ``reply_subject`` routed to ``connection``, as a new frozen map.
+
+    The reply-route map (:attr:`NatsClient.reply_routes`) is replaced whole on every change, never
+    changed in place, so no coroutine sees it change under it. One entry per request in flight,
+    which number in the hundreds: a rebuild costs tens of microseconds (about 45 us to add and
+    remove one route with 1,000 in flight, measured on an M-series laptop; the budget is pinned in
+    tests/unit/test_connection_handover.py).
+
+    :param routes: the current map
+    :ptype routes: Mapping[str, nats.aio.client.Client]
+    :param reply_subject: the request's reply subject
+    :ptype reply_subject: str
+    :param connection: the connection the request arrived on
+    :ptype connection: nats.aio.client.Client
+    :return: the next map
+    :rtype: Mapping[str, nats.aio.client.Client]
+    """
+    return MappingProxyType({**routes, reply_subject: connection})
+
+
+def without_reply_route(routes: Mapping[str, _NatsPyClient], reply_subject: str) -> Mapping[str, _NatsPyClient]:
+    """``routes`` without ``reply_subject``, as a new frozen map (``routes`` itself when it has none).
+
+    :param routes: the current map
+    :ptype routes: Mapping[str, nats.aio.client.Client]
+    :param reply_subject: the reply subject whose route leaves
+    :ptype reply_subject: str
+    :return: the next map
+    :rtype: Mapping[str, nats.aio.client.Client]
+    """
+    if reply_subject not in routes:
+        return routes
+    remaining = dict(routes)  # function-local copy, frozen before anyone else can see it
+    del remaining[reply_subject]
+    return MappingProxyType(remaining)
+
+
 class _ConnectionLifecycle:
     """the one model of a client's connections and of the client's phase.
 
@@ -2320,7 +2462,8 @@ class _ConnectionLifecycle:
         self._opener = opener
         self._phase = _Phase.RUNNING
         self._current = current
-        self._connections: dict[_NatsPyClient, _ConnectionState] = {current: state}
+        # read-only snapshots replaced whole (a current, a candidate, a few retiring): a reader never sees one change
+        self._connections: Mapping[_NatsPyClient, _ConnectionState] = MappingProxyType({current: state})
         # closed for the instant a handover takes to prove that everything already published on the
         # replaced connection reached the server, so nothing published on the successor overtakes it.
         self._publish_gate = asyncio.Event()
@@ -2328,7 +2471,7 @@ class _ConnectionLifecycle:
         # the task opening a renewal's candidate, so abandon() can stop a refused connect retrying.
         self._opening: asyncio.Task[_NatsPyClient] | None = None
         # replaced connections waiting out the work they carry, then drained.
-        self._retirements: set[asyncio.Task[None]] = set()
+        self._retirements: frozenset[asyncio.Task[None]] = frozenset()
 
     @property
     def phase(self) -> _Phase:
@@ -2436,7 +2579,7 @@ class _ConnectionLifecycle:
         if self._phase is not _Phase.RENEWING:
             return False
         state.role = _Role.CANDIDATE
-        self._connections[connection] = state
+        self._connections = MappingProxyType({**self._connections, connection: state})
         return True
 
     def promote(self, candidate: _NatsPyClient) -> _NatsPyClient:
@@ -2469,8 +2612,10 @@ class _ConnectionLifecycle:
         :rtype: list[nats.aio.client.Client]
         """
         stranded = [c for c, s in self._connections.items() if s.role is _Role.CANDIDATE]
-        for connection in stranded:
-            del self._connections[connection]
+        if stranded:
+            self._connections = MappingProxyType(
+                {c: s for c, s in self._connections.items() if s.role is not _Role.CANDIDATE}
+            )
         if self._phase is _Phase.RENEWING:
             self._phase = _Phase.RUNNING
         return stranded
@@ -2483,8 +2628,18 @@ class _ConnectionLifecycle:
         :return: nothing
         :rtype: None
         """
-        self._retirements.add(retirement)
-        retirement.add_done_callback(self._retirements.discard)
+        self._retirements = self._retirements | {retirement}
+        retirement.add_done_callback(self._retirement_ended)
+
+    def _retirement_ended(self, retirement: asyncio.Task[None]) -> None:
+        """stop holding a retirement that ended.
+
+        :param retirement: the task
+        :ptype retirement: asyncio.Task[None]
+        :return: nothing
+        :rtype: None
+        """
+        self._retirements = self._retirements - {retirement}
 
     def take_retirements(self) -> list[asyncio.Task[None]]:
         """cancel every pending retirement and hand the tasks back to be awaited.
@@ -2505,8 +2660,8 @@ class _ConnectionLifecycle:
         :return: nothing
         :rtype: None
         """
-        if connection is not self._current:
-            self._connections.pop(connection, None)
+        if connection is not self._current and connection in self._connections:
+            self._connections = MappingProxyType({c: s for c, s in self._connections.items() if c is not connection})
 
     def abandon(self) -> list[_NatsPyClient]:
         """-> ABANDONED: stop opening, stop retiring, and hand back every connection to close.
@@ -2557,6 +2712,82 @@ class _ConnectionLifecycle:
         return self._current
 
 
+class _ConnectionHealth:
+    """the signals :attr:`NatsClient.is_healthy` and :meth:`NatsClient.publish_refused_since` read, shared by
+    every connection's error/reconnect dispatchers and the client that adopts them.
+
+    ``auth_violations`` counts consecutive Authorization-Violation errors since the last successful
+    (re)connect; ``overflow_events`` (resilience-task-03) consecutive outbound-buffer overflows at the publish
+    boundary since the last successful publish/(re)connect. ``refused_publishes`` is each subject the server
+    refused a publish (a request) on, lowercased, with when it last did (time.monotonic), oldest first, at most
+    :data:`_REFUSED_PUBLISHES_KEPT`: a read-only snapshot replaced whole, so a reader never sees it change.
+    """
+
+    __slots__ = ("auth_violations", "overflow_events", "refused_publishes")
+
+    def __init__(self) -> None:
+        """start healthy, with nothing refused.
+
+        :return: nothing
+        :rtype: None
+        """
+        self.auth_violations = 0
+        self.overflow_events = 0
+        self.refused_publishes: Mapping[str, float] = MappingProxyType({})
+
+    def clear(self) -> None:
+        """a fresh credential took over: clear the wedged-auth and overflow signals and every refusal heard.
+
+        :return: nothing
+        :rtype: None
+        """
+        self.auth_violations = 0
+        self.overflow_events = 0
+        self.refused_publishes = MappingProxyType({})
+
+    def note_refused(self, subject: str) -> None:
+        """record that the server refused a publish on ``subject`` now, dropping the oldest past the limit.
+
+        :param subject: the refused subject, lowercased
+        :ptype subject: str
+        :return: nothing
+        :rtype: None
+        """
+        kept = [(held, when) for held, when in self.refused_publishes.items() if held != subject]
+        kept = kept[max(0, len(kept) + 1 - _REFUSED_PUBLISHES_KEPT) :]
+        self.refused_publishes = MappingProxyType({**dict(kept), subject: time.monotonic()})
+
+
+def _without_first[T](held: tuple[T, ...], item: T) -> tuple[T, ...]:
+    """``held`` without its first ``item``, as a new tuple; ``held`` itself when ``item`` is not in it.
+
+    :param held: the tuple
+    :ptype held: tuple
+    :param item: what to leave out
+    :ptype item: Any
+    :return: the new tuple
+    :rtype: tuple
+    """
+    if item not in held:
+        return held
+    at = held.index(item)
+    return held[:at] + held[at + 1 :]
+
+
+class _ReconnectHooks:
+    """the consumer-registered post-reconnect hooks, in the order they run.
+
+    Shared by an opener's every reconnect dispatcher and the client that adopts it, so a hook registered after
+    connect is dispatched on the next reconnect. A small, bounded tuple replaced whole on each change, never changed
+    in place (Pace, decision 45): a dispatch iterating the hooks never sees them change under it.
+    """
+
+    __slots__ = ("held",)
+
+    def __init__(self) -> None:
+        self.held: tuple[ReconnectCallback, ...] = ()
+
+
 class _ConnectionOpener:
     """opens a connection the way :meth:`NatsClient.connect` opened the first one.
 
@@ -2585,7 +2816,7 @@ class _ConnectionOpener:
         "_establish",
         "_error_log_times",
         "reconnect_callbacks",
-        "health_state",
+        "health",
         "lame_duck_handler",
     )
 
@@ -2617,20 +2848,21 @@ class _ConnectionOpener:
         self._servers = servers
         self._establish: ConnectionEstablisher = establish if establish is not None else _establish_connection
         # rate-limit key -> when it was last logged at error, shared by every connection this opener
-        # opens: a successor repeating its predecessor's error is still the same repeat.
-        self._error_log_times: dict[str, float] = {}
+        # opens: a successor repeating its predecessor's error is still the same repeat. Replaced whole, never changed
+        # in place (decision 45): each error callback assigns the next map _on_error hands back.
+        self._error_log_times: Mapping[str, float] = MappingProxyType({})
         self._options = options
         self._primary_url = primary_url
         self._client_name = client_name
         # nats-py reads its single ``reconnected_cb`` slot at reconnect time; the dispatcher below
-        # closes over this list, which the client adopts, so a consumer callback registered through
+        # closes over this holder, which the client adopts, so a consumer callback registered through
         # :meth:`NatsClient.add_reconnect_callback` is dispatched on every reconnect of every
         # current connection.
-        self.reconnect_callbacks: list[ReconnectCallback] = []
-        # shared by every connection's error/reconnect dispatchers and read by
-        # :attr:`NatsClient.is_healthy`. resilience-task-03: ``overflow_events`` beside
-        # ``auth_violations``.
-        self.health_state: dict[str, int] = {"auth_violations": 0, "overflow_events": 0}
+        self.reconnect_callbacks = _ReconnectHooks()
+        # shared by every connection's error/reconnect dispatchers and read by :attr:`NatsClient.is_healthy`
+        # and :meth:`NatsClient.publish_refused_since`: a refused request is never answered, so its caller's
+        # deadline is the only other sign of it
+        self.health = _ConnectionHealth()
         # what the client does when the server under its current connection enters lame-duck mode
         # (:meth:`NatsClient._move_off_lame_duck_server`). the first connection is opened before the
         # client exists, so each connection's callback reads this when the server says so.
@@ -2662,7 +2894,7 @@ class _ConnectionOpener:
         :return: the callback
         :rtype: Callable[[], Awaitable[None]]
         """
-        health_state = self.health_state
+        health = self.health
         reconnect_callbacks = self.reconnect_callbacks
 
         async def _dispatch_reconnected() -> None:
@@ -2678,12 +2910,12 @@ class _ConnectionOpener:
                     "a NATS connection that is not current reconnected", extra={"extra_data": {"role": state.role}}
                 )
                 return
-            health_state["auth_violations"] = 0  # a successful (re)connect clears the wedged-auth signal
-            # resilience-task-03: a successful (re)connect also clears the outbound-overflow signal --
-            # the transport is healthy again, so any buffered-full streak is stale.
-            health_state["overflow_events"] = 0
+            # a successful (re)connect clears the wedged-auth signal; resilience-task-03: and the outbound-overflow
+            # signal -- the transport is healthy again, so any buffered-full streak is stale. a fresh credential may
+            # name what the last one did not: a refusal it heard says nothing of this one
+            health.clear()
             await _on_reconnected()
-            for callback in list(reconnect_callbacks):
+            for callback in reconnect_callbacks.held:
                 try:
                     await callback()
                 except Exception as exc:  # noqa: BLE001 — one bad hook must not abort the others
@@ -2764,21 +2996,23 @@ class _ConnectionOpener:
         :return: the callback
         :rtype: Callable[[Exception], Awaitable[None]]
         """
-        health_state = self.health_state
-        error_log_times = self._error_log_times
+        health = self.health
 
         async def _dispatch_error(exc: Exception) -> None:
             """log via the rate-limited handler AND track a persistent auth violation for is_healthy."""
-            # count the violation BEFORE the await: _on_error may suspend, and if a _dispatch_reconnected
-            # reset interleaves at that suspension point a post-reset stale += 1 could survive, leaving a
-            # phantom count after a healthy reconnect. Incrementing first keeps the counter honest within a
-            # run of failures; the next successful reconnect always resets it to 0. Only the CURRENT
+            # count the violation first: the callback never suspends now (_on_error is synchronous), and
+            # counting before the logging keeps the counter honest within a run of failures; the next
+            # successful reconnect always resets it to 0. Only the CURRENT
             # connection's refusals count: a retiring connection's say nothing about whether the
             # current credential is wedged, and neither does a renewal candidate's -- the current
             # connection is still valid, and is kept until it expires.
             if state.role is _Role.CURRENT and _is_authorization_violation(exc):
-                health_state["auth_violations"] += 1
-            await _on_error(exc, error_log_times)
+                health.auth_violations += 1
+            violation = _permissions_violation(exc)
+            if violation is not None and violation.operation == "publish" and violation.subject:
+                health.note_refused(violation.subject.lower())
+            # read, rebuilt and assigned with no await between: two callbacks never lose each other's update
+            self._error_log_times = _on_error(exc, self._error_log_times)
 
         return _dispatch_error
 
@@ -3088,7 +3322,7 @@ class NatsClient:
         "_buckets",
         "_kv_locks",
         "_reconnect_callbacks",
-        "_health_state",
+        "_health",
         "_renewal_task",
         "_handover_lock",
         "_reply_routes",
@@ -3128,40 +3362,45 @@ class NatsClient:
         # serializes a renewal's handover against a subscribe that would otherwise land on the
         # connection being replaced after the handover enumerated the subscriptions.
         self._handover_lock = asyncio.Lock()
-        # request reply subject -> (the connection that received the request, time.monotonic() then),
-        # recorded whenever a handover can occur so a reply owed across one leaves on the connection
-        # NATS lets answer it. an entry leaves when the reply is sent, when its connection is
-        # retired, or once it is older than the longest request (:meth:`_note_reply_route`). kept in
-        # the order recorded, which is oldest first.
-        self._reply_routes: dict[str, tuple[_NatsPyClient, float]] = {}
+        # request reply subject -> the connection that received the request, recorded whenever a
+        # handover can occur so a reply owed across one leaves on the connection NATS lets answer it.
+        # one entry per request in flight; it leaves when the reply is sent or when its connection is
+        # retired (:meth:`_note_reply_route`). frozen and replaced whole on every change
+        # (:func:`with_reply_route`, which states the cost), so no coroutine sees it change under it.
+        self._reply_routes: Mapping[str, _NatsPyClient] = MappingProxyType({})
         # durable push consumers, which a handover moves by rebinding the durable on the successor.
-        self._push_consumers: list[JetStreamPushConsumer] = []
+        # small and bounded (a durable per consumer this client binds): a tuple replaced whole, never changed in place
+        # (Pace, decision 45), like the other two lists below
+        self._push_consumers: tuple[JetStreamPushConsumer, ...] = ()
         # durable pull consumers, which a restoration after a reconnect binds again when the server
         # lost their durable (:meth:`_restore_once`). a handover needs no list of them: each follows
         # the current connection at its next fetch.
-        self._pull_consumers: list[JetStreamPullConsumer] = []
+        self._pull_consumers: tuple[JetStreamPullConsumer, ...] = ()
         # every stream this client DECLARED -- through :meth:`ensure_jetstream_stream`, and the backing
         # stream of every bucket declared through :meth:`ensure_kv_bucket` -- keyed by stream name,
         # carrying the exact config it was declared with, WHATEVER its storage. a NATS restart deletes
         # memory storage, and on Kubernetes a restart can lose file storage too (the volume goes with
         # the pod); nothing but the declarer can put either back. :meth:`_restore_once` re-creates each
         # after every reconnect, and a create of a stream that survived is a no-op.
-        self._declarations: dict[str, _NatsStreamConfig] = {}
+        # this and the other per-stream and per-bucket registries below are read-only snapshots replaced whole
+        # (tens of streams and buckets, changed at declaration): a restoration iterating one across an await
+        # never sees it change
+        self._declarations: Mapping[str, _NatsStreamConfig] = MappingProxyType({})
         # the backing stream name -> the ownership of every remembered KV declaration whose declarer
         # owns the bucket's whole shape (``ensure_kv_bucket(owns_bucket=True)``), with the permission
         # to drop a live file bucket it was given. a restoration finding one of these live with another
         # configuration reconciles it, as the declaration did, rather than leaving it as it is
         # (:meth:`_redeclare_stream`).
-        self._owned_buckets: dict[str, _OwnedBucket] = {}
+        self._owned_buckets: Mapping[str, _OwnedBucket] = MappingProxyType({})
         # the backing stream name -> the declarer's answer to "is this still wanted?", for a
         # declaration whose owner can go away (a tool pod deleted, perhaps on another replica). a
         # restoration asks it first and FORGETS a declaration no longer wanted rather than putting it
         # back (:meth:`_restore_once`).
-        self._declaration_guards: dict[str, Callable[[], Awaitable[bool]]] = {}
+        self._declaration_guards: Mapping[str, Callable[[], Awaitable[bool]]] = MappingProxyType({})
         # the backing stream name -> the refill of every remembered KV declaration given an
         # ``on_restored`` (``ensure_kv_bucket``). a bucket created again comes back EMPTY, and its
         # entries are the declarer's to write back; this is how the declarer learns it is owed that.
-        self._kv_refills: dict[str, _KvRefill] = {}
+        self._kv_refills: Mapping[str, _KvRefill] = MappingProxyType({})
         # the task running owed refills until none is owed (:meth:`_refill_until_complete`), held so
         # it is not collected mid-flight and so shutdown and abandon stop it.
         self._refilling: asyncio.Task[None] | None = None
@@ -3179,24 +3418,21 @@ class NatsClient:
         # renewal loop's own: the longest request this client makes, which :meth:`renew_credential`
         # states when the owner arms it.
         self._longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS
-        self._subscriptions: list[Subscription] = []
-        self._buckets: dict[str, NatsKvBucket] = {}
+        self._subscriptions: tuple[Subscription, ...] = ()
+        self._buckets: Mapping[str, NatsKvBucket] = MappingProxyType({})
         # one lock PER BUCKET NAME, serializing the opens of that bucket only: a bind-only open of an
         # absent bucket waits for its declarer (up to KvTimings.bind_wait_for_declarer_seconds), and a
         # single client-wide lock held across that wait stalled every other bucket open in the
         # process behind it, cache hits included.
-        self._kv_locks: dict[str, asyncio.Lock] = {}
+        self._kv_locks: Mapping[str, asyncio.Lock] = MappingProxyType({})
         # consumer-registered post-reconnect hooks. nats-py exposes a SINGLE reconnect callback slot
         # (wired in :meth:`connect` to a dispatcher that fans out to this list), so the wrapper owns
-        # the fan-out here. :meth:`connect` rebinds this to the same list the dispatcher closes over.
-        self._reconnect_callbacks: list[ReconnectCallback] = []
-        # liveness signal for a PERSISTENT auth-violation reconnect loop (see :meth:`is_healthy`).
-        # ``auth_violations`` counts consecutive Authorization-Violation errors since the last
-        # successful (re)connect; :meth:`connect` rebinds this to the dict its error/reconnect
-        # dispatchers close over, so the count reflects the live connection.
-        # resilience-task-03: ``overflow_events`` counts consecutive outbound-buffer overflows at the
-        # publish boundary since the last successful publish/(re)connect; folded into :meth:`is_healthy`.
-        self._health_state: dict[str, int] = {"auth_violations": 0, "overflow_events": 0}
+        # the fan-out here. :meth:`connect` rebinds this to the same holder the dispatcher closes over.
+        self._reconnect_callbacks = _ReconnectHooks()
+        # the liveness signals (:meth:`is_healthy`) and refused subjects (:meth:`publish_refused_since`);
+        # :meth:`connect` rebinds this to the one its connections' error/reconnect dispatchers write, so
+        # the counts reflect the live connection
+        self._health = _ConnectionHealth()
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -3411,15 +3647,16 @@ class NatsClient:
         # a server shutting down (a rolling restart) tells its clients first; this one moves to a
         # successor then, the way a renewal does, instead of losing what is in flight to a reconnect.
         opener.lame_duck_handler = client._move_off_lame_duck_server
-        # adopt the SAME list and dict every connection's callbacks close over, so an
+        # adopt the SAME hooks and health every connection's callbacks close over, so an
         # ``add_reconnect_callback`` append is dispatched on the next reconnect and
         # :attr:`is_healthy` reads the live counts.
         client._reconnect_callbacks = opener.reconnect_callbacks
-        client._health_state = opener.health_state
+        client._health = opener.health
         # FIRST in the list, ahead of every consumer hook: what a NATS restart wiped is put back
         # before anything registered later runs against it. it only starts a task, so it never
         # holds up the hooks after it.
-        client._reconnect_callbacks.insert(0, client._restore_after_reconnect)
+        hooks = client._reconnect_callbacks
+        hooks.held = (client._restore_after_reconnect, *hooks.held)
         return client
 
     def add_reconnect_callback(self, callback: ReconnectCallback) -> None:
@@ -3442,7 +3679,8 @@ class NatsClient:
         :return: nothing
         :rtype: None
         """
-        self._reconnect_callbacks.append(callback)
+        hooks = self._reconnect_callbacks
+        hooks.held = (*hooks.held, callback)
 
     async def _restore_after_reconnect(self) -> None:
         """start putting back what a NATS restart may have wiped; registered first by :meth:`connect`.
@@ -3542,8 +3780,8 @@ class NatsClient:
             # refill still owed from an earlier round -- one that raised, or was cancelled -- is
             # taken up here too.
             self._start_refills()
-        self._push_consumers = [consumer for consumer in self._push_consumers if not consumer.is_closed]
-        self._pull_consumers = [consumer for consumer in self._pull_consumers if not consumer.is_stopped]
+        self._push_consumers = tuple(consumer for consumer in self._push_consumers if not consumer.is_closed)
+        self._pull_consumers = tuple(consumer for consumer in self._pull_consumers if not consumer.is_stopped)
         durables: list[JetStreamPushConsumer | JetStreamPullConsumer] = [*self._push_consumers, *self._pull_consumers]
         for consumer in durables:
             try:
@@ -3613,10 +3851,16 @@ class NatsClient:
         :return: nothing
         :rtype: None
         """
-        self._declarations.pop(stream, None)
-        self._owned_buckets.pop(stream, None)
-        self._kv_refills.pop(stream, None)
-        self._declaration_guards.pop(stream, None)
+        self._declarations = MappingProxyType(
+            {held: kept for held, kept in self._declarations.items() if held != stream}
+        )
+        self._owned_buckets = MappingProxyType(
+            {held: kept for held, kept in self._owned_buckets.items() if held != stream}
+        )
+        self._kv_refills = MappingProxyType({held: kept for held, kept in self._kv_refills.items() if held != stream})
+        self._declaration_guards = MappingProxyType(
+            {held: kept for held, kept in self._declaration_guards.items() if held != stream}
+        )
 
     async def _redeclare_stream(self, js: Any, config: _NatsStreamConfig) -> None:
         """create one declared stream again, exactly as declared; reconcile a live one only when its declarer owns it.
@@ -3951,9 +4195,32 @@ class NatsClient:
         :rtype: bool
         """
         return (
-            self._health_state["auth_violations"] < _AUTH_VIOLATION_UNHEALTHY_THRESHOLD
-            and self._health_state["overflow_events"] < _OUTBOUND_OVERFLOW_UNHEALTHY_THRESHOLD
+            self._health.auth_violations < _AUTH_VIOLATION_UNHEALTHY_THRESHOLD
+            and self._health.overflow_events < _OUTBOUND_OVERFLOW_UNHEALTHY_THRESHOLD
         )
+
+    def publish_refused_since(self, fragment: str, since: float) -> str | None:
+        """a subject naming ``fragment`` that the server refused this client a publish on at or after ``since``.
+
+        A permissions violation answers a refused request with nothing, so the request ends at its deadline
+        like one to an unreachable broker; the violation itself reaches only the connection's error callback,
+        which records the subject here. A caller whose request timed out asks whether the refusal was it, and
+        a caller that remembered a refusal asks whether it still holds. The record is cleared whenever a new
+        credential takes over (a reconnect, a renewal's successor), since that credential may name the subject.
+        nats-py lowercases the server's ``-ERR`` text, so ``fragment`` is matched without regard to case.
+
+        :param fragment: a part of the request's subject (a stream name, a key)
+        :ptype fragment: str
+        :param since: the ``time.monotonic()`` reading the request was sent at
+        :ptype since: float
+        :return: the refused subject as the server reported it, or ``None`` when none was refused since
+        :rtype: str | None
+        """
+        wanted = fragment.lower()
+        for subject, when in self._health.refused_publishes.items():
+            if when >= since and wanted in subject:
+                return subject
+        return None
 
     @property
     def overflow_events(self) -> int:
@@ -3968,7 +4235,7 @@ class NatsClient:
         :return: consecutive outbound-overflow count since the last successful publish/connect
         :rtype: int
         """
-        return self._health_state["overflow_events"]
+        return self._health.overflow_events
 
     async def ping(self, *, timeout: float = 2.0) -> bool:
         """force a server round-trip to verify the broker is responsive.
@@ -4067,12 +4334,18 @@ class NatsClient:
            rebind each durable push consumer;
         5. keep the old connection open a further ``retire_after`` after its members left -- the
            longest request it may be carrying, and a message matched to a leaving member just before
-           its ``UNSUB`` that lands after the round trip -- then drain and close it. Until then a request sent on it still receives its
+           its ``UNSUB`` that lands after the round trip -- then drain and close it. Until then, unless its server
+           drops it first (see below), a request sent on it still receives its
            reply there, a reply this client owes for a request that arrived there still leaves
            there (:meth:`publish_reply`), and a JetStream message received there is acknowledged
            there. Anything that outlives the old connection and is bound to it -- a KV handle, a
            key watch, a result waiter, a pull consumer -- rebinds to the current connection on its
            own the next time it is used or its connection closes.
+
+        The replaced connection is never reconnected: when its server drops it -- a lame-duck server
+        closing it, a network fault -- it closes. Its subscriptions already moved to the successor, and
+        a reconnect would replay them on another server, rejoining their groups as members that are
+        then dropped again, with whatever was routed to them, when the connection retires.
 
         Every step is a transition of the client's one lifecycle model (:class:`_ConnectionLifecycle`):
         the successor is a CANDIDATE, owned from the step that opens it, until the step that makes
@@ -4092,6 +4365,21 @@ class NatsClient:
             the handover or during it -- or did not open its own connection
         :raises Exception: whatever opening or subscribing the successor raised; the current
             connection is untouched
+        """
+        await self._renew_connection(retire_after=retire_after, hold=retire_after)
+
+    async def _renew_connection(self, *, retire_after: timedelta, hold: timedelta) -> None:
+        """:meth:`renew_connection`, keeping each subscription's old half in its group for ``hold``.
+
+        :param retire_after: how long to keep the replaced connection open for the work it carries
+        :ptype retire_after: timedelta
+        :param hold: how long each subscription's old half stays in its group beside its successor
+            (:meth:`_SubscriptionFeed.release`); never longer than ``retire_after``
+        :ptype hold: timedelta
+        :return: nothing
+        :rtype: None
+        :raises NatsClientError: as :meth:`renew_connection`
+        :raises Exception: as :meth:`renew_connection`
         """
         opener = self._lifecycle.opener
         if opener is None:
@@ -4114,7 +4402,7 @@ class NatsClient:
                 # the one step that changes the current connection, refused once the client stopped
                 # serving: an abandon or a shutdown that landed during any await above wins.
                 previous = self._lifecycle.promote(successor)
-                await self._hand_over(previous, successor, moving, retire_after=retire_after)
+                await self._hand_over(previous, successor, moving, retire_after=retire_after, hold=hold)
         finally:
             # a candidate that never became current is closed on every path out -- an error, a
             # cancellation, an abandon or a shutdown -- because nothing else will ever reach it.
@@ -4204,6 +4492,7 @@ class NatsClient:
         moving: list[tuple[Subscription, Any]],
         *,
         retire_after: timedelta,
+        hold: timedelta,
     ) -> None:
         """finish a handover the lifecycle has already made: settle, move, and schedule retirement.
 
@@ -4221,9 +4510,16 @@ class NatsClient:
         :ptype moving: list[tuple[Subscription, Any]]
         :param retire_after: how long to keep ``previous`` open for the work it carries
         :ptype retire_after: timedelta
+        :param hold: how long each subscription's old half stays in its group beside its successor
+        :ptype hold: timedelta
         :return: nothing
         :rtype: None
         """
+        # a replaced connection that its server drops closes rather than reconnects: a reconnect replays every
+        # subscription it still holds on another server, rejoining each group as a member that is dropped again,
+        # with whatever was routed to it, when the connection retires. nats-py reads this option when a
+        # connection fails, so setting it now covers every later drop.
+        previous.options["allow_reconnect"] = False
         # nothing is published on the successor until everything already published on the old
         # connection has reached the server (_settle_publishes).
         self._lifecycle.hold_publishes()
@@ -4235,12 +4531,14 @@ class NatsClient:
                 # a freshly authenticated connection clears the wedged-auth and outbound-overflow
                 # signals, exactly as a successful reconnect does: a refusal before this one said
                 # nothing about the credential now in use.
-                self._health_state["auth_violations"] = 0
-                self._health_state["overflow_events"] = 0
-                # each old half stays in its group until the replaced connection's hold is over
-                hold = retire_after.total_seconds()
-                handovers = [sub.move_to(raw_sub, successor, hold=hold) for sub, raw_sub in moving]
-                self._push_consumers = [consumer for consumer in self._push_consumers if not consumer.is_closed]
+                # the successor's credential may name what the old one's did not
+                self._health.clear()
+                # each old half stays in its group until its hold is over
+                handovers = [
+                    sub.move_to(raw_sub, successor, hold=min(hold, retire_after).total_seconds())
+                    for sub, raw_sub in moving
+                ]
+                self._push_consumers = tuple(consumer for consumer in self._push_consumers if not consumer.is_closed)
                 js = successor.jetstream()
                 handovers.extend(
                     asyncio.create_task(consumer.move_to(js, successor), name=f"nats-handover:{consumer.durable}")
@@ -4361,9 +4659,11 @@ class NatsClient:
         :rtype: None
         """
         self._lifecycle.forget(connection)
-        stale = [reply for reply, (via, _noted) in self._reply_routes.items() if via is connection]
-        for reply in stale:
-            del self._reply_routes[reply]
+        routes = self._reply_routes
+        if any(via is connection for via in routes.values()):
+            self._reply_routes = MappingProxyType(
+                {reply: via for reply, via in routes.items() if via is not connection}
+            )
 
     def _note_reply_route(self, reply_subject: str, connection: _NatsPyClient) -> None:
         """remember which connection received a request, so its reply can leave on that connection.
@@ -4376,10 +4676,8 @@ class NatsClient:
         connection for life and records nothing.
 
         An entry leaves when the reply is sent -- by any publish method, all of which go through
-        :meth:`_reply_connection` -- or when its connection is retired. A reply that is never
-        sent (a handler that failed, a request it chose not to answer) is bounded too: each new
-        entry first drops those older than the longest request this client declared, by which
-        time no requester is still waiting and a replaced connection is no longer held for it.
+        :meth:`_reply_connection` -- or when its connection is retired, which drops every route
+        that pointed at it (:meth:`_forget_connection`). The map is frozen and replaced whole.
 
         :param reply_subject: the request's reply subject
         :ptype reply_subject: str
@@ -4390,16 +4688,7 @@ class NatsClient:
         """
         if not self._lifecycle.can_hand_over:
             return
-        now = time.monotonic()
-        horizon = now - self._longest_request_seconds
-        routes = self._reply_routes
-        while routes:
-            oldest = next(iter(routes))
-            if routes[oldest][1] >= horizon:
-                break
-            del routes[oldest]
-        routes.pop(reply_subject, None)
-        routes[reply_subject] = (connection, now)
+        self._reply_routes = with_reply_route(self._reply_routes, reply_subject, connection)
 
     async def _reply_connection(self, reply_subject: str) -> _NatsPyClient:
         """the connection a reply to ``reply_subject`` must leave on.
@@ -4415,9 +4704,11 @@ class NatsClient:
         :return: the connection to publish the reply on
         :rtype: nats.aio.client.Client
         """
-        route = self._reply_routes.pop(reply_subject, None)
-        if route is not None and not route[0].is_closed:
-            return route[0]
+        route = self._reply_routes.get(reply_subject)
+        if route is not None:
+            self._reply_routes = without_reply_route(self._reply_routes, reply_subject)
+            if not route.is_closed:
+                return route
         return await self._lifecycle.publishing_connection()
 
     async def _pinned_connection(self, pin: PublishPin) -> _NatsPyClient:
@@ -4580,14 +4871,21 @@ class NatsClient:
         and becomes current, and the old connection is kept for the work it already carries until
         the server closes it or the longest request has had its time.
 
+        Unlike a renewal's, each subscription's old half leaves its group after
+        :data:`_LAME_DUCK_HOLD_SECONDS`, not the longest request: the server closes the old
+        connection once its grace period is over, and a member still in its group then loses
+        whatever was being routed to it.
+
         Called from the connection's read loop, so it only schedules the move.
 
         :return: nothing
         :rtype: None
         """
-        self._start_successor_move(why="the server entered lame-duck mode")
+        self._start_successor_move(
+            why="the server entered lame-duck mode", hold=timedelta(seconds=_LAME_DUCK_HOLD_SECONDS)
+        )
 
-    def _start_successor_move(self, *, why: str) -> None:
+    def _start_successor_move(self, *, why: str, hold: timedelta | None = None) -> None:
         """schedule a move of the current connection to a successor, unless one is under way.
 
         A move already running, or a client that no longer serves, is left alone; a renewal already
@@ -4596,6 +4894,9 @@ class NatsClient:
 
         :param why: why the connection must be replaced now, for the log
         :ptype why: str
+        :param hold: how long each subscription's old half stays in its group beside its successor;
+            ``None`` holds it for as long as the old connection is kept, as a renewal does
+        :ptype hold: timedelta | None
         :return: nothing
         :rtype: None
         """
@@ -4616,7 +4917,9 @@ class NatsClient:
         )
         leaving = self._raw
         move = _SuccessorMove(
-            renew=lambda retire_after: self.renew_connection(retire_after=retire_after),
+            renew=lambda retire_after: self._renew_connection(
+                retire_after=retire_after, hold=retire_after if hold is None else hold
+            ),
             still_leaving=lambda: self._lifecycle.is_live and self._raw is leaving and not leaving.is_closed,
             retire_after=timedelta(seconds=self._longest_request_seconds),
             client_name=self._client_name,
@@ -4813,6 +5116,17 @@ class NatsClient:
             self._forget_connection(connection)
 
     @property
+    def reply_routes(self) -> Mapping[str, _NatsPyClient]:
+        """the requests whose reply is still owed, each with the connection it must leave on.
+
+        Frozen: a later request or reply replaces the map whole, so a held reference never changes.
+
+        :return: reply subject -> the connection that received the request
+        :rtype: Mapping[str, nats.aio.client.Client]
+        """
+        return self._reply_routes
+
+    @property
     def raw(self) -> _NatsPyClient:
         """direct access to underlying nats-py client.
 
@@ -4945,7 +5259,7 @@ class NatsClient:
         # ordered after everything already sent, and safe to time out (see _round_trip).
         await _round_trip(self._raw, timeout=timeout)
         # resilience-task-03: a successful flush drained the outbound buffer -- clear the overflow streak.
-        self._health_state["overflow_events"] = 0
+        self._health.overflow_events = 0
 
     def _note_publish_success(self) -> None:
         """clear the outbound-overflow streak after a successful publish (resilience-task-03).
@@ -4957,7 +5271,7 @@ class NatsClient:
         :return: nothing
         :rtype: None
         """
-        self._health_state["overflow_events"] = 0
+        self._health.overflow_events = 0
 
     def _note_if_outbound_overflow(self, exc: Exception) -> None:
         """count an outbound-buffer overflow raised synchronously at the publish boundary (resilience-task-03).
@@ -4976,13 +5290,13 @@ class NatsClient:
         :rtype: None
         """
         if _is_outbound_overflow(exc):
-            self._health_state["overflow_events"] += 1
+            self._health.overflow_events += 1
             log.warning(
                 "NATS outbound buffer overflow at publish boundary",
                 extra={
                     "extra_data": {
                         "client_name": self._client_name,
-                        "overflow_events": self._health_state["overflow_events"],
+                        "overflow_events": self._health.overflow_events,
                     }
                 },
             )
@@ -5148,7 +5462,7 @@ class NatsClient:
             raise PublishError("reply_subject must be non-empty")
         payload = message.model_dump_json().encode("utf-8")
         try:
-            await (await self._reply_connection(reply_subject)).publish(reply_subject, payload)
+            await _publish_on(await self._reply_connection(reply_subject), reply_subject, payload)
         except Exception as exc:
             self._note_if_outbound_overflow(exc)  # resilience-task-03
             raise self._publish_failure(
@@ -5184,7 +5498,7 @@ class NatsClient:
         if not reply_subject:
             raise PublishError("reply_subject must be non-empty")
         try:
-            await (await self._reply_connection(reply_subject)).publish(reply_subject, payload)
+            await _publish_on(await self._reply_connection(reply_subject), reply_subject, payload)
         except Exception as exc:
             self._note_if_outbound_overflow(exc)  # resilience-task-03
             raise self._publish_failure(
@@ -5227,10 +5541,7 @@ class NatsClient:
             connection = (
                 await self._pinned_connection(pin) if pin is not None else await self._reply_connection(subject.path)
             )
-            if reply_to is None:
-                await connection.publish(subject.path, payload)
-            else:
-                await connection.publish(subject.path, payload, reply=reply_to.path)
+            await _publish_on(connection, subject.path, payload, reply=None if reply_to is None else reply_to.path)
         except Exception as exc:
             # resilience-task-03: an outbound-buffer overflow is counted into is_healthy here (the
             # publish boundary) -- it never reaches error_cb. re-raised as a typed PublishError so the
@@ -5535,7 +5846,7 @@ class NatsClient:
                 feed=feed,
                 connection=connection,
             )
-            self._subscriptions.append(sub)
+            self._subscriptions = (*self._subscriptions, sub)
 
         # the SUB is only in nats-py's pending buffer when connection.subscribe returns, so a
         # message published at once -- a request from another connection, say -- could reach a
@@ -5575,10 +5886,13 @@ class NatsClient:
         )
         return sub
 
-    async def unsubscribe(self, sub: Subscription) -> None:
+    async def unsubscribe(self, sub: SubscriptionHandle) -> None:
         """drop a subscription.
 
-        idempotent — second call is a no-op.
+        idempotent — second call is a no-op. typed by the handle slice
+        (:class:`~threetears.nats.capabilities.SubscriptionHandle`) so this
+        client is a :class:`~threetears.nats.capabilities.TypedSubscriber`;
+        only a :class:`Subscription` this client made can be dropped here.
 
         cancels the dispatch task and waits for it, so every in-flight
         callback has finished unwinding by the time this returns — the
@@ -5587,10 +5901,14 @@ class NatsClient:
         suppresses :class:`asyncio.CancelledError` blocks here.
 
         :param sub: subscription handle returned by :meth:`subscribe`
-        :ptype sub: Subscription
+            or :meth:`subscribe_typed`
+        :ptype sub: SubscriptionHandle
         :return: nothing
         :rtype: None
+        :raises TypeError: when ``sub`` is a handle no :class:`NatsClient` made
         """
+        if not isinstance(sub, Subscription):
+            raise TypeError(f"unsubscribe takes a Subscription this client made, not {type(sub).__name__}")
         if sub.is_closed:
             return
         sub.mark_closed()
@@ -5612,8 +5930,7 @@ class NatsClient:
                 what="dispatch task raised while unwinding",
                 extra={"subject": sub.subject.path, "error": str(exc)},
             )
-        if sub in self._subscriptions:
-            self._subscriptions.remove(sub)
+        self._subscriptions = _without_first(self._subscriptions, sub)
 
     async def drain(self, sub: Subscription, *, timeout: float) -> bool:
         """end a subscription without dropping what it was given: the server stops routing to it, every message
@@ -5665,8 +5982,7 @@ class NatsClient:
             )
             await _unsubscribe_quietly(raw_subscription, subject=sub.subject)
         await cancel_and_wait(sub.dispatch_task)
-        if sub in self._subscriptions:
-            self._subscriptions.remove(sub)
+        self._subscriptions = _without_first(self._subscriptions, sub)
         return drained
 
     # ------------------------------------------------------------------
@@ -5731,8 +6047,8 @@ class NatsClient:
             sub = pos_subject if isinstance(pos_subject, Subject) else Subject.raw(str(pos_subject))
             secs = timeout.total_seconds() if isinstance(timeout, timedelta) else float(timeout)
             try:
-                msg = await (await self._lifecycle.publishing_connection()).request(
-                    sub.path, bytes(pos_payload), timeout=secs
+                msg = await _request_on(
+                    await self._lifecycle.publishing_connection(), sub.path, bytes(pos_payload), timeout=secs
                 )
             except (_NatsTimeoutError, asyncio.TimeoutError, TimeoutError) as exc:
                 raise RequestTimeoutError(
@@ -5790,7 +6106,7 @@ class NatsClient:
         try:
             async with asyncio.timeout(seconds):
                 connection = await self._lifecycle.publishing_connection()
-                msg = await connection.request(subject.path, payload, timeout=seconds)
+                msg = await _request_on(connection, subject.path, payload, timeout=seconds)
         except (_NatsTimeoutError, asyncio.TimeoutError, TimeoutError) as exc:
             raise RequestTimeoutError(
                 f"request timed out: subject={subject.path} timeout={timeout.total_seconds():.1f}s"
@@ -5808,6 +6124,23 @@ class NatsClient:
     # ------------------------------------------------------------------
     # JetStream KV
     # ------------------------------------------------------------------
+
+    def _kv_lock(self, full_name: str) -> asyncio.Lock:
+        """the lock serializing the opens of bucket ``full_name``, made on its first open.
+
+        one per bucket name, kept as long as the client (as its bucket is): the buckets a client opens are few
+        and named in code. no await between the look and the store, so two openers on the loop share one.
+
+        :param full_name: the bucket's full name
+        :ptype full_name: str
+        :return: its lock
+        :rtype: asyncio.Lock
+        """
+        lock = self._kv_locks.get(full_name)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._kv_locks = MappingProxyType({**self._kv_locks, full_name: lock})
+        return lock
 
     async def kv_bucket(
         self,
@@ -5868,7 +6201,7 @@ class NatsClient:
         cached = self._buckets.get(full_name)
         if cached is not None:
             return cached
-        async with self._kv_locks.setdefault(full_name, asyncio.Lock()):
+        async with self._kv_lock(full_name):
             cached = self._buckets.get(full_name)
             if cached is not None:
                 return cached
@@ -5883,8 +6216,18 @@ class NatsClient:
                 timings=self._kv_timings if self._kv_timings is not None else DEFAULT_KV_TIMINGS,
                 replicas=replicas,
             )
-            self._buckets[full_name] = bucket
+            self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         return bucket
+
+    def change_log(self, name: str) -> NatsChangeLog:
+        """bind the change log named ``name``: a KV-shaped stream whose every key keeps its history.
+
+        :param name: the bucket name suffix (prefixed with the namespace, as :meth:`kv_bucket` prefixes)
+        :ptype name: str
+        :return: the log; no I/O until it is used
+        :rtype: NatsChangeLog
+        """
+        return NatsChangeLog(self, name, f"{self._namespace}-{name}")
 
     async def ensure_kv_bucket(
         self,
@@ -6088,7 +6431,7 @@ class NatsClient:
             replicas=replicas,
         )
         stream = declared.name or full_name
-        async with self._kv_locks.setdefault(full_name, asyncio.Lock()):
+        async with self._kv_lock(full_name):
             bucket = await NatsKvBucket.open(
                 client=self,
                 full_name=full_name,
@@ -6104,30 +6447,43 @@ class NatsClient:
                 max_bytes=max_bytes,
                 replicas=replicas,
             )
-            self._buckets[full_name] = bucket
+            self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         if create_if_missing:
             # a DECLARATION: a NATS restart can delete the bucket (memory storage always, file storage
             # when the restart lost its volume), and a process that only binds it waits for its
             # declarer -- so the declarer puts it back after every reconnect (:meth:`_restore_once`),
             # with the same backing-stream config created here.
-            self._declarations[stream] = declared
+            self._declarations = MappingProxyType({**self._declarations, stream: declared})
             if still_wanted is None:
-                self._declaration_guards.pop(stream, None)
+                self._declaration_guards = MappingProxyType(
+                    {held: kept for held, kept in self._declaration_guards.items() if held != stream}
+                )
             else:
-                self._declaration_guards[stream] = still_wanted
+                self._declaration_guards = MappingProxyType({**self._declaration_guards, stream: still_wanted})
             # the LATEST declaration is the one remembered, its ownership of the bucket included:
             # a re-declaration without it gives the ownership up.
             if owns_bucket:
-                self._owned_buckets[stream] = _OwnedBucket(full_name=full_name, drop_file_storage=drop_file_storage)
+                self._owned_buckets = MappingProxyType(
+                    {
+                        **self._owned_buckets,
+                        stream: _OwnedBucket(full_name=full_name, drop_file_storage=drop_file_storage),
+                    }
+                )
             else:
-                self._owned_buckets.pop(stream, None)
+                self._owned_buckets = MappingProxyType(
+                    {held: kept for held, kept in self._owned_buckets.items() if held != stream}
+                )
             # and its refill: a re-declaration without one gives it up, and one that keeps it keeps
             # whatever refill is still owed.
             refill = self._kv_refills.get(stream)
             if on_restored is None:
-                self._kv_refills.pop(stream, None)
+                self._kv_refills = MappingProxyType(
+                    {held: kept for held, kept in self._kv_refills.items() if held != stream}
+                )
             elif refill is None:
-                self._kv_refills[stream] = _KvRefill(full_name=full_name, on_restored=on_restored)
+                self._kv_refills = MappingProxyType(
+                    {**self._kv_refills, stream: _KvRefill(full_name=full_name, on_restored=on_restored)}
+                )
             else:
                 refill.on_restored = on_restored
         return bucket
@@ -6141,6 +6497,7 @@ class NatsClient:
         max_age_seconds: float | None = None,
         max_msgs_per_subject: int | None = None,
         replicas: int | None = None,
+        max_bytes: int | None = None,
     ) -> str:
         """create (or update) a JetStream stream over given subjects.
 
@@ -6188,6 +6545,10 @@ class NatsClient:
             three (by its declarer or by an operator) stays on three when a declarer that asks for
             fewer, or for none, starts. the count remembered for a restoration is the one sent
         :ptype replicas: int | None
+        :param max_bytes: the most bytes the stream may hold; past it the oldest message is discarded
+            (the stream's discard policy, ``old``). ``None`` (the default) leaves it unbounded. a
+            memory stream needs one: it holds its bytes in every server's memory store
+        :ptype max_bytes: int | None
         :return: full namespace-prefixed stream name
         :rtype: str
         :raises ValueError: if ``replicas`` is given and not positive
@@ -6203,6 +6564,8 @@ class NatsClient:
             config.max_age = max_age_seconds
         if max_msgs_per_subject is not None:
             config.max_msgs_per_subject = max_msgs_per_subject
+        if max_bytes is not None:
+            config.max_bytes = max_bytes
         js = self.jetstream_context()
         try:
             await js.add_stream(config)
@@ -6231,8 +6594,38 @@ class NatsClient:
             # their declarers restarted)
             live = (await js.stream_info(full_name)).config
             config.num_replicas = _never_fewer_replicas(live.num_replicas, replicas)
+            live_storage = _storage_word(live.storage)
+            if live_storage in _STORAGE_WORDS and live_storage != storage_type.value:
+                # JetStream refuses to change a live stream's storage ("stream configuration update
+                # can not change storage type"), so the update below would raise and take the
+                # declaring service down at every start. a declaration that moved a stream to
+                # another storage (file -> memory, 2026-11-15: NATS is memory only) therefore
+                # leaves the live stream exactly as it is -- its storage, and its limits too, so a
+                # bound declared for the memory stream (max_age, max_bytes) does not discard a
+                # file stream's history before it is migrated -- and says so. moving it is a
+                # migration: delete and create again, run by an operator (threetears.nats.
+                # stream_storage). the declaration remembered for a restoration is the new one, so
+                # a stream a NATS restart lost comes back on the declared storage. only a storage
+                # read as one of JetStream's words skips the update: a live config whose storage
+                # cannot be read (absent, or a value this client does not know) is reconciled as
+                # before, so a real failure there still surfaces from update_stream instead of the
+                # stream silently keeping a stale config.
+                log.warning(
+                    "jetstream stream is live on %s storage and declared on %s; left as it is until it is migrated",
+                    live_storage,
+                    storage_type.value,
+                    extra={
+                        "extra_data": {
+                            "stream": full_name,
+                            "live_storage": live_storage,
+                            "declared_storage": storage_type.value,
+                        }
+                    },
+                )
+                self._declarations = MappingProxyType({**self._declarations, full_name: dataclasses.replace(config)})
+                return full_name
             await js.update_stream(config)
-        self._declarations[full_name] = dataclasses.replace(config)
+        self._declarations = MappingProxyType({**self._declarations, full_name: dataclasses.replace(config)})
         log.info(
             "jetstream stream ensured: stream=%s subjects=%s storage=%s replicas=%s",
             full_name,
@@ -6329,11 +6722,11 @@ class NatsClient:
         try:
             await js.add_stream(config)
         except _NatsJsAPIError as exc:
-            if exc.err_code == _JS_ERR_SUBJECTS_OVERLAP:
+            if api_err_code(exc) == _JS_ERR_SUBJECTS_OVERLAP:
                 raise StreamSubjectsOverlapError(
                     f"cannot create object store {full_name!r}: its subjects are claimed by a different stream"
                 ) from exc
-            if exc.err_code != _JS_ERR_STREAM_NAME_IN_USE:
+            if api_err_code(exc) != _JS_ERR_STREAM_NAME_IN_USE:
                 raise ObjectStoreError(f"declaring object store {full_name!r} failed: {exc}") from exc
             # name in use: the bucket is live with another shape (an identical one creates idempotently)
             try:
@@ -6355,11 +6748,13 @@ class NatsClient:
                     }
                 },
             )
-        self._declarations[stream] = dataclasses.replace(config)
+        self._declarations = MappingProxyType({**self._declarations, stream: dataclasses.replace(config)})
         if still_wanted is None:
-            self._declaration_guards.pop(stream, None)
+            self._declaration_guards = MappingProxyType(
+                {held: kept for held, kept in self._declaration_guards.items() if held != stream}
+            )
         else:
-            self._declaration_guards[stream] = still_wanted
+            self._declaration_guards = MappingProxyType({**self._declaration_guards, stream: still_wanted})
         log.info(
             "object store ensured",
             extra={
@@ -6420,7 +6815,7 @@ class NatsClient:
         :raises NatsClientError: when the delete is refused
         """
         full_name = f"{self._namespace}-{name}" if prefix_namespace else name
-        self._buckets.pop(full_name, None)
+        self._buckets = MappingProxyType({held: kept for held, kept in self._buckets.items() if held != full_name})
         await self._withdraw(kv_stream_name(full_name))
 
     async def jetstream_publish(
@@ -6602,7 +6997,7 @@ class NatsClient:
                 connection=connection,
                 stream=stream,
             )
-            self._push_consumers.append(consumer)
+            self._push_consumers = (*self._push_consumers, consumer)
         log.info(
             "jetstream durable consumer subscribed: subject=%s durable=%s stream=%s max_deliver=%d dlq=%s",
             subject.path,
@@ -6879,8 +7274,7 @@ class NatsClient:
         )
         # stopped handles leave as new ones arrive, so a process that binds and stops consumers for
         # its whole life without ever reconnecting does not keep every one it ever made.
-        self._pull_consumers = [held for held in self._pull_consumers if not held.is_stopped]
-        self._pull_consumers.append(consumer)
+        self._pull_consumers = (*(held for held in self._pull_consumers if not held.is_stopped), consumer)
         log.info(
             "jetstream pull consumer bound: subject=%s durable=%s stream=%s max_deliver=%d dlq=%s batch=%d",
             subject.path,
@@ -7109,6 +7503,21 @@ async def _on_disconnected() -> None:
     log.warning("NATS disconnected")
 
 
+#: the storages JetStream has, as the words its stream config carries
+_STORAGE_WORDS: Final = frozenset(t.value for t in _NatsStorageType)
+
+
+def _storage_word(storage: Any) -> str:
+    """a JetStream storage type as its word (``file``, ``memory``).
+
+    :param storage: nats-py's ``StorageType``, or its string value
+    :ptype storage: Any
+    :return: the word
+    :rtype: str
+    """
+    return str(getattr(storage, "value", storage))
+
+
 def _never_fewer_replicas(live: int | None, requested: int | None) -> int:
     """the replica count an update of a live stream sends: the larger of its live count and the one asked.
 
@@ -7243,8 +7652,11 @@ def _is_connection_loss(exc: Exception) -> bool:
     return isinstance(exc, (OSError, TimeoutError)) and not isinstance(exc, _NatsError)
 
 
-async def _on_error(exc: Exception, last_logged: dict[str, float]) -> None:
-    """nats-py error callback with rate-limited logging.
+def _on_error(exc: Exception, last_logged: Mapping[str, float]) -> Mapping[str, float]:
+    """the rate-limited logging of one nats-py error callback.
+
+    Synchronous on purpose: its owner (the connection's ``error_cb``) reads the map, hands it here and assigns the
+    answer back, and only with no await between that read and that write does no other callback's update get lost.
 
     A CONNECTION LOSS (:func:`_is_connection_loss`) is logged at WARNING, naming the error's type
     and its text: the client is already reconnecting, and a broker restart that heals itself in
@@ -7281,10 +7693,10 @@ async def _on_error(exc: Exception, last_logged: dict[str, float]) -> None:
     :param exc: exception from nats-py client
     :ptype exc: Exception
     :param last_logged: rate-limit key -> when that key was last logged at error, owned by the
-        client whose connection raised; updated in place
-    :ptype last_logged: dict[str, float]
-    :return: nothing
-    :rtype: None
+        client whose connection raised; never changed in place
+    :ptype last_logged: Mapping[str, float]
+    :return: the next map (``last_logged`` itself when nothing was logged at error), for the owner to assign whole
+    :rtype: Mapping[str, float]
     """
     violation = _permissions_violation(exc)
     if violation is None:
@@ -7325,6 +7737,7 @@ async def _on_error(exc: Exception, last_logged: dict[str, float]) -> None:
                     }
                 },
             )
-        last_logged[key] = now
+        last_logged = MappingProxyType({**last_logged, key: now})
     else:
         log.debug("NATS error (rate-limited duplicate): %s", exc)
+    return last_logged

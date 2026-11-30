@@ -23,23 +23,29 @@ know about before comparing their outputs.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from threetears.observe import BuildOnce, get_logger
 
 __all__ = [
     "SKIP_DIRS",
     "clear_parse_cache",
+    "clear_with_parse_cache",
     "iter_python_files",
     "nodes_by_type",
     "note_unscanned",
     "parse_python_file",
     "parse_python_path",
     "relative_posix_path",
+    "remembered_walks",
+    "walk_tree",
     "is_private_name",
+    "kept_for",
     "is_logger_call",
     "is_suppress_call",
     "dotted",
@@ -220,14 +226,34 @@ def _unchanged_on_disk(parse: _Parse) -> bool:
     return _stamp(parse.path) == parse.stamp
 
 
-#: every parse this process has made, by path. every gate walks every file, so without this a run
-#: parses each file once per gate. unbounded on purpose: the gates walk the same files in the
-#: same order, so any bound smaller than the file set evicts each entry just before it is wanted
-#: again. a file whose stamp moved is parsed again in place. a ``BuildOnce`` rather than a dict
-#: because a hand-filled module-level cache is a race between threads that ask first
+def _source_bytes(parse: _Parse) -> int:
+    """what keeping *parse* costs, priced by its file's size on disk.
+
+    :param parse: a parse
+    :ptype parse: _Parse
+    :return: the file's size in bytes when it was read
+    :rtype: int
+    """
+    return parse.stamp[1]
+
+
+#: the most source, in bytes, whose trees :data:`_PARSES` keeps. a tree costs about 30 times its
+#: source in memory (this repo: 63 MB of source parses to 1.8 GB), and a pool runner gives a test
+#: process about 1 GiB, so a cache of every tree in the workspace got enforcement batches killed
+#: (SIGKILL, out of memory) on the Mac runners. 8 MiB of source keeps about 250 MB of trees.
+_PARSE_CACHE_SOURCE_BYTES = 8 * 2**20
+
+#: parses this process keeps, by path, up to :data:`_PARSE_CACHE_SOURCE_BYTES` of source. every gate
+#: walks the same files in the same order, so the cache keeps the first files that fit and hands
+#: out the rest unstored rather than evicting: eviction would drop each tree just before the next
+#: gate asks for it, while a full cache that keeps what it has answers that share of every walk.
+#: a file whose stamp moved is parsed again. a ``BuildOnce`` rather than a dict because a
+#: hand-filled module-level cache is a race between threads that ask first
 #: (``tests/enforcement/test_build_once_is_the_only_lazy_fill.py``); its one lock serialises
 #: parses, which costs nothing here because the gates parse from one thread.
-_PARSES: BuildOnce[Path, _Parse] = BuildOnce(is_current=_unchanged_on_disk)
+_PARSES: BuildOnce[Path, _Parse] = BuildOnce(
+    is_current=_unchanged_on_disk, cost=_source_bytes, max_cost=_PARSE_CACHE_SOURCE_BYTES
+)
 
 
 @dataclass(frozen=True)
@@ -274,10 +300,26 @@ def _index_unchanged_on_disk(index: _NodeIndex) -> bool:
     return _unchanged_on_disk(index.parse)
 
 
-#: every file's nodes by type, beside :data:`_PARSES` and released with it. a gate that keeps one
-#: node type reads it here instead of walking the whole tree, so the walk is paid once per file
-#: however many gates ask.
-_NODE_INDEXES: BuildOnce[Path, _NodeIndex] = BuildOnce(is_current=_index_unchanged_on_disk)
+def _held_beside_its_parse(index: _NodeIndex) -> int:
+    """what keeping *index* costs: nothing while :data:`_PARSES` keeps its tree, else too much.
+
+    an index holds its tree's nodes, so keeping the index of a tree the parse cache let go would
+    hold that tree past the cache's bound.
+
+    :param index: an index
+    :ptype index: _NodeIndex
+    :return: 0 when its parse is the one kept for its file, else 1
+    :rtype: int
+    """
+    return 0 if _PARSES.peek(index.parse.path) is index.parse else 1
+
+
+#: every kept file's nodes by type, beside :data:`_PARSES`, kept only while its tree is, and
+#: released with it. a gate that keeps one node type reads it here instead of walking the whole
+#: tree, so the walk is paid once per kept file however many gates ask.
+_NODE_INDEXES: BuildOnce[Path, _NodeIndex] = BuildOnce(
+    is_current=_index_unchanged_on_disk, cost=_held_beside_its_parse, max_cost=0
+)
 
 
 def nodes_by_type[T: ast.AST](path: Path, node_type: type[T]) -> tuple[T, ...]:
@@ -306,8 +348,9 @@ def nodes_by_type[T: ast.AST](path: Path, node_type: type[T]) -> tuple[T, ...]:
 def parse_python_path(path: Path) -> ast.Module:
     """parse a python file as utf-8: ``ast.parse(path.read_text(encoding="utf-8"))``, once.
 
-    the result is cached by path, and reused while the file's modification
-    time, size and inode are unchanged, so a file rewritten in place is
+    the result is cached by path, up to :data:`_PARSE_CACHE_SOURCE_BYTES` of
+    source (a file past that is parsed on every call), and reused while the
+    file's modification time, size and inode are unchanged, so a file rewritten in place is
     parsed again -- unless the rewrite keeps the same size inside one tick of
     the filesystem's timestamp clock, which on Linux can be milliseconds wide.
     a scan over files that are not being edited under it never meets that; a
@@ -360,8 +403,126 @@ def parse_python_file(path: Path) -> ast.Module | None:
         return None
 
 
+#: what else :func:`clear_parse_cache` releases: caches built from parses, each registered by the
+#: module that keeps it through :func:`clear_with_parse_cache`.
+_ALSO_CLEARED: list[Callable[[], object]] = []
+
+
+#: the nodes whose walk a :func:`remembered_walks` scope keeps: a module and the classes and functions in it. only a
+#: parsed source tree holds them (the copies a walker makes to substitute into are expressions, which it rewrites in
+#: place, so a kept walk of one could go stale), and they are what the walkers walk again and again: the no-whole-reads
+#: walk walked each module whole about fifteen times and each class or function once per call judged in it
+_REMEMBERED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+@dataclass(frozen=True)
+class _Walks:
+    """the walks one :func:`remembered_walks` scope keeps, by the walked node's id.
+
+    :ivar nodes: id of the node -> the node (held, so no other node takes its id while the scope lasts) and its walk
+    :ivar results: (what was computed, id of the node) -> the node (held) and what :func:`kept_for` computed of it
+    """
+
+    nodes: dict[int, tuple[ast.AST, tuple[ast.AST, ...]]]
+    results: dict[tuple[Callable[[Any], object], int], tuple[object, object]]
+
+
+#: the scope :func:`walk_tree` keeps its walks in; None outside one. a context variable, never a module-level cache:
+#: each thread and task has its own scope, and the walks go when the scope ends
+_WALKS: ContextVar[_Walks | None] = ContextVar("threetears_enforcement_walks", default=None)
+
+
+@contextmanager
+def remembered_walks() -> Iterator[None]:
+    """keep, until the block ends, each :func:`walk_tree` of a module, class or function, so the next walk of the
+    same node reads the nodes kept instead of walking the tree again. a scope inside another is the outer one.
+
+    the trees walked must not change while the scope lasts (the parse cache's trees never do: read them, never
+    mutate them). why (profiled 2026-11-15; the guard is tests/no_whole_reads/test_walk_cost.py): one ``ast.walk``
+    of every module of 3tears costs 1.2 s and a kept walk 0.08 s, and the no-whole-reads walk walked the same
+    modules about fifteen times and each class or function once per call judged in it. What a scope costs: at the
+    end of 3tears' no-whole-reads walk it holds about 100 MB (own-node tuples 35, module walks 20, local names 19,
+    class and function walks 24), the walk's peak RSS about 5% above the old walk's.
+
+    :return: a context manager
+    :rtype: Iterator[None]
+    """
+    if _WALKS.get() is not None:
+        yield
+        return
+    token = _WALKS.set(_Walks(nodes={}, results={}))
+    try:
+        yield
+    finally:
+        _WALKS.reset(token)
+
+
+def walk_tree(node: ast.AST) -> Iterable[ast.AST]:
+    """every node under ``node``, itself first, in :func:`ast.walk` order: the same nodes as ``ast.walk(node)``, kept
+    inside a :func:`remembered_walks` scope when ``node`` is a module, class or function.
+
+    :param node: the node
+    :ptype node: ast.AST
+    :return: the nodes
+    :rtype: Iterable[ast.AST]
+    """
+    walks = _WALKS.get()
+    if walks is None or not isinstance(node, _REMEMBERED):
+        return ast.walk(node)
+    kept = walks.nodes.get(id(node))
+    if kept is not None and kept[0] is node:
+        return kept[1]
+    nodes = tuple(ast.walk(node))
+    walks.nodes[id(node)] = (node, nodes)
+    return nodes
+
+
+def kept_for[N: ast.AST | list[ast.stmt], R](node: N, compute: Callable[[N], R]) -> R:
+    """``compute(node)``, computed once per module, class, function or statement list (a body) inside a
+    :func:`remembered_walks` scope and handed to every later caller as the same object: read it, never change it.
+    outside a scope, or for any other node, computed each time. a body is a parsed tree's own list or one made of its
+    statements, never one a walker rewrites.
+
+    for what several passes of a walk derive from the same tree alone (the no-whole-reads walk's local names of a module
+    were computed by three passes, one of them once per module per forwarder round).
+
+    :param node: the node, or a body
+    :ptype node: N
+    :param compute: a function of the node alone
+    :ptype compute: Callable[[N], R]
+    :return: what it computes
+    :rtype: R
+    """
+    walks = _WALKS.get()
+    if walks is None or not isinstance(node, (*_REMEMBERED, list)):
+        return compute(node)
+    key = (compute, id(node))
+    kept = walks.results.get(key)
+    if kept is not None and kept[0] is node:
+        return cast(R, kept[1])
+    result = compute(node)
+    walks.results[key] = (node, result)
+    return result
+
+
+def clear_with_parse_cache(clear: Callable[[], object]) -> None:
+    """have :func:`clear_parse_cache` also call *clear*, for a cache built from parsed source.
+
+    a caller that clears the parse cache expects the next scan to read the source afresh; a cache
+    of what was read from the trees, kept beside them, has to go with them. the module that keeps
+    one registers its clear here once, at import.
+
+    :param clear: releases that cache
+    :ptype clear: Callable[[], object]
+    :return: nothing
+    :rtype: None
+    """
+    _ALSO_CLEARED.append(clear)
+
+
 def clear_parse_cache() -> None:
-    """release every tree :func:`parse_python_path` has cached, and every :func:`nodes_by_type` index.
+    """release every tree :func:`parse_python_path` has cached, every :func:`nodes_by_type` index,
+    and every cache registered through :func:`clear_with_parse_cache`.
 
     a whole repository's trees run to hundreds of megabytes; a process that
     has finished scanning, and goes on to other work, calls this to give them
@@ -372,6 +533,8 @@ def clear_parse_cache() -> None:
     """
     _PARSES.clear()
     _NODE_INDEXES.clear()
+    for clear in tuple(_ALSO_CLEARED):
+        clear()
 
 
 def relative_posix_path(path: Path, root: Path) -> str:

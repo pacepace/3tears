@@ -106,60 +106,25 @@ A three-tier data object framework. A uv-workspace monorepo of independently ver
 
 `README.md` has the full package list.
 
-## Structure
+## Structure, dev environment and scripts
 
-```
-packages/
-  core/               # PyPI: 3tears
-  models/             # PyPI: 3tears-models
-  nats/               # PyPI: 3tears-nats
-  ...                 # top-level packages live directly under packages/
-  agent/
-    memory/           # PyPI: 3tears-agent-memory
-    tools/            # PyPI: 3tears-agent-tools
-    ...               # the agent-* family lives under packages/agent/
-```
+`packages/<name>/` holds each top-level package and `packages/agent/<name>/` the agent family, each with its own
+`pyproject.toml`, `src/` and `tests/`. uv workspaces, Python 3.14+: `uv sync` installs every package in dev mode.
+The layout, every script and how each runs: [docs/dev-workflow.md](docs/dev-workflow.md).
 
-Each package has its own `pyproject.toml`, `src/`, and `tests/`.
+**Always use the scripts** (`./scripts/test.sh`, `test-integration.sh`, `lint.sh`, `typecheck.sh`, `check-all.sh`).
+Never run pytest, ruff or mypy directly. Before a PR: `./scripts/check-all.sh` and `./scripts/test-integration.sh -rs`.
+
+**When the pool can't take a run** (`test.sh` exits 2, "testament gave no verdict"), stop and tell the person. Never
+rerun a unit-suite package or the whole unit suite with `TESTAMENT=off`, never run `ci-unit-tests.sh` or raw `pytest`
+to get past it, and never edit `.testament.toml`. Named test files under `TESTAMENT=off` are fine. The rest:
+[docs/dev-workflow.md](docs/dev-workflow.md) and [docs/testing.md](docs/testing.md).
 
 ## Namespace packages
 
 The `threetears/` and `threetears/agent/` directories never have `__init__.py` files. Only leaf packages get one: `threetears/core/`, `threetears/agent/memory/`, and every other leaf.
 
 Implicit namespace packages need this to work when packages are installed independently.
-
-## Dev environment
-
-uv workspaces, Python 3.14+.
-
-```bash
-uv sync                    # install all packages in dev mode
-```
-
-## Scripts
-
-**Always use the scripts.** Never run pytest, ruff, or mypy directly.
-
-| Script | Purpose |
-|---|---|
-| `./scripts/test.sh` | Run tests. All packages, or one: `./scripts/test.sh core` |
-| `./scripts/test-sidecar.sh` | Run the nodriver sidecar's own tests |
-| `./scripts/test-integration.sh` | Run the integration tests |
-| `./scripts/test-live-claude-cli.sh` | Run the live Claude CLI batch -- structured output and the session pool -- and record the result (needs `CLAUDE_CODE_OAUTH_TOKEN`; before tagging a `packages/models` release) |
-| `./scripts/lint.sh` | ruff check plus format check. `--fix` to auto-fix |
-| `./scripts/typecheck.sh` | mypy on all packages, or one: `./scripts/typecheck.sh evals` |
-| `./scripts/check-all.sh` | lint plus typecheck plus tests |
-
-Extra args pass through: `./scripts/test.sh core -v -x`
-
-Where `testament` is installed, `test.sh` hands the run to testament's runners (outside CI); `TESTAMENT=off` forces the local run. There, a package run skips its integration tests, which `test-integration.sh` covers, and `-x`, `--maxfail`, `-n` or `--lf` make testament run it locally instead. `test.sh` itself stays local for a run gated by an environment variable (`RECORD`, `THREETEARS_LIVE_*`, `THREETEARS_EVALS_PAID*`) or one that passes `-m`, since on the pool those would skip or lose their marker.
-
-`test-sidecar.sh` and `test-integration.sh` sit outside `test.sh` on purpose (an AGPL dependency, and Docker). Neither is optional:
-
-- **Run the integration suite before any PR, as `./scripts/test-integration.sh -rs`, and account for every skip.** CI runs a partial integration set: its `integration` job covers core, nats, epoch, scheduled-jobs and agent/acl against Postgres and NATS. Everything else (the sidecar, S3/minio, SearXNG, Redshift and the remaining packages) never runs in CI, so nothing but you runs it, and a skip reads exactly like a pass. When reporting, give the pass count AND each remaining skip with its reason.
-- **Build the sidecar image first, for the Docker host's own architecture**, or its tests skip (or fail under emulation).
-
-The command, the incident behind each rule, and the list of legitimate dev-box skips: [docs/testing.md](docs/testing.md).
 
 ## Conventions
 

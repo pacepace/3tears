@@ -11,12 +11,13 @@ verifies the contract end-to-end against a real postgres:
 - AGENT_INTERNAL borrowed-pool: driver does NOT close the borrowed pool
 - microbenchmark guard rail (DS-10-13; gated, manual run only)
 
-requires docker; gated by ``pytest.mark.integration``.
+needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by ``pytest.mark.integration``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import tracemalloc
 import contextlib
 from collections.abc import AsyncIterator
@@ -208,6 +209,31 @@ class TestHappyPath:
             await driver.close()
 
     @pytest.mark.asyncio
+    async def test_a_create_table_as_answers_the_rows_it_wrote(
+        self,
+        seeded_schema: tuple[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Flips if a CREATE TABLE AS, an INSERT or a DDL statement is answered other than the rows Postgres' own
+        command tag reports, against the real container (in a transaction too)."""
+        db_url, schema = seeded_schema
+        config = _make_config_for_container(db_url, monkeypatch)
+        driver = AsyncpgDriver(config)
+        try:
+            built = await driver.execute(f'CREATE TABLE "{schema}"."copied" AS SELECT * FROM "{schema}"."widgets"')
+            held = await driver.fetch(f'SELECT count(*) AS n FROM "{schema}"."copied"')
+            assert built is not None
+            assert built == held[0]["n"] and built > 0
+            assert await driver.execute(f'CREATE TABLE "{schema}"."plain" (a int)') is None
+            transaction = await driver.begin()
+            try:
+                assert await transaction.execute(f'INSERT INTO "{schema}"."plain" SELECT generate_series(1, 3)') == 3
+            finally:
+                await transaction.rollback()
+        finally:
+            await driver.close()
+
+    @pytest.mark.asyncio
     async def test_list_tables_discovers_seed(
         self,
         seeded_schema: tuple[str, str],
@@ -278,11 +304,17 @@ async def least_privilege_reader(
     try:
         await conn.execute(f'CREATE TABLE "{schema}"."secrets" (id integer, token text)')
         await conn.execute(f'CREATE TABLE "{schema}"."Gadgets" (id integer)')
+        # a killed run's leftover grant in this schema would block the role's drop
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}_nousage" CASCADE')
         await conn.execute(f"DROP ROLE IF EXISTS {_READER_ROLE}")
         await conn.execute(f"CREATE ROLE {_READER_ROLE} LOGIN PASSWORD '{_READER_PASSWORD}'")
         await conn.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO {_READER_ROLE}')
         await conn.execute(f'GRANT SELECT ON "{schema}"."widgets", "{schema}"."Gadgets" TO {_READER_ROLE}')
         await conn.execute(f'GRANT INSERT ON "{schema}"."secrets" TO {_READER_ROLE}')
+        # a table granted for SELECT in a schema the role has no USAGE on: every read of it raises 42501
+        await conn.execute(f'CREATE SCHEMA "{schema}_nousage"')
+        await conn.execute(f'CREATE TABLE "{schema}_nousage"."granted" (id integer)')
+        await conn.execute(f'GRANT SELECT ON "{schema}_nousage"."granted" TO {_READER_ROLE}')
         reader_url = (
             f"postgresql://{_READER_ROLE}:{_READER_PASSWORD}@{parsed['host']}:{parsed['port']}/{parsed['database']}"
         )
@@ -290,6 +322,7 @@ async def least_privilege_reader(
     finally:
         # the role owns no objects but holds grants on the schema; drop those first
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}_nousage" CASCADE')
         await conn.execute(f"DROP ROLE IF EXISTS {_READER_ROLE}")
         await conn.close()
 
@@ -317,6 +350,36 @@ class TestIntrospectionCatalogsOnlySelectableTables:
         assert hashed == {"widgets", "Gadgets"}
 
     @pytest.mark.asyncio
+    async def test_a_table_in_a_schema_without_usage_is_not_selectable(
+        self,
+        least_privilege_reader: tuple[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """a SELECT grant on a table whose schema the user cannot use reads nothing: the catalog leaves it out.
+
+        Flips if: the selectable test asks the table's grant alone, which answers true for
+        ``granted`` while any SELECT of it raises 42501.
+        """
+        reader_url, schema = least_privilege_reader
+        config = _make_config_for_container(reader_url, monkeypatch)
+        driver = AsyncpgDriver(config)
+        both = [schema, f"{schema}_nousage"]
+        try:
+            tables = {(row["table_schema"], row["table_name"]) for row in await driver.list_tables(both)}
+            columns = {(row["table_schema"], row["table_name"]) for row in await driver.list_columns(both)}
+            hashed = set(await driver.table_hashes(both))
+        finally:
+            await driver.close()
+        expected = {(schema, "widgets"), (schema, "Gadgets")}
+        assert tables == expected
+        assert columns == expected
+        assert hashed == expected
+
+    # PostgreSQL only: the race is staged by a REPEATABLE READ snapshot of PostgreSQL's catalog, which keeps showing a
+    # table another session dropped. YugabyteDB's catalog reads follow its catalog version, not the snapshot, so the
+    # dropped table is gone at once and the race cannot be staged there (the test's own guard says "proves nothing").
+    @pytest.mark.asyncio
+    @pytest.mark.postgres_only
     @pytest.mark.parametrize("read", ["list_tables", "list_columns", "table_hashes"])
     async def test_a_table_dropped_while_the_catalog_is_read_is_skipped_not_fatal(
         self, seeded_schema: tuple[str, str], read: str, monkeypatch: pytest.MonkeyPatch
@@ -529,6 +592,42 @@ class TestStreaming:
             assert bounded_peak < fetch_peak * 0.1, (
                 f"bounded read peak {bounded_peak} against a full read's {fetch_peak}"
             )
+        finally:
+            await driver.close()
+
+    @pytest.mark.asyncio
+    async def test_fetch_within_reads_pages_up_to_the_cut_and_returns_the_connection(
+        self,
+        seeded_schema: tuple[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """a byte-capped read over 10k rows keeps the rows whose JSON fits, in order, and the pool is whole after."""
+        db_url, schema = seeded_schema
+        config = _make_config_for_container(db_url, monkeypatch)
+        driver = AsyncpgDriver(config)
+
+        def encode(rows: list[dict[str, Any]]) -> bytes:
+            return json.dumps(rows, separators=(",", ":")).encode()
+
+        try:
+            await driver.execute(f'CREATE TABLE "{schema}"."within" (id integer, payload text)')
+            values = ", ".join(f"({i}, '{'x' * 200}')" for i in range(10000))
+            await driver.execute(f'INSERT INTO "{schema}"."within" (id, payload) VALUES {values}')
+            statement = f'SELECT id, payload FROM "{schema}"."within" WHERE id >= $1 ORDER BY id'
+            every = [{"id": i, "payload": "x" * 200} for i in range(10000)]
+            cap = len(encode(every[:300])) + 5
+            within = await driver.fetch_within(
+                statement, 0, max_bytes=cap, encode=encode, page_rows=100, timeout_seconds=30
+            )
+            assert within.truncated is True
+            # exactly the prefix whose array fits, in order
+            assert within.rows == every[:300]
+            assert json.loads(within.json_array()) == within.rows
+            # the cursor's transaction closed and the connection went back: the next read runs on the pool
+            whole = await driver.fetch_within(
+                f'SELECT id FROM "{schema}"."within" WHERE id < 5 ORDER BY id', max_bytes=10_000, encode=encode
+            )
+            assert (whole.rows, whole.truncated) == ([{"id": index} for index in range(5)], False)
         finally:
             await driver.close()
 

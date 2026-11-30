@@ -22,26 +22,68 @@ none changes nothing.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import os
 from datetime import UTC, datetime, timedelta
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn
 from uuid import UUID, uuid7
 
 import asyncpg
 
-from threetears.core.backends.arrow_reply import reply_rows
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, stepped
+from threetears.core.backends.arrow_copy import (
+    CONFLICT_COLUMNS_FIELD,
+    COPY_ARROW_FIELD,
+    APPEND_FIELD,
+    DELETE_FIELD,
+    JSON_COLUMNS_FIELD,
+    ON_CONFLICT_FIELD,
+    ROWS_DIGEST_FIELD,
+    UPDATE_COLUMNS_FIELD,
+    WRITE_ARROW_FIELD,
+    ArrowCopyRows,
+    arrow_copy_available,
+    copy_rows_arrow,
+    first_request_rows,
+    framed_copy_request,
+    write_request_rows,
+)
+from threetears.core.backends.arrow_reply import arrow_schema_text, read_reply, reply_rows
 from threetears.core.backends.broker_generation import (
+    CHANGED_ROWS_FIELD,
+    CLEANUP_DELETE_FIELD,
+    COMMIT_S_MIN_FIELD,
+    COMMIT_SCOPES_FIELD,
+    DELTA_FILES_FIELD,
     GENERATION_UNAVAILABLE_ERROR_CODE,
     GENERATIONS_FAILED_REPLY_FIELD,
     GENERATIONS_REPLY_FIELD,
+    LOAD_LANE_FIELD,
+    LOAD_WRITE_VERSION_FIELD,
+    HUB_CAPABILITIES_FIELD,
     forget_reply_generations,
+    named_changed_rows,
+    named_commit_s_min,
+    named_commit_scopes,
+    named_delta_files,
+    note_load_answer,
+    note_sent_request,
+    refuse_cleanup_non_delete,
+    stamp_fields,
     record_reply_generations,
 )
+from threetears.core.backends.read_bounds import read_setting_fields
+from threetears.core.backends import request_timing
+from threetears.core.backends.request_timing import built_here, note_round_trip, timed_build
+from threetears.core.ddl.row_epoch import lane_record
 from threetears.core.backends.protocol import (
     L3AnswerCutError,
     L3_RAIL_ROW_CAP,
+    L3Page,
     LOAD_FILES_MAX_WAIT_SECONDS,
     FileLoad,
     LoadFile,
@@ -51,6 +93,12 @@ from threetears.core.backends.protocol import (
 )
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.backends.statement_operation import is_resendable, statement_operation
+from threetears.core.collections.noted_keys import (
+    NotedKeysCursor,
+    NotedKeysPage,
+    noted_keys_cursor,
+    noted_keys_cursor_wire,
+)
 from threetears.core.exceptions import (
     DataLayerUnavailableError,
     DataVersionNotReadyError,
@@ -66,7 +114,7 @@ from threetears.core.security.door_request import (
     l3_request_op,
 )
 
-# Subject comes from its own module, and NatsClient only under TYPE_CHECKING.
+# Subject comes from its own module, and the client protocol only under TYPE_CHECKING.
 # `threetears.core.collections` MUST import with nats-py absent -- that is the
 # whole point of the `[client]` extra, and `test_l1_surface_imports_without_the_client`
 # holds it. A plain `from threetears.nats import NatsClient` triggers the package's
@@ -75,14 +123,15 @@ from threetears.core.security.door_request import (
 # object because this module has `from __future__ import annotations`.
 from threetears.nats.errors import NoRespondersError, RequestError, RequestTimeoutError
 from threetears.nats.subjects import Subject, Subjects
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 
 if TYPE_CHECKING:
-    from threetears.nats import NatsClient
+    from threetears.nats import BoundedRequester
 
 __all__ = [
     "CONSTRAINT_VIOLATION_ERROR_CODE",
     "DATA_VERSION_NOT_READY_ERROR_CODE",
+    "CHANGED_ROWS_FIELD",
     "DATA_VERSION_SUPERSEDED_ERROR_CODE",
     "GENERATIONS_FAILED_REPLY_FIELD",
     "GENERATIONS_REPLY_FIELD",
@@ -92,6 +141,91 @@ __all__ = [
 ]
 
 _logger = get_logger(__name__)
+
+#: the thread a copy's rows are laid out on (Arrow or JSON), started here, at import: a thread's start waits for the
+#: thread to run (``Thread.start``), 1-2 ms on a loaded host, which on the caller's event loop held a process's first
+#: copy that much longer than every later one. One thread: a build holds the interpreter lock but for its turns, so two
+#: at once would only share it
+#: the roll-backs of transactions begun for a caller that was cancelled while it waited for the begin's answer
+#: (:meth:`_ProxyTransaction.__aenter__`): each a task of its own, held here until it is done
+_BEGUN_FOR_NO_ONE: frozenset[asyncio.Task[None]] = frozenset()
+
+
+def _hold_begun(task: asyncio.Task[None]) -> None:
+    """hold a roll-back task in :data:`_BEGUN_FOR_NO_ONE` until it is done, the set replaced whole each time.
+
+    :param task: the roll-back
+    :ptype task: asyncio.Task[None]
+    :return: nothing
+    :rtype: None
+    """
+    global _BEGUN_FOR_NO_ONE
+    _BEGUN_FOR_NO_ONE = _BEGUN_FOR_NO_ONE | {task}
+    task.add_done_callback(_forget_begun)
+
+
+def _forget_begun(task: asyncio.Task[None]) -> None:
+    """drop a finished roll-back from :data:`_BEGUN_FOR_NO_ONE`, replaced whole.
+
+    :param task: the finished roll-back
+    :ptype task: asyncio.Task[None]
+    :return: nothing
+    :rtype: None
+    """
+    global _BEGUN_FOR_NO_ONE
+    _BEGUN_FOR_NO_ONE = _BEGUN_FOR_NO_ONE - {task}
+
+
+_COPY_BUILDS: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="l3-copy-build")
+_COPY_BUILDS.submit(int).result()
+
+
+async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
+    """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it), timed as
+    an encode: its wait for the thread and its run (:mod:`~threetears.core.backends.request_timing`).
+
+    :param build: the build
+    :ptype build: Callable[..., Any]
+    :param args: its arguments
+    :ptype args: Any
+    :return: what it returns
+    :rtype: Any
+    """
+    context = contextvars.copy_context()
+    loop = asyncio.get_running_loop()
+    return await timed_build(
+        lambda timed: loop.run_in_executor(_COPY_BUILDS, functools.partial(context.run, timed)), build, *args
+    )
+
+
+#: the most bytes one ``l3.tx.copy`` request carries, whatever cap the hub announces: well under the
+#: platform's 16 MiB NATS ``max_payload``, so a request never meets the broker's refusal
+_COPY_REQUEST_CEILING_BYTES = 12 * 1024 * 1024
+
+
+def _copy_request_budget(cap: int | None, max_payload: int | None) -> int | None:
+    """the bytes one ``l3.tx.copy`` request is sized to: the cap a hub announced, under
+    :data:`_COPY_REQUEST_CEILING_BYTES` and three quarters of the server's ``max_payload``; None when no cap is announced.
+
+    :param cap: the announced request cap, or the reply cap when the hub announces none apart; None when neither
+    :ptype cap: int | None
+    :param max_payload: the NATS server's ``max_payload``, or None when unknown
+    :ptype max_payload: int | None
+    :return: the budget, or None
+    :rtype: int | None
+    """
+    if cap is None:
+        return None
+    budget = min(cap, _COPY_REQUEST_CEILING_BYTES)
+    if max_payload is not None:
+        budget = min(budget, max_payload * 3 // 4)
+    return budget
+
+
+#: what an Arrow copy request's envelope may take beside its rows (its token, proof and column names), with room
+#: to spare: the rows go as Arrow only when they and this fit the request's budget
+_COPY_ENVELOPE_ALLOWANCE_BYTES = 64 * 1024
+
 
 #: the broker's ``error_code`` for a statement the database refused with an SQLSTATE in class
 #: 23 (integrity constraint violation). a reply carrying it also carries the server's fields
@@ -226,8 +360,8 @@ def _raise_for_failed_reply(
     raise DataLayerUnavailableError(message)
 
 
-#: a statement binding more parameters than this (a multi-row write's page) has its request built and encoded
-#: on a thread: each parameter is converted in Python and the request passes through JSON several times, tens of
+#: a statement binding more values than this (a multi-row write's page) has its request built and encoded
+#: on a thread: each value is converted in Python and the request passes through JSON several times, tens of
 #: milliseconds for a page that on the event loop held every call the process answers
 _OFFLOAD_PARAMS = 256
 
@@ -235,12 +369,22 @@ _OFFLOAD_PARAMS = 256
 def _offloaded(params: Sequence[Any]) -> bool:
     """whether a statement's request is built and encoded on a thread rather than the event loop.
 
+    Counted by the values bound, an array parameter's each one of them: a key-led delete binds one array a key
+    column (``= ANY($1)``), seven arrays of 1,000 keys for a table of seven key columns, and counted as seven
+    parameters its 7,000 values were converted and encoded on the loop, ~5 ms a statement there (the 33,786-key
+    delete's loop-timing test held the loop 5.3-7.9 ms against its 5 ms bound, 2026-11-21).
+
     :param params: the statement's parameters
     :ptype params: Sequence[Any]
-    :return: whether it binds more than :data:`_OFFLOAD_PARAMS`
+    :return: whether it binds more than :data:`_OFFLOAD_PARAMS` values
     :rtype: bool
     """
-    return len(params) > _OFFLOAD_PARAMS
+    bound = 0
+    for value in params:
+        bound += len(value) if isinstance(value, (list, tuple)) else 1
+        if bound > _OFFLOAD_PARAMS:
+            return True
+    return False
 
 
 def _may_send_again(error: RequestError, *, idempotent: bool) -> bool:
@@ -258,6 +402,95 @@ def _may_send_again(error: RequestError, *, idempotent: bool) -> bool:
     :rtype: bool
     """
     return isinstance(error, NoRespondersError) or (idempotent and isinstance(error, RequestTimeoutError))
+
+
+#: the bus payload a noted-keys page is held under when the client does not know the announced one: NATS's default
+_NOTED_KEYS_ASSUMED_PAYLOAD: Final = 1024 * 1024
+
+#: how long past the statement's own bound a noted-keys page waits for its reply, in seconds
+_NOTED_KEYS_GRACE_SECONDS: Final = 1.0
+
+#: how long past a transaction's own deadline (``conn.transaction(timeout_ms=...)``) the pod waits for each of its
+#: ``l3.tx.*`` replies: the two seconds every request waits past the backend's ``timeout_ms``
+#: (:meth:`NatsProxyL3Backend.nats_request_bytes`), so the hub's answer -- a refusal of a request that queued past the
+#: deadline included -- arrives while the pod still waits for it
+_TX_REPLY_GRACE_SECONDS: Final = 2.0
+
+#: the ``l3.tx.*`` doors whose every request writes (a copy, a key-prefix delete), and those carrying one statement,
+#: which writes unless it is a select: the requests a ``CallerTransaction`` is told of before they are sent
+#: (``note_sent_request``), so cleanup's delete never shares a commit with another write
+_TX_WRITE_DOORS: Final = frozenset({"copy", "delete_prefixes"})
+_TX_STATEMENT_DOORS: Final = frozenset({"execute", "fetchrow", "fetch"})
+
+
+def _statement_verbs(query: str) -> tuple[str, ...]:
+    """the row-changing verb of one statement, as its main clause's label names it (``statement_operation``); none
+    for a read.
+
+    :param query: the statement
+    :ptype query: str
+    :return: its verb, or nothing
+    :rtype: tuple[str, ...]
+    """
+    operation = statement_operation(query)
+    return () if operation == "select" else (operation,)
+
+
+def _tx_request_verbs(door: str, payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """the row-changing verbs one ``l3.tx.*`` request carries: a statement's own; a copy's ``insert``, or ``delete``
+    for an Arrow write of keys to delete (:data:`~threetears.core.backends.arrow_copy.DELETE_FIELD`), ``upsert`` for
+    one with a conflict target; a key-prefix delete's ``delete``, and ``insert`` too for a versioned table's run
+    markers (its ``epoch``).
+
+    :param door: the door, the subject's last part
+    :ptype door: str
+    :param payload: the request
+    :ptype payload: Mapping[str, Any]
+    :return: the verbs, none for a read
+    :rtype: tuple[str, ...]
+    """
+    if door == "copy":
+        if payload.get(DELETE_FIELD) is True:
+            return ("delete",)
+        return ("upsert",) if payload.get(ON_CONFLICT_FIELD) else ("insert",)
+    if door == "delete_prefixes":
+        return ("delete", "insert") if payload.get("epoch") is not None else ("delete",)
+    return _statement_verbs(str(payload.get("query", "")))
+
+
+def _noted_keys_answer(response: Mapping[str, Any], table: str) -> NotedKeysPage | str:
+    """an ``l3.noted_keys`` reply as a page, or as why the notes cannot say.
+
+    :param response: the parsed reply
+    :ptype response: Mapping[str, Any]
+    :param table: the table asked of, for the log
+    :ptype table: str
+    :return: the page; ``"notes_unavailable"`` or ``"not_covered"`` as the broker answered; ``"not_covered"`` for a
+        refusal or an unreadable reply, logged at WARNING
+    :rtype: NotedKeysPage | str
+    """
+    answer = response.get("answer")
+    if response.get("success", False) and answer in ("not_covered", "notes_unavailable"):
+        return str(answer)
+    if not response.get("success", False) or answer != "page":
+        _logger.warning(
+            "l3.noted_keys refused or unreadable; not covered",
+            extra={
+                "extra_data": {
+                    "table": table,
+                    "error_code": response.get("error_code"),
+                    "error_message": response.get("error_message"),
+                }
+            },
+        )
+        return "not_covered"
+    raw_next = response.get("next")
+    return NotedKeysPage(
+        keys=tuple(tuple(str(value) for value in key) for key in response.get("keys") or ()),
+        columns=tuple(None if held is None else dict(held) for held in response.get("columns") or ()),
+        whole_table=bool(response.get("whole_table", False)),
+        next=None if raw_next is None else noted_keys_cursor(raw_next),
+    )
 
 
 def _cut_off_by_a_leaving_replica(reply: bytes) -> bool:
@@ -327,7 +560,97 @@ def _with_proof(encoded: bytes, body: Mapping[str, Any], sent: Mapping[str, Any]
     return encoded[:-1] + b", " + field + b"}"
 
 
-def _deserialize_row(row: dict[str, Any]) -> dict[str, Any]:
+#: a reply longer than this has its JSON decoded and its rows read (:func:`_rows_reply`) on a worker thread taking turns
+#: with the loop: a ``DELETE ... RETURNING`` of 1,000 rows of 49 columns (a megabyte) decoded in 3.5 ms and its rows
+#: read in 3.1 ms more, on the loop for each statement of a 33,786-key delete (2026-11-16); this many bytes decode in
+#: about a quarter of a millisecond. Measured 2026-11-16 (quiet host): a 64,602-byte reply of 64 rows read on the loop
+#: in 0.59 ms against a 0.72 ms round trip to a thread, 32 KB in 0.28 ms; the loop is held no longer than about one
+#: turn (0.5 ms) below this size, and a thread's round trip costs more than the read it saves
+READ_ON_THREAD_BYTES: Final = 64 * 1024
+
+
+def _rows_reply(
+    subject: str, reply: bytes, loop: asyncio.AbstractEventLoop | None = None, keep: int | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """a reply's JSON and, when it succeeded, its rows each read as :func:`deserialize_row` reads it; pure, for a
+    thread, the thread's turns taken between rows as they are decoded and as they are read.
+
+    The decode is one C call: on a thread, a megabyte's 3.5 ms held the loop as long, under load 8.5 ms (2026-11-16).
+    An ``object_hook`` brings each decoded object back to Python, the object itself unchanged, where the thread takes
+    its turn.
+
+    The reply's ``rows`` become the rows read (when any are), and the rows as decoded are freed here, on the thread
+    when there is one: a 10,000-row reply's decoded rows freed as the caller dropped the reply held the loop 5 ms
+    (2026-11-16).
+
+    :param subject: the request's subject, named in the error
+    :ptype subject: str
+    :param reply: the reply's body
+    :ptype reply: bytes
+    :param loop: the caller's event loop, handed the thread's turns (:class:`LoopTurns`); None on the loop itself
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :param keep: the most rows read, the first in the reply's order (``fetchrow``'s one); every row when None
+    :ptype keep: int | None
+    :return: the reply, its ``rows`` those read, and its rows read (none for a reply that did not succeed)
+    :rtype: tuple[dict[str, Any], list[dict[str, Any]]]
+    :raises DataLayerUnavailableError: when the reply is not JSON
+    """
+    turns = LoopTurns(loop) if loop is not None else None
+
+    def decoded(value: dict[str, Any]) -> dict[str, Any]:
+        if turns is not None:
+            turns.take()
+        return value
+
+    try:
+        response: dict[str, Any] = json.loads(reply) if turns is None else json.loads(reply, object_hook=decoded)
+    except ValueError as exc:
+        raise DataLayerUnavailableError(f"NATS request failed: subject={subject}: {exc}") from exc
+    if not response.get("success", False):
+        return response, []
+    decoded_rows: list[dict[str, Any]] = response.get("rows") or []
+    if keep == 0 or not decoded_rows:
+        return response, []
+    raw = decoded_rows if keep is None else decoded_rows[:keep]
+    if turns is None:
+        rows = [deserialize_row(row) for row in raw]
+        response["rows"] = rows
+        return response, rows
+    # a turn looked at every STEP_ITEMS values, not rows: a row of 49 values read in 3 us
+    every = max(1, STEP_ITEMS // max(1, len(raw[0])))
+    rows = [deserialize_row(row) for row in stepped(raw, turns, every)]
+    response["rows"] = rows
+    del raw
+    # their last holder: freed a slice a turn, a slice of rows of ``every``'s values
+    while decoded_rows:
+        del decoded_rows[-every:]
+        turns.take()
+    return response, rows
+
+
+async def _read_rows_reply(
+    subject: str, reply: bytes, keep: int | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """:func:`_rows_reply` of a reply, read on a worker thread taking turns with the loop when the reply is longer than
+    :data:`READ_ON_THREAD_BYTES`, on the loop when shorter: every read of rows a reply answers, a transaction's
+    (``tx.fetch``) and the backend's own (``fetch``, ``fetchrow``, ``fetch_page``), reads them here.
+
+    :param subject: the request's subject, named in the error
+    :ptype subject: str
+    :param reply: the reply's body
+    :ptype reply: bytes
+    :param keep: the most rows read; every row when None
+    :ptype keep: int | None
+    :return: the reply, and its rows read (none for a reply that did not succeed)
+    :rtype: tuple[dict[str, Any], list[dict[str, Any]]]
+    :raises DataLayerUnavailableError: when the reply is not JSON
+    """
+    if len(reply) > READ_ON_THREAD_BYTES:
+        return await asyncio.to_thread(_rows_reply, subject, reply, asyncio.get_running_loop(), keep)
+    return _rows_reply(subject, reply, None, keep)
+
+
+def deserialize_row(row: dict[str, Any]) -> dict[str, Any]:
     """deserialize row values returned from L3 broker proxy.
 
     three conversions run per row:
@@ -548,8 +871,8 @@ class NatsProxyL3Backend:
     :ivar timeout_ms: query-side timeout threaded into outgoing
         envelopes and used to compute the NATS-level response timeout
 
-    :param nats_client: connected NATS client wrapper
-    :ptype nats_client: NatsClient
+    :param nats_client: connected NATS client wrapper, or what it is of one here (``request_raw``, ``max_payload``)
+    :ptype nats_client: BoundedRequester
     :param namespace_prefix: NATS subject namespace prefix
     :ptype namespace_prefix: str
     :param agent_id: agent UUID string, or ``None`` for a principal that is not
@@ -581,7 +904,7 @@ class NatsProxyL3Backend:
 
     def __init__(
         self,
-        nats_client: NatsClient,
+        nats_client: BoundedRequester,
         namespace_prefix: str,
         agent_id: str | None = None,
         default_namespace: str | None = None,
@@ -621,8 +944,9 @@ class NatsProxyL3Backend:
             rest of the platform already handles, instead of raw nats-py
             exceptions. Passing a bare nats-py client now fails at the call site
             with ``AttributeError: request_raw``, which is the intended break --
-            there is no dual path.
-        :ptype nats_client: NatsClient
+            there is no dual path. Typed by :class:`~threetears.nats.BoundedRequester`, the two things this
+            backend uses of the client (``request_raw`` and ``max_payload``), which a ``NatsClient`` is.
+        :ptype nats_client: BoundedRequester
         :param namespace_prefix: NATS subject namespace prefix
         :ptype namespace_prefix: str
         :param agent_id: agent UUID string, or ``None`` when this principal is
@@ -696,6 +1020,11 @@ class NatsProxyL3Backend:
         else:
             raw = os.environ.get("THREETEARS_NATS_PROXY_TIMEOUT_MS")
             self.timeout_ms = int(raw) if raw is not None else 5000
+        #: the reply cap the hub last announced (``max_reply_bytes``), and the request cap when it announces one
+        #: apart (``max_request_bytes``): they size a copy's requests (:meth:`_ProxyConnection.copy_budget_bytes`);
+        #: None until a reply names one
+        self.announced_reply_cap: int | None = None
+        self.announced_request_cap: int | None = None
 
     async def fetch(
         self,
@@ -722,11 +1051,24 @@ class NatsProxyL3Backend:
         :rtype: list[dict[str, Any]]
         :raises DataLayerUnavailableError: if broker returns error
         """
-        response = await self._send_query(query, list(params), "select", namespace, customer_scope=customer_scope)
+        response, rows = await self._query_reply(
+            query, list(params), "select", namespace, customer_scope=customer_scope, keep=None
+        )
         _uncut(response, query, "L3 query")
-        rows: list[dict[str, Any]] = response.get("rows", [])
-        result = [_deserialize_row(row) for row in rows]
-        return result
+        return rows
+
+    async def hub_capabilities(self) -> frozenset[str]:
+        """what the hub's broker says it can do: the capability names its ``l3.query`` reply carries
+        (:data:`~threetears.core.backends.broker_generation.HUB_CAPABILITIES_FIELD`), asked with a read that touches
+        no table. A broker built before the field answers none.
+
+        :return: the capability names
+        :rtype: frozenset[str]
+        :raises DataLayerUnavailableError: if the broker returns an error
+        """
+        response = await self._send_query("SELECT 1 AS one", [], "select", None)
+        named = response.get(HUB_CAPABILITIES_FIELD) or ()
+        return frozenset(str(name) for name in named)
 
     async def fetch_arrow(
         self,
@@ -740,7 +1082,8 @@ class NatsProxyL3Backend:
 
         The reply's bytes are parsed by Arrow's JSON reader on a thread, which lets go of the interpreter lock
         while it parses (:func:`~threetears.core.backends.arrow_reply.reply_rows`), so neither the event loop nor
-        any other thread waits on a reply's rows. ``types`` names each column the statement selects and its Arrow
+        any other thread waits on a reply's rows. It asks the hub for the rows as Arrow (:meth:`_arrow_reply`): a hub
+        that answers so sends an IPC stream, read in place with no parse; an older one answers JSON. ``types`` names each column the statement selects and its Arrow
         type, in order, as the reply's JSON carries it
         (:func:`~threetears.core.collections.complete_copy.rail_arrow_types`); ``table.to_pylist()`` equals what
         :meth:`fetch` answers for the same reply. A read only: the rail's cap and paging are the caller's, as
@@ -762,18 +1105,9 @@ class NatsProxyL3Backend:
         """
         if statement_operation(query) != "select":
             raise ValueError("fetch_arrow reads: its statement is a SELECT")
-        payload = self._query_payload(query, list(params), "select", namespace)
-        reply = await self.nats_request_bytes(
-            Subjects.l3_query(namespace=self.ns).path, payload, idempotent=is_resendable(query)
-        )
-        parsed = await asyncio.to_thread(reply_rows, reply, types)
+        reply, parsed = await self._arrow_reply(query, params, types, namespace)
         if not parsed.success:
-            # a refusal is a short reply: decoded as every other is, and raised as fetch raises it
-            try:
-                response: dict[str, Any] = json.loads(reply)
-            except ValueError as exc:
-                raise DataLayerUnavailableError(f"L3 query: an unreadable reply: {exc}") from exc
-            self.raise_for_failed_reply(response, "L3 query")
+            self._raise_for_failed_arrow(reply, parsed)
         if parsed.truncated:
             raise L3AnswerCutError(
                 f"L3 query: the L3 rail cut the answer at {parsed.rows.num_rows} rows (its cap is {L3_RAIL_ROW_CAP}); "
@@ -781,6 +1115,149 @@ class NatsProxyL3Backend:
                 rows=parsed.rows.num_rows,
             )
         return parsed.rows
+
+    async def fetch_page(self, query: str, *params: Any, namespace: str | None = None) -> L3Page:
+        """a keyset page's SELECT: its rows, whether the broker cut them, and its reply's bytes.
+
+        :meth:`fetch` refuses a cut answer; a keyset read takes one, because its rows are the statement's first
+        in key order, and sizes its next page to the cap the reply announces (:mod:`threetears.core.keyset`).
+
+        :param query: parameterized SQL query, a SELECT
+        :ptype query: str
+        :param params: query parameter values
+        :ptype params: Any
+        :param namespace: target namespace (default: this principal's own)
+        :ptype namespace: str | None
+        :return: the page
+        :rtype: L3Page
+        :raises ValueError: when the statement is not a SELECT
+        :raises DataLayerUnavailableError: if the broker returns an error
+        """
+        if statement_operation(query) != "select":
+            raise ValueError("fetch_page reads: its statement is a SELECT")
+        payload = self._query_payload(query, list(params), "select", namespace)
+        subject = Subjects.l3_query(namespace=self.ns).path
+        reply = await self.nats_request_bytes(subject, payload, idempotent=is_resendable(query))
+        response, rows = await _read_rows_reply(subject, reply)
+        if not response.get("success", False):
+            self.raise_for_failed_reply(response, "L3 query")
+        record_reply_generations(response, ends_write=False)
+        return L3Page(
+            rows=rows,
+            truncated=bool(response.get("truncated")),
+            reply_bytes=len(reply),
+            reply_cap=self.remember_reply_cap(response.get("max_reply_bytes")),
+        )
+
+    @property
+    def broker_max_payload(self) -> int | None:
+        """the largest message the NATS server takes, as its connection says; None when it has not said.
+
+        :return: the server's ``max_payload``, or None
+        :rtype: int | None
+        """
+        payload = getattr(self._nc, "max_payload", None)
+        if isinstance(payload, int) and not isinstance(payload, bool) and payload > 0:
+            return payload
+        return None
+
+    def remember_reply_cap(self, cap: Any) -> int | None:
+        """keep the reply cap a reply announced, for sizing later requests; the cap, or None when it named none.
+
+        :param cap: the reply's ``max_reply_bytes``
+        :ptype cap: Any
+        :return: the cap, when a positive integer
+        :rtype: int | None
+        """
+        if not isinstance(cap, int) or isinstance(cap, bool) or cap <= 0:
+            return None
+        self.announced_reply_cap = cap
+        return cap
+
+    async def fetch_arrow_page(
+        self, query: str, *params: Any, types: Mapping[str, Any], namespace: str | None = None
+    ) -> L3Page:
+        """:meth:`fetch_page`, its rows one Arrow table as :meth:`fetch_arrow` reads them.
+
+        :param query: parameterized SQL query, a SELECT
+        :ptype query: str
+        :param params: query parameter values
+        :ptype params: Any
+        :param types: column name -> its Arrow type, every column selected, in order
+        :ptype types: Mapping[str, pyarrow.DataType]
+        :param namespace: target namespace (default: this principal's own)
+        :ptype namespace: str | None
+        :return: the page, its rows a ``pyarrow.Table``
+        :rtype: L3Page
+        :raises ValueError: when the statement is not a SELECT
+        :raises ReplyNotArrowError: when a value is not of its column's type
+        :raises DataLayerUnavailableError: if the broker returns an error
+        """
+        if statement_operation(query) != "select":
+            raise ValueError("fetch_arrow_page reads: its statement is a SELECT")
+        reply, parsed = await self._arrow_reply(query, params, types, namespace)
+        if not parsed.success:
+            self._raise_for_failed_arrow(reply, parsed)
+        # the broker cuts by the bytes of its JSON reply: an Arrow reply says what they would be
+        reply_bytes = len(reply) if parsed.json_bytes is None else parsed.json_bytes
+        return L3Page(
+            rows=parsed.rows,
+            truncated=parsed.truncated,
+            reply_bytes=reply_bytes,
+            reply_cap=self.remember_reply_cap(parsed.reply_cap),
+        )
+
+    async def _arrow_reply(
+        self, query: str, params: Sequence[Any], types: Mapping[str, Any], namespace: str | None
+    ) -> tuple[bytes, Any]:
+        """send a SELECT asking for its rows as Arrow, and read the reply on a thread, whichever form it came in.
+
+        The request carries ``reply_format: "arrow"`` and the schema of ``types`` (``arrow_schema``). A hub that
+        answers Arrow sends the rows as an IPC stream behind a JSON envelope
+        (``L3ARROW1``), read in place; an older hub, a refusal,
+        and rows not of ``types`` come as JSON, read as before (:func:`reply_rows`). No announcement is needed: an
+        older hub ignores the two fields.
+
+        :param query: the SELECT
+        :ptype query: str
+        :param params: its parameters
+        :ptype params: Sequence[Any]
+        :param types: column name -> its Arrow type, every column selected, in order
+        :ptype types: Mapping[str, pyarrow.DataType]
+        :param namespace: target namespace
+        :ptype namespace: str | None
+        :return: the reply's bytes, and its parse
+        :rtype: tuple[bytes, Any]
+        """
+        payload = self._query_payload(query, list(params), "select", namespace)
+        payload["reply_format"] = "arrow"
+        payload["arrow_schema"] = arrow_schema_text(types)
+        reply = await self.nats_request_bytes(
+            Subjects.l3_query(namespace=self.ns).path, payload, idempotent=is_resendable(query)
+        )
+        # reply_rows looked up here, at the call: the JSON parse is this module's
+        parsed = await asyncio.to_thread(read_reply, reply, types, reply_rows)
+        return reply, parsed
+
+    def _raise_for_failed_arrow(self, reply: bytes, parsed: Any) -> NoReturn:
+        """raise a failed read's error as :meth:`fetch` raises it: from an Arrow reply's envelope, or the JSON.
+
+        :param reply: the reply's bytes
+        :ptype reply: bytes
+        :param parsed: its parse (:func:`~threetears.core.backends.arrow_reply.read_reply`)
+        :ptype parsed: Any
+        :return: never
+        :rtype: NoReturn
+        :raises DataLayerUnavailableError: always, or what the failure names
+        """
+        if parsed.envelope is not None:
+            self.raise_for_failed_reply(parsed.envelope, "L3 query")
+        # a refusal is a short reply: decoded as every other is, and raised as fetch raises it
+        try:
+            response: dict[str, Any] = json.loads(reply)
+        except ValueError as exc:
+            raise DataLayerUnavailableError(f"L3 query: an unreadable reply: {exc}") from exc
+        self.raise_for_failed_reply(response, "L3 query")
 
     async def fetchrow(
         self,
@@ -806,10 +1283,10 @@ class NatsProxyL3Backend:
         :raises DataLayerUnavailableError: if broker returns error
         """
         # the first row alone: a cut answer still carries it
-        response = await self._send_query(query, list(params), "select", namespace, customer_scope=customer_scope)
-        rows: list[dict[str, Any]] = response.get("rows", [])
-        result: dict[str, Any] | None = _deserialize_row(rows[0]) if rows else None
-        return result
+        _response, rows = await self._query_reply(
+            query, list(params), "select", namespace, customer_scope=customer_scope, keep=1
+        )
+        return rows[0] if rows else None
 
     async def fetchval(
         self,
@@ -878,7 +1355,7 @@ class NatsProxyL3Backend:
         response = await self._send_query(query, list(params), operation, namespace)
         return _format_execute_tag(operation, response.get("row_count"))
 
-    async def truncate(self, table: str, *, namespace: str | None = None) -> None:
+    async def truncate(self, table: str, *, namespace: str | None = None, reason: str | None = None) -> None:
         """empty one of this principal's tables: the ``l3.truncate`` request, outside any transaction.
 
         the broker runs ``TRUNCATE TABLE`` alone, under the database's DDL lock, and only for a
@@ -892,11 +1369,15 @@ class NatsProxyL3Backend:
         :ptype table: str
         :param namespace: target namespace (default: this principal's own)
         :ptype namespace: str | None
+        :param reason: ``"reset"`` for an operator's reset: the request names it, and the broker's epoch record too
+        :ptype reason: str | None
         :return: nothing
         :rtype: None
         :raises DataLayerUnavailableError: if the broker refuses or does not answer
         """
         payload = self._truncate_payload(table, namespace)
+        if reason is not None:
+            payload["reason"] = reason
         subject = Subjects.l3_truncate(namespace=self.ns).path
         response = await self.nats_request(subject, payload)
         if not response.get("success", False):
@@ -921,6 +1402,67 @@ class NatsProxyL3Backend:
             "timeout_ms": self.timeout_ms,
         }
 
+    async def noted_keys(
+        self,
+        table: str,
+        *,
+        noted_between: tuple[datetime, datetime],
+        cursor: NotedKeysCursor | None,
+        limit: int,
+        max_bytes: int,
+    ) -> NotedKeysPage | str:
+        """a page of the keys one of this principal's tables' change notes name in a commit's bracket: ``l3.noted_keys``.
+
+        For a keys-unknown epoch record whose commit named too many rows to record
+        (:attr:`~threetears.core.collections.epoch_change.EpochChange.noted_between`). The broker reads the notes of
+        ``table`` in the caller's own schema, of that schema's tenant only, a page at a time
+        (:func:`~threetears.core.collections.change_notes.noted_keys_page`). A page holds at most ``max_bytes`` of
+        keys, and at most half the payload the bus announces, so its reply always fits one message.
+
+        Never raises for a broker that cannot answer: no broker answering the door (a hub built before it), no
+        answer within the backend's bound, or a refusal, is ``"not_covered"``, logged at WARNING; the registry is
+        then behind on the table and asks again on its next pass.
+
+        :param table: the table, as a statement names it
+        :ptype table: str
+        :param noted_between: the commit's bracket, on the database's clock
+        :ptype noted_between: tuple[datetime, datetime]
+        :param cursor: where the last page ended; ``None`` for the first
+        :ptype cursor: NotedKeysCursor | None
+        :param limit: the most notes a page reads
+        :ptype limit: int
+        :param max_bytes: the most bytes of keys a page holds
+        :ptype max_bytes: int
+        :return: the page; ``"notes_unavailable"`` when the database holds no ring; ``"not_covered"`` otherwise
+        :rtype: NotedKeysPage | str
+        """
+        announced = self._nc.max_payload
+        payload: dict[str, Any] = {
+            "correlation_id": str(uuid7()),
+            "identity_token": self.forwarded_identity_token(),
+            "namespace": self.default_namespace,
+            "table": table,
+            "noted_between": [noted_between[0].isoformat(), noted_between[1].isoformat()],
+            "cursor": None if cursor is None else noted_keys_cursor_wire(cursor),
+            "limit": limit,
+            "max_bytes": min(max_bytes, (announced or _NOTED_KEYS_ASSUMED_PAYLOAD) // 2),
+            "timeout_ms": self.timeout_ms,
+        }
+        subject = Subjects.l3_noted_keys(namespace=self.ns).path
+        try:
+            # a page is one indexed read the broker answers within the statement's bound: a second past it is
+            # long enough, and a hub that never answers costs the catch-up pass a few seconds, never a hang
+            response = await self.nats_request(
+                subject, payload, timeout_s=self.timeout_ms / 1000 + _NOTED_KEYS_GRACE_SECONDS, idempotent=True
+            )
+        except DataLayerUnavailableError as exc:
+            _logger.warning(
+                "l3.noted_keys got no answer: the broker has no such door, or did not answer; not covered",
+                extra={"extra_data": {"table": table, "error": str(exc)}},
+            )
+            return "not_covered"
+        return _noted_keys_answer(response, table)
+
     async def load_files(
         self,
         table: str,
@@ -931,8 +1473,18 @@ class NatsProxyL3Backend:
         rows_per_transaction: int,
         timeout_ms: int,
         namespace: str | None = None,
+        key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """load one of this principal's tables from files: the ``l3.load_files`` request.
+
+        under a ``ScopeEpochs`` writer lane (``lane``, with its ``write_version``) the request names both
+        (:data:`~threetears.core.backends.broker_generation.LOAD_LANE_FIELD`,
+        :data:`~threetears.core.backends.broker_generation.LOAD_WRITE_VERSION_FIELD`) and goes on
+        ``l3.load_lane_files`` instead, whose broker touches the load's scopes on the lane's marks. a hub before lanes
+        serves no such subject, so the request is refused there (no responder, or the subject not granted), never
+        loaded with its scopes stamped as the default lane's (``Subjects.l3_load_lane_files``' why).
 
         outside any transaction. the broker fetches each file's URL itself (a presigned GET of the
         pod's own warehouse export), reads its parquet, and copies the rows with ``COPY`` into ``table`` --
@@ -976,14 +1528,28 @@ class NatsProxyL3Backend:
         :ptype timeout_ms: int
         :param namespace: target namespace (default: this principal's own)
         :ptype namespace: str | None
+        :param key_prefixes: the key prefixes the load's rows fall in: the request names them (``key_prefixes``), and
+            the broker's epoch record too, so a follower reads each as a key range
+        :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the writer lane the load writes in; None for the default lane (``l3.load_files``, as ever)
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress; required with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
         :raises ValueError: when no column is named, ``rows_per_transaction`` or ``timeout_ms`` is
-            under one, or the load's wait would pass ``LOAD_FILES_MAX_WAIT_SECONDS``
+            under one, or the load's wait would pass ``LOAD_FILES_MAX_WAIT_SECONDS``; when ``lane`` is not a
+            lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
-        :raises DataLayerUnavailableError: if the broker refuses or does not answer, or answers a
-            count other than the files'
+        :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
+            load), or answers a count other than the files'
         """
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{table}: a load under lane {lane!r} names the lane's write in progress (write_version)"
+                )
         payload = self._load_files_payload(
             table,
             files,
@@ -993,7 +1559,21 @@ class NatsProxyL3Backend:
             timeout_ms=timeout_ms,
             namespace=namespace,
         )
-        subject = Subjects.l3_load_files(namespace=self.ns).path
+        if key_prefixes:
+            payload["key_prefixes"] = [
+                {column: transport_param(value) for column, value in prefix.items()} for prefix in key_prefixes
+            ]
+        named = named_delta_files()
+        if named:
+            # saved before this request (a table that opts in to delta files): the broker names it in the epoch record
+            # it writes for the load, as for a commit's (DELTA_FILES_FIELD)
+            payload[DELTA_FILES_FIELD] = named
+        if lane is None:
+            subject = Subjects.l3_load_files(namespace=self.ns).path
+        else:
+            payload[LOAD_LANE_FIELD] = lane
+            payload[LOAD_WRITE_VERSION_FIELD] = write_version
+            subject = Subjects.l3_load_lane_files(namespace=self.ns).path
         wait = load_wait_seconds(files, rows_per_transaction=rows_per_transaction, timeout_ms=timeout_ms)
         if wait > LOAD_FILES_MAX_WAIT_SECONDS:
             raise ValueError(
@@ -1008,6 +1588,7 @@ class NatsProxyL3Backend:
             "files": len(files),
             "rows": sum(file.rows for file in files),
             "wait_s": wait,
+            **({} if lane is None else {"lane": lane}),
         }
         _logger.info("l3.load_files sent; waiting for the broker's reply", extra={"extra_data": detail})
         try:
@@ -1015,10 +1596,20 @@ class NatsProxyL3Backend:
         except DataLayerUnavailableError:
             _logger.error(
                 "l3.load_files got no reply within its wait: the broker may have lost it (a restart) or may "
-                "still be loading; rows it committed stay committed",
+                "still be loading; rows it committed stay committed"
+                + (
+                    ""
+                    if lane is None
+                    else "; or, for a lane's load, the hub predates lanes and serves no l3.load_lane_files (nothing "
+                    "was loaded: upgrade the hub)"
+                ),
                 extra={"extra_data": detail},
             )
             raise
+        # the broker answered, success or failure: it owns the request's epoch record (a failure that committed rows
+        # names the request's delta file unconfirmed), and the caller is told the rows it committed
+        committed = response.get("row_count")
+        note_load_answer(committed if isinstance(committed, int) and committed >= 0 else 0)
         if not response.get("success", False):
             self.raise_for_failed_reply(response, "L3 load_files")
         record_reply_generations(response, ends_write=True)
@@ -1068,6 +1659,8 @@ class NatsProxyL3Backend:
             raise ValueError(f"{table}: rows_per_transaction must be at least 1, got {rows_per_transaction}")
         if timeout_ms < 1:
             raise ValueError(f"{table}: timeout_ms must be at least 1, got {timeout_ms}")
+        # a load inserts rows: never marked cleanup's (cleanup_write_refusal)
+        refuse_cleanup_non_delete(("insert",))
         return {
             "correlation_id": str(uuid7()),
             "identity_token": self.forwarded_identity_token(),
@@ -1079,6 +1672,8 @@ class NatsProxyL3Backend:
             "format": "parquet",
             "rows_per_transaction": rows_per_transaction,
             "timeout_ms": timeout_ms,
+            # a load of a table that stamps carries its one stamp: the broker commits the load, so its records name it
+            **stamp_fields(),
         }
 
     def forwarded_identity_token(self) -> str:
@@ -1179,6 +1774,8 @@ class NatsProxyL3Backend:
         :raises DataLayerUnavailableError: if broker returns error
         """
         ns = namespace or self.default_namespace
+        # a batch marked cleanup's only deletes, every statement of it (cleanup_write_refusal), refused before it is sent
+        refuse_cleanup_non_delete([verb for q in queries for verb in _statement_verbs(q["query"])])
         payload = {
             "correlation_id": str(uuid7()),
             "identity_token": self.forwarded_identity_token(),
@@ -1192,7 +1789,13 @@ class NatsProxyL3Backend:
                 for q in queries
             ],
             "transaction": transaction,
+            # whether the batch's writes stamp row epochs: the broker commits them, so it names the stamp on their
+            # records
+            **stamp_fields(),
         }
+        named = named_changed_rows()
+        if named:
+            payload[CHANGED_ROWS_FIELD] = named
         subject = Subjects.l3_batch(namespace=self.ns).path
         response = await self.nats_request(subject, payload)
         # before the success check: a batch run statement by statement commits each one that ran,
@@ -1214,7 +1817,8 @@ class NatsProxyL3Backend:
         *,
         customer_scope: UUID | None = None,
     ) -> dict[str, Any]:
-        """the ``l3.query`` request for one statement, as it is sent and as it is measured.
+        """the ``l3.query`` request for one statement, as it is sent and as it is measured. It says whether its write
+        stamps row epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`), a read too.
 
         :param query: SQL query string
         :ptype query: str
@@ -1229,7 +1833,10 @@ class NatsProxyL3Backend:
         :ptype customer_scope: UUID | None
         :return: the request payload
         :rtype: dict[str, Any]
+        :raises ValueError: for a request marked cleanup's that writes by anything but a delete
         """
+        # a request marked cleanup's only deletes, refused here before it is built and sent (cleanup_write_refusal)
+        refuse_cleanup_non_delete(_statement_verbs(query))
         payload: dict[str, Any] = {
             "correlation_id": str(uuid7()),
             "identity_token": self.forwarded_identity_token(),
@@ -1238,6 +1845,9 @@ class NatsProxyL3Backend:
             "query": query,
             "params": [transport_param(p) for p in params],
             "timeout_ms": self.timeout_ms,
+            **stamp_fields(),
+            # the bounds a newest read runs under (read_bounds.bounded_read): the broker sets them for the read
+            **read_setting_fields(),
         }
         if customer_scope is not None:
             # convert at border: NATS l3.query request payload field.
@@ -1270,7 +1880,39 @@ class NatsProxyL3Backend:
         *,
         customer_scope: UUID | None = None,
     ) -> dict[str, Any]:
-        """build and send single query request to broker.
+        """build and send single query request to broker: :meth:`_query_reply`, no row read.
+
+        :param query: SQL query string
+        :ptype query: str
+        :param params: query parameters
+        :ptype params: list[Any]
+        :param operation: SQL operation type
+        :ptype operation: str
+        :param namespace: target namespace
+        :ptype namespace: str | None
+        :param customer_scope: as :meth:`_query_reply` takes it
+        :ptype customer_scope: UUID | None
+        :return: parsed response dict
+        :rtype: dict[str, Any]
+        :raises DataLayerUnavailableError: if broker returns error
+        """
+        response, _rows = await self._query_reply(
+            query, params, operation, namespace, customer_scope=customer_scope, keep=0
+        )
+        return response
+
+    async def _query_reply(
+        self,
+        query: str,
+        params: list[Any],
+        operation: str,
+        namespace: str | None,
+        *,
+        customer_scope: UUID | None = None,
+        keep: int | None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """build and send single query request to broker, and read its reply and rows (:func:`_read_rows_reply`:
+        a long reply on a worker thread taking turns with the loop).
 
         :param query: SQL query string
         :ptype query: str
@@ -1285,8 +1927,10 @@ class NatsProxyL3Backend:
             ``conv_customer_id`` payload field only when set, so a ``None``
             scope leaves the wire payload identical to the pre-task shape.
         :ptype customer_scope: UUID | None
-        :return: parsed response dict
-        :rtype: dict[str, Any]
+        :param keep: the most rows read, the reply's first; every row when None
+        :ptype keep: int | None
+        :return: parsed response dict, and its rows read
+        :rtype: tuple[dict[str, Any], list[dict[str, Any]]]
         :raises DataLayerUnavailableError: if broker returns error
         """
         offload = _offloaded(params)
@@ -1297,11 +1941,16 @@ class NatsProxyL3Backend:
             if offload
             else self._query_payload(query, params, operation, namespace, customer_scope=customer_scope)
         )
+        named = named_changed_rows()
+        if named and operation != "select":
+            # the rows a collection's write names, so the broker's epoch record is exactly them
+            payload[CHANGED_ROWS_FIELD] = named
         subject = Subjects.l3_query(namespace=self.ns).path
         # a read sent again changes nothing; a statement that may write, ``RETURNING`` and a writing CTE
         # included, is never resent
         reads = operation == "select" and is_resendable(query)
-        response = await self.nats_request(subject, payload, offload_encode=offload, idempotent=reads)
+        reply = await self.nats_request_bytes(subject, payload, offload_encode=offload, idempotent=reads)
+        response, rows = await _read_rows_reply(subject, reply, keep)
 
         if not response.get("success", False):
             self.raise_for_failed_reply(response, "L3 query")
@@ -1310,7 +1959,7 @@ class NatsProxyL3Backend:
         # it, whether it was sent to execute or, with ``RETURNING``, to fetch; a read names none, and
         # ends no earlier write's scope.
         record_reply_generations(response, ends_write=operation != "select" or statement_operation(query) != "select")
-        return response
+        return response, rows
 
     async def nats_request(
         self,
@@ -1318,8 +1967,9 @@ class NatsProxyL3Backend:
         payload: dict[str, Any],
         *,
         timeout_s: float | None = None,
-        offload_encode: bool = False,
+        offload_encode: bool | Literal["copy"] = False,
         idempotent: bool = False,
+        rows_ipc: bytes | None = None,
     ) -> dict[str, Any]:
         """send raw NATS request and parse JSON response.
 
@@ -1343,17 +1993,24 @@ class NatsProxyL3Backend:
         :ptype timeout_s: float | None
         :param offload_encode: encode the request on a thread, for a large one (a page of rows); see
             :meth:`nats_request_bytes`
-        :ptype offload_encode: bool
+        :ptype offload_encode: bool | Literal["copy"]
         :param idempotent: whether the request may be sent again when it goes unanswered; see
             :meth:`nats_request_bytes`
         :ptype idempotent: bool
+        :param rows_ipc: an ``l3.tx.copy`` request's rows as an Arrow IPC stream; see :meth:`nats_request_bytes`
+        :ptype rows_ipc: bytes | None
         :return: parsed JSON response dict from broker
         :rtype: dict[str, Any]
         :raises DataLayerUnavailableError: if NATS request times out,
             the broker returns malformed JSON, or the client is closed
         """
         reply = await self.nats_request_bytes(
-            subject, payload, timeout_s=timeout_s, offload_encode=offload_encode, idempotent=idempotent
+            subject,
+            payload,
+            timeout_s=timeout_s,
+            offload_encode=offload_encode,
+            idempotent=idempotent,
+            rows_ipc=rows_ipc,
         )
         try:
             result: dict[str, Any] = json.loads(reply)
@@ -1368,8 +2025,9 @@ class NatsProxyL3Backend:
         payload: dict[str, Any],
         *,
         timeout_s: float | None = None,
-        offload_encode: bool = False,
+        offload_encode: bool | Literal["copy"] = False,
         idempotent: bool = False,
+        rows_ipc: bytes | None = None,
     ) -> bytes:
         """send a raw NATS request and answer the reply's bytes, undecoded: :meth:`nats_request` before its parse.
 
@@ -1388,11 +2046,15 @@ class NatsProxyL3Backend:
         :ptype timeout_s: float | None
         :param offload_encode: encode the request on a thread rather than the event loop: a page of a
             thousand rows is several JSON passes and a proof (:meth:`encode_request`), which on the loop
-            held every call the process answers for tens of milliseconds a page
-        :ptype offload_encode: bool
+            held every call the process answers for tens of milliseconds a page; ``"copy"`` on the copy build thread
+            (an ``l3.tx.copy`` request, as its rows were laid out)
+        :ptype offload_encode: bool | Literal["copy"]
         :param idempotent: whether running the request twice is the same as running it once (a read), so
             it may be sent again when it goes unanswered
         :ptype idempotent: bool
+        :param rows_ipc: an ``l3.tx.copy`` request's rows as an Arrow IPC stream, sent after ``payload`` as its
+            envelope (:func:`~threetears.core.backends.arrow_copy.framed_copy_request`); None for a JSON request
+        :ptype rows_ipc: bytes | None
         :return: the reply's body
         :rtype: bytes
         :raises DataLayerUnavailableError: if the NATS request times out or the client is closed, on the
@@ -1403,12 +2065,19 @@ class NatsProxyL3Backend:
         while True:
             again: str | None = None
             try:
-                payload_bytes = await self._encoded(subject, payload, offload=offload_encode, within=nats_timeout)
-                reply: bytes = await self._nc.request_raw(
-                    subject=Subject.raw(subject),
-                    payload=payload_bytes,
-                    timeout=timedelta(seconds=nats_timeout),
+                payload_bytes = await self._encoded(
+                    subject, payload, offload=offload_encode, within=nats_timeout, rows_ipc=rows_ipc
                 )
+                sent = request_timing.clock()
+                try:
+                    reply: bytes = await self._nc.request_raw(
+                        subject=Subject.raw(subject),
+                        payload=payload_bytes,
+                        timeout=timedelta(seconds=nats_timeout),
+                    )
+                finally:
+                    # sent to answered or failed, for the caller's timing (request_timing); nothing else reads it
+                    note_round_trip(request_timing.clock() - sent)
             except RequestError as exc:
                 if attempt >= _UNANSWERED_ATTEMPTS or not _may_send_again(exc, idempotent=idempotent):
                     raise DataLayerUnavailableError(f"NATS request failed: subject={subject}: {exc}") from exc
@@ -1424,7 +2093,15 @@ class NatsProxyL3Backend:
             await asyncio.sleep(_UNANSWERED_BACKOFF_SECONDS * 2 ** (attempt - 1))
             attempt += 1
 
-    async def _encoded(self, subject: str, payload: dict[str, Any], *, offload: bool, within: float) -> bytes:
+    async def _encoded(
+        self,
+        subject: str,
+        payload: dict[str, Any],
+        *,
+        offload: bool | Literal["copy"],
+        within: float,
+        rows_ipc: bytes | None = None,
+    ) -> bytes:
         """one attempt's request bytes (:meth:`encode_request`), on a thread when ``offload``, within ``within`` seconds.
 
         An offloaded encode waits for a thread of the default executor; one held by blocked threads never ran it,
@@ -1435,23 +2112,44 @@ class NatsProxyL3Backend:
         :ptype subject: str
         :param payload: request payload dict
         :ptype payload: dict[str, Any]
-        :param offload: whether to encode on a thread
-        :ptype offload: bool
+        :param offload: whether to encode on a thread; ``"copy"`` on the copy build thread (a copy's request)
+        :ptype offload: bool | Literal["copy"]
         :param within: the bound, in seconds
         :ptype within: float
+        :param rows_ipc: the rows' Arrow IPC stream of an Arrow copy request, ``payload`` its envelope; None for a
+            JSON request
+        :ptype rows_ipc: bytes | None
         :return: the request's bytes
         :rtype: bytes
         :raises RequestTimeoutError: when the offloaded encode did not finish within the bound
         """
+        encode = functools.partial(self._encoded_now, subject, payload, rows_ipc)
         if not offload:
-            return self.encode_request(subject, payload)
+            return built_here(encode)
         try:
             async with asyncio.timeout(within):
-                return await asyncio.to_thread(self.encode_request, subject, payload)
+                # a copy is encoded on the thread its rows were laid out on (started at import)
+                return await (_on_copy_thread(encode) if offload == "copy" else timed_build(asyncio.to_thread, encode))
         except TimeoutError as exc:
             raise RequestTimeoutError(
                 f"request not sent: encoding it on a thread took past {within:.1f}s: subject={subject}"
             ) from exc
+
+    def _encoded_now(self, subject: str, payload: dict[str, Any], rows_ipc: bytes | None) -> bytes:
+        """one attempt's request bytes, here and now: :meth:`encode_request`, framed with its Arrow rows when it has
+        them (the proof, in the envelope, covers them by their digest).
+
+        :param subject: NATS subject the request goes to
+        :ptype subject: str
+        :param payload: request payload dict, or an Arrow copy request's envelope
+        :ptype payload: dict[str, Any]
+        :param rows_ipc: the rows' Arrow IPC stream, or None
+        :ptype rows_ipc: bytes | None
+        :return: the request's bytes
+        :rtype: bytes
+        """
+        encoded = self.encode_request(subject, payload)
+        return encoded if rows_ipc is None else framed_copy_request(encoded, rows_ipc)
 
     def current_pop_key(self) -> PopKey | None:
         """the key this backend's requests are proven with, read through its provider now.
@@ -1678,13 +2376,83 @@ class _ProxyConnection:
         :rtype: None
         """
         self._backend = backend
+        # the rows the open transaction's statements were named as changing, one (table, rows) chunk per
+        # statement, appended whole on the loop and folded by key (newest wins) on its commit
+        # (CHANGED_ROWS_FIELD); emptied when the transaction ends
+        self.tx_changed_rows: tuple[tuple[str, tuple[Mapping[str, Any], ...]], ...] = ()
         # set to the broker-minted tx_id while a transaction is open;
         # reset to None on commit or rollback.
         self.tx_id: UUID | None = None
+        #: whether the hub holding the open transaction announced, at its ``tx.begin``, that it reads a copy's rows
+        #: as Arrow (:data:`~threetears.core.backends.arrow_copy.COPY_ARROW_FIELD`); set at each begin
+        self.copy_arrow = False
+        #: whether that hub also announced its Arrow write door (:data:`~threetears.core.backends.arrow_copy.
+        #: WRITE_ARROW_FIELD`): an Arrow table upserted, copied or deleted as it is (:meth:`write_arrow_rows`); set at
+        #: each begin
+        self.write_arrow = False
+        #: the open transaction's deadline, in milliseconds, as its ``tx.begin`` asked it (its statements' timeout,
+        #: and how long the hub lets each of its requests wait for a slot); None for the backend's ``timeout_ms``.
+        #: Set at each begin
+        self.tx_timeout_ms: int | None = None
+
+    #: a transaction on this connection takes a deadline of its own (``transaction(timeout_ms=...)``), which
+    #: :class:`~threetears.core.collections.caller_transaction.CallerTransaction` hands only a connection that says so
+    takes_transaction_timeout: Final = True
+
+    def _tx_wait_s(self) -> float | None:
+        """how long to wait for one ``l3.tx.*`` reply of the open transaction: its deadline and
+        :data:`_TX_REPLY_GRACE_SECONDS`; None for the backend's own wait.
+
+        :return: seconds, or None
+        :rtype: float | None
+        """
+        return None if self.tx_timeout_ms is None else self.tx_timeout_ms / 1000 + _TX_REPLY_GRACE_SECONDS
+
+    async def tx_request(self, subject: str, payload: dict[str, Any], **options: Any) -> dict[str, Any]:
+        """send one request of the open transaction, waiting for its reply as long as the transaction's deadline
+        allows (:meth:`_tx_wait_s`).
+
+        :param subject: the ``l3.tx.*`` subject
+        :ptype subject: str
+        :param payload: the request
+        :ptype payload: dict[str, Any]
+        :param options: passed to :meth:`NatsProxyL3Backend.nats_request`
+        :ptype options: Any
+        :return: the parsed reply
+        :rtype: dict[str, Any]
+        :raises DataLayerUnavailableError: as :meth:`NatsProxyL3Backend.nats_request` raises
+        :raises CleanupMixedWriteError: when the ``CallerTransaction`` open on this connection refuses the request,
+            before it is sent: quiet-time cleanup's delete beside another write (``cleanup_mix_refusal``)
+        """
+        self._note_request(subject, payload)
+        return await self._backend.nats_request(subject, payload, timeout_s=self._tx_wait_s(), **options)
+
+    def _note_request(self, subject: str, payload: Mapping[str, Any]) -> None:
+        """tell the ``CallerTransaction`` open on this connection of a statement or write about to be sent, so a cleanup
+        delete never shares a commit with another write (``note_sent_request``): a statement door's request writes
+        unless it is a select, a copy's and a key-prefix delete's always do. Nothing for begin, commit or rollback.
+
+        :param subject: the ``l3.tx.*`` subject
+        :ptype subject: str
+        :param payload: the request, its cleanup marker among it (``stamp_fields``)
+        :ptype payload: Mapping[str, Any]
+        :return: nothing
+        :rtype: None
+        :raises CleanupMixedWriteError: when the transaction refuses it (``cleanup_mix_refusal``)
+        :raises ValueError: when it is marked cleanup's and writes by anything but a delete
+            (``cleanup_write_refusal``)
+        """
+        door = subject.rpartition(".")[2]
+        if door in _TX_WRITE_DOORS or door in _TX_STATEMENT_DOORS:
+            verbs = _tx_request_verbs(door, payload)
+            refuse_cleanup_non_delete(verbs)
+            note_sent_request(self, cleanup=payload.get(CLEANUP_DELETE_FIELD) is True, writes=bool(verbs))
 
     def transaction(
         self,
         namespace: str | None = None,
+        *,
+        timeout_ms: int | None = None,
     ) -> "_ProxyTransaction":
         """return a ``conn.transaction()``-shaped context manager.
 
@@ -1707,18 +2475,46 @@ class _ProxyConnection:
         :param namespace: logical namespace name the session binds to;
             ``None`` means use the caller's default agent namespace
         :ptype namespace: str | None
+        :param timeout_ms: the transaction's deadline: its ``tx.begin`` asks it as the session's statement timeout,
+            which the hub also holds each of its requests to while it waits for a broker slot, and the pod waits for
+            each reply that long and :data:`_TX_REPLY_GRACE_SECONDS`. For a write sized to its work: a page that
+            queued behind others past the backend's ``timeout_ms`` (five seconds, sized for a serving read) was
+            refused ``QUERY_TIMEOUT`` and its load failed (the 2026-11-24 replay). None for the backend's
+            ``timeout_ms``
+        :ptype timeout_ms: int | None
         :return: transaction context manager
         :rtype: _ProxyTransaction
+        :raises ValueError: when ``timeout_ms`` is under one
         """
-        return _ProxyTransaction(self, self._backend, namespace)
+        if timeout_ms is not None and timeout_ms < 1:
+            raise ValueError(f"a transaction's timeout_ms must be at least 1, got {timeout_ms}")
+        return _ProxyTransaction(self, self._backend, namespace, timeout_ms=timeout_ms)
 
-    def _tx_payload(self, query: str, params: Sequence[Any]) -> dict[str, Any]:
-        """the ``l3.tx.*`` request for one statement in the open transaction.
+    def _note_changed_rows(self) -> None:
+        """keep the rows this statement is named as changing for the transaction's commit. On the loop, before the
+        statement's request is built (which may run on a thread).
+
+        :return: None
+        :rtype: None
+        """
+        named = named_changed_rows()
+        if named:
+            self.tx_changed_rows = (*self.tx_changed_rows, *((table, tuple(rows)) for table, rows in named.items()))
+
+    def _tx_payload(
+        self, query: str, params: Sequence[Any], loop: asyncio.AbstractEventLoop | None = None
+    ) -> dict[str, Any]:
+        """the ``l3.tx.*`` request for one statement in the open transaction, saying whether its write stamps row
+        epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`).
 
         :param query: parameterized SQL
         :ptype query: str
         :param params: query parameters
         :ptype params: Sequence[Any]
+        :param loop: the caller's event loop when this runs on a thread, handed the thread's turns while each
+            parameter is converted (a page's 32,000 held the loop 5-15 ms a statement under the default switch
+            interval, the WD2 bench, 2026-11-16); None on the loop
+        :ptype loop: asyncio.AbstractEventLoop | None
         :return: the request payload
         :rtype: dict[str, Any]
         """
@@ -1727,7 +2523,10 @@ class _ProxyConnection:
             "identity_token": self._backend.forwarded_identity_token(),
             "tx_id": str(self.tx_id),
             "query": query,
-            "params": [transport_param(p) for p in params],
+            "params": [transport_param(p) for p in (params if loop is None else stepped(params, LoopTurns(loop)))],
+            **stamp_fields(),
+            # the bounds a newest read in the transaction runs under: the broker sets them before the statement
+            **read_setting_fields(),
         }
 
     def statement_request_bytes(self, query: str, params: Sequence[Any]) -> int:
@@ -1746,6 +2545,7 @@ class _ProxyConnection:
         """
         if self.tx_id is None:
             return self._backend.statement_request_bytes(query, params)
+        self._note_changed_rows()
         return len(
             self._backend.encode_request(
                 Subjects.l3_tx("execute", namespace=self._backend.ns).path, self._tx_payload(query, params)
@@ -1795,17 +2595,65 @@ class _ProxyConnection:
                 "for the lifetime of the session",
             )
         offload = _offloaded(params)
+        self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params) if offload else self._tx_payload(query, params)
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
+            if offload
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("execute", namespace=self._backend.ns).path
-        response = await self._backend.nats_request(subject, payload, offload_encode=offload)
+        response = await self.tx_request(subject, payload, offload_encode=offload)
         if not response.get("success", False):
             self._backend.raise_for_failed_reply(response, "tx.execute")
         return _format_execute_tag(
             statement_operation(query),
             response.get("row_count"),
         )
+
+    async def delete_prefixes(
+        self, table: str, prefixes: Sequence[Mapping[str, Any]], *, epoch: int | None = None, scope: str | None = None
+    ) -> int:
+        """delete every row of ``table`` whose key leads with one of ``prefixes``, in the open transaction: the
+        ``l3.tx.delete_prefixes`` request, which names the table and the prefixes and carries no SQL.
+
+        The broker deletes the rows in the session, noted as one whole-table change note naming the prefixes (a pod
+        may not set that mark: ``set_config`` is refused at the door), and records the commit's epoch by the
+        prefixes, so a follower reads each prefix as a key range rather than a key at a time.
+
+        :param table: the table, as the session's statements name it
+        :ptype table: str
+        :param prefixes: each prefix, the key's leading columns and their values
+        :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param epoch: a versioned table's delete epoch: the broker writes ONE run marker a prefix at it and deletes
+            nothing (:mod:`~threetears.core.ddl.run_markers`); the one empty prefix, alone, is the table's reset marker
+            (``SchemaBackedCollection.reset_table``), its commit recorded as a reset of the whole table
+        :ptype epoch: int | None
+        :param scope: with ``epoch``, the versioned table's scope column, which every prefix names
+        :ptype scope: str | None
+        :return: the rows deleted, or for a versioned table the run markers written
+        :rtype: int
+        :raises ValueError: outside an open transaction
+        :raises DataLayerUnavailableError: on a broker error, or a broker without the request
+        """
+        if self.tx_id is None:
+            raise ValueError("delete_prefixes runs only inside an open transaction (l3.tx.delete_prefixes)")
+        payload: dict[str, Any] = {
+            "correlation_id": str(uuid7()),
+            "identity_token": self._backend.forwarded_identity_token(),
+            "tx_id": str(self.tx_id),  # convert at border: NATS l3.tx.delete_prefixes request payload field
+            "table": table,
+            "prefixes": [{column: transport_param(value) for column, value in prefix.items()} for prefix in prefixes],
+            # a versioned table's run markers carry the delete's stamp
+            **stamp_fields(),
+        }
+        if epoch is not None:
+            payload["epoch"] = epoch
+            payload["scope"] = scope
+        subject = Subjects.l3_tx("delete_prefixes", namespace=self._backend.ns).path
+        response = await self.tx_request(subject, payload)
+        if not response.get("success", False):
+            self._backend.raise_for_failed_reply(response, "tx.delete_prefixes")
+        return int(response.get("row_count") or 0)
 
     async def fetchrow(
         self,
@@ -1843,17 +2691,20 @@ class _ProxyConnection:
                 "for the lifetime of the session",
             )
         offload = _offloaded(params)
+        self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params) if offload else self._tx_payload(query, params)
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
+            if offload
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("fetchrow", namespace=self._backend.ns).path
-        response = await self._backend.nats_request(subject, payload, offload_encode=offload)
+        response = await self.tx_request(subject, payload, offload_encode=offload)
         if not response.get("success", False):
             self._backend.raise_for_failed_reply(response, "tx.fetchrow")
         row = response.get("row")
         if row is None:
             return None
-        return _deserialize_row(row)
+        return deserialize_row(row)
 
     async def fetchval(
         self,
@@ -1935,19 +2786,26 @@ class _ProxyConnection:
                 "for the lifetime of the session",
             )
         offload = _offloaded(params)
+        self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params) if offload else self._tx_payload(query, params)
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
+            if offload
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("fetch", namespace=self._backend.ns).path
-        response = await self._backend.nats_request(subject, payload, offload_encode=offload)
+        self._note_request(subject, payload)
+        reply = await self._backend.nats_request_bytes(
+            subject, payload, timeout_s=self._tx_wait_s(), offload_encode=offload
+        )
+        response, rows = await _read_rows_reply(subject, reply)
         if not response.get("success", False):
             self._backend.raise_for_failed_reply(response, "tx.fetch")
         _uncut(response, query, "tx.fetch")
-        raw_rows: list[dict[str, Any]] = response.get("rows", [])
-        return [_deserialize_row(r) for r in raw_rows]
+        return rows
 
     def _copy_payload(self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]]) -> dict[str, Any]:
-        """the ``l3.tx.copy`` request for rows of ``table`` in the open transaction.
+        """the ``l3.tx.copy`` request for rows of ``table`` in the open transaction, saying whether its rows stamp row
+        epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`).
 
         each row's values cross the rail as a statement's parameters do
         (:func:`~threetears.core.backends.schema_sql.transport_param`), in the order of ``columns``.
@@ -1968,13 +2826,84 @@ class _ProxyConnection:
             "table": table,
             "columns": list(columns),
             "rows": [[transport_param(value) for value in record] for record in records],
+            **stamp_fields(),
         }
 
+    def _copy_envelope(self, table: str, columns: Sequence[str], rows: ArrowCopyRows) -> dict[str, Any]:
+        """the envelope of an Arrow ``l3.tx.copy`` request: :meth:`_copy_payload`'s fields but its rows, which follow
+        it as Arrow, named by their digest and their JSON columns.
+
+        :param table: the table copied into
+        :ptype table: str
+        :param columns: the columns each row supplies, in order
+        :ptype columns: Sequence[str]
+        :param rows: the rows as Arrow
+        :ptype rows: ArrowCopyRows
+        :return: the envelope
+        :rtype: dict[str, Any]
+        """
+        return {
+            "correlation_id": str(uuid7()),
+            "identity_token": self._backend.forwarded_identity_token(),
+            "tx_id": str(self.tx_id),
+            "table": table,
+            "columns": list(columns),
+            ROWS_DIGEST_FIELD: rows.digest,
+            JSON_COLUMNS_FIELD: rows.json_columns,
+            # whether the rows stamp row epochs: the broker reads it, never the table's catalog (a scope_epochs
+            # row's epoch is no row epoch)
+            **stamp_fields(),
+        }
+
+    def _copy_arrow_rows(
+        self, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
+    ) -> ArrowCopyRows | None:
+        """a copy's rows as Arrow, when they fit one request: within its budget (:meth:`copy_budget_bytes`, or the
+        ceiling and the server's ``max_payload`` when the hub announced none) with room for the envelope. Rows Arrow
+        lays out wider than their JSON (small integers, nulls) may not; those are sent as JSON, which the budget sized.
+
+        :param columns: the columns each row supplies, in order
+        :ptype columns: Sequence[str]
+        :param records: the rows' values
+        :ptype records: Sequence[Sequence[Any]]
+        :param loop: the caller's event loop, handed the build's turns
+        :ptype loop: asyncio.AbstractEventLoop
+        :return: the rows, or None to send them as JSON
+        :rtype: ArrowCopyRows | None
+        """
+        rows = copy_rows_arrow(columns, records, loop=loop)
+        budget = self.copy_budget_bytes() or _copy_request_budget(
+            _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
+        )
+        fits = budget is None or len(rows.ipc) + _COPY_ENVELOPE_ALLOWANCE_BYTES <= budget
+        if not fits:
+            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
+            return None
+        return rows
+
+    def copy_budget_bytes(self) -> int | None:
+        """the bytes one ``l3.tx.copy`` request is sized to: the hub's announced request cap, or its reply cap when
+        it announces none apart, under :data:`_COPY_REQUEST_CEILING_BYTES` and the broker's ``max_payload``; None
+        until the hub has announced one.
+
+        A copy cut at a fixed thousand rows sent fifty requests for a 50,000-row reload, each a round trip and a
+        ``COPY`` of its own, which cost the database two and a half times one ``COPY`` of the rows. Sized by
+        bytes, a reload is a few requests. A hub that announces no cap keeps the fixed batches its requests
+        were sized for.
+
+        :return: the budget, in bytes, or None
+        :rtype: int | None
+        """
+        return _copy_request_budget(
+            self._backend.announced_request_cap or self._backend.announced_reply_cap, self._backend.broker_max_payload
+        )
+
     def copy_request_bytes(self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]]) -> int:
-        """the bytes of the ``l3.tx.copy`` message :meth:`copy_records_to_table` sends for ``records``.
+        """the bytes of the JSON ``l3.tx.copy`` message :meth:`copy_records_to_table` sends for ``records``.
 
         built and encoded exactly as it is sent, so a caller sizing a copy for the bus measures what
-        goes on it.
+        goes on it. To a hub that reads a copy's rows as Arrow the request goes as Arrow only when that fits the
+        same budget (:meth:`_copy_arrow_rows`), so a copy sized by this fits it either way.
 
         :param table: the table copied into
         :ptype table: str
@@ -2000,6 +2929,7 @@ class _ProxyConnection:
         columns: Sequence[str],
         schema_name: str | None = None,
         timeout: float | None = None,
+        append: bool = False,
     ) -> str:
         """bulk-insert ``records`` into ``table_name`` with ``COPY``, in the open transaction.
 
@@ -2018,6 +2948,9 @@ class _ProxyConnection:
         :ptype schema_name: str | None
         :param timeout: unused; the backend's timeout bounds the request
         :ptype timeout: float | None
+        :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`): the broker notes them a row
+            each, never marking the transaction whole
+        :ptype append: bool
         :return: the asyncpg-shape status tag, ``"COPY <rows>"``
         :rtype: str
         :raises ValueError: when no transaction is open, or ``schema_name`` is given
@@ -2034,15 +2967,124 @@ class _ProxyConnection:
                 "schema_name= is not allowed on the L3 rail; the namespace is declared at "
                 "conn.transaction(namespace=...) and bound on the broker for the session"
             )
-        # a page of rows: its values converted and the request encoded on a thread, never the loop
-        payload = await asyncio.to_thread(self._copy_payload, table_name, columns, records)
+        # a page of rows: its values converted and the request encoded on a thread, never the loop; as Arrow to a
+        # hub that reads it (laid out by Arrow, its rows never JSON), else as JSON
+        rows = (
+            await _on_copy_thread(self._copy_arrow_rows, columns, records, asyncio.get_running_loop())
+            if self.copy_arrow and arrow_copy_available()
+            else None
+        )
         subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
-        response = await self._backend.nats_request(subject, payload, offload_encode=True)
+        appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
+        if rows is None:
+            if not self.copy_arrow:
+                slow_path("nats_proxy.copy_json", len(records), "the hub reads no arrow copy")
+            elif not arrow_copy_available():
+                slow_path("nats_proxy.copy_json", len(records), "pyarrow is not installed")
+            payload = await _on_copy_thread(self._copy_payload, table_name, columns, records)
+            response = await self.tx_request(subject, {**payload, **appending}, offload_encode="copy")
+        else:
+            envelope = self._copy_envelope(table_name, columns, rows)
+            response = await self.tx_request(
+                subject, {**envelope, **appending}, offload_encode="copy", rows_ipc=rows.ipc
+            )
         if not response.get("success", False):
             self._backend.raise_for_failed_reply(response, "tx.copy")
         row_count = response.get("row_count")
         copied = row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else len(records)
         return f"COPY {copied}"
+
+    async def write_arrow_rows(
+        self,
+        table_name: str,
+        rows: Any,
+        *,
+        conflict_columns: Sequence[str] = (),
+        update_columns: Sequence[str] = (),
+        delete: bool = False,
+        max_rows: int | None = None,
+        append: bool = False,
+    ) -> int:
+        """write an Arrow table's rows to ``table_name`` in the open transaction, through the hub's Arrow write door.
+
+        The door (:data:`~threetears.core.backends.arrow_copy.WRITE_ARROW_FIELD`, ``WIRE.md``) is an Arrow
+        ``l3.tx.copy`` whose envelope says what the rows are: new rows (neither ``conflict_columns`` nor
+        ``delete``), an upsert (``conflict_columns``, the table's key, and ``update_columns``, the ``DO UPDATE``'s;
+        none makes it ``DO NOTHING``) or keys to delete (``delete``: the rows' columns are exactly the table's key).
+        The hub stages the rows and merges them in one statement, so the table's row triggers fire as for the same
+        statement sent with ``VALUES``.
+
+        The rows are cut into requests by Arrow slices, each request within the copy budget
+        (:meth:`copy_budget_bytes`, else the ceiling and the server's ``max_payload``) with room for the envelope, and
+        each slice's IPC stream is written on the copy build thread, taking turns with this loop: the rows never become
+        Python values. With ``max_rows``, no request carries more rows than that either: the hub runs each request as
+        one statement under the transaction's statement timeout, so a statement's rows bound its time where its bytes
+        alone do not.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param rows: the rows, each column of a type the door carries
+            (:func:`~threetears.core.backends.arrow_copy.planned_write_table`)
+        :ptype rows: pyarrow.Table
+        :param conflict_columns: an upsert's conflict target, the table's primary key
+        :ptype conflict_columns: Sequence[str]
+        :param update_columns: the columns an upsert's ``DO UPDATE`` sets
+        :ptype update_columns: Sequence[str]
+        :param delete: the rows are keys to delete
+        :ptype delete: bool
+        :param max_rows: the most rows one request carries, at least one; None for the budget's bytes alone
+        :ptype max_rows: int | None
+        :param append: the rows are a versioned table's new versions or "gone" markers (:data:`APPEND_FIELD`): the hub
+            inserts them with no conflict clause and notes them a row each
+        :ptype append: bool
+        :return: the rows the hub's statements counted: inserted, upserted or deleted
+        :rtype: int
+        :raises ValueError: when no transaction is open, the hub announced no write door, one row alone is past the
+            budget, or ``max_rows`` is under one
+        :raises DataLayerUnavailableError: on broker error
+        """
+        if self.tx_id is None:
+            raise ValueError("write_arrow_rows runs only inside an open transaction (l3.tx.copy)")
+        if max_rows is not None and max_rows < 1:
+            raise ValueError(f"{table_name}: max_rows must be at least 1, got {max_rows}")
+        if not self.write_arrow:
+            raise ValueError(
+                "the hub holding this transaction announced no Arrow write door (write_arrow): it would insert the rows"
+            )
+        if append and (delete or conflict_columns):
+            raise ValueError(f"{table_name}: an append is neither an upsert nor a delete")
+        fields: dict[str, Any] = {}
+        if append:
+            fields[APPEND_FIELD] = True
+        elif delete:
+            fields[DELETE_FIELD] = True
+        elif conflict_columns:
+            fields[ON_CONFLICT_FIELD] = "update"
+            fields[CONFLICT_COLUMNS_FIELD] = list(conflict_columns)
+            fields[UPDATE_COLUMNS_FIELD] = list(update_columns)
+        budget = (
+            self.copy_budget_bytes()
+            or _copy_request_budget(_COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload)
+            or _COPY_REQUEST_CEILING_BYTES
+        )
+        limit = max(1, budget - _COPY_ENVELOPE_ALLOWANCE_BYTES)
+        subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
+        loop = asyncio.get_running_loop()
+        total = int(rows.num_rows)
+        cap = total if max_rows is None else max_rows
+        start = 0
+        count = min(first_request_rows(rows, limit), cap) if total else 0
+        written = 0
+        while start < total:
+            sent, count = await _on_copy_thread(write_request_rows, rows, start, min(count, cap), limit, loop)
+            envelope = {**self._copy_envelope(table_name, rows.column_names, sent), **fields}
+            response = await self.tx_request(subject, envelope, offload_encode="copy", rows_ipc=sent.ipc)
+            if not response.get("success", False):
+                self._backend.raise_for_failed_reply(response, "tx.copy")
+            row_count = response.get("row_count")
+            written += row_count if isinstance(row_count, int) and not isinstance(row_count, bool) else count
+            start += count
+        return written
 
     async def abort_tx(self) -> None:
         """send ``tx.rollback`` and clear the local tx_id.
@@ -2070,7 +3112,7 @@ class _ProxyConnection:
         # nothing the session wrote landed, so no collection settling it may be handed a token
         forget_reply_generations("its transaction was rolled back")
         try:
-            await self._backend.nats_request(subject, payload)
+            await self.tx_request(subject, payload)
         finally:
             # clear the tx_id even on network failure so subsequent
             # ops on this connection route through the outside-tx
@@ -2106,6 +3148,8 @@ class _ProxyTransaction:
         connection: "_ProxyConnection",
         backend: "NatsProxyL3Backend",
         namespace: str | None = None,
+        *,
+        timeout_ms: int | None = None,
     ) -> None:
         """capture the owning connection and backend.
 
@@ -2116,12 +3160,16 @@ class _ProxyTransaction:
         :param namespace: logical namespace the session binds to, or
             ``None`` for the backend default
         :ptype namespace: str | None
+        :param timeout_ms: the transaction's deadline (:meth:`_ProxyConnection.transaction`); None for the backend's
+            ``timeout_ms``
+        :ptype timeout_ms: int | None
         :return: None
         :rtype: None
         """
         self._connection = connection
         self._backend = backend
         self._namespace = namespace
+        self._timeout_ms = timeout_ms
 
     async def __aenter__(self) -> "_ProxyTransaction":
         """send ``l3.tx.begin`` and pin the returned tx_id on the connection.
@@ -2147,12 +3195,33 @@ class _ProxyTransaction:
             "correlation_id": str(uuid7()),
             "identity_token": self._backend.forwarded_identity_token(),
             "namespace": effective_namespace,
-            "statement_timeout_ms": self._backend.timeout_ms,
+            "statement_timeout_ms": self._backend.timeout_ms if self._timeout_ms is None else self._timeout_ms,
         }
+        # every request of the session, its begin first, waits as long as its deadline allows
+        self._connection.tx_timeout_ms = self._timeout_ms
         subject = Subjects.l3_tx("begin", namespace=self._backend.ns).path
-        response = await self._backend.nats_request(subject, payload)
+        # the begin is shielded: a caller cancelled while it waits for the answer (a sibling task's failure, a
+        # shutdown) leaves the hub holding a session no one ends, its connection taken from the hub's pool until the
+        # idle sweep rolls it back. The election replay of 2026-11-21 left one a minute so, each begun as a failed
+        # load cancelled its other states. So the begin runs to its answer, and a session it opened is rolled back.
+        begin = asyncio.ensure_future(self._connection.tx_request(subject, payload))
+        try:
+            response = await asyncio.shield(begin)
+        except asyncio.CancelledError:
+            ending = asyncio.ensure_future(self._roll_back_begun(begin))
+            _hold_begun(ending)
+            raise
         if not response.get("success", False):
             self._backend.raise_for_failed_reply(response, "tx.begin")
+        # a hub that reads a copy's rows as Arrow says so here; one that does not is sent JSON
+        self._connection.copy_arrow = response.get(COPY_ARROW_FIELD) is True
+        # and one with the Arrow write door says so too; one without it is sent no Arrow upsert or delete
+        self._connection.write_arrow = response.get(WRITE_ARROW_FIELD) is True
+        # a hub that announces its caps here sizes the session's copies from its first request
+        self._backend.remember_reply_cap(response.get("max_reply_bytes"))
+        request_cap = response.get("max_request_bytes")
+        if isinstance(request_cap, int) and not isinstance(request_cap, bool) and request_cap > 0:
+            self._backend.announced_request_cap = request_cap
         raw_tx_id = response.get("tx_id")
         if not isinstance(raw_tx_id, str):
             raise DataLayerUnavailableError(
@@ -2160,6 +3229,47 @@ class _ProxyTransaction:
             )
         self._connection.tx_id = UUID(raw_tx_id)
         return self
+
+    async def _roll_back_begun(self, begin: asyncio.Future[dict[str, Any]]) -> None:
+        """roll back the session a begin opened for a caller cancelled while it waited: once the begin is answered,
+        ``l3.tx.rollback`` for its ``tx_id``. A begin that failed opened nothing; a rollback that fails is logged, and
+        the hub's idle sweep ends the session as before.
+
+        :param begin: the begin's request, running
+        :ptype begin: asyncio.Future[dict[str, Any]]
+        :return: nothing
+        :rtype: None
+        """
+        try:
+            response = await begin
+        except (
+            Exception
+        ) as exc:  # prawduct:allow prawduct/broad-except -- said, never raised: no caller waits for this task
+            contain(
+                exc,
+                log=_logger,
+                what="a begin for a cancelled caller failed or went unanswered; it opened no session to end",
+            )
+            return
+        tx_id = response.get("tx_id")
+        if not response.get("success", False) or not isinstance(tx_id, str):
+            return
+        payload: dict[str, Any] = {
+            "correlation_id": str(uuid7()),
+            "identity_token": self._backend.forwarded_identity_token(),
+            "tx_id": tx_id,
+        }
+        try:
+            await self._connection.tx_request(Subjects.l3_tx("rollback", namespace=self._backend.ns).path, payload)
+        except (
+            Exception
+        ) as exc:  # prawduct:allow prawduct/broad-except -- logged; the hub's idle sweep rolls the session back
+            contain(
+                exc,
+                log=_logger,
+                what="a transaction begun for a cancelled caller could not be rolled back; the hub's idle sweep ends it",
+                extra={"tx_id": tx_id},
+            )
 
     async def __aexit__(
         self,
@@ -2192,13 +3302,36 @@ class _ProxyTransaction:
             "tx_id": str(tx_id),  # convert at border: NATS l3.tx.commit/rollback request payload field
         }
         action: Literal["commit", "rollback"] = "rollback" if exc_type is not None else "commit"
+        folded: dict[str, dict[tuple[str, ...], Any]] = {}
+        for table, rows in self._connection.tx_changed_rows:
+            held = folded.setdefault(table, {})
+            for row in rows:
+                held[tuple(str(each) for each in row["ids"])] = row
+        named = {table: list(rows.values()) for table, rows in folded.items() if rows}
+        self._connection.tx_changed_rows = ()
+        if action == "commit" and named:
+            payload[CHANGED_ROWS_FIELD] = named
+        files = named_delta_files() if action == "commit" else {}
+        if files:
+            # saved before this commit; the broker names each in the epoch records it writes for the commit
+            payload[DELTA_FILES_FIELD] = files
+            scopes = named_commit_scopes()
+            if scopes:
+                # the states the commit touched: a record the broker writes keys unknown names them, so a lost
+                # delta file of a commit too big to list is recovered by its states, never the table (decision 31)
+                payload[COMMIT_SCOPES_FIELD] = list(scopes)
+        s_min = named_commit_s_min() if action == "commit" else None
+        if s_min is not None:
+            # the lowest row epoch the commit stamped: the broker names it on every epoch record of the commit, so a
+            # restore's scrub proves its margin held (design-append-only-l3.md, decision 3)
+            payload[COMMIT_S_MIN_FIELD] = s_min
         subject = Subjects.l3_tx(action, namespace=self._backend.ns).path
         if action == "rollback":
             # nothing the session wrote lands, so no collection settling it may be handed a token
             forget_reply_generations("its transaction was rolled back")
         try:
             try:
-                response = await self._backend.nats_request(subject, payload)
+                response = await self._connection.tx_request(subject, payload)
             except DataLayerUnavailableError as exc:
                 # no reply, so the commit's outcome is unknown: hand out no earlier commit's token
                 forget_reply_generations(f"its {action} got no reply")

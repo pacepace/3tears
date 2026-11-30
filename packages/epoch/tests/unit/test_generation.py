@@ -1,28 +1,37 @@
-"""collection write generations over the epoch bucket.
+"""collection write generations over the epoch change log.
 
 The contract this pins:
 
-- a table's first read mints an incarnation and returns the same token until a write advances it;
-- every advance changes the token, and concurrent advances are all counted;
-- a bucket emptied by a broker restart yields a token that matches nothing issued before it;
+- a table's first read declares the log and returns the same token until a write advances it;
+- every advance changes the token, and concurrent advances each get their own epoch, none lost;
+- a log lost by a broker restart yields tokens that match nothing issued before it;
 - every failure reaches the caller as ``GenerationUnavailableError``, never as a stale token.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from contextlib import aclosing
+from datetime import timedelta
 
 import pytest
 
 from threetears.core.collections.generation import GenerationSource
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
-from threetears.epoch import EpochGenerationSource
+from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
+from threetears.epoch import (
+    EPOCH_CHANGES_BUCKET,
+    EpochGenerationReader,
+    EpochGenerationSource,
+    GenerationReader,
+    generation_kv_key,
+)
 from threetears.nats import KvError
-from threetears.nats.subjects import Subjects, set_default_namespace
+from threetears.nats.subjects import set_default_namespace
 
 _TABLE = "revocation_standing"
+#: a watch on an absent log looks again this often in these tests, not the production second
+_QUICK = timedelta(milliseconds=10)
 
 
 @pytest.fixture(autouse=True)
@@ -30,8 +39,8 @@ def _namespace() -> None:
     set_default_namespace("genprobe")
 
 
-async def _epochs_bucket(client: FakeNatsClient) -> FakeKvBucket:
-    return await client.kv_bucket(name="epochs")
+def _log(client: FakeNatsClient) -> FakeChangeLog:
+    return client.change_log(EPOCH_CHANGES_BUCKET)
 
 
 class TestTheTokenChangesExactlyWhenItShould:
@@ -79,7 +88,7 @@ class TestTheTokenChangesExactlyWhenItShould:
         for _ in range(3):
             await source.advance(_TABLE)
             earlier.add(await source.current(_TABLE))
-        (await _epochs_bucket(client)).wipe()
+        _log(client).vanish()
         later = {await source.current(_TABLE)}
         for _ in range(3):
             await source.advance(_TABLE)
@@ -91,7 +100,7 @@ class TestTheTokenChangesExactlyWhenItShould:
         client = FakeNatsClient()
         source = EpochGenerationSource(client)
         before = await source.current(_TABLE)
-        (await _epochs_bucket(client)).wipe()
+        _log(client).vanish()
         await source.advance(_TABLE)
         after = await source.current(_TABLE)
         assert after.rpartition(":")[0] != before.rpartition(":")[0]
@@ -99,25 +108,66 @@ class TestTheTokenChangesExactlyWhenItShould:
 
 class TestFailuresAreNeverAToken:
     @pytest.mark.asyncio
-    async def test_a_malformed_value_is_unavailable(self) -> None:
+    async def test_a_malformed_record_is_unavailable(self) -> None:
         client = FakeNatsClient()
-        bucket = await _epochs_bucket(client)
-        await bucket.put(key=Subjects.collection_generation_epoch(_TABLE).path, value=b"not-a-generation")
+        source = EpochGenerationSource(client)
+        before = await source.current(_TABLE)
+        seq = await _log(client).append(generation_kv_key(_TABLE), b"not-a-record", msg_id="m1")
+        token = f"{before.rpartition(':')[0]}:{seq}"
+        with pytest.raises(GenerationUnavailableError):
+            await EpochGenerationReader(client).change(_TABLE, token)
+        with pytest.raises(GenerationUnavailableError):
+            await EpochGenerationReader(client).changes_after(_TABLE, before, token)
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_store_is_unavailable(self) -> None:
+        client = FakeNatsClient()
+        _log(client).unreachable = KvError("broker unreachable")
         source = EpochGenerationSource(client)
         with pytest.raises(GenerationUnavailableError):
             await source.current(_TABLE)
         with pytest.raises(GenerationUnavailableError):
             await source.advance(_TABLE)
 
-    @pytest.mark.asyncio
-    async def test_an_unreachable_store_is_unavailable(self) -> None:
-        # parity-exempt: a client whose only method raises the transport failure under test
-        class _Unreachable:
-            async def kv_bucket(self, **_: Any) -> Any:
-                raise KvError("broker unreachable")
 
-        source = EpochGenerationSource(_Unreachable())  # type: ignore[arg-type]
-        with pytest.raises(GenerationUnavailableError):
-            await source.current(_TABLE)
-        with pytest.raises(GenerationUnavailableError):
-            await source.advance(_TABLE)
+class TestAWatchOnALogNotYetDeclaredWaitsForIt:
+    """a follower starts before any write declares the log: an absent log is a table with no epoch yet."""
+
+    @pytest.mark.asyncio
+    async def test_it_yields_nothing_and_raises_nothing_while_the_log_is_absent(self) -> None:
+        client = FakeNatsClient()
+        assert await _log(client).state() is None
+        async with aclosing(EpochGenerationReader(client, absent_log_poll=_QUICK).watch(_TABLE)) as pushed:
+            first = asyncio.ensure_future(anext(pushed))
+            await asyncio.sleep(0.1)
+            assert not first.done()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+    @pytest.mark.asyncio
+    async def test_the_first_write_that_declares_the_log_is_pushed(self) -> None:
+        client = FakeNatsClient()
+        async with aclosing(EpochGenerationReader(client, absent_log_poll=_QUICK).watch(_TABLE)) as pushed:
+            first = asyncio.ensure_future(anext(pushed))
+            await asyncio.sleep(0.05)
+            written = await EpochGenerationSource(client).advance(_TABLE)
+            assert await asyncio.wait_for(first, timeout=1) == written
+            again = await EpochGenerationSource(client).advance(_TABLE)
+            assert await asyncio.wait_for(anext(pushed), timeout=1) == again
+
+    @pytest.mark.asyncio
+    async def test_a_connection_that_closes_while_it_waits_ends_the_watch_as_a_close(self) -> None:
+        client = FakeNatsClient()
+        async with aclosing(EpochGenerationReader(client, absent_log_poll=_QUICK).watch(_TABLE)) as pushed:
+            first = asyncio.ensure_future(anext(pushed))
+            await asyncio.sleep(0.05)
+            client.is_closed = True  # type: ignore[attr-defined]
+            with pytest.raises(KvError, match="connection closed"):
+                await asyncio.wait_for(first, timeout=1)
+
+
+def test_the_reader_is_what_a_marking_follower_types_it_as() -> None:
+    """A parameter typed ``GenerationReader`` takes the platform's reader, statically and at run time."""
+    reader: GenerationReader = EpochGenerationReader(FakeNatsClient())
+    assert isinstance(reader, GenerationReader)

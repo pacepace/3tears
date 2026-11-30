@@ -10,8 +10,8 @@ the real collections against real Postgres. The contract this pins (epoch-task-0
 - a heard row evicts exactly the entries it reaches and leaves every other entry;
 - the raw-SQL writes of :class:`RoleAssignmentCollection` (the ensure and the revoke) are announced
   with their advance, and a revoke that matches nothing advances nothing;
-- a missed broadcast is caught by the follower, by a pass or by the key watcher, and empties only
-  the layer derived from that table.
+- a missed broadcast is caught by the follower, by a pass or by the key watcher, and its epoch's
+  change record evicts only the entries its row reaches.
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ from typing import Any
 
 import asyncpg
 import pytest
+import pytest_asyncio
+from pydantic import BaseModel
 
 from threetears.agent.acl import (
     ActorMembershipKey,
@@ -43,6 +45,7 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.epoch import (
+    EPOCH_CHANGES_BUCKET,
     EpochGenerationReader,
     EpochGenerationSource,
     TableFollower,
@@ -51,12 +54,10 @@ from threetears.epoch import (
 )
 from threetears.nats import set_default_namespace
 
-from .access_tables_ddl import ACCESS_TABLE_NAMES, ACCESS_TABLES_DDL
+from .access_schema import ACCESS_TABLE_NAMES, access_pool, access_schema, empty_tables, loosen_parents
 
-pytestmark = pytest.mark.integration
-
-_DDL = ACCESS_TABLES_DDL
-_TABLES = ACCESS_TABLE_NAMES
+# one schema the acl migrations built, for the module's tests (each starts from empty tables)
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio(loop_scope="module")]
 
 
 @pytest.fixture(autouse=True)
@@ -64,23 +65,30 @@ def _namespace() -> None:
     set_default_namespace("aclgen")
 
 
-@pytest.fixture
-async def pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
-    from threetears.core.collections import init_connection
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def _module_schema(db_container: str) -> AsyncIterator[str]:
+    """a schema of the module's own holding the access tables the acl migrations built, their parents' foreign keys
+    dropped: the tests write memberships and grants of groups, roles and namespaces they never create; built once, as a
+    build is slow on YugabyteDB. Its name.
+    """
+    async with access_schema(db_container, "aclgen") as schema:
+        pool = await access_pool(db_container, schema, max_size=1)
+        try:
+            await loosen_parents(pool)
+        finally:
+            await pool.close()
+        yield schema
 
-    pg: asyncpg.Pool = await asyncpg.create_pool(db_container, min_size=1, max_size=4, init=init_connection)
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def pool(db_container: str, _module_schema: str) -> AsyncIterator[asyncpg.Pool]:
+    """a pool on the module's schema, its access tables emptied for this test."""
+    pool = await access_pool(db_container, _module_schema, max_size=4)
     try:
-        async with pg.acquire() as conn:
-            for table in _TABLES:
-                await conn.execute(f"DROP TABLE IF EXISTS {table}")
-            for ddl in _DDL:
-                await conn.execute(ddl)
-        yield pg
+        await empty_tables(pool)
+        yield pool
     finally:
-        async with pg.acquire() as conn:
-            for table in _TABLES:
-                await conn.execute(f"DROP TABLE IF EXISTS {table}")
-        await pg.close()
+        await pool.close()
 
 
 class _Lossy(FakeNatsClient):
@@ -90,10 +98,12 @@ class _Lossy(FakeNatsClient):
         super().__init__()
         self.deaf = False
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self, *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+    ) -> None:
         if self.deaf:
             return
-        await super().publish(subject=subject, message=message, reply_to=reply_to)
+        await super().publish(*args, subject=subject, message=message, reply_to=reply_to)
 
 
 def _config() -> DefaultCoreConfig:
@@ -141,7 +151,7 @@ class _Follower:
         self.unbind = bind_acl_cache_to_access_tables(self.registry, self.cache)
 
     async def start(self) -> None:
-        await self.registry.start_invalidation_listener(self.bus)  # type: ignore[arg-type]
+        await self.registry.start_invalidation_listener(self.bus)
         for table in ACCESS_TABLES:
             self.registry.follow_generation(table)
         await generation_catchup_tick(self.registry, self.reader)
@@ -164,8 +174,14 @@ class _Follower:
 
 
 async def _count(bus: FakeNatsClient, table: str) -> int | None:
-    raw = await (await bus.kv_bucket(name="epochs")).get(key=generation_kv_key(table))
-    return None if raw is None else int(raw.decode().rpartition(":")[2])
+    """how many epochs the change log holds for the table; ``None`` before the log exists."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    if await log.state() is None:
+        return None
+    count, seq = 0, 0
+    while (entry := await log.next_after(generation_kv_key(table), seq)) is not None:
+        count, seq = count + 1, entry.seq
+    return count
 
 
 @pytest.fixture
@@ -176,7 +192,7 @@ def bus() -> _Lossy:
 async def _pods(pool: asyncpg.Pool, bus: _Lossy) -> tuple[_Writer, _Follower]:
     writer, follower = _Writer(pool, bus), _Follower(bus)
     # each table's generation exists before the follower first looks, as on a running platform
-    for table in _TABLES:
+    for table in ACCESS_TABLE_NAMES:
         await writer.registry.generation_source.advance(table)  # type: ignore[union-attr]
     await follower.start()
     return writer, follower
@@ -343,17 +359,17 @@ class TestANamespaceRowEvictsWhatWasResolvedForIt:
         assert await generation_catchup_tick(follower.registry, follower.reader) == 0
 
 
-class TestAMissedBroadcastEmptiesOnlyItsTablesLayer:
+class TestAMissedBroadcastEvictsOnlyWhatItsRowReaches:
     async def test_by_one_pass(self, pool: asyncpg.Pool, bus: _Lossy) -> None:
         writer, follower = await _pods(pool, bus)
         ada, group, ns = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         follower.seed(("user", ada), ("user", uuid.uuid4()), groups=((group, ns, frozenset()),))
         bus.deaf = True
-        await writer.add_member(uuid.uuid4(), "user", uuid.uuid4())
+        await writer.add_member(uuid.uuid4(), "user", ada)
         bus.deaf = False
         assert follower.cache.membership_size == 2  # nothing heard yet
         assert await generation_catchup_tick(follower.registry, follower.reader) == 1
-        assert follower.cache.membership_size == 0
+        assert follower.cache.membership_size == 1, "the epoch's record evicted ada and no one else"
         assert follower.holds_group(group, ns)
 
     async def test_by_the_key_watcher(self, pool: asyncpg.Pool, bus: _Lossy) -> None:
@@ -369,7 +385,7 @@ class TestAMissedBroadcastEmptiesOnlyItsTablesLayer:
             assert follower.holds_group(group, ns)
             bus.deaf = True
             await writer.assignments.ensure_group_role_assignment(
-                group_id=uuid.uuid4(), role_id=uuid.uuid4(), scope_type="all", scope_id=None
+                group_id=group, role_id=uuid.uuid4(), scope_type="all", scope_id=None
             )
             bus.deaf = False
             for _ in range(50):
@@ -384,15 +400,15 @@ class TestAMissedBroadcastEmptiesOnlyItsTablesLayer:
 
 
 class TestOneCallBindsAndFollows:
-    async def test_follow_access_tables_evicts_heard_rows_drops_missed_ones_and_reports_health(
+    async def test_follow_access_tables_evicts_heard_and_missed_rows_and_reports_health(
         self, pool: asyncpg.Pool, bus: _Lossy
     ) -> None:
         writer = _Writer(pool, bus)
-        for table in _TABLES:
+        for table in ACCESS_TABLE_NAMES:
             await writer.registry.generation_source.advance(table)  # type: ignore[union-attr]
         registry = CollectionRegistry()
         registry.configure(l2_client=bus, kv_key_scope="pod")
-        await registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+        await registry.start_invalidation_listener(bus)
         loader: Any = object()
         cache = AclCache(membership_loader=loader, grant_loader=loader)
         following = follow_access_tables(registry, cache, EpochGenerationReader(bus), grace=timedelta(milliseconds=50))
@@ -409,7 +425,7 @@ class TestOneCallBindsAndFollows:
             assert cache.get_membership(ActorMembershipKey("user", ada)) is None
             assert cache.get_membership(ActorMembershipKey("user", bob)) is not None
             bus.deaf = True
-            await writer.add_member(uuid.uuid4(), "user", uuid.uuid4())
+            await writer.add_member(uuid.uuid4(), "user", bob)
             bus.deaf = False
             for _ in range(50):
                 if cache.membership_size == 0:

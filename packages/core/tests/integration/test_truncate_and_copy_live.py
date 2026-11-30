@@ -37,6 +37,7 @@ from threetears.core.collections.schema_backed import (
 )
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 pytestmark = pytest.mark.integration
 
@@ -54,6 +55,7 @@ _SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=TEST_L1_TABLE,
 )
 
 
@@ -110,7 +112,7 @@ async def test_a_table_is_emptied_and_loaded_again_with_copy(pool: asyncpg.Pool)
     async with pool.acquire() as conn, CallerTransaction(conn):
         await collection.save_rows(_rows("old", 50), conn=conn)
 
-    await collection.truncate()
+    await collection.reset()
     assert await pool.fetchval("SELECT count(*) FROM lsf_rows") == 0
     # the DDL lock was released: no session still holds an advisory lock
     assert await pool.fetchval("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == 0
@@ -153,8 +155,8 @@ async def test_a_copy_naming_a_key_already_held_rolls_the_whole_transaction_back
     assert await pool.fetchval("SELECT count(*) FROM lsf_rows") == 1
 
 
-async def test_truncating_an_empty_table_twice_is_safe(pool: asyncpg.Pool) -> None:
+async def test_resetting_an_empty_table_twice_is_safe(pool: asyncpg.Pool) -> None:
     collection = _collection(pool)
-    await collection.truncate()
-    await collection.truncate()
+    await collection.reset()
+    await collection.reset()
     assert await pool.fetchval("SELECT count(*) FROM lsf_rows") == 0

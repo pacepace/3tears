@@ -34,7 +34,7 @@ Pinned here, through a real store, the bundle, both reports, the frontier and a 
 Mutations that turn this file red: reading ``scored`` or ``all_observed`` for an undeclared cost or latency
 measure in ``summary_population``; widening ``delivered_a_turn`` to every candidate failure; the frontier's
 latency or cost not asking ``delivered_a_turn``; ``_accuracy_leaves`` reading a failure's ``match`` as a hit;
-dropping ``_failures_as_misses``; dropping ``n_no_turn`` from ``_cell_measures``; leaving the blank under an
+dropping ``failures_as_misses``; dropping ``n_no_turn`` from ``cell_measures``; leaving the blank under an
 all-failed stratum's cost or latency in the strata table.
 """
 
@@ -53,7 +53,6 @@ from threetears.evals.analysis import (
     TableBlock,
     assemble_context_bundle,
     build_code_only_report,
-    build_report,
     inspect_campaign_bundle,
 )
 from threetears.evals.analysis.arms import short_digest
@@ -315,16 +314,16 @@ class TestTheRunnerCountsTheTurnsDelivered:
         assert count_delivered_turns([], reported=0) == 0
 
     def test_otherwise_the_turn_records_its_trace_stamps(self) -> None:
-        trace = [{"role": "user"}, {"turn_record": {}}, {"role": "user"}, {"turn_record": {}}]
+        trace: list[dict[str, Any]] = [{"role": "user"}, {"turn_record": {}}, {"role": "user"}, {"turn_record": {}}]
         assert count_delivered_turns(trace, reported=None) == 2
 
     def test_with_neither_nothing_counted(self) -> None:
         assert count_delivered_turns([{"role": "user"}], reported=None) is None
 
     async def test_a_quick_call_stores_one_turn_answered_and_none_refused(self) -> None:
-        comparison = await Eval(_QUICK_CASES, {"control": _guess, "candidate": _refuse}, ["label"], k=1).run(
-            store=":memory:", scope="all-failed-turns"
-        )
+        comparison = await Eval(
+            _QUICK_CASES, {"control": _guess, "candidate": _refuse}, ["label"], k=1, name="control vs candidate"
+        ).run(store=":memory:", scope="all-failed-turns")
         bundle = off_loop(inspect_campaign_bundle, comparison.host, comparison.campaign_id, "all-failed-turns").bundle
         stored = [
             result
@@ -358,11 +357,8 @@ class TestCostAndLatencyAreReadOverTurnsTaken:
         # `cost_usd` is measuring spend, so every dollar billed counts — the refusals' too, as the pivot, the
         # history series and a run summary's program total read it.
         spend = summaries["cost_usd"]
-        assert (spend.mean, spend.n, spend.population) == (
-            pytest.approx((2 * 0.002 + 2 * 0.0001) / 4),
-            4,
-            "all_observed",
-        )
+        assert spend.mean == pytest.approx((2 * 0.002 + 2 * 0.0001) / 4)
+        assert (spend.n, spend.population) == (4, "all_observed")
 
     def test_a_cell_s_measuring_spend_is_the_run_summary_s_program_mean(self) -> None:
         """One population for `cost_usd` on every surface: the cell, the run summary, the pivot and history."""
@@ -371,7 +367,7 @@ class TestCostAndLatencyAreReadOverTurnsTaken:
         arms = _three_arms()
         spend = _summaries(_cell(_bundle(arms), _FLAKY))["cost_usd"]
         (program,) = compute_cost_summary(arms[_FLAKY]).values()
-        assert (spend.mean, spend.n) == (pytest.approx(program["mean_cost_usd"]), program["n_cost_usd"])
+        assert spend.mean == pytest.approx(program["mean_cost_usd"]) and spend.n == program["n_cost_usd"]
 
     def test_the_failures_still_count_against_the_arm_in_its_pass_rate(self) -> None:
         rate = _summaries(_cell(_bundle(), _FLAKY))[_CHECK_RATE]
@@ -546,7 +542,9 @@ class TestAnArmWhereNoResultTookATurn:
         loaded = storage.load_analysis(analysis.id, analysis.scope_id)
         assert loaded is not None
 
-        table = _table(build_report(loaded), "scoreboard")
+        # Its aspect's page is code's, over the bundle frozen with it.
+        (held,) = loaded.aspects
+        table = _table(_code_only(AnalysisContextBundle.from_dict(dict(held.bundle))), "scoreboard")
         assert _row(table, _REFUSING)["other"] == 4
         assert _row(table, _REFUSING)["cost"] is None
 
@@ -715,9 +713,9 @@ async def _refuse(case: Mapping[str, Any]) -> str:
 
 class TestAQuickClassifierLandsItsRefusalAsAMiss:
     async def _comparison(self) -> Result:
-        return await Eval(_QUICK_CASES, {"control": _guess, "candidate": _refuse}, ["label"], k=2).run(
-            store=":memory:", scope=_QUICK_SCOPE
-        )
+        return await Eval(
+            _QUICK_CASES, {"control": _guess, "candidate": _refuse}, ["label"], k=2, name="control vs candidate"
+        ).run(store=":memory:", scope=_QUICK_SCOPE)
 
     async def test_the_refusing_arm_has_an_accuracy_and_its_refusals_are_unusable_answers(self) -> None:
         comparison = await self._comparison()
@@ -760,7 +758,7 @@ class TestUnmeasuredCostIsReadOverTurnsTaken:
         assert [cell.variant_key for cell in bundle.cost_unmeasured_cells] == [flaky.variant_key]
         # Measuring spend states what was billed and over how many: the two refusals, never the unpriced turns.
         spend = _summaries(flaky)["cost_usd"]
-        assert (spend.mean, spend.n) == (pytest.approx(0.0001), 2)
+        assert spend.mean == pytest.approx(0.0001) and spend.n == 2
 
 
 # =============================================================================

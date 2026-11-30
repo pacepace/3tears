@@ -26,23 +26,36 @@ scenario C — downgrade rolls back the most-recent migration
     apply both, downgrade one step, assert the second migration's
     changes are reverted and its bookkeeping row is gone.
 
-the suite is guarded by ``@pytest.mark.integration`` and skips if
-Docker is unavailable.
+the suite is guarded by ``@pytest.mark.integration``. Without a Postgres
+(no Docker, off the pool) it skips; the pool's integration suite fails instead.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import asyncpg
 import pytest
+from threetears.agent.memory.migrations import register as register_memory
+from threetears.agent.tools.migrations import register as register_tools
+from threetears.agent.workspace.migrations import register as register_workspace
+from threetears.conversations.migrations import register as register_conversations
 from threetears.core.data.migrations import (
     MigrationFailedError,
     MigrationRunner,
     MigrationScope,
     PackageMigrations,
+    diff_expected_live,
+    parse_ddl_to_expected,
+    snapshot_live_schema,
 )
+
+# the agent packages' migrations are imported here at the module's top, never inside a test: importing them loads
+# threetears.langgraph (langchain's agents and middleware), ~0.7 s of CPU that held the test's event loop past
+# threetears.core.testing.loop_stall's limit when it ran inside the coroutine
+from threetears.langgraph.migrations import register as register_langgraph
 
 
 # canonical testcontainer harness -- single ``pytest_plugins`` entry
@@ -169,7 +182,7 @@ async def pg_schema(pg_url: str) -> AsyncIterator[tuple[str, str]]:
     :return: tuple of (pg url, fresh schema name)
     :rtype: tuple[str, str]
     """
-    schema = f"it_{id(object())}".lower()
+    schema = f"it_{uuid.uuid4().hex}".lower()
     schema = schema.replace("-", "_")
     conn = await asyncpg.connect(pg_url)
     try:
@@ -198,12 +211,6 @@ def _build_composed_agent_runner() -> MigrationRunner:
     :return: runner with every agent-scope package registered
     :rtype: MigrationRunner
     """
-    from threetears.agent.memory.migrations import register as register_memory
-    from threetears.agent.tools.migrations import register as register_tools
-    from threetears.agent.workspace.migrations import register as register_workspace
-    from threetears.conversations.migrations import register as register_conversations
-    from threetears.langgraph.migrations import register as register_langgraph
-
     runner = MigrationRunner()
     register_conversations(runner)
     register_tools(runner)
@@ -229,13 +236,13 @@ class TestScenarioAFreshApply:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = _AsyncpgStore(conn)
-            count = await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            count = await runner.apply_for_agent_schema(store)
             assert count > 0
             # _schema_migrations row count must match applied count
             rows = await conn.fetch(f'SELECT version, package FROM "{schema}"._schema_migrations')
             assert len(rows) == count
             # re-apply is a no-op
-            count2 = await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            count2 = await runner.apply_for_agent_schema(store)
             assert count2 == 0
         finally:
             await conn.close()
@@ -272,7 +279,7 @@ class TestScenarioBMidSequenceRollback:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = _AsyncpgStore(conn)
             with pytest.raises(MigrationFailedError) as exc_info:
-                await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+                await runner.apply_for_agent_schema(store)
             assert "conversations:99" in str(exc_info.value)
 
             # the failing version must NOT be present in bookkeeping
@@ -342,7 +349,7 @@ class TestScenarioCDowngrade:
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = _AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
             # both tables exist
             rows = await conn.fetch(
                 "SELECT table_name FROM information_schema.tables "
@@ -355,7 +362,7 @@ class TestScenarioCDowngrade:
             count = await runner.downgrade_for_scope(
                 store,
                 MigrationScope.AGENT,
-                steps=1,  # type: ignore[arg-type]
+                steps=1,
             )
             assert count == 1
             rows = await conn.fetch(
@@ -385,19 +392,13 @@ class TestDriftDetection:
         :param pg_schema: (url, schema) tuple from fixture
         :ptype pg_schema: tuple[str, str]
         """
-        from threetears.core.data.migrations import (
-            diff_expected_live,
-            parse_ddl_to_expected,
-            snapshot_live_schema,
-        )
-
         url, schema = pg_schema
         runner = _build_composed_agent_runner()
         conn = await asyncpg.connect(url)
         try:
             await conn.execute(f'SET search_path TO "{schema}", public')
             store = _AsyncpgStore(conn)
-            await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_agent_schema(store)
 
             # hand-add a column to one of the runner-created tables
             await conn.execute("ALTER TABLE conversations ADD COLUMN rogue_col TEXT")
@@ -417,7 +418,7 @@ class TestDriftDetection:
 
             preview = await runner.preview_for_scope(
                 _EmptyStore(),
-                MigrationScope.AGENT,  # type: ignore[arg-type]
+                MigrationScope.AGENT,
             )
             expected = parse_ddl_to_expected(preview.captured_ddl())
             live = await snapshot_live_schema(store)

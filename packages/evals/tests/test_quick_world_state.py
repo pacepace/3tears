@@ -9,7 +9,7 @@ was.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, Literal
 
 import pytest
@@ -21,6 +21,15 @@ from threetears.evals.quick.world import ToolRefused
 from threetears.evals.schema import RecordedCall
 from threetears.evals.run import get_result_trace, list_results, list_runs, list_templates
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.clock_support import frozen_clock
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock() -> Iterator[None]:
+    """Nothing here asserts on the time, so every stamp the code under test makes reads a frozen clock, not the wall's."""
+    with frozen_clock():
+        yield
+
 
 SCOPE = "quick-world-state-tests"
 
@@ -52,7 +61,7 @@ def start(case: Mapping[str, Any]) -> dict[str, Any]:
 
 
 #: Each case states its lamp and darkness (read as ``variation.*``), and starts its world from them.
-CASES = [
+CASES: list[dict[str, Any]] = [
     {"lamp": "off", "dark": True, "world": {"lamp": "off", "dark": True}},
     {"lamp": "on", "dark": False, "world": {"lamp": "on", "dark": False}},
 ]
@@ -119,15 +128,15 @@ def test_a_check_unevaluable_against_a_starting_state_loses_only_its_own_baselin
     assert baseline == {LIT_IFF_DARK: 0}
 
 
-async def test_a_check_doing_nothing_passes_in_every_case_never_reads_as_a_measurement() -> None:
+async def test_a_check_doing_nothing_passes_in_every_case_is_never_shown_to_measure_the_behaviour() -> None:
     never_needless = 'all(it.to != variation.lamp for it in calls("room.switch"))'
     summary = (await Eval(CASES, room()(sensible), [never_needless], k=1).run(store=":memory:")).summary
     (goal,) = summary.goal_checks
     assert (goal.passed, goal.n, goal.did_nothing_passed, goal.did_nothing_cases) == (2, 2, 2, 2)
     (line,) = [line for line in summary.render().splitlines() if "goal check" in line]
     assert line.endswith(
-        "passed 2/2 — NOT A MEASUREMENT: a candidate that did nothing passes it in 2 of 2 case(s), "
-        "so this pass rate does not beat doing nothing"
+        "passed 2/2 — unproven: no control shows it can tell acting from doing nothing; a candidate that did nothing "
+        "might pass it, so it is not shown to measure the behaviour; at launch one passed it in 2 of 2 case(s)"
     )
 
 
@@ -140,7 +149,8 @@ async def test_a_call_that_succeeds_is_recorded_for_calls_and_one_the_world_refu
         with pytest.raises(ValueError, match="no tool 'shout'"):
             await tools.call("shout")
         await tools.call("switch", to="on")
-        return await tools.call("switch", to="on")
+        said: str = await tools.call("switch", to="on")
+        return said
 
     once = 'call_count("room.switch") <= 1'
     ev = Eval(CASES[:1], room()(sloppy), [once], k=1)
@@ -155,7 +165,8 @@ async def test_a_call_that_succeeds_is_recorded_for_calls_and_one_the_world_refu
 async def test_a_tool_that_raises_excludes_the_cell_as_the_rigs_fault() -> None:
     async def presses(case: Mapping[str, Any], tools: Any) -> str:
         """Press the broken relay."""
-        return await tools.call("broken")
+        said: str = await tools.call("broken")
+        return said
 
     summary = (await Eval(CASES[:1], room()(presses), [LIT_IFF_DARK], k=1).run(store=":memory:")).summary
     assert (summary.n_scored, summary.n_candidate_failed, summary.n_excluded) == (0, 0, 1)
@@ -206,7 +217,7 @@ async def test_a_world_less_eval_is_unchanged_it_opens_no_world_and_keeps_no_led
         return int(case["n"]) * 2
 
     def even(case: Mapping[str, Any], answer: Any) -> bool:
-        return answer % 2 == 0
+        return bool(answer % 2 == 0)
 
     ev = Eval([{"n": 1}], double, [even], k=1)
     host = as_host([ev], store=":memory:")

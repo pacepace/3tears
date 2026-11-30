@@ -37,9 +37,12 @@ failing the list, as does the operator's scan that names such rows (:meth:`EvalS
 from __future__ import annotations
 
 import inspect
+from contextlib import contextmanager
 from dataclasses import dataclass
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import islice
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, cast
 
 from pydantic import ValidationError
@@ -53,6 +56,9 @@ from threetears.evals.kernel.campaign import (
     EvalSweep,
     generation_slot_id,
 )
+from threetears.evals.kernel.analyst_gap import EvalAnalystGap
+from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession, report_session_id
+from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
 from threetears.evals.schema.base import EvalBaseModel, EvalDocumentModel
 from threetears.evals.kernel.errors import (
     ConflictError,
@@ -96,9 +102,28 @@ from threetears.evals.schema.models import (
     current_revision,
 )
 from threetears.evals.schema.out_of_run_spend import KnownOutOfRunPurpose, OutOfRunSpend, OutOfRunSpendStore
-from threetears.evals.schema.store_port import DocumentStore, StoreClock, StoreConflict, refuse_on_event_loop
+from threetears.evals.schema.store_port import (
+    DocumentStore,
+    GroupMeasure,
+    ResultReadings,
+    StoreClock,
+    StoreConflict,
+    check_grouping,
+    fold_groups,
+    grouped_narrowed,
+    narrow_items,
+    page_by_doc_type,
+    refuse_on_event_loop,
+)
 from threetears.evals.schema.logs import get_logger
-from threetears.evals.kernel.run_pages import ResultKey
+from threetears.evals.kernel.run_pages import (
+    VERBATIM_RESULT_FIELDS,
+    ResultKey,
+    RunResultsStore,
+    UnreadableResultKey,
+)
+from threetears.evals.kernel.phase_log import charged, served_by
+from threetears.evals.kernel.result_reading import GroupsRead, ReadingsRead, ResultReading, SharedValues
 from threetears.evals.kernel.job_leases import RUN_LOST_STATUS, lease_lapsed, leased_kind_of, settle_tolerantly
 
 log = get_logger(__name__)
@@ -150,9 +175,141 @@ _RESULT_KEY_EXCLUDED: Final = (
 )
 
 
+#: The most results one read by id asks the store for on the readings path (:meth:`EvalStorage.iter_result_readings`).
+#: A page's results are hydrated together and dropped once their readings are built, so a page is what a walk holds
+#: whole at once.
+READINGS_PAGE: Final[int] = 1000
+
+#: The most whole analyses a paged walk of a campaign's analyses asks the store for in one read
+#: (:meth:`EvalStorage.iter_analyses_by_campaign`). Each carries every aspect's frozen bundle, so a page is what a
+#: listing holds whole at once, however many analyses the campaign has archived.
+ANALYSES_PAGE: Final[int] = 4
+
+#: The judge's prose a result carries outside any list, which no reading carries
+#: (:class:`~threetears.evals.kernel.result_reading.ResultReading`): its narration and the reserved axes' reasoning.
+_READING_PROSE: Final = ("judge_reasoning", "transcript_score.reasoning", "outcome_score.reasoning")
+
+#: The fields a read of readings leaves out of every stored result it asks for (``exclude``), on either path: the
+#: verbatim fields (:data:`~threetears.evals.kernel.run_pages.VERBATIM_RESULT_FIELDS`), which hold most of a result's
+#: bytes, and the judge's prose outside any list. Each hydrates as none or empty, and no reading carries any of them,
+#: so the readings are those of the whole result.
+_READING_EXCLUDED: Final = (*VERBATIM_RESULT_FIELDS, *_READING_PROSE)
+
+#: The judge's prose inside list items, which no reading carries, left out of each item on the store's path
+#: (``exclude_in_items``): each rubric score's reasoning, and a re-judge's "cannot tell" notes (a re-judge is read for
+#: its spend alone). The prose a list deeper (a repeat's or a second judging's scores) ships: no narrowing reaches it.
+_READING_PROSE_IN_ITEMS: Final[Mapping[str, Sequence[str]]] = {
+    "rubric_scores": ("reasoning",),
+    "judge_rescores": ("cannot_tell",),
+}
+
+
+@contextmanager
+def _read_outage(what: str, *, refusals: tuple[type[Exception], ...] = ()) -> Iterator[None]:
+    """A backend failure inside the block, raised as the :class:`StorageError` (503) every path of a reading seam
+    raises for an outage, on the store's path as on the engine's; a :class:`StorageError` already raised, and the
+    ``refusals`` the read documents as its own answer (``grouped``'s refusal of a grouping), pass through as they are.
+
+    :param what: What was being read, for the message.
+    :ptype what: str
+    :param refusals: The exception types the read raises as a refusal, never as an outage.
+    :ptype refusals: tuple[type[Exception], ...]
+    :raises StorageError: The block raised anything else.
+    """
+    passed: tuple[type[Exception], ...] = (StorageError, *refusals)
+    try:
+        yield
+    # prawduct:ok-broad-except — DB read boundary; re-raised as itself or as a typed eval error
+    except Exception as e:
+        if isinstance(e, passed):
+            raise
+        raise StorageError(f"failed to read {what}: {e}") from e
+
+
+def _runs_in(runs: list[str] | None) -> dict[str, Sequence[Any]] | None:
+    """The ``field_in`` predicate a read of the runs' results makes: none for the whole scope."""
+    return None if runs is None else {"eval_run_id": runs}
+
+
+def _projected(row: Mapping[str, Any], paths: Sequence[str], scope_id: str) -> dict[str, Any]:
+    """A stored row kept only as its id, its scope and type, and the values at ``paths`` (dotted through objects), each
+    where it was: a path that is absent, or runs through something that is not an object, is left out, which a grouped
+    read reads as null, as it reads the whole row.
+
+    :param row: The stored row.
+    :ptype row: Mapping[str, Any]
+    :param paths: The dotted paths to keep.
+    :ptype paths: Sequence[str]
+    :param scope_id: The scope it was read in.
+    :ptype scope_id: str
+    :return: The kept row.
+    :rtype: dict[str, Any]
+    """
+    kept: dict[str, Any] = {"id": row.get("id"), "scope_id": scope_id, "doc_type": "eval_result"}
+    for path in paths:
+        source: Any = row
+        *owners, leaf = path.split(".")
+        target = kept
+        for owner in owners:
+            source = source.get(owner) if isinstance(source, Mapping) else None
+            if not isinstance(source, Mapping):
+                break
+            target = target.setdefault(owner, {})
+        else:
+            if isinstance(source, Mapping) and leaf in source:
+                target[leaf] = source[leaf]
+    return kept
+
+
+def _result_key(item: Mapping[str, Any], run_id: object) -> ResultKey:
+    """One stored result row's key (:class:`~threetears.evals.kernel.run_pages.ResultKey`), read off the row without
+    reconstructing it: every field it names is one a result carries at every schema version.
+
+    :param item: The stored row, as a key read ships it.
+    :ptype item: Mapping[str, Any]
+    :param run_id: The run it was read for, which a refusal names.
+    :ptype run_id: object
+    :return: Its key.
+    :rtype: ResultKey
+    :raises UnreadableResultKey: The row carries no readable id, case, ``k``, model or stored time.
+    """
+    result_id, case_id, k, model = (item.get(name) for name in ("id", "test_case_id", "k_iteration", "model"))
+    scored_at = item.get("scored_at", "")
+    if not (
+        isinstance(result_id, str)
+        and isinstance(case_id, str)
+        and isinstance(k, int)
+        and not isinstance(k, bool)
+        and isinstance(model, str)
+        and isinstance(scored_at, str)
+    ):
+        raise UnreadableResultKey(
+            f"a stored result of eval run {run_id!r} ({result_id!r}) carries no readable id, case, k, model "
+            "or stored time, so the run cannot be read a page at a time"
+        )
+    return ResultKey(result_id, case_id, k, model, scored_at)
+
+
 def _payload_exclusions(elide_payload: frozenset[str]) -> list[str]:
     """The store ``exclude`` paths for payload paths a run read leaves out, in a stable order."""
     return sorted(f"host_payload.{path}" for path in elide_payload)
+
+
+def _archived_predicate(archived: bool | None) -> dict[str, list[Any]] | None:
+    """The ``field_in`` a listing's archive filter reads by: active is ``false``, absent or null, as a model reads a
+    document without the field; archived is ``true``; ``None`` reads both."""
+    if archived is None:
+        return None
+    return {"archived": [True]} if archived else {"archived": [False, None]}
+
+
+def _cut_page(rows: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], tuple[Any, str] | None]:
+    """A page of ``limit`` rows cut from a read of ``limit + 1``, and the next page's ``after``: the page's last row's
+    ``(created_at, id)`` when the read found a row past it, else ``None``."""
+    if len(rows) <= limit:
+        return rows, None
+    page = rows[:limit]
+    return page, (page[-1].get("created_at"), str(page[-1].get("id")))
 
 
 class CaseRecordings(NamedTuple):
@@ -350,6 +507,34 @@ class RunsRead(NamedTuple):
     """The matched rows the model refused, each with why, in the store's order."""
 
 
+class RunsPage(NamedTuple):
+    """One page of a run listing (:meth:`EvalStorage.query_eval_runs_page`): what read, what did not, and where the
+    next page starts."""
+
+    runs: list[EvalRun]
+    """The page's runs that read, settled, whose settled status is the one asked for, newest first."""
+
+    unreadable: list[RefusedRow]
+    """The page's rows the model refused whose stored status is the one asked for, each with why, newest first."""
+
+    rows: int
+    """The rows the store returned for the page, before the model read them and the settled status narrowed them: a
+    page whose ``runs`` and ``unreadable`` together are fewer was narrowed after the read, not short of rows."""
+
+    after: tuple[Any, str] | None
+    """The last row's ``(created_at, id)``, the next page's ``after``; ``None`` when no row remains past this page."""
+
+
+class CampaignsPage(NamedTuple):
+    """One page of a campaign listing (:meth:`EvalStorage.list_campaigns_page`), and where the next page starts."""
+
+    campaigns: list[EvalCampaign]
+    """The page's campaigns, newest first."""
+
+    after: tuple[Any, str] | None
+    """The last campaign's ``(created_at, id)``, the next page's ``after``; ``None`` when none remains past it."""
+
+
 class EvalRunScan(NamedTuple):
     """What a scan of every run in one scope found (:meth:`EvalStorage.scan_eval_runs`): how many read, which did not."""
 
@@ -491,19 +676,16 @@ class LeaseClock(Protocol):
         ...
 
 
-class LeaseStore(JobRecordStore, LeaseClock, Protocol):
+class LeaseStore(JobRecordStore, LeaseClock, RunResultsStore, Protocol):
     """A job record's read-modify-write, a cancel asked of it, and the store's time: what job leases are kept through.
 
     Every job record is renewed, cancelled and written lost the same way (:mod:`threetears.evals.kernel.job_leases`).
-    A run's results are here too: a run written lost has its completeness reconstructed from them in the same write.
+    A run's results are here too, read a page at a time (:class:`~threetears.evals.kernel.run_pages.RunResultsStore`):
+    a run written lost has its completeness reconstructed from them in the same write.
     """
 
     def merge_job_record_fields(self, record_id: str, scope_id: str, fields: dict[str, Any], /) -> bool:
         """See :meth:`EvalStorage.merge_job_record_fields`."""
-        ...
-
-    def query_eval_results_by_run(self, run_id: str, scope_id: str, /) -> list[EvalResult]:
-        """See :meth:`EvalStorage.query_eval_results_by_run`."""
         ...
 
 
@@ -583,11 +765,14 @@ class ResultStore(Protocol):
         run_id: str | None = None,
         test_case_id: str | None = None,
         model: str | None = None,
+        elide: Sequence[str] = (),
     ) -> list[EvalResult]:
         """See :meth:`EvalStorage.query_eval_results`."""
         ...
 
-    def query_eval_results_by_run(self, run_id: str, scope_id: str, /) -> list[EvalResult]:
+    def query_eval_results_by_run(
+        self, run_id: str, scope_id: str, /, *, elide: Sequence[str] = ()
+    ) -> list[EvalResult]:
         """See :meth:`EvalStorage.query_eval_results_by_run`."""
         ...
 
@@ -833,7 +1018,7 @@ _ANALYSIS_HEAVY_FIELDS: tuple[str, ...] = ("aspects", "campaign_bundle", "docume
 
 
 def _analysis_order(document: dict[str, Any]) -> tuple[str, str]:
-    """A stored analysis's place among its campaign's, greatest newest: its ``created_at``, then its id."""
+    """A stored document's place among its kind's, greatest newest: its ``created_at``, then its id."""
     return str(document.get("created_at") or ""), str(document.get("id") or "")
 
 
@@ -1386,6 +1571,69 @@ class EvalStorage:
         items = self._store.by_doc_type("eval_campaign", scope_id, order_by="created_at", descending=True, **field_eq)
         return self._hydrate_all(EvalCampaign, items)
 
+    def list_campaigns_page(
+        self,
+        scope_id: str,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        archived: bool | None = None,
+    ) -> CampaignsPage:
+        """One page of the scope's campaigns, newest first by ``(created_at, id)``, the archive filter in the read.
+
+        Read through :func:`~threetears.evals.schema.store_port.page_by_doc_type`, so a store that declares ``after``
+        pages in its backend and one written before it is read whole and paged here. One row past the page is asked
+        for, so ``after`` is ``None`` exactly when no campaign remains.
+
+        :param scope_id: The scope.
+        :ptype scope_id: str
+        :param limit: The page's size, at least 1.
+        :ptype limit: int
+        :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
+        :ptype after: tuple[Any, str] | None
+        :param archived: Only archived (``True``) or only active (``False``) campaigns; ``None`` for both. A campaign
+            stored without the field, or with it null, is active, as its model reads it.
+        :ptype archived: bool | None
+        :return: The page.
+        :rtype: CampaignsPage
+        :raises UnreadableRecordError: A campaign on the page does not validate under this build's model.
+        """
+        rows = page_by_doc_type(
+            self._store,
+            "eval_campaign",
+            scope_id,
+            order_by="created_at",
+            limit=limit + 1,
+            after=after,
+            field_in=_archived_predicate(archived),
+        )
+        page, after_page = _cut_page(rows, limit)
+        return CampaignsPage(campaigns=self._hydrate_all(EvalCampaign, page), after=after_page)
+
+    def declared_campaigns_holding(self, run_ids: Iterable[str], scope_id: str) -> list[EvalCampaign]:
+        """The scope's declared (not exploratory) campaigns holding any of ``run_ids``, oldest first.
+
+        What an exploratory campaign feeds, asked of the whole scope rather than of one page of a listing, so paging
+        a listing never hides a campaign it feeds. Whether a campaign is exploratory is derived from its aspects
+        (:attr:`~threetears.evals.kernel.campaign.EvalCampaign.exploratory`), never a stored field a read could match,
+        so every campaign of the scope is read and the declared ones holding a run are kept: one read, whatever the
+        number of runs asked about. No run asked about reads nothing.
+
+        :param run_ids: The runs.
+        :ptype run_ids: Iterable[str]
+        :param scope_id: The scope.
+        :ptype scope_id: str
+        :return: The campaigns, oldest first by ``(created_at, id)``.
+        :rtype: list[EvalCampaign]
+        :raises UnreadableRecordError: A campaign of the scope does not validate under this build's model.
+        """
+        wanted = set(run_ids)
+        if not wanted:
+            return []
+        every = self._hydrate_all(EvalCampaign, self._store.by_doc_type("eval_campaign", scope_id))
+        held = [campaign for campaign in every if not campaign.exploratory and wanted & set(campaign.run_ids)]
+        return sorted(held, key=lambda campaign: (campaign.created_at, campaign.id))
+
     # =========================================================================
     # EvalAnalysis / EvalInsight
     # Generated, stored analysis of a campaign + the insights it mints.
@@ -1485,9 +1733,242 @@ class EvalStorage:
         items = self._store.by_doc_type("eval_analysis", scope_id, campaign_id=campaign_id)
         return self._hydrate_all(EvalAnalysis, sorted(items, key=_analysis_order, reverse=True))
 
+    def iter_analyses_by_campaign(self, campaign_id: str, scope_id: str, /) -> Iterator[EvalAnalysis]:
+        """Every analysis of a campaign, newest first as :meth:`list_analyses_by_campaign` orders them, read
+        :data:`ANALYSES_PAGE` at a time.
+
+        For a listing that reads each analysis whole and keeps only a line of it. One key read orders the campaign's
+        analyses with their bundles, memo and resolutions left out (as :meth:`load_reported_analysis` reads them), then
+        the analyses are read by id a page at a time, each page when the walk reaches it. A walk holds one page of whole
+        analyses, never the campaign's every one. An analysis deleted between the key read and its page's read is not
+        yielded.
+
+        :param campaign_id: The campaign.
+        :ptype campaign_id: str
+        :param scope_id: The scope it lives in.
+        :ptype scope_id: str
+        :return: The analyses, newest first.
+        :rtype: Iterator[EvalAnalysis]
+        :raises ValidationError: A stored analysis does not read under this build's model, when its page is read.
+        """
+        keys = self._store.by_doc_type(
+            "eval_analysis", scope_id, campaign_id=campaign_id, exclude=_ANALYSIS_HEAVY_FIELDS
+        )
+        ids = [str(key["id"]) for key in sorted(keys, key=_analysis_order, reverse=True)]
+        del keys
+        for start in range(0, len(ids), ANALYSES_PAGE):
+            page = ids[start : start + ANALYSES_PAGE]
+            place = {analysis_id: index for index, analysis_id in enumerate(page)}
+            rows = self._store.get_many("eval_analysis", page, scope_id)
+            rows.sort(key=lambda row: place.get(str(row.get("id")), len(place)))
+            analyses = self._hydrate_all(EvalAnalysis, rows)
+            # Dropped before the page is handed out, so the walk holds one page's analyses and no copy of their rows.
+            del rows
+            yield from analyses
+
     def delete_analysis(self, analysis_id: str, scope_id: str) -> bool:
         """Delete an analysis by id within a scope."""
         return self._store.delete(analysis_id, scope_id)
+
+    def delete_report_plan(self, plan_id: str, scope_id: str) -> bool:
+        """Delete a report plan, the retired report planner's, by id within a scope, reporting whether there was one:
+        an analysis's delete sweeps the plan it stored, which nothing reads."""
+        return self._store.delete(plan_id, scope_id)
+
+    def save_report_snapshot(self, snapshot: EvalReportSnapshot) -> None:
+        """Persist a report snapshot in the scope it names, only where none is stored under its id.
+
+        A snapshot is immutable and its id is its content's (``report_snapshot_id``), so one already stored under the
+        id holds the same report input and is never written over.
+
+        :raises ConflictError: A snapshot is already stored under its id.
+        :raises StorageError: Any other write failure.
+        """
+        self._save(snapshot.to_dict(), create_only=True)
+
+    def load_report_snapshot(self, snapshot_id: str, scope_id: str) -> EvalReportSnapshot | None:
+        """Load a report snapshot by id within a scope, or ``None`` when none resolves.
+
+        :raises ValidationError: The stored snapshot does not read under this build's model (a regenerable bump).
+        """
+        return self._load(EvalReportSnapshot, snapshot_id, scope_id)
+
+    def report_snapshot_stored(self, snapshot_id: str, scope_id: str, /) -> bool:
+        """Whether a report snapshot is stored under the id in the scope, read without shipping it.
+
+        The cheap form of :meth:`load_report_snapshot` for a reader that only needs to know the snapshot is still
+        there (an analysis listing, which marks a report document whose snapshot is gone): one ``get_many`` that
+        keeps the snapshot's ``id`` alone, so its report input, most of what it weighs, is never shipped. Whether a
+        stored snapshot still reads under this build is not answered; only :meth:`load_report_snapshot` answers that.
+
+        **Provisional:** this method may change before it is declared part of the host contract.
+
+        :param snapshot_id: The snapshot's id.
+        :ptype snapshot_id: str
+        :param scope_id: The scope it lives in.
+        :ptype scope_id: str
+        :return: ``True`` when a document of the snapshot's type is stored under the id; ``False`` when none is.
+        :rtype: bool
+        :raises StorageError: The store failed to answer.
+        """
+        doc_type = EvalReportSnapshot.model_fields["doc_type"].default
+        with _read_outage(f"report snapshot {snapshot_id!r}"):
+            return bool(self._store.get_many(doc_type, [snapshot_id], scope_id, keep=("id",)))
+
+    def delete_report_snapshot(self, snapshot_id: str, scope_id: str) -> bool:
+        """Delete a report snapshot by id within a scope, raw, reporting whether there was one.
+
+        Raw, so a snapshot no model of this build reads can be deleted: the freeze deletes one stored under the id
+        it would write that no longer reads or no longer matches its digest, and writes the fresh one in its place.
+        """
+        return self._store.delete(snapshot_id, scope_id)
+
+    def save_report_doc(self, report: EvalReportDoc, *, sessions: Sequence[EvalReportSession] = ()) -> None:
+        """Persist a report document and the sessions that wrote it, in the scope it names, where none is stored yet.
+
+        A report document is immutable: writing a report again stores a new one beside it, never over it. Its sessions
+        are written first, each once, under the id its report and name give, and the document last, so a stored
+        document's ``generation`` never names a session that was not written. A write that fails part way leaves the
+        sessions written before it, which no stored document names and :meth:`drop_derived` sweeps, and no document.
+
+        :param report: The report document.
+        :ptype report: EvalReportDoc
+        :param sessions: Its sessions, each naming this report and scope.
+        :ptype sessions: Sequence[EvalReportSession]
+        :raises ValueError: A session names another report or another scope; nothing is written.
+        :raises ConflictError: A report document, or one of its sessions, is already stored under its id.
+        :raises StorageError: Any other write failure.
+        """
+        strays = [
+            session.id
+            for session in sessions
+            if (session.report_doc_id, session.scope_id) != (report.id, report.scope_id)
+        ]
+        if strays:
+            raise ValueError(
+                f"report {report.id} in scope {report.scope_id} is stored with its own sessions only, not {strays}"
+            )
+        for session in sessions:
+            self._save(session.to_dict(), create_only=True)
+        self._save(report.to_dict(), create_only=True)
+
+    def load_report_doc(self, report_id: str, scope_id: str) -> EvalReportDoc | None:
+        """Load a report document by id within a scope, or ``None`` when none resolves.
+
+        :raises ValidationError: The stored document does not read under this build's model (a bump of
+            :data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`, or a ``report-doc/1`` shape this build
+            no longer accepts).
+        """
+        return self._load(EvalReportDoc, report_id, scope_id)
+
+    def list_report_docs(
+        self, scope_id: str, *, snapshot_id: str | None = None, campaign_id: str | None = None
+    ) -> list[EvalReportDoc]:
+        """Every report document in a scope, newest first, written from one snapshot or for one campaign when named.
+
+        Newest is by ``created_at``, then the greatest id, so two written at one instant list in one order on every
+        store. It reads no session: each is its own document, which :meth:`load_report_sessions` reads by its report.
+
+        :param scope_id: The scope to read.
+        :ptype scope_id: str
+        :param snapshot_id: Only the documents written from this snapshot; ``None`` for any.
+        :ptype snapshot_id: str | None
+        :param campaign_id: Only the documents of this campaign; ``None`` for any.
+        :ptype campaign_id: str | None
+        :return: The documents.
+        :rtype: list[EvalReportDoc]
+        :raises ValidationError: A stored document does not read under this build's model.
+        """
+        filters: dict[str, Any] = {
+            field: value for field, value in (("snapshot_id", snapshot_id), ("campaign_id", campaign_id)) if value
+        }
+        items = self._store.by_doc_type("eval_report_doc", scope_id, **filters)
+        return self._hydrate_all(EvalReportDoc, sorted(items, key=_analysis_order, reverse=True))
+
+    def load_report_sessions(
+        self, report_doc_id: str, scope_id: str, *, name: str | None = None
+    ) -> dict[str, EvalReportSession]:
+        """A stored report's sessions, by name: every one, or the one named.
+
+        :param report_doc_id: The report document's id.
+        :ptype report_doc_id: str
+        :param scope_id: The scope it is stored in.
+        :ptype scope_id: str
+        :param name: One session's name (``analyst``, ``editor-<round>``); ``None`` for every one.
+        :ptype name: str | None
+        :return: Each session found, by name, in name order; empty when none resolves.
+        :rtype: dict[str, EvalReportSession]
+        :raises ValidationError: A stored session does not read under this build's model (a report version bump).
+        """
+        if name is not None:
+            session = self._load(EvalReportSession, report_session_id(report_doc_id, name), scope_id)
+            return {} if session is None else {session.name: session}
+        rows = self._store.by_doc_type("eval_report_session", scope_id, report_doc_id=report_doc_id)
+        sessions = self._hydrate_all(EvalReportSession, rows)
+        return {session.name: session for session in sorted(sessions, key=lambda session: session.name)}
+
+    def delete_report_doc(self, report_id: str, scope_id: str) -> bool:
+        """Delete a report document by id within a scope, and its sessions, raw, reporting whether the document was there.
+
+        Raw, so a document no model of this build reads can be deleted; its sessions are found by the report they name,
+        never through its generation record, and are deleted after it, so a failure part way leaves only sessions no
+        document names, which :meth:`drop_derived` sweeps. Sessions of a report that is no longer there go too.
+        """
+        deleted = self._store.delete(report_id, scope_id)
+        for row in self._store.by_doc_type(
+            "eval_report_session", scope_id, exclude=("session",), report_doc_id=report_id
+        ):
+            self._store.delete(str(row["id"]), scope_id)
+        return deleted
+
+    def save_analyst_gap(self, gap: EvalAnalystGap) -> bool:
+        """Persist one analyst gap or notice in the scope it names, only where none is stored under its id.
+
+        A gap's id is its call's (``analyst_gap_id``), so a replay, a retried write or a second call naming the same gap
+        finds the first one stored and leaves it as it is: one record per gap, the first one's provenance kept.
+
+        :param gap: The gap.
+        :ptype gap: EvalAnalystGap
+        :return: ``True`` when it was written; ``False`` when a document was already stored under its id.
+        :rtype: bool
+        :raises StorageError: Any other write failure.
+        """
+        try:
+            self._save(gap.to_dict(), create_only=True)
+        except ConflictError:
+            return False
+        return True
+
+    def list_analyst_gaps(
+        self, scope_id: str, *, limit: int, since: datetime | None = None
+    ) -> tuple[list[EvalAnalystGap], bool]:
+        """The newest analyst gaps and notices in a scope, at most ``limit``, oldest first, stored at or after ``since``.
+
+        A bounded read: the store is asked for the newest ``limit + 1`` records by ``created_at`` (an addressing field)
+        and nothing else, and ``since`` is read against each record's own time, so a window holding more than ``limit``
+        records says so rather than reading every record the scope holds. Oldest is by ``created_at``, then the id.
+
+        :param scope_id: The scope to read.
+        :ptype scope_id: str
+        :param limit: The most records returned, at least 1.
+        :ptype limit: int
+        :param since: An aware time; only the records stored at or after it. ``None`` for every one.
+        :ptype since: datetime | None
+        :return: The records, and whether the window holds more than ``limit`` (the oldest were left unread).
+        :rtype: tuple[list[EvalAnalystGap], bool]
+        :raises ValueError: ``limit`` is below 1.
+        :raises ValidationError: A stored gap does not read under this build's model.
+        """
+        if limit < 1:
+            raise ValueError(f"a read of gaps reads at least one, not {limit}")
+        rows = self._store.by_doc_type("eval_analyst_gap", scope_id, order_by="created_at", limit=limit + 1)
+        gaps = self._hydrate_all(EvalAnalystGap, rows)
+        if since is not None:
+            gaps = [gap for gap in gaps if datetime.fromisoformat(gap.created_at) >= since]
+        newest = sorted(gaps, key=lambda gap: (datetime.fromisoformat(gap.created_at), gap.id), reverse=True)
+        return sorted(newest[:limit], key=lambda gap: (datetime.fromisoformat(gap.created_at), gap.id)), len(
+            newest
+        ) > limit
 
     def save_analysis_attempt(self, attempt: EvalAnalysisAttempt, *, if_match: str | None = None) -> None:
         """Persist one generation attempt's record in the scope it names; conditionally when ``if_match`` is given.
@@ -1913,6 +2394,74 @@ class EvalStorage:
         return RunsRead(
             runs=[run for run in runs if not status or run.status == status],
             unreadable=[row for row in refused if not status or row.status == status],
+        )
+
+    def query_eval_runs_page(
+        self,
+        scope_id: str,
+        status: EvalRunStatus | None = None,
+        *,
+        limit: int,
+        after: tuple[Any, str] | None = None,
+        include_archived: bool = False,
+        elide_payload: frozenset[str] = frozenset(),
+    ) -> RunsPage:
+        """One page of :meth:`query_eval_runs_isolating`: newest first by ``(created_at, id)``, the status in the read.
+
+        The page is read through :func:`~threetears.evals.schema.store_port.page_by_doc_type`, so a store that
+        declares ``after`` pages in its backend and one written before it is read whole and paged here. The status
+        asked for is a predicate of the read: one status is matched by equality (an index on the field serves it), and
+        the ``cancelled`` listing, which a lapsed ``pending`` or ``running`` run joins as it is settled, by membership
+        over the three. The archive filter is a predicate of the read too, so archived runs never take a page's
+        room: a run stored without ``archived``, or with it null, is not archived, as its model reads it. The page is
+        then read and settled as :meth:`query_eval_runs_isolating` reads it, and a run whose settled status is not the
+        one asked for leaves the page, which is why a page can hold fewer runs than ``rows``. One row past the page is
+        asked for, so ``after`` is ``None`` exactly when no row remains.
+
+        :param scope_id: The scope whose runs to read.
+        :ptype scope_id: str
+        :param status: As :meth:`query_eval_runs_isolating` takes it.
+        :ptype status: EvalRunStatus | None
+        :param limit: The page's size in stored rows, at least 1.
+        :ptype limit: int
+        :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
+        :ptype after: tuple[Any, str] | None
+        :param include_archived: Read archived runs too. By default the read leaves them out, unreadable rows
+            included, since the stored flag is matched by the store, not read by the model.
+        :ptype include_archived: bool
+        :param elide_payload: As :meth:`query_eval_runs` takes it.
+        :ptype elide_payload: frozenset[str]
+        :return: The page.
+        :rtype: RunsPage
+        :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
+        """
+        field_eq: dict[str, Any] = {}
+        field_in: dict[str, list[Any]] = dict(_archived_predicate(None if include_archived else False) or {})
+        if status:
+            asked = sorted({status} | (NON_TERMINAL_RUN_STATUSES if status == RUN_LOST_STATUS else set()))
+            if len(asked) == 1:
+                field_eq["status"] = asked[0]
+            else:
+                field_in["status"] = list(asked)
+        rows = page_by_doc_type(
+            self._store,
+            "eval_run",
+            scope_id,
+            order_by="created_at",
+            limit=limit + 1,
+            after=after,
+            exclude=_payload_exclusions(elide_payload) if elide_payload else (),
+            field_in=field_in or None,
+            **field_eq,
+        )
+        page, after_page = _cut_page(rows, limit)
+        read, refused = self._hydrate_isolating(EvalRun, page)
+        runs = self._settled_runs(read, elide_payload, scope_id)
+        return RunsPage(
+            runs=[run for run in runs if not status or run.status == status],
+            unreadable=[row for row in refused if not status or row.status == status],
+            rows=len(page),
+            after=after_page,
         )
 
     def query_eval_runs_in_status(self, scope_id: str, statuses: Iterable[EvalRunStatus], /) -> RunsRead:
@@ -2449,24 +2998,31 @@ class EvalStorage:
         run_id: str | None = None,
         test_case_id: str | None = None,
         model: str | None = None,
+        elide: Sequence[str] = (),
     ) -> list[EvalResult]:
         """Return eval results with optional filters (unpaginated).
 
-        There is no ``include_trace`` switch and no projection: the stored
-        ``eval_result`` document does not contain the turn-by-turn record or the OTel
-        spans at all, so every read is already narrow. The parameter this replaced
-        defaulted to True and was passed ``False`` by all eighteen production call
-        sites — it existed only to ask the database to haul less of a row than the
-        model claimed the row held.
+        There is no ``include_trace`` switch: the stored ``eval_result`` document does not contain the turn-by-turn
+        record or the OTel spans at all. The parameter that switch was defaulted to True and was passed ``False`` by all
+        eighteen production call sites — it existed only to ask the database to haul less of a row than the model
+        claimed the row held. What a row does hold verbatim (a world's event log, a kind's payload) a reader of figures
+        leaves out with ``elide`` (as :meth:`query_eval_results_by_runs` does).
         """
-        items = self._store.by_doc_type("eval_result", scope_id, **self._result_filters(run_id, test_case_id, model))
+        items = self._store.by_doc_type(
+            "eval_result", scope_id, exclude=tuple(elide), **self._result_filters(run_id, test_case_id, model)
+        )
         return self._hydrate_all(EvalResult, items)
 
-    def query_eval_results_by_run(self, run_id: str, scope_id: str) -> list[EvalResult]:
-        """Return all results for a specific eval run."""
-        return self.query_eval_results(scope_id, run_id=run_id)
+    def query_eval_results_by_run(
+        self, run_id: str, scope_id: str, /, *, elide: Sequence[str] = ()
+    ) -> list[EvalResult]:
+        """Return all results for a specific eval run, without the fields ``elide`` names
+        (:meth:`query_eval_results`)."""
+        return self.query_eval_results(scope_id, run_id=run_id, elide=elide)
 
-    def query_eval_results_by_runs(self, run_ids: Sequence[str], scope_id: str, /) -> list[EvalResult]:
+    def query_eval_results_by_runs(
+        self, run_ids: Sequence[str], scope_id: str, /, *, elide: Sequence[str] = ()
+    ) -> list[EvalResult]:
         """Return every result of the named runs, in one store call however many runs are named.
 
         The batch form of :meth:`query_eval_results_by_run`, for a reader of a whole campaign's results: one
@@ -2476,12 +3032,18 @@ class EvalStorage:
         :ptype run_ids: Sequence[str]
         :param scope_id: The scope they live in.
         :ptype scope_id: str
+        :param elide: Fields of each result the store leaves out (``exclude``), so they are never shipped; each reads as
+            none. A reader of figures elides the verbatim ones
+            (:data:`~threetears.evals.kernel.run_pages.VERBATIM_RESULT_FIELDS`), which hold most of a result's bytes.
+        :ptype elide: Sequence[str]
         :return: Their results, in the store's order; a caller that needs them by run groups them by ``eval_run_id``.
         :rtype: list[EvalResult]
         """
         if not run_ids:
             return []
-        items = self._store.by_doc_type("eval_result", scope_id, field_in={"eval_run_id": list(dict.fromkeys(run_ids))})
+        items = self._store.by_doc_type(
+            "eval_result", scope_id, exclude=tuple(elide), field_in={"eval_run_id": list(dict.fromkeys(run_ids))}
+        )
         return self._hydrate_all(EvalResult, items)
 
     def query_eval_result_keys_by_run(self, run_id: str, scope_id: str, /) -> list[ResultKey]:
@@ -2501,7 +3063,8 @@ class EvalStorage:
         :ptype scope_id: str
         :return: Each result row's key, in the store's order.
         :rtype: list[ResultKey]
-        :raises StorageError: The store failed to answer, or a row matched carries no readable key.
+        :raises StorageError: The store failed to answer.
+        :raises UnreadableResultKey: A row matched carries no readable key.
         """
         store = self._store
         try:
@@ -2509,26 +3072,55 @@ class EvalStorage:
         # prawduct:ok-broad-except — DB read boundary; re-raised as a typed eval error
         except Exception as e:
             raise StorageError(f"failed to read the results of eval run {run_id!r}: {e}") from e
-        keys: list[ResultKey] = []
+        return [_result_key(item, run_id) for item in items]
+
+    def query_eval_result_keys_by_runs(self, run_ids: Sequence[str], scope_id: str, /) -> dict[str, list[ResultKey]]:
+        """The key of every result stored for each of several runs, in one read that ships no other field.
+
+        :meth:`query_eval_result_keys_by_run` for many runs at once: one ``by_doc_type`` with the runs as a ``field_in``
+        predicate (which every store answers, so a host store needs nothing new), the same fields left out, and each
+        row read into its key by the same checks. For a reader that needs the keys of every run of a set (a
+        campaign's arms read each run's first result), which otherwise asks the store once per run: a round trip each
+        on a database store. A key row still ships the result's scalars and its score objects, so a caller bounds
+        how many results one call covers.
+
+        **Provisional:** this method may change before it is declared part of the host contract.
+
+        :param run_ids: The runs. Empty asks the store nothing; one named twice is read once.
+        :ptype run_ids: Sequence[str]
+        :param scope_id: The scope they live in.
+        :ptype scope_id: str
+        :return: Each run's keys, in the store's order within the run (the order :meth:`query_eval_result_keys_by_run`
+            gives), under every run asked (an empty list for a run with none stored), in the order first asked.
+        :rtype: dict[str, list[ResultKey]]
+        :raises StorageError: The store failed to answer, or answered with a result of a run not asked for.
+        :raises UnreadableResultKey: A row matched carries no readable key.
+        """
+        keys: dict[str, list[ResultKey]] = {run_id: [] for run_id in run_ids}
+        if not keys:
+            return keys
+        store = self._store
+        try:
+            items = store.by_doc_type(
+                "eval_result", scope_id, exclude=_RESULT_KEY_EXCLUDED, field_in={"eval_run_id": list(keys)}
+            )
+        # prawduct:ok-broad-except — DB read boundary; re-raised as a typed eval error
+        except Exception as e:
+            raise StorageError(f"failed to read the results of eval runs {list(keys)!r}: {e}") from e
         for item in items:
-            result_id, case_id, k, model = (item.get(name) for name in ("id", "test_case_id", "k_iteration", "model"))
-            scored_at = item.get("scored_at", "")
-            if not (
-                isinstance(result_id, str)
-                and isinstance(case_id, str)
-                and isinstance(k, int)
-                and not isinstance(k, bool)
-                and isinstance(model, str)
-                and isinstance(scored_at, str)
-            ):
+            run_id = item.get("eval_run_id")
+            held = keys.get(run_id) if isinstance(run_id, str) else None
+            if held is None:
                 raise StorageError(
-                    f"a stored result of eval run {run_id!r} ({result_id!r}) carries no readable id, case, k, model "
-                    "or stored time, so the run cannot be read a page at a time"
+                    f"the store answered a read of eval runs {list(keys)!r} with a result ({item.get('id')!r}) of run "
+                    f"{run_id!r}, none of them"
                 )
-            keys.append(ResultKey(result_id, case_id, k, model, scored_at))
+            held.append(_result_key(item, run_id))
         return keys
 
-    def load_eval_results(self, result_ids: Sequence[str], scope_id: str, /) -> list[EvalResult]:
+    def load_eval_results(
+        self, result_ids: Sequence[str], scope_id: str, /, *, elide: Sequence[str] = ()
+    ) -> list[EvalResult]:
         """The named results, in one store read by id; an id naming no result there is skipped.
 
         The page read of a run walked a page at a time (:mod:`~threetears.evals.kernel.run_pages`), after its keys
@@ -2538,20 +3130,310 @@ class EvalStorage:
         :ptype result_ids: Sequence[str]
         :param scope_id: The scope they live in.
         :ptype scope_id: str
+        :param elide: Fields of each result the store leaves out (``exclude``), so they are never shipped; each reads as
+            none. The bundle's kept trials elide the verbatim ones
+            (:data:`~threetears.evals.kernel.run_pages.VERBATIM_RESULT_FIELDS`), which their rows never show.
+        :ptype elide: Sequence[str]
         :return: The results, in the store's order.
         :rtype: list[EvalResult]
         """
         if not result_ids:
             return []
-        items = self._store.get_many("eval_result", list(dict.fromkeys(result_ids)), scope_id)
+        items = self._store.get_many("eval_result", list(dict.fromkeys(result_ids)), scope_id, exclude=tuple(elide))
         return self._hydrate_all(EvalResult, items)
+
+    def iter_result_readings(
+        self, run_ids: Sequence[str] | None, scope_id: str, /, *, in_store_order: bool = False
+    ) -> ReadingsRead:
+        """Every result of the runs (or of the scope), as its compact reading
+        (:class:`~threetears.evals.kernel.result_reading.ResultReading`), walked a page at a time.
+
+        Each result is hydrated as every read hydrates it (upgrades and strict validation unchanged), its reading
+        built, and the result dropped before the next page. Readings are never built from a stored row: only from the
+        result it hydrates to. Repeated values are held once across the read
+        (:class:`~threetears.evals.kernel.result_reading.SharedValues`). Every stored result is asked for without
+        fields no reading carries: its verbatim fields (:data:`~threetears.evals.kernel.run_pages.VERBATIM_RESULT_FIELDS`)
+        and the judge's prose (its narration, the reserved axes' reasoning and, on the store's path, each score's
+        reasoning), which hydrate as none or empty on a result dropped once its reading is built.
+
+        **The path** is picked by the store, once per read, and reported (:attr:`ReadingsRead.path`, and the
+        ``eval.read_tier`` line's ``path=`` and ``store_calls=`` through
+        :func:`~threetears.evals.kernel.phase_log.served_by`). Each store call is counted when it is made, so a call
+        that raises is counted too.
+
+        - ``store``, when the store offers :class:`~threetears.evals.schema.store_port.ResultReadings`: ONE
+          ``iter_narrowed`` call, made when the walk begins, with the runs as a ``field_in`` predicate, the verbatim
+          fields and the judge's prose left out (``exclude``, and ``exclude_in_items`` for each score's reasoning),
+          its rows hydrated a page at a time as they arrive. :attr:`ReadingsRead.store_calls` is 1 (0 for no runs
+          named). A store that offers the capability and fails raises a :class:`StorageError`, as the engine's path
+          does; the read is never retried on the engine's path.
+        - ``engine``, otherwise: the results' keys first, then the results by id, :data:`READINGS_PAGE` at a time, each
+          page when the one before it has been walked. :attr:`ReadingsRead.store_calls` counts the key reads (one per
+          run named, or one for the scope or with ``in_store_order``) and one ``get_many`` per page.
+
+        **Order and what a walk holds.** By default, run by run, in the order the runs are named (each once), and
+        within a run in the store's order, the order a read of the run hands its results out in; with no runs named,
+        the scope's in the store's order. The engine's path, and the store's path for one run or the scope, hold one
+        page of results and its readings at a time. The store's path for several runs holds every reading until the
+        store's last row has arrived, since the store answers in its own order across the runs, and hands them out
+        run by run then. With ``in_store_order``, the readings come in the store's own order across every run named
+        (as one ``by_doc_type`` with the runs as a ``field_in`` predicate orders them), on both paths, and each page is
+        handed out as it is read: a walk holds one page at a time whatever it reads, and the engine's path reads every
+        run's keys in one call. A caller asking for it must not depend on the order of results across runs; it gets
+        the same readings as the default, in another order. On the engine's path a result removed since its key was
+        read is absent.
+
+        :param run_ids: The runs, or ``None`` for every result of the scope. An empty sequence asks the store nothing.
+        :ptype run_ids: Sequence[str] | None
+        :param scope_id: The scope they live in.
+        :ptype scope_id: str
+        :param in_store_order: Hand the readings out in the store's order across the runs, a page at a time, rather
+            than run by run: for a reader that folds page by page and never depends on the order across runs.
+        :ptype in_store_order: bool
+        :return: The readings, walked once.
+        :rtype: ReadingsRead
+        :raises StorageError: The store failed to answer, on either path, or answered a read of runs with a result of
+            a run not asked for (the store's path), before any reading of the page holding it is handed out.
+        :raises UnreadableResultKey: A row matched carries no readable key (the engine's path).
+        """
+        store = self._store
+        runs = None if run_ids is None else list(dict.fromkeys(run_ids))
+        if isinstance(store, ResultReadings):
+            served_by("store", store_calls=0)
+            pages = self._narrowed_pages(store, runs, scope_id, in_store_order=in_store_order)
+            return ReadingsRead("store", store_calls=0, pages=pages)
+        served_by("engine", store_calls=0)
+        if runs == []:
+            keys, key_calls = [], 0
+        elif in_store_order or runs is None:
+            keys, key_calls = self._keys_in_store_order(runs, scope_id), 1
+        else:
+            keys, key_calls = self._keys_run_by_run(runs, scope_id), len(runs)
+        return ReadingsRead("engine", store_calls=key_calls, pages=self._reading_pages(keys, scope_id))
+
+    def result_groups(
+        self,
+        run_ids: Sequence[str] | None,
+        scope_id: str,
+        /,
+        *,
+        by: Sequence[str],
+        measures: Mapping[str, GroupMeasure],
+        exclude_in_items: Mapping[str, Sequence[str]] = MappingProxyType({}),
+    ) -> GroupsRead:
+        """The results of the runs (or of the scope) grouped by ``by``, each measure computed per group, as the store's
+        :meth:`~threetears.evals.schema.store_port.ResultReadings.grouped` answers over the same rows.
+
+        **The path** is picked by the store, as :meth:`iter_result_readings` picks it, and reported the same way:
+
+        - ``store``, when the store offers :class:`~threetears.evals.schema.store_port.ResultReadings`: ONE ``grouped``
+          call, with the runs as a ``field_in`` predicate. A store that offers the capability and fails raises what it
+          raised; the read is never retried on the engine's path.
+        - ``engine``, otherwise: one key read of the runs (or the scope), in the store's order, then the stored rows by
+          id, a page at a time, each kept only as the top-level fields ``by`` and the measures read (``keep``) and
+          then only as their paths, and folded by the port's own fold
+          (:func:`~threetears.evals.schema.store_port.fold_groups`), so every measure means here what it means on a
+          capable store, and ``values`` come in the store's order, as a capable store hands them. A stored row is
+          folded as stored, as a store folds it, not hydrated. Each page's rows are folded into their groups before
+          the next page is read, so the read holds its groups and one page of rows, never every row.
+
+        A grouping the port does not define (:func:`~threetears.evals.schema.store_port.check_grouping`) is refused on
+        either path before the store is asked anything.
+
+        :param run_ids: The runs, or ``None`` for every result of the scope. An empty sequence asks the store nothing.
+        :ptype run_ids: Sequence[str] | None
+        :param scope_id: The scope they live in.
+        :ptype scope_id: str
+        :param by: Dotted paths to group by.
+        :ptype by: Sequence[str]
+        :param measures: Measure name → the measure.
+        :ptype measures: Mapping[str, GroupMeasure]
+        :param exclude_in_items: List-field path → the dotted paths left out of each object item of that list, in every
+            ``values`` value (:meth:`~threetears.evals.schema.store_port.ResultReadings.grouped`'s meaning). On the
+            store's path it is asked of the store, or applied after it answers where its ``grouped`` predates it
+            (:func:`~threetears.evals.schema.store_port.grouped_narrowed`); on the engine's, applied to each row as it
+            is folded.
+        :ptype exclude_in_items: Mapping[str, Sequence[str]]
+        :return: The groups, the path and the store calls made: one ``grouped`` on the store's path; one key read and
+            one ``get_many`` per page on the engine's; none for no runs named.
+        :rtype: GroupsRead
+        :raises StorageError: The store failed to answer, on either path.
+        :raises ValueError: The grouping is refused, as a store refuses it.
+        :raises TypeError: A measure met a value its kind refuses, as a store refuses it.
+        """
+        # Refused before the store is asked anything, on either path: a grouping the port does not define never costs
+        # a read, and the engine's path never reads every page to learn it was refused.
+        check_grouping(by, measures)
+        store = self._store
+        runs = None if run_ids is None else list(dict.fromkeys(run_ids))
+        if isinstance(store, ResultReadings):
+            if runs == []:
+                served_by("store", store_calls=0)
+                return GroupsRead("store", 0, [])
+            # Counted before it is made, so a call that raises is counted on the line too.
+            served_by("store", store_calls=1)
+            # A refused grouping is the read's answer, raised as the engine's path raises it; anything else the store
+            # raises is an outage.
+            with charged("store"), _read_outage("the grouped results", refusals=(TypeError, ValueError)):
+                groups = grouped_narrowed(
+                    store,
+                    "eval_result",
+                    scope_id,
+                    by=by,
+                    measures=measures,
+                    exclude_in_items=exclude_in_items,
+                    field_in=_runs_in(runs),
+                )
+            return GroupsRead("store", 1, groups)
+        if runs == []:
+            served_by("engine", store_calls=0)
+            return GroupsRead("engine", 0, [])
+        # Each id once, in the keys' order: a result the key read named twice is one row, where it was first seen.
+        ids = list(dict.fromkeys(key.id for key in self._keys_in_store_order(runs, scope_id)))
+        pages = range(0, len(ids), READINGS_PAGE)
+        paths = [*by, *(path for _, path in measures.values() if path is not None)]
+        kept = tuple(dict.fromkeys(["id", *(path.split(".", 1)[0] for path in paths)]))
+
+        def rows() -> Iterator[dict[str, Any]]:
+            # A page at a time, each row folded into its group as it is handed on: the fold holds the groups, never
+            # the rows, so a read of many results holds one page of rows at once.
+            for start in pages:
+                page = ids[start : start + READINGS_PAGE]
+                served_by("engine", store_calls=1)
+                with charged("store"), _read_outage("the results to group"):
+                    read = {
+                        row.get("id"): row for row in self._store.get_many("eval_result", page, scope_id, keep=kept)
+                    }
+                for result_id in page:
+                    if (row := read.get(result_id)) is not None:
+                        kept_row = _projected(row, paths, scope_id)
+                        yield narrow_items(kept_row, exclude_in_items) if exclude_in_items else kept_row
+                # Let go before the next page is read, so two pages of rows are never held at once.
+                del read, row
+
+        return GroupsRead("engine", 1 + len(pages), fold_groups(rows(), by=by, measures=measures))
+
+    def _keys_in_store_order(self, runs: list[str] | None, scope_id: str) -> list[ResultKey]:
+        """The keys of the runs' results (or the scope's), in one key read, in the store's own order across them; the
+        call is reported (engine's path) before it is made."""
+        store = self._store
+        served_by("engine", store_calls=1)
+        try:
+            with charged("store"):
+                items = store.by_doc_type(
+                    "eval_result", scope_id, exclude=_RESULT_KEY_EXCLUDED, field_in=_runs_in(runs)
+                )
+        # prawduct:ok-broad-except — DB read boundary; re-raised as a typed eval error
+        except Exception as e:
+            asked = f"scope {scope_id!r}" if runs is None else f"eval runs {runs!r}"
+            raise StorageError(f"failed to read the results of {asked}: {e}") from e
+        return [_result_key(item, item.get("eval_run_id")) for item in items]
+
+    def _keys_run_by_run(self, runs: list[str], scope_id: str) -> list[ResultKey]:
+        """The keys of each run's results, a key read per run, run by run in the order named; each call is reported
+        (engine's path) before it is made."""
+        keys: list[ResultKey] = []
+        for run_id in runs:
+            served_by("engine", store_calls=1)
+            with charged("store"):
+                keys.extend(self.query_eval_result_keys_by_run(run_id, scope_id))
+        return keys
+
+    def _reading_pages(self, keys: list[ResultKey], scope_id: str) -> Iterator[tuple[int, list[ResultReading]]]:
+        """Each page of ``keys``' results as readings, in the keys' order, read when the walk reaches it: one
+        ``get_many`` a page, without the fields no reading carries, counted before it is made. The store's time and the
+        hydration's are charged inside each page's reads, never around a ``yield``."""
+        shared = SharedValues()
+        # The read's interned texts: this function's own, grown with its results and gone with it (held_text).
+        texts: dict[str, str] = {}
+        for start in range(0, len(keys), READINGS_PAGE):
+            page = keys[start : start + READINGS_PAGE]
+            place = {key.id: index for index, key in enumerate(page)}
+            served_by("engine", store_calls=1)
+            yield 1, []
+            with charged("store"), _read_outage("the results as readings"):
+                items = self._store.get_many("eval_result", list(place), scope_id, exclude=_READING_EXCLUDED)
+            with charged("hydrate"):
+                results = self._hydrate_all(EvalResult, items)
+                results.sort(key=lambda result: place.get(result.id, len(place)))
+                readings = [ResultReading.of(result, shared, texts) for result in results]
+            # Dropped before the walk goes on, so the next page is read with only this one's readings held.
+            del items, results
+            yield 0, readings
+
+    def _narrowed_pages(
+        self, store: ResultReadings, runs: list[str] | None, scope_id: str, *, in_store_order: bool
+    ) -> Iterator[tuple[int, list[ResultReading]]]:
+        """The store's path of :meth:`iter_result_readings`: one ``iter_narrowed`` call, counted and then made when the
+        walk begins, its rows hydrated :data:`READINGS_PAGE` at a time as they arrive.
+
+        One run, the scope, or any read ``in_store_order``, is handed out a page at a time as it is read. Several runs
+        in the default order come in the store's order across them, so their readings are held by run until the last
+        row has arrived, then handed out run by run. A row of a run not named raises before any reading of its page
+        is handed out. The store's time (each page's rows drawn from the call) and the hydration's are charged inside
+        each page's reads, never around a ``yield``. A walk left part way closes the store's rows when it is closed or
+        collected."""
+        if runs == []:
+            return
+        # Counted before it is made: a call that raises, or matches nothing, was still made.
+        served_by("store", store_calls=1)
+        yield 1, []
+        refuse_on_event_loop()
+        with charged("store"), _read_outage("the results as readings"):
+            rows = store.iter_narrowed(
+                "eval_result",
+                scope_id,
+                exclude=_READING_EXCLUDED,
+                exclude_in_items=_READING_PROSE_IN_ITEMS,
+                field_in=_runs_in(runs),
+            )
+        shared = SharedValues()
+        # The read's interned texts: this function's own, grown with its results and gone with it (held_text).
+        texts: dict[str, str] = {}
+        by_run: dict[str, list[ResultReading]] | None = None
+        if runs is not None and len(runs) > 1 and not in_store_order:
+            by_run = {run_id: [] for run_id in runs}
+        asked = None if runs is None else frozenset(runs)
+        try:
+            while True:
+                refuse_on_event_loop()
+                with charged("store"), _read_outage("the results as readings"):
+                    items = list(islice(rows, READINGS_PAGE))
+                if not items:
+                    break
+                with charged("hydrate"):
+                    readings = [
+                        ResultReading.of(result, shared, texts) for result in self._hydrate_all(EvalResult, items)
+                    ]
+                del items
+                if asked is not None:
+                    stray = next((reading for reading in readings if reading.eval_run_id not in asked), None)
+                    if stray is not None:
+                        raise StorageError(
+                            f"the store answered a read of eval runs {runs!r} with a result ({stray.id!r}) of run "
+                            f"{stray.eval_run_id!r}, none of them"
+                        )
+                if by_run is None:
+                    yield 0, readings
+                    continue
+                for reading in readings:
+                    by_run[reading.eval_run_id].append(reading)
+        finally:
+            close = getattr(rows, "close", None)
+            if callable(close):
+                close()
+        if by_run is not None:
+            yield 0, [reading for held in by_run.values() for reading in held]
 
     def query_eval_result_ids_by_run(self, run_id: str, scope_id: str) -> list[str]:
         """The ids of every result stored for one run, read off the rows without reconstructing them.
 
-        For a delete of a run this build cannot read, whose results were written by the same model and may not read
-        either: :meth:`delete_eval_result` works from the stored row, so finding them by the run id they carry is
-        all the cascade needs, and a refused result never stops it.
+        For a run's delete, whether this build can read the run or not (a run it cannot read had its results written
+        by the same model, and they may not read either): :meth:`delete_eval_result` works from the stored row, so
+        finding them by the run id they carry is all the cascade needs, and a refused result never stops it. The
+        read is the one a read of the run's keys makes (:meth:`query_eval_result_keys_by_run`), with the fields that
+        grow with what a cell did left out, so it ships each result's scalars and never its whole row; only the id
+        is read of them, so a row this build cannot reconstruct is still found.
 
         :param run_id: The run.
         :ptype run_id: str
@@ -2563,7 +3445,7 @@ class EvalStorage:
         """
         store = self._store
         try:
-            items = store.by_doc_type("eval_result", scope_id, eval_run_id=run_id)
+            items = store.by_doc_type("eval_result", scope_id, exclude=_RESULT_KEY_EXCLUDED, eval_run_id=run_id)
         # prawduct:ok-broad-except — DB read boundary; re-raised as a typed eval error
         except Exception as e:
             raise StorageError(f"failed to read the results of eval run {run_id!r}: {e}") from e
@@ -2809,6 +3691,53 @@ class EvalStorage:
             ) from e
 
     # =========================================================================
+    # Documents as stored — an export's read
+    # =========================================================================
+
+    def stored_documents(
+        self,
+        doc_type: str,
+        scope_id: str,
+        /,
+        *,
+        ids: Sequence[str] | None = None,
+        exclude: Sequence[str] = (),
+        **field_eq: Any,
+    ) -> list[dict[str, Any]]:
+        """The engine's documents of one type in a scope, verbatim as the store returns them, never hydrated.
+
+        For an export, which hands a document on as stored (under its id, with every field it holds) rather than as
+        this build's model reads it: nothing is validated, settled or projected, so a document this build would
+        refuse is returned too. ``ids`` reads those documents by id (an id the scope does not hold is skipped);
+        otherwise the documents whose scalar fields equal ``field_eq``, every one of the type when none is named.
+
+        :param doc_type: One of the engine's own types (:data:`EVAL_DOC_TYPES`).
+        :ptype doc_type: str
+        :param scope_id: The scope read.
+        :ptype scope_id: str
+        :param ids: The ids to read; ``None`` to read by ``field_eq``.
+        :ptype ids: Sequence[str] | None
+        :param exclude: Dotted paths the store leaves out of every document it returns, as
+            :meth:`DocumentStore.by_doc_type` drops them before a document is shipped: for a read of ids alone, ahead
+            of reading the documents themselves a few at a time. Empty, the default, returns each whole.
+        :ptype exclude: Sequence[str]
+        :param field_eq: Scalar fields every document returned holds, as :meth:`DocumentStore.by_doc_type` compares
+            them; given with ``ids``, refused.
+        :ptype field_eq: Any
+        :return: The documents, in no guaranteed order.
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: ``doc_type`` is not one of the engine's own (a host's documents are never read here), or
+            both ``ids`` and ``field_eq`` are given.
+        """
+        if doc_type not in DOC_TYPE_FACTS:
+            raise ValueError(f"{doc_type!r} is not one of the engine's document types; a host's own are its to read")
+        if ids is not None:
+            if field_eq:
+                raise ValueError("stored_documents reads by ids or by fields, not both")
+            return self._store.get_many(doc_type, list(ids), scope_id, exclude=exclude) if ids else []
+        return self._store.by_doc_type(doc_type, scope_id, exclude=exclude, **field_eq)
+
+    # =========================================================================
     # Operator action — nuke all eval data
     # =========================================================================
 
@@ -2907,9 +3836,11 @@ class EvalStorage:
         return deleted
 
     def drop_derived(self, scopes: Iterable[str]) -> DerivedDropped:
-        """Delete every derived document in the scopes named — analyses, insights, judge profiles — and nothing else.
+        """Delete every derived document in the scopes named — analyses, insights, report plans, snapshots, report
+        documents and their sessions, judge profiles — and nothing else.
 
-        The operator step for a regenerable bump (:data:`~threetears.evals.schema.versioning.REGENERABLE_SCHEMA_VERSION`):
+        The operator step for a regenerable bump (:data:`~threetears.evals.schema.versioning.REGENERABLE_SCHEMA_VERSION`,
+        or :data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION` for report documents and their sessions):
         a document written under the old version is refused on read, and assembling a campaign's evidence reads the
         subject's insight ledger, so one old insight refuses every generation, estimate and code-only report over the
         subject until it is gone. Every derived type regenerates from the kept core — an analysis by generating it
@@ -3039,8 +3970,10 @@ __all__ = [
     "LeaseClock",
     "LeaseStore",
     "NonTerminalRunScan",
+    "CampaignsPage",
     "RefusedRow",
     "ResultStore",
+    "RunsPage",
     "RunsRead",
     "UnreadableRecordError",
     "UnreadableRunError",

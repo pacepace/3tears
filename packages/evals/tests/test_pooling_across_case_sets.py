@@ -5,17 +5,18 @@ their own: the case set is no part of the context key, and the cell is read at t
 run stamped before the bump pools with one stamped after it. A contestant's pass^k reads its headline cell alone; a
 run of another context, template revision or served model, or one that recorded no context, no template digest or
 no served model, stands beside it in a cell of its own, with its own reading and its reason, on the analysis bundle,
-in the campaign bundle the memo writer reads and in the frontier's text. No run leaves the counts unsaid.
+on the page and in the frontier's text. No run leaves the counts unsaid.
 """
 
 from __future__ import annotations
+
+from collections.abc import Iterator
 
 from typing import Any, Literal
 
 import pytest
 
 from threetears.evals.analysis import FrontierPoint, PassHatKCellReading, assemble_context_bundle
-from threetears.evals.analysis.campaign_bundle import writer_view
 from threetears.evals.analysis.lens_text import frontier_text
 from threetears.evals.analysis.report.build import build_code_only_report
 from threetears.evals.analysis.report.model import DisclosureBlock
@@ -23,10 +24,19 @@ from threetears.evals.analysis.lenses.frontier import PASS_HAT_K_CELL_READING, c
 from threetears.evals.kernel.identity import IDENTITY_VERSION, derive_context_identity, derive_variant_identity
 from threetears.evals.schema.models import EvalResult, EvalRun, RoleUsage
 from threetears.evals.schema.values import NominalScale, SweepableValue
-from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import DEFAULT_SUBJECT, make_campaign, make_eval_run, make_scored_result
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.clock_support import frozen_clock
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock() -> Iterator[None]:
+    """Nothing here asserts on the time, so every stamp the code under test makes reads a frozen clock, not the wall's."""
+    with frozen_clock():
+        yield
+
 
 PROFILE = toyhost_profile()
 
@@ -78,7 +88,7 @@ def _results(
     ]
 
 
-def _bundle(runs: list[EvalRun], results: dict[str, list[EvalResult]]):
+def _bundle(runs: list[EvalRun], results: dict[str, list[EvalResult]]) -> AnalysisContextBundle:
     campaign = make_campaign(
         scope_id=runs[0].scope_id,
         name="pooling",
@@ -97,7 +107,7 @@ def _cells(point: FrontierPoint) -> list[PassHatKCellReading]:
     return point.pass_hat_k_cells
 
 
-def test_two_runs_over_different_case_sets_pool_into_one_cell_covering_the_union_of_cases():
+def test_two_runs_over_different_case_sets_pool_into_one_cell_covering_the_union_of_cases() -> None:
     first = _launched("run-a", test_case_ids=["tc1", "tc2"])
     top_up = _launched("run-b", test_case_ids=["tc2", "tc3"])
     results = {
@@ -113,7 +123,7 @@ def test_two_runs_over_different_case_sets_pool_into_one_cell_covering_the_union
     assert point.pass_hat_k_curve[0] == {"k": 1, "pass_hat_k": 5 / 6, "n_cases": 3}
 
 
-def test_a_run_stamped_before_the_bump_pools_with_one_stamped_after_it():
+def test_a_run_stamped_before_the_bump_pools_with_one_stamped_after_it() -> None:
     before = _launched("run-before", test_case_ids=["tc1"])
     before = before.model_copy(
         update={"context_key": "an-older-predicates-key", "identity_version": IDENTITY_VERSION - 1}
@@ -139,7 +149,7 @@ def test_a_run_stamped_before_the_bump_pools_with_one_stamped_after_it():
     ]
 
 
-def _mixed_campaign():
+def _mixed_campaign() -> tuple[list[EvalRun], dict[str, list[EvalResult]]]:
     """Three runs that pool, two that pool with each other on another rig, and one each of another template and none.
 
     Every pooled run passes and every other run fails, so a headline counting any run kept out would read below 1.
@@ -163,7 +173,7 @@ def _mixed_campaign():
     return runs, results
 
 
-def test_a_campaign_names_every_cell_kept_out_of_a_pool_with_its_reason_and_loses_no_run():
+def test_a_campaign_names_every_cell_kept_out_of_a_pool_with_its_reason_and_loses_no_run() -> None:
     runs, results = _mixed_campaign()
 
     bundle = _bundle(runs, results)
@@ -183,16 +193,8 @@ def test_a_campaign_names_every_cell_kept_out_of_a_pool_with_its_reason_and_lose
     # No run vanishes: every run behind the point is in exactly one cell.
     assert sorted(run_id for cell in _cells(point) for run_id in cell.run_ids) == sorted(run.id for run in runs)
 
-    view = writer_view(campaign_bundle(bundle))
-    [aspect] = view["aspects"]
-    unpooled = aspect["disclosures"]["pass_k_unpooled"]
-    assert "headline" in unpooled["reading"]
-    lines = [line for arm_lines in unpooled["by_arm"].values() for line in arm_lines]
-    for cell in beside:
-        assert any(", ".join(cell.run_ids) in line and (cell.detail or "") in line for line in lines)
 
-
-def test_the_headline_pass_hat_k_reads_the_pooled_runs_alone():
+def test_the_headline_pass_hat_k_reads_the_pooled_runs_alone() -> None:
     """A run kept out of the pool counts in neither the headline, its interval nor its verdict."""
     runs, results = _mixed_campaign()
 
@@ -205,7 +207,7 @@ def test_the_headline_pass_hat_k_reads_the_pooled_runs_alone():
         assert cell.pass_hat_k == 0.0, "each cell kept out keeps its own reading, beside the headline"
 
 
-def test_the_frontier_text_names_each_cell_kept_out_and_why():
+def test_the_frontier_text_names_each_cell_kept_out_and_why() -> None:
     runs, results = _mixed_campaign()
 
     text = frontier_text(_bundle(runs, results).frontier)
@@ -215,7 +217,7 @@ def test_the_frontier_text_names_each_cell_kept_out_and_why():
     assert "run(s) run-bare kept out of this pass^k, as a cell of their own (no recorded measurement context)" in text
 
 
-def test_a_template_edited_in_what_it_measures_splits_the_cell_and_a_run_that_froze_no_digest_stands_apart():
+def test_a_template_edited_in_what_it_measures_splits_the_cell_and_a_run_that_froze_no_digest_stands_apart() -> None:
     """An edit in place keeps the template's id; the digest each run froze says what it measured, and none says
     nothing."""
     first = _launched("run-a", test_case_ids=["tc1"], template_digest="digest-before")
@@ -240,7 +242,7 @@ def test_a_template_edited_in_what_it_measures_splits_the_cell_and_a_run_that_fr
     assert point.n_pass_cases == 2
 
 
-def test_two_runs_of_one_context_answered_by_different_served_models_are_two_cells_and_the_reason_is_named():
+def test_two_runs_of_one_context_answered_by_different_served_models_are_two_cells_and_the_reason_is_named() -> None:
     """The model that answered is what was measured, whatever id was asked for: a re-pointed alias splits the cell."""
     first = _launched("run-a", test_case_ids=["tc1"])
     second = _launched("run-b", test_case_ids=["tc1"])
@@ -264,7 +266,7 @@ def test_two_runs_of_one_context_answered_by_different_served_models_are_two_cel
     ]
 
 
-def test_a_run_whose_responses_named_no_model_stands_apart_and_is_named_with_its_reason():
+def test_a_run_whose_responses_named_no_model_stands_apart_and_is_named_with_its_reason() -> None:
     """Not evidence of the same model either, so it pools with nothing; the silence is also said where model identity
     always is."""
     named = _launched("run-a", test_case_ids=["tc1"])
@@ -285,15 +287,9 @@ def test_a_run_whose_responses_named_no_model_stands_apart_and_is_named_with_its
     assert point.pass_hat_k_curve == [{"k": 1, "pass_hat_k": 1.0, "n_cases": 1}]
     assert bundle.model_identity_disclosure is not None
     assert bundle.model_identity_disclosure.startswith("Model identity unconfirmed")
-    view = writer_view(campaign_bundle(bundle))
-    [aspect] = view["aspects"]
-    assert aspect["disclosures"]["model_identity_disclosure"] == bundle.model_identity_disclosure
-    [[line]] = aspect["disclosures"]["pass_k_unpooled"]["by_arm"].values()
-    assert line.startswith("run(s) run-b kept out of this pass^k, as a cell of their own (no recorded served model): ")
-    assert "named no served model" in line
 
 
-def test_a_run_whose_context_cannot_be_rederived_is_a_cell_of_its_own_and_the_rest_still_read():
+def test_a_run_whose_context_cannot_be_rederived_is_a_cell_of_its_own_and_the_rest_still_read() -> None:
     """A stored run naming subject state its host no longer declares stands apart, named; it fails nothing else."""
     kept = _launched("run-a", test_case_ids=["tc1", "tc2"])
     undeclared = SweepableValue(content_hash="0" * 64, display="retired", scale=NominalScale())
@@ -320,7 +316,9 @@ def test_a_run_whose_context_cannot_be_rederived_is_a_cell_of_its_own_and_the_re
     assert point.pass_hat_k == 1.0
 
 
-def _silences_corpus(*others: EvalRun, served: dict[str, str | None]):
+def _silences_corpus(
+    *others: EvalRun, served: dict[str, str | None]
+) -> tuple[list[EvalRun], dict[str, list[EvalResult]]]:
     """Two runs that froze a template digest and named their served model, beside the runs under test."""
     headline = [_launched(run_id, test_case_ids=["tc1"]) for run_id in ("run-a", "run-b")]
     runs = [*headline, *others]
@@ -333,7 +331,7 @@ def _silences_corpus(*others: EvalRun, served: dict[str, str | None]):
     return runs, results
 
 
-def test_two_runs_that_record_both_their_digest_and_their_served_model_equally_pool():
+def test_two_runs_that_record_both_their_digest_and_their_served_model_equally_pool() -> None:
     runs, results = _silences_corpus(served={})
 
     [point] = _bundle(runs, results).frontier.subjects[0].points
@@ -344,7 +342,7 @@ def test_two_runs_that_record_both_their_digest_and_their_served_model_equally_p
     assert point.pass_hat_k_curve[-1] == {"k": 2, "pass_hat_k": 1.0, "n_cases": 1}
 
 
-def test_a_run_that_froze_no_digest_pools_with_nothing_and_is_named_with_its_reason():
+def test_a_run_that_froze_no_digest_pools_with_nothing_and_is_named_with_its_reason() -> None:
     """A silent digest is never evidence of a match: which revision of the template it ran is unknown."""
     silent = _launched("run-x", test_case_ids=["tc1"], template_digest=None)
     runs, results = _silences_corpus(silent, served={})
@@ -359,7 +357,7 @@ def test_a_run_that_froze_no_digest_pools_with_nothing_and_is_named_with_its_rea
     assert point.pass_hat_k == 1.0
 
 
-def test_a_silent_run_reads_its_silence_whatever_else_differs():
+def test_a_silent_run_reads_its_silence_whatever_else_differs() -> None:
     """It stands apart for what it did not record, on another rig as on the same one."""
     rig = _launched(
         "run-rig", test_case_ids=["tc1"], template_digest=None, apparatus_settings={"reviewer_pool": "pool-b"}
@@ -372,7 +370,7 @@ def test_a_silent_run_reads_its_silence_whatever_else_differs():
     assert (beside.run_ids, beside.reason) == (["run-rig"], "no_recorded_template")
 
 
-def test_a_run_silent_on_both_its_digest_and_its_served_model_stands_apart_and_both_are_said():
+def test_a_run_silent_on_both_its_digest_and_its_served_model_stands_apart_and_both_are_said() -> None:
     silent = _launched("run-silent", test_case_ids=["tc1"], template_digest=None)
     runs, results = _silences_corpus(silent, served={"run-silent": None})
 
@@ -384,7 +382,7 @@ def test_a_run_silent_on_both_its_digest_and_its_served_model_stands_apart_and_b
     assert "froze no digest" in (beside.detail or "") and "named no served model" in (beside.detail or "")
 
 
-def test_two_silent_runs_each_stand_apart():
+def test_two_silent_runs_each_stand_apart() -> None:
     """Two runs silent alike are no more one cell than a silent run and a recorded one."""
     no_digest = [_launched(run_id, test_case_ids=["tc1"], template_digest=None) for run_id in ("run-x1", "run-x2")]
     no_model = [_launched(run_id, test_case_ids=["tc1"]) for run_id in ("run-y1", "run-y2")]
@@ -402,7 +400,7 @@ def test_two_silent_runs_each_stand_apart():
     ]
 
 
-def test_two_runs_whose_candidate_made_no_model_call_pool():
+def test_two_runs_whose_candidate_made_no_model_call_pool() -> None:
     """A plain-return candidate calls no model: that is recorded, not a silence, so its runs pool."""
     runs = [_launched(run_id, test_case_ids=["tc1"]) for run_id in ("run-a", "run-b")]
     results = {
@@ -416,7 +414,7 @@ def test_two_runs_whose_candidate_made_no_model_call_pool():
     assert point.pass_hat_k_curve[-1] == {"k": 2, "pass_hat_k": 1.0, "n_cases": 1}
 
 
-def test_a_run_that_made_no_model_call_does_not_pool_with_one_that_called_a_model():
+def test_a_run_that_made_no_model_call_does_not_pool_with_one_that_called_a_model() -> None:
     called = [_launched(run_id, test_case_ids=["tc1"]) for run_id in ("run-a", "run-b")]
     plain = _launched("run-plain", test_case_ids=["tc1"])
     results = {
@@ -435,7 +433,7 @@ def test_a_run_that_made_no_model_call_does_not_pool_with_one_that_called_a_mode
     )
 
 
-def test_a_run_some_of_whose_responses_named_no_model_stands_apart():
+def test_a_run_some_of_whose_responses_named_no_model_stands_apart() -> None:
     """One unnamed response is a silence, whatever the run's other responses named."""
     partial = _launched("run-p", test_case_ids=["tc1", "tc2"])
     runs, results = _silences_corpus(partial, served={})
@@ -452,7 +450,7 @@ def test_a_run_some_of_whose_responses_named_no_model_stands_apart():
     assert "(the others named model-1)" in (beside.detail or "")
 
 
-def test_a_headline_that_is_one_silent_run_says_so():
+def test_a_headline_that_is_one_silent_run_says_so() -> None:
     """When every run is silent the pass^k rests on one of them, and its line says what that run did not record."""
     runs = [_launched(run_id, test_case_ids=["tc1"], template_digest=None) for run_id in ("run-x1", "run-x2")]
     results = {run.id: _results(run, {"tc1": (True,)}, identity_version=IDENTITY_VERSION) for run in runs}
@@ -465,13 +463,9 @@ def test_a_headline_that_is_one_silent_run_says_so():
     assert (beside.run_ids, beside.reason) == (["run-x2"], "no_recorded_template")
     text = frontier_text(bundle.frontier)
     assert "this pass^k rests on run(s) run-x1 alone, a cell of their own (no recorded template revision)" in text
-    view = writer_view(campaign_bundle(bundle))
-    [aspect] = view["aspects"]
-    [lines] = aspect["disclosures"]["pass_k_unpooled"]["by_arm"].values()
-    assert lines[0].startswith("this pass^k rests on run(s) run-x1 alone")
 
 
-def test_a_point_of_one_silent_run_says_nothing_of_its_cells():
+def test_a_point_of_one_silent_run_says_nothing_of_its_cells() -> None:
     """With one cell nothing is kept out, so no cell line and no preamble, on any surface."""
     run = _launched("run-x1", test_case_ids=["tc1"], template_digest=None)
     results = {run.id: _results(run, {"tc1": (True,)}, identity_version=IDENTITY_VERSION, served=None)}
@@ -483,30 +477,19 @@ def test_a_point_of_one_silent_run_says_nothing_of_its_cells():
     assert (headline.run_ids, headline.reason, headline.detail) == (["run-x1"], None, None)
     assert "pass^k rests on" not in frontier_text(bundle.frontier)
     assert PASS_HAT_K_CELL_READING not in frontier_text(bundle.frontier)
-    [aspect] = writer_view(campaign_bundle(bundle))["aspects"]
-    assert "pass_k_unpooled" not in aspect["disclosures"]
     assert not any("pass^k" in line for line in _page_run_lines([run], results))
 
 
-def test_the_writer_view_names_many_silent_runs_in_one_line_per_reason():
-    """Forty runs that froze no digest cost the writer one line, not forty; the page still names each."""
+def test_the_page_names_each_of_many_silent_runs() -> None:
+    """Forty runs that froze no digest: the page names each, one line per run kept out."""
     silent = [_launched(f"run-s{i:02d}", test_case_ids=["tc1"], template_digest=None) for i in range(40)]
     runs, results = _silences_corpus(*silent, served={})
-    bundle = _bundle(runs, results)
 
-    view = writer_view(campaign_bundle(bundle))
-
-    [aspect] = view["aspects"]
-    [lines] = aspect["disclosures"]["pass_k_unpooled"]["by_arm"].values()
-    assert lines == [
-        "run(s) run-s00, run-s01, run-s02 and 37 more kept out of this pass^k, as 40 cells of their own "
-        "(no recorded template revision), 40 run(s) in all, each with its own pass^k"
-    ]
     page = [line for line in _page_run_lines(runs, results) if "kept out of this pass^k" in line]
     assert len(page) == 40
 
 
-def test_the_cost_per_acceptable_outcome_reads_the_headline_cells_runs_on_both_sides():
+def test_the_cost_per_acceptable_outcome_reads_the_headline_cells_runs_on_both_sides() -> None:
     """pass^1 is the headline cell's, so the cost it divides is too; the point's cost still pools every run."""
     pooled = [_launched(run_id, test_case_ids=["tc1", "tc2"]) for run_id in ("run-a", "run-b")]
     rig = _launched("run-rig", test_case_ids=["tc1", "tc2"], apparatus_settings={"reviewer_pool": "pool-b"})
@@ -539,7 +522,7 @@ def _page_run_lines(runs: list[EvalRun], results: dict[str, list[EvalResult]]) -
     return [block.text for block in report.blocks if isinstance(block, DisclosureBlock) and block.source == "runs"]
 
 
-def test_the_page_names_each_cell_kept_out_of_a_pass_hat_k_led_by_its_arm():
+def test_the_page_names_each_cell_kept_out_of_a_pass_hat_k_led_by_its_arm() -> None:
     runs, results = _mixed_campaign()
 
     lines = _page_run_lines(runs, results)
@@ -556,7 +539,7 @@ def test_the_page_names_each_cell_kept_out_of_a_pass_hat_k_led_by_its_arm():
     assert lines.index(PASS_HAT_K_CELL_READING) < lines.index(kept_out[0])
 
 
-def test_a_page_whose_points_have_only_a_headline_cell_says_nothing_of_pass_hat_k_cells():
+def test_a_page_whose_points_have_only_a_headline_cell_says_nothing_of_pass_hat_k_cells() -> None:
     first = _launched("run-a", test_case_ids=["tc1", "tc2"])
     top_up = _launched("run-b", test_case_ids=["tc2", "tc3"])
     results = {
@@ -569,7 +552,7 @@ def test_a_page_whose_points_have_only_a_headline_cell_says_nothing_of_pass_hat_
     assert not any("pass^k" in line for line in lines)
 
 
-def test_the_page_names_a_run_whose_responses_named_no_model_under_its_arm():
+def test_the_page_names_a_run_whose_responses_named_no_model_under_its_arm() -> None:
     named = _launched("run-a", test_case_ids=["tc1"])
     silent = _launched("run-b", test_case_ids=["tc1"])
     results = {
@@ -586,8 +569,9 @@ def test_the_page_names_a_run_whose_responses_named_no_model_under_its_arm():
     assert lines.count(PASS_HAT_K_CELL_READING) == 1
 
 
-def test_the_writer_view_keys_each_arms_cells_by_the_arm_so_two_arms_on_one_model_stay_apart():
-    """Two arms run one model: each one's kept-out cell is named under its own arm, never merged under the model."""
+def test_each_arms_cells_are_its_own_so_two_arms_on_one_model_stay_apart() -> None:
+    """Two arms run one model: each one's kept-out cell stands under its own arm's point, never merged under the
+    model."""
     runs: list[EvalRun] = []
     results: dict[str, list[EvalResult]] = {}
     for arm in ("a", "b"):
@@ -603,13 +587,5 @@ def test_the_writer_view_keys_each_arms_cells_by_the_arm_so_two_arms_on_one_mode
     bundle = _bundle(runs, results)
     points = bundle.frontier.subjects[0].points
     assert len(points) == 2 and len({point.model for point in points}) == 1, "one model, two arms"
-    view = writer_view(campaign_bundle(bundle))
-
-    [aspect] = view["aspects"]
-    by_arm = aspect["disclosures"]["pass_k_unpooled"]["by_arm"]
-    assert len(by_arm) == 2
-    assert sorted(line.split(" kept out")[0] for lines in by_arm.values() for line in lines) == [
-        "run(s) run-a-rig",
-        "run(s) run-b-rig",
-    ]
-    assert aspect["disclosures"]["pass_k_unpooled"]["reading"] == PASS_HAT_K_CELL_READING
+    cells = sorted((sorted(_cells(point)[0].run_ids), [cell.run_ids for cell in _cells(point)[1:]]) for point in points)
+    assert cells == [(["run-a1", "run-a2"], [["run-a-rig"]]), (["run-b1", "run-b2"], [["run-b-rig"]])]

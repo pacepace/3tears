@@ -15,16 +15,19 @@ import fcntl
 import gc
 import logging
 import os
-import sys
 import shutil
+import signal
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures.process import BrokenProcessPool, ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pytest
 
@@ -37,19 +40,29 @@ from threetears.core.shared_arrow import (
     SharedArrowStore,
     epochs_version,
     read_version,
+    version_files,
 )
 
 ROWS = 200_000
 TABLE = "t"
 
+#: the threads a DuckDB point query runs on, for the speed ratio's CPU trust check (coordinator ruling)
+_POINT_QUERY_THREADS = 2
+
 
 def _table(value: int, rows: int = ROWS) -> pa.Table:
     """a table whose column ``a`` is ``value`` in every row, and a text column beside it.
 
+    built from buffers, never a Python object a row: two 200k-item lists converted on the loop held it 0.351 s on the
+    pool (the loop-stall guard)
+
     :return: the table
     :rtype: pa.Table
     """
-    return pa.table({"a": pa.array([value] * rows, pa.int64()), "s": pa.array([f"row-{value}"] * rows, pa.string())})
+    text = f"row-{value}".encode()
+    offsets = np.arange(0, (rows + 1) * len(text), len(text), dtype=np.int32)
+    strings = pa.StringArray.from_buffers(rows, pa.py_buffer(offsets), pa.py_buffer(text * rows))
+    return pa.table({"a": pa.array(np.full(rows, value, dtype=np.int64)), "s": strings})
 
 
 @pytest.fixture
@@ -97,15 +110,28 @@ async def single(store: SharedArrowStore) -> AsyncIterator[SharedArrowPool]:
     await made.close()
 
 
-async def _until(condition: Callable[[], bool], what: str, seconds: float = 30.0) -> None:
-    """wait until ``condition()`` holds.
+async def _until(
+    condition: Callable[[], bool], what: str, seconds: float | None = 30.0, *, unless: asyncio.Future[Any] | None = None
+) -> None:
+    """wait until ``condition()`` holds, or until ``unless`` (a run the condition waits on) ends first: then the wait
+    ends with what the run raised, or says it returned.
 
+    :param seconds: the most to wait; None to wait on the condition and the run alone, with no clock: a run that
+        hangs is caught by the test's timeout (pyproject's ``timeout``), which prints every thread's stack
+    :ptype seconds: float | None
+    :param unless: a run whose end means the condition never will hold
+    :ptype unless: asyncio.Future[Any] | None
     :return: nothing
     :rtype: None
     """
-    deadline = time.monotonic() + seconds
+    deadline = None if seconds is None else time.monotonic() + seconds
     while not condition():
-        if time.monotonic() > deadline:
+        if unless is not None and unless.done():
+            if unless.cancelled():
+                raise AssertionError(f"never: {what} (the run was cancelled first)")
+            unless.result()  # what the run raised, as it raised it
+            raise AssertionError(f"never: {what} (the run returned {unless.result()!r} first)")
+        if deadline is not None and time.monotonic() > deadline:
             raise AssertionError(f"never: {what}")
         await asyncio.sleep(0.01)
 
@@ -124,12 +150,23 @@ def _hidden(store: SharedArrowStore) -> list[str]:
     ]
 
 
+@pytest.fixture
+def published(store: SharedArrowStore) -> SharedArrowStore:
+    """the store with ``v1`` published: :data:`ROWS` rows of 3, made and written off the loop (a sync fixture).
+
+    :return: the store
+    :rtype: SharedArrowStore
+    """
+    store.publish("v1", {TABLE: _table(3)})
+    return store
+
+
 class TestManyProcessesShareOneCopy:
     async def test_three_workers_read_one_mapping(
-        self, store: SharedArrowStore, pool: SharedArrowPool, where: Path
+        self, published: SharedArrowStore, pool: SharedArrowPool, where: Path
     ) -> None:
-        version = store.publish("v1", {TABLE: _table(3)})
-        path = str(version.path / f"{TABLE}.arrow")
+        store = published
+        path = str(version_files(store.root, "v1")[f"{TABLE}.arrow"].path)
         signals = str(where / "signals")
         answers = [
             result.value
@@ -200,7 +237,8 @@ class TestRetirementWaitsForEveryReader:
         lease = store.lease()
         store.publish("v2", {TABLE: _table(2)})
         store.publish("v3", {TABLE: _table(3)})
-        assert store.versions() == ("v1", "v3"), "v2 went at once; v1 is leased"
+        store.settle()
+        assert store.versions() == ("v1", "v3"), "v2 went once the publish's sweep ran; v1 is leased"
         lease.release()
         assert store.versions() == ("v3",)
         lease.release()  # harmless twice
@@ -222,35 +260,48 @@ class TestRetirementWaitsForEveryReader:
         store.publish("v1", {TABLE: _table(1)})
         with store.lease(), read_version(store.root, "v1") as mapped:
             assert mapped.tables[TABLE].num_rows == ROWS
+        store.settle()
+        assert _held(store, "v1"), "the read kept v1 mapped while it was current"
         store.publish("v2", {TABLE: _table(2)})
-        assert "v1" in store.versions(), "the read kept v1 mapped while it was current"
+        store.settle()
+        assert store.versions() == ("v2",), "the kept mapping moved onto v2 as it was published, and let v1 go"
+        assert _held(store, "v2"), "kept, now v2"
         with store.lease(), read_version(store.root, "v2") as mapped:
             assert mapped.name == "v2"
         assert store.versions() == ("v2",)
 
-    async def test_an_idle_worker_holds_its_mapping_until_its_next_job(
+    async def test_an_idle_worker_moves_its_mapping_onto_each_version_published(
         self, store: SharedArrowStore, single: SharedArrowPool
     ) -> None:
+        # an idle worker moves its mapping onto each version as it is published, before any next job
         store.publish("v1", {TABLE: _table(1)})
         assert (await single.run(jobs.column_sum, TABLE, "a")).value == ROWS
-        store.publish("v2", {TABLE: _table(2)})
-        assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
+        await asyncio.to_thread(store.settle)
+        assert _held(store, "v1"), "the idle worker keeps v1 while it is current"
+        await asyncio.to_thread(store.publish, "v2", {TABLE: _table(2)})
+        await asyncio.to_thread(store.settle)
+        assert store.versions() == ("v2",), "the idle worker moved onto v2 and let v1 go, before any next job"
+        assert _held(store, "v2"), "it keeps v2 for its next job"
         assert (await single.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS
-        assert store.versions() == ("v2",), "its next job let v1 go"
+        assert store.versions() == ("v2",)
 
     async def test_a_worker_that_exits_lets_go(self, store: SharedArrowStore) -> None:
         one = SharedArrowPool(store, workers=1, private_bytes=1 << 40, name="one")
         store.publish("v1", {TABLE: _table(1)})
         await one.run(jobs.column_sum, TABLE, "a")
-        store.publish("v2", {TABLE: _table(2)})
-        assert "v1" in store.versions()
-        await one.close()
+        await asyncio.to_thread(store.publish, "v2", {TABLE: _table(2)})
+        await asyncio.to_thread(store.settle)
         assert store.versions() == ("v2",)
+        assert _held(store, "v2"), "the idle worker keeps the version it moved onto"
+        await one.close()
+        await asyncio.to_thread(store.settle)
+        assert not _held(store, "v2"), "its exit let it go"
 
     def test_a_new_store_clears_what_nobody_holds(self, where: Path) -> None:
         first = SharedArrowStore(where / "shm", max_bytes=64 << 20)
         first.publish("v1", {TABLE: _table(1)})
         first.publish("v2", {TABLE: _table(2)})
+        first.settle()
         orphan = first.reserve(1 << 20)
         orphan.write({TABLE: _table(1, rows=10)})
         held = os.open(where / "shm" / "versions" / "v2" / ".lock", os.O_RDONLY)
@@ -362,7 +413,11 @@ class TestResultsComeBackMapped:
         running = asyncio.ensure_future(
             single.run(jobs.write_on_signal, str(signals), read=False, result_bytes=1 << 20)
         )
-        await _until(lambda: (signals / "started").exists(), "the worker started")
+        # waited on the worker's own signal, or the run's end, never a clock: a 30 s wait here once ran out on
+        # brooks-5950x (2026-11-15) at load1 12 of 32 cores, 0.18 cores of outside load, so not a starved host (a spawn
+        # to this signal takes 0.7-1.3 s idle, 1.4-2.4 s beside 4x as many busy processes as cores). A run that failed
+        # ends the wait with its own error; one that hangs meets the test's timeout, with every thread's stack
+        await _until(lambda: (signals / "started").exists(), "the worker started", seconds=None, unless=running)
         running.cancel()
         (signals / "go").touch()
         await _until(lambda: store.status()["slots_open"] == 0, "the abandoned slot discarded")
@@ -398,11 +453,13 @@ class TestTheDirectoryIsBounded:
         assert store.refused == 1
         lease.release()
         store.publish("v3", {TABLE: _table(3)})
+        store.settle()
         assert store.versions() == ("v3",)
 
     def test_many_versions_hold_only_the_current_one(self, store: SharedArrowStore) -> None:
         for value in range(10):
             last = store.publish(f"v{value}", {TABLE: _table(value)})
+        store.settle()
         assert store.versions() == ("v9",)
         assert store.held_bytes() == last.nbytes
         assert store.retired == 9
@@ -481,6 +538,7 @@ class TestPublishing:
         swept = SweptMidPublish(where / "shm", max_bytes=64 << 20)
         swept.publish("v1", {TABLE: _table(1, rows=10)})
         swept.publish("v2", {TABLE: _table(2, rows=10)})
+        swept.settle()
         assert swept.versions() == ("v2",)
 
     @pytest.mark.parametrize("name", ["", ".hidden", "../up", "a/b", "CURRENT", "x" * 129])
@@ -525,175 +583,6 @@ class TestThePool:
             await pool.run(jobs.process_id)
 
 
-def _serving_sum(read: Any, table: str = TABLE, column: str = "a") -> int:
-    """the sum of one column through a serving read's DuckDB cursor.
-
-    :return: the sum
-    :rtype: int
-    """
-    found = read.cursor.execute(f'SELECT sum("{column}") FROM "{table}"').fetchone()
-    assert found is not None
-    return int(found[0])
-
-
-class TestTheServingProcessReadsInPlace:
-    async def test_the_serving_process_and_its_workers_read_one_mapping(
-        self, store: SharedArrowStore, pool: SharedArrowPool, where: Path
-    ) -> None:
-        version = store.publish("v1", {TABLE: _table(3)})
-        path = os.path.realpath(version.path / f"{TABLE}.arrow")
-        signals = str(where / "signals")
-        reader = store.reader()
-        try:
-            before = pa.total_allocated_bytes()
-            with reader.read() as read:
-                assert read.version == "v1"
-                assert _serving_sum(read) == 3 * ROWS
-                assert pa.total_allocated_bytes() - before < read.tables[TABLE].nbytes / 10, (
-                    "no copy in the serving process"
-                )
-                answers = [
-                    result.value
-                    for result in await asyncio.gather(
-                        *(pool.run(jobs.shared_read, TABLE, "a", signals, 3, path) for _ in range(3))
-                    )
-                ]
-                assert {answer["sum"] for answer in answers} == {3 * ROWS}
-                assert os.getpid() not in {answer["pid"] for answer in answers}
-                if sys.platform.startswith("linux"):
-                    # four processes map the file; each is charged a share of the pages it has resident
-                    serving = jobs.mapping_of(path)
-                    assert serving["rss"] >= ROWS * 8 * 0.9
-                    assert serving["pss"] <= serving["rss"] / 2
-        finally:
-            reader.close()
-
-    def test_a_read_keeps_its_version_across_a_swap_and_the_old_goes_when_it_ends(
-        self, store: SharedArrowStore
-    ) -> None:
-        store.publish("v1", {TABLE: _table(1)})
-        reader = store.reader(schema="s")
-        with contextlib.ExitStack() as reads:
-            old = reads.enter_context(reader.read())
-            store.publish("v2", {TABLE: _table(2)})
-            assert set(store.versions()) == {"v1", "v2"}, "v1 is kept while a serving read is open on it"
-            assert old.cursor.execute(f'SELECT sum(a) FROM s."{TABLE}"').fetchone() == (1 * ROWS,)
-            with reader.read() as new:
-                assert new.version == "v2"
-                assert new.cursor.execute(f'SELECT sum(a) FROM s."{TABLE}"').fetchone() == (2 * ROWS,)
-            assert set(store.versions()) == {"v1", "v2"}
-        assert store.versions() == ("v2",), "v1 retired once its last serving read ended"
-        assert reader.status()["version"] == "v2"
-        reader.close()
-
-    def test_an_idle_reader_lets_a_superseded_version_go_when_the_next_is_published(
-        self, store: SharedArrowStore
-    ) -> None:
-        store.publish("v1", {TABLE: _table(1)})
-        reader = store.reader()
-        with reader.read():
-            pass
-        assert reader.status()["version"] == "v1"
-        store.publish("v2", {TABLE: _table(2)})
-        assert store.versions() == ("v2",), "the reader let v1 go at the publish, not at its next read"
-        assert reader.status()["version"] is None
-        with reader.read() as read:
-            assert _serving_sum(read) == 2 * ROWS
-        reader.close()
-        store.publish("v3", {TABLE: _table(3)})
-        assert store.versions() == ("v3",)
-
-    async def test_a_worker_and_the_serving_reader_hold_their_versions_apart(
-        self, store: SharedArrowStore, pool: SharedArrowPool, where: Path
-    ) -> None:
-        signals = where / "signals"
-        store.publish("v1", {TABLE: _table(1)})
-        reader = store.reader()
-        reading = asyncio.ensure_future(pool.run(jobs.read_on_signal, TABLE, "a", str(signals)))
-        await _until(lambda: (signals / "started").exists(), "the worker mapped v1")
-        store.publish("v2", {TABLE: _table(2)})
-        with reader.read() as read:
-            assert _serving_sum(read) == 2 * ROWS
-            (signals / "go").touch()
-            assert (await reading).value == 1 * ROWS, "the worker read v1 whole"
-            await _until(lambda: store.versions() == ("v2",), "v1 retired once the worker let it go")
-        reader.close()
-        assert store.versions() == ("v2",), "the current version stays after the reader closes"
-
-    def test_reads_on_many_threads_across_publishes_each_see_one_version(self, store: SharedArrowStore) -> None:
-        store.publish("v0", {TABLE: _table(0, rows=10_000)})
-        reader = store.reader()
-        seen: list[tuple[str, int]] = []
-        failures: list[BaseException] = []
-        stop = threading.Event()
-
-        def read_until_stopped() -> None:
-            try:
-                while not stop.is_set():
-                    with reader.read() as read:
-                        seen.append((read.version, _serving_sum(read)))
-            except BaseException as exc:  # noqa: BLE001 - the test reports it
-                failures.append(exc)
-
-        threads = [threading.Thread(target=read_until_stopped) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        for value in range(1, 8):
-            store.publish(f"v{value}", {TABLE: _table(value, rows=10_000)})
-            time.sleep(0.02)
-        stop.set()
-        for thread in threads:
-            thread.join()
-        assert not failures
-        assert all(total == int(name[1:]) * 10_000 for name, total in seen), "every read saw one version whole"
-        reader.close()
-        assert store.versions() == ("v7",), "every superseded version retired"
-
-    def test_each_version_is_prepared_once_and_its_views_serve_every_read(self, store: SharedArrowStore) -> None:
-        prepared: list[str] = []
-
-        def views(connection: Any) -> str:
-            connection.execute(f'CREATE VIEW doubled AS SELECT a * 2 AS a FROM "{TABLE}"')
-            prepared.append("made")
-            return f"views-{len(prepared)}"
-
-        store.publish("v1", {TABLE: _table(1, rows=10)})
-        reader = store.reader(prepare=views)
-        for _ in range(3):
-            with reader.read() as read:
-                assert read.prepared == "views-1"
-                assert read.cursor.execute("SELECT sum(a) FROM doubled").fetchone() == (20,)
-        store.publish("v2", {TABLE: _table(2, rows=10)})
-        with reader.read() as read:
-            assert read.prepared == "views-2"
-            assert read.cursor.execute("SELECT sum(a) FROM doubled").fetchone() == (40,)
-        assert prepared == ["made", "made"]
-        reader.close()
-
-    def test_a_prepare_that_fails_holds_nothing(self, store: SharedArrowStore) -> None:
-        def broken(connection: Any) -> None:
-            raise RuntimeError("no views")
-
-        store.publish("v1", {TABLE: _table(1, rows=10)})
-        reader = store.reader(prepare=broken)
-        with pytest.raises(RuntimeError, match="no views"), reader.read():
-            pass
-        store.publish("v2", {TABLE: _table(2, rows=10)})
-        assert store.versions() == ("v2",), "the failed mapping released its lease"
-        reader.close()
-
-    def test_nothing_published_is_nothing_to_read_and_a_closed_reader_reads_nothing(
-        self, store: SharedArrowStore
-    ) -> None:
-        reader = store.reader()
-        with pytest.raises(LookupError), reader.read():
-            pass
-        store.publish("v1", {TABLE: _table(1, rows=10)})
-        reader.close()
-        with pytest.raises(RuntimeError), reader.read():
-            pass
-
-
 def _parts(values: dict[str, int], rows: int = 1_000) -> Parts:
     """a table in parts, each part's ``a`` its value.
 
@@ -704,31 +593,36 @@ def _parts(values: dict[str, int], rows: int = 1_000) -> Parts:
 
 
 def _inode(store: SharedArrowStore, version: str, file_name: str) -> int:
-    return (store.root / "versions" / version / file_name).stat().st_ino
+    return version_files(store.root, version)[file_name].path.stat().st_ino
 
 
 class TestPartsAreSharedAcrossVersions:
     def test_a_version_rewrites_only_the_parts_that_changed(self, store: SharedArrowStore) -> None:
         first = store.publish("v1", {TABLE: _parts({"VA": 1, "GA": 2, "TX": 3}), "whole": _table(5, rows=10)})
         with store.lease("v1"):
-            store.publish(
+            second = store.publish(
                 "v2",
                 {TABLE: Parts(schema=_table(0, rows=0).schema, parts={"GA": _table(20, 1_000), "TX": None})},
                 base="v1",
             )
             assert _inode(store, "v1", "t@VA.arrow") == _inode(store, "v2", "t@VA.arrow"), "VA is the same file"
             assert _inode(store, "v1", "t@GA.arrow") != _inode(store, "v2", "t@GA.arrow")
-            assert not (store.root / "versions" / "v2" / "t@TX.arrow").exists(), "TX was dropped"
+            assert "t@TX.arrow" not in version_files(store.root, "v2"), "TX was dropped"
             assert _inode(store, "v1", "whole.arrow") == _inode(store, "v2", "whole.arrow"), "a table not named is kept"
-            # the shared file counted once: v1 whole, plus v2's own GA part and schema file
-            v2_own = sum((store.root / "versions" / "v2" / name).stat().st_size for name in ("t@GA.arrow", "t@.arrow"))
-            assert store.held_bytes() == first.nbytes + v2_own
-        reader = store.reader()
-        with reader.read() as read:
-            assert read.tables[TABLE].num_rows == 2_000
-            assert read.cursor.execute(f'SELECT sum(a) FROM "{TABLE}"').fetchone() == ((1 + 20) * 1_000,)
-            assert read.cursor.execute('SELECT sum(a) FROM "whole"').fetchone() == (50,)
-        reader.close()
+            # the shared files counted once: v1 whole, plus what v2 holds that v1 does not
+            v1_files, v2_files = version_files(store.root, "v1"), version_files(store.root, "v2")
+            shared = sum(
+                held.nbytes for name, held in v2_files.items() if name in v1_files and v1_files[name].path == held.path
+            )
+            assert store.held_bytes() == first.nbytes + second.nbytes - shared
+        with store.lease("v2"), read_version(store.root, "v2") as mapped:
+            assert mapped.tables[TABLE].num_rows == 2_000
+            connection = mapped.connect()
+            try:
+                assert connection.execute(f'SELECT sum(a) FROM "{TABLE}"').fetchone() == ((1 + 20) * 1_000,)
+                assert connection.execute('SELECT sum(a) FROM "whole"').fetchone() == (50,)
+            finally:
+                connection.close()
         assert store.versions() == ("v2",)
 
     def test_shared_files_are_counted_once_against_the_bound(self, where: Path) -> None:
@@ -794,47 +688,8 @@ def mapped_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 class TestANewVersionMapsOnlyWhatChanged:
-    """a version made from another holds the other's unchanged files as hard links: the serving process's reader, and
-    a worker's kept mapping, take those from the version they had mapped and map only the files that changed."""
-
-    def test_the_reader_maps_only_the_changed_parts_and_reads_the_new_version_whole(
-        self, store: SharedArrowStore, mapped_files: list[str]
-    ) -> None:
-        store.publish("v1", {TABLE: _parts({f"S{index}": index for index in range(20)}), "whole": _table(5, rows=10)})
-        reader = store.reader()
-        with reader.read() as read:
-            assert read.cursor.execute(f'SELECT sum(a) FROM "{TABLE}"').fetchone() == (sum(range(20)) * 1_000,)
-        assert len(mapped_files) == 22
-        changed = Parts(schema=_table(0, rows=0).schema, parts={"S3": _table(300, 1_000), "S4": None})
-        store.publish("v2", {TABLE: changed}, base="v1")
-        mapped_files.clear()
-        with reader.read() as read:
-            assert read.version == "v2"
-            assert sorted(mapped_files) == ["t@.arrow", "t@S3.arrow"], "only the changed files were mapped"
-            expected = (sum(range(20)) - 3 - 4 + 300) * 1_000
-            assert read.cursor.execute(f'SELECT sum(a) FROM "{TABLE}"').fetchone() == (expected,)
-            assert read.cursor.execute('SELECT sum(a) FROM "whole"').fetchone() == (50,)
-            # the parts in name order, as a fresh mapping gives them
-            fresh = MappedVersion(store.root, "v2")
-            try:
-                assert read.tables[TABLE].equals(fresh.tables[TABLE])
-            finally:
-                fresh.close()
-        # v1 retired, its directory gone: the files v2 took from it are v2's own, and read the same
-        assert store.versions() == ("v2",)
-        with reader.read() as read:
-            assert read.cursor.execute(f'SELECT sum(a) FROM "{TABLE}"').fetchone() == (expected,)
-        # two versions published with no read between: the second's first read still maps only what changed
-        schema = _table(0, rows=0).schema
-        store.publish("v3", {TABLE: Parts(schema=schema, parts={"S5": _table(500, 1_000)})}, base="v2")
-        store.publish("v4", {TABLE: Parts(schema=schema, parts={"S6": _table(600, 1_000)})}, base="v3")
-        mapped_files.clear()
-        with reader.read() as read:
-            assert read.version == "v4"
-            assert sorted(mapped_files) == ["t@.arrow", "t@S5.arrow", "t@S6.arrow"]
-            expected += (500 - 5 + 600 - 6) * 1_000
-            assert read.cursor.execute(f'SELECT sum(a) FROM "{TABLE}"').fetchone() == (expected,)
-        reader.close()
+    """a version made from another holds the other's unchanged files as hard links: a worker's kept mapping takes those
+    from the version it had mapped and maps only the files that changed."""
 
     def test_a_workers_kept_version_lends_the_next_its_files(
         self, store: SharedArrowStore, mapped_files: list[str]
@@ -847,7 +702,7 @@ class TestANewVersionMapsOnlyWhatChanged:
         with store.lease("v2"), read_version(store.root, "v2") as mapped:
             column = mapped.tables[TABLE].column("a")
             assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
-        assert sorted(mapped_files) == ["t@.arrow", "t@S0.arrow"], "only the changed files were mapped"
+        assert sorted(mapped_files) == ["t@S0.arrow"], "only the changed files were mapped"
 
 
 class TestNothingLeaksWhenTheCallerStopsWaiting:
@@ -979,6 +834,7 @@ class TestTheSweepRemovesOutsideTheLock:
         askers: list[threading.Thread] = []
         monkeypatch.setattr(shutil, "rmtree", watched)
         store.publish("v2", {TABLE: _table(2, rows=10)})
+        store.settle()
         for asking in askers:
             asking.join()
         assert store.versions() == ("v2",)
@@ -1006,6 +862,241 @@ class TestAWorkerDeathIsSaid:
             await single.run(jobs.die_mid_write, read=False, result_bytes=1 << 20)
         assert caplog.text.count("worker died") == 1
 
+    async def test_closing_while_the_dead_workers_pool_is_reaped_shuts_it_down_once_at_a_time(
+        self, single: SharedArrowPool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the reaper and close() both shut the broken executor down; two at once closed its result pipe twice
+        # (OSError: [Errno 9] Bad file descriptor in close(), seen on the pool's runners)
+        shutdown = ProcessPoolExecutor.shutdown
+        in_flight: set[int] = set()
+        overlapped: list[int] = []
+        guard = threading.Lock()
+
+        def watched(executor: ProcessPoolExecutor, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            if not wait:
+                shutdown(executor, wait=wait, cancel_futures=cancel_futures)
+                return
+            with guard:
+                if id(executor) in in_flight:
+                    overlapped.append(id(executor))
+                in_flight.add(id(executor))
+            try:
+                time.sleep(0.3)  # widen the window two unserialised shutdowns would share
+                shutdown(executor, wait=wait, cancel_futures=cancel_futures)
+            finally:
+                with guard:
+                    in_flight.discard(id(executor))
+
+        monkeypatch.setattr(ProcessPoolExecutor, "shutdown", watched)
+        with pytest.raises(BrokenProcessPool):
+            await single.run(jobs.die_mid_write, read=False, result_bytes=1 << 20)
+
+        await single.close()
+        await _until(
+            lambda: not any(t.name == "shared-arrow-reap-single" and t.is_alive() for t in threading.enumerate()),
+            "the reaper finishing",
+        )
+
+        assert overlapped == []
+
+
+def _reaped(pid: int) -> bool:
+    """whether process ``pid`` is gone, its exit collected: a dead worker the executor has joined.
+
+    :return: whether it is
+    :rtype: bool
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _stopped(pid: int) -> bool:
+    """whether process ``pid`` is stopped (``SIGSTOP``): Linux's ``/proc/<pid>/stat``, else ``ps``.
+
+    :return: whether it is
+    :rtype: bool
+    """
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        # the state follows the command's closing parenthesis (the command may hold spaces or parentheses itself)
+        return stat.read_text().rpartition(")")[2].split()[0] == "T"
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout
+    return state.strip().startswith("T")
+
+
+@contextlib.contextmanager
+def _frozen(pid: int) -> Iterator[None]:
+    """worker ``pid`` stopped (``SIGSTOP``) for the block, continued after.
+
+    An idle worker moves its kept mapping onto each version the store publishes, a few milliseconds after the publish
+    (``_KeptVersions``); stopped, it cannot, so the version it read last stays its own, by construction, while it is
+    stopped: the state a worker that died before it moved on leaves. Unstopped, a test that asserts the worker still
+    holds the superseded version races that move, and loses it on a loaded host (2026-11-26: 3 ms on the pool).
+
+    :return: nothing
+    :rtype: Iterator[None]
+    """
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        while not _stopped(pid):
+            time.sleep(0.001)
+        yield
+    finally:
+        # a worker killed in the block is gone or not yet joined: continuing it is a no-op either way
+        with contextlib.suppress(ProcessLookupError):  # NOSILENT: already joined, which is what was wanted
+            os.kill(pid, signal.SIGCONT)
+
+
+def _held(store: SharedArrowStore, version: str) -> bool:
+    """whether a reader holds ``version``: its read lock or its cached lock (a kept mapping) taken by anyone. Ask only
+    while no sweep runs (after :meth:`SharedArrowStore.settle`): a sweep beside the exclusive try would take it for a
+    reader.
+
+    :return: whether it is held
+    :rtype: bool
+    """
+    directory = store.root / "versions" / version
+    for name in (".lock", ".cached"):
+        descriptor = os.open(directory / name, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(descriptor)
+    return False
+
+
+class TestADeadWorkersPoolIsReplaced:
+    async def test_a_worker_dead_between_jobs_has_its_pool_replaced_and_what_it_held_swept(
+        self, store: SharedArrowStore, single: SharedArrowPool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # no job is pending when the worker dies, so no job's future fails: the executor refuses the next submission.
+        # It dies stopped, before it could move off v1 (``_frozen``), so v1 is what it held and what must be swept
+        caplog.set_level(logging.WARNING)
+        store.publish("v1", {TABLE: _table(1)})
+        dead = (await single.run(jobs.process_id)).value
+        with _frozen(dead):
+            store.publish("v2", {TABLE: _table(2)})
+            assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
+            os.kill(dead, signal.SIGKILL)
+        await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+
+        assert (await single.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
+        assert single.replaced == 1
+        assert caplog.text.count("worker died") == 1
+        await _until(lambda: store.versions() == ("v2",), "the dead worker's v1 swept")
+
+    async def test_a_broken_pool_is_shut_down_by_its_reaper_alone(
+        self, single: SharedArrowPool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the reaper's waiting shutdown, and a replacement's shutdown of the same executor without waiting, could
+        # interleave: the second clears the executor's queues and thread out from under the first
+        shutdown = ProcessPoolExecutor.shutdown
+        waited: list[int] = []
+        not_waited: list[int] = []
+
+        def watched(executor: ProcessPoolExecutor, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            (waited if wait else not_waited).append(id(executor))
+            shutdown(executor, wait=wait, cancel_futures=cancel_futures)
+
+        monkeypatch.setattr(ProcessPoolExecutor, "shutdown", watched)
+        with pytest.raises(BrokenProcessPool):
+            await single.run(jobs.die_mid_write, read=False, result_bytes=1 << 20)
+        assert (await single.run(jobs.make_rows, 10, 1, read=False, result_bytes=1 << 20)).segment is not None, (
+            "a fresh pool"
+        )
+        await single.close()
+        await _until(
+            lambda: not any(t.name == "shared-arrow-reap-single" and t.is_alive() for t in threading.enumerate()),
+            "the reaper finishing",
+        )
+
+        assert [executor for executor in not_waited if executor in waited] == []
+
+    async def test_a_pool_stale_for_its_memory_whose_worker_then_died_is_said_reaped_and_swept_once(
+        self, store: SharedArrowStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # the stale pool is replaced without a submission, so nothing but its retirement hears the idle death
+        shutdown = ProcessPoolExecutor.shutdown
+        shutdowns: list[tuple[int, bool]] = []
+
+        def watched(executor: ProcessPoolExecutor, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdowns.append((id(executor), wait))
+            shutdown(executor, wait=wait, cancel_futures=cancel_futures)
+
+        monkeypatch.setattr(ProcessPoolExecutor, "shutdown", watched)
+        caplog.set_level(logging.WARNING)
+        bounded = SharedArrowPool(store, workers=1, private_bytes=0, name="bounded")
+        try:
+            store.publish("v1", {TABLE: _table(1)})
+            dead = (await bounded.run(jobs.process_id)).value
+            # it dies stopped, before it could move off v1 (``_frozen``), so v1 is what it held and what must be swept
+            with _frozen(dead):
+                store.publish("v2", {TABLE: _table(2)})
+                assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
+                os.kill(dead, signal.SIGKILL)
+            await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+
+            assert (await bounded.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
+            assert bounded.replaced == 1
+            await _until(lambda: store.versions() == ("v2",), "the dead worker's v1 swept")
+        finally:
+            await bounded.close()
+        await _until(
+            lambda: not any(t.name == "shared-arrow-reap-bounded" and t.is_alive() for t in threading.enumerate()),
+            "the reaper finishing",
+        )
+
+        assert caplog.text.count("worker died") == 1
+        executors = [executor for executor, _ in shutdowns]
+        assert len(set(executors)) == 2, "the dead worker's pool and its replacement"
+        assert len(executors) == 2, "each shut down once"
+        assert all(wait for _, wait in shutdowns), "each waited for"
+
+    async def test_a_retired_pool_finishing_a_long_job_holds_up_no_other_retired_pool(
+        self, store: SharedArrowStore, where: Path
+    ) -> None:
+        # every job leaves its pool past its bound, so each next submission retires the pool before it
+        signals = where / "signals"
+        bounded = SharedArrowPool(store, workers=2, private_bytes=0, name="bounded")
+        long = None
+        try:
+            store.publish("v1", {TABLE: _table(1)})
+            await bounded.run(jobs.process_id, read=False)
+            # the second pool: one worker on the long job, the other's short job leaves the pool stale
+            long = asyncio.ensure_future(
+                bounded.run(jobs.write_on_signal, str(signals), read=False, result_bytes=1 << 20)
+            )
+            await _until(lambda: (signals / "started").exists(), "the long job started")
+            await bounded.run(jobs.process_id, read=False)
+            # the third pool, retired (by the next job) while the second still runs the long job. Its worker keeps v1
+            # mapped, the one reader of it: v1 stays current until the third pool is gone, so the worker never moves
+            # off it, and only that pool's shutdown lets it go
+            mapping = (await bounded.run(jobs.process_id)).value
+            await asyncio.to_thread(store.settle)
+            assert _held(store, "v1"), "the third pool's worker still maps v1"
+            await bounded.run(jobs.process_id, read=False)
+
+            await _until(lambda: _reaped(mapping), "the third pool's worker shut down")
+            await asyncio.to_thread(store.settle)
+            assert not _held(store, "v1"), "the third pool's worker let v1 go"
+            await asyncio.to_thread(store.publish, "v2", {TABLE: _table(2)})
+            await asyncio.to_thread(store.settle)
+            assert store.versions() == ("v2",), "nothing holds v1: swept as it was superseded"
+            assert not long.done(), "the long job still runs"
+        finally:
+            (signals / "go").touch()
+            if long is not None:
+                result = await long
+                assert result.segment is not None
+                result.segment.close()
+            await bounded.close()
+        assert bounded.replaced == 3
+
 
 class TestAWorkersResultBecomesAPart:
     def test_a_claimed_result_is_linked_into_a_version_never_copied(self, store: SharedArrowStore) -> None:
@@ -1019,7 +1110,7 @@ class TestAWorkersResultBecomesAPart:
         assert segment is not None
         source = segment.files["t.GA"]
         store.publish("v2", {TABLE: Parts(schema=schema, parts={"GA": source})}, base="v1")
-        assert (store.root / "versions" / "v2" / "t@GA.arrow").stat().st_ino == source.stat().st_ino
+        assert version_files(store.root, "v2")["t@GA.arrow"].path.stat().st_ino == source.stat().st_ino
         segment.close()
         with MappedVersion(store.root, "v2") as mapped:
             assert mapped.tables[TABLE].column("a").to_pylist() == [20] * 1000 + [1] * 1000

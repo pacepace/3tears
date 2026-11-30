@@ -845,6 +845,29 @@ OUTCOME_DIM_ID = "__outcome__"
 #: them — a judge service is built for these ids on every run.
 RESERVED_DIM_IDS: frozenset[str] = frozenset({TRANSCRIPT_DIM_ID, OUTCOME_DIM_ID})
 
+
+def rubric_dim_scale(dim: str, scales: Mapping[str, RubricScale]) -> RubricScale:
+    """The scale ``dim`` was answered on, read off what was recorded, never assumed.
+
+    A reserved dual-score axis (:data:`RESERVED_DIM_IDS`) is 1 to 5 by construction, and no run records a scale for
+    it, since it is no template dim. Every other dim's scale is the one recorded for it: a run's
+    ``EvalRun.rubric_scales``, captured at launch from its template, or the scales its scores carried.
+
+    :param dim: The dimension, or a reserved axis id.
+    :ptype dim: str
+    :param scales: The scales recorded for the template's dims, by dim.
+    :ptype scales: Mapping[str, RubricScale]
+    :return: The scale.
+    :rtype: RubricScale
+    :raises ValueError: ``dim`` is no reserved axis and no scale was recorded for it.
+    """
+    if dim in RESERVED_DIM_IDS:
+        return "ordinal"
+    if dim not in scales:
+        raise ValueError(f"no scale was recorded for rubric dim {dim!r}, and a scale is never assumed")
+    return scales[dim]
+
+
 #: Separator between a dim's scoring context and its bare name.
 DIM_NAMESPACE_SEPARATOR = "."
 
@@ -1021,9 +1044,8 @@ def fingerprint_criterion(dim: RubricDim | str) -> str:
     """The fingerprint of a criterion: the digest of the words and scale a dimension is judged on.
 
     **The criterion is the dimension's definition, not its id.** A template rubric dimension contributes its
-    ``name``, ``description``, ``scale`` and ``scoring_guide`` — the fields
-    :class:`~threetears.evals.analysis.reporter_kind.LabelCriterion` freezes for a reporter label, plus the name
-    the judge is told it is scoring. Templates are edited in place, so a dimension id outlives its wording; a
+    ``name``, ``description``, ``scale`` and ``scoring_guide`` — the words and scale a person's label was written
+    against, plus the name the judge is told it is scoring. Templates are edited in place, so a dimension id outlives its wording; a
     label keyed by the id would follow an output to a dimension that now asks something else, and be read as
     agreement with a question nobody put to the person. Keyed by the definition, a reworded dimension (or one
     moved to another scale) is a new criterion that no earlier label claims. Its ``axis`` is left out: it says
@@ -1668,7 +1690,7 @@ class CalibrationRating(DurableDocumentModel):
 # EvalTemplate
 # =============================================================================
 
-#: The most characters a declared display name holds: an aspect's short name, a goal check's name. A count of
+#: The most characters a declared display name holds: an aspect's short name, a goal check's name, a stratum's name. A count of
 #: characters rather than of words, since what a word is differs from one language to the next.
 DECLARED_NAME_CHARS: Final[int] = 32
 
@@ -1677,7 +1699,7 @@ DECLARED_NAME_CHARS: Final[int] = 32
 #: (:func:`~threetears.evals.run.definition_digests.template_digest`, ``measured_template_digest``), out of every
 #: bundle fingerprint (a bundle carries them under the same names), and an edit of these alone leaves the template's
 #: ``updated_at`` as it was, since that stamp decides which runs still read the template's criteria and intent.
-TEMPLATE_PRESENTATION_FIELDS: Final[frozenset[str]] = frozenset({"goal_check_names"})
+TEMPLATE_PRESENTATION_FIELDS: Final[frozenset[str]] = frozenset({"goal_check_names", "stratum_names"})
 
 
 def declared_name(name: str, *, what: str) -> str:
@@ -1844,8 +1866,20 @@ class EvalTemplate(DurableDocumentModel):
         description=(
             "A display name for a goal check, by the check's expression as `goal_state_checks` holds it: what a page "
             f"prints for the check, at most {DECLARED_NAME_CHARS} characters, one name per check. Each key is one of this template's "
-            "goal checks. A check with no name here is printed as its whole expression. Read by no judge, simulator "
+            "goal checks. A check with no name here is named by what it tests (`Refund amount check`), its "
+            "expression in the page's glossary. Read by no judge, simulator "
             "or candidate, so naming a check changes nothing a run measures."
+        ),
+    )
+    # What a page calls each stratum: presentation only, like `goal_check_names`.
+    stratum_names: dict[str, str] = Field(
+        default_factory=dict,
+        exclude_if=lambda names: not names,
+        description=(
+            "A display name for a stratum, by the stratum id a case declares (`EvalTestCase.stratum`): what a page "
+            f"prints for the stratum, at most {DECLARED_NAME_CHARS} characters, one name per stratum. A stratum with no "
+            "name here is printed as its id. Read by no judge, simulator or candidate, so naming a stratum changes "
+            "nothing a run measures."
         ),
     )
 
@@ -1935,8 +1969,8 @@ class EvalTemplate(DurableDocumentModel):
 
     @model_validator(mode="after")
     def _names_its_own_checks_once(self) -> Self:
-        """Refuse a check name for a check the template does not declare, a blank or over-long one, or one name
-        given to two checks, which a page would print alike.
+        """Refuse a check name for a check the template does not declare, a blank or over-long name, or one name
+        given to two checks or to two strata, which a page would print alike.
 
         :return: The validated template.
         :rtype: EvalTemplate
@@ -1954,6 +1988,15 @@ class EvalTemplate(DurableDocumentModel):
         if twice := sorted({name for name in names if names.count(name) > 1}):
             raise ValueError(
                 f"goal_check_names gives {', '.join(map(repr, twice))} to more than one check; name each check apart"
+            )
+        for stratum, name in self.stratum_names.items():
+            if not stratum.strip():
+                raise ValueError("stratum_names holds a blank stratum id; key each name by the stratum a case declares")
+            declared_name(name, what=f"stratum {stratum!r}")
+        given = list(self.stratum_names.values())
+        if twice := sorted({name for name in given if given.count(name) > 1}):
+            raise ValueError(
+                f"stratum_names gives {', '.join(map(repr, twice))} to more than one stratum; name each stratum apart"
             )
         return self
 
@@ -2402,22 +2445,31 @@ calls (``max_metered_calls``). Closed: a new currency changes how an older build
 
 
 class BudgetStop(EvalBaseModel, CoreShapeModel):
-    """One per-run ceiling that stopped a run between cells: the numbers it was stopped on, from the counters.
+    """One per-run ceiling that stopped a run: the numbers it was stopped on, from the counters.
 
-    A ceiling never refuses a call inside a cell. It is read between cells, against what has LANDED — the
-    cells already recorded — and once landed amount reaches it no new cell starts. The cells already running
-    finish, so the run ends past the ceiling by up to the width's worth of cells; that overshoot is
+    A ceiling never refuses a candidate's call inside a cell. It is read between cells, against what has LANDED —
+    the cells already recorded — and once landed amount reaches it no new cell starts. The cells already running
+    finish, so the run can end past the ceiling by what their candidates go on to spend; that overshoot is
     ``landed_final - ceiling``, derived (:attr:`overshoot`) and never stored, and every figure here is a
-    counter's reading, never parsed from prose. A run stopped by both ceilings at one boundary carries one
-    record for each (``EvalRun.budget_stops``).
+    counter's reading, never parsed from prose. The cost cap also admits each cell's judge phase before any of its
+    calls is paid for, so judging stays within it wherever its price ceiling bounds the bill; a cell whose judging
+    it could not admit is set
+    aside unjudged, and the first such cell stops the run as a crossing does. A run stopped by both ceilings at
+    one boundary carries one record for each (``EvalRun.budget_stops``). A run the account's refusal or the
+    unserved-model circuit stopped first, whose running cell's judging the cap then set aside, ends ``exhausted`` and
+    carries the cap's record all the same, so its ``cells_not_judged`` is kept.
 
     :ivar currency: What the ceiling counts.
     :ivar ceiling: The ceiling, in the currency.
-    :ivar landed_at_stop: The landed amount when the stop was decided, which is when the next cell would have
-        started. Dollars are the priced spend of the recorded cells.
+    :ivar landed_at_stop: The landed amount when the stop was decided: when the next cell would have started, or
+        when the cost cap first set a cell's judging aside. Dollars are the priced spend of the recorded cells.
     :ivar landed_final: The landed amount once the cells in flight at the stop had finished and been recorded.
     :ivar cells_in_flight: Cells running when the stop was decided.
     :ivar cells_not_started: Cells of the matrix that never started because of the stop.
+    :ivar cells_not_judged: ``cost_usd`` only: cells that ran but whose judging the cap refused, having too little left
+        for it, so nothing judged them. A cell whose deadline struck while its judging waited for the cap's room is
+        marked the same way but not counted here: the cap's shortage was never established for it. Each is marked (``EvalResult.judging_set_aside``) and left out of the judged readings
+        under its own cause (``cost_cap``), never failed; its other readings count it, and a re-judge takes it up. Zero for ``metered_calls``, and on a record stored before the field existed.
     :ivar unpriced_results: ``cost_usd`` only: recorded results whose spend could not be priced. An enforcing
         cap cannot count against what it cannot price, so any of these stops the run on their own, whatever
         ``landed_at_stop`` says. Zero for ``metered_calls``.
@@ -2431,6 +2483,11 @@ class BudgetStop(EvalBaseModel, CoreShapeModel):
     landed_final: int | float = Field(ge=0, description="The landed amount once the in-flight cells finished.")
     cells_in_flight: int = Field(ge=0, description="Cells running when the stop was decided.")
     cells_not_started: int = Field(ge=0, description="Cells that never started because of the stop.")
+    cells_not_judged: int = Field(
+        default=0,
+        ge=0,
+        description="Cost stops only: cells that ran but whose judging the cap had too little left for.",
+    )
     unpriced_results: int = Field(
         default=0, ge=0, description="Cost stops only: recorded results whose spend could not be priced."
     )
@@ -2677,6 +2734,18 @@ class EvalTestCase(DurableDocumentModel):
             "`content_hash` is what was seeded), and one seeded before `.32`."
         ),
     )
+    carried_from: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The id of the case this one is a copy of, when a definition reset carried it into its template's next "
+            "revision (`run.reset_definitions(..., carry_live_cases=True)`): a live case of the superseded revision "
+            "the seed corpus does not carry, copied with its content, payload, labels, stratum, name and seed record "
+            "unchanged. The source stays on the archived revision with every run measured against it; the copy's "
+            "own runs are the new revision's, and the two never pool. In no digest pre-image and no identity key. "
+            "None for a case written any other way."
+        ),
+    )
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("doc_type")
@@ -2837,10 +2906,12 @@ class ContextComponents(EvalDocumentModel, CoreShapeModel):
 #: budget, ``EvalRun.budget_stop_reason`` says which: a designed stop that keeps what the run delivered,
 #: never ``failed``.
 #:
-#: ``exhausted`` is the account-side twin of ``budget_stopped``: the provider account paying for the
-#: run refused a candidate call (out of credit, or the key refused), so every later cell would be
-#: refused the same way. The run stops, keeps what it delivered, and names the account — not the
-#: harness and not the candidate — as the reason it is short.
+#: ``exhausted`` is the account-side twin of ``budget_stopped``: something every later cell would meet
+#: gave out, outside both the harness and the candidate — the provider account paying for the run
+#: refused a call (out of credit, or the key refused), or the provider does not serve the model the
+#: run's candidate names (retired, or a model id it does not know). ``EvalRun.exhausted_because``
+#: says which. The run stops, keeps what it delivered, names the cause as the reason it is short, and
+#: is resumable once the account is funded or the model served.
 EvalRunStatus = Literal["pending", "running", "completed", "failed", "cancelled", "budget_stopped", "exhausted"]
 
 #: How the arms of one comparison shared time and provider capacity, recorded on each arm's run.
@@ -3055,6 +3126,28 @@ FAILED_BECAUSE: Final[tuple[str, ...]] = get_args(KnownFailedBecause)
 #: The type of the stored field: one of :data:`FAILED_BECAUSE`, or, on the stored read of a newer minor's document, a
 #: value that minor added.
 StoredFailedBecause = Annotated[FailedBecause, known_unless_newer_minor("failed-because reason", FAILED_BECAUSE)]
+
+#: Why a run the job manager filed ``exhausted`` stopped (:attr:`EvalRun.exhausted_because`): ``account_refused`` —
+#: the provider refused the account paying for the run (:class:`~threetears.evals.run.AccountExhaustedError`);
+#: ``model_unserved`` — the provider does not serve the model the run's candidate names
+#: (:class:`~threetears.evals.run.ModelUnservedError`). Either is resumable once its cause is cleared.
+#:
+#: An open vocabulary, its values this build knows registered in :data:`EXHAUSTED_BECAUSE`, read as
+#: :data:`FailedBecause` is: a reader that branches on it names a value a newer minor added rather than folding it
+#: into one it knows.
+ExhaustedBecause = str
+
+#: A value of :data:`ExhaustedBecause` this build knows, as a type: what this build writes.
+KnownExhaustedBecause = Literal["account_refused", "model_unserved"]
+
+#: The values of :data:`ExhaustedBecause` this build knows.
+EXHAUSTED_BECAUSE: Final[tuple[str, ...]] = get_args(KnownExhaustedBecause)
+
+#: The type of the stored field: one of :data:`EXHAUSTED_BECAUSE`, or, on the stored read of a newer minor's document,
+#: a value that minor added.
+StoredExhaustedBecause = Annotated[
+    ExhaustedBecause, known_unless_newer_minor("exhausted-because reason", EXHAUSTED_BECAUSE)
+]
 
 
 def scored_dim_ids(rubric_dim_names: list[str], judged_artifact: JudgedArtifact) -> list[str]:
@@ -3439,6 +3532,52 @@ def sent_settings_phrase(settings: ClientRequestSettings | None) -> str:
 DEFAULT_LAUNCH_K_RUNS = 3
 
 
+class RunDisclosure(EvalDocumentModel, CoreShapeModel):
+    """What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
+
+    Stated by the host (``LaunchHost.run_disclosure``), stamped on every run the launch starts whatever its kind, and
+    carried as it was stated through the analysis bundle (``RunApparatus.run_disclosure``) and the report input to
+    ``campaign_overview``, where the analyst reads it. **A disclosure, never a coordinate**: nothing in the engine reads
+    a value of it to decide anything, so it is in no identity, context key, variant key, cell, confound list or
+    apparatus class, and two runs that disclose different machines or loads are still one cell (a host owner's ruling:
+    machine identity is apparatus with no rig coordinate). A host that wants a value to group or split runs declares
+    it as a sweepable instead.
+
+    Unlike ``host_payload``, which the engine never reads, this is read, and only to be shown.
+    """
+
+    values: dict[str, str | int | float | bool] = Field(
+        default_factory=dict,
+        description=(
+            "Each disclosed value by the host's own name for it, a word, a count or a reading, never a structure: the machine the launch ran on, its one-minute load "
+            "as the launch began, the host's build. Printed as given, never compared."
+        ),
+    )
+    statements: list[str] = Field(
+        default_factory=list,
+        description=(
+            "What the host states about how the run was measured, each a sentence in the host's words, such as how "
+            "latency is taken and when it is valid. Carried verbatim to the analyst, never parsed."
+        ),
+    )
+
+    @field_validator("values")
+    @classmethod
+    def _named(cls, values: dict[str, str | int | float | bool]) -> dict[str, str | int | float | bool]:
+        """Refuse a value disclosed under a blank name, which no reader could cite."""
+        if blank := [name for name in values if not name.strip()]:
+            raise ValueError(f"a disclosed value needs a name; {len(blank)} have a blank one")
+        return values
+
+    @field_validator("statements")
+    @classmethod
+    def _stated(cls, statements: list[str]) -> list[str]:
+        """Refuse a blank statement, which says nothing."""
+        if any(not statement.strip() for statement in statements):
+            raise ValueError("a disclosed statement is a sentence; a blank one says nothing")
+        return statements
+
+
 #: The merit axes a declaration may name, defined here because ``kernel.metrics`` imports this module, which
 #: binds :data:`~threetears.evals.kernel.metrics.MeritAxis` to this same object.
 DeclaredMeritAxis = Literal["quality", "cost", "latency", "reliability"]
@@ -3505,7 +3644,8 @@ class RunLifetime(EvalBaseModel, CoreShapeModel):
     :ivar reason: Why it ended, when something said: the cancellation's reason, the budget stop's, or the error an
         exhausted or failed holding recorded.
     :ivar lost: The loss, for a holding that was lost.
-    :ivar budget_stops: The per-run ceilings that stopped it, for a holding they stopped.
+    :ivar budget_stops: The per-run ceilings that stopped it, for a holding they stopped; for one that ended exhausted,
+        the cost cap's record of the cells it refused judging beside that stop.
     :ivar completeness: The run's completeness when it ended, over the whole matrix.
     :ivar cells_stored: The result rows stored for the run when it ended.
     :ivar spend_lower_bound: Whether what this holding spent is known only as a lower bound: a holding that was
@@ -3516,6 +3656,12 @@ class RunLifetime(EvalBaseModel, CoreShapeModel):
     :ivar template_edited_at: When the run's template was last edited, for a holding that began after an edit made
         after the run was created: an edit in nothing the run froze of it, which measures alike and is disclosed here
         rather than refused. ``None`` when the template was not edited since the run was created.
+    :ivar goal_check_proof_rules: The goal-check proof rules (``GOAL_CHECK_PROOF_RULES``) the run's goal checks were
+        proved under for this holding: the launch's, on the run's first holding, and the rules a take-up re-proved the
+        run's own checks under, on each holding a take-up began. A take-up whose re-proof under newer rules matched
+        the run's own proofs moves the run's ``goal_check_proof_rules`` forward to them, so a ``proven`` the launch
+        recorded reads as proven again, and its lifetimes say which rules proved the checks in which holding.
+        ``None`` when the run recorded no proofs, or the holding was recorded before holdings recorded their rules.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -3535,7 +3681,12 @@ class RunLifetime(EvalBaseModel, CoreShapeModel):
     )
     lost: JobLoss | None = Field(default=None, description="The loss, for a holding that was lost.")
     budget_stops: list[BudgetStop] | None = Field(
-        default=None, description="The per-run ceilings that stopped the holding, for one they stopped."
+        default=None,
+        description=(
+            "The per-run ceilings that stopped the holding, for one they stopped; on a holding that ended exhausted, "
+            "the cost cap's record of the cells whose judging it refused after the account or the model had stopped "
+            "it, which is a count beside that stop, never the stop."
+        ),
     )
     completeness: RunCompleteness | None = Field(
         default=None, description="The run's completeness when the holding ended, over the whole matrix."
@@ -3560,6 +3711,16 @@ class RunLifetime(EvalBaseModel, CoreShapeModel):
         description=(
             "When the run's template was last edited, for a holding that began after an edit made after the run was "
             "created — an edit in nothing the run froze of it, disclosed rather than refused; None when it was not."
+        ),
+    )
+    goal_check_proof_rules: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The goal-check proof rules the run's goal checks were proved under for this holding: the launch's on "
+            "the first holding, the rules a take-up re-proved them under on each later one. None when the run "
+            "recorded no proofs, or the holding was recorded before holdings recorded their rules."
         ),
     )
 
@@ -3980,8 +4141,10 @@ class EvalRun(CoreDocumentModel):
         ge=1,
         description=(
             "The proof rules `goal_check_proofs` were derived under (`GOAL_CHECK_PROOF_RULES`): set exactly when "
-            "they are. A `proven` recorded under rules older than the current ones reads as unproven "
-            "(`goal_check_proofs_as_read`), and is counted as needing re-proof."
+            "they are. The launch's, or the newer rules a take-up re-proved the run's checks under when they proved "
+            "alike; each holding names its own (`RunLifetime.goal_check_proof_rules`). A `proven` recorded under "
+            "rules older than the current ones reads as unproven (`goal_check_proofs_as_read`), and is counted as "
+            "needing re-proof."
         ),
     )
     refused_goal_checks: dict[str, str] | None = Field(
@@ -4109,6 +4272,20 @@ class EvalRun(CoreDocumentModel):
             "user was pinned, or the run's writer recorded no settings."
         ),
     )
+    simulator_prompt_digest: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The content address of the simulated user's prompts as this run sends them, stamped at launch beside "
+            "simulator_asked_settings (``threetears.evals.run.simulator.simulator_prompt_digest``): every engine-"
+            "authored word its calls carry around the conversation's actors (each utterance call's framing and reply "
+            "format; under ``llm_decided``, the scheduler's system and user prompts, its reply format, its repair and "
+            "its refusal reasons), with the parts each cell fills (the case's scenario parameters, the transcript so "
+            "far, the round's count, the reply a repair quotes) left empty, since the frozen cases address those. "
+            "Moves with any change to what the simulator is told, the engine's own words included. None = no simulated user was pinned, or the run was stored before the field existed. Left out "
+            "of the document when unset, and in no identity, key or digest."
+        ),
+    )
     max_cost_usd: float | None = Field(
         default=None,
         gt=0.0,
@@ -4118,7 +4295,8 @@ class EvalRun(CoreDocumentModel):
             "ceiling (origin None); a run the ceiling stopped is visible either way through the budget_stopped "
             "status and budget_stops. The cap is read between cells against the spend of the cells already "
             "recorded: once that reaches it no new cell starts, and cells already running finish, so a run may "
-            "land past it by up to the width's worth of cells."
+            "land past it by what their candidates spend. Each cell's judging is admitted against it before any "
+            "judge call is paid for, so judging stays within it wherever its price ceiling bounds the bill."
         ),
     )
     max_cost_usd_origin: StoredCostCapOrigin | None = Field(
@@ -4131,6 +4309,50 @@ class EvalRun(CoreDocumentModel):
             "hashed into any identity key, on the same reasoning: two runs bounded by the same ceiling were "
             "measured under the same condition however each arrived at it. None = the run's writer recorded "
             "no ceiling (a run assembled without its launch, which is where the cascade resolves)."
+        ),
+    )
+    cap_checked_on_estimates: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "True when max_cost_usd was checked against estimates: the arm's largest call was bounded on rates the "
+            "host's pricer does not guarantee (an OpenRouter route whose upstream may bill otherwise), so the run "
+            "was admitted on an estimate and its cap reads against one. None = not recorded: no cap, a bound on "
+            "guaranteed rates, or a run stored before the field existed. Left out of the document when unset, and "
+            "in no identity, key or digest."
+        ),
+    )
+
+    package_version: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The 3tears-evals version that launched the run, from the installed distribution's metadata. None = the "
+            "launching build carried no metadata (a source tree on the path), or the run was stored before the field "
+            "existed. Left out of the document when unset, and in no identity, key or digest."
+        ),
+    )
+    package_rev: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The git commit the launching 3tears-evals was built from, as its installer recorded it (``vcs_info`` of "
+            "the distribution's ``direct_url.json``, PEP 610, written for an install from a git URL). None = the "
+            "install recorded none (a wheel from an index, an editable or local-directory install), the build carried "
+            "no metadata, or the run was stored before the field existed: not known, never guessed. Left out of the "
+            "document when unset, and in no identity, key or digest."
+        ),
+    )
+    run_disclosure: RunDisclosure | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What the launching host disclosed about the launch (``RunDisclosure``, from ``LaunchHost.run_disclosure``)"
+            ": its machine, load and how it measures, stamped on every run of every kind. A disclosure, never a "
+            "coordinate: in no identity, context or variant key, cell or confound. It is evidence the bundle carries, so "
+            "it moves the bundle's fingerprint and a snapshot's id as any recorded fact does. None = the host disclosed "
+            "nothing, or the run "
+            "was stored before the field existed. Left out of the document when unset."
         ),
     )
 
@@ -4320,12 +4542,16 @@ class EvalRun(CoreDocumentModel):
         description=(
             "The per-run ceilings that stopped this run between cells, one record per ceiling, each with the "
             "counters' numbers: the ceiling, what had landed when the stop was decided and once the cells in "
-            "flight finished, how many were running and how many never started. Both the cost cap and the "
-            "metered-call ceiling are read between cells against what has landed; neither refuses a call inside a "
-            "cell, so the cells running at the stop finish whole and the run may land past a ceiling by up to the "
-            "width's worth of cells. Both are recorded when both tripped at the same boundary. Written with the "
-            "``budget_stopped`` status. None on a run no ceiling stopped, including a run stopped by its wall-clock "
-            "budget (``budget_stop_reason``) and one whose writer predates the field."
+            "flight finished, how many were running, how many never started and how many ran but were not judged. "
+            "Both the cost cap and the metered-call ceiling are read between cells against what has landed; neither "
+            "refuses a candidate's call inside a cell, so the cells running at the stop finish and the run may land "
+            "past a ceiling by what they add. The cost cap also admits each cell's judging before it is paid for, "
+            "and stops the run at the first cell whose judging it sets aside. Both are recorded when both tripped at "
+            "the same boundary. Written with the "
+            "``budget_stopped`` status, and with ``exhausted`` when the cost cap set a running cell's judging aside "
+            "after the account's refusal or the unserved-model circuit had stopped the run, so the cells it left "
+            "unjudged are counted however the run stopped. None on a run no ceiling stopped, including a run stopped "
+            "by its wall-clock budget (``budget_stop_reason``) and one whose writer predates the field."
         ),
     )
     failed_because: StoredFailedBecause | None = Field(
@@ -4336,6 +4562,16 @@ class EvalRun(CoreDocumentModel):
             "sweep goes on past such an arm). Written once, by the job manager, with the ``failed`` status. None on "
             "every other run: one that did not fail, one that failed for any other reason, and one stored before "
             "the field existed."
+        ),
+    )
+    exhausted_because: StoredExhaustedBecause | None = Field(
+        default=None,
+        description=(
+            "Why the run stopped `exhausted`, beside its `error_details` entry: `account_refused` when the provider "
+            "refused the account paying for it, `model_unserved` when the provider does not serve the model its "
+            "candidate names (the entry names the model and quotes the provider). Written once, by the job manager, "
+            "with the `exhausted` status; cleared when the run is taken up again. None on every other run, and on an "
+            "exhausted run stored before the field existed, which only the account could stop."
         ),
     )
     error_details: list[str] = Field(
@@ -4553,7 +4789,9 @@ def goal_check_proofs_as_read(run: EvalRun) -> dict[str, GoalCheckProof] | None:
     in force (:data:`GOAL_CHECK_PROOF_RULES`). A run stamped under older rules may hold a ``proven`` its control
     earned under a rule since found wrong. It cannot be re-derived when read — the controls are editable
     and were not frozen with the run, so a re-derivation would prove the template as it is now, not the one the
-    run graded — so it is read as ``unproven`` until the template is launched again.
+    run graded — so it is read as ``unproven`` until the template is launched again, or the run is taken up again:
+    a take-up goes ahead only while the template's measured content, its controls included, is as the run froze it,
+    re-proves the run's checks under the rules in force, and moves the run to them when they prove alike.
     ``refuted`` and ``unproven`` stand: an older rule never made a check look worse than it is.
 
     :param run: The run.
@@ -4835,6 +5073,31 @@ class AsyncDelivery(EvalDocumentModel, CoreShapeModel):
             "for work no model did."
         ),
     )
+    # Left out of the document when unset, so an entry naming none is stored as it was before the field existed.
+    served_model: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The model the provider's responses named as having answered the work's calls, as the work's client "
+            "reported it; folded into the inner_agent role's `RoleUsage.served_model`. None = not recorded: the "
+            "responses named none, or named more than one (one entry cannot name two; report each model's work as "
+            "its own entry). Never set on a substituted delivery, which ran on no model."
+        ),
+    )
+    # Left out of the document when unset, so an entry naming none is stored as it was before the field existed.
+    served_provider: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The upstream provider the work's responses named as having served its calls (the provider a router "
+            "sent them to), as the work's client reported it; the host fills it, and it is folded into the "
+            "inner_agent role's `RoleUsage.served_provider`, a key of the row. None = not recorded: the responses named none (a direct provider names "
+            "none), named more than one (report each upstream's work as its own entry), or the entry was stored "
+            "before the field existed. Never set on a substituted delivery, which ran on no model."
+        ),
+    )
     acknowledged_turn: int | None = Field(
         default=None,
         ge=0,
@@ -4893,7 +5156,8 @@ class AsyncDelivery(EvalDocumentModel, CoreShapeModel):
 
         :raises ValueError: An error without a failure or a failure without one; a delivery's own
             fields on an entry that delivered nothing; a delivery before its acknowledgement;
-            a substituted entry naming the model it supposedly ran on or reporting spend; or a
+            a substituted entry naming the model it supposedly ran on, the provider that served it, or reporting
+            spend; or a
             price source for a cost nobody reported.
         """
         defects: list[str] = []
@@ -4918,6 +5182,10 @@ class AsyncDelivery(EvalDocumentModel, CoreShapeModel):
             defects.append(f"delivered_turn {self.delivered_turn} precedes acknowledged_turn {self.acknowledged_turn}")
         if self.substituted and self.model is not None:
             defects.append(f"a substituted delivery ran on no model, yet names {self.model!r}")
+        if self.substituted and self.served_model is not None:
+            defects.append(f"a substituted delivery was answered by no model, yet names {self.served_model!r}")
+        if self.substituted and self.served_provider is not None:
+            defects.append(f"a substituted delivery was served by no provider, yet names {self.served_provider!r}")
         if self.substituted and (spent := self.reported_spend):
             defects.append(f"a substituted delivery spent nothing, yet reports {', '.join(spent)}")
         if self.price_source is not None and self.cost_usd is None:
@@ -5017,13 +5285,15 @@ class RoleUsage(EvalDocumentModel, CoreShapeModel):
     carries ``None`` reasoning — coercing it to 0 would fabricate an observation.
     A genuine zero (a non-reasoning model reporting 0 reasoning tokens) stays 0.
 
-    Rows are keyed by **(role, model, served model, price source)**, not role alone: a role that spent
-    tokens on more than one model — a run whose per-dim judge configs pin different
+    Rows are keyed by **(role, model, served model, served provider, price source)**, not role alone: a role that
+    spent tokens on more than one model — a run whose per-dim judge configs pin different
     models, say — contributes one row per model, because blending them would have
     to drop ``model`` and with it the ability to re-derive the dollars. Dollars priced
     two ways stay in two rows for the same reason, and so do calls one requested alias had
     answered by two different models: ``served_model`` is the evidence of which model produced
-    the numbers, and a blended row could name neither.
+    the numbers, and a blended row could name neither. Calls a router sent to two upstream providers are two rows
+    too (``served_provider``): one model's cost differs by who served it, so a row naming one provider never holds
+    another's calls.
 
     The ``external`` role (paid non-LLM APIs, e.g. web search) has no token
     concept at all: it reports ``call_count`` and — where the caller could count
@@ -5059,6 +5329,18 @@ class RoleUsage(EvalDocumentModel, CoreShapeModel):
             "The model the provider's RESPONSE named as having answered this row's calls, never the id requested. "
             "None = not recorded: the responses named no model. "
             "Never read the alias in `model` in its place."
+        ),
+    )
+    # Left out of the document when unset, so a row whose replies named no upstream is stored as it was before the
+    # field existed, and an older build reading one that names it keeps it unread.
+    served_provider: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The upstream provider the RESPONSE named as having served this row's token-metered calls (OpenRouter's "
+            "reply names the provider it routed to). None = not recorded: the replies named none, a direct "
+            "provider's never do, or the row was stored before the field existed; never a guess. A different field "
+            "from provider, which names who was called for an external contribution."
         ),
     )
     prompt_tokens: int | None = Field(default=None, ge=0)
@@ -5130,6 +5412,126 @@ class RoleUsage(EvalDocumentModel, CoreShapeModel):
             "it sent, or the row counts no completion a client reported on (background work, an external API)."
         ),
     )
+    # The unanswered calls stand beside the row's spend, never inside it: `call_count`, the tokens and the dollars count
+    # the answered calls, and a call sent and never answered neither adds to them nor unprices them. Left out of the
+    # document when unset, so a row that counted none is stored as it was before the fields existed.
+    unanswered_retried: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "This row's calls a forced tool choice was refused on and that were then asked again unforced and "
+            "answered in the same call, counted beside this row's `call_count` (which counts its answered calls) and "
+            "never in it: what they cost is in the row, so they explain attempts and latency, never a failure. Counted "
+            "per row, never a role's or a cell's total repeated on each row. None = not counted (the engine counts "
+            "none on its own rows); 0 = counted, and none."
+        ),
+    )
+    unanswered_lost: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "This row's calls that were sent and never answered, so the turn they belonged to ended in error (a "
+            "timeout, a cancel, a provider error after the request was sent, a stream cut mid-way), counted beside "
+            "this row's `call_count` and never in it. Not counted: a call that never reached the provider (a connect "
+            "failure, an open circuit), and an auth or payment failure, which is the rig's. Counted per row, never a "
+            "role's or a cell's total repeated on each row. None = not counted; 0 = counted, and none."
+        ),
+    )
+    unanswered_reasons: dict[str, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "This row's unanswered calls by the host's own reason word ('timeout', 'cancelled', 'http_529'), each "
+            "word mapped to how many of them it accounts for, at least 1. Set only beside a counted "
+            "unanswered_retried or unanswered_lost, and summing to no more than they do: a call whose host gave no "
+            "reason is counted there and not here. None = no reasons were counted."
+        ),
+    )
+    maybe_billed_sends: int | None = Field(
+        default=None,
+        ge=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Sends of this row's calls whose connection broke before any response began and that were sent again: "
+            "the provider may have served and billed each, and this row's `cost_usd` holds none of it, so the row's "
+            "dollars may undercount by that many calls. Beside `call_count` and never in it. Counted per row. None = "
+            "none counted: no send met such a drop, its client counts none, or the row was stored before the field "
+            "existed."
+        ),
+    )
+
+    unpriced_reasons: list[str] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Why this row's dollars are unknown: each distinct reason its pricer gave for a call it could not price "
+            "(a completion's pricing_failure), in the order first seen. Set only beside a cost_usd of None, which is "
+            "unknown and never $0. None = no reason was given (the row is priced, or its unpriced calls said "
+            "nothing)."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _unpriced_reasons_explain_an_unknown_cost(self) -> RoleUsage:
+        """Refuse reasons beside a known cost, an empty list, or an empty reason.
+
+        :return: The row, unchanged.
+        :rtype: RoleUsage
+        :raises ValueError: ``unpriced_reasons`` is set beside a ``cost_usd``, is empty, or holds an empty reason.
+        """
+        if self.unpriced_reasons is None:
+            return self
+        if self.cost_usd is not None:
+            raise ValueError("unpriced_reasons says why a row's cost is unknown, and this row's cost_usd is known")
+        if not self.unpriced_reasons or not all(self.unpriced_reasons):
+            raise ValueError(
+                "unpriced_reasons holds at least one reason, none empty; leave it None when none was given"
+            )
+        return self
+
+    @property
+    def answers_nothing(self) -> bool:
+        """Whether the row holds only unanswered calls: it counts no answered call, no token and no dollar, and counts
+        calls that went unanswered (``RoleUsageLedger.add_unanswered`` on a key no answered call reached).
+
+        Such a row is no spend at all, so it neither prices nor unprices a total (owner, 2026-10-27: unanswered calls
+        add nothing to cost and never unprice it): :func:`~threetears.evals.kernel.usage_capture.blended_cost` and the
+        run summary's tallies leave it out, and its counts still reach the bundle's unanswered census.
+        """
+        return (
+            self.call_count is None
+            and self.cost_usd is None
+            and self.prompt_tokens is None
+            and self.completion_tokens is None
+            and self.reasoning_tokens is None
+            and self.provider_units is None
+            and (self.unanswered_retried is not None or self.unanswered_lost is not None)
+        )
+
+    @model_validator(mode="after")
+    def _reasons_count_the_unanswered(self) -> RoleUsage:
+        """Refuse reasons with no unanswered count beside them, a reason counting no call, or more reasons than calls.
+
+        :return: The row, unchanged.
+        :rtype: RoleUsage
+        :raises ValueError: ``unanswered_reasons`` is set with neither count, counts a reason zero times or less, or
+            accounts for more calls than ``unanswered_retried`` and ``unanswered_lost`` count.
+        """
+        if self.unanswered_reasons is None:
+            return self
+        if self.unanswered_retried is None and self.unanswered_lost is None:
+            raise ValueError("unanswered_reasons counts the reasons of unanswered calls, and the row counts none")
+        if any(count < 1 for count in self.unanswered_reasons.values()):
+            raise ValueError("each unanswered reason counts the calls it accounts for, at least one")
+        counted = (self.unanswered_retried or 0) + (self.unanswered_lost or 0)
+        if sum(self.unanswered_reasons.values()) > counted:
+            raise ValueError(
+                f"unanswered_reasons accounts for {sum(self.unanswered_reasons.values())} calls, more than the "
+                f"{counted} the row counts unanswered"
+            )
+        return self
 
     @field_validator("sent_settings")
     @classmethod
@@ -5906,6 +6308,26 @@ class EvalResult(CoreDocumentModel):
             "the field existed."
         ),
     )
+    model_unserved: bool = Field(
+        default=False,
+        description=(
+            "Whether the provider answered this cell's candidate call that it does not serve the model the call named "
+            "(retired, or a model id it does not know). The trial is lost to the test setup, never judged, and its "
+            "`infra_error` quotes the provider; cells that keep meeting it end the run exhausted, and a run taken up "
+            "again once the model is served runs this cell again, written over this row. False on a row stored "
+            "before the field existed."
+        ),
+    )
+    judging_set_aside: bool = Field(
+        default=False,
+        description=(
+            "Whether the run's cost cap had too little left for this cell's judging, so the dims it had not asked were "
+            "not asked: each names the cap in `judge_error`. The trial ran whole and is never scored low: its judged "
+            "readings leave it out under the `cost_cap` exclusion cause, while its measures, checks and cost count as "
+            "measured, and a re-judge, which reads the evidence the cell stored, takes it up and clears this. A run taken up again counts the cell done. False on a row "
+            "stored before the field existed."
+        ),
+    )
 
     candidate_kind: str | None = Field(
         default=None,
@@ -6150,8 +6572,9 @@ class EvalResult(CoreDocumentModel):
     # measure was not taken for this observation.
     #
     # A value is typed by its descriptor's data type: a number for a numeric measure, a bool for
-    # a boolean one, a string for a categorical or text one. The bundle drops (and reports) a value
-    # whose type contradicts its descriptor rather than coercing it.
+    # a boolean one, a string for a categorical or text one, never coerced. The runner refuses a
+    # value whose type contradicts its descriptor before the result is written; one already stored
+    # is dropped by the bundle and named, with its reason, among the unreported observations.
     host_measures: dict[str, bool | float | str]
 
     # **There is no ``graph_version_hash`` here, and no subject-side ``system_graph_version_hash``
@@ -6523,6 +6946,7 @@ __all__ = [
     "FailedBecause",
     "FAILED_BECAUSE",
     "StoredFailedBecause",
+    "KnownExhaustedBecause",
     "KnownReasoningEffort",
     "KnownUsageRole",
     "KnownSimulatorPurpose",
@@ -6587,6 +7011,7 @@ __all__ = [
     "CatalogRubricDim",
     "CellTermination",
     "ClientRequestSettings",
+    "RunDisclosure",
     "CompletenessSource",
     "ControlEndState",
     "ConversationSpec",
@@ -6639,6 +7064,7 @@ __all__ = [
     "fingerprint_criterion",
     "fingerprint_judged_output",
     "label_key_of",
+    "rubric_dim_scale",
     "resolve_effective_judges",
     "scored_dim_ids",
 ]

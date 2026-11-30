@@ -3,15 +3,15 @@
 Two registries on one in-process bus and bucket stand in for a writer pod and a follower pod, with
 the real generation source, the real reader and the real pass. The contract this pins:
 
-- a missed row broadcast is caught by ONE pass, with no sleep: the follower's row is gone;
-- a replaced bucket is caught by one pass;
+- a missed row broadcast is caught by ONE pass, with no sleep: the follower's row is gone, and no
+  other row is (the epoch's change record names the rows it changed);
+- a replaced bucket leaves the follower behind, serving what it holds, never dropping the table;
 - an opted-out table, a collection built with ``NO_L2`` and a table that is not switched on put
   nothing in the epoch bucket at all;
 - one transaction is one advance, and a follower that hears every row of it does not drop;
 - a flush is one advance per table;
 - a generation that cannot be read drops nothing and leaves the mark where it was;
-- a cache derived from the table is evicted row by row for a heard change, and emptied only when
-  the table drops;
+- a cache derived from the table is evicted row by row, for a heard change and a missed one alike;
 - one table's failure does not abandon the rest of the pass;
 - a key watcher judges each pushed generation the same way, after giving its broadcasts time.
 """
@@ -21,15 +21,15 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Literal
 
 import pytest
+from pydantic import BaseModel
 from sqlalchemy import Column, DateTime, MetaData, String, Table
 
-from threetears.core.backends.protocol import DurableStore
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import (
     NO_L2,
@@ -45,8 +45,9 @@ from threetears.core.collections import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
+from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient
 from threetears.epoch import (
+    EPOCH_CHANGES_BUCKET,
     EpochGenerationReader,
     EpochGenerationSource,
     follow_generation_key,
@@ -54,6 +55,8 @@ from threetears.epoch import (
     generation_kv_key,
 )
 from threetears.nats import KvError, set_default_namespace
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_KEEP
+from packages.core.tests.durable_support import NoL3
 
 _TABLE = "group_members"
 _OTHER = "role_assignments"
@@ -77,17 +80,9 @@ def _metadata() -> MetaData:
             Column("member_id", String(255)),
             Column("date_created", DateTime(timezone=True)),
             Column("date_updated", DateTime(timezone=True)),
+            info={L1_EVICTION_INFO: TEST_L1_KEEP},
         )
     return metadata
-
-
-class _NoL3(DurableStore):
-    """a durable L3 with no ``transaction()``: it satisfies ``DurableStore``, so the registry does not wrap it as SQL.
-
-    this test is not about L3. a bare ``object()`` here was wrapped in ``SqlL3Backend``, whose ``transaction()``
-    calls ``.acquire()``; the flush took its atomic-batch path, failed, and fell back to per-entity writes through
-    a broad ``except``. this goes to the per-entity writes directly, which is what the test means.
-    """
 
 
 class _Row(BaseEntity):
@@ -176,10 +171,12 @@ class _Lossy(FakeNatsClient):
         super().__init__()
         self.deaf = False
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self, *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+    ) -> None:
         if self.deaf:
             return
-        await super().publish(subject=subject, message=message, reply_to=reply_to)
+        await super().publish(*args, subject=subject, message=message, reply_to=reply_to)
 
 
 class _Pod:
@@ -190,13 +187,13 @@ class _Pod:
         l1.initialize(_metadata())
         self.bus = bus
         self.registry = CollectionRegistry()
-        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=_NoL3(), kv_key_scope=scope)  # type: ignore[arg-type]
+        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=NoL3(), kv_key_scope=scope)
         self.source = EpochGenerationSource(bus)
         self.registry.set_generation_source(self.source)
         self.reader = EpochGenerationReader(bus)
 
     async def listen(self) -> None:
-        await self.registry.start_invalidation_listener(self.bus)  # type: ignore[arg-type]
+        await self.registry.start_invalidation_listener(self.bus)
 
     async def follow(self, *tables: str) -> None:
         """follow the tables and take each one's first mark, as a pod's first pass does."""
@@ -217,20 +214,28 @@ async def _member_id(collection: _Rows, entity_id: str) -> str | None:
     return None if row is None else str(row["member_id"])
 
 
-async def _epochs(bus: FakeNatsClient) -> FakeKvBucket:
-    return await bus.kv_bucket(name="epochs")
+def _log(bus: FakeNatsClient) -> FakeChangeLog:
+    return bus.change_log(EPOCH_CHANGES_BUCKET)
 
 
-async def _count(bus: FakeNatsClient, table: str) -> int | None:
-    """the table's advance count as the bucket holds it, or ``None`` when it holds no generation."""
-    raw = await (await _epochs(bus)).get(key=generation_kv_key(table))
-    return None if raw is None else int(raw.decode().rpartition(":")[2])
+async def _advances(bus: FakeNatsClient, table: str) -> int:
+    """how many epochs the change log holds for the table."""
+    count, seq = 0, 0
+    while (entry := await _log(bus).next_after(generation_kv_key(table), seq)) is not None:
+        count, seq = count + 1, entry.seq
+    return count
 
 
 async def _never_written(bus: FakeNatsClient, table: str) -> bool:
-    """whether the epoch bucket has never had any message for the table's generation key."""
-    _, revision = await (await _epochs(bus)).get_latest(key=generation_kv_key(table))
-    return revision == 0
+    """whether the change log has never held an epoch of the table."""
+    state = await _log(bus).state()
+    return state is None or await _log(bus).last(generation_kv_key(table)) is None
+
+
+async def _log_is_empty(bus: FakeNatsClient) -> bool:
+    """whether nothing at all was ever appended to the change log."""
+    state = await _log(bus).state()
+    return state is None or state.last_seq == 0
 
 
 class _Conn:
@@ -280,25 +285,27 @@ class TestAdvanceSaysWhatItWrote:
 
 
 class TestAReaderNeverWrites:
-    async def test_a_table_with_no_generation_reads_as_none_and_stays_unwritten(self, bus: _Lossy) -> None:
-        await _epochs(bus)  # the hub declared the bucket; the reader only binds it
+    async def test_a_table_with_no_epoch_reads_at_zero_and_stays_unwritten(self, bus: _Lossy) -> None:
+        source = EpochGenerationSource(bus)
+        await source.current(_OTHER)  # the hub declared the log; the reader only binds it
         reader = EpochGenerationReader(bus)
-        assert await reader.read(_TABLE) is None
+        token = await reader.read(_TABLE)
+        assert token is not None and token.endswith(":0")
         assert await _never_written(bus, _TABLE)
 
     async def test_it_reads_what_a_source_wrote(self, bus: _Lossy) -> None:
         token = await EpochGenerationSource(bus).advance(_TABLE)
         assert await EpochGenerationReader(bus).read(_TABLE) == token
 
-    async def test_it_binds_the_bucket_and_does_not_create_it(self, bus: _Lossy) -> None:
-        with pytest.raises(GenerationUnavailableError):
-            await EpochGenerationReader(bus).read(_TABLE)
-        assert not bus.bucket_exists("epochs")
+    async def test_it_binds_the_log_and_does_not_create_it(self, bus: _Lossy) -> None:
+        assert await EpochGenerationReader(bus).read(_TABLE) is None
+        assert await _log(bus).state() is None
 
-    async def test_a_value_that_is_not_a_generation_is_unavailable(self, bus: _Lossy) -> None:
-        await (await _epochs(bus)).put(key=generation_kv_key(_TABLE), value=b"not-a-generation")
+    async def test_a_record_that_is_not_a_change_is_unavailable(self, bus: _Lossy) -> None:
+        before = await EpochGenerationSource(bus).current(_TABLE)
+        seq = await _log(bus).append(generation_kv_key(_TABLE), b"not-a-change", msg_id="m1")
         with pytest.raises(GenerationUnavailableError):
-            await EpochGenerationReader(bus).read(_TABLE)
+            await EpochGenerationReader(bus).change(_TABLE, f"{before.rpartition(':')[0]}:{seq}")
 
 
 class TestAMissedBroadcastIsCaughtByOnePass:
@@ -350,35 +357,36 @@ class TestAMissedBroadcastIsCaughtByOnePass:
         assert members.exists_in_cache_sync("seed")
 
 
-class TestAReplacedBucketIsCaught:
-    async def test_a_bucket_emptied_and_written_again_drops_the_table(self, bus: _Lossy) -> None:
+class TestAReplacedBucketLeavesThePodBehind:
+    async def test_a_bucket_emptied_and_written_again_is_behind_and_still_serving(self, bus: _Lossy) -> None:
         _, writing, follower, reading = await _two_pods(bus)
         await _save(writing, "m1", "ada")
         assert await _member_id(reading, "m1") == "ada"
 
-        (await _epochs(bus)).wipe()
+        _log(bus).vanish()
         bus.deaf = True
         await _save(writing, "m1", "grace")
         bus.deaf = False
 
-        assert await follower.tick() == 1
-        assert await _member_id(reading, "m1") == "grace"
         assert await follower.tick() == 0
+        assert follower.registry.behind_on(_TABLE)
+        assert reading.exists_in_cache_sync("m1"), "behind is never a drop"
 
-    async def test_a_bucket_emptied_and_not_yet_written_drops_the_table(self, bus: _Lossy) -> None:
+    async def test_a_bucket_emptied_and_not_yet_written_is_behind(self, bus: _Lossy) -> None:
         _, writing, follower, reading = await _two_pods(bus)
         await _save(writing, "m1", "ada")
         assert await _member_id(reading, "m1") == "ada"
-        (await _epochs(bus)).wipe()
-        assert await follower.tick() == 1
-        assert not reading.exists_in_cache_sync("m1")
+        _log(bus).vanish()
         assert await follower.tick() == 0
+        assert follower.registry.behind_on(_TABLE)
+        assert reading.exists_in_cache_sync("m1")
 
     async def test_hearing_every_row_under_the_new_incarnation_does_not_excuse_the_old_ones(self, bus: _Lossy) -> None:
         _, writing, follower, _ = await _two_pods(bus)
-        (await _epochs(bus)).wipe()
+        _log(bus).vanish()
         await _save(writing, "m1")
-        assert await follower.tick() == 1
+        assert await follower.tick() == 0
+        assert follower.registry.behind_on(_TABLE)
 
 
 class TestWhatPutsNothingInTheEpochBucket:
@@ -389,7 +397,7 @@ class TestWhatPutsNothingInTheEpochBucket:
         await members.invalidate_cache_many(["m1", "m2"])
         await members.delete("m1")
         assert await _never_written(bus, _TABLE)
-        assert (await _epochs(bus)).keys() == ()
+        assert await _log_is_empty(bus)
 
     async def test_a_switched_on_collection_built_with_no_l2(self, bus: _Lossy) -> None:
         pod = _Pod(bus, scope="writer")
@@ -398,7 +406,7 @@ class TestWhatPutsNothingInTheEpochBucket:
         await members.invalidate_cache_many(["m1", "m2"])
         await members.delete("m1")
         assert await _never_written(bus, _TABLE)
-        assert (await _epochs(bus)).keys() == ()
+        assert await _log_is_empty(bus)
 
     async def test_a_table_that_is_not_switched_on(self, bus: _Lossy) -> None:
         pod = _Pod(bus, scope="writer")
@@ -409,7 +417,7 @@ class TestWhatPutsNothingInTheEpochBucket:
             transaction.enroll(members, "m1")
         await members.delete("m1")
         assert await _never_written(bus, _TABLE)
-        assert (await _epochs(bus)).keys() == ()
+        assert await _log_is_empty(bus)
 
 
 class TestOneCommitIsOneAdvance:
@@ -419,7 +427,7 @@ class TestOneCommitIsOneAdvance:
         _, writing, follower, reading = await _two_pods(bus)
         await _save(writing, "kept", "ada")
         assert await _member_id(reading, "kept") == "ada"
-        before = await _count(bus, _TABLE)
+        before = await _advances(bus, _TABLE)
         assert before is not None
 
         conn = _Conn()
@@ -427,22 +435,27 @@ class TestOneCommitIsOneAdvance:
             for index in range(6):
                 await writing.save_entity(writing.create({"id": f"m{index}", "member_id": "grace"}), conn=conn)
 
-        assert await _count(bus, _TABLE) == before + 1
+        assert await _advances(bus, _TABLE) == before + 1
         assert await follower.tick() == 0
         assert reading.exists_in_cache_sync("kept")
 
-    async def test_a_follower_that_missed_one_row_of_the_transaction_drops(self, bus: _Lossy) -> None:
+    async def test_a_follower_that_missed_the_transactions_broadcast_applies_its_record(self, bus: _Lossy) -> None:
+        # the transaction's rows go as one message naming them all: losing it loses m3's eviction with the rest
         _, writing, follower, reading = await _two_pods(bus)
         await _save(writing, "kept", "ada")
+        await _save(writing, "m3", "ada")
         assert await _member_id(reading, "kept") == "ada"
+        assert await _member_id(reading, "m3") == "ada"
         lost: list[str] = []
         deliver = FakeNatsClient.publish
 
-        async def lose_one(*, subject: Any, message: Any, reply_to: Any = None) -> None:
-            if isinstance(message, CacheInvalidationMessage) and message.ids == ["m3"]:
-                lost.append(message.ids[0])
+        async def lose_one(
+            *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+        ) -> None:
+            if isinstance(message, CacheInvalidationMessage) and ["m3"] in (row.ids for row in message.each_row()):
+                lost.append("m3")
                 return
-            await deliver(bus, subject=subject, message=message, reply_to=reply_to)
+            await deliver(bus, *args, subject=subject, message=message, reply_to=reply_to)
 
         bus.publish = lose_one  # type: ignore[method-assign]
         conn = _Conn()
@@ -450,9 +463,11 @@ class TestOneCommitIsOneAdvance:
             for index in range(6):
                 await writing.save_entity(writing.create({"id": f"m{index}", "member_id": "grace"}), conn=conn)
         assert lost == ["m3"]
+        assert await _member_id(reading, "m3") == "ada", "the lost broadcast left the row stale"
 
         assert await follower.tick() == 1
-        assert not reading.exists_in_cache_sync("kept")
+        assert await _member_id(reading, "m3") == "grace"
+        assert reading.exists_in_cache_sync("kept"), "a row the transaction did not write stays cached"
 
     async def test_a_flush_advances_once_per_table(self, bus: _Lossy) -> None:
         rows: dict[str, dict[str, Any]] = {}
@@ -471,8 +486,8 @@ class TestOneCommitIsOneAdvance:
         assert await flush_pending(buffer, pod.registry) == 8
 
         assert (len(rows), len(other_rows)) == (5, 3)
-        assert await _count(bus, _TABLE) == 1
-        assert await _count(bus, _OTHER) == 1
+        assert await _advances(bus, _TABLE) == 1
+        assert await _advances(bus, _OTHER) == 1
 
     async def test_a_follower_that_hears_a_flush_does_not_drop(self, bus: _Lossy) -> None:
         rows: dict[str, dict[str, Any]] = {}
@@ -501,11 +516,11 @@ class TestAGenerationThatCannotBeReadIsNotAReset:
         assert await _member_id(reading, "m1") == "ada"
         mark = follower.registry.generation_marks.recorded(_TABLE)
         assert mark is not None
-        bucket = await _epochs(bus)
+        bucket = _log(bus)
 
-        bucket.become_unreachable(KvError("broker unreachable"))
+        bucket.unreachable = KvError("broker unreachable")
         assert await follower.tick() == 0
-        bucket.become_reachable()
+        bucket.unreachable = None
 
         assert reading.exists_in_cache_sync("m1")
         assert follower.registry.generation_marks.recorded(_TABLE) == mark
@@ -522,12 +537,12 @@ class TestAGenerationThatCannotBeReadIsNotAReset:
         bus.deaf = True
         await _save(writing, "m1", "grace")
         bus.deaf = False
-        bucket = await _epochs(bus)
+        bucket = _log(bus)
 
-        bucket.become_unreachable(KvError("broker unreachable"))
+        bucket.unreachable = KvError("broker unreachable")
         assert await follower.tick() == 0
         assert await _member_id(reading, "m1") == "ada"
-        bucket.become_reachable()
+        bucket.unreachable = None
 
         assert await follower.tick() == 1
         assert await _member_id(reading, "m1") == "grace"
@@ -555,7 +570,7 @@ class TestAGenerationThatCannotBeReadIsNotAReset:
         with pytest.raises(RuntimeError, match="first table"):
             await generation_catchup_tick(follower.registry, _BrokenForOne(bus))
 
-        # the table after the broken one was still judged, and dropped for the write it missed
+        # the table after the broken one was still judged, and caught up on the write it missed
         assert await _member_id(reading_members, "seed") == "grace"
 
 
@@ -565,19 +580,26 @@ class _PersonCache:
     def __init__(self, registry: CollectionRegistry, people: tuple[str, ...]) -> None:
         self.entries = {person: f"access-of-{person}" for person in people}
         self.emptied = 0
-        registry.register_derived_cache(_TABLE, on_row=self._on_row, on_table_dropped=self._on_table_dropped)
+        self.slices: list[dict[str, str]] = []
+        registry.register_derived_cache(
+            _TABLE, on_row=self._on_row, on_table_dropped=self._on_table_dropped, on_partition=self._on_slice
+        )
 
     def _on_row(self, message: CacheInvalidationMessage) -> None:
         assert message.columns is not None
         self.entries.pop(str(message.columns["member_id"]), None)
+
+    def _on_slice(self, prefix: Mapping[str, str]) -> None:
+        # a slice of rows keyed by id: this cache, keyed by the person, holds no entry it can place under it
+        self.slices.append(dict(prefix))
 
     def _on_table_dropped(self) -> None:
         self.emptied += 1
         self.entries.clear()
 
 
-class TestADerivedCacheIsEvictedRowByRowAndEmptiedOnlyOnATableDrop:
-    async def test_a_heard_change_evicts_one_entry_and_a_missed_one_empties_the_cache(self, bus: _Lossy) -> None:
+class TestADerivedCacheIsEvictedRowByRow:
+    async def test_a_heard_change_and_a_missed_one_each_evict_one_entry(self, bus: _Lossy) -> None:
         _, writing, follower, _ = await _two_pods(bus)
         cache = _PersonCache(follower.registry, ("ada", "grace", "edsger"))
 
@@ -591,21 +613,25 @@ class TestADerivedCacheIsEvictedRowByRowAndEmptiedOnlyOnATableDrop:
         bus.deaf = False
         assert cache.entries == {"ada": "access-of-ada", "edsger": "access-of-edsger"}
         assert await follower.tick() == 1
-        assert cache.entries == {}
-        assert cache.emptied == 1
+        assert cache.entries == {"edsger": "access-of-edsger"}
+        assert cache.emptied == 0
 
-    async def test_a_replaced_bucket_empties_the_cache(self, bus: _Lossy) -> None:
+    async def test_a_replaced_bucket_empties_nothing_and_the_cache_keeps_serving(self, bus: _Lossy) -> None:
         _, _, follower, _ = await _two_pods(bus)
         cache = _PersonCache(follower.registry, ("ada",))
-        (await _epochs(bus)).wipe()
-        assert await follower.tick() == 1
-        assert cache.emptied == 1
+        follower.registry.watched_by(_TABLE, lambda: True)
+        _log(bus).vanish()
+        assert await follower.tick() == 0
+        assert follower.registry.behind_on(_TABLE)
+        assert cache.emptied == 0
+        assert cache.entries == {"ada": "access-of-ada"}
+        assert follower.registry.tables_trusted([_TABLE]), "behind is said, never a cache withdrawn"
 
     async def test_an_unreadable_generation_empties_nothing(self, bus: _Lossy) -> None:
         _, _, follower, _ = await _two_pods(bus)
         cache = _PersonCache(follower.registry, ("ada",))
-        bucket = await _epochs(bus)
-        bucket.become_unreachable(KvError("broker unreachable"))
+        bucket = _log(bus)
+        bucket.unreachable = KvError("broker unreachable")
         assert await follower.tick() == 0
         assert cache.entries == {"ada": "access-of-ada"}
         assert cache.emptied == 0
@@ -632,7 +658,7 @@ async def _watching(pod: _Pod, table: str, *, grace: timedelta) -> AsyncIterator
 
 
 class TestAKeyWatcherFollowsWithoutAPass:
-    async def test_a_heard_write_is_not_dropped_and_a_missed_one_is(self, bus: _Lossy) -> None:
+    async def test_a_heard_write_is_heard_and_a_missed_one_is_applied_from_its_record(self, bus: _Lossy) -> None:
         rows: dict[str, dict[str, Any]] = {}
         writer, follower = _Pod(bus, scope="writer"), _Pod(bus, scope="follower")
         writing, reading = _Members(writer.registry, rows), _Members(follower.registry, rows)
@@ -644,7 +670,7 @@ class TestAKeyWatcherFollowsWithoutAPass:
         async with _watching(follower, _TABLE, grace=timedelta(seconds=30)):
             # the key's latest value is pushed first, and is this pod's first sight of the table
             await _until(lambda: marks.follows(_TABLE) and marks.recorded(_TABLE) is not None)
-            assert cache.emptied == 1
+            assert cache.emptied == 0, "a first sight takes the mark and empties no derived cache"
             cache.entries.update({"ada": "access-of-ada", "grace": "access-of-grace"})
             assert await _member_id(reading, "seed") == "ada"
 
@@ -653,7 +679,7 @@ class TestAKeyWatcherFollowsWithoutAPass:
             await _until(lambda: marks.recorded(_TABLE) == f"{marks.recorded(_TABLE).rpartition(':')[0]}:2")  # type: ignore[union-attr]
             await asyncio.sleep(0)
             assert cache.entries == {"ada": "access-of-ada"}
-            assert cache.emptied == 1
+            assert cache.emptied == 0
             assert reading.exists_in_cache_sync("seed")
 
         async with _watching(follower, _TABLE, grace=timedelta(0)):
@@ -661,11 +687,12 @@ class TestAKeyWatcherFollowsWithoutAPass:
             bus.deaf = True
             await _save(writing, "seed", "edsger")
             bus.deaf = False
-            await _until(lambda: cache.emptied == 2)
-            assert not reading.exists_in_cache_sync("seed")
+            await _until(lambda: not reading.exists_in_cache_sync("seed"))
+            assert cache.emptied == 0, "a missed write is applied row by row, never by emptying the cache"
+            assert cache.entries == {"ada": "access-of-ada"}
             assert await _member_id(reading, "seed") == "edsger"
 
-    async def test_a_new_incarnation_is_dropped_without_waiting_for_broadcasts(self, bus: _Lossy) -> None:
+    async def test_a_new_incarnation_is_behind_without_waiting_for_broadcasts(self, bus: _Lossy) -> None:
         rows: dict[str, dict[str, Any]] = {}
         writer, follower = _Pod(bus, scope="writer"), _Pod(bus, scope="follower")
         writing, reading = _Members(writer.registry, rows), _Members(follower.registry, rows)
@@ -676,14 +703,17 @@ class TestAKeyWatcherFollowsWithoutAPass:
             await _until(lambda: marks.recorded(_TABLE) is not None)
             first = marks.recorded(_TABLE)
             assert await _member_id(reading, "seed") == "ada"
-            (await _epochs(bus)).wipe()
+            _log(bus).vanish()
             bus.deaf = True
             await _save(writing, "seed", "grace")
             bus.deaf = False
-            await _until(lambda: marks.recorded(_TABLE) != first)
-            assert await _member_id(reading, "seed") == "grace"
+            await _until(lambda: follower.registry.behind_on(_TABLE))
+            assert marks.recorded(_TABLE) == first
+            assert reading.exists_in_cache_sync("seed"), "behind is never a drop"
 
     async def test_a_reader_whose_bucket_cannot_be_opened_cannot_watch(self, bus: _Lossy) -> None:
         follower = _Pod(bus, scope="follower")
+        # a log not yet declared is waited for (test_generation.py); one that cannot be read is a failure
+        _log(bus).unreachable = KvError("broker unreachable")
         with pytest.raises(GenerationUnavailableError):
             await follow_generation_key(follower.registry, follower.reader, _TABLE)

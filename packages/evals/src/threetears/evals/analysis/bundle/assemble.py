@@ -1,13 +1,11 @@
 """Closed context-bundle assembler for the eval analysis subsystem.
 
-The generated Analysis lens is a *closed system*: the
-generator reads a **pre-assembled context bundle** — the computed
-reporting lenses' data plus a coverage map and prior insights — and writes the
-:class:`~threetears.evals.kernel.campaign.EvalAnalysis` in one shot. Nothing fetches
-during generation; the bundle *is* the context. This module builds that bundle.
+An analysis is a *closed system*: the report writer reads a **pre-assembled context bundle** — the computed
+reporting lenses' data plus a coverage map and prior insights — frozen into the report input its tools read, and the
+:class:`~threetears.evals.kernel.campaign.EvalAnalysis` is stored over it. Nothing fetches while the writer works; the
+bundle *is* the context. This module builds that bundle.
 
-Why closed matters: to A/B a generation prompt you regenerate over a **fixed**
-bundle and compare. So the bundle is fingerprinted
+Why closed matters: to A/B a writer you write again over a **fixed** bundle and compare. So the bundle is fingerprinted
 (:meth:`AnalysisContextBundle.fingerprint`, ``v2:`` and a sha256 over its canonical JSON with every float
 rounded to twelve significant figures) and
 that fingerprint is stamped onto every analysis' ``generation`` provenance — two
@@ -38,11 +36,9 @@ so pinning ``created_at`` alone looked complete while the measurement windows' `
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from dataclasses import replace
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as distribution_version
 from typing import TYPE_CHECKING, Protocol
 
 from threetears.evals.analysis.aspects import aspect_view
@@ -77,10 +73,14 @@ from threetears.evals.analysis.lenses.comparison_sets import compute_comparison_
 from threetears.evals.analysis.lenses.frontier import compute_frontier
 from threetears.evals.analysis.lenses.program_budget import compute_program_budget
 from threetears.evals.analysis.completeness import completeness_disclosure
+from threetears.evals.analysis import reads as read_tier
+from threetears.evals.analysis.reads import hold_to_read_budget
 from threetears.evals.kernel.analysis_measures import MeasureCollection, MeasureSummary
 from threetears.evals.kernel.campaign import EvalInsight, derive_window
+from threetears.evals.kernel.build_stamp import package_version
 from threetears.evals.kernel.judge_cases import JUDGE_KIND
-from threetears.evals.kernel.declaration import aware_instant, resolve_control_arm
+from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
+from threetears.evals.kernel.declaration import aware_instant, lever_names_of, resolve_control_arm
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import (
     MetricDescriptor,
@@ -93,79 +93,83 @@ from threetears.evals.schema.models import (
     MeasureDeclaration,
 )
 from threetears.evals.analysis.bundle.caps import (
-    _capped,
-    _MAX_NEXT_EXPERIMENTS,
-    _MAX_REFUSED_MERGES,
+    capped,
+    MAX_NEXT_EXPERIMENTS,
+    MAX_REFUSED_MERGES,
 )
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
     host_declarations_digest,
 )
 from threetears.evals.analysis.bundle.insights import (
-    _prior_insights,
+    carried_insights,
     retracted_insights,
 )
-from threetears.evals.analysis.bundle.observations import _apparatus_classes, _observations, variant_key_of_run
+from threetears.evals.analysis.bundle.observations import classify_apparatus, observations_of, variant_key_of_run
 from threetears.evals.analysis.bundle.measures import (
-    _failures_as_misses,
+    failures_as_misses,
     goal_check_proofs_of,
+    negative_values_of,
+    measures_walked_once,
 )
 from threetears.evals.analysis.bundle.design import (
-    _apparatus_levels,
-    _campaign_arms,
-    _campaign_design,
-    _declared_level_names,
-    _lever_levels,
-    _name_arms,
-    _SurfaceFolds,
+    read_apparatus_levels,
+    group_runs_by_arm,
+    campaign_design,
+    declared_level_names,
+    read_lever_levels,
+    name_arms,
+    SurfaceFolds,
 )
-from threetears.evals.analysis.bundle.confounds import _apparatus_confounds, _confound_catalog
+from threetears.evals.analysis.bundle.confounds import apparatus_confounds, confound_catalog
 from threetears.evals.analysis.bundle.mechanisms import (
-    _arm_mechanisms,
-    _arm_production_footings,
-    _arm_served_models,
-    _design_with_mechanism_confounds,
-    _mechanism_observations,
-    _served_models,
+    arm_mechanisms,
+    arm_production_footings,
+    arm_served_models,
+    design_with_mechanism_confounds,
+    mechanism_observations,
+    served_models,
 )
-from threetears.evals.analysis.bundle.config import _declared_axes
-from threetears.evals.analysis.bundle.divergence import _scope_divergences
-from threetears.evals.analysis.bundle.telemetry import _model_versions, _run_summary, _telemetry_rollup
+from threetears.evals.analysis.bundle.config import declared_axis_ids
+from threetears.evals.analysis.bundle.divergence import scope_divergences
+from threetears.evals.analysis.bundle.telemetry import model_versions, digest_run, telemetry_rollup
 from threetears.evals.analysis.bundle.coverage import (
-    _coverage_map,
-    _declared_crossing,
-    _factor_aliasing,
-    _unexercised_factors,
+    coverage_map,
+    declared_crossing,
+    factor_aliasing,
+    unexercised_factors,
 )
 from threetears.evals.analysis.bundle.cell_reads import (
-    _cell_measures,
-    _cell_strata,
-    _judged_measures,
-    _results_by_cell,
-    _arm_exclusions,
-    _differential_exclusions,
+    cell_measures,
+    cell_strata,
+    judged_measures,
+    group_results_by_cell,
+    cell_arm_exclusions,
+    differential_exclusions,
 )
-from threetears.evals.analysis.bundle.bars import _bar_adjudications, _frontier_bar, _verdict_order
+from threetears.evals.analysis.bundle.bars import bar_adjudications, read_frontier_bar, verdict_order
 from threetears.evals.analysis.bundle.cell_notes import (
-    _all_failed,
-    _cost_unmeasured,
-    _held_fixed_reading,
-    _latency_contended,
-    _short_cells,
+    all_failed,
+    cost_unmeasured,
+    held_fixed_reading,
+    contended_latency_cells,
+    short_cells,
 )
 from threetears.evals.analysis.bundle.comparisons import (
-    _multiple_comparisons,
-    _reading_scope,
+    multiple_comparisons,
+    reading_scope,
 )
-from threetears.evals.analysis.bundle.judges import _judge_change
+from threetears.evals.analysis.bundle.judges import judge_change
 from threetears.evals.analysis.bundle.trials import trials_and_census
-from threetears.evals.analysis.bundle.time_axis import _time_axis
-from threetears.evals.analysis.bundle.surface import _measure_catalog
+from threetears.evals.analysis.bundle.time_axis import time_axis
+from threetears.evals.analysis.bundle.surface import measure_catalog
 from threetears.evals.kernel.host.measures import MeasureRegistry
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
     from threetears.evals.kernel.campaign import EvalCampaign
+    from threetears.evals.kernel.declaration import AspectDesign
     from threetears.evals.kernel.judge_profiles import EvalJudgeProfile
+    from threetears.evals.kernel.result_reading import ResultView
     from threetears.evals.schema.models import EvalCaseStratum, EvalRun, EvalTemplate, JudgeEvidence
 
 
@@ -173,17 +177,22 @@ log = get_logger(__name__)
 
 
 class CampaignReadStore(Protocol):
-    """The nine reads assembling a campaign's context bundle needs, each a batch.
+    """The ten reads assembling a campaign's context bundle needs, each a batch.
 
-    **Every read is one store call however large the campaign.** A host's store may open a connection per call, so a
-    read per run, per template, per insight or per trial grows with the campaign until it outruns the host's call
-    budget: assembly asks each of these once, or twice for the ratings (the runs', then, only when a judged score
-    carries a label key, the scope's).
+    **Every read but the results is one store call however large the campaign.** A host's store may open a connection
+    per call, so a read per template, per insight or per trial grows with the campaign until it outruns the host's
+    call budget: assembly asks each of these once, or twice for the ratings (the runs', then, only when a judged score
+    carries a label key, the scope's). The results are read as their readings
+    (:meth:`iter_result_readings`), which hold a result in a fraction of its bytes. On
+    :class:`~threetears.evals.kernel.storage.EvalStorage` that is one store call over a store that narrows its own rows
+    (:class:`~threetears.evals.schema.store_port.ResultReadings`), and otherwise one key read per run plus one read by
+    id per :data:`~threetears.evals.kernel.storage.READINGS_PAGE` results. The kept trials are then read whole, by id,
+    in one more call.
 
     Cut to what :func:`assemble_context_bundle` calls rather than to what a
     storage layer offers: the bundle reads member runs (in one batch, without the
-    payload paths the host declares a listing may leave out), each run's results, the
-    stratum each of their cases declares, the
+    payload paths the host declares a listing may leave out), each run's results as readings, the kept trials' results whole (for the judge's
+    reasons), the stratum each of their cases declares, the
     people's calibration ratings of those results, the templates the runs were judged
     against and the scope's stored judge profiles (for the tier of a judge whose own
     evidence decides none), the judge evidence of the trials the bundle keeps, in one read (what each case asked and
@@ -221,8 +230,24 @@ class CampaignReadStore(Protocol):
         """
         ...
 
-    def query_eval_results_by_runs(self, run_ids: Sequence[str], scope_id: str, /) -> list[EvalResult]:
-        """Every result belonging to any of the named runs within a scope, in one read."""
+    def iter_result_readings(self, run_ids: Sequence[str], scope_id: str, /) -> Iterable[ResultView]:
+        """Every result belonging to any of the named runs within a scope, each as the readers read it
+        (:class:`~threetears.evals.kernel.result_reading.ResultView`): its compact reading, or the result itself.
+
+        Walked once. A run named twice is read once. The order is free: assembly orders the results itself.
+        :meth:`~threetears.evals.kernel.storage.EvalStorage.iter_result_readings` is the reference implementation.
+        """
+        ...
+
+    def load_eval_results(
+        self, result_ids: Sequence[str], scope_id: str, /, *, elide: Sequence[str] = ()
+    ) -> list[EvalResult]:
+        """The named results within a scope, in one read by id, each without the fields ``elide`` names (the store
+        never ships them, and each reads as none); an id naming no result there is skipped.
+
+        Read for the trials the bundle keeps (at most :data:`~threetears.evals.analysis.bundle.caps.MAX_TRIALS`), whose
+        rows show the judge's reasons, which a reading leaves out.
+        """
         ...
 
     def load_case_strata(self, test_case_ids: Sequence[str], scope_id: str, /) -> list[EvalCaseStratum]:
@@ -321,6 +346,18 @@ def _first_result_at(scored_at: Sequence[str]) -> tuple[str | None, int]:
     return (min(ordered)[1] if ordered else None), untimed
 
 
+#: The operation a bundle past the read budget is refused as, in its refusal and its log line.
+_BUNDLE_LENS = "assemble_context_bundle"
+
+#: How a bundle past the read budget narrows: the refusal's remedy begins with it.
+_NARROW_THE_BUNDLE = (
+    "assemble a campaign of fewer member runs, or archive the members it need not read, or, where the call takes one, "
+    "name one aspect that reads fewer runs (aspect)"
+)
+
+
+# Every fold below pools the same results, so each result's measure walk is read once per assembly.
+@measures_walked_once()
 def assemble_context_bundle(
     campaign: EvalCampaign,
     *,
@@ -372,6 +409,9 @@ def assemble_context_bundle(
     :return: A schema-valid, JSON-serializable :class:`AnalysisContextBundle`.
     :rtype: AnalysisContextBundle
     :raises RefusedInput: ``aspect`` is None and the campaign has several aspects, or it names none of them.
+    :raises ValidationFailedError: The runs it reads are estimated past
+        :data:`~threetears.evals.analysis.reads.BUNDLE_READ_BUDGET` results by their matrices (refused before any
+        result is read), or their read returned more than it.
     """
     view = aspect_view(campaign, aspect)
     declared = view.declared
@@ -421,12 +461,31 @@ def assemble_context_bundle(
     # The archived members' results are read only when a declared control might have been curated out (below), and
     # then in the same call as the resolved members': one read of results however many runs the campaign holds.
     read_archived = bool(declared_control.variant_keys and archived)
-    every_result: dict[str, list[EvalResult]] = {
+    every_result: dict[str, list[ResultView]] = {
         run_id: [] for run_id in (*run_ids, *(archived if read_archived else ()))
     }
-    for result in storage.query_eval_results_by_runs(list(every_result), scope_id):
+    # Held to the read tier's budget before any result is read, as the aggregates are: the bundle holds every result it
+    # reads at once, so past its budget it is refused, never assembled in part. The estimate is each run's matrix, off
+    # the batch read above; no further read is made to refuse.
+    read_runs = [loaded[run_id] for run_id in every_result]
+    hold_to_read_budget(_BUNDLE_LENS, scope_id, read_runs, budget=read_tier.BUNDLE_READ_BUDGET, how=_NARROW_THE_BUNDLE)
+    # As readings: every fold below reads figures, never the judge's prose, a world's event log or a kind's payload,
+    # which are most of a result's bytes. The trials the bundle keeps are read whole, below, for their prose.
+    returned = 0
+    for result in storage.iter_result_readings(list(every_result), scope_id):
+        returned += 1
         if result.eval_run_id in every_result:
             every_result[result.eval_run_id].append(result)
+    # The safety net: results their runs' matrices did not promise (a run that wrote past its matrix and recorded no
+    # completeness) are not assembled past the budget either.
+    hold_to_read_budget(
+        _BUNDLE_LENS,
+        scope_id,
+        read_runs,
+        budget=read_tier.BUNDLE_READ_BUDGET,
+        how=_NARROW_THE_BUNDLE,
+        returned=returned,
+    )
     # When the aspect's readings could first be seen: the first stored result of the runs it reads, never a run's
     # creation, nor when the campaign holding them was declared. A criterion set after it (the aspect, its control,
     # margin, bars or floors) is named in `reading_scope.late_criteria`; one set before it reads as pre-registered,
@@ -434,11 +493,11 @@ def assemble_context_bundle(
     first_result_at, untimed_results = _first_result_at(
         [result.scored_at for run_id in run_ids for result in every_result[run_id]]
     )
-    results_by_run: dict[str, list[EvalResult]] = {
+    results_by_run: dict[str, list[ResultView]] = {
         run_id: sorted(every_result[run_id], key=lambda r: r.id) for run_id in run_ids
     }
     # Before anything reads them: a classifier's failure is a miss in every rate, not absent from them all.
-    results_by_run = _failures_as_misses(results_by_run)
+    results_by_run = failures_as_misses(results_by_run)
     # Before anything reads them either: latency read under concurrency is left out of every lens, never
     # compared as if it were clean (#701). Which results lost it is kept for the one line that says so.
     contended_ids = {
@@ -462,10 +521,10 @@ def assemble_context_bundle(
     # What the campaign was not tuning, read once and shared by all three surfaces that
     # disclose it — the coverage map (where most findings are formed), the divergences, and
     # the campaign-wide scan that answers even when neither of those exists.
-    apparatus_levels = _apparatus_levels(runs, results_by_run, profile=profile)
+    apparatus_levels = read_apparatus_levels(runs, results_by_run, profile=profile)
     # Derived before the lenses, because it decides which runs each of them compares: the keys that name the
     # declared control's arm under this build — the stored key, which cells stamped under its predicate carry
-    # for good, and the key its lever map re-keys to under this one. `_campaign_design` matches them against
+    # for good, and the key its lever map re-keys to under this one. `campaign_design` matches them against
     # the arms and is the only place that does: every lens below reads its answer (`design.control_arm`),
     # never `declared.control`, so no two of them can disagree about which cell is the control.
     # Read only when a declared control might have been curated out, and only over the archived
@@ -481,15 +540,15 @@ def assemble_context_bundle(
     # One answer, shared by every lens, to "did a resolved surface move on its own" — the design's
     # contrasts, the coverage rows and their confounds, and the divergences all ask it over their
     # own cohorts, and two lenses answering it separately could disagree about one surface.
-    folds = _SurfaceFolds(runs, results_by_run, profile=profile)
-    arms = _campaign_arms(runs, results_by_run, profile=profile)
+    folds = SurfaceFolds(runs, results_by_run, profile=profile)
+    arms = group_runs_by_arm(runs, results_by_run, profile=profile)
     # Every mechanism a lens compares across levels, read once so the coverage rows, the divergences
     # and the arm readings report one set of values.
-    mechanisms = _mechanism_observations(results, profile=profile)
+    mechanisms = mechanism_observations(results, profile=profile)
     # Which model answered each result's candidate calls, read once so every lens that names the served
     # model as a confound and the per-arm readings agree about it.
-    served = _served_models(results)
-    design = _campaign_design(
+    served = served_models(results)
+    design = campaign_design(
         runs,
         declared_control,
         results_by_run=results_by_run,
@@ -497,16 +556,16 @@ def assemble_context_bundle(
         archived_control_variants=archived_control_variants,
         has_unresolved_members=bool(unresolved),
         folds=folds,
-        declared_axes=_declared_axes(declared_design),
+        declared_axes=declared_axis_ids(declared_design),
         profile=profile,
     )
-    design = _design_with_mechanism_confounds(design, results_by_run, mechanisms, served=served, profile=profile)
+    design = design_with_mechanism_confounds(design, results_by_run, mechanisms, served=served, profile=profile)
     # Built before the run summaries, because `RunSummary.config` names the levers this map
-    # names. Both read `_effective_config`, so without that the two disagreed the moment the
+    # names. Both read `effective_config`, so without that the two disagreed the moment the
     # registry became the vocabulary: a summary would carry every contestant property the host
     # declares — ten content hashes apiece, each stamped `overridden`, telling the design lens
     # that every run departed from ten things it never touched.
-    coverage = _coverage_map(
+    coverage = coverage_map(
         runs,
         projection.records,
         apparatus_levels,
@@ -520,34 +579,37 @@ def assemble_context_bundle(
         profile=profile,
     )
     reportable = {entry.name for entry in coverage}
-    axes = _declared_axes(declared_design)
-    aliasing = _factor_aliasing(
-        run_ids, _lever_levels(runs, results_by_run, profile=profile, declared_axes=axes), apparatus_levels
+    axes = declared_axis_ids(declared_design)
+    aliasing = factor_aliasing(
+        run_ids, read_lever_levels(runs, results_by_run, profile=profile, declared_axes=axes), apparatus_levels
     )
 
     # The cell algebra, over observations rather than runs. Independent of `design`, which is
     # the point: a cell is what pools, and pooling must not depend on whether anyone designated
     # a control.
-    apparatus_classes = _apparatus_classes(runs, apparatus_levels)
-    observations, variant_index = _observations(
+    apparatus_classes = classify_apparatus(runs, apparatus_levels)
+    observations, variant_index = observations_of(
         runs, results_by_run, apparatus_classes, scope_id=scope_id, profile=profile
     )
-    variant_index = _name_arms(variant_index, observations, folds, run_ids)
-    variant_index = _declared_level_names(variant_index, declared_design)
+    variant_index = name_arms(variant_index, observations, folds, run_ids)
+    # Each arm as the host displays its levels, which orders the decision surface's arms below: never by a name the
+    # declaration gives a level, which is presentation (LEVEL_PRESENTATION_FIELDS) and so moves no fingerprinted order.
+    displayed = arm_names(variant_index)
+    variant_index = declared_level_names(variant_index, declared_design)
     cells, refused_merges, next_experiments = pool_observations(
         observations, {c.apparatus_class_id: c for c in apparatus_classes.values()}
     )
     # Capped like the divergences, keeping the entries that bear on the most evidence: a refusal by the
     # observations its two cells hold, a recording by the observations it would add.
     held = {(cell.variant_key, cell.apparatus_class_id): cell.n_observations for cell in cells}
-    refused_merges, refused_merges_omitted = _capped(
+    refused_merges, refused_merges_omitted = capped(
         refused_merges,
-        _MAX_REFUSED_MERGES,
+        MAX_REFUSED_MERGES,
         weight=lambda merge: sum(held.get((merge.variant_key, class_id), 0) for class_id in merge.apparatus_class_ids),
     )
-    next_experiments, next_experiments_omitted = _capped(
+    next_experiments, next_experiments_omitted = capped(
         next_experiments,
-        _MAX_NEXT_EXPERIMENTS,
+        MAX_NEXT_EXPERIMENTS,
         weight=lambda entry: entry.n_observations_if_recorded - entry.n_observations_now,
     )
 
@@ -573,12 +635,12 @@ def assemble_context_bundle(
         sorted({insight.source_analysis_id for insight in ledger if insight.source_analysis_id}), scope_id
     )
     retracted = retracted_insights(ledger, standing.get)
-    prior_insights, prior_insights_omitted = _prior_insights(
+    prior_insights, prior_insights_omitted = carried_insights(
         [insight for insight in ledger if insight.id not in retracted]
     )
 
     # The campaign's effective bar on the measure the frontier ranks on, or why it takes none.
-    frontier_bar, frontier_bar_withheld = _frontier_bar(view.behavior, declared_design, profile=profile)
+    frontier_bar, frontier_bar_withheld = read_frontier_bar(view.behavior, declared_design, profile=profile)
     # Ratings are read once, because the agreement and the prediction-powered estimates both pair them with the
     # judge (#598): the members' per run, in run order, then any in the scope labelling an output a member's judge
     # scored (#628), so the unpaired list is deterministic for the fingerprint.
@@ -595,6 +657,7 @@ def assemble_context_bundle(
         aspect=view.aspect,
         short_name=view.short_name,
         goal_check_names=_check_names(runs, templates),
+        stratum_names=_stratum_names(runs, templates),
         subject_id=view.subject_id,
         subject_kind=view.subject_kind,
         behavior=view.behavior,
@@ -603,9 +666,9 @@ def assemble_context_bundle(
         run_ids=run_ids,
         unresolved_run_ids=unresolved,
         archived_run_ids=archived,
-        model_versions=_model_versions(runs, projection.records),
+        model_versions=model_versions(runs, projection.records),
         window=derive_window([run.created_at for run in runs]),
-        run_summaries=[_run_summary(run, results_by_run[run.id], reportable, profile=profile) for run in runs],
+        run_summaries=[digest_run(run, results_by_run[run.id], reportable, profile=profile) for run in runs],
         # WITH the results, because the pinned-role badge reads result-level declarations
         # (``judge_config_ids`` is observed ACROSS a run's results, not declared on the run).
         # Called without them, this surface was blind to exactly the difference a judge A/B is
@@ -634,13 +697,13 @@ def assemble_context_bundle(
             ),
         ),
         frontier_bar_withheld=frontier_bar_withheld,
-        telemetry=_telemetry_rollup(runs, results, budget, profile=profile),
+        telemetry=telemetry_rollup(runs, results, budget, profile=profile),
         coverage=coverage,
         declared=declared,
         design=design,
         # A run that did not finish is still IN every aggregate above — archiving is what
         # removes a run, and a cancelled run that nobody archived stays pooled. Naming them
-        # here is what lets the generator say a partial arm is partial instead of reading its
+        # here is what lets the writer say a partial arm is partial instead of reading its
         # truncated case count as a real one.
         incomplete_runs={run.id: str(run.status) for run in runs if run.status != "completed"},
         # Status cannot answer how much of the matrix a run delivered: a run that reaches the
@@ -655,8 +718,8 @@ def assemble_context_bundle(
         # rather than folded into the first — reporting unknown as complete is the same error
         # one layer down.
         completeness_unknown_run_ids=[run.id for run in runs if run.completeness is None],
-        short_cells=_short_cells(cells, declared_design),
-        held_fixed_reading=_held_fixed_reading(runs, declared_design),
+        short_cells=short_cells(cells, declared_design),
+        held_fixed_reading=held_fixed_reading(runs, declared_design),
         # When each run was measured, as data: a fact, never a reason to read runs apart.
         measurement_windows=windows,
         launch_disclosure=_launch_disclosure(runs),
@@ -666,14 +729,14 @@ def assemble_context_bundle(
         # nothing has an empty coverage map and no divergences, and both confound-bearing
         # lenses iterate levers — so without this, a campaign whose template changed
         # underneath it reports that fact nowhere at all.
-        apparatus_confounds=_apparatus_confounds(run_ids, apparatus_levels, profile=profile),
+        apparatus_confounds=apparatus_confounds(run_ids, apparatus_levels, profile=profile),
         aliased_factors=aliasing[0],
-        unexercised_factors=_unexercised_factors(runs, results_by_run, arms, profile=profile, declared_axes=axes),
+        unexercised_factors=unexercised_factors(runs, results_by_run, arms, profile=profile, declared_axes=axes),
         factor_pairs=aliasing[1],
-        declared_crossing=_declared_crossing(declared_design, runs, results_by_run, profile=profile),
-        arm_mechanisms=_arm_mechanisms(arms, results_by_run, mechanisms),
-        arm_served_models=_arm_served_models(arms, results_by_run, served),
-        arm_production_footings=_arm_production_footings(arms, results_by_run, profile=profile),
+        declared_crossing=declared_crossing(declared_design, runs, results_by_run, profile=profile),
+        arm_mechanisms=arm_mechanisms(arms, results_by_run, mechanisms),
+        arm_served_models=arm_served_models(arms, results_by_run, served),
+        arm_production_footings=arm_production_footings(arms, results_by_run, profile=profile),
         cells=cells,
         variant_index=variant_index,
         refused_merges=refused_merges,
@@ -701,15 +764,31 @@ def assemble_context_bundle(
     bundle.judge_evidence_tiers = tiers
     bundle.inter_judge_agreement = inter_judge_agreement(results)
     bundle.judge_drift = judge_drift(results)
-    bundle.judge_change = _judge_change(runs, results_by_run)
+    bundle.judge_change = judge_change(runs, results_by_run)
     bundle.goal_check_proofs = goal_check_proofs_of(runs, results)
     # Judged quality and the bars, per cell. Both read the cell algebra's own grouping, so every
     # per-arm number here describes observations the bundle already calls one arm, and neither
     # enters `measures` or the catalog: judged dimensions stay off the ranking surface, and are
     # carried here so that staying off it is not read as never having been measured.
-    results_by_cell = _results_by_cell(cells, results)
-    bundle.cost_unmeasured_cells, bundle.cost_unmeasured = _cost_unmeasured(results_by_cell)
-    bundle.latency_contended_cells, bundle.latency_contended = _latency_contended(
+    results_by_cell = group_results_by_cell(cells, results)
+    bundle.cost_unmeasured_cells, bundle.cost_unmeasured = cost_unmeasured(results_by_cell)
+    by_arm: dict[str, list[ResultView]] = {}
+    for (variant_key, _), members in results_by_cell.items():
+        by_arm.setdefault(variant_key, []).extend(members)
+    bundle.negative_values = negative_values_of(by_arm, profile=profile)
+    for negative in bundle.negative_values:
+        log.warning(
+            "campaign %s, aspect %s: %d result(s) of arm %s recorded a negative value on %s, a measure declared "
+            "non-negative (a host bug); its intervals are drawn at 0. Result ids%s: %s",
+            bundle.campaign_id,
+            bundle.aspect,
+            negative.n_results,
+            negative.variant_key,
+            negative.measure,
+            f" (first {len(negative.result_ids)})" if negative.n_results > len(negative.result_ids) else "",
+            ", ".join(negative.result_ids),
+        )
+    bundle.latency_contended_cells, bundle.latency_contended = contended_latency_cells(
         results_by_cell,
         contended_ids,
         declared=declared_design is not None and declared_design.measure_latency,
@@ -722,7 +801,7 @@ def assemble_context_bundle(
                 ]
             }
         )
-        for measure in _judged_measures(
+        for measure in judged_measures(
             projection.records,
             results_by_cell,
             declared_design,
@@ -730,7 +809,7 @@ def assemble_context_bundle(
             person_scores=person_scores,
         )
     ]
-    bundle.bar_adjudications = _bar_adjudications(
+    bundle.bar_adjudications = bar_adjudications(
         view.behavior,
         declared_design,
         results_by_cell,
@@ -739,23 +818,28 @@ def assemble_context_bundle(
         frontier_bar=frontier_bar,
         profile=profile,
     )
-    bundle.verdict_order = _verdict_order(bundle.bar_adjudications, view.aspect, declared)
+    bundle.verdict_order = verdict_order(bundle.bar_adjudications, view.aspect, declared)
+    # One rule across the campaign: every aspect names a lever alike, by the first of the campaign's declared axes to
+    # store a name for it, in aspect order, else as the host declares it.
+    bundle.lever_names = _lever_names(
+        bundle, [aspect.design for aspect in campaign.aspects if aspect.design is not None], profile=profile
+    )
     # The decision surface, over the same grouping and the same population the bars were read over,
     # and before the catalog: its collections are measure collections like any other here, so the
     # catalog has to describe their names too. Laid out in the surface's one row order (the control as
     # the reference, then the arms by name), which the writer reads and the frozen surface keeps.
     control = design.control_arm.variant_key if design.control_arm is not None else None
-    names = arm_names(bundle.variant_index)
+    names = displayed
     case_facts = storage.load_case_strata(sorted({result.test_case_id for result in results}), scope_id)
     case_strata = {case.id: case.stratum for case in case_facts}
     case_names = {case.id: case.name for case in case_facts if case.name}
-    bundle.cell_measures = _cell_measures(
+    bundle.cell_measures = cell_measures(
         cells,
         results_by_cell,
         bundle.judged_measures,
         # Each cell again per kind of case, over the same grouping, population and tiers — read only for
         # the cases the results name, and only their strata.
-        strata=_cell_strata(
+        strata=cell_strata(
             results_by_cell,
             case_strata,
             projection.records,
@@ -770,10 +854,10 @@ def assemble_context_bundle(
         control=control,
         names=names,
     )
-    bundle.all_failed_cells, bundle.all_failed = _all_failed(bundle.cell_measures)
+    bundle.all_failed_cells, bundle.all_failed = all_failed(bundle.cell_measures)
     # The time axis, over the same algebra the decision surface was just read with, and before the catalog
     # for the same reason: its cells are measure collections the catalog has to describe.
-    bundle.time_axis, bundle.time_axis_withheld = _time_axis(
+    bundle.time_axis, bundle.time_axis_withheld = time_axis(
         runs,
         results_by_run,
         observations,
@@ -792,19 +876,19 @@ def assemble_context_bundle(
     # spend is the arm's own and not spend on measuring it. Decided from the results' candidate_kind, as the cost
     # measure is; a mixed campaign keeps the measuring-spend label.
     judge_kind = bool(results) and all(result.candidate_kind == JUDGE_KIND for result in results)
-    bundle.measure_catalog = _measure_catalog(bundle, profile=profile, judge_kind=judge_kind)
+    bundle.measure_catalog = measure_catalog(bundle, profile=profile, judge_kind=judge_kind)
     bundle.run_margins, bundle.run_margins_withheld = _run_margins(runs)
     bundle.launch_declarations = launch_declarations
     # After the catalog, which says each measure's better direction and axis: a family is the readings a
     # question's axes name, and a reading with no better end has no verdict to correct.
-    bundle.multiple_comparisons, bundle.guardrails, bundle.floor_contrasts = _multiple_comparisons(
+    bundle.multiple_comparisons, bundle.guardrails, bundle.floor_contrasts = multiple_comparisons(
         view.aspect,
         declared,
         design,
         results_by_cell,
         projection.records,
         catalog=bundle.measure_catalog,
-        judged_measures=bundle.judged_measures,
+        measures_judged=bundle.judged_measures,
         observations=mechanisms,
         served=served,
         profile=profile,
@@ -816,15 +900,15 @@ def assemble_context_bundle(
         # the question's family when one is asked with a margin, and for the floors whatever the family holds.
         rubric_threshold=profile.bars.pass_threshold(view.behavior),
     )
-    bundle.reading_scope = _reading_scope(
+    bundle.reading_scope = reading_scope(
         declared, bundle.measure_catalog, bundle.judged_measures, first_result_at=first_result_at
     ).model_copy(update={"untimed_results": untimed_results})
     # The design froze when the campaign's first run joined it (`update_campaign` refuses a design edit from then on).
     bundle.design_frozen_at = first_run_at
     bundle.first_result_at = first_result_at
     # Over the same grouping every per-arm read uses, so an arm's exclusions describe the trials its readings lost.
-    bundle.exclusions = _arm_exclusions(results_by_cell)
-    bundle.differential_exclusions = _differential_exclusions(bundle.exclusions)
+    bundle.exclusions = cell_arm_exclusions(results_by_cell)
+    bundle.differential_exclusions = differential_exclusions(bundle.exclusions)
     # Every trial and each arm's census of them, after the catalog, which names each check and says which scorers
     # are pass/fail: the countable half of the report, read off the same results every lens above read, each trial
     # lost or not as `trial_exclusion` (the one classification `exclusions` counts) says.
@@ -840,6 +924,9 @@ def assemble_context_bundle(
         rubric_threshold=profile.bars.pass_threshold(view.behavior),
         catalog=bundle.measure_catalog,
         load_judge_evidence=lambda result_ids: storage.load_judge_evidence(result_ids, scope_id),
+        # Without the verbatim fields (a world's event log, a kind's payload), which no trial row shows.
+        load_results=lambda result_ids: storage.load_eval_results(result_ids, scope_id, elide=VERBATIM_RESULT_FIELDS),
+        rubric_scales={run.id: run.rubric_scales for run in runs},
     )
     bundle.scoreboard = census.scoreboard
     bundle.trials = census.trials
@@ -847,11 +934,11 @@ def assemble_context_bundle(
     bundle.case_sets = sorted(
         {run.case_set for run in runs if run.case_set is not None}, key=lambda ref: (ref.name, ref.version)
     )
-    bundle.package_version = _package_version()
+    bundle.package_version = package_version()
     # Divergences pair measures by unit, which only the catalog knows, so they are derived
-    # after it — and from the same descriptors the generator will read, never a second lookup
+    # after it — and from the same descriptors the writer will read, never a second lookup
     # that could disagree with what the bundle says a measure is.
-    bundle.scope_divergences, bundle.whole_swings, bundle.divergences_omitted, divergence_count = _scope_divergences(
+    bundle.scope_divergences, bundle.whole_swings, bundle.divergences_omitted, divergence_count = scope_divergences(
         runs,
         results_by_run,
         bundle.measure_catalog,
@@ -867,7 +954,7 @@ def assemble_context_bundle(
     # Last, because it reads what both confound-bearing lenses actually emitted rather than
     # what they might have — a catalog built from the declaration would name dimensions no
     # lens reported, and a reader would take that as a claim the campaign made.
-    bundle.confound_catalog = _confound_catalog(bundle, profile=profile)
+    bundle.confound_catalog = confound_catalog(bundle, profile=profile)
     return bundle
 
 
@@ -891,9 +978,9 @@ def _criteria(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate]) ->
 def _check_names(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate]) -> dict[str, str]:
     """Each goal check's display name as the member runs' templates declare it, by the check's expression.
 
-    A template that no longer resolves names nothing, and a check no template names is absent, printed as its
-    expression. A check two templates name differently is absent too, so it prints whole rather than under a name one
-    template chose, and the warning log names the check and each template's name for it: picking one would print a
+    A template that no longer resolves names nothing, and a check no template names is absent, printed as a goal check
+    (``AnalysisContextBundle.named_checks``). A check two templates name differently is absent too, so it prints as a
+    goal check rather than under a name one template chose, and the warning log names the check and each template's name for it: picking one would print a
     name the other template's author never gave it.
     """
     given: dict[str, dict[str, str]] = {}
@@ -909,24 +996,83 @@ def _check_names(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate])
             names[check] = next(iter(by_template.values()))
         else:
             log.warning(
-                "eval.check_names_differ check=%r names=%s: printed as its expression until its templates name it alike",
+                "eval.check_names_differ check=%r names=%s: printed as a goal check until its templates name it alike",
                 check,
                 ", ".join(f"{template_id}={name!r}" for template_id, name in sorted(by_template.items())),
             )
     return names
 
 
-def _package_version() -> str | None:
-    """The installed 3tears-evals version, or None when this build carries no distribution metadata.
+def _lever_names(
+    bundle: AnalysisContextBundle, designs: Sequence[AspectDesign], *, profile: HostProfile
+) -> dict[str, str]:
+    """What every page calls each lever the bundle names, by id (:attr:`AnalysisContextBundle.lever_names`).
 
-    A source tree on the path (the installability check, a vendored checkout) has none; the bundle then says it
-    cannot name its build rather than naming a wrong one.
+    The levers are those a page can name off the bundle: each arm's lever map, the coverage rows, the production
+    footings, the factors no comparison exercised, and the factors the aliasing read and the pair scan name. Each is
+    named by the one rule across the campaign (:func:`~threetears.evals.kernel.declaration.lever_names_of`): as the
+    first of the campaign's declared axes to store a name for it stores it, in aspect order, else as the host declares
+    it; a lever neither names is left out, and a page reads its id as words. So every aspect of a campaign names a
+    lever alike, whichever aspect declares it, and the campaign bundle's names are each aspect's
+    (:attr:`~threetears.evals.analysis.campaign_bundle.CampaignBundle.lever_names`).
+
+    :param bundle: The bundle, assembled but for its lever names.
+    :ptype bundle: AnalysisContextBundle
+    :param designs: Every declared design of the bundle's campaign, in aspect order.
+    :ptype designs: Sequence[AspectDesign]
+    :param profile: The host it was assembled under.
+    :ptype profile: HostProfile
+    :return: Lever id to reader name, sorted by id.
+    :rtype: dict[str, str]
     """
-    try:
-        return distribution_version("3tears-evals")
-    except PackageNotFoundError:
-        # NOSILENT: no metadata is a build fact the bundle states as None, and the report prints it as unrecorded
-        return None
+    levers = {lever for entry in bundle.variant_index for lever in entry.levers}
+    levers |= {row.name for row in bundle.coverage}
+    levers |= {factor.factor for factor in bundle.unexercised_factors}
+    # The factors the aliasing read and the pair scan name, which a page words with their names.
+    levers |= {factor for group in bundle.aliased_factors for factor in group.factors}
+    levers |= set(bundle.factor_pairs.factors) if bundle.factor_pairs is not None else set()
+    levers |= {
+        name
+        for pooled in bundle.arm_production_footings.values()
+        for footing in pooled.runs.values()
+        if footing is not None
+        for name in (*footing.moved, *footing.unchecked)
+    }
+    return lever_names_of(levers, designs, profile)
+
+
+def _stratum_names(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate]) -> dict[str, str]:
+    """Each stratum's display name as the member runs' templates declare it, by the stratum id.
+
+    A template that no longer resolves names nothing, and a stratum no template names is absent, printed as its id. A
+    stratum two templates name differently is absent too, and a name two strata would take from different templates is
+    kept by neither, so a page never prints two strata alike; the warning log names each.
+    """
+    given: dict[str, dict[str, str]] = {}
+    for template_id in sorted({run.template_id for run in runs if run.template_id}):
+        template = templates.get(template_id)
+        if template is None:
+            continue
+        for stratum, name in template.stratum_names.items():
+            given.setdefault(stratum, {})[template_id] = name
+    names: dict[str, str] = {}
+    for stratum, by_template in given.items():
+        if len(set(by_template.values())) == 1:
+            names[stratum] = next(iter(by_template.values()))
+        else:
+            log.warning(
+                "eval.stratum_names_differ stratum=%r names=%s: printed as its id until its templates name it alike",
+                stratum,
+                ", ".join(f"{template_id}={name!r}" for template_id, name in sorted(by_template.items())),
+            )
+    held = list(names.values())
+    clashing = {name for name in held if held.count(name) > 1}
+    if clashing:
+        log.warning(
+            "eval.stratum_names_clash names=%s: strata of different templates share a name, printed as their ids",
+            ", ".join(sorted(map(repr, clashing))),
+        )
+    return {stratum: name for stratum, name in names.items() if name not in clashing}
 
 
 def _declared_words(declaration: MeasureDeclaration) -> str:

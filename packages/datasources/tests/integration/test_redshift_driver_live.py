@@ -42,8 +42,8 @@ from unittest.mock import patch
 import pytest
 
 from threetears.datasources.config import RedshiftConnectionConfig
-from threetears.datasources.drivers.base import Driver
 from threetears.datasources.drivers import redshift_driver as redshift_driver_module
+from threetears.datasources.drivers.base import ColumnRow, Driver
 from threetears.datasources.drivers.redshift_driver import RedshiftDriver
 from threetears.datasources.introspection import compute_column_hash
 
@@ -51,7 +51,7 @@ from ..unit.helpers.cancellation_contract import (
     DriverCancellationContractTest,
 )
 
-pytestmark = [pytest.mark.integration, pytest.mark.live]
+pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.secrets]
 
 
 def _make_config(
@@ -86,7 +86,7 @@ def _make_config(
 # ---------------------------------------------------------------------------
 
 
-def _python_column_hash(cols: list[dict[str, Any]]) -> str:
+def _python_column_hash(cols: list[ColumnRow]) -> str:
     """python-side hash, delegating to the CANONICAL library helper.
 
     A test that re-implements the thing it verifies proves the two
@@ -95,7 +95,7 @@ def _python_column_hash(cols: list[dict[str, Any]]) -> str:
 
     :param cols: column rows carrying ``column_name``, ``data_type``,
         ``is_nullable``, ``ordinal_position``
-    :ptype cols: list[dict[str, Any]]
+    :ptype cols: list[ColumnRow]
     :return: hex MD5 digest
     :rtype: str
     """
@@ -301,7 +301,7 @@ class TestHashEquivalence:
             # pick the first table with at least 1 column and check
             # python vs SQL hash byte-equality.
             target_table_name: str | None = None
-            target_cols: list[dict[str, Any]] = []
+            target_cols: list[ColumnRow] = []
             for tbl in tables:
                 t_cols = [c for c in cols if c["table_name"] == tbl["table_name"]]
                 if t_cols:
@@ -516,8 +516,9 @@ class TestCloseDrainsCache:
         """run a query (fills cache), close, assert every connection it opened is closed."""
         config = _make_config(redshift_config)
         # a spy on the driver's own login, not a login of the test's: every call is the
-        # driver's, with the gated fixture's identity.
-        connector = redshift_driver_module.redshift_connector
+        # driver's, with the gated fixture's identity. The connector is the driver module's own (the live-Redshift
+        # gate allows no test of its own import of it), read by name: the module does not re-export it.
+        connector: Any = getattr(redshift_driver_module, "redshift_connector")
         real_connect = connector.connect
         opened: list[Any] = []
 

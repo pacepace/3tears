@@ -1,6 +1,10 @@
 """A table loaded from files: the store loads, every cache of it is dropped, other pods told by its generation.
 
-The contract this pins, the same as ``truncate()``'s after the store has run:
+The contract this pins, the same as ``reset()``'s after the store has run, but for its reach:
+
+- a load names the key prefixes its rows fall in (``prefixes=``, or the constants that lead the key), and its
+  epoch names them, so a follower reads each prefix as a key range; a load naming none is refused before anything
+  is sent, and a failed load's epoch still names them;
 
 - ``load_files()`` hands the files, columns, constants and bounds to its store's ``load_files``,
   outside any transaction, and answers the rows the store wrote;
@@ -12,14 +16,19 @@ The contract this pins, the same as ``truncate()``'s after the store has run:
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 import uuid
+from pathlib import Path
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, ClassVar, Literal
 
 import pytest
 from sqlalchemy import MetaData
+
+import threetears.core
 
 from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult
 from threetears.core.cache.sqlite import SQLiteBackend
@@ -33,10 +42,12 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
     collection_for_schema,
 )
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.exceptions import DataLayerUnavailableError, GenerationUnavailableError
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats import set_default_namespace
+from threetears.core.testing.l1_tables import TEST_L1_KEEP
 
 SCHEMA = TableSchema(
     name="lsf_results",
@@ -47,11 +58,14 @@ SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=TEST_L1_KEEP,
 )
 
 _Results = collection_for_schema(SCHEMA)
 
 _WHEN = datetime(2026, 10, 22, 12, tzinfo=UTC)
+#: the key prefixes a load's rows fall in: its epoch names them (a single-column key's prefix is a key)
+_PREFIXES = [{"id": "a"}, {"id": "b"}]
 _FILES = [LoadFile(url="https://bucket/0000.parquet", rows=2), LoadFile(url="https://bucket/0001.parquet", rows=1)]
 
 
@@ -74,6 +88,7 @@ class _TableStore(DurableStore):
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
         self.loads: list[dict[str, Any]] = []
+        self.key_prefixes: list[list[dict[str, Any]] | None] = []
         self.fetches = 0
         #: the rows each file holds, by url, which the load writes
         self.contents: dict[str, list[dict[str, Any]]] = {}
@@ -108,7 +123,9 @@ class _TableStore(DurableStore):
         constants: Mapping[str, Any],
         rows_per_transaction: int,
         timeout_ms: int,
+        key_prefixes: Sequence[Mapping[str, Any]] | None = None,
     ) -> LoadResult:
+        self.key_prefixes.append(None if key_prefixes is None else [dict(prefix) for prefix in key_prefixes])
         self.loads.append(
             {
                 "table": table,
@@ -143,6 +160,7 @@ class _CountingSource:
     """a generation source that counts its advances, and can be made to refuse them."""
 
     def __init__(self) -> None:
+        self.changes: dict[tuple[str, str], EpochChange] = {}
         self.counts: dict[str, int] = {}
         self.failing = False
 
@@ -154,6 +172,33 @@ class _CountingSource:
             raise GenerationUnavailableError(f"generation for {table_name!r} is unreachable")
         self.counts[table_name] = self.counts.get(table_name, 0) + 1
         return f"inc:{self.counts[table_name]}"
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        partition: Mapping[str, str] | None = None,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+    ) -> str:
+        token = await self.advance(table_name)
+        self.changes[(table_name, token)] = EpochChange(
+            table=table_name,
+            token=token,
+            whole_table=rows is None and not keys_unknown,
+            keys_unknown=keys_unknown,
+            rows=list(rows) if rows is not None else [],
+            partition=dict(partition) if partition else None,
+            prefixes=[dict(prefix) for prefix in prefixes] if prefixes else None,
+        )
+        return token
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return self.changes.get((table_name, token))
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return await walk_by_count(self, table_name, after, upto)
 
 
 class _Pod:
@@ -173,7 +218,7 @@ class _Pod:
         l1 = SQLiteBackend(db_name=f"load_{uuid.uuid4().hex[:8]}")
         l1.initialize(metadata)
         self.registry = CollectionRegistry()
-        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=store, kv_key_scope="load-principal")  # type: ignore[arg-type]
+        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=store, kv_key_scope="load-principal")
         if source is not None:
             self.registry.set_generation_source(source)
         self.results = cls(self.registry, DefaultCoreConfig(), **kwargs)
@@ -181,7 +226,7 @@ class _Pod:
     async def follow(self, source: _CountingSource) -> None:
         """follow the table and take the first mark, as a pod does once at startup."""
         self.registry.follow_generation(SCHEMA.name)
-        self.registry.settle_generation(SCHEMA.name, await source.current(SCHEMA.name))
+        await self.registry.catch_up_generation(SCHEMA.name, await source.current(SCHEMA.name), changes=source)
 
 
 @pytest.fixture
@@ -210,7 +255,11 @@ async def _save(pod: _Pod, entity_id: str, votes: int) -> None:
 
 async def _load(pod: _Pod, **kwargs: Any) -> int:
     count: int = await pod.results.load_files(
-        _FILES, columns=["id", "votes"], constants={"date_created": _WHEN, "date_updated": _WHEN}, **kwargs
+        _FILES,
+        columns=["id", "votes"],
+        constants={"date_created": _WHEN, "date_updated": _WHEN},
+        **kwargs,
+        prefixes=_PREFIXES,
     )
     return count
 
@@ -234,7 +283,7 @@ async def test_a_load_hands_its_files_columns_constants_and_bounds_to_its_store(
 
 async def test_a_load_s_bounds_default_to_the_collection_s_own(bus: FakeNatsClient, store: _TableStore) -> None:
     pod = _Pod(bus, store)
-    await pod.results.load_files(_FILES, columns=["id", "votes"])
+    await pod.results.load_files(_FILES, columns=["id", "votes"], prefixes=_PREFIXES)
     [load] = store.loads
     assert load["constants"] == {}
     assert load["rows_per_transaction"] == pod.results.LOAD_ROWS_PER_TRANSACTION
@@ -279,12 +328,14 @@ async def test_a_pod_following_the_table_drops_it_at_its_next_catch_up(
     follower = _Pod(bus, store, source=source)
     await follower.follow(source)
     await _save(writer, "a", 1)
-    follower.registry.settle_generation("lsf_results", await source.current("lsf_results"))
+    await follower.registry.catch_up_generation("lsf_results", await source.current("lsf_results"), changes=source)
     assert (await follower.results.ensure("a")) is not None
     assert follower.results.exists_in_cache_sync("a")
     await _load(writer)
     # the load leaves no write mark and no row broadcast: the advance alone tells the follower
-    verdict = follower.registry.settle_generation("lsf_results", await source.current("lsf_results"))
+    verdict = await follower.registry.catch_up_generation(
+        "lsf_results", await source.current("lsf_results"), changes=source
+    )
     assert verdict is GenerationVerdict.MISSED
     assert not follower.results.exists_in_cache_sync("a")
     row = await follower.results.ensure("a")
@@ -297,7 +348,7 @@ async def test_the_writer_does_not_drop_its_own_advance_again(
     pod = _Pod(bus, store, source=source)
     await pod.follow(source)
     await _load(pod)
-    verdict = pod.registry.settle_generation("lsf_results", await source.current("lsf_results"))
+    verdict = await pod.registry.catch_up_generation("lsf_results", await source.current("lsf_results"), changes=source)
     assert verdict is GenerationVerdict.CURRENT
 
 
@@ -328,7 +379,7 @@ async def test_no_files_load_nothing_and_drop_nothing(
 ) -> None:
     pod = _Pod(bus, store, source=source)
     await _save(pod, "a", 1)
-    assert await pod.results.load_files([], columns=["id"]) == 0
+    assert await pod.results.load_files([], columns=["id"], prefixes=_PREFIXES) == 0
     assert store.loads == []
     assert source.counts["lsf_results"] == 1
     assert pod.results.exists_in_cache_sync("a")
@@ -370,7 +421,7 @@ async def test_a_load_failing_part_way_drops_and_advances_then_raises_its_failur
     follower = _Pod(bus, store, source=source)
     await follower.follow(source)
     await _save(writer, "a", 1)
-    follower.registry.settle_generation("lsf_results", await source.current("lsf_results"))
+    await follower.registry.catch_up_generation("lsf_results", await source.current("lsf_results"), changes=source)
     assert (await follower.results.ensure("a")) is not None
     store.failing_file = 1
     with pytest.raises(DataLayerUnavailableError, match="file 1 failed"):
@@ -379,7 +430,9 @@ async def test_a_load_failing_part_way_drops_and_advances_then_raises_its_failur
     assert store.rows["a"]["votes"] == 10
     assert not writer.results.exists_in_cache_sync("a")
     assert source.counts["lsf_results"] == 2  # the save's advance, then the failed load's
-    verdict = follower.registry.settle_generation("lsf_results", await source.current("lsf_results"))
+    verdict = await follower.registry.catch_up_generation(
+        "lsf_results", await source.current("lsf_results"), changes=source
+    )
     assert verdict is GenerationVerdict.MISSED
     row = await follower.results.ensure("a")
     assert row is not None and row["votes"] == 10
@@ -422,7 +475,9 @@ async def test_a_load_too_long_for_one_reply_is_sent_as_several_requests_of_whol
     # 1 000 000 ms a transaction (three transactions, 3002 s)
     pod = _Pod(bus, store, source=source)
     files = _files(2, 1, 2, 1)
-    written = await pod.results.load_files(files, columns=["id"], rows_per_transaction=1, timeout_ms=1_000_000)
+    written = await pod.results.load_files(
+        files, columns=["id"], rows_per_transaction=1, timeout_ms=1_000_000, prefixes=_PREFIXES
+    )
     assert written == 6
     assert [load["files"] for load in store.loads] == [files[:2], files[2:]]
     assert {(load["rows_per_transaction"], load["timeout_ms"]) for load in store.loads} == {(1, 1_000_000)}
@@ -436,7 +491,7 @@ async def test_a_state_s_many_files_load_in_one_call_with_the_defaults(
     # transactions each at the defaults, so 19 files fit one reply's wait (57 of 59 transactions)
     pod = _Pod(bus, store, source=source)
     files = _files(*([120_000] * 40))
-    assert await pod.results.load_files(files, columns=["id"]) == 40 * 120_000
+    assert await pod.results.load_files(files, columns=["id"], prefixes=_PREFIXES) == 40 * 120_000
     assert [len(load["files"]) for load in store.loads] == [19, 19, 2]
     assert [file for load in store.loads for file in load["files"]] == files
     assert source.counts["lsf_results"] == 1
@@ -449,7 +504,9 @@ async def test_a_failure_in_a_later_request_drops_and_advances_then_raises_it(
     await _save(pod, "a", 1)
     store.failing_call = 1
     with pytest.raises(DataLayerUnavailableError, match="load 1 failed"):
-        await pod.results.load_files(_files(2, 1, 2, 1), columns=["id"], rows_per_transaction=1, timeout_ms=1_000_000)
+        await pod.results.load_files(
+            _files(2, 1, 2, 1), columns=["id"], rows_per_transaction=1, timeout_ms=1_000_000, prefixes=_PREFIXES
+        )
     assert len(store.loads) == 2
     assert not pod.results.exists_in_cache_sync("a")
     assert source.counts["lsf_results"] == 2  # the save's advance, then the failed load's
@@ -461,7 +518,7 @@ async def test_one_file_too_long_for_one_reply_is_refused_before_anything_is_sen
     pod = _Pod(bus, store, source=source)
     await _save(pod, "a", 1)
     with pytest.raises(ValueError, match="file 1 of the load holds 3000000 rows"):
-        await pod.results.load_files(_files(10, 3_000_000), columns=["id"])
+        await pod.results.load_files(_files(10, 3_000_000), columns=["id"], prefixes=_PREFIXES)
     assert store.loads == []
     assert pod.results.exists_in_cache_sync("a")
     assert source.counts["lsf_results"] == 1
@@ -493,7 +550,7 @@ async def test_a_load_over_several_connections_sends_its_requests_side_by_side(
     store = _InFlightStore()
     pod = _Pod(bus, store, source=source)
     files = _files(*([10_000] * 12))
-    assert await pod.results.load_files(files, columns=["id"], connections=3) == 120_000
+    assert await pod.results.load_files(files, columns=["id"], connections=3, prefixes=_PREFIXES) == 120_000
     assert store.most_in_flight == 3
     assert [len(load["files"]) for load in store.loads] == [4, 4, 4]
     assert sorted((file.url for load in store.loads for file in load["files"])) == [file.url for file in files]
@@ -506,7 +563,7 @@ async def test_a_load_over_several_connections_never_cuts_a_file_nor_makes_an_em
     store = _InFlightStore()
     pod = _Pod(bus, store, source=source)
     files = _files(50_000, 10, 10)
-    assert await pod.results.load_files(files, columns=["id"], connections=8) == 50_020
+    assert await pod.results.load_files(files, columns=["id"], connections=8, prefixes=_PREFIXES) == 50_020
     # a large file is a run of its own, and the small ones share one: no file cut, no run empty
     assert [load["files"] for load in store.loads] == [[files[0]], [files[1], files[2]]]
 
@@ -519,7 +576,7 @@ async def test_a_failure_in_one_of_the_side_by_side_requests_drops_and_advances_
     await _save(pod, "a", 1)
     store.failing_call = 1
     with pytest.raises(DataLayerUnavailableError, match="load 1 failed"):
-        await pod.results.load_files(_files(*([10_000] * 4)), columns=["id"], connections=4)
+        await pod.results.load_files(_files(*[10_000] * 4), columns=["id"], connections=4, prefixes=_PREFIXES)
     assert store.in_flight == 0, "a request was left running once the load raised"
     assert not pod.results.exists_in_cache_sync("a")
     assert source.counts["lsf_results"] == 2  # the save's advance, then the failed load's
@@ -528,18 +585,182 @@ async def test_a_failure_in_one_of_the_side_by_side_requests_drops_and_advances_
 async def test_one_connection_is_the_load_as_before(bus: FakeNatsClient, source: _CountingSource) -> None:
     store = _InFlightStore()
     pod = _Pod(bus, store, source=source)
-    files = _files(*([10_000] * 4))
-    await pod.results.load_files(files, columns=["id"])
+    files = _files(*[10_000] * 4)
+    await pod.results.load_files(files, columns=["id"], prefixes=_PREFIXES)
     assert [load["files"] for load in store.loads] == [files] and store.most_in_flight == 1
 
 
 async def test_a_load_over_no_connection_is_refused(bus: FakeNatsClient, store: _TableStore) -> None:
     pod = _Pod(bus, store)
     with pytest.raises(ValueError, match="connections"):
-        await pod.results.load_files(_FILES, columns=["id"], connections=0)
+        await pod.results.load_files(_FILES, columns=["id"], connections=0, prefixes=_PREFIXES)
     assert store.loads == []
 
 
 def test_the_default_transaction_bound_is_a_minute() -> None:
     assert _Results.LOAD_TIMEOUT_MS == 60_000
     assert _Results.LOAD_ROWS_PER_TRANSACTION == 50_000
+
+
+async def test_a_load_naming_no_key_prefix_is_refused_before_anything_is_sent(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    with pytest.raises(ValueError, match="names no key prefix"):
+        await pod.results.load_files(_FILES, columns=["id", "votes"], constants={"date_created": _WHEN})
+    assert store.loads == []
+    assert source.counts == {}
+
+
+async def test_a_prefix_that_does_not_lead_the_key_is_refused(bus: FakeNatsClient, store: _TableStore) -> None:
+    pod = _Pod(bus, store)
+    with pytest.raises(ValueError, match="not a key prefix"):
+        await pod.results.load_files(_FILES, columns=["id", "votes"], prefixes=[{"votes": 1}])
+    assert store.loads == []
+
+
+async def test_a_loads_epoch_and_its_request_name_every_key_prefix(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    await pod.results.load_files(_FILES, columns=["id", "votes"], prefixes=[{"id": "a"}, {"id": "b"}, {"id": "a"}])
+    assert store.key_prefixes == [[{"id": "a"}, {"id": "b"}]]
+    record = source.changes[("lsf_results", "inc:1")]
+    assert record.whole_table and record.prefixes == [{"id": "a"}, {"id": "b"}] and record.partition is None
+
+
+async def test_constants_that_lead_the_key_are_the_loads_one_prefix(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    await pod.results.load_files(_FILES, columns=["votes"], constants={"id": "z"})
+    record = source.changes[("lsf_results", "inc:1")]
+    # one prefix is named as the older partition too, for a follower that knows only that
+    assert record.prefixes == [{"id": "z"}] and record.partition == {"id": "z"}
+
+
+async def test_a_failed_loads_epoch_still_names_its_prefixes_never_the_whole_table(
+    bus: FakeNatsClient, store: _TableStore, source: _CountingSource
+) -> None:
+    pod = _Pod(bus, store, source=source)
+    store.failing_file = 1
+    with pytest.raises(DataLayerUnavailableError):
+        await _load(pod)
+    record = source.changes[("lsf_results", "inc:1")]
+    assert record.prefixes == _PREFIXES
+
+
+# ----------------------------------------------------------------------
+# the ANALYZE after a load: a reload's only (SqlL3Backend.analyze's cold_start declaration)
+# ----------------------------------------------------------------------
+
+
+class _AnalyzingTableStore(_TableStore):
+    """a direct store that analyses (AnalyzingStore): it records each table it is asked to analyse, and who asked."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.analyzed: list[str] = []
+        self.askers: list[list[str]] = []
+
+    async def truncate(self, table: str, *, reason: str | None = None) -> None:
+        self.rows.clear()
+
+    async def analyze(self, table: str) -> None:
+        self.analyzed.append(table)
+        # the two callers by their frames alone: inspect.stack() reads every frame's source file, which on the loop
+        # held it past the loop-stall guard's limit (threetears.core.testing.loop_stall)
+        caller = inspect.currentframe()
+        callers: list[str] = []
+        while caller is not None and len(callers) < 3:
+            callers.append(caller.f_code.co_name)
+            caller = caller.f_back
+        self.askers.append(callers[1:3])
+
+
+async def test_an_incremental_load_of_many_rows_is_never_analysed(bus: FakeNatsClient, source: _CountingSource) -> None:
+    """Flips if a load into a table that holds rows analyses it: YugabyteDB's ANALYZE reads about every row (10k rows
+    44 ms, 200k 132 ms, 1M 540 ms), so an incremental load must not pay for the whole table; auto-analyze keeps up."""
+    store = _AnalyzingTableStore()
+    pod = _Pod(bus, store, source=source)
+    assert await pod.results.load_files(_files(200_000, 200_000), columns=["id"], prefixes=_PREFIXES) == 400_000
+    assert await pod.results.load_files(_files(50_000), columns=["id"], connections=2, prefixes=_PREFIXES) == 50_000
+    assert store.analyzed == []
+
+
+async def test_a_reload_of_many_rows_is_analysed_once_after_its_last_request(
+    bus: FakeNatsClient, source: _CountingSource
+) -> None:
+    """Flips if a reload (the table emptied or new, then filled) is left unanalysed: its first reads plan blind
+    (157 ms against 0.4 ms analysed, b118)."""
+    store = _AnalyzingTableStore()
+    pod = _Pod(bus, store, source=source)
+    files = _files(*([10_000] * 6))
+    assert await pod.results.load_files(files, columns=["id"], connections=3, prefixes=_PREFIXES, reload=True) == 60_000
+    assert store.analyzed == ["lsf_results"]
+    assert len(store.loads) == 3
+
+
+async def test_a_reload_too_small_to_plan_blind_is_left_to_auto_analyze(
+    bus: FakeNatsClient, source: _CountingSource
+) -> None:
+    store = _AnalyzingTableStore()
+    pod = _Pod(bus, store, source=source)
+    assert await pod.results.load_files(_files(9_999), columns=["id"], prefixes=_PREFIXES, reload=True) == 9_999
+    assert store.analyzed == []
+
+
+async def test_a_reload_whose_analyse_fails_still_loads_drops_and_advances(
+    bus: FakeNatsClient, source: _CountingSource
+) -> None:
+    class _Refusing(_AnalyzingTableStore):
+        async def analyze(self, table: str) -> None:
+            raise DataLayerUnavailableError("analyse refused")
+
+    pod = _Pod(bus, _Refusing(), source=source)
+    assert await pod.results.load_files(_files(20_000), columns=["id"], prefixes=_PREFIXES, reload=True) == 20_000
+    assert source.counts["lsf_results"] == 1
+
+
+async def test_the_store_s_analyze_is_reached_only_from_a_reload(bus: FakeNatsClient, source: _CountingSource) -> None:
+    """the proof that SqlL3Backend.analyze's ANALYZE is reached only from a reload (what its cold_start declaration
+    names): every write, read, delete, catch-up,
+    reset and incremental load a pod makes leaves the store's analyze untouched; a reload (load_files(reload=True))
+    reaches it once, from load_files; nothing in the package source calls a store's analyze but load_files."""
+    store = _AnalyzingTableStore()
+    writer = _Pod(bus, store, source=source)
+    follower = _Pod(bus, store, source=source)
+    await follower.follow(source)
+    for n in range(3):
+        await _save(writer, f"k{n}", n)
+    await writer.results.ensure("k1")
+    await writer.results.delete("k0")
+    await follower.registry.catch_up_generation("lsf_results", await source.current("lsf_results"), changes=source)
+    await writer.results.load_files(_files(100_000), columns=["id"], prefixes=_PREFIXES)
+    await writer.results.reset()
+    assert store.analyzed == []
+    await writer.results.load_files(_files(100_000), columns=["id"], prefixes=_PREFIXES, reload=True)
+    assert store.analyzed == ["lsf_results"]
+    assert [asker[0] for asker in store.askers] == ["load_files"], store.askers
+
+    callers = await asyncio.to_thread(_callers_of, "analyze")
+    assert sorted(set(callers)) == ["schema_backed.py:load_files"], callers
+
+
+def _callers_of(attr: str) -> list[str]:
+    """``file:function`` of every function in threetears.core's source that calls a method named ``attr``. Run on a
+    thread: parsing the whole source tree on the loop held it past the loop-stall guard's limit
+    (threetears.core.testing.loop_stall)."""
+    callers: list[str] = []
+    source_root = Path(threetears.core.__file__).parent
+    for path in sorted(source_root.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for inner in ast.walk(node):
+                    if (
+                        isinstance(inner, ast.Call)
+                        and isinstance(inner.func, ast.Attribute)
+                        and inner.func.attr == attr
+                    ):
+                        callers.append(f"{path.name}:{node.name}")
+    return callers

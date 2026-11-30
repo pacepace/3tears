@@ -19,7 +19,8 @@ bind, the ``tool_pods.id`` key scope and the invalidation listener are the real 
 than a test's approximation of them. Both replicas carry the SAME pod id, because that is
 what two replicas of one deployment are.
 
-Requires docker; gated by ``pytest.mark.integration``, which the default gate excludes.
+Needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by
+``pytest.mark.integration``, which the default gate excludes.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from sqlalchemy import MetaData
 
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.tenancy import PodTenants
 from threetears.interfaces.media import ObjectHandle
 from threetears.nats import NatsClient, set_default_namespace
 
@@ -135,6 +137,7 @@ async def _replica(client: NatsClient, label: str) -> tuple[CollectionRegistry, 
         nats_client=client,
         pod_id=_POD_ID,
         l1_metadata=MetaData(),
+        tenants=PodTenants(),
         l1_db_name=f"tool_pod_l1_{label}_{uuid.uuid4().hex[:8]}",
     )
     collection = ObjectResolutionCollection(registry, DefaultCoreConfig(), client)

@@ -81,7 +81,8 @@ class _FakeClient:
             self.sent.append({"session_id": session_id, **message})
 
     async def receive_response(self) -> Any:
-        for message in ():
+        nothing: tuple[Any, ...] = ()
+        for message in nothing:
             yield message
 
 
@@ -945,7 +946,12 @@ class TestTheOrphanSweep:
         elsewhere = self._marked_child(f"{dead}:0:in-a-container")
         local = self._marked_child(f"{dead}:0:orphaned")
         killed: list[int] = []
-        monkeypatch.setattr(claude_cli_pool, "kill_process_tree", lambda pid, **_: killed.append(pid) or 1)
+
+        def _kill(pid: int, **_: object) -> int:
+            killed.append(pid)
+            return 1
+
+        monkeypatch.setattr(claude_cli_pool, "kill_process_tree", _kill)
         try:
             sweep_orphaned_claude_clis(grace_seconds=1.0, elsewhere=lambda pid: pid != local.pid)
             assert killed == [local.pid], (
@@ -1162,12 +1168,29 @@ class TestTheOrphanSweep:
             assert children, "the test's own child never started"
             kill_process_tree(parent.pid, grace_seconds=1.0)
             parent.wait(timeout=5)
-            time.sleep(0.2)
+            deadline = time.monotonic() + 5  # a child is gone once whoever inherited it has collected it
+            while any(os.path.exists(f"/proc/{pid}") for pid in children) and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert all(not os.path.exists(f"/proc/{pid}") for pid in children), "a CLI's child outlived the CLI"
         finally:
             if parent.poll() is None:
                 parent.kill()
                 parent.wait(timeout=5)
+
+    def test_a_cli_that_exits_at_its_sigterm_is_not_waited_on_for_its_grace(self) -> None:
+        """Its parent has not collected it yet, so it lingers as a zombie: exited, nothing left to stop."""
+        if not os.path.isdir("/proc"):
+            pytest.skip("telling an exited process from a running one needs /proc")
+        cli = subprocess.Popen(["sleep", "60"])
+        try:
+            started = time.monotonic()
+            assert kill_process_tree(cli.pid, grace_seconds=30.0) == 1
+            took = time.monotonic() - started
+            assert took < 10.0, f"the kill waited {took:.1f}s of its 30s grace on a CLI that had already exited"
+        finally:
+            if cli.poll() is None:
+                cli.kill()
+            cli.wait(timeout=5)
 
 
 class TestIdleCapacityIsNotHoarded:
@@ -1846,7 +1869,7 @@ class TestAStrandedSessionIsStoppedWithoutItsLoop:
         assert 5002 not in known
         if isinstance(failure, Exception):
             assert any(
-                "Could not stop a Claude CLI" in record.getMessage() and record.extra_data["pid"] == 5001
+                "Could not stop a Claude CLI" in record.getMessage() and record.__dict__["extra_data"]["pid"] == 5001
                 for record in caplog.records
             ), "a CLI that could not be stopped must be named in the log"
 
@@ -2029,12 +2052,13 @@ class TestTheLearnedPromptsAreBounded:
 
     async def test_a_call_that_falls_back_leaves_no_prompts(self) -> None:
         pool = _pool(max_sessions=1, per_key=1)
-        other_key = {"permission_mode": "other key"}
         async with pool.checkout(Options(system_prompt="held"), token=TOKEN, tool_server=None):
             with pytest.raises(ClaudeCliPoolExhausted):
-                async with pool.checkout(Options(system_prompt="other", **other_key), token=TOKEN, tool_server=None):
+                async with pool.checkout(
+                    Options(system_prompt="other", permission_mode="other key"), token=TOKEN, tool_server=None
+                ):
                     pass
-        later = await _call(pool, Options(system_prompt="third", **other_key))
+        later = await _call(pool, Options(system_prompt="third", permission_mode="other key"))
         assert later.options.agents == {agent_name("third"): "third"}, (
             "the call that ran on its own CLI left its prompt behind"
         )
@@ -2066,10 +2090,12 @@ class TestTheLearnedPromptsAreBounded:
         await _call(pool, Options(system_prompt=prompt))
         del prompt
         FakeSession.instances = []
-        gc.collect()
+        # each full collection on a thread: it walks the whole process's heap, which on the loop held it 0.27 s in a
+        # whole models run (the loop-stall guard, brooks-14th-mbp, 2026-11-25)
+        await asyncio.to_thread(gc.collect)
         assert held() is not None, "nothing held the prompt, so its release proves nothing"
         await pool.aclose()
-        gc.collect()
+        await asyncio.to_thread(gc.collect)
         assert held() is None, "a closed pool still holds a caller's prompt"
 
 

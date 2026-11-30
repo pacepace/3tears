@@ -10,7 +10,7 @@ tests here assert that through real storage.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,7 @@ from threetears.evals.schema.versioning import (
     CORE_BASELINE_VERSION,
     CORE_SCHEMA_VERSION,
     REGENERABLE_SCHEMA_VERSION,
+    REPORT_DOC_SCHEMA_VERSION,
     VersionSpace,
 )
 from threetears.evals.schema.models import (
@@ -30,11 +31,22 @@ from threetears.evals.schema.models import (
     EvalResult,
     EvalRun,
 )
+from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession
 from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from packages.evals.tests.factories import memory_storage
+from packages.evals.tests.schema_pin_support import ADDED_AT_MAJOR
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.stored_models import doc_type_of, sampled_model_names, stored_models, stored_sample
+from packages.evals.tests.clock_support import frozen_clock
+from packages.evals.tests.unchecked import unchecked
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock() -> Iterator[None]:
+    """Nothing here asserts on the time, so every stamp the code under test makes reads a frozen clock, not the wall's."""
+    with frozen_clock():
+        yield
 
 
 class _Sample(EvalBaseModel):
@@ -58,7 +70,7 @@ class _Payload(EvalBaseModel):
     blob: dict[str, Any] = {}
 
 
-def test_the_base_pins_its_configuration_values_literally():
+def test_the_base_pins_its_configuration_values_literally() -> None:
     """Eval's stance is asserted here, not inherited from the host's base.
 
     Each value carries a consequence, so a future edit has to argue with the
@@ -99,10 +111,10 @@ def test_the_base_pins_its_configuration_values_literally():
 
     assert Aliased.model_validate({"wireName": 1}).wire_name == 1
     assert Aliased.model_validate({"wire_name": 2}).wire_name == 2
-    assert Aliased(wire_name=3).wire_name == 3
+    assert unchecked(Aliased)(wire_name=3).wire_name == 3
 
 
-def test_the_document_base_derives_from_the_same_options_and_names_only_its_deltas():
+def test_the_document_base_derives_from_the_same_options_and_names_only_its_deltas() -> None:
     """The stance has one spelling, and this is what keeps it that way.
 
     ``EvalDocumentModel`` is the base of nearly every stored eval document — ``EvalRun``,
@@ -121,7 +133,7 @@ def test_the_document_base_derives_from_the_same_options_and_names_only_its_delt
     document = EvalRun.model_config
 
     assert issubclass(EvalRun, EvalDocumentModel)
-    assert {k: document[k] for k in deltas} == deltas
+    assert {k: dict(document)[k] for k in deltas} == deltas
     assert not deltas.keys() & options.keys(), "a delta is now in the base's own table, so it is no longer a delta"
     assert {k: v for k, v in options.items() if k not in deltas}.items() <= document.items(), (
         "the document base no longer carries the base's option table — if it now spells those values "
@@ -129,7 +141,7 @@ def test_the_document_base_derives_from_the_same_options_and_names_only_its_delt
     )
 
 
-def test_a_lone_surrogate_serialises_instead_of_raising():
+def test_a_lone_surrogate_serialises_instead_of_raising() -> None:
     """The serialisation fallback, and the reason it is not decoration.
 
     Externally-ingested data reaches these models — scraped strings, provider
@@ -154,7 +166,7 @@ def test_a_lone_surrogate_serialises_instead_of_raising():
     assert "\ud800" not in payload
 
 
-def test_the_dict_path_passes_a_lone_surrogate_through_unrepaired():
+def test_the_dict_path_passes_a_lone_surrogate_through_unrepaired() -> None:
     """``to_dict`` is the other entry point, and it deliberately does not sanitize.
 
     ``model_dump(mode="json")`` produces python objects and never encodes, so there
@@ -168,38 +180,38 @@ def test_the_dict_path_passes_a_lone_surrogate_through_unrepaired():
     assert model.to_dict()["blob"]["scraped"] == "before\ud800after"
 
 
-def test_an_unknown_field_is_refused():
+def test_an_unknown_field_is_refused() -> None:
     """The ``forbid`` stance still holds after the copy."""
     with pytest.raises(ValidationError, match="unexpected_keyword_argument|extra_forbidden"):
-        _Sample(name="ok", unknown_field="value")
+        unchecked(_Sample)(name="ok", unknown_field="value")
 
     with pytest.raises(ValidationError, match="extra_forbidden"):
         _Sample.from_dict({"name": "ok", "unknown_field": "value"})
 
 
-def test_assignment_is_validated():
+def test_assignment_is_validated() -> None:
     """``validate_assignment`` is the half of the stance a construction test misses."""
     model = _Sample(name="ok")
 
     with pytest.raises(ValidationError):
-        model.name = 123
+        setattr(model, "name", 123)
 
 
-def test_the_json_pair_round_trips():
+def test_the_json_pair_round_trips() -> None:
     """``to_json``/``from_json`` compose, which is what callers actually rely on."""
     model = _Sample(name="ok", note="hello")
 
     assert _Sample.from_json(model.to_json()) == model
 
 
-def test_the_dict_pair_round_trips():
+def test_the_dict_pair_round_trips() -> None:
     """``to_dict``/``from_dict`` compose the same way."""
     model = _Sample(name="ok", note="hello")
 
     assert _Sample.from_dict(model.to_dict()) == model
 
 
-def test_the_engine_models_are_on_the_engine_base():
+def test_the_engine_models_are_on_the_engine_base() -> None:
     """The requirement's property, asserted on real models rather than on the base.
 
     Every test above would pass with nothing repointed. This one is what says the
@@ -273,14 +285,14 @@ def _tamper(store: InMemoryDocumentStore, result: EvalResult, **fields: object) 
     store.upsert({**document, **fields})
 
 
-def test_a_stored_result_reads_back_whole():
+def test_a_stored_result_reads_back_whole() -> None:
     """The control: an untampered document loads, so the refusals below are about the tampering."""
     result, storage, _ = _stored_result()
 
     assert storage.load_eval_result(result.id, result.scope_id) == result
 
 
-def test_a_stored_field_the_model_does_not_declare_is_refused():
+def test_a_stored_field_the_model_does_not_declare_is_refused() -> None:
     """No tolerant read: a document carrying a key this build does not declare does not load."""
     result, storage, store = _stored_result()
     _tamper(store, result, retired_lifecycle=[])
@@ -289,7 +301,7 @@ def test_a_stored_field_the_model_does_not_declare_is_refused():
         storage.load_eval_result(result.id, result.scope_id)
 
 
-def test_a_stored_nested_field_the_model_does_not_declare_is_refused():
+def test_a_stored_nested_field_the_model_does_not_declare_is_refused() -> None:
     """The refusal reaches every level, not only the top-level document."""
     result, storage, store = _stored_result()
     _tamper(store, result, usage=[{"role": "candidate", "model": "m", "credits": 3}])
@@ -302,7 +314,7 @@ def test_a_stored_nested_field_the_model_does_not_declare_is_refused():
     ("version", "why"),
     [(CORE_BASELINE_VERSION - 1, "before the first public release"), (CORE_SCHEMA_VERSION + 1, "by a newer build")],
 )
-def test_a_core_document_at_a_version_this_build_does_not_read_is_refused(version: int, why: str):
+def test_a_core_document_at_a_version_this_build_does_not_read_is_refused(version: int, why: str) -> None:
     """A shape-compatible core document from before the baseline or from a newer build does not load, saying which."""
     result, storage, store = _stored_result()
     _tamper(store, result, schema_version=version)
@@ -335,11 +347,13 @@ def test_every_stored_model_refuses_a_field_it_does_not_declare(model: type[Eval
         model.from_dict({**document, "written_by_a_newer_build": True})
 
 
+#: The regenerable models with a version space of their own: the cassette's, and a report document's and its sessions'.
+_OWN_SPACES: frozenset[type[EvalBaseModel]] = frozenset({EvalCassette, EvalReportDoc, EvalReportSession})
+
+
 def _regenerable_models() -> list[type[EvalBaseModel]]:
-    """The regenerable models governed by ``REGENERABLE_SCHEMA_VERSION``: every one but the cassette, which has its own."""
-    return [
-        model for model in stored_models() if not issubclass(model, CoreDocumentModel) and model is not EvalCassette
-    ]
+    """The regenerable models governed by ``REGENERABLE_SCHEMA_VERSION``: every one but those with a space of their own."""
+    return [model for model in stored_models() if not issubclass(model, CoreDocumentModel) and model not in _OWN_SPACES]
 
 
 def _core_models() -> list[type[EvalBaseModel]]:
@@ -375,6 +389,28 @@ def test_a_cassette_refuses_a_document_from_another_cassette_version_naming_the_
     assert f"reads cassette format v{CASSETTE_SCHEMA_VERSION} only" in str(refused.value)
     assert "re-capture the template" in str(refused.value)
     assert "a new corpus" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "version",
+    sorted({REPORT_DOC_SCHEMA_VERSION - 1, REPORT_DOC_SCHEMA_VERSION + 1, REGENERABLE_SCHEMA_VERSION}),
+    ids=str,
+)
+@pytest.mark.parametrize("model", [EvalReportDoc, EvalReportSession], ids=lambda model: model.__name__)
+def test_a_report_document_or_session_refuses_another_report_version_naming_the_rewrite(
+    model: type[EvalBaseModel], version: int
+) -> None:
+    """A report document or session at any report version but this build's does not load, and says to write it again.
+
+    The shared regenerable version is among those refused: a report is never read against the analyses' number.
+    """
+    document = stored_sample(model)
+
+    with pytest.raises(ValidationError) as refused:
+        model.from_dict({**document, "schema_version": version})
+    assert f"written under report document schema v{version} " in str(refused.value)
+    assert f"reads report document schema v{REPORT_DOC_SCHEMA_VERSION} only" in str(refused.value)
+    assert "writes each report again from a fresh snapshot" in str(refused.value)
 
 
 def test_a_cassette_at_this_build_s_cassette_version_loads() -> None:
@@ -426,11 +462,19 @@ def test_every_core_model_refuses_a_document_at_a_version_it_does_not_read(
         model.from_dict({**document, "schema_version": version})
 
 
-@pytest.mark.parametrize(("model", "version"), _versioned(lambda space: range(space.baseline, space.version + 1)))
+@pytest.mark.parametrize(
+    ("model", "version"),
+    [
+        param
+        for param in _versioned(lambda space: range(space.baseline, space.version + 1))
+        if param.values[1] >= ADDED_AT_MAJOR.get(doc_type_of(param.values[0]), 0)
+    ],
+)
 def test_every_core_model_reads_a_document_at_every_version_from_the_baseline(
     model: type[EvalBaseModel], version: int
 ) -> None:
-    """A kept document at any version from its space's baseline to this build's reads, at this build's version."""
+    """A kept document at any version from its space's baseline (or the major its type was added in) to this build's
+    reads, at this build's version."""
     document = _document_at(model, version)
 
     read = model.from_dict({**document, "schema_version": version})

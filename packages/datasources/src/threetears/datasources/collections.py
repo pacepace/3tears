@@ -57,12 +57,15 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     UUID_TYPE,
     Column,
+    Index,
     SchemaBackedCollection,
     TableSchema,
+    UniqueConstraint,
 )
+from threetears.core.ddl.row_epoch import ROW_STAMPED
+from threetears.core.keyed import Fragment, Sort, delete_keyed, keyset_rows, read_row
 from threetears.core.security.secret_refs import validate_ref
-from threetears.observe import get_logger
-
+from threetears.datasources.customer_scope import BY_CUSTOMER, COLUMN_CATALOGUE, TABLE_CATALOGUE
 from threetears.datasources.entities import (
     CapabilitySourceEntity,
     CapabilitySourceKind,
@@ -73,6 +76,8 @@ from threetears.datasources.entities import (
     DataSourceTableEntity,
     TableTemplateEntity,
 )
+from threetears.observe import get_logger
+from threetears.core.eviction import Declared, Policy
 
 log = get_logger(__name__)
 
@@ -119,7 +124,48 @@ _DATASOURCE_TABLES_SCHEMA = TableSchema(
         Column("column_hash", STRING_TYPE, nullable=True),
         Column("coverage_dimension", STRING_TYPE, nullable=True),
     ],
+    indexes=(
+        # the hub's unique index on the natural key (hub v001), among live rows only (LIVE_UNIQUE_INDEXES, Pace
+        # 2026-11-25): a table by its datasource, schema and name; a gone table keeps its name until cleanup without
+        # refusing a re-create, which is a new row with a new id
+        Index(
+            "datasource_tables_datasource_id_schema_name_table_name_key",
+            "datasource_id",
+            "schema_name",
+            "table_name",
+            unique=True,
+            where="NOT gone",
+            # the introspector's "insert vs update" read of one table by its natural key
+            purpose="packages/datasources/src/threetears/datasources/collections.py::"
+            "DataSourceTableCollection.get_by_natural_key",
+            plan_test="packages/datasources/tests/integration/test_index_plans.py::"
+            "test_a_table_is_read_by_its_natural_key_through_its_live_unique_index",
+        ),
+        # hub v146: the tables bound to a template. Declared here too because 3tears reads by it: a template's delete
+        # reads the tables its ON DELETE SET NULL unbinds (DeleteCascade on TableTemplateCollection), through
+        # read_delete_cascade's keyset read by template_id. The hub's own read keeps its place in the purpose (the
+        # hub's gate holds it to that read); the hub's migration stays the one that builds the index
+        Index(
+            "datasource_tables_by_template",
+            "template_id",
+            where="template_id IS NOT NULL",
+            purpose=(
+                "packages/core/src/threetears/core/collections/delete_cascade.py::_children",
+                "src/aibots/hub/datasources/schema_digest.py::tables_bound_to_template",
+            ),
+            plan_test=(
+                "packages/datasources/tests/integration/test_index_plans.py::"
+                "test_a_template_delete_reads_the_tables_it_unbinds_through_datasource_tables_by_template"
+            ),
+        ),
+    ),
     write_generation=WRITE_GENERATION,
+    # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+    # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore hears
+    # it. Stamped, not versioned: a table's description and introspection are rewritten in place, a key at a time. The hub's migration stamps it (its DDL is the hub's:
+    # threetears.datasources.stamp_tables.STAMPED_TABLES)
+    row_epoch=ROW_STAMPED,
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
 #: ``datasource_columns`` as hub v001 and v006 leave it
@@ -145,6 +191,17 @@ _DATASOURCE_COLUMNS_SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    # the hub's unique index on the natural key (hub v001): a column by its datasource, schema, table and name
+    unique_constraints=(
+        UniqueConstraint(
+            "datasource_columns_datasource_id_schema_name_table_name_col_key",
+            "datasource_id",
+            "schema_name",
+            "table_name",
+            "column_name",
+        ),
+    ),
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
 #: ``datasource_schema_digests`` as hub v029 leaves it: keyed by ``datasource_id``, no ``id`` column
@@ -159,6 +216,7 @@ _DATASOURCE_SCHEMA_DIGESTS_SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
 #: ``datasource_relations`` as hub v001, v055 and v056 leave it
@@ -178,6 +236,7 @@ _DATASOURCE_RELATIONS_SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
 #: ``table_templates`` as hub v006 and v007 leave it
@@ -195,6 +254,14 @@ _TABLE_TEMPLATES_SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    # a template a follower missed the change of is caught up from its epoch, as every datasource table is
+    write_generation=WRITE_GENERATION,
+    # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+    # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore hears
+    # it. Stamped, not versioned: a template is edited in place, a key at a time. The hub's migration stamps it (its DDL is the hub's:
+    # threetears.datasources.stamp_tables.STAMPED_TABLES)
+    row_epoch=ROW_STAMPED,
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
 
@@ -231,6 +298,8 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
     admin endpoints via the L3 pool with cache-bypass rationales).
     """
 
+    tenancy = BY_CUSTOMER
+
     #: switched on (epoch-task-06): its writes advance the table's write generation, so a cache
     #: derived from it (a visibility scan) is evicted when a broadcast is missed, not timed out
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
@@ -239,6 +308,11 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
     schema = TableSchema(
         name="datasources",
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore hears
+        # it. Stamped, not versioned: a source is edited in place (its status, its flags), a key at a time. The hub's migration stamps it (its DDL is the hub's:
+        # threetears.datasources.stamp_tables.STAMPED_TABLES)
+        row_epoch=ROW_STAMPED,
         primary_key="id",
         columns=[
             Column("id", UUID_TYPE),
@@ -330,7 +404,39 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
         ],
+        indexes=(
+            # the hub's unique index on the name (hub v001), among live rows only (LIVE_UNIQUE_INDEXES, Pace
+            # 2026-11-25): a datasource by its name; a gone datasource keeps its name until cleanup without refusing a
+            # re-create, which is a new row with a new id
+            Index(
+                "idx_datasources_name",
+                "name",
+                unique=True,
+                where="NOT gone",
+                # schema priming's name -> id resolution, one row a name
+                purpose="packages/datasources/src/threetears/datasources/schema_priming.py::"
+                "SchemaPrimingIntegration.datasource_ids",
+                plan_test="packages/datasources/tests/integration/test_index_plans.py::"
+                "test_schema_priming_reads_its_names_through_the_unique_name_index",
+            ),
+            # hub v001: the rows of one status (``USING lsm (status HASH)`` on YugabyteDB). Declared here because 3tears
+            # reads by it: the scheduler sweep's active ids (iter_active_ids), run on its own by the hub's introspect
+            # scheduler. The hub's migration stays the one that builds the index
+            Index(
+                "idx_datasources_status",
+                "status",
+                purpose=(
+                    "packages/datasources/src/threetears/datasources/collections.py::"
+                    "CapabilitySourceCollection.iter_active_ids"
+                ),
+                plan_test=(
+                    "packages/datasources/tests/integration/test_index_plans.py::"
+                    "test_the_sweep_reads_the_active_datasources_through_idx_datasources_status"
+                ),
+            ),
+        ),
         cas_column="date_updated",
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -444,13 +550,16 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
         # Collection surface exists for cross-partition list-all by
         # design.
         # partition-bypass: cross-customer sweep is documented above.
-        rows = await self.l3_pool.fetch(
-            """
-            SELECT id FROM datasources
-            WHERE status = $1
-            ORDER BY date_created, id
-            """,
-            DataSourceStatus.ACTIVE.value,
+        # keyed by status through the hub's idx_datasources_status (declared on the schema with this read as its
+        # purpose), a page of 500 a statement in (date_created, id) order: the sweep runs on its own (the hub's
+        # introspect scheduler, coverage reconcile, schema digests), so it reads the active rows by their index, never
+        # the table. A registry holds tens of datasources, one statement in practice; the pages bound a large one.
+        rows = await keyset_rows(
+            self.l3_pool,
+            "datasources",
+            columns=["id", "date_created"],
+            by={"status": DataSourceStatus.ACTIVE.value},
+            order=[Sort("date_created", cast="timestamptz"), Sort("id", cast="uuid")],
         )
         result = [row["id"] for row in rows]
         return result
@@ -475,10 +584,7 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
         read_ticket = self.scan_ticket()  # before the first await
         result: CapabilitySourceEntity | None = None
         if self.l3_pool is not None:
-            row = await self.l3_pool.fetchrow(
-                "SELECT * FROM datasources WHERE id = $1",
-                datasource_id,
-            )
+            row = await read_row(self.l3_pool, "datasources", by={"id": datasource_id}, records=True)
             if row is not None:
                 data = self._coerce_row(dict(row))
                 self.write_to_cache_sync(data, read_since=read_ticket)
@@ -511,9 +617,8 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
             # Collection get would decode the full row + write the L1
             # cache, but this is a hot per-turn lookup that only needs
             # the single origin column.
-            row = await self.l3_pool.fetchrow(
-                "SELECT origin_datasource_id FROM datasources WHERE id = $1",
-                datasource_id,
+            row = await read_row(
+                self.l3_pool, "datasources", by={"id": datasource_id}, columns=("origin_datasource_id",), records=True
             )
             if row is not None:
                 origin = row["origin_datasource_id"]
@@ -526,6 +631,8 @@ class DataSourceTableCollection(DeclaredTableCollection[DataSourceTableEntity]):
     provides CRUD operations with L1 -> L2 -> L3 caching.
     data source tables are hard-deleted (no soft-delete pattern).
     """
+
+    tenancy = TABLE_CATALOGUE
 
     schema: ClassVar[TableSchema] = _DATASOURCE_TABLES_SCHEMA
 
@@ -584,10 +691,7 @@ class DataSourceTableCollection(DeclaredTableCollection[DataSourceTableEntity]):
         :return: table data dictionary or None if not found
         :rtype: dict[str, Any] | None
         """
-        row = await target.fetchrow(
-            "SELECT * FROM datasource_tables WHERE id = $1",
-            entity_id,
-        )
+        row = await read_row(target, "datasource_tables", by={"id": entity_id}, records=True)
         result: dict[str, Any] | None = None
         if row is not None:
             data = dict(row)
@@ -625,19 +729,16 @@ class DataSourceTableCollection(DeclaredTableCollection[DataSourceTableEntity]):
         return await self.write_row(data, conn=conn)
 
     async def delete_from_store(self, entity_id: Any) -> None:
-        """hard-delete data source table from L3.
+        """delete a data source table from L3: its row
+        marked gone in place, never deleted (``ROW_STAMPED``): the gone flag set and the epoch risen past a fresh stamp
+        (``mark_gone_in_store``), so a restore of a lost change log hears the delete.
 
         :param entity_id: data source table UUID
         :ptype entity_id: Any
         :return: nothing
         :rtype: None
         """
-        if self.l3_pool is None:
-            return
-        await self.l3_pool.execute(
-            "DELETE FROM datasource_tables WHERE id = $1",
-            entity_id,
-        )
+        await self.mark_gone_in_store(entity_id)
 
     async def get_by_natural_key(
         self,
@@ -665,16 +766,14 @@ class DataSourceTableCollection(DeclaredTableCollection[DataSourceTableEntity]):
         """
         result: DataSourceTableEntity | None = None
         if self.l3_pool is not None:
-            row = await self.l3_pool.fetchrow(
-                """
-                SELECT * FROM datasource_tables
-                WHERE datasource_id = $1
-                AND schema_name = $2
-                AND table_name = $3
-                """,
-                datasource_id,
-                schema_name,
-                table_name,
+            row = await read_row(
+                self.l3_pool,
+                "datasource_tables",
+                by={"datasource_id": datasource_id, "schema_name": schema_name, "table_name": table_name},
+                # its live rows, as the natural key's unique index holds them (WHERE NOT gone): stated, so the read
+                # is the index's
+                where=[Fragment('NOT "gone"')],
+                records=True,
             )
             if row is not None:
                 data = dict(row)
@@ -689,6 +788,8 @@ class DataSourceColumnCollection(DeclaredTableCollection[DataSourceColumnEntity]
     data source columns are hard-deleted (no soft-delete pattern).
     tags is stored as JSONB array in L3.
     """
+
+    tenancy = COLUMN_CATALOGUE
 
     schema: ClassVar[TableSchema] = _DATASOURCE_COLUMNS_SCHEMA
 
@@ -738,10 +839,7 @@ class DataSourceColumnCollection(DeclaredTableCollection[DataSourceColumnEntity]
         :return: column data dictionary or None if not found
         :rtype: dict[str, Any] | None
         """
-        row = await target.fetchrow(
-            "SELECT * FROM datasource_columns WHERE id = $1",
-            entity_id,
-        )
+        row = await read_row(target, "datasource_columns", by={"id": entity_id}, records=True)
         result: dict[str, Any] | None = None
         if row is not None:
             # ``tags`` comes back as a python list via the jsonb codec / proxy
@@ -791,10 +889,7 @@ class DataSourceColumnCollection(DeclaredTableCollection[DataSourceColumnEntity]
         """
         if self.l3_pool is None:
             return
-        await self.l3_pool.execute(
-            "DELETE FROM datasource_columns WHERE id = $1",
-            entity_id,
-        )
+        await delete_keyed(self.l3_pool, "datasource_columns", by={"id": entity_id})
 
     async def get_by_natural_key(
         self,
@@ -823,18 +918,16 @@ class DataSourceColumnCollection(DeclaredTableCollection[DataSourceColumnEntity]
         """
         result: DataSourceColumnEntity | None = None
         if self.l3_pool is not None:
-            row = await self.l3_pool.fetchrow(
-                """
-                SELECT * FROM datasource_columns
-                WHERE datasource_id = $1
-                AND schema_name = $2
-                AND table_name = $3
-                AND column_name = $4
-                """,
-                datasource_id,
-                schema_name,
-                table_name,
-                column_name,
+            row = await read_row(
+                self.l3_pool,
+                "datasource_columns",
+                by={
+                    "datasource_id": datasource_id,
+                    "schema_name": schema_name,
+                    "table_name": table_name,
+                    "column_name": column_name,
+                },
+                records=True,
             )
             if row is not None:
                 # ``tags`` is a python list via the jsonb codec / proxy decode.
@@ -858,6 +951,8 @@ class DataSourceSchemaDigestCollection(
     the ``tables`` projection is stored as JSONB. digest rows are
     hard-deleted (no soft-delete) — a datasource removal drops its digest.
     """
+
+    tenancy = BY_CUSTOMER
 
     # the L1/L2 key is the schema's primary key, ``datasource_id``: this table has NO ``id``
     # column, and keying by the ``"id"`` default would break every by-pk read and invalidation.
@@ -906,10 +1001,7 @@ class DataSourceSchemaDigestCollection(
         :return: digest data dictionary or None if not found
         :rtype: dict[str, Any] | None
         """
-        row = await target.fetchrow(
-            "SELECT * FROM datasource_schema_digests WHERE datasource_id = $1",
-            entity_id,
-        )
+        row = await read_row(target, "datasource_schema_digests", by={"datasource_id": entity_id}, records=True)
         result: dict[str, Any] | None = None
         if row is not None:
             # ``tables`` comes back already decoded to a python list: the hub
@@ -955,10 +1047,7 @@ class DataSourceSchemaDigestCollection(
         """
         if self.l3_pool is None:
             return
-        await self.l3_pool.execute(
-            "DELETE FROM datasource_schema_digests WHERE datasource_id = $1",
-            entity_id,
-        )
+        await delete_keyed(self.l3_pool, "datasource_schema_digests", by={"datasource_id": entity_id})
 
 
 class DataSourceRelationCollection(DeclaredTableCollection[DataSourceRelationEntity]):
@@ -968,6 +1057,8 @@ class DataSourceRelationCollection(DeclaredTableCollection[DataSourceRelationEnt
     data source relations are hard-deleted (no soft-delete pattern).
     datasource_ids and join_paths are stored as JSONB arrays in L3.
     """
+
+    tenancy = BY_CUSTOMER
 
     schema: ClassVar[TableSchema] = _DATASOURCE_RELATIONS_SCHEMA
 
@@ -1014,10 +1105,7 @@ class DataSourceRelationCollection(DeclaredTableCollection[DataSourceRelationEnt
         :return: relation data dictionary or None if not found
         :rtype: dict[str, Any] | None
         """
-        row = await target.fetchrow(
-            "SELECT * FROM datasource_relations WHERE id = $1",
-            entity_id,
-        )
+        row = await read_row(target, "datasource_relations", by={"id": entity_id}, records=True)
         result: dict[str, Any] | None = None
         if row is not None:
             # ``datasource_ids`` / ``join_paths`` come back as python lists via
@@ -1067,10 +1155,7 @@ class DataSourceRelationCollection(DeclaredTableCollection[DataSourceRelationEnt
         """
         if self.l3_pool is None:
             return
-        await self.l3_pool.execute(
-            "DELETE FROM datasource_relations WHERE id = $1",
-            entity_id,
-        )
+        await delete_keyed(self.l3_pool, "datasource_relations", by={"id": entity_id})
 
 
 class TableTemplateCollection(DeclaredTableCollection[TableTemplateEntity]):
@@ -1095,6 +1180,8 @@ class TableTemplateCollection(DeclaredTableCollection[TableTemplateEntity]):
     from ``table_template_columns.template_id`` is ``ON DELETE
     CASCADE`` so the per-template column list goes with it.
     """
+
+    tenancy = BY_CUSTOMER
 
     schema: ClassVar[TableSchema] = _TABLE_TEMPLATES_SCHEMA
 
@@ -1147,10 +1234,7 @@ class TableTemplateCollection(DeclaredTableCollection[TableTemplateEntity]):
         :return: template data dictionary or None if not found
         :rtype: dict[str, Any] | None
         """
-        row = await target.fetchrow(
-            "SELECT * FROM table_templates WHERE id = $1",
-            entity_id,
-        )
+        row = await read_row(target, "table_templates", by={"id": entity_id}, records=True)
         result: dict[str, Any] | None = None
         if row is not None:
             result = dict(row)
@@ -1191,16 +1275,29 @@ class TableTemplateCollection(DeclaredTableCollection[TableTemplateEntity]):
         return await self.write_row(data, conn=conn)
 
     async def delete_from_store(self, entity_id: Any) -> None:
-        """hard-delete template row from L3.
+        """delete a template row from L3: its row
+        marked gone in place, never deleted (``ROW_STAMPED``): the gone flag set and the epoch risen past a fresh stamp
+        (``mark_gone_in_store``), so a restore of a lost change log hears the delete.
 
         :param entity_id: template UUID
         :ptype entity_id: Any
         :return: nothing
         :rtype: None
         """
-        if self.l3_pool is None:
-            return
-        await self.l3_pool.execute(
-            "DELETE FROM table_templates WHERE id = $1",
-            entity_id,
-        )
+        await self.mark_gone_in_store(entity_id)
+
+
+#: ``datasource_customers`` as the hub declares it (hub v001): which customers a ``restricted`` shared datasource
+#: is granted to. The hub owns and writes it; this package reads a grant by its whole key
+#: (:mod:`threetears.datasources.schema_priming`), and declares it so that read is judged against its key.
+DATASOURCE_CUSTOMERS_SCHEMA = TableSchema(
+    name="datasource_customers",
+    primary_key=("datasource_id", "customer_id"),
+    columns=[
+        Column("datasource_id", UUID_TYPE),
+        Column("customer_id", UUID_TYPE),
+        Column("granted_by_user_id", UUID_TYPE),
+        Column("date_granted", DATETIMETZ_TYPE),
+    ],
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
+)

@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
 
 from threetears.evals.analysis.cells import cell_ref
@@ -23,7 +25,7 @@ from threetears.evals.schema import EvalResult
 from threetears.evals.kernel import MetricDescriptor, classifier_label_measure, classifier_label_of, confusion_cell
 from threetears.evals.kernel.analysis_measures import MeasureCollection, MeasureSummary
 from threetears.evals.kernel.host import SHARED_CORE, HostProfile, MeasureRegistry
-from threetears.evals.kernel.metrics import confusion_of, describe_measure
+from threetears.evals.kernel.metrics import confusion_of, describe_measure, measure_value_misfit
 from threetears.evals.kernel.surface import CellFacts, DecisionSurface, MeasureFacts
 from packages.evals.tests.bundle_support import one_batch_bundle
 from packages.evals.tests.factories import make_eval_result
@@ -57,10 +59,15 @@ _PROFILE = HostProfile(
 )
 
 
-def _result(case: str, faulted: bool = False, **measures: bool | float | str) -> EvalResult:
+def _result(case: str, *, faulted: bool = False, **measures: bool | float | str) -> EvalResult:
+    return _measured(case, measures, faulted=faulted)
+
+
+def _measured(case: str, measures: Mapping[str, bool | float | str], *, faulted: bool = False) -> EvalResult:
+    """A result of ``case`` holding ``measures`` as its host measures, faulted on the rig or not."""
     return make_eval_result(
         test_case_id=case,
-        host_measures=measures,
+        host_measures=dict(measures),
         infra_error="apparatus: the rig broke" if faulted else None,
         rubric_scores=[],
         goal_state_outcomes=[],
@@ -107,7 +114,73 @@ def test_a_number_under_a_boolean_name_is_dropped_and_reported() -> None:
     collection = _collection([_result("c1", on_target=1.0)])
 
     assert "on_target" not in {summary.name for summary in collection.measures}
-    assert "on_target" in collection.unreported_observations
+    assert collection.unreported_observations == [
+        "on_target (declared boolean, recorded as a number; dropped, not pooled)"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("measured", "entry"),
+    [
+        ({"grade": "high"}, "grade (declared numeric, recorded as text; dropped, not pooled)"),
+        ({"grade": True}, "grade (declared numeric, recorded as true or false; dropped, not pooled)"),
+        ({"ruling_text": 2.0}, "ruling_text (declared text, recorded as a number; dropped, not pooled)"),
+        ({"ruling_text": False}, "ruling_text (declared text, recorded as true or false; dropped, not pooled)"),
+        ({"on_target": "yes"}, "on_target (declared boolean, recorded as text; dropped, not pooled)"),
+        ({"match": 0.0}, "match (declared boolean, recorded as a number; dropped, not pooled)"),
+        ({"confusion_cell": 1.0}, "confusion_cell (declared categorical, recorded as a number; dropped, not pooled)"),
+    ],
+)
+def test_a_stored_value_its_declared_type_does_not_fit_is_named_with_its_reason_and_given_no_statistics(
+    measured: dict[str, bool | float | str], entry: str
+) -> None:
+    """A result stored before the runner refused the misfit: dropped from the statistics, named with why."""
+    (name,) = measured
+    collection = _collection([_measured("c1", measured), _measured("c2", measured)])
+
+    assert name not in {summary.name for summary in collection.measures}
+    assert collection.unreported_observations == [entry]
+
+
+@pytest.mark.parametrize(
+    ("value", "misfit"),
+    [
+        ("two", "declared no data type, read as numeric, recorded as text"),
+        (True, "declared no data type, read as numeric, recorded as true or false"),
+        (2.0, None),
+    ],
+)
+def test_an_untyped_measure_reaches_no_bundle_surface_and_its_type_rule_takes_only_a_number(
+    value: str | bool | float, misfit: str | None
+) -> None:
+    """The bundle leaves an untyped measure quiet whatever its value, so the type rule held where a result is written
+    is what keeps text or a bool out of the run summary's numbers, and it reads the measure as numeric."""
+    profile = HostProfile(
+        host_id="untyped",
+        host_sweepables=SHARED_CORE,
+        measures=MeasureRegistry((_measure("queue_jumps", None),)),  # type: ignore[arg-type]
+    )
+    results = [_result("c1", queue_jumps=value), _result("c2", queue_jumps=value)]
+
+    bundle = one_batch_bundle(results, profile=profile)
+
+    ((cell,), (run,)) = (bundle.cell_measures, bundle.run_summaries)
+    for collection in (cell.measures, run.measures):
+        assert "queue_jumps" not in {summary.name for summary in collection.measures}
+        assert not any(entry.startswith("queue_jumps") for entry in collection.unreported_observations)
+    assert measure_value_misfit(describe_measure("queue_jumps", profile.measures), value) == misfit
+
+
+def test_misfit_values_beside_fitting_ones_are_named_and_only_the_fitting_ones_pool() -> None:
+    results = [_result("c1", on_target=True), _result("c2", on_target=False), _result("c3", on_target=1.0)]
+
+    collection = _collection(results)
+    (summary,) = [summary for summary in collection.measures if summary.name == "on_target"]
+
+    assert (summary.n, summary.rate) == (2, 0.5)
+    assert collection.unreported_observations == [
+        "on_target (declared boolean, recorded as a number; dropped, not pooled)"
+    ]
 
 
 def test_a_boolean_reads_its_rate_as_the_point_estimate() -> None:
@@ -155,7 +228,8 @@ def test_a_label_keeps_the_whitespace_at_its_ends_through_a_stored_result() -> N
     """Every eval model strips its strings, so a bare ``"move "`` would come back as ``"move"`` and count as a hit."""
     for expected, predicted in [("move", "move "), (" move", "\tmove\n"), ("move", "\u3000move")]:
         stored = _result("c1", confusion_cell=confusion_cell(expected, predicted))
-        assert confusion_of(stored.host_measures["confusion_cell"]) == (expected, predicted)
+        cell = stored.host_measures["confusion_cell"]
+        assert isinstance(cell, str) and confusion_of(cell) == (expected, predicted)
     # The escapes are percent-encodings, so a label carrying what looks like one is still read back as written.
     assert confusion_of(confusion_cell("50% off", "%20")) == ("50% off", "%20")
     assert confusion_cell("go left", "attack") == "go left → attack", "a label with no edge whitespace is unchanged"
@@ -192,13 +266,13 @@ def test_per_label_precision_recall_and_f1_come_from_the_confusion_counts() -> N
     precision_attack = summaries[classifier_label_measure("precision", "attack")]
     assert (precision_attack.rate, precision_attack.n) == (1.0, 2)
     recall_attack = summaries[classifier_label_measure("recall", "attack")]
-    assert (recall_attack.rate, recall_attack.n) == (pytest.approx(2 / 3), 3)
+    assert recall_attack.n == 3 and recall_attack.rate == pytest.approx(2 / 3)
     precision_move = summaries[classifier_label_measure("precision", "move")]
     assert (precision_move.rate, precision_move.n) == (0.5, 2)
     f1_attack = summaries[classifier_label_measure("f1", "attack")]
-    assert (f1_attack.mean, f1_attack.n) == (pytest.approx(0.8), 3), "n is the label's support: predicted or expected"
+    assert f1_attack.n == 3 and f1_attack.mean == pytest.approx(0.8), "n is the label's support: predicted or expected"
     f1_move = summaries[classifier_label_measure("f1", "move")]
-    assert (f1_move.mean, f1_move.n) == (pytest.approx(2 / 3), 2)
+    assert f1_move.n == 2 and f1_move.mean == pytest.approx(2 / 3)
 
 
 def test_a_label_predicted_but_never_expected_has_no_recall_and_no_f1() -> None:
@@ -254,25 +328,28 @@ def test_no_match_no_accuracy_and_a_non_bool_match_is_reported_under_its_own_nam
 
     collection = _collection([_result("c1", match=1.0)])
 
-    assert "match" in collection.unreported_observations
+    assert "match (declared boolean, recorded as a number; dropped, not pooled)" in collection.unreported_observations
     assert not {"match", "accuracy"} & {summary.name for summary in collection.measures}
 
 
 def test_a_confusion_cell_that_does_not_split_is_dropped_and_reported() -> None:
     collection = _collection([_result("c1", confusion_cell="attack->move")])
-    assert "confusion_cell" in collection.unreported_observations
+    assert collection.unreported_observations == [
+        "confusion_cell (declared categorical, recorded as text that is not one expected → predicted pair; "
+        "dropped, not pooled)"
+    ]
     assert not any(summary.name.startswith("classifier:") for summary in collection.measures)
 
 
 def test_an_engine_owned_key_a_host_kind_stored_is_dropped_and_named_never_pooled() -> None:
     """A stored result from before the runner refused it: the core name keeps the engine's own reading alone."""
     smuggled = {"cost_usd": 99.0, "goal_state:state.done": 1.0, "classifier:recall:a": 1.0}
-    results = [_result("c1", match=True, **smuggled), _result("c2", match=False, **smuggled)]
+    results = [_measured("c1", {"match": True, **smuggled}), _measured("c2", {"match": False, **smuggled})]
 
     collection = _collection(results)
     summaries = {summary.name: summary for summary in collection.measures}
 
-    assert "cost_usd" not in summaries or 99.0 not in {summaries["cost_usd"].maximum, summaries["cost_usd"].mean}
+    assert "cost_usd" not in summaries or 99.0 not in {summaries["cost_usd"].max, summaries["cost_usd"].mean}
     assert not {"goal_state:state.done", "classifier:recall:a"} & set(summaries)
     assert summaries["match"].rate == 0.5, "the classifier track's own key still pools"
     dropped = [entry for entry in collection.unreported_observations if "host_measures" in entry]
@@ -295,7 +372,7 @@ def test_a_core_named_covariate_no_writer_lands_is_dropped_and_named_never_poole
     collection = _collection(results)
     summaries = {summary.name: summary for summary in collection.measures}
 
-    assert "cost_usd" not in summaries or 99.0 not in {summaries["cost_usd"].maximum, summaries["cost_usd"].mean}
+    assert "cost_usd" not in summaries or 99.0 not in {summaries["cost_usd"].max, summaries["cost_usd"].mean}
     assert "execution_mode" in summaries, "a covariate the writer lands is read as before"
     (dropped,) = [entry for entry in collection.unreported_observations if "covariate" in entry]
     assert dropped.startswith("cost_usd ")

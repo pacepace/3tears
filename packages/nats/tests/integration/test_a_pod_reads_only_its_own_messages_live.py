@@ -17,7 +17,8 @@ cover is never answered, so every refusal below is a real broker's refusal:
   in place the way the hub declares it; the agent pod then reads and watches its OWN key, and is
   refused another agent's key and any write, its own key included.
 
-Gated on docker: a checkout without docker skips cleanly.
+Its server comes from ``threetears.core.testing.services``: a child process on the testament pool, a
+testcontainer elsewhere. A checkout with neither skips; the pool's integration suite fails instead.
 """
 
 from __future__ import annotations
@@ -32,7 +33,6 @@ from uuid import UUID
 import pytest
 from nats.js.api import AckPolicy, StorageType
 
-from threetears.core.testing.containers import check_docker_available
 from threetears.nats import NatsClient
 from threetears.nats.kv import NatsKvBucket
 from threetears.nats.result_delivery import result_stream_name
@@ -140,15 +140,14 @@ async def _connect(uri: str, *, user: str, password: str, inbox_prefix: str | No
     :return: the connected client
     :rtype: NatsClient
     """
-    extra = {"inbox_prefix": inbox_prefix} if inbox_prefix is not None else {}
     return await NatsClient.connect(
         nats_url=uri,
         nats_subject_namespace=_NS,
         client_name=f"{user}-own-messages",
         user=user,
         password=password,
+        inbox_prefix=inbox_prefix,
         startup_timeout=timedelta(seconds=10),
-        **extra,
     )
 
 
@@ -174,9 +173,6 @@ def _create_body(stream: str, name: str | None, filter_subject: str, **extra: ob
 
 async def test_a_pod_collects_its_own_deliveries_and_no_other_agents() -> None:
     """the agent pod collects its reply; every route to another principal's messages is refused."""
-    if not check_docker_available():
-        pytest.skip("Docker not available")
-
     previous_ns = get_default_namespace()
     set_default_namespace(_NS)
     try:
@@ -319,16 +315,13 @@ async def test_a_pod_collects_its_own_deliveries_and_no_other_agents() -> None:
             for stream in (channels, audit):
                 assert not await admin_js.consumers_info(stream), stream
         finally:
-            for client in (agent, tool, hub):
-                if client is not None:
-                    await client.shutdown(drain_timeout=timedelta(seconds=2))
+            for opened in (agent, tool, hub):
+                if opened is not None:
+                    await opened.shutdown(drain_timeout=timedelta(seconds=2))
 
 
 async def test_an_agent_pod_reads_and_watches_its_own_config_and_writes_none() -> None:
     """the hub reconciles the cache to direct reads; the pod reads its own key and nothing more."""
-    if not check_docker_available():
-        pytest.skip("Docker not available")
-
     previous_ns = get_default_namespace()
     set_default_namespace(_NS)
     try:
@@ -419,6 +412,6 @@ async def test_an_agent_pod_reads_and_watches_its_own_config_and_writes_none() -
             assert (await legacy.get(own_key)).value == b'{"system_prompt": "own"}'
             assert (await legacy.get(other_key)).value == b'{"system_prompt": "another agent"}'
         finally:
-            for client in (agent, hub):
-                if client is not None:
-                    await client.shutdown(drain_timeout=timedelta(seconds=2))
+            for opened in (agent, hub):
+                if opened is not None:
+                    await opened.shutdown(drain_timeout=timedelta(seconds=2))

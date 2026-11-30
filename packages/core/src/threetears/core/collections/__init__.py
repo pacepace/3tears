@@ -14,9 +14,12 @@ from typing import TYPE_CHECKING
 from threetears.core.collections.asyncpg_init import (
     init_connection,
     register_jsonb_text_codec,
+    register_vector_text_codec,
 )
 from threetears.core.collections.delete_cascade import (
     CascadedRows,
+    DeleteRestrict,
+    RestrictedDeleteError,
     announce_delete_cascade,
     read_delete_cascade,
 )
@@ -36,6 +39,7 @@ from threetears.core.collections.bypassing_write import BypassingWrite
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.declared_table import DeclaredTableCollection, RowCannotBeInsertedError
 from threetears.core.collections.durable_store import DurableStoreCollection
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochChangeReader
 from threetears.core.collections.flush import FlushStrategy, WriteBuffer, flush_pending
 from threetears.core.collections.generation import (
     WRITE_GENERATION,
@@ -48,6 +52,7 @@ from threetears.core.collections.generation import (
     WriteGeneration,
     announce_unheard_writes,
 )
+from threetears.core.collections.manifest import declared_collections_loaded, load_declared_collections
 from threetears.core.collections.merge import repoint_user_rows
 from threetears.core.collections.reapply import (
     REAPPLY_BACKOFF_SECONDS,
@@ -61,7 +66,7 @@ from threetears.core.collections.registry import (
     CollectionRegistry,
     DerivedCacheRegistration,
 )
-from threetears.core.collections.salience import apply_salience_decay
+from threetears.core.collections.salience import SalienceDecay
 from threetears.core.collections.schema_backed import (
     BOOL_TYPE,
     BYTES_TYPE,
@@ -104,12 +109,17 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "SalienceDecay",
     "BOOL_TYPE",
     "BYTES_TYPE",
     "COLLECTIONS_BUCKET_SUFFIX",
+    "declared_collections_loaded",
+    "load_declared_collections",
     "BaseCollection",
     "CascadedRows",
     "DeleteCascade",
+    "DeleteRestrict",
+    "RestrictedDeleteError",
     "ScanReadTicket",
     "BypassingWrite",
     "CacheInvalidationMessage",
@@ -145,7 +155,6 @@ __all__ = [
     "WRITE_GENERATION_UNDECLARED",
     "WriteBuffer",
     "WriteGeneration",
-    "apply_salience_decay",
     "bind_collections_bucket",
     "announce_delete_cascade",
     "announce_unheard_writes",
@@ -156,10 +165,14 @@ __all__ = [
     "init_connection",
     "reapply_on_lost_race",
     "register_jsonb_text_codec",
+    "register_vector_text_codec",
     "repoint_user_rows",
     "serialize_to_json",
     "spans_partitions",
     "read_delete_cascade",
     "tables_with_write_generation",
+    "ChangedRow",
+    "EpochChange",
+    "EpochChangeReader",
     "tier_reads_total",
 ]

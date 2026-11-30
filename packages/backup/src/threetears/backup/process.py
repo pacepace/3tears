@@ -30,8 +30,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
-from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
 from threetears.observe import cancel_and_wait, contain, get_logger
 
@@ -72,6 +71,20 @@ async def _drain(stream: asyncio.StreamReader | None) -> bytes:
     return b"" if stream is None else await stream.read()
 
 
+async def _discard_to_eof(stream: asyncio.StreamReader) -> None:
+    """Read a killed child's stdout to its end, dropping what is left in it.
+
+    ``Process.wait()`` returns at once only when the loop has already seen the child exit; otherwise
+    it returns once every one of the child's pipes has closed. A consumer that stopped early leaves
+    stdout's reader paused on a full buffer, so that pipe's end is never read, and a ``wait()`` that
+    starts before the loop sees the kill land never returns (#1168: the abort waited out its test's
+    5 s on a loaded runner). Reading on resumes the reader; the writers are dead, so the end comes
+    after at most what was already in flight.
+    """
+    while await stream.read(_READ_CHUNK):
+        pass
+
+
 def _kill(proc: asyncio.subprocess.Process) -> None:
     """SIGKILL the whole child process group if it is still running.
 
@@ -89,7 +102,7 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
 
 async def stream_stdout(
     argv: list[str], *, env: Mapping[str, str] | None = None, timeout: float | None = None
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes]:
     """Run ``argv`` and yield its stdout in chunks; raise on a non-zero exit or timeout.
 
     :param argv: the command and its arguments.
@@ -125,6 +138,7 @@ async def stream_stdout(
         # blocked writing to a now-undrained stdout pipe — kill it so wait() can't hang.
         if not reached_eof:
             _kill(proc)
+            await _discard_to_eof(proc.stdout)
         stderr_final = (await stderr_task).decode(errors="replace")
         returncode = await proc.wait()
     if returncode != 0:
@@ -202,7 +216,7 @@ async def pipe_through(
     *,
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes]:
     """Run ``argv``, stream ``source`` into its stdin, and yield its stdout; raise on failure.
 
     The two directions run concurrently, so a tool that writes while it reads (``pg_restore -f -``
@@ -258,8 +272,15 @@ async def pipe_through(
             # the consumer stopped, or the read timed out: the child may be blocked on a full
             # stdout pipe and the pump on a full stdin one, so neither would ever finish alone.
             _kill(proc)
-            # a source failure the pump already hit is raised from here rather than lost.
-            await cancel_and_wait(pump)
+            try:
+                # a source failure the pump already hit is raised from here rather than lost.
+                await cancel_and_wait(pump)
+            finally:
+                # and the killed child is still drained and waited on when it is, so neither its pipes
+                # nor its transport are left open behind the error.
+                await _discard_to_eof(proc.stdout)
+                await stderr_task
+                await proc.wait()
         stderr_final = (await stderr_task).decode(errors="replace")
         returncode = await proc.wait()
     # the child closed stdout, so the pump has written all it ever will; a source failure is
@@ -292,12 +313,14 @@ class ReadAhead:
 
     `asyncio.Queue` bounds by item COUNT, which is the wrong unit when one item can be a
     megabyte and the next a kilobyte. This bounds by summed length instead, so the ceiling means
-    what an operator reading it thinks it means.
+    what an operator reading it thinks it means: the chunks wait, in order, in an unbounded
+    `asyncio.Queue` (the approved hand-off between coroutines, never a container changed in
+    place) behind the byte bound the condition keeps.
     """
 
     def __init__(self, max_bytes: int) -> None:
         self._max_bytes = max_bytes
-        self._chunks: deque[bytes] = deque()
+        self._chunks: asyncio.Queue[bytes] = asyncio.Queue()
         self._size = 0
         self._closed = False
         self._failure: BaseException | None = None
@@ -309,7 +332,7 @@ class ReadAhead:
             await self._room.wait_for(lambda: self._size < self._max_bytes or self._closed)
             if self._closed:
                 return
-            self._chunks.append(chunk)
+            self._chunks.put_nowait(chunk)
             self._size += len(chunk)
             self._room.notify_all()
 
@@ -320,9 +343,9 @@ class ReadAhead:
             the caller rather than looking like a clean end of stream.
         """
         async with self._room:
-            await self._room.wait_for(lambda: self._chunks or self._closed)
-            if self._chunks:
-                chunk = self._chunks.popleft()
+            await self._room.wait_for(lambda: not self._chunks.empty() or self._closed)
+            if not self._chunks.empty():
+                chunk = self._chunks.get_nowait()
                 self._size -= len(chunk)
                 self._room.notify_all()
                 return chunk

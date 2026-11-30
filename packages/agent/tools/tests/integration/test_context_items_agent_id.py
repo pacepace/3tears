@@ -8,7 +8,7 @@ Proves, against the migrations a consumer runs:
   caller that names no agent (``NULLS NOT DISTINCT``);
 - a reader that names an agent reads only that agent's rows.
 
-requires docker; gated by ``pytest.mark.integration``.
+needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by ``pytest.mark.integration``.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ async def schema_conn(db_container: str) -> AsyncIterator[tuple[asyncpg.Connecti
     register_conversations(runner)
     register_tools(runner)
     register_memory(runner)
-    await runner.apply_for_agent_schema(_AsyncpgStore(conn))  # type: ignore[arg-type]
+    await runner.apply_for_agent_schema(_AsyncpgStore(conn))
     try:
         yield conn, db_container, schema
     finally:
@@ -265,6 +265,6 @@ async def test_the_upsert_keeps_one_row_per_agent_and_one_for_no_agent(
                 )
             )
         assert [r.agent_id for r in await refs.find_by_conversation(conversation_id, agent_a)] == [agent_a]
-        assert len(await refs.find_by_conversation(conversation_id)) == 2
+        assert [r.agent_id for r in await refs.find_by_conversation(conversation_id, agent_b)] == [agent_b]
     finally:
         await pool.close()

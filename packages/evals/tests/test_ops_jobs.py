@@ -22,20 +22,22 @@ job from the record its work writes, and :func:`job_cancel` asks it to stop. Pin
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from typing import Any
 
 import pytest
 
 from threetears.evals.actions import eval_catalogue, standard_tools
-from threetears.evals.kernel import ANALYSIS_GEN_PROMPT, ConflictError, NotFoundError, ValidationFailedError
+from threetears.evals.kernel import ConflictError, NotFoundError, ValidationFailedError
 from threetears.evals.ops import (
     AnalysisGeneration,
     CampaignDefinition,
+    ReportBudget,
+    WriterLimits,
     LaunchArguments,
     analyses_list,
     analysis_archive,
-    analysis_generate,
     analysis_job_id,
     await_job,
     campaign_archive,
@@ -50,14 +52,15 @@ from threetears.evals.ops import (
     run_job_id,
     run_launch,
 )
-from threetears.evals.analysis import EVAL_ANALYSIS_GEN_DEFAULT, judge_agreement
+from threetears.evals.analysis import judge_agreement
 from threetears.evals.run import LAUNCH_CANCEL_REASON
-from threetears.evals.analysis.summary import budget_stop_line
+from threetears.evals.analysis.summary import budget_stop_line, summarize_runs
 from threetears.evals.schema.models import BudgetStop
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSION
 from packages.evals.tests.fixtures.toyhost.kind import ScriptedExtractionClient
 from packages.evals.tests.fixtures.toyhost.run import toyhost_template
 from packages.evals.tests.ops_support import (
+    generate,
     CALLER,
     RUN_MODELS,
     TOYHOST_SCOPE,
@@ -66,6 +69,7 @@ from packages.evals.tests.ops_support import (
     settled,
 )
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.page_contract_support import what_runs
 
 
 def _launch(*models: str) -> LaunchArguments:
@@ -201,6 +205,90 @@ async def test_a_run_its_ceiling_stopped_reads_the_stop_from_its_records_on_ever
     assert status.detail == summary.stopped_text == budget_stop_line([stop])
 
 
+async def test_an_exhausted_run_carrying_the_caps_record_reads_what_gave_out_first() -> None:
+    """A run the account's refusal stopped, whose running cell's judging the cost cap then set aside, carries the
+    cap's record as a count beside that stop, never as the stop: its job status is the refusal alone (which names the
+    count), and its summary claims no stop of the cap's, the refusal being among its errors."""
+    fixture = off_loop(ops_fixture)
+    storage = fixture.host.eval_host.storage
+    run = off_loop(storage.load_eval_run, fixture.campaign.run_ids[0], TOYHOST_SCOPE)
+    assert run is not None
+    stop = BudgetStop(
+        currency="cost_usd",
+        ceiling=0.6,
+        landed_at_stop=0.25,
+        landed_final=0.5,
+        cells_in_flight=1,
+        cells_not_started=0,
+        cells_not_judged=1,
+    )
+    refusal = (
+        "eval run stopped: the provider account refused a candidate call after 1/2 results ($0.5 spent) — refused; "
+        "beside it, the cost cap had too little left to judge 1 cell(s), which a re-judge takes up"
+    )
+    update = {
+        "status": "exhausted",
+        "exhausted_because": "account_refused",
+        "error_details": [refusal],
+        "budget_stops": [stop],
+    }
+    off_loop(storage.save_eval_run, run.model_copy(update=update))
+
+    status = await job_poll(fixture.host, run_job_id(run.id), TOYHOST_SCOPE)
+    assert status.detail == refusal
+
+    summary = off_loop(run_get, fixture.host.eval_host, run.id, TOYHOST_SCOPE)
+    assert summary.stopped_because is None and summary.stopped_text is None
+    assert refusal in summary.errors
+    assert not any(line.lstrip().startswith("stopped") for line in summary.render().splitlines())
+
+
+@pytest.mark.parametrize("exhausted_first", [False, True], ids=["cap-stopped-batch-first", "exhausted-batch-first"])
+def test_an_arms_batches_read_their_stop_off_the_batch_its_cap_stopped_never_the_exhausted_ones_count(
+    exhausted_first: bool,
+) -> None:
+    """One arm in two batches: one its cost cap stopped, one the account's refusal stopped, which carries the cap's
+    count of a cell it refused judging. Whichever came first, the arm's stop line is the cap-stopped batch's alone:
+    the exhausted batch's record is a count beside its own stop, and none of its figures reach the line."""
+    fixture = off_loop(ops_fixture)
+    storage = fixture.host.eval_host.storage
+    run = off_loop(storage.load_eval_run, fixture.campaign.run_ids[0], TOYHOST_SCOPE)
+    assert run is not None
+    capped = BudgetStop(
+        currency="cost_usd", ceiling=2, landed_at_stop=2.25, landed_final=2.5, cells_in_flight=1, cells_not_started=4
+    )
+    counted = BudgetStop(
+        currency="cost_usd",
+        ceiling=0.6,
+        landed_at_stop=0.25,
+        landed_final=0.5,
+        cells_in_flight=1,
+        cells_not_started=7,
+        cells_not_judged=1,
+    )
+    stopped = run.model_copy(
+        update={"status": "budget_stopped", "budget_stop_reason": "stopped by its cost cap", "budget_stops": [capped]}
+    )
+    exhausted = run.model_copy(
+        update={
+            "id": f"{run.id}-exhausted",
+            "status": "exhausted",
+            "exhausted_because": "account_refused",
+            "error_details": ["eval run stopped: the provider account refused a candidate call"],
+            "budget_stops": [counted],
+        }
+    )
+    off_loop(storage.save_eval_run, stopped)
+    off_loop(storage.save_eval_run, exhausted)
+    batches = [exhausted.id, stopped.id] if exhausted_first else [stopped.id, exhausted.id]
+
+    summary = off_loop(summarize_runs, fixture.host.eval_host, batches, TOYHOST_SCOPE)
+
+    line = summary.stopped_because
+    assert line is not None and line == budget_stop_line([capped])
+    assert "$0.6" not in line and "7 cells" not in line and "not judged" not in line
+
+
 async def test_cancelling_a_run_that_has_ended_is_refused() -> None:
     fixture = off_loop(ops_fixture)
     with pytest.raises(ValidationFailedError, match="is completed — only pending/running runs can be cancelled"):
@@ -214,7 +302,7 @@ async def test_cancelling_a_run_that_has_ended_is_refused() -> None:
 
 async def test_a_generation_is_a_job_polled_to_the_analysis_it_stored() -> None:
     fixture = off_loop(ops_fixture)
-    (job,) = (await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
+    (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     assert job.kind == "analysis" and parse_job_id(job.job_id)[:2] == ("analysis", fixture.campaign.id)
 
     status = await settled(fixture.host, job.job_id)
@@ -223,15 +311,16 @@ async def test_a_generation_is_a_job_polled_to_the_analysis_it_stored() -> None:
     (line,) = off_loop(analyses_list, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE).analyses
     assert line.id == status.analysis_id
     markdown = off_loop(report_read, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE, format="markdown")
+    # The report writer wrote it, and the listing and the read say so: the page is the one its stored document draws,
+    # and the read carries that document.
+    assert (line.basis, markdown.analysis_basis, line.report_plan_id) == ("doc", "doc", None)
+    assert line.report_doc_id is not None and line.findings == 1
     assert (markdown.basis, markdown.analysis_id) == ("analysis", line.id)
-    # The page is that campaign's: it opens on its title, its name, with nothing above it, and the question it
-    # declared quoted alone on the line under the title; then the memo's recommendation.
-    assert fixture.campaign.question
-    asked = " ".join(fixture.campaign.question.split())
-    assert markdown.body.startswith(f'# {fixture.campaign.name}\n"{asked}"\n')
-    assert "**Recommended:**" in markdown.body and line.findings >= 1
+    assert markdown.doc is not None and markdown.doc["schema"] == "report-doc/1"
     html = off_loop(report_read, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE, format="html")
-    assert "<script" not in html.body.lower()
+    assert what_runs(html.body) == [], "the page runs the kit's script and nothing else"
+    # The page is named by the campaign's name, which the listing's title qualifies with.
+    assert f"<title>{fixture.campaign.name}</title>" in html.body and line.title.endswith(f"({fixture.campaign.name})")
     canonical = off_loop(report_read, fixture.host.eval_host, fixture.campaign.id, TOYHOST_SCOPE, format="json")
     document = json.loads(canonical.body)
     assert (document["kind"], document["campaign_id"], document["analysis_id"]) == (
@@ -244,17 +333,17 @@ async def test_a_generation_is_a_job_polled_to_the_analysis_it_stored() -> None:
 async def test_a_held_generation_is_running_refuses_a_second_and_cancels_to_cancelled() -> None:
     gate = asyncio.Event()
     fixture = off_loop(ops_fixture, gate=gate)
-    (job,) = (await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
+    (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     async with asyncio.timeout(10):
-        while not fixture.writers:
-            # The first generation's job prepares its client before it is held at its call.
+        while not (fixture.analysts and fixture.analysts[0].sessions):
+            # The first generation's job prepares its client and freezes the snapshot before it is held at its turn.
             await asyncio.sleep(0.01)
 
     running = await job_poll(fixture.host, job.job_id, TOYHOST_SCOPE)
     assert (running.state, running.done) == ("running", False)
     with pytest.raises(ConflictError, match="is already running"):
-        await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)
-    assert len(fixture.writers) == 1, "the refused second generation built no client"
+        await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)
+    assert len(fixture.analysts) == 1, "the refused second generation built no client"
 
     await job_cancel(fixture.host, job.job_id, TOYHOST_SCOPE)
     cancelled = await settled(fixture.host, job.job_id)
@@ -275,7 +364,7 @@ async def test_a_generation_is_neither_polled_nor_cancelled_from_outside_its_cam
     """The job manager is process-wide; a generation is live only to the scope and campaign that started it."""
     gate = asyncio.Event()
     fixture = off_loop(ops_fixture, gate=gate)
-    (job,) = (await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
+    (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     await asyncio.sleep(0)
     _, _, attempt = parse_job_id(job.job_id)
     assert attempt is not None
@@ -332,8 +421,8 @@ async def test_a_generation_that_loses_the_race_ends_its_attempt_having_built_no
 
     monkeypatch.setattr(fixture.host.launch.job_manager, "start_task", taken)
     with pytest.raises(ConflictError):
-        await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)
-    assert fixture.writers == []
+        await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)
+    assert fixture.writers == fixture.analysts == []
     (attempt,) = off_loop(
         fixture.host.eval_host.storage.list_analysis_attempts_by_campaign, fixture.campaign.id, TOYHOST_SCOPE
     )
@@ -349,41 +438,32 @@ async def test_a_generation_with_no_attempt_record_reads_absent() -> None:
 async def test_a_host_without_generation_settings_refuses_a_generation() -> None:
     fixture = off_loop(ops_fixture, generation=False)
     with pytest.raises(ValidationFailedError, match="does not generate analyses here"):
-        await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)
-    assert fixture.writers == []
+        await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)
+    assert fixture.writers == fixture.analysts == []
 
 
 @pytest.mark.parametrize(
     ("fields", "message"),
-    [
-        ({"prompt_id": " "}, "prompt_id is blank"),
-        ({"max_output_tokens": 0}, "max_output_tokens must be positive"),
-        ({"budget_s": 0.0}, "budget_s must be positive"),
-    ],
+    [({"budget_s": 0.0}, "budget_s must be positive"), ({"budget_s": -1.0}, "budget_s must be positive")],
 )
 def test_generation_settings_that_cannot_bound_a_generation_are_refused(fields: dict[str, Any], message: str) -> None:
-    async def prompt() -> str:
-        return "p"
-
-    valid: dict[str, Any] = {"prompt_id": "p", "resolve_prompt": prompt, "max_output_tokens": 10, "budget_s": 1.0}
+    valid: dict[str, Any] = {"report_budget": lambda: ReportBudget(usd=1.0), "budget_s": 1.0}
     AnalysisGeneration(**valid)
     with pytest.raises(ValueError, match=message):
         AnalysisGeneration(**(valid | fields))
 
 
-async def test_a_generation_naming_no_prompt_runs_the_shipped_default() -> None:
-    """A host with no prompt registry names no prompt: the generator runs the default under the engine's id."""
-    generation = AnalysisGeneration(max_output_tokens=10, budget_s=1.0)
+def test_generation_settings_name_no_prompt_and_default_the_writers_limits() -> None:
+    """The report writer's words are the analyst skill's, so the settings name no prompt; the limits default."""
+    generation = AnalysisGeneration(budget_s=1.0)
 
-    assert generation.prompt_id == ANALYSIS_GEN_PROMPT
-    assert await generation.prompt() == EVAL_ANALYSIS_GEN_DEFAULT
-
-
-async def test_a_generation_naming_a_prompt_runs_the_override() -> None:
-    async def prompt() -> str:
-        return "tuned"
-
-    assert await AnalysisGeneration(resolve_prompt=prompt, max_output_tokens=10, budget_s=1.0).prompt() == "tuned"
+    assert {field.name for field in dataclasses.fields(generation)} == {
+        "report_budget",
+        "limits",
+        "budget_s",
+        "preparation_budget_s",
+    }
+    assert generation.limits == WriterLimits() and generation.report_budget is None
 
 
 # =============================================================================
@@ -459,7 +539,7 @@ def test_a_campaign_is_created_archived_and_listed_as_typed_lines() -> None:
 async def test_an_analysis_is_archived_and_restored_through_the_action_its_delete_points_to() -> None:
     """``analysis_delete`` says "archive instead"; ``analysis_archive`` is that action, and it is reversible."""
     fixture = off_loop(ops_fixture)
-    (job,) = (await analysis_generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
+    (job,) = (await generate(fixture.host, fixture.campaign.id, TOYHOST_SCOPE)).jobs
     analysis_id = (await settled(fixture.host, job.job_id)).analysis_id
     assert analysis_id is not None
     tools = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools())}
@@ -482,20 +562,9 @@ async def test_an_analysis_is_archived_and_restored_through_the_action_its_delet
         off_loop(analysis_archive, fixture.host.eval_host, "no-such-analysis", TOYHOST_SCOPE, archived=True)
 
 
-async def test_an_agent_lists_reads_and_deletes_the_insights_an_analysis_minted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """#651: holding only the standard tools, an agent reaches the insight ledger end to end."""
-    import packages.evals.tests.ops_support as support
-
-    memo = support.memo_payload
-
-    def durable_memo(bundle: Any) -> dict[str, Any]:
-        payload = memo(bundle)
-        payload["findings"][0]["durable"] = "the wide chunk is slower per document than the narrow one"
-        return payload
-
-    monkeypatch.setattr(support, "memo_payload", durable_memo)
+async def test_an_agent_lists_reads_and_deletes_the_insights_an_analysis_minted() -> None:
+    """#651: holding only the standard tools, an agent reaches the insight ledger end to end (the toy document's one
+    claim is durable, so the analysis mints one insight)."""
     fixture = off_loop(ops_fixture)
     tools = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools())}
     evals, admin = tools["evals"], tools["evals_admin"]

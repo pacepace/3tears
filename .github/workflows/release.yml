@@ -83,8 +83,9 @@ jobs:
   tag-on-main:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Ref must be on main
@@ -111,7 +112,7 @@ jobs:
             exit 1
           fi
 
-  # The unit + enforcement suite as the same six parallel shards ci.yml runs (see
+  # The unit + enforcement suite as the same eleven parallel shards ci.yml runs (see
   # scripts/ci-unit-tests.sh): one after another they were ~25 minutes of the release's critical
   # path. No doc-only skip here: a release always runs the whole suite.
   unit:
@@ -122,17 +123,19 @@ jobs:
       # every shard reports, so one failure does not hide another's
       fail-fast: false
       matrix:
-        shard: [evals-1, evals-2, evals-3, core, tests, rest]
+        shard: [evals-1, evals-2, evals-3, evals-4, evals-5, evals-6, evals-7, evals-8, core, tests, rest]
     steps:
       # fetch-depth 0: the API-growth gate in tests/enforcement compares against the latest
       # vX.Y.Z tag and refuses, rather than skips, when it cannot see one -- a manual
       # dispatch's shallow checkout carries no tags at all.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -141,9 +144,44 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra vision
 
+      # the evals render tests (the `browser` marker), as ci.yml's shards run them: headless Chromium
+      # from the locked playwright, and a failed install fails them rather than skipping them
+      - name: Read the locked playwright version (browser tests)
+        id: playwright
+        if: startsWith(matrix.shard, 'evals-')
+        # assigned first, so a failed read fails the step instead of caching under an empty version
+        run: |
+          version="$(uv run python -c 'import importlib.metadata as m; print(m.version("playwright"))')"
+          test -n "$version"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Caching stays on here alone in this workflow: it holds the test browser, which runs the render
+      # tests and never reaches a published artifact. Every step that feeds what is published runs uncached.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
+        if: startsWith(matrix.shard, 'evals-')
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+
+      - name: Install headless Chromium and its system libraries (browser tests)
+        if: startsWith(matrix.shard, 'evals-')
+        # DejaVu as the pool's image has it: the package's pages set a local font stack, so they draw in the
+        # machine's faces, and the dev box's and the pool's are DejaVu (docker/testament.Dockerfile says why)
+        run: |
+          uv run playwright install --with-deps --only-shell chromium
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig
+
+      # the faces the package's pages draw in (a local font stack, so the machine's): DejaVu, as on the dev box and
+      # the pool, or the render checks measure another face and fail or pass for the wrong reason
+      - name: Check the fallback fonts are DejaVu (browser tests)
+        if: startsWith(matrix.shard, 'evals-')
+        run: ./scripts/check-fallback-fonts.sh
+
       # integration is excluded because it is its own suite (./scripts/test-integration.sh), not because
       # the runner lacks docker: ubuntu-latest has a daemon, so a docker-gated unit test here runs.
       - name: Test (unit + enforcement; the integration suite runs separately)
+        env:
+          THREETEARS_REQUIRE_CHROMIUM: ${{ startsWith(matrix.shard, 'evals-') && '1' || '' }}
         # the same sessions CI runs (see the script's header): one session over the whole suite
         # outgrew the runner's memory under xdist
         run: ./scripts/ci-unit-tests.sh --shard ${{ matrix.shard }} -v
@@ -169,12 +207,14 @@ jobs:
       # fetch-depth 0: the API-growth gate in tests/enforcement compares against the latest
       # vX.Y.Z tag and refuses, rather than skips, when it cannot see one -- a manual
       # dispatch's shallow checkout carries no tags at all.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
         with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -204,10 +244,13 @@ jobs:
     needs: tag-on-main
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -235,10 +278,13 @@ jobs:
     needs: [check, live-claude-cli]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -309,7 +355,7 @@ jobs:
         # existing zip behaviour. v7 requires Actions Runner >= 2.327.1, which the
         # GitHub-hosted runners below satisfy; a self-hosted runner would need
         # checking first.
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
@@ -332,7 +378,7 @@ jobs:
       id-token: write
     steps:
       - name: Download distributions
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: dist
           path: dist/
@@ -342,10 +388,71 @@ jobs:
         # scoped to every project whose trusted publisher matches this
         # (repo, workflow, environment), so every package routes in one shot.
         # skip-existing makes a re-run after a partial failure idempotent.
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
           skip-existing: true
+
+  # The browser packages (web/, @3tears/web-*) at the same version, to npmjs.com. After PyPI, so the
+  # `pypi` approval gate holds both: one tag, one approval, one version everywhere. The lockstep
+  # verify in `build` already held every web/ package.json to the tag.
+  #
+  # npm trusted publishing: an OIDC token from this job (`id-token: write`, a GitHub-hosted runner,
+  # npm 11.5.1 or later, Node 22.14 or later), no stored secret, with provenance, as PyPI's trusted
+  # publisher does. Each package's trusted publisher (organisation pacepace, repository 3tears,
+  # workflow release.yml) is set in that package's own settings on npmjs.com, so it can exist only
+  # once the package does: a new package's first version publishes with the NPM_TOKEN secret, which
+  # is used only while it is set (docs/releasing.md, "A release that adds a web package").
+  #
+  # Idempotent like `skip-existing`: a version already in the registry is skipped, so a republish
+  # dispatch publishes only what is missing.
+  #
+  # Off until the repository variable NPM_PUBLISH is "true"; until then a release publishes PyPI
+  # only, and this job reports skipped.
+  npm-publish:
+    needs: pypi-publish
+    if: vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # npm trusted publishing (OIDC) and provenance
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          package-manager-cache: false
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      # trusted publishing needs npm 11.5.1 or later
+      - name: npm with trusted publishing
+        run: npm install -g npm@11 && npm --version
+
+      - name: Install
+        run: npm ci
+
+      - name: Publish every web/ package not yet published at this version
+        env:
+          # empty unless the NPM_TOKEN secret is set (a new package's first publish): npm then uses
+          # the job's OIDC token
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for manifest in packages/*/package.json; do
+            dir="$(dirname "$manifest")"
+            name="$(node -p "require('./${manifest}').name")"
+            version="$(node -p "require('./${manifest}').version")"
+            if npm view "${name}@${version}" version >/dev/null 2>&1; then
+              echo "${name}@${version} is already published; skipping."
+              continue
+            fi
+            npm publish --workspace "$dir" --access public --provenance
+          done
 
   github-release:
     needs: pypi-publish
@@ -362,10 +469,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download distributions
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: dist
           path: dist/
@@ -427,7 +536,9 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The tag on a release, the dispatched version on a republish. `github.ref_name` is
       # the tag for a push and the BRANCH NAME for a workflow_dispatch, so using it alone
@@ -435,8 +546,12 @@ jobs:
       # a version whose artifacts went missing.
       - name: Resolve the version to tag the image with
         id: version
+        # Through the environment, not interpolated into the script: an expression expanded into
+        # `run:` becomes shell source, so a dispatch input carrying `$(...)` would execute.
+        env:
+          REQUESTED_VERSION: ${{ inputs.version || github.ref_name }}
         run: |
-          VERSION="${{ inputs.version || github.ref_name }}"
+          VERSION="${REQUESTED_VERSION}"
           case "$VERSION" in
             v*) ;;
             *) VERSION="v${VERSION}" ;;
@@ -445,10 +560,10 @@ jobs:
           echo "tagging the sidecar image ${VERSION}"
 
       - name: Set up buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

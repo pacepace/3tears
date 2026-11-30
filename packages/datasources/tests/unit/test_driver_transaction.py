@@ -9,7 +9,8 @@ scope:
 - clean exit commits; an exception rolls back and re-raises
 - a second-statement failure rolls the first statement back
   (atomicity, verified here against mocked backends; the live proof
-  is ``tests/integration/test_transaction_live.py``)
+  is ``tests/integration/test_transaction_live.py`` for Postgres and
+  ``test_transaction_redshift_live.py`` for Redshift)
 - driver parity: :class:`RedshiftDriver` and :class:`AsyncpgDriver`
   run the SAME contract body, so a transaction feature added to one
   and not the other fails here rather than in the local stand-in
@@ -32,6 +33,9 @@ from threetears.datasources.config import (
     PostgresConnectionConfig,
     RedshiftConnectionConfig,
 )
+from collections.abc import Mapping
+from threetears.core.sql_fragments import FilterValue
+from threetears.datasources.drivers.base import RelationFingerprint
 from threetears.datasources.drivers.asyncpg_driver import AsyncpgDriver
 from threetears.datasources.drivers.base import (
     CallbackTransaction,
@@ -905,15 +909,19 @@ class _RecordingTransactionDriver(Driver):
         """
         return []
 
-    async def relation_fingerprint(self, relation: str, key: list[str]) -> Any:
+    async def relation_fingerprint(
+        self, relation: str, key: list[str], where: Mapping[str, FilterValue] | None = None
+    ) -> RelationFingerprint:
         """stub fingerprint; the ABC requires the method.
 
         :param relation: the relation to fingerprint
         :ptype relation: str
         :param key: the ordering columns
         :ptype key: list[str]
+        :param where: equality filters on the relation
+        :ptype where: Mapping[str, FilterValue] | None
         :return: never returns
-        :rtype: Any
+        :rtype: RelationFingerprint
         :raises NotImplementedError: this double has no relation to fingerprint
         """
         raise NotImplementedError("this driver double has no relation to fingerprint")

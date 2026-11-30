@@ -32,14 +32,12 @@ import pytest
 from sqlalchemy import TIMESTAMP, Column, MetaData, String, Table  # noqa: N811
 
 from threetears.agent.memory.collections import MemoryRefsCollection
-from threetears.agent.memory.migrations import register as register_memory
-from threetears.conversations.migrations import register as register_conversations
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
-from threetears.core.data.migrations import MigrationRunner
-
-from .conftest import AsyncpgStore
+from threetears.core.testing.kv import FakeSubscription
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
+from threetears.nats import SubscriptionHandle, TypedSubscriber
 
 
 pytestmark = pytest.mark.integration
@@ -69,31 +67,11 @@ def _l1_metadata() -> MetaData:
         # convention.
         Column("date_created", TIMESTAMP),
         Column("date_updated", TIMESTAMP),
+        # the agent whose ref it is (find_by_conversation reads by it): the mirror carries every column of the table
+        Column("agent_id", String(255)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return md
-
-
-@pytest.fixture
-async def applied_schema(pg_schema: tuple[str, str]) -> tuple[str, str]:
-    """apply conversations + memory migrations into the per-test schema.
-
-    :param pg_schema: ``(url, schema)`` tuple from the shared fixture
-    :ptype pg_schema: tuple[str, str]
-    :return: same tuple with migrations applied
-    :rtype: tuple[str, str]
-    """
-    url, schema = pg_schema
-    runner = MigrationRunner()
-    register_conversations(runner)
-    register_memory(runner)
-    conn = await asyncpg.connect(url)
-    try:
-        await conn.execute(f'SET search_path TO "{schema}", public')
-        store = AsyncpgStore(conn)
-        await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
-    finally:
-        await conn.close()
-    return url, schema
 
 
 async def _make_pool(url: str, schema: str) -> asyncpg.Pool:
@@ -156,7 +134,7 @@ class _InMemoryKvBucket:
         return existed or revision is None
 
 
-class _InMemoryNatsBus:
+class _InMemoryNatsBus(TypedSubscriber):
     """typed-wrapper NATS stand-in with KV bucket + typed pub/sub.
 
     mirrors the stand-in used in
@@ -202,9 +180,19 @@ class _InMemoryNatsBus:
         queue: Any = None,  # noqa: ARG002
         max_in_flight: Any = None,  # noqa: ARG002
         deadletter_on_failure: bool = True,  # noqa: ARG002
-    ) -> None:
-        subject_str = str(subject)
-        self._subs.setdefault(subject_str, []).append((cb, message_type))
+    ) -> FakeSubscription:
+        entry: tuple[Any, Any] = (cb, message_type)
+        self._subs.setdefault(str(subject), []).append(entry)
+        return FakeSubscription(subject=subject, entry=entry)
+
+    async def unsubscribe(self, sub: SubscriptionHandle) -> None:
+        """drop the one subscription this handle names: two pods share this bus and stop independently."""
+        if not isinstance(sub, FakeSubscription) or sub.is_closed:
+            return
+        sub.mark_closed()
+        entries = self._subs.get(str(sub.subject), [])
+        if sub.entry in entries:
+            entries.remove(sub.entry)
 
 
 def _build_pod(
@@ -430,7 +418,7 @@ class TestMemoryRefsCollectionThreeTier:
         self,
         applied_schema: tuple[str, str],
     ) -> None:
-        """multi-row scan returns every ref chronologically per conversation."""
+        """one agent's refs in a conversation come back chronologically; another conversation's never do."""
         url, schema = applied_schema
         pool = await _make_pool(url, schema)
         try:
@@ -438,6 +426,7 @@ class TestMemoryRefsCollectionThreeTier:
             coll, _reg, _l1 = _build_pod(pool, nats)
 
             conv_id = uuid.uuid4()
+            agent_id = uuid.uuid4()
             base = datetime.now(UTC)
             ids_in_order: list[uuid.UUID] = []
             for i in range(3):
@@ -447,6 +436,7 @@ class TestMemoryRefsCollectionThreeTier:
                 entity = coll.create(
                     {
                         "conversation_id": conv_id,
+                        "agent_id": agent_id,
                         "item_id": item_id,
                         "item_type": "memory",
                         "short_desc": f"item {i}",
@@ -461,6 +451,7 @@ class TestMemoryRefsCollectionThreeTier:
             other_entity = coll.create(
                 {
                     "conversation_id": other_conv,
+                    "agent_id": agent_id,
                     "item_id": uuid.uuid4(),
                     "item_type": "memory",
                     "short_desc": "other",
@@ -470,7 +461,7 @@ class TestMemoryRefsCollectionThreeTier:
             )
             await coll.save_entity(other_entity)
 
-            refs = await coll.find_by_conversation(conv_id)
+            refs = await coll.find_by_conversation(conv_id, agent_id)
             assert len(refs) == 3
             returned_ids = [ref.item_id for ref in refs]
             assert returned_ids == ids_in_order

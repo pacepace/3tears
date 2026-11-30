@@ -85,6 +85,10 @@ NOTE_BUILT_AFTER_ON_PURPOSE: dict[str, str] = {
         "a one-line result whose parenthetical names its units, on the same line as the number it qualifies, "
         "so no head of the result keeps the number without it"
     ),
+    "packages/evals/src/threetears/evals/ops/analysis.py:qualified:' warning'": (
+        "no note: a campaign line's outcome_short, a few words a list page shows, leads with the answer and counts "
+        "its warnings after it by owner ruling (2026-10-29); the word counts warnings, it is not a note on a body"
+    ),
     "packages/agent/tools/src/threetears/agent/tools/builtin/analyze_media.py:_handle_document:window_note": (
         "the prompt an analyser model reads, not a tool result: the window note follows the document fence it "
         "describes, as HAND_PLACED records"
@@ -160,7 +164,9 @@ def _glued_on(tree: ast.AST, where: str) -> list[str]:
     for node in ast.walk(tree):
         if id(node) in inside:
             continue  # a piece of an f-string, read with the whole of it
-        text = _opening(node) if isinstance(node, ast.Constant | ast.JoinedStr) else None
+        if not isinstance(node, ast.Constant | ast.JoinedStr):
+            continue
+        text = _opening(node)
         if not text or text.lstrip(" \n") == text or not NOTE.match(text.lstrip(" \n")):
             continue
         if any(f"{where}:{text}".startswith(key) for key in NOT_A_TOOL_RESULT):
@@ -255,6 +261,8 @@ def _built_late(tree: ast.AST, where: str, waived: set[str] | None = None) -> li
     }
     hits = []
     for node in ast.walk(tree):
+        if not isinstance(node, ast.expr):
+            continue  # only an expression builds a string: an f-string, a ``+`` chain, a join
         pieces = _pieces(node)
         if not pieces:
             continue

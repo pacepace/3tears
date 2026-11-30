@@ -12,7 +12,7 @@ test and would silently stop cross-pod cache coherence in a fleet. so two
 registries subscribe against a real NATS, one stops, and the other must still
 evict.
 
-requires docker; gated by ``pytest.mark.integration``.
+needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by ``pytest.mark.integration``.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from sqlalchemy import Column, MetaData, String, Table
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.nats import NatsClient, set_default_namespace
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 pytestmark = pytest.mark.integration
 
@@ -46,6 +47,7 @@ def _make_metadata() -> MetaData:
         metadata,
         Column("id", String(255), primary_key=True),
         Column("name", String(255)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 

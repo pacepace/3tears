@@ -19,7 +19,15 @@ import importlib
 
 import pytest
 
-from threetears.evals.kernel import SEED_PROMPTS, PromptDrift, SeedTemplate, prompt_drift, seed_digest
+from threetears.evals.kernel import (
+    KIND_TEXT,
+    SEED_PROMPTS,
+    PromptDrift,
+    SeedPrompt,
+    SeedTemplate,
+    prompt_drift,
+    seed_digest,
+)
 
 _RESET = "call prompt_reset for the slot"
 
@@ -39,7 +47,7 @@ def _edited(template: SeedTemplate, text: str) -> SeedTemplate:
 
 
 @pytest.mark.parametrize("entry", SEED_PROMPTS, ids=lambda entry: entry.prompt_type)
-def test_every_catalogue_prompt_has_a_digest_of_its_shipped_default(entry) -> None:
+def test_every_catalogue_prompt_has_a_digest_of_its_shipped_default(entry: SeedPrompt) -> None:
     module, constant = entry.seed_ref
     seed = getattr(importlib.import_module(module), constant)
     digest = seed_digest(seed)
@@ -99,7 +107,8 @@ def test_a_copy_the_host_declares_its_own_is_never_stale() -> None:
 
 
 def test_a_text_prompt_is_read_the_same_way() -> None:
-    entry = next(entry for entry in SEED_PROMPTS if entry.kind == "text")
+    """A host's own text prompt, declared through the same type (the engine ships none since the memo writer retired)."""
+    entry = SeedPrompt(kind=KIND_TEXT, prompt_type="host_notes", seed_module="host.prompts", constant="NOTES")
     assert (
         prompt_drift(entry, shipped="new text", stored="new text", reset=_RESET, seeded_digest=None).state == "current"
     )

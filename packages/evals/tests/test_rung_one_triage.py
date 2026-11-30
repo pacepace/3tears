@@ -23,14 +23,16 @@ from threetears.evals.kernel import strict_response_format
 from threetears.evals.quick.files import main
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
 from packages.evals.tests.example_loader import EXAMPLES
+from packages.evals.tests.json_support import json_at
 from packages.evals.tests.rung_support import (
     program_lines,
     recorded,
     recorded_cost,
     recorded_settings,
     root_only_imports,
-    rung_copy,
 )
+from packages.evals.tests.ladder_support import offline_copy
+from packages.evals.tests.offline_support import refuse_connects
 from packages.evals.tests.test_package_matrix import REPO_ROOT, SOURCE_ROOT, public_root_violations
 
 RUNG = EXAMPLES / "1-triage"
@@ -42,7 +44,7 @@ MAX_PROGRAM_LINES = 15
 @pytest.fixture
 def triage_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A copy of ``examples/1-triage/`` as the working directory, with no key: every call must replay."""
-    return rung_copy("1-triage", tmp_path, monkeypatch)
+    return offline_copy("1-triage", tmp_path, monkeypatch)
 
 
 def _load(path: Path) -> ModuleType:
@@ -89,7 +91,7 @@ def test_each_recording_covers_every_call_its_file_makes(triage_dir: Path) -> No
         directive = strict_response_format(schema_name, module.Triage.model_json_schema() | {"title": schema_name})
         calls = [RecordedPrompt("", prompt, directive) for prompt in prompts for _ in range(3)]
         RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord="RECORD=1")
-        assert {line["result"]["model"] for line in recorded(path)} == {"deepseek/deepseek-v4-flash"}  # type: ignore[index]
+        assert {json_at(line, "result", "model") for line in recorded(path)} == {"deepseek/deepseek-v4-flash"}
 
 
 def test_the_program_runs_offline_prints_its_readings_and_writes_its_report(
@@ -100,31 +102,52 @@ def test_the_program_runs_offline_prints_its_readings_and_writes_its_report(
     printed = capsys.readouterr().out
     assert "90 result(s): 90 scored" in printed and "excluded" not in printed
     # The classifier is the first field, read per label; the other field and the code grader are pass rates.
-    assert "category: mean 0.9 (n=90" in printed and "per label:" in printed
-    # Each label's precision and recall count answers over cases, since k=3 answers each case three times.
+    # Each measure is printed as the page names it: the classifier's label match as the Accuracy the page reads.
+    assert "Accuracy: 90%, 81 of 90 trials" in printed and "per label:" in printed
+    # Each label's precision and recall count trials over cases, since k=3 answers each case three times, in percent
+    # with their intervals in the one form (number rule 3), each rate at its interval's precision.
     assert (
-        "    account: precision 1 (17/17 over 7 cases, 95% CI 0.5687-1), recall 0.8095 (17/21 over 7 cases" in printed
+        "    account: precision 100% (17 of 17 trials over 7 cases, 57 to 100%), recall 81% (17 of 21 trials over 7"
+        " cases, 44 to 96%)" in printed
     )
-    assert "urgent: mean 0.8333 (n=90" in printed
-    assert "escalates: mean 0.9889 (n=90" in printed
-    assert "top misses (5 of 20):" in printed
-    assert "total spend: $0.00192, the results' cost" in printed
+    # An end that would round onto 100% keeps the digit that holds it off (the owner's boundary rule).
+    assert "recall 92% (11 of 12 trials over 4 cases, 33 to 99.6%)" in printed
+    assert "Urgent score: 83%, 75 of 90 trials" in printed
+    assert "Escalates score: 99%, 89 of 90 trials" in printed
+    assert "top misses (5 of 20 failed trials):" in printed
+    assert "total spend: $0.0019, the results' cost" in printed
     assert "stored in .evals/evals.sqlite, scope 'emails'" in printed
     assert (triage_dir / ".evals" / "reports" / "emails" / "report.html").is_file()
     page = (triage_dir / ".evals" / "reports" / "emails" / "report.md").read_text(encoding="utf-8")
-    # One arm's verdict is how its cases came out: once, first in its aspect's fold, under the arm.
+    # One arm's verdict is its pass rate as a count, then the cases it missed: once, first in its aspect's fold,
+    # under the arm.
     lines = page.splitlines()
-    (verdict,) = [index for index, line in enumerate(lines) if line.startswith("**emails: ")]
-    assert re.fullmatch(r"\*\*emails: \d+/\d+ cases passed; \d+ misses: .+\*\*", lines[verdict])
+    (verdict,) = [index for index, line in enumerate(lines) if line.startswith("**triage passed ") and "Cases" in line]
+    assert re.fullmatch(
+        r"\*\*triage passed \d+ of \d+ trials on \d+ cases\. Cases that failed a trial: .+\*\*", lines[verdict]
+    )
+    # The campaign's lead is its first sentence, word for word.
+    assert f"{lines[verdict].split('. Cases', 1)[0]}.**" in lines[:verdict]
     arm = lines[verdict - 2]
     assert " · " in arm
     # The Scorecard names the one arm as the eval does, never `control`: one arm is measured, so its matrix has no
     # Arm column and its title names the arm, and every folded row under it names the arm.
-    above = lines[: lines.index("## classify")]
+    # The aspect the engine labelled `classify` is called by the campaign's name, and its fold, named as the page
+    # is, heads as its evidence.
+    above = lines[: lines.index("## Evidence")]
     assert "**triage by aspect**" in above and not any("control" in line for line in above)
-    matrix, *rows = [line for line in above if line.startswith("| classify |")]
-    assert matrix.startswith("| classify | 77.8 | 0.9 | 1 | 0.9048 | 0.8182 |")
-    assert rows and all(line.startswith("| classify | triage |") for line in rows)
+    # One arm's matrix is turned, a row per measure (visual pass V2); its folded rows name the arm.
+    matrix = [line for line in above if line.startswith("| emails |") and not line.startswith("| emails | triage |")]
+    rows = [line for line in above if line.startswith("| emails | triage |")]
+    # The pass rate carries the count it is computed over beside it, and every other rate
+    # reads in percent with its count beside it too (never 0.9 beside 77.8), each at its measure's precision
+    # from its intervals (number rule 2), its interval in the one form (rule 3).
+    assert matrix[:3] == [
+        "| emails | Pass rate | 78% (70 of 90 trials, 30 cases) | 60 to 89% | 30 |",
+        "| emails | Accuracy | 90% (81 of 90 trials, 30 cases) | 77 to 96% | 30 |",
+        "| emails | Precision of account | 100% (17 of 17 trials, 7 cases) | 57 to 100% | 7 |",
+    ], matrix[:3]
+    assert rows and len(rows) == len(matrix)
     # The matrix heads a column by each measure's name, as its folded rows name it: a name, not a header's words.
     measured = {line.split(" | ")[2] for line in rows}
     assert lint_page(page, names={arm.split(" · ")[0], *measured}) == []
@@ -139,27 +162,26 @@ def test_the_toml_file_runs_from_another_directory_and_its_symmetric_field_misse
 
     printed = capsys.readouterr().out
     assert "90 result(s): 90 scored" in printed and "excluded" not in printed
-    assert "needs_human: mean 0.8111 (n=90" in printed
-    assert "total spend: $0.00199, the results' cost" in printed
+    assert "Needs human score: 81%, 73 of 90 trials" in printed
+    assert "total spend: $0.0020, the results' cost" in printed
     assert (triage_dir.parent / ".evals" / "reports" / "triage" / "report.html").is_file()
 
 
 def test_the_console_and_the_page_count_one_number_of_cases_passed(
     triage_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A case passes when every check the file declares passes (``category``, ``urgent`` and ``needs_human`` alike),
-    on the console's first line as on the page's verdict, read off one run."""
+    """A trial passes when every check the file declares passes (``category``, ``urgent`` and ``needs_human``
+    alike), on the console's first line as on the page's verdict, read off one run."""
     assert main(["triage.toml"]) == 0
 
-    console = re.match(r"triage: (\d+/\d+) cases passed; (\d+) misses", capsys.readouterr().out)
+    counted = r"triage passed (\d+) of (\d+) trials on (\d+) cases"
+    console = re.match(rf"triage: {counted}", capsys.readouterr().out)
     reports = triage_dir / ".evals" / "reports" / "triage"
-    markdown = re.search(r"\*\*triage: (\d+/\d+) cases passed; (\d+) misses", (reports / "report.md").read_text())
-    page = re.search(
-        r'class="verdict"[^>]*><strong>triage: (\d+/\d+) cases passed; (\d+) misses',
-        (reports / "report.html").read_text(),
-    )
+    markdown = re.search(rf"\*\*{counted}", (reports / "report.md").read_text())
+    # One arm's verdict is a count, nothing decided, so the page sets it at the line's own weight.
+    page = re.search(rf'class="verdict"[^>]*>{counted}', (reports / "report.html").read_text())
     assert console is not None and markdown is not None and page is not None
-    assert console.groups() == markdown.groups() == page.groups() == ("16/30", "14")
+    assert console.groups() == markdown.groups() == page.groups() == ("62", "90", "30")
 
 
 def test_the_console_lists_the_misses_in_the_page_s_order(triage_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -169,8 +191,8 @@ def test_the_console_lists_the_misses_in_the_page_s_order(triage_dir: Path, caps
 
     printed = capsys.readouterr().out
     page = (triage_dir / ".evals" / "reports" / "triage" / "report.md").read_text(encoding="utf-8")
-    named = r"triage: \d+/\d+ cases passed; \d+ misses: (.+)"
-    console_cases = re.match(named, printed)
+    named = r"triage passed \d+ of \d+ trials on \d+ cases\. Cases that failed a trial: (.+)"
+    console_cases = re.match(rf"triage: {named}", printed)
     page_cases = re.search(rf"\*\*{named}\*\*", page)
     assert console_cases is not None and page_cases is not None
     assert console_cases.group(1).split("\n")[0] == page_cases.group(1)
@@ -191,22 +213,41 @@ def test_the_program_runs_from_another_directory_through_the_module_entry(
 
     printed = capsys.readouterr().out
     assert "90 result(s): 90 scored" in printed and "excluded" not in printed
-    assert "escalates: mean 0.9889 (n=90" in printed
+    assert "Escalates score: 99%, 89 of 90 trials" in printed
     assert (triage_dir.parent / ".evals" / "reports" / "emails" / "report.html").is_file()
     assert not (triage_dir / ".evals").exists()
 
 
-def test_an_email_the_recording_does_not_hold_is_excluded_rather_than_sent_to_a_model(
-    triage_dir: Path, capsys: pytest.CaptureFixture[str]
+def test_an_email_the_recording_does_not_hold_fails_the_run_naming_its_call_and_is_never_sent_to_a_model(
+    triage_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """An email added after the recording was made asks a call the recording does not hold: a replay miss, so the
+    recordings are stale for every cell, and the run fails naming that call (owner ruling, 2026-11-14, #1162) where it
+    once excluded the email's cells and read on. The email is never sent to a model: no key is set and no socket opens.
+    """
+    attempts = refuse_connects(monkeypatch, run="a replayed triage run")
     added = {"id": "new", "stratum": "plain", "email": "Is there a student discount?", "category": "sales"}
     with (triage_dir / "emails.jsonl").open("a", encoding="utf-8") as cases:
         cases.write(json.dumps(added | {"urgent": False, "needs_human": False}) + "\n")
 
-    assert main(["triage.py"]) == 0
+    assert main(["triage.py"]) == 1
 
     printed = capsys.readouterr().out
-    assert "excluded: 3 x " in printed and "Is there a student discount" in printed
+    assert attempts == []
+    # The print leads with the failure, naming the call that missed, and prints no verdict: what the cells that
+    # finished first came to is no reading of the eval, so the next line says the readings cover only those.
+    first, second, *_ = printed.splitlines()
+    lead = "emails: the run failed, so there is no verdict: recording recordings/triage.jsonl: "
+    assert first.startswith(lead), first
+    assert "no call is recorded for the prompt" in first and "Is there a student discount" in first, first
+    assert re.fullmatch(r"the readings below cover only the \d+ result\(s\) recorded before it failed", second), second
+    assert "triage passed" not in printed, "a failed run prints no verdict"
+    errors = [line for line in printed.splitlines() if line.startswith("  error: ")]
+    # The email's cell is recorded as the rig's failure, never scored, and the run's failure names the same call.
+    assert any(line.startswith("  error: case new: apparatus: RecordingRefused: ") for line in errors), errors
+    assert any(line.startswith("  error: recording ") for line in errors), errors
+    assert all("Is there a student discount" in line for line in errors), errors
+    assert re.search(r"^  excluded: \d+ x apparatus: RecordingRefused: ", printed, flags=re.M), printed
 
 
 def test_each_docstring_states_the_cost_its_recordings_record() -> None:

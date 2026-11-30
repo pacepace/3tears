@@ -22,7 +22,7 @@ cover the durable carve-out at integration level.
 - monotonicity under contention: 50 random bumps from two writers
   yield strictly-monotonic last-seen on every listener.
 
-requires docker; gated by ``pytest.mark.integration``.
+needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by ``pytest.mark.integration``.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ async def pg_schema(db_container: str) -> AsyncIterator[tuple[str, str]]:
         runner = MigrationRunner()
         registered = register_epoch(runner)
         store = _AsyncpgStore(conn)
-        count = await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
+        count = await runner.apply_for_platform_schema(store)
         # a fresh schema takes every epoch migration
         assert count == len(registered.versions), (
             f"expected {len(registered.versions)} epoch migrations, applied {count}"

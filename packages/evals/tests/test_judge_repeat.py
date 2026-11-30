@@ -46,7 +46,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.analysis import JudgeKey, judge_agreement, judge_evidence_tiers, judge_self_agreement
-from threetears.evals.kernel import EvalStorage, JobLeases
+from threetears.evals.kernel import EvalStorage, JobLeases, run_pages
 from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink, CellSpanWindow, VariantConfig
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.errors import ConflictError, StorageError, ValidationFailedError
@@ -67,7 +67,7 @@ from threetears.evals.schema.models import (
     RubricDim,
     RubricScore,
 )
-from threetears.evals.schema.completion import ProviderFailure
+from threetears.evals.schema.completion import ProviderFailure, StopReason
 from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.ops import OpsHost, await_job, judge_repeat
 from threetears.evals.run import JudgeRepeatReport, estimate_judge_repeat, judge_repeat_work, run_job_work
@@ -76,10 +76,12 @@ from threetears.evals.run.judge_service import JudgeService, builtin_judge_confi
 from threetears.evals.run.launch import build_judge_service
 from threetears.evals.run.runner import RunnerOptions, run_one_result
 from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.bound_client_support import ClientDouble
 from packages.evals.tests.factories import make_eval_run
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.launch import toyhost_launch_host
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.run_pages_support import BatchRecordingStore
 
 _SCOPE = "scope-repeat"
 _KIND = "repeat-probe"
@@ -109,7 +111,8 @@ _EVIDENCE = JudgeEvidence(
 @dataclass(frozen=True)
 class _Completion:
     content: str
-    stop_reason: str = "end_turn"
+    stop_reason: StopReason = "end_turn"
+    price_source: str | None = None
     temperature: float | None = None
     input_tokens: int = 10
     output_tokens: int = 5
@@ -120,7 +123,7 @@ class _Completion:
 
 
 @dataclass
-class _PricedJudge:
+class _PricedJudge(ClientDouble):
     """A judge client that prices every call at ``ceiling`` and scores each case by its variation.
 
     The score for a case is read off the ``party=`` value its prompt carries, so twenty cases can carry
@@ -167,6 +170,7 @@ class _Kind:
 
     def __init__(self, judged_artifact: JudgedArtifact) -> None:
         self.judged_artifact = judged_artifact
+        self.max_concurrent_cells: int | None = 1
 
     async def prepare(
         self,
@@ -200,6 +204,7 @@ def _describe_account_refusal(exc: BaseException) -> ProviderFailure:
 
 #: What the other writer appends while the repeat is between its read and its write.
 _OTHER_WRITERS_REPEAT = JudgeRepeat(
+    repeated_at="2026-08-01T00:00:00+00:00",
     judge_model="judge/other-writer",
     scores=[
         RepeatedScore(
@@ -366,7 +371,7 @@ def _total(cases: int, dims: int = 1) -> float:
 
 
 class TestARepeatRunsAsAJob:
-    async def test_the_operation_returns_a_job_at_once_and_its_result_is_the_report(self):
+    async def test_the_operation_returns_a_job_at_once_and_its_result_is_the_report(self) -> None:
         """``ops.judge_repeat`` waited on the model inside the call; it starts a job, as every judge operation does."""
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
@@ -386,7 +391,7 @@ class TestARepeatRunsAsAJob:
 
 
 class TestARepeatMeasuresTheJudgeAndChangesNothing:
-    async def test_each_scored_dim_is_asked_again_exactly_as_first_asked_and_recorded_beside_its_score(self):
+    async def test_each_scored_dim_is_asked_again_exactly_as_first_asked_and_recorded_beside_its_score(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
         before = off_loop(_results, host, run_id)
@@ -408,7 +413,7 @@ class TestARepeatMeasuresTheJudgeAndChangesNothing:
             assert entry.repeat.score == max(1, first.score - 1)
         assert (report.scores_repeated, report.scores_unanswered) == (2, 0)
 
-    async def test_a_dim_the_judge_could_not_tell_on_is_not_repeated(self):
+    async def test_a_dim_the_judge_could_not_tell_on_is_not_repeated(self) -> None:
         judge = _PricedJudge(cannot_tell={_DIM})
         host, run_id = await _judged_run(judge, judged_artifact=JudgedArtifact.TRANSCRIPT)
         judge.calls.clear()
@@ -418,7 +423,7 @@ class TestARepeatMeasuresTheJudgeAndChangesNothing:
 
         assert {dim for dim, _, _ in judge.calls} == {TRANSCRIPT_DIM_ID, OUTCOME_DIM_ID}
 
-    async def test_every_call_is_a_ledger_row_under_judge_stamped_with_the_run(self):
+    async def test_every_call_is_a_ledger_row_under_judge_stamped_with_the_run(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
         judge.calls.clear()
@@ -432,7 +437,7 @@ class TestARepeatMeasuresTheJudgeAndChangesNothing:
         }
         assert report.cost_usd == pytest.approx(sum(row.cost_usd or 0 for row in rows))
 
-    async def test_a_parse_retry_is_priced_and_ledgered_too(self):
+    async def test_a_parse_retry_is_priced_and_ledgered_too(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=1)
         judge.calls.clear()
@@ -444,7 +449,7 @@ class TestARepeatMeasuresTheJudgeAndChangesNothing:
         assert len(off_loop(host.storage.query_out_of_run_spend, _SCOPE, purpose="judge")) == 2
         assert report.scores_repeated == 1
 
-    async def test_a_repeat_losing_a_write_race_is_re_applied_to_the_newer_result(self):
+    async def test_a_repeat_losing_a_write_race_is_re_applied_to_the_newer_result(self) -> None:
         judge = _PricedJudge()
         storage = _ConflictOnce()
         host, run_id = await _judged_run(judge, cases=1, storage=storage)
@@ -459,7 +464,7 @@ class TestARepeatMeasuresTheJudgeAndChangesNothing:
 
 
 class TestWhatWasPaidForIsReported:
-    async def test_a_result_that_cannot_be_read_back_is_unwritten_and_the_report_still_returns(self):
+    async def test_a_result_that_cannot_be_read_back_is_unwritten_and_the_report_still_returns(self) -> None:
         judge = _PricedJudge()
         storage = _UnreadableOnce()
         host, run_id = await _judged_run(judge, cases=2, storage=storage)
@@ -473,7 +478,7 @@ class TestWhatWasPaidForIsReported:
         assert report.repeated == [readable.id]
         assert report.calls_made == len(judge.calls) == 2, "both paid calls are on the report"
 
-    async def test_a_paid_call_whose_ledger_row_could_not_be_written_is_still_counted_and_costed(self):
+    async def test_a_paid_call_whose_ledger_row_could_not_be_written_is_still_counted_and_costed(self) -> None:
         """The ledger lost one row; the report still counts that call and its cost, rather than a total missing it."""
         judge = _PricedJudge()
         storage = _LedgerFailsOnce()
@@ -487,7 +492,7 @@ class TestWhatWasPaidForIsReported:
         assert report.calls_made == len(judge.calls) == 2, "the call the ledger lost is on the report"
         assert report.cost_usd == pytest.approx(0.002), "both calls at the 0.001 each reported"
 
-    async def test_an_account_refusal_stops_the_repeat_before_any_later_call(self):
+    async def test_an_account_refusal_stops_the_repeat_before_any_later_call(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=3, failure_describer=_describe_account_refusal)
         order = [
@@ -510,7 +515,7 @@ class TestWhatWasPaidForIsReported:
 
 
 class TestNothingIsPaidForThatTheCapWouldRefuse:
-    async def test_at_the_cap_every_call_is_admitted(self):
+    async def test_at_the_cap_every_call_is_admitted(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=3)
         judge.calls.clear()
@@ -519,7 +524,7 @@ class TestNothingIsPaidForThatTheCapWouldRefuse:
 
         assert len(report.repeated) == 3 and len(judge.calls) == 3
 
-    async def test_a_cent_under_it_nothing_is_called_or_ledgered_or_stored(self):
+    async def test_a_cent_under_it_nothing_is_called_or_ledgered_or_stored(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=3)
         judge.calls.clear()
@@ -531,7 +536,7 @@ class TestNothingIsPaidForThatTheCapWouldRefuse:
         assert off_loop(host.storage.query_out_of_run_spend, _SCOPE) == []
         assert all(result.judge_repeats == [] for result in off_loop(_results, host, run_id))
 
-    async def test_an_unpriceable_call_under_an_enforced_cap_is_refused_before_any_call(self):
+    async def test_an_unpriceable_call_under_an_enforced_cap_is_refused_before_any_call(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
         judge.calls.clear()
@@ -541,7 +546,7 @@ class TestNothingIsPaidForThatTheCapWouldRefuse:
             await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=100.0)
         assert judge.calls == []
 
-    async def test_with_no_cap_enforced_an_unpriceable_call_is_made_and_ledgered(self):
+    async def test_with_no_cap_enforced_an_unpriceable_call_is_made_and_ledgered(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
         judge.calls.clear()
@@ -556,7 +561,7 @@ class TestNothingIsPaidForThatTheCapWouldRefuse:
 
 class TestTheEstimateIsTheRepeatsOwnAnswer:
     @pytest.mark.parametrize(("cap_delta", "starts"), [(0.0, True), (-0.01, False)])
-    async def test_it_prices_every_attempt_and_makes_no_call(self, cap_delta: float, starts: bool):
+    async def test_it_prices_every_attempt_and_makes_no_call(self, cap_delta: float, starts: bool) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=3)
         judge.calls.clear()
@@ -569,7 +574,7 @@ class TestTheEstimateIsTheRepeatsOwnAnswer:
         assert estimate.would_start is starts
         assert (estimate.refusal is None) is starts
 
-    async def test_an_unpriceable_call_has_no_ceiling(self):
+    async def test_an_unpriceable_call_has_no_ceiling(self) -> None:
         judge = _PricedJudge(ceiling=None)
         host, run_id = await _judged_run(judge)
 
@@ -579,7 +584,7 @@ class TestTheEstimateIsTheRepeatsOwnAnswer:
 
 
 class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
-    async def test_a_run_still_running_is_refused(self):
+    async def test_a_run_still_running_is_refused(self) -> None:
         judge = _PricedJudge()
         # Still being written: its process holds a lease it renews.
         lease = JobLease(holder="the-writer", expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat())
@@ -590,7 +595,7 @@ class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
             await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=1.0)
         assert judge.calls == []
 
-    async def test_a_run_that_recorded_no_request_settings_is_refused(self):
+    async def test_a_run_that_recorded_no_request_settings_is_refused(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, judge_asked_settings=None)
         judge.calls.clear()
@@ -599,7 +604,7 @@ class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
             await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=1.0)
         assert judge.calls == []
 
-    async def test_a_result_without_stored_evidence_is_named_and_left_out(self):
+    async def test_a_result_without_stored_evidence_is_named_and_left_out(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
         bare, kept = off_loop(_results, host, run_id)
@@ -618,7 +623,7 @@ class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
         (skip,) = report.skipped
         assert skip.result_id == bare.id and "stores no judge evidence" in skip.reason
 
-    async def test_a_result_judged_by_a_built_in_prompt_it_did_not_record_is_named_and_left_out(self):
+    async def test_a_result_judged_by_a_built_in_prompt_it_did_not_record_is_named_and_left_out(self) -> None:
         """A repeat pairs with the first score, so it must be asked by the built-in prompt that asked that one."""
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
@@ -635,7 +640,7 @@ class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
         (skip,) = report.skipped
         assert skip.result_id == older.id and "records no judge for" in skip.reason
 
-    async def test_a_result_outside_the_run_is_refused(self):
+    async def test_a_result_outside_the_run_is_refused(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge)
 
@@ -643,8 +648,32 @@ class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
             await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=1.0, result_ids=["elsewhere"])
 
 
+class TestARepeatReadsItsRunAPageAtATime:
+    async def test_it_plans_from_pages_and_reads_only_the_results_it_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = BatchRecordingStore()
+        judge = _PricedJudge()
+        host, run_id = await _judged_run(judge, cases=5, storage=EvalStorage(store))
+        stored = off_loop(_results, host, run_id)
+        monkeypatch.setattr(run_pages, "RUN_RESULTS_PAGE", 2)
+        store.clear()
+
+        report = await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=1.0)
+
+        assert sorted(report.repeated) == [result.id for result in stored]
+        assert store.row_reads() == [], "no read hands out the run's rows"
+        assert store.key_reads_of(run_id) == [5] and store.id_reads == [2, 2, 1], "the run walked two results a read"
+
+        store.clear()
+        named = await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=1.0, result_ids=[stored[3].id])
+
+        assert named.repeated == [stored[3].id]
+        assert store.row_reads() == [] and store.id_reads == [1], "the named result alone is read"
+
+
 class TestAgreeingRepeatsSeparateTheJudge:
-    async def test_the_stored_repeats_decide_separation(self):
+    async def test_the_stored_repeats_decide_separation(self) -> None:
         # Separation's floor: 120 results.
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=SEPARATION_MIN_RESULTS)
@@ -655,7 +684,7 @@ class TestAgreeingRepeatsSeparateTheJudge:
         (tier,) = judge_evidence_tiers(judge_agreement([], results), judge_self_agreement(results), {_KEY})
         assert (tier.separation.n, tier.separation.agreement, tier.tier) == (SEPARATION_MIN_RESULTS, 1.0, "separation")
 
-    async def test_twenty_agreeing_repeats_are_short_of_the_floor_and_say_by_how_much(self):
+    async def test_twenty_agreeing_repeats_are_short_of_the_floor_and_say_by_how_much(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=20)
 
@@ -666,7 +695,7 @@ class TestAgreeingRepeatsSeparateTheJudge:
         assert (tier.separation.agreement, tier.separation.state, tier.tier) == (1.0, "insufficient", "undetermined")
         assert tier.separation.results_needed == SEPARATION_MIN_RESULTS - 20
 
-    async def test_nineteen_repeats_do_not(self):
+    async def test_nineteen_repeats_do_not(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=20)
         ids = [result.id for result in off_loop(_results, host, run_id)][:19]
@@ -677,7 +706,7 @@ class TestAgreeingRepeatsSeparateTheJudge:
         (tier,) = judge_evidence_tiers(judge_agreement([], results), judge_self_agreement(results), {_KEY})
         assert (tier.separation.state, tier.tier) == ("insufficient", "undetermined")
 
-    async def test_two_results_repeated_ten_times_do_not(self):
+    async def test_two_results_repeated_ten_times_do_not(self) -> None:
         # Twenty agreeing pairs about two results — the shape that reached separation when the floor counted pairs.
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=4)
@@ -692,7 +721,7 @@ class TestAgreeingRepeatsSeparateTheJudge:
         assert (tier.separation.n, tier.separation.results, tier.separation.agreement) == (20, 2, 1.0)
         assert (tier.separation.state, tier.tier) == ("insufficient", "undetermined")
 
-    async def test_a_judge_declining_a_third_of_its_repeats_does_not(self):
+    async def test_a_judge_declining_a_third_of_its_repeats_does_not(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=SEPARATION_MIN_RESULTS)
         judge.cannot_tell_parties = set(range(SEPARATION_MIN_RESULTS // 3))

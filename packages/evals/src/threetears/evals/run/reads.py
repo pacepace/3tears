@@ -12,10 +12,11 @@ interprets. The host chooses what a scope is and passes it through.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
-from threetears.evals.kernel.storage import RunsRead
+from threetears.evals.kernel.run_pages import iter_stored_results
+from threetears.evals.kernel.storage import RunsPage, RunsRead
 from threetears.evals.kernel.status_filter import StatusFilterError, validate_status_filter
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.kernel.remedies import FIND_RESULT
@@ -23,6 +24,7 @@ from threetears.evals.kernel.remedies import FIND_RESULT
 if TYPE_CHECKING:
     from threetears.evals.kernel.host.eval_host import EvalHost
     from threetears.evals.schema.models import EvalResult, EvalRun, EvalRunStatus, EvalTrace
+    from threetears.evals.kernel.run_pages import RunResultsStore
     from threetears.evals.kernel.storage import ResultStore
 
 log = get_logger(__name__)
@@ -175,6 +177,55 @@ def list_runs_disclosing(
     )
 
 
+def list_runs_page(
+    host: EvalHost,
+    scope_id: str,
+    *,
+    limit: int,
+    after: tuple[Any, str] | None = None,
+    status: str | None = None,
+    include_archived: bool = False,
+    label: str | None = None,
+) -> RunsPage:
+    """One page of :func:`list_runs_disclosing`: newest first by ``(created_at, id)``, ``limit`` stored rows a page.
+
+    The status and the archive filter are predicates of the store's read
+    (:meth:`~threetears.evals.kernel.EvalStorage.query_eval_runs_page`), so a default listing's pages are full but the
+    last. The label filter runs in Python over the page, as :func:`list_runs_disclosing` runs it, so a labelled page can
+    list fewer runs than it read: ``rows`` minus the runs and the unreadable rows is how many it left out (with any
+    run whose settled status left the listing). ``after`` is where the next page starts whether or not this one was
+    narrowed, so a caller reading every page reads every run once.
+
+    :param host: As :func:`list_runs` takes it.
+    :ptype host: EvalHost
+    :param scope_id: As :func:`list_runs` takes it.
+    :ptype scope_id: str
+    :param limit: The page's size in stored rows, at least 1.
+    :ptype limit: int
+    :param after: Where the page starts: the ``after`` of the page before, or ``None`` for the first.
+    :ptype after: tuple[Any, str] | None
+    :param status: As :func:`list_runs` takes it.
+    :ptype status: str | None
+    :param include_archived: As :func:`list_runs` takes it.
+    :ptype include_archived: bool
+    :param label: As :func:`list_runs` takes it.
+    :ptype label: str | None
+    :return: The page, its runs narrowed by the label filter; ``rows`` is what the store returned.
+    :rtype: RunsPage
+    :raises ValidationFailedError: ``status`` is not one a run can carry, nor ``"all"``.
+    :raises UnreadableRunError: A run read, but writing it lost was refused by a model.
+    """
+    page = host.storage.query_eval_runs_page(
+        scope_id,
+        _listing_status_filter(status),
+        limit=limit,
+        after=after,
+        include_archived=include_archived,
+        elide_payload=host.profile.listing_elisions,
+    )
+    return page._replace(runs=_narrowed(page.runs, include_archived=True, label=label))
+
+
 def _narrowed(runs: list[EvalRun], *, include_archived: bool, label: str | None) -> list[EvalRun]:
     """``runs`` narrowed by the listing's label and archive filters, which run in Python over what the store returned."""
     if label is not None:
@@ -184,11 +235,15 @@ def _narrowed(runs: list[EvalRun], *, include_archived: bool, label: str | None)
     return [run for run in runs if not run.archived]
 
 
-def list_results(storage: ResultStore, run_id: str, scope_id: str) -> list[EvalResult]:
-    """List every result for one eval run within its scope.
+def list_results(storage: RunResultsStore, run_id: str, scope_id: str) -> list[EvalResult]:
+    """List every result for one eval run within its scope, read a page at a time in the store's order.
+
+    No read hands out more than a page (:func:`~threetears.evals.kernel.run_pages.iter_stored_results`), and the
+    list is the one a read of the whole run gave. The caller holds every result it asked for: a reader that need
+    not, walks the run's pages itself.
 
     :param storage: Eval storage backend.
-    :ptype storage: ResultStore
+    :ptype storage: RunResultsStore
     :param run_id: The eval run whose results to list.
     :ptype run_id: str
     :param scope_id: Partition key — the scope the run lives in.
@@ -196,7 +251,7 @@ def list_results(storage: ResultStore, run_id: str, scope_id: str) -> list[EvalR
     :return: Every :class:`~threetears.evals.schema.models.EvalResult` produced by the run.
     :rtype: list[EvalResult]
     """
-    return storage.query_eval_results_by_run(run_id, scope_id)
+    return list(iter_stored_results(storage, run_id, scope_id))
 
 
 def get_result(storage: ResultStore, result_id: str, scope_id: str) -> EvalResult:
@@ -259,4 +314,5 @@ __all__ = [
     "list_results",
     "list_runs",
     "list_runs_disclosing",
+    "list_runs_page",
 ]

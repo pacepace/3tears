@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import itertools
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
-from uuid import UUID, uuid4, uuid7
+from uuid import UUID
 
 import pytest
 from sqlalchemy import MetaData
@@ -51,13 +52,33 @@ from threetears.agent.acl.types import (
     RoleAssignment,
     ScopeType,
 )
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import tier_reads_total
+from threetears.core.collections.generation import GenerationMarks, GenerationVerdict
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
+from threetears.core.collections.epoch_change import EpochChange, EpochWalk
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 
 from .fake_loaders import FakeBatchingStore
+
+
+def _settle(marks: GenerationMarks, table: str, token: str | None) -> GenerationVerdict:
+    """judge ``token`` and take it as the mark unless current: a catch-up whose epochs all applied."""
+    verdict = marks.judge(table, token)
+    if verdict is not GenerationVerdict.CURRENT:
+        marks.adopt_generation(table, token)
+    return verdict
+
+
+_IDS = itertools.count(1)
+
+
+def _fresh_id() -> uuid.UUID:
+    """the next id in a fixed sequence: unique within the run, and no entropy read."""
+    return uuid.UUID(int=next(_IDS))
+
 
 _SCOPE = "hub-shapes"
 _TABLE = "access_shape_answers"
@@ -104,13 +125,13 @@ class _Estate:
     """readers in a bundle nested in two states, a reader in a third state, and a signing agent."""
 
     def __init__(self, store: _Store) -> None:
-        self.customer = uuid4()
-        self.reader, self.twin, self.other, self.agent = uuid7(), uuid7(), uuid7(), uuid4()
-        self.role = store.add_role(Role(uuid4(), "Reader", {"tool": frozenset({"read"})}, is_built_in=True)).id
-        self.other_role = store.add_role(Role(uuid4(), "Other", {"tool": frozenset({"read"})}, is_built_in=True)).id
-        self.bundle = store.add_group(Group(uuid4(), "bundle", self.customer)).id
-        self.states = [store.add_group(Group(uuid4(), f"state-{i}", self.customer)).id for i in range(3)]
-        self.signers = store.add_group(Group(uuid4(), "signers", None)).id
+        self.customer = _fresh_id()
+        self.reader, self.twin, self.other, self.agent = _fresh_id(), _fresh_id(), _fresh_id(), _fresh_id()
+        self.role = store.add_role(Role(_fresh_id(), "Reader", {"tool": frozenset({"read"})}, is_built_in=True)).id
+        self.other_role = store.add_role(Role(_fresh_id(), "Other", {"tool": frozenset({"read"})}, is_built_in=True)).id
+        self.bundle = store.add_group(Group(_fresh_id(), "bundle", self.customer)).id
+        self.states = [store.add_group(Group(_fresh_id(), f"state-{i}", self.customer)).id for i in range(3)]
+        self.signers = store.add_group(Group(_fresh_id(), "signers", None)).id
         for person in (self.reader, self.twin):
             store.add_membership(GroupMembership(self.bundle, MemberType.USER, person, self.customer))
         store.add_membership(GroupMembership(self.states[2], MemberType.USER, self.other, self.customer))
@@ -119,7 +140,11 @@ class _Estate:
         store.add_membership(GroupMembership(self.signers, MemberType.AGENT, self.agent, None))
         self.namespaces = [
             Namespace(
-                id=uuid4(), customer_id=self.customer, namespace_type="tool", owner_agent_id=None, owner_namespace=None
+                id=_fresh_id(),
+                customer_id=self.customer,
+                namespace_type="tool",
+                owner_agent_id=None,
+                owner_namespace=None,
             )
             for _ in range(3)
         ]
@@ -128,7 +153,7 @@ class _Estate:
             for group in (self.states[index], self.signers):
                 store.add_assignment(
                     RoleAssignment(
-                        id=uuid4(),
+                        id=_fresh_id(),
                         role_id=role,
                         group_id=group,
                         scope_type=ScopeType.NAMESPACE,
@@ -171,14 +196,14 @@ class _Replica:
 def _sighted(registry: CollectionRegistry, token: str = "inc:0") -> None:
     for table in _TABLES:
         registry.generation_marks.follow(table)
-        registry.generation_marks.settle(table, token)
+        _settle(registry.generation_marks, table, token)
 
 
 async def _replica(bus: FakeNatsClient, store: _Store, *, token: str = "inc:0") -> _Replica:
-    l1 = SQLiteBackend(db_name=f"shapes-l1-{uuid.uuid4().hex}")
+    l1 = SQLiteBackend(db_name=f"shapes-l1-{_fresh_id().hex}")
     l1.initialize(MetaData())
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)
     actors = ShapeActors(store)
     acl = AclCache(membership_loader=actors, grant_loader=store)
     dependencies = ShapeDependencies(registry, _TABLES)
@@ -191,7 +216,7 @@ async def _replica(bus: FakeNatsClient, store: _Store, *, token: str = "inc:0") 
         actors=actors,
         dependencies=dependencies,
     )
-    await registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(bus)
     _sighted(registry, token)
     # the access cache is bound and followed first, as a host follows it, so a row reaches it first
     bind_acl_cache_to_access_tables(registry, acl)
@@ -235,9 +260,9 @@ async def _ask(
 
 
 def _row(
-    table: str, *, generation: str | None, ids: list[str] | None = None, **columns: str
+    table: str, *, generation: str | None, ids: list[str] | None = None, **columns: str | None
 ) -> CacheInvalidationMessage:
-    ids = ids if ids is not None else [f"{uuid4()}"]
+    ids = ids if ids is not None else [f"{_fresh_id()}"]
     return CacheInvalidationMessage(
         table=table, ids=ids, columns=columns, generation=generation, bump_rows=1 if generation else None
     )
@@ -246,7 +271,7 @@ def _row(
 def _assignment_row(group: UUID, generation: str | None = "inc:1") -> CacheInvalidationMessage:
     return CacheInvalidationMessage(
         table="role_assignments",
-        ids=[f"{uuid4()}"],
+        ids=[f"{_fresh_id()}"],
         columns={"group_id": f"{group}"},
         generation=generation,
         bump_rows=1 if generation else None,
@@ -426,7 +451,7 @@ class TestAChangeDropsOnlyWhatItReaches:
         await _ask(replica, estate, reader, _Computer())
         await _ask(replica, estate, other, _Computer())
         # the agent's group holds both roles, so the signer side reaches both; a role neither holds
-        replica.hear(_row("roles", generation="inc:1", ids=[f"{uuid4()}"]))
+        replica.hear(_row("roles", generation="inc:1", ids=[f"{_fresh_id()}"]))
         assert replica.answers.held == 2
         replica.hear(_row("roles", generation="inc:2", ids=[f"{estate.other_role}"]))
         assert replica.answers.held == 0
@@ -457,7 +482,18 @@ class TestAChangeDropsOnlyWhatItReaches:
         replica = await _replica(bus, store)
         shape = await estate.shape(store, estate.reader)
         await _ask(replica, estate, shape, _Computer())
-        replica.registry.settle_generation("groups", "inc:9")
+        # an epoch whose change is the whole table (a truncate, a bulk load), caught up from its record
+        whole = EpochChange(table="groups", token="inc:1", whole_table=True)
+
+        class _Log:
+            async def change(self, table_name: str, token: str) -> EpochChange | None:
+                return whole if (table_name, token) == ("groups", "inc:1") else None
+
+            async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+                return EpochWalk(changes=(whole,), complete=True)
+
+        await replica.registry.catch_up_generation("groups", "inc:1", changes=_Log())
+        assert not replica.registry.behind_on("groups")
         assert replica.answers.held == 0
         compute = _Computer()
         assert (await _ask(replica, estate, shape, compute)).outcome is ShapeAnswerOutcome.DERIVED
@@ -476,7 +512,7 @@ class TestADropThatMovedNoMark:
         compute = _Computer()
         assert (await _ask(replica, estate, shape, compute)).outcome is ShapeAnswerOutcome.UNCACHED
         assert compute.calls == 1
-        replica.hear(_row("groups", generation="inc:1", ids=["platform", f"{uuid4()}"]))
+        replica.hear(_row("groups", generation="inc:1", ids=["platform", f"{_fresh_id()}"]))
         assert (await _ask(replica, estate, shape, compute)).outcome is ShapeAnswerOutcome.DERIVED
         assert (await _ask(replica, estate, shape, compute)).outcome is ShapeAnswerOutcome.L1
 
@@ -531,7 +567,7 @@ class TestAStaleAnswerIsNeverServedByAReplicaThatHeardTheChange:
             key=joined.answers.l2_key(joined.answers.key_of(_KIND, estate.customer, shape))
         )
         assert raw is not None
-        stamp = json.loads(json.loads(raw)["stamp"])
+        stamp = json.loads(json.loads(without_shape_header(raw))["stamp"])
         assert set(stamp.values()) == {"inc:5"}
 
     async def test_a_row_naming_no_generation_stays_stale_until_a_later_one_is_applied(
@@ -644,31 +680,33 @@ def _reached(message: CacheInvalidationMessage) -> list[frozenset[str] | None]:
 
 
 _PERSON, _AGENT, _CHILD = (UUID(f"00000000-0000-4000-8000-00000000000{n}") for n in (1, 2, 3))
+#: the row ids of a change whose ids the reach does not read: fixed, so nothing is drawn at collection
+_ROW_IDS = ["00000000-0000-4000-8000-000000000004"]
 
 
 class TestWhatARowReaches:
     @pytest.mark.parametrize(
         ("message", "expected"),
         [
-            (_row("group_members", generation=None, member_type="user", member_id=f"{_PERSON}"), []),
+            (_row("group_members", generation=None, ids=_ROW_IDS, member_type="user", member_id=f"{_PERSON}"), []),
             (
-                _row("group_members", generation=None, member_type="agent", member_id=f"{_AGENT}"),
+                _row("group_members", generation=None, ids=_ROW_IDS, member_type="agent", member_id=f"{_AGENT}"),
                 [frozenset({f"a:{_AGENT.hex}"})],
             ),
             (
-                _row("group_members", generation=None, member_type="group", member_id=f"{_CHILD}"),
+                _row("group_members", generation=None, ids=_ROW_IDS, member_type="group", member_id=f"{_CHILD}"),
                 [frozenset({f"g:{_CHILD.hex}"})],
             ),
-            (_row("group_members", generation=None), [frozenset({"t:group_members"})]),
+            (_row("group_members", generation=None, ids=_ROW_IDS), [frozenset({"t:group_members"})]),
             (
-                _row("role_assignments", generation=None, group_id=f"{_CHILD}"),
+                _row("role_assignments", generation=None, ids=_ROW_IDS, group_id=f"{_CHILD}"),
                 [frozenset({f"g:{_CHILD.hex}"})],
             ),
-            (_row("role_assignments", generation=None), [frozenset({"t:role_assignments"})]),
+            (_row("role_assignments", generation=None, ids=_ROW_IDS), [frozenset({"t:role_assignments"})]),
             (_row("roles", generation=None, ids=[f"{_AGENT}"]), [frozenset({f"r:{_AGENT.hex}", "r:*"})]),
             (_row("groups", generation=None, ids=["platform", f"{_CHILD}"]), [frozenset({f"g:{_CHILD.hex}"})]),
             (_row("namespaces", generation=None, ids=["platform", f"{_PERSON}"]), [frozenset({"t:namespaces"})]),
-            (_row(_EXTRA, generation=None), [frozenset({f"t:{_EXTRA}"})]),
+            (_row(_EXTRA, generation=None, ids=_ROW_IDS), [frozenset({f"t:{_EXTRA}"})]),
         ],
     )
     def test_each_table(self, message: CacheInvalidationMessage, expected: list[frozenset[str] | None]) -> None:
@@ -736,11 +774,15 @@ class TestWhatIsRecorded:
         await _ask(replica, estate, shape, _Computer())
         bucket = await _bucket(bus)
         key = replica.answers.l2_key(replica.answers.key_of(_KIND, estate.customer, shape))
-        await bucket.put(key=key, value=b"{")
+        held = await bucket.get(key=key)
+        assert held is not None
+        # the entry's own shape tag, then bytes its codec cannot read: a corrupt entry, not another shape's
+        unreadable = held[: held.index(b"{")] + b"{"
+        await bucket.put(key=key, value=unreadable)
         compute = _Computer()
         assert (await _ask(other, estate, shape, compute)).outcome is ShapeAnswerOutcome.DERIVED
         assert "an access-shape L2 entry could not be decoded" in caplog.text
-        await bucket.put(key=key, value=b"{")
+        await bucket.put(key=key, value=unreadable)
         replica.hear(_assignment_row(estate.states[0]))
         await replica.settle()
         assert key not in bucket.keys()

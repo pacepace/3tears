@@ -224,9 +224,23 @@ async def test_start_ensures_a_memory_stream_by_default_with_the_dead_letter_and
         assert sub["durable"] == "app-audit-persist"
         assert sub["dead_letter_subject"] == Subjects.audit_deadletter()
         assert sub["stream"] == "ns-audit", "the ensured stream is named, sparing a stream-names lookup"
+        assert sub["fetch_timeout_seconds"] == 5.0, "an idle fetch waits five seconds unless told otherwise"
     finally:
         await handle.stop()
     assert nats.consumer.stopped
+
+
+async def test_the_fetch_timeout_reaches_the_consumer() -> None:
+    from threetears.nats import set_default_namespace
+
+    set_default_namespace("unitaudit")
+    nats = _Nats()
+    handle = await start_audit_persister(nats, _Db(), durable="app-audit-persist", fetch_timeout_seconds=0.5)
+    try:
+        [sub] = nats.subscriptions
+        assert sub["fetch_timeout_seconds"] == 0.5
+    finally:
+        await handle.stop()
 
 
 async def test_the_age_limit_reaches_the_stream_declaration() -> None:
@@ -314,9 +328,11 @@ class _ErasureDb:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self._batches = [rows, []]
         self.updates: list[tuple[Any, ...]] = []
+        self.statements: list[str] = []
 
     async def execute(self, sql: str, *args: Any) -> str:
         self.updates.append(args)
+        self.statements.append(sql)
         return "UPDATE 1"
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
@@ -344,9 +360,13 @@ async def test_erasure_applies_the_platform_rule_with_nothing_injected() -> None
     result = await anonymize_audit_rows(db, actor_user_ids=[uuid.uuid4()])
 
     assert result == AuditAnonymization(rows_matched=1, rows_changed=1)
-    [(details, address, updated_id)] = db.updates
-    assert updated_id == row_id
-    assert address is None, "an address is removed"
+    # the keyed update: the anonymized details first, the row by its id, an address removed (set NULL), and the
+    # same values again in the guard that skips a row already holding them
+    [sent] = db.updates
+    [sql] = db.statements
+    details = sent[0]
+    assert row_id in sent
+    assert '"ip_address" = NULL' in sql and "203.0.113.9" not in sent, "an address is removed"
     stored = json.loads(details)
     assert stored == {"user_id": user_id, "email": ANONYMIZED_MARKER}
 
@@ -359,3 +379,35 @@ async def test_erasure_takes_no_replacement_for_the_rule() -> None:
         await anonymize_audit_rows(  # type: ignore[call-arg]
             _ErasureDb([]), actor_user_ids=[uuid.uuid4()], anonymize=lambda details, **_: dict(details)
         )
+
+
+async def test_a_direct_writer_storing_a_detail_naming_a_person_is_refused() -> None:
+    """Flips if persist_audit_event writes an event whose details hold a key naming a person: a direct writer is held
+    to the rule publish_audit holds a producer to."""
+    from threetears.agent.audit import IdentifyingAuditDetail
+    from threetears.agent.audit.persist import persist_audit_event
+
+    db = _Db()
+    event = AuditEvent.model_validate_json(_payload()).model_copy(update={"details": {"email": "a@b.test"}})
+    with pytest.raises(IdentifyingAuditDetail):
+        await persist_audit_event(db, event)
+    assert db.executed == []
+
+
+async def test_a_consumed_event_from_a_producer_not_yet_refusing_is_stored_masked() -> None:
+    """Flips if the consumer drops (or stores as written) an event a pod mid-rollout published with a key naming a
+    person: it is kept, that value masked, every id and other value as written."""
+    from threetears.agent.audit import ANONYMIZED_MARKER
+
+    event = AuditEvent.model_validate_json(_payload())
+    member = str(uuid.uuid4())
+    payload = (
+        event.model_copy(update={"details": {"member_id": member, "email": "a@b.test", "note": "kept"}})
+        .model_dump_json()
+        .encode()
+    )
+    db, msg = _Db(), _Msg(payload)
+    await handle_audit_message(db, msg)
+    assert msg.acked and len(db.executed) == 1
+    stored = next(json.loads(arg) for arg in db.executed[0] if isinstance(arg, str) and arg.startswith("{"))
+    assert stored == {"member_id": member, "email": ANONYMIZED_MARKER, "note": "kept"}

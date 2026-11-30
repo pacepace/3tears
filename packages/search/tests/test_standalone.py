@@ -53,6 +53,7 @@ from threetears.search.contracts import (
     LocalCapExceeded,
     SearchRequest,
     SearchTransport,
+    Spend,
     StreamedResponse,
     StreamingTransport,
     TimedOut,
@@ -69,6 +70,11 @@ from packages.search.tests.searxng_payloads import TWO_RESULTS_BODY
 
 #: backoff small enough that a retry pin costs milliseconds rather than seconds.
 FAST_BACKOFF = {"initial_backoff": 0.001, "max_backoff": 0.002}
+
+#: how long a reply stalls where a test bounds the call at 0.05s or 0.1s: five times the longer bound, so the bound
+#: always ends the call first. The server serves the stall out before it closes, whatever the client did, so the
+#: stall is what each of those tests costs.
+STALL_PAST_A_SHORT_BOUND_S = 0.5
 
 
 def _transport(**kwargs: object) -> StandaloneTransport:
@@ -275,14 +281,14 @@ async def test_a_guard_refusal_is_stamped_too() -> None:
 
 async def test_a_deadline_that_elapses_raises_a_timeout_not_a_transport_failure() -> None:
     """SR-J1: a timeout is worth retrying later and a connect failure is not."""
-    async with LocalHttpServer((Reply(delay=2.0),)) as server:
+    async with LocalHttpServer((Reply(delay=STALL_PAST_A_SHORT_BOUND_S),)) as server:
         with pytest.raises(TimedOut):
             await _transport(max_attempts=1).request("GET", f"{server.base_url}/search", timeout_seconds=0.05)
 
 
 async def test_the_per_call_timeout_overrides_the_configured_one() -> None:
     """SR-G1/SR-G2: never a constant, and a caller's remaining budget wins."""
-    async with LocalHttpServer((Reply(delay=2.0),)) as server:
+    async with LocalHttpServer((Reply(delay=STALL_PAST_A_SHORT_BOUND_S),)) as server:
         with pytest.raises(TimedOut):
             await _transport(timeout_seconds=30.0, max_attempts=1).request(
                 "GET", f"{server.base_url}/search", timeout_seconds=0.05
@@ -455,7 +461,7 @@ async def test_loopback_is_refused_by_default() -> None:
             await StandaloneTransport(max_attempts=1).request("GET", f"{server.base_url}/search")
 
     assert "allow_private_addresses" in (raised.value.remediation or "")
-    assert server.requests == [], "the refusal happens before a socket is opened"
+    assert server.requests == (), "the refusal happens before a socket is opened"
 
 
 async def test_a_private_address_is_reachable_only_by_deployment_config() -> None:
@@ -956,7 +962,7 @@ async def test_a_private_address_literal_is_refused_even_through_a_proxy(no_prox
         with pytest.raises(TransportFailed, match="non-public address"):
             await StandaloneTransport(max_attempts=1).request("GET", "http://10.0.0.5/admin")
 
-    assert proxy.requests == [], "the refusal happens before anything is sent"
+    assert proxy.requests == (), "the refusal happens before anything is sent"
 
 
 @pytest.mark.parametrize("host", ["localhost", "api.localhost"])
@@ -967,7 +973,7 @@ async def test_localhost_is_refused_even_through_a_proxy(no_proxy_env: pytest.Mo
         with pytest.raises(TransportFailed, match="non-public"):
             await StandaloneTransport(max_attempts=1).request("GET", f"http://{host}/admin")
 
-    assert proxy.requests == []
+    assert proxy.requests == ()
 
 
 async def test_a_host_the_proxy_bypass_names_is_still_resolved_and_guarded(no_proxy_env: pytest.MonkeyPatch) -> None:
@@ -978,7 +984,7 @@ async def test_a_host_the_proxy_bypass_names_is_still_resolved_and_guarded(no_pr
         with pytest.raises(TransportFailed, match="non-public address"):
             await StandaloneTransport(max_attempts=1).request("GET", f"{server.base_url}/search")
 
-    assert server.requests == []
+    assert server.requests == ()
 
 
 @pytest.mark.parametrize(
@@ -994,7 +1000,7 @@ async def test_every_spelling_of_loopback_is_refused_through_a_proxy(
         with pytest.raises(TransportFailed, match="non-public"):
             await StandaloneTransport(max_attempts=1).request("GET", f"http://{host}/admin")
 
-    assert proxy.requests == [], "the refusal happens before anything is sent"
+    assert proxy.requests == (), "the refusal happens before anything is sent"
 
 
 async def test_a_name_that_resolves_locally_is_checked_even_through_a_proxy(
@@ -1012,7 +1018,7 @@ async def test_a_name_that_resolves_locally_is_checked_even_through_a_proxy(
                 "GET", "http://rebinds-to-loopback.example/admin"
             )
 
-    assert proxy.requests == []
+    assert proxy.requests == ()
 
 
 async def test_an_unresolvable_name_on_a_direct_route_still_fails(no_proxy_env: pytest.MonkeyPatch) -> None:
@@ -1077,15 +1083,17 @@ class _Network:
         self._connect = anyio.connect_tcp
         monkeypatch.setattr(anyio, "connect_tcp", self.connect_tcp)
 
-    async def connect_tcp(self, remote_host: str, remote_port: int, **kwargs: object) -> anyio.abc.SocketStream:
+    async def connect_tcp(
+        self, remote_host: str, remote_port: int, *, local_host: str | None = None
+    ) -> anyio.abc.SocketStream:
         """Connect to the loopback server ``remote_host`` stands for.
 
         :param remote_host: the host the client asked for
         :ptype remote_host: str
         :param remote_port: the port the client asked for, ignored for the route's own
         :ptype remote_port: int
-        :param kwargs: the rest of the connect call, passed through
-        :ptype kwargs: object
+        :param local_host: the local address to bind, passed through (httpcore's only other argument)
+        :ptype local_host: str | None
         :return: the connected stream
         :rtype: anyio.abc.SocketStream
         :raises ConnectionRefusedError: for a host with no route
@@ -1096,7 +1104,7 @@ class _Network:
             raise ConnectionRefusedError(f"no route to {remote_host}")
         if port == _BLACKHOLE:
             await asyncio.sleep(3600)
-        return await self._connect("127.0.0.1", port, **kwargs)  # type: ignore[arg-type]
+        return await self._connect("127.0.0.1", port, local_host=local_host)
 
 
 def _resolver(
@@ -1116,7 +1124,7 @@ def _resolver(
         if asked is not None:
             asked.append(host)
         if host not in answers:
-            raise TransportFailed(f"cannot resolve host {host!r}")
+            raise TransportFailed(f"cannot resolve host {host!r}", spend=Spend())
         return answers[host]
 
     return resolve
@@ -1157,7 +1165,7 @@ async def test_the_connection_goes_to_the_address_the_guard_checked(no_proxy_env
         transport = _guarded(_resolver({"rebind.example": (_PUBLIC,)}, asked))
         response = await transport.request("GET", "http://rebind.example/admin")
 
-    assert internal.requests == [], "the connect resolved the name again and reached the rebound address"
+    assert internal.requests == (), "the connect resolved the name again and reached the rebound address"
     assert response.status_code == 200
     assert network.connected == [_PUBLIC]
     assert asked == ["rebind.example"], "one lookup per hop: the guard's, and no other"
@@ -1181,7 +1189,7 @@ async def test_a_redirect_is_resolved_checked_and_pinned_on_its_own(no_proxy_env
         resolve = _resolver({"first.example": (_PUBLIC,), "second.example": (_OTHER_PUBLIC,)}, asked)
         response = await _guarded(resolve, max_redirects=1).request("GET", "http://first.example/start")
 
-    assert internal.requests == []
+    assert internal.requests == ()
     assert response.status_code == 200
     assert response.final_url == "http://second.example/landed"
     assert network.connected == [_PUBLIC, _OTHER_PUBLIC]
@@ -1287,7 +1295,7 @@ async def test_a_host_no_proxy_exempts_goes_direct_and_pinned(no_proxy_env: pyte
         )
 
     assert response.status_code == 200
-    assert proxy.requests == [] and internal.requests == []
+    assert proxy.requests == () and internal.requests == ()
     assert network.connected == [_PUBLIC]
 
 
@@ -1342,7 +1350,7 @@ async def test_a_proxied_request_goes_to_the_proxy_not_to_the_checked_address(no
         )
 
     assert response.status_code == 200
-    assert checked.requests == []
+    assert checked.requests == ()
     assert network.connected == ["proxy.example"]
     assert proxy.requests[0].startswith("GET http://public.example/page ")
 
@@ -1501,7 +1509,7 @@ async def test_tls_is_verified_against_the_name_while_the_socket_goes_to_the_pin
     assert network.connected == [_PUBLIC]
     assert server.server_names == ["secure.example"]
     assert "host: secure.example" in server.requests[0].lower()
-    assert internal.requests == []
+    assert internal.requests == ()
 
 
 async def test_a_certificate_for_another_name_is_still_refused_at_the_pinned_address(
@@ -1574,6 +1582,17 @@ async def _body(response: StreamedResponse) -> bytes:
     :rtype: bytes
     """
     return b"".join([chunk async for chunk in response])
+
+
+async def _next_chunk(response: StreamedResponse) -> bytes:
+    """Read the stream's next chunk, as a coroutine a task can run.
+
+    :param response: the open stream
+    :ptype response: StreamedResponse
+    :return: the next chunk
+    :rtype: bytes
+    """
+    return await anext(aiter(response))
 
 
 def test_the_transport_satisfies_all_three_seams() -> None:
@@ -1681,7 +1700,7 @@ async def test_a_per_call_stream_cap_tightens_the_deployment_cap_and_cannot_loos
 
 async def test_a_stream_whose_head_never_comes_times_out() -> None:
     """The bound covers the wait for the head, like any request."""
-    async with LocalHttpServer((Reply(delay=2.0, chunks=(b"late",)),)) as server:
+    async with LocalHttpServer((Reply(delay=STALL_PAST_A_SHORT_BOUND_S, chunks=(b"late",)),)) as server:
         with pytest.raises(TimedOut):
             await _transport(max_attempts=1).stream("POST", f"{server.base_url}/s", max_bytes=1024, timeout_seconds=0.1)
 
@@ -1765,7 +1784,7 @@ async def test_loopback_is_refused_to_a_stream_by_default() -> None:
                 "POST", f"{server.base_url}/s", max_bytes=1024
             )
 
-    assert server.requests == [], "the refusal happens before a socket is opened"
+    assert server.requests == (), "the refusal happens before a socket is opened"
     assert raised.value.egress == "warp", "a guard refusal leaves stamped, like any other"
 
 
@@ -1778,7 +1797,7 @@ async def test_a_stream_connects_to_the_address_the_guard_checked(no_proxy_env: 
         async with await transport.stream("POST", "http://rebind.example/s", max_bytes=1024) as response:
             assert await _body(response) == b"checked"
 
-    assert internal.requests == [], "the connect resolved the name again and reached the rebound address"
+    assert internal.requests == (), "the connect resolved the name again and reached the rebound address"
     assert network.connected == [_PUBLIC]
     assert asked == ["rebind.example"]
 
@@ -1851,7 +1870,7 @@ async def test_a_close_from_another_task_fails_the_read_it_interrupts() -> None:
         response = await _transport().stream("GET", f"{server.base_url}/s", max_bytes=1024)
         gate.release()
         assert await anext(aiter(response)) == b"one"
-        reader = asyncio.create_task(anext(aiter(response)))
+        reader = asyncio.create_task(_next_chunk(response))
         await asyncio.sleep(0.05)
         await response.aclose()
         with pytest.raises(TransportFailed, match="before its body ended"):
@@ -1973,7 +1992,8 @@ async def test_healthy_upstreams_leave_no_breaker_state_and_a_failing_one_keeps_
     healthy = [f"h{index}.example" for index in range(100)]
     async with LocalHttpServer((Reply(status=503, body=b""),)) as failing, LocalHttpServer() as fine:
         _Network(no_proxy_env, {_PUBLIC: _port(fine), _OTHER_PUBLIC: _port(failing)})
-        answers = {name: (_PUBLIC,) for name in healthy} | {"flaky.example": (_OTHER_PUBLIC,)}
+        answers: dict[str, tuple[str, ...]] = {name: (_PUBLIC,) for name in healthy}
+        answers["flaky.example"] = (_OTHER_PUBLIC,)
         transport = _guarded(_resolver(answers), breaker_failure_threshold=2)
         assert (await transport.request("GET", "http://flaky.example/x")).status_code == 503
         for name in healthy:

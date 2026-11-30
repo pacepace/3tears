@@ -16,7 +16,8 @@ does not cover is never answered, so each claim runs against a real nats-server:
   update adding ``sources`` to its own bucket, delete, purge, snapshot -- is refused, on its own
   buckets, on the streams it consumes and on a stream nobody declared, and nothing is copied.
 
-Gated on docker: a checkout without docker skips cleanly.
+Its server comes from ``threetears.core.testing.services``: a child process on the testament pool, a
+testcontainer elsewhere. A checkout with neither skips; the pool's integration suite fails instead.
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ from uuid import UUID
 
 import pytest
 
-from threetears.core.testing.containers import check_docker_available
 from threetears.nats import KvError, NatsClient
 from threetears.nats.kv import KvTimings
 from threetears.nats.result_delivery import result_stream_name
@@ -117,9 +117,6 @@ def _server_config(pub_allow: list[str], sub_allow: list[str]) -> str:
 
 async def test_a_pod_works_inside_the_hubs_buckets_and_manages_no_stream() -> None:
     """bind, read, write, watch and list inside; every stream-management verb refused, nothing copied."""
-    if not check_docker_available():
-        pytest.skip("Docker not available")
-
     previous_ns = get_default_namespace()
     set_default_namespace(_NS)
     try:
@@ -210,7 +207,7 @@ async def test_a_pod_works_inside_the_hubs_buckets_and_manages_no_stream() -> No
             raw = pod.raw
             copy_victim = {"sources": [{"name": f"KV_{victim}"}], "subjects": [], "storage": "memory"}
             violations = Violations()
-            probes = (
+            probes: tuple[tuple[str, dict[str, object]], ...] = (
                 (f"$JS.API.STREAM.CREATE.KV_{never_declared}", {"name": f"KV_{never_declared}", **copy_victim}),
                 (f"$JS.API.STREAM.UPDATE.KV_{own}", {"name": f"KV_{own}", **copy_victim}),
                 (f"$JS.API.STREAM.CREATE.{_NS}-exfil", {"name": f"{_NS}-exfil", **copy_victim}),

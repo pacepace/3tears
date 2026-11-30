@@ -82,17 +82,37 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from threetears.nats.errors import KvBucketNotFoundError, KvConfigMismatch, KvError
+from uuid import uuid7
+
+from pydantic import BaseModel
+
+from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
+from threetears.nats.change_log import ChangeLogEntry, ChangeLogState
+from threetears.nats.errors import (
+    KvBucketNotFoundError,
+    KvConfigMismatch,
+    KvError,
+    KvFullError,
+    KvReadRefusedError,
+    PublishError,
+)
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
 from threetears.observe import contain, get_logger
 
-__all__ = ["FakeKvBucket", "FakeNatsClient"]
+if TYPE_CHECKING:
+    from threetears.nats.client import PublishPin
+    from threetears.nats.subjects import Subject
+
+__all__ = ["FakeChangeLog", "FakeKvBucket", "FakeNatsClient", "FakeSubscription"]
 
 log = get_logger(__name__)
+
+#: the envelope a typed subscription decodes each message into
+_Envelope = TypeVar("_Envelope", bound=BaseModel)
 
 #: the bytes nats-server's memory store adds to each message's subject, headers and value when it
 #: counts a stream's size against ``max_bytes``
@@ -137,6 +157,21 @@ class _Refill:
 
     on_restored: Callable[[FakeKvBucket], Awaitable[None]]
     owed: bool = False
+
+
+def _without_one[T](held: tuple[T, ...], gone: T) -> tuple[T, ...]:
+    """``held`` without its first ``gone`` (by equality, as ``list.remove``).
+
+    :param held: the items
+    :ptype held: tuple
+    :param gone: the one to drop
+    :ptype gone: Any
+    :return: the rest, in order
+    :rtype: tuple
+    :raises ValueError: when ``held`` has no ``gone``, as ``list.remove`` does
+    """
+    at = held.index(gone)
+    return held[:at] + held[at + 1 :]
 
 
 # parity-with: threetears.nats.kv.KvBucketLike
@@ -194,16 +229,20 @@ class FakeKvBucket:
         self._storage = storage
         self._direct = direct
         self._max_bytes = max_bytes
-        self._entries: dict[str, _Entry] = {}
+        # every map below is a read-only snapshot replaced whole: a fake that changed one in place could hide the very
+        # races (a reader holding it across an await) it exists to catch. The ones that grow with keys are logged
+        # (frozen_state.logged): a write copies a key about log2(n) times, never the whole map (a 33,786-row refill held the loop
+        # 15 ms a write when each copied every key)
+        self._entries: Mapping[str, _Entry] = logged()
         # the stored size of each key's latest message (its value or its deletion marker), and their
         # total: what a bounded bucket counts against ``max_bytes``
-        self._sizes: dict[str, int] = {}
+        self._sizes: Mapping[str, int] = logged()
         self._stored_bytes = 0
         # the revision of each deleted key's marker: its latest message once its value is gone.
-        self._markers: dict[str, int] = {}
+        self._markers: Mapping[str, int] = logged()
         # the bucket-clock time the server removes a marker given a lifetime (``delete``'s
         # ``marker_ttl``), by key; a marker absent here lives as long as the bucket.
-        self._marker_expiry: dict[str, timedelta] = {}
+        self._marker_expiry: Mapping[str, timedelta] = logged()
         self._revision = 0
         self._date_created = datetime.now(UTC)
         # set by vanish(): the stream is gone until the next operation recreates it.
@@ -214,7 +253,7 @@ class FakeKvBucket:
         # TTL lapse without sleeping.
         self._elapsed = timedelta(0)
         # one queue per open watch_key iterator, keyed by the key it watches.
-        self._key_watchers: dict[str, list[asyncio.Queue[KvKeyUpdate]]] = {}
+        self._key_watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate], ...]] = frozen()
 
     async def _arrive(self) -> None:
         """what every operation does first: yield to the loop, fail if unreachable, heal if vanished.
@@ -244,8 +283,8 @@ class FakeKvBucket:
             self._vanished = False
             self._date_created = datetime.now(UTC)
             self._revision = 0
-            self._markers.clear()
-            self._marker_expiry.clear()
+            self._markers = logged()
+            self._marker_expiry = logged()
 
     def advance_clock(self, delta: timedelta) -> None:
         """move this bucket's clock forward, lapsing any per-entry TTL it passes.
@@ -271,7 +310,7 @@ class FakeKvBucket:
         entry = self._entries.get(key)
         if entry is not None and entry.expires_at is not None and self._elapsed >= entry.expires_at:
             # the server removes a lapsed entry's message, leaving no marker behind.
-            del self._entries[key]
+            self._entries = without_entry(self._entries, key)
             self._forget_size(key)
             entry = None
         return entry
@@ -305,9 +344,11 @@ class FakeKvBucket:
         expires_at = self._expiry(ttl)
         self._store_size(key, len(value))
         self._revision += 1
-        self._entries[key] = _Entry(value=value, revision=self._revision, expires_at=expires_at)
-        self._markers.pop(key, None)
-        self._marker_expiry.pop(key, None)
+        self._entries = with_entry(
+            self._entries, key, _Entry(value=value, revision=self._revision, expires_at=expires_at)
+        )
+        self._markers = without_entry(self._markers, key)
+        self._marker_expiry = without_entry(self._marker_expiry, key)
         self._notify(KvKeyUpdate(key=key, value=value, revision=self._revision))
         return self._revision
 
@@ -327,11 +368,11 @@ class FakeKvBucket:
         expires_at = self._expiry(ttl)
         self._store_size(key, len(_DELETE_MARKER_HEADERS))
         self._revision += 1
-        self._markers[key] = self._revision
+        self._markers = with_entry(self._markers, key, self._revision)
         if expires_at is None:
-            self._marker_expiry.pop(key, None)
+            self._marker_expiry = without_entry(self._marker_expiry, key)
         else:
-            self._marker_expiry[key] = expires_at
+            self._marker_expiry = with_entry(self._marker_expiry, key, expires_at)
         self._notify(KvKeyUpdate(key=key, value=None, revision=self._revision))
 
     def _store_size(self, key: str, payload: int) -> None:
@@ -362,7 +403,7 @@ class FakeKvBucket:
                 f"({self._stored_bytes} held, {size} more, bound {bound})"
             )
         self._stored_bytes += size - (old or 0)
-        self._sizes[key] = size
+        self._sizes = with_entry(self._sizes, key, size)
 
     def _forget_size(self, key: str) -> None:
         """stop counting ``key``'s message, which the server no longer holds.
@@ -372,7 +413,8 @@ class FakeKvBucket:
         :return: None
         :rtype: None
         """
-        self._stored_bytes -= self._sizes.pop(key, 0)
+        self._stored_bytes -= self._sizes.get(key, 0)
+        self._sizes = without_entry(self._sizes, key)
 
     def _marker(self, key: str) -> int | None:
         """the revision of ``key``'s deletion marker, or ``None`` once it has none or it lapsed.
@@ -385,8 +427,8 @@ class FakeKvBucket:
         expires_at = self._marker_expiry.get(key)
         if expires_at is not None and self._elapsed >= expires_at:
             # the server removes a lapsed marker as it does a lapsed entry, leaving the key nothing
-            del self._marker_expiry[key]
-            del self._markers[key]
+            self._marker_expiry = without_entry(self._marker_expiry, key)
+            self._markers = without_entry(self._markers, key)
             self._forget_size(key)
         return self._markers.get(key)
 
@@ -447,6 +489,7 @@ class FakeKvBucket:
         key: str,
         heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
         retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
+        token_wildcards: bool = False,
     ) -> AsyncGenerator[KvKeyUpdate]:
         """the key's latest message, then every later write or delete of it, until iteration stops.
 
@@ -464,13 +507,13 @@ class FakeKvBucket:
         :rtype: AsyncGenerator[KvKeyUpdate]
         :raises ValueError: when ``key`` is empty or not literal, as the real watch refuses it
         """
-        del heartbeat, retry
+        del heartbeat, retry, token_wildcards
         if not key or any(char in "*> \t\r\n" for char in key):
             raise ValueError(f"watch_key needs one literal key, got {key!r}")
         await self._arrive()
         queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
         # registered and read with no await between, so no write can fall between the two.
-        self._key_watchers.setdefault(key, []).append(queue)
+        self._key_watchers = with_entry(self._key_watchers, key, (*self._key_watchers.get(key, ()), queue))
         try:
             latest = self._latest_message(key)
             if latest is not None:
@@ -478,11 +521,11 @@ class FakeKvBucket:
             while True:
                 yield await queue.get()
         finally:
-            watchers = self._key_watchers.get(key, [])
-            if queue in watchers:
-                watchers.remove(queue)
-            if not watchers:
-                self._key_watchers.pop(key, None)
+            watchers = tuple(held for held in self._key_watchers.get(key, ()) if held is not queue)
+            if watchers:
+                self._key_watchers = with_entry(self._key_watchers, key, watchers)
+            else:
+                self._key_watchers = without_entry(self._key_watchers, key)
 
     def _expiry(self, ttl: timedelta | None) -> timedelta | None:
         """the bucket-clock removal time for an entry written now with ``ttl``.
@@ -548,10 +591,10 @@ class FakeKvBucket:
         """
         if date_created is not None and date_created.tzinfo is None:
             raise ValueError("FakeKvBucket.wipe requires a timezone-aware date_created")
-        self._entries.clear()
-        self._markers.clear()
-        self._marker_expiry.clear()
-        self._sizes.clear()
+        self._entries = logged()
+        self._markers = logged()
+        self._marker_expiry = logged()
+        self._sizes = logged()
         self._stored_bytes = 0
         self._date_created = date_created if date_created is not None else datetime.now(UTC)
         self._vanished = False
@@ -573,10 +616,10 @@ class FakeKvBucket:
         :return: None
         :rtype: None
         """
-        self._entries.clear()
-        self._markers.clear()
-        self._marker_expiry.clear()
-        self._sizes.clear()
+        self._entries = logged()
+        self._markers = logged()
+        self._marker_expiry = logged()
+        self._sizes = logged()
         self._stored_bytes = 0
         self._vanished = True
 
@@ -782,6 +825,21 @@ class FakeKvBucket:
             return (None, marker if marker is not None else 0)
         return (entry.value, entry.revision)
 
+    async def get_latest_many(
+        self, *, keys: Sequence[str], batched: bool = False
+    ) -> dict[str, tuple[bytes | None, int]]:
+        """:meth:`get_latest` of many keys, as :meth:`threetears.nats.kv.NatsKvBucket.get_latest_many` answers them.
+
+        :param keys: the keys to read
+        :ptype keys: Sequence[str]
+        :param batched: whether the real one would batch; the answers are the same either way
+        :ptype batched: bool
+        :return: each key -> ``(value, revision)``
+        :rtype: dict[str, tuple[bytes | None, int]]
+        """
+        del batched
+        return {key: await self.get_latest(key=key) for key in dict.fromkeys(keys)}
+
     async def update(self, *, key: str, value: bytes, revision: int, ttl: timedelta | None = None) -> int | None:
         """CAS update. returns new revision or ``None`` on mismatch.
 
@@ -832,7 +890,7 @@ class FakeKvBucket:
         # a real delete publishes a marker, which is the key's latest message from now on. marked
         # first: a bounded bucket may refuse the marker, and then the value stays.
         self._mark_deleted(key, marker_ttl)
-        del self._entries[key]
+        self._entries = without_entry(self._entries, key)
         return True
 
     async def put(self, *, key: str, value: bytes, ttl: timedelta | None = None) -> int:
@@ -852,9 +910,437 @@ class FakeKvBucket:
         return self._write(key, value, ttl)
 
 
-# parity-with: threetears.nats.kv.KvCapable
+def _subject_matches(pattern: str, key: str) -> bool:
+    """whether ``key`` matches the subject filter ``pattern``, as the broker matches: ``*`` one token, ``>`` the rest.
+
+    :param pattern: the filter, or a literal key
+    :ptype pattern: str
+    :param key: the key
+    :ptype key: str
+    :return: whether it matches
+    :rtype: bool
+    """
+    wanted, given = pattern.split("."), key.split(".")
+    for index, token in enumerate(wanted):
+        if token == ">":
+            return len(given) > index
+        if index >= len(given) or (token != "*" and token != given[index]):
+            return False
+    return len(given) == len(wanted)
+
+
+# parity-with: threetears.nats.kv.NatsChangeLog
+class FakeChangeLog:
+    """in-memory stand-in for :class:`threetears.nats.NatsChangeLog`: one stream, every key's history kept.
+
+    Sequences are the stream's, shared by every key; an append returns the one it took. A log is absent
+    until declared, and :meth:`vanish` takes it away as a broker restart on memory storage does.
+    """
+
+    def __init__(self, bucket: str) -> None:
+        """start absent: a log exists once declared.
+
+        :param bucket: the bucket name
+        :ptype bucket: str
+        :return: None
+        :rtype: None
+        """
+        self._bucket = bucket
+        self._present = False
+        self._incarnation = ""
+        self._continues: tuple[str, int | None] | None = None
+        self._restoring: str | None = None
+        #: the cleanup floor the owner published, and the incarnation it was published for
+        self._floor: tuple[str, int] | None = None
+        self._entries: list[ChangeLogEntry] = []
+        self._next_seq = 1
+        self._max_bytes: int | None = None
+        self._max_age: timedelta | None = None
+        self._bytes = 0
+        #: both read-only snapshots, replaced whole
+        self._seen_ids: Mapping[str, int] = frozen()
+        self._watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate], ...]] = frozen()
+        self.unreachable: Exception | None = None
+        #: a test sets it to fail appends: called with each msg_id, it returns the error to raise, or None
+        self.refuse_append: Callable[[str], Exception | None] | None = None
+        #: a test sets it to the subject patterns a pod's grant names (``s-x.>``, ``_all.groups.e``): a read of
+        #: any other key is refused as the broker refuses a subject the grant does not cover, and a read by sequence
+        #: (:meth:`at`, :meth:`next_after`) always, as no pod grant names that body-keyed verb. ``None`` grants all
+        self.granted_reads: tuple[str, ...] | None = None
+        #: every key or filter read, in order, for a test that asserts what a reader asked for
+        self.read_keys: list[str] = []
+
+    @property
+    def bucket(self) -> str:
+        """the bucket name the log is shaped as.
+
+        :return: the name
+        :rtype: str
+        """
+        return self._bucket
+
+    def _reachable(self) -> None:
+        """raise the failure a test set, as an unreachable broker would.
+
+        :return: None
+        :rtype: None
+        """
+        if self.unreachable is not None:
+            raise self.unreachable
+
+    async def declare(
+        self,
+        *,
+        max_age: timedelta,
+        max_bytes: int,
+        replicas: int | None,
+        incarnation: str | None = None,
+        first_seq: int | None = None,
+        continues: tuple[str, int | None] | None = None,
+        restoring: str | None = None,
+    ) -> ChangeLogState:
+        """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        :param max_age: how long a record is kept; recorded
+        :ptype max_age: timedelta
+        :param max_bytes: the most it holds; enforced
+        :ptype max_bytes: int
+        :param replicas: ignored by the fake
+        :ptype replicas: int | None
+        :param incarnation: the incarnation to create it under; ``None`` mints one
+        :ptype incarnation: str | None
+        :param first_seq: the first sequence it assigns; ``None`` starts at one
+        :ptype first_seq: int | None
+        :param continues: for a restore, the lost log's incarnation and the sequence its notes cover it from
+        :ptype continues: tuple[str, int | None] | None
+        :param restoring: for a restore not yet finished, the lost log's incarnation
+        :ptype restoring: str | None
+        :return: what it holds
+        :rtype: ChangeLogState
+        """
+        self._reachable()
+        if not self._present:
+            self._present = True
+            self._continues = continues
+            self._restoring = restoring
+            self._floor = None
+            self._incarnation = incarnation or f"fake-{uuid7()}"
+            self._max_bytes = max_bytes
+            self._max_age = max_age
+            self._entries = []
+            self._bytes = 0
+            self._seen_ids = frozen()
+            self._next_seq = first_seq or 1
+        state = await self.state()
+        assert state is not None
+        return state
+
+    async def state(self) -> ChangeLogState | None:
+        """what the log holds, or ``None`` when absent.
+
+        :return: the state
+        :rtype: ChangeLogState | None
+        """
+        self._reachable()
+        if not self._present:
+            return None
+        first = self._entries[0].seq if self._entries else self._next_seq
+        return ChangeLogState(
+            first_seq=first,
+            last_seq=self._next_seq - 1,
+            bytes=self._bytes,
+            max_bytes=self._max_bytes,
+            incarnation=self._incarnation,
+            continues=None if self._continues is None else self._continues[0],
+            covered_from=None if self._continues is None else self._continues[1],
+            max_age=self._max_age,
+            restoring=self._restoring,
+            cleanup_floor=self._floor[1] if self._floor is not None and self._floor[0] == self._incarnation else None,
+        )
+
+    async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
+        """say the restore is whole: the log continues ``continues`` and is no longer being restored.
+
+        :param continues: the lost log's incarnation and the sequence its notes cover it from
+        :ptype continues: tuple[str, int | None]
+        :return: what it holds after
+        :rtype: ChangeLogState
+        """
+        self._present_or_raise()
+        self._continues = continues
+        self._restoring = None
+        state = await self.state()
+        assert state is not None
+        return state
+
+    async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
+        """publish the restore window's cleanup floor F for the log's current incarnation.
+
+        :param floor: F
+        :ptype floor: int
+        :return: what it holds after
+        :rtype: ChangeLogState
+        """
+        self._present_or_raise()
+        self._floor = (self._incarnation, floor)
+        state = await self.state()
+        assert state is not None
+        return state
+
+    @property
+    def max_bytes(self) -> int | None:
+        """the byte bound it was declared with.
+
+        :return: the bound
+        :rtype: int | None
+        """
+        return self._max_bytes
+
+    @property
+    def max_age(self) -> timedelta | None:
+        """the record lifetime it was declared with.
+
+        :return: the lifetime
+        :rtype: timedelta | None
+        """
+        return self._max_age
+
+    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+        """append one record, deduplicated by ``msg_id``, and say its sequence.
+
+        :param key: the key
+        :ptype key: str
+        :param value: the record
+        :ptype value: bytes
+        :param msg_id: the append's identity
+        :ptype msg_id: str
+        :return: the sequence
+        :rtype: int
+        """
+        self._reachable()
+        if not self._present:
+            raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
+        if self.refuse_append is not None and (refusal := self.refuse_append(msg_id)) is not None:
+            raise refusal
+        if msg_id in self._seen_ids:
+            return self._seen_ids[msg_id]
+        size = len(key) + len(value) + _STORED_MESSAGE_OVERHEAD
+        if self._max_bytes is not None and self._bytes + size > self._max_bytes:
+            raise KvFullError(
+                f"change log {self._bucket} refused an append: maximum bytes exceeded", bucket=self._bucket
+            )
+        seq = self._next_seq
+        self._next_seq += 1
+        self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value))
+        self._bytes += size
+        self._seen_ids = with_entry(self._seen_ids, msg_id, seq)
+        for watched, queues in self._watchers.items():
+            if _subject_matches(watched, key):
+                for queue in queues:
+                    queue.put_nowait(KvKeyUpdate(key=key, value=value, revision=seq))
+        await _YieldOnce()
+        return seq
+
+    async def last(self, key: str) -> ChangeLogEntry | None:
+        """the newest record under ``key``.
+
+        :param key: the key
+        :ptype key: str
+        :return: the record, or ``None``
+        :rtype: ChangeLogEntry | None
+        """
+        self._granted(key)
+        self._present_or_raise()
+        return next((entry for entry in reversed(self._entries) if _subject_matches(key, entry.key)), None)
+
+    async def at(self, seq: int) -> ChangeLogEntry | None:
+        """the record at ``seq``.
+
+        :param seq: the sequence
+        :ptype seq: int
+        :return: the record, or ``None``
+        :rtype: ChangeLogEntry | None
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        return next((entry for entry in self._entries if entry.seq == seq), None)
+
+    async def next_after(self, key: str, seq: int) -> ChangeLogEntry | None:
+        """the first record under ``key`` after ``seq``.
+
+        :param key: the key
+        :ptype key: str
+        :param seq: the sequence to look past
+        :ptype seq: int
+        :return: the record, or ``None``
+        :rtype: ChangeLogEntry | None
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: its key rides in the body of a message get
+        """
+        self._by_sequence_granted()
+        self._granted(key)
+        self._present_or_raise()
+        return next((entry for entry in self._entries if _subject_matches(key, entry.key) and entry.seq > seq), None)
+
+    async def records_after(self, key: str, seq: int, upto: int) -> list[ChangeLogEntry]:
+        """every record under ``key`` (or a filter) after ``seq`` and up to ``upto``.
+
+        :param key: the key or filter
+        :ptype key: str
+        :param seq: the sequence to read past
+        :ptype seq: int
+        :param upto: the last sequence wanted
+        :ptype upto: int
+        :return: the records, in order
+        :rtype: list[ChangeLogEntry]
+        """
+        self._granted(key)
+        self._present_or_raise()
+        return [entry for entry in self._entries if seq < entry.seq <= upto and _subject_matches(key, entry.key)]
+
+    def _granted(self, key: str) -> None:
+        """record a read of ``key`` and refuse it when the test's grant does not cover it.
+
+        :param key: the key or filter read
+        :ptype key: str
+        :return: None
+        :rtype: None
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set and no pattern of it covers ``key``, as the
+            real log raises a read the server refused
+        """
+        self.read_keys.append(key)
+        if self.granted_reads is not None and not any(_subject_matches(grant, key) for grant in self.granted_reads):
+            subject = f"$KV.{self._bucket}.{key}"
+            raise KvReadRefusedError(f"permissions violation for subject {subject}", subject=subject)
+
+    def _by_sequence_granted(self) -> None:
+        """refuse a message get on a pod's connection, as the broker does.
+
+        :return: None
+        :rtype: None
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a message get
+            (``$JS.API.STREAM.MSG.GET``) carries its subject in its body, where no grant can narrow it, so
+            ``subject_permissions`` grants no pod that verb, whatever keys it reads
+        """
+        if self.granted_reads is not None:
+            subject = f"$JS.API.STREAM.MSG.GET.KV_{self._bucket}"
+            raise KvReadRefusedError(
+                f"change log KV_{self._bucket} record by sequence was refused: this connection's grant does not name "
+                f"{subject.lower()!r}",
+                subject=subject.lower(),
+            )
+
+    def _present_or_raise(self) -> None:
+        """raise as the real log does when it is absent or unreachable.
+
+        :return: None
+        :rtype: None
+        """
+        self._reachable()
+        if not self._present:
+            raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
+
+    async def watch(self, key: str) -> AsyncGenerator[KvKeyUpdate]:
+        """the newest record under ``key``, then every later one.
+
+        :param key: the key
+        :ptype key: str
+        :return: the records as key updates
+        :rtype: AsyncGenerator[KvKeyUpdate]
+        """
+        self._granted(key)
+        queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
+        self._watchers = with_entry(self._watchers, key, (*self._watchers.get(key, ()), queue))
+        try:
+            latest = await self.last(key) if self._present else None
+            if latest is not None:
+                yield KvKeyUpdate(key=key, value=latest.value, revision=latest.seq)
+            while True:
+                yield await queue.get()
+        finally:
+            self._watchers = with_entry(self._watchers, key, _without_one(self._watchers[key], queue))
+
+    def age_out(self, upto: int) -> None:
+        """drop every record up to and including sequence ``upto``, oldest first, as retention does.
+
+        :param upto: the newest sequence to drop
+        :ptype upto: int
+        :return: None
+        :rtype: None
+        """
+        gone = [entry for entry in self._entries if entry.seq <= upto]
+        self._entries = [entry for entry in self._entries if entry.seq > upto]
+        self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in gone)
+        if not self._entries:
+            self._next_seq = max(self._next_seq, upto + 1)
+
+    def vanish(self) -> None:
+        """take the log away, as a broker restart on memory storage does."""
+        self._present = False
+        self._entries = []
+        self._bytes = 0
+
+
+# parity-with: threetears.nats.capabilities.SubscriptionHandle
+class FakeSubscription:
+    """the handle :meth:`FakeNatsClient.subscribe_typed` hands back: a
+    :class:`threetears.nats.SubscriptionHandle`, as the real client's ``Subscription`` is.
+
+    :param subject: the subject subscribed, as the caller gave it
+    :ptype subject: Any
+    :param entry: the callback and envelope type this subscription registered
+    :ptype entry: tuple[Any, Any]
+    """
+
+    __slots__ = ("_subject", "entry", "_closed")
+
+    def __init__(self, *, subject: Any, entry: tuple[Any, Any]) -> None:
+        """hold the subject and the registration.
+
+        :param subject: the subject subscribed, as the caller gave it
+        :ptype subject: Any
+        :param entry: the callback and envelope type this subscription registered
+        :ptype entry: tuple[Any, Any]
+        :return: None
+        :rtype: None
+        """
+        self._subject = subject
+        self.entry = entry
+        self._closed = False
+
+    @property
+    def subject(self) -> Any:
+        """the subject subscribed, as the caller gave it.
+
+        :return: the subject
+        :rtype: Any
+        """
+        return self._subject
+
+    @property
+    def is_closed(self) -> bool:
+        """whether :meth:`FakeNatsClient.unsubscribe` has ended this subscription.
+
+        :return: True once ended
+        :rtype: bool
+        """
+        return self._closed
+
+    def mark_closed(self) -> None:
+        """end this subscription, as :meth:`FakeNatsClient.unsubscribe` does.
+
+        :return: None
+        :rtype: None
+        """
+        self._closed = True
+
+
+# parity-with: threetears.nats.kv.NatsClientLike
 class FakeNatsClient:
     """fake NATS wrapper exposing :meth:`kv_bucket` returning :class:`FakeKvBucket`.
+
+    a :class:`threetears.nats.kv.NatsClientLike`, as :class:`threetears.nats.NatsClient` is: a
+    consumer that holds its client typed by that protocol takes this fake in its tests with no cast.
 
     matches the narrow surface KV consumers depend on. the bucket
     cache mirrors :class:`NatsClient`'s internal cache: repeat
@@ -870,7 +1356,9 @@ class FakeNatsClient:
     real listener against it.
     """
 
-    def __init__(self, *, bucket_age: timedelta | None = None, declared_buckets: Iterable[str] = ()) -> None:
+    def __init__(
+        self, *, bucket_age: timedelta | None = None, declared_buckets: Iterable[str] = (), namespace: str = "test"
+    ) -> None:
         """initialize with a bucket registry holding only what a declarer already created.
 
         :param bucket_age: how long ago every bucket this client creates reports having been
@@ -895,6 +1383,9 @@ class FakeNatsClient:
             rather than every such test failing with an absent bucket that has nothing to do with
             what it tests. Each is created in the default shape (no TTL, memory storage)
         :ptype declared_buckets: Iterable[str]
+        :param namespace: what :attr:`namespace` answers, as the real client answers the namespace it
+            connected with; bucket names here are never prefixed with it
+        :ptype namespace: str
         :return: None
         :rtype: None
         :raises ValueError: when ``bucket_age`` is negative
@@ -902,22 +1393,43 @@ class FakeNatsClient:
         if bucket_age is not None and bucket_age < timedelta(0):
             raise ValueError(f"FakeNatsClient bucket_age must not be negative, got {bucket_age}")
         self._bucket_age = bucket_age
-        self._buckets: dict[str, FakeKvBucket] = {}
-        for name in declared_buckets:
-            # declared by ANOTHER identity: this client only binds them, so it never recreates one
-            self._buckets[name] = self._new_bucket(name=name, ttl=None, storage="memory", direct=None, may_create=False)
+        # every map and set below is a read-only snapshot replaced whole
+        # declared by ANOTHER identity: this client only binds them, so it never recreates one
+        self._buckets: Mapping[str, FakeKvBucket] = frozen(
+            {
+                name: self._new_bucket(name=name, ttl=None, storage="memory", direct=None, may_create=False)
+                for name in declared_buckets
+            }
+        )
+        self._namespace = namespace
         self.published: list[Any] = []
-        self._subscribers: dict[str, list[tuple[Any, Any]]] = {}
+        # every JetStream publish, in order: (subject, payload)
+        self.jetstream_published: list[tuple[Subject, bytes]] = []
+        self._subscribers: Mapping[str, tuple[tuple[Any, Any], ...]] = frozen()
         self._reconnect_callbacks: list[Callable[[], Awaitable[None]]] = []
+        #: what :meth:`ping` answers: whether the broker answers a round trip; a test sets it False for one that
+        #: has stopped answering while the connection still reads as connected
+        self.answers_ping = True
         # what the real client remembers: every bucket this client declared through
         # :meth:`ensure_kv_bucket` with a create, on memory or file storage, and so puts back after a
         # reconnect. names only -- the fake bucket carries its own config.
-        self._remembered: set[str] = set()
+        self._remembered: frozenset[str] = frozenset()
         # bucket name -> the declarer's refill (``ensure_kv_bucket(on_restored=...)``) and whether the
         # bucket is owed it, as the real client remembers it with the declaration.
-        self._refills: dict[str, _Refill] = {}
+        self._refills: Mapping[str, _Refill] = frozen()
         # bucket name -> the declaration's ``still_wanted``, asked before each restoration
-        self._still_wanted: dict[str, Callable[[], Awaitable[bool]]] = {}
+        self._still_wanted: Mapping[str, Callable[[], Awaitable[bool]]] = frozen()
+        # change log name -> its in-memory log, shared by every caller of :meth:`change_log`
+        self._change_logs: Mapping[str, FakeChangeLog] = frozen()
+
+    @property
+    def namespace(self) -> str:
+        """the subject namespace this client was given, as the real client answers the one it connected with.
+
+        :return: namespace prefix
+        :rtype: str
+        """
+        return self._namespace
 
     @property
     def remembered_declarations(self) -> frozenset[str]:
@@ -945,6 +1457,20 @@ class FakeNatsClient:
         bucket = self._buckets.get(name)
         return bucket is not None and not bucket.is_vanished
 
+    def change_log(self, name: str) -> FakeChangeLog:
+        """the change log named ``name``, as :meth:`threetears.nats.NatsClient.change_log` binds it.
+
+        :param name: the bucket name suffix; the fake skips the namespace prefix
+        :ptype name: str
+        :return: the one in-memory log by that name
+        :rtype: FakeChangeLog
+        """
+        held = self._change_logs.get(name)
+        if held is None:
+            held = FakeChangeLog(name)
+            self._change_logs = with_entry(self._change_logs, name, held)
+        return held
+
     async def restart_broker(self) -> None:
         """lose every bucket to a broker restart, put back the remembered ones, then run the reconnect hooks.
 
@@ -964,7 +1490,7 @@ class FakeNatsClient:
         :return: None
         :rtype: None
         """
-        for name, still_wanted in list(self._still_wanted.items()):
+        for name, still_wanted in self._still_wanted.items():
             if name not in self._remembered:
                 continue
             try:
@@ -981,9 +1507,9 @@ class FakeNatsClient:
                 wanted = True
             if not wanted:
                 # forgotten instead of put back, as the real restoration does
-                self._remembered.discard(name)
-                self._refills.pop(name, None)
-                del self._still_wanted[name]
+                self._remembered = self._remembered - {name}
+                self._refills = without_entry(self._refills, name)
+                self._still_wanted = without_entry(self._still_wanted, name)
         for name, bucket in self._buckets.items():
             if name in self._remembered:
                 bucket.wipe()
@@ -1015,7 +1541,7 @@ class FakeNatsClient:
         :return: None
         :rtype: None
         """
-        for name, refill in list(self._refills.items()):
+        for name, refill in self._refills.items():
             if not refill.owed:
                 continue
             try:
@@ -1029,6 +1555,18 @@ class FakeNatsClient:
                 )
                 continue
             refill.owed = False
+
+    async def ping(self, *, timeout: float | None = None) -> bool:
+        """a health probe's round trip, as the real client makes it: answered by :attr:`answers_ping`, which a test
+        sets False for a broker that has stopped answering.
+
+        :param timeout: seconds the real client would wait (its own default when None); nothing is waited on here
+        :ptype timeout: float | None
+        :return: whether the broker answered
+        :rtype: bool
+        """
+        del timeout
+        return self.answers_ping
 
     def add_reconnect_callback(self, callback: Callable[[], Awaitable[None]]) -> None:
         """register an async hook run after each reconnect, as the real client does.
@@ -1057,43 +1595,138 @@ class FakeNatsClient:
             except Exception as exc:  # noqa: BLE001 -- one bad hook must not abort the others, as in the real client
                 contain(exc, log=log, what=f"reconnect callback failed: {exc}")
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self,
+        *args: Any,
+        subject: Any = None,
+        message: BaseModel | None = None,
+        reply_to: Any = None,
+    ) -> None:
         """record a message and deliver it to this client's subscribers on that subject.
 
-        :param subject: the subject published to; stringified for the subscriber lookup
+        The real client's two forms, refused as it refuses them: ``publish(subject=..., message=...)``
+        records the model in :attr:`published`; the raw shorthand ``publish(subject, payload_bytes)``
+        delivers the bytes to each typed subscriber, decoded as its envelope, and records nothing.
+
+        :param args: the raw shorthand ``(subject, payload_bytes)``
+        :ptype args: Any
+        :param subject: the subject published to (keyword form); stringified for the subscriber lookup
         :ptype subject: Any
-        :param message: the typed envelope
-        :ptype message: Any
+        :param message: the typed envelope (keyword form)
+        :ptype message: BaseModel | None
         :param reply_to: ignored; present so the surface matches the real client
         :ptype reply_to: Any
         :return: None
         :rtype: None
+        :raises PublishError: when the positional form is not exactly ``(subject, bytes)``, or the keyword
+            form lacks ``subject`` or ``message``, as the real client raises
         """
         del reply_to
+        if args:
+            if len(args) != 2:
+                raise PublishError(
+                    f"publish positional form requires exactly (subject, payload_bytes); got {len(args)} args"
+                )
+            raw_subject, payload = args
+            if not isinstance(payload, bytes | bytearray | memoryview):
+                raise PublishError(f"publish positional payload must be bytes-like; got {type(payload).__name__}")
+            for callback, message_type in self._subscribers.get(str(raw_subject), ()):
+                await callback(message_type.model_validate_json(bytes(payload)))
+            return
+        if subject is None or message is None:
+            raise PublishError(
+                "publish requires either positional (subject, payload_bytes) or kwargs subject= and message="
+            )
         self.published.append(message)
-        for callback, message_type in list(self._subscribers.get(str(subject), [])):
+        for callback, message_type in self._subscribers.get(str(subject), ()):
             await callback(message_type.model_validate_json(message.model_dump_json()))
 
-    async def subscribe_typed(self, *, subject: Any, cb: Any, message_type: Any, **kwargs: Any) -> object:
+    async def publish_raw(
+        self,
+        *,
+        subject: Subject,
+        payload: bytes,
+        reply_to: Subject | None = None,
+        pin: PublishPin | None = None,
+    ) -> None:
+        """deliver raw bytes to this client's subscribers on that subject, decoded as each one's envelope.
+
+        The keyword form of the raw shorthand ``publish(subject, payload_bytes)``: recorded nowhere, as
+        that form is not.
+
+        :param subject: the subject published to; stringified for the subscriber lookup
+        :ptype subject: Subject
+        :param payload: the serialized message
+        :ptype payload: bytes
+        :param reply_to: ignored; present so the surface matches the real client
+        :ptype reply_to: Subject | None
+        :param pin: ignored; the fake has one connection, so order is kept anyway
+        :ptype pin: PublishPin | None
+        :return: None
+        :rtype: None
+        """
+        del reply_to, pin
+        await self.publish(subject, payload)
+
+    async def jetstream_publish(
+        self,
+        *,
+        subject: Subject,
+        payload: bytes,
+        timeout: timedelta | float = timedelta(seconds=10),
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        """record a JetStream publish in :attr:`jetstream_published`; the fake holds no stream, so it is acknowledged at once.
+
+        :param subject: the JetStream subject
+        :ptype subject: Subject
+        :param payload: the serialized message
+        :ptype payload: bytes
+        :param timeout: ignored; nothing waits for an acknowledgement
+        :ptype timeout: timedelta | float
+        :param headers: ignored; the fake keeps the payload only
+        :ptype headers: Mapping[str, str] | None
+        :return: None
+        :rtype: None
+        """
+        del timeout, headers
+        self.jetstream_published.append((subject, payload))
+
+    async def subscribe_typed(
+        self,
+        *,
+        subject: Any,
+        cb: Callable[[_Envelope], Awaitable[None]],
+        message_type: type[_Envelope],
+        queue: str | None = None,
+        max_in_flight: int | None = None,
+        deadletter_on_failure: bool = True,
+    ) -> FakeSubscription:
         """register a typed subscriber, so a real listener can run against this fake.
 
-        :param subject: the subject to subscribe to
+        :param subject: the subject to subscribe to; stringified for the lookup
         :ptype subject: Any
         :param cb: the async callback the listener supplies
-        :ptype cb: Any
+        :ptype cb: Callable[[_Envelope], Awaitable[None]]
         :param message_type: the Pydantic envelope to validate into
-        :ptype message_type: Any
-        :param kwargs: ignored; the real client takes queue groups and durable names
-        :ptype kwargs: Any
-        :return: an opaque subscription handle
-        :rtype: object
+        :ptype message_type: type[_Envelope]
+        :param queue: ignored; the fake delivers every message to every subscriber
+        :ptype queue: str | None
+        :param max_in_flight: ignored; the fake delivers inline
+        :ptype max_in_flight: int | None
+        :param deadletter_on_failure: ignored; a callback's error reaches the publisher
+        :ptype deadletter_on_failure: bool
+        :return: the subscription's handle, given back to :meth:`unsubscribe`
+        :rtype: FakeSubscription
         """
-        del kwargs
-        entry = (cb, message_type)
-        self._subscribers.setdefault(str(subject), []).append(entry)
-        return (str(subject), entry)
+        del queue, max_in_flight, deadletter_on_failure
+        entry: tuple[Any, Any] = (cb, message_type)
+        self._subscribers = with_entry(
+            self._subscribers, str(subject), (*self._subscribers.get(str(subject), ()), entry)
+        )
+        return FakeSubscription(subject=subject, entry=entry)
 
-    async def unsubscribe(self, subscription: Any) -> None:
+    async def unsubscribe(self, sub: object) -> None:
         """drop the one subscription this handle names.
 
         Only that one: two L2-live registries in one process subscribe and stop independently,
@@ -1101,30 +1734,34 @@ class FakeNatsClient:
         another kept running -- so a test written against it passed or failed for reasons
         unrelated to the code under test.
 
-        :param subscription: the handle :meth:`subscribe_typed` returned
-        :ptype subscription: Any
+        :param sub: the handle :meth:`subscribe_typed` returned; any other is ignored
+        :ptype sub: object
         :return: None
         :rtype: None
         """
-        if not isinstance(subscription, tuple) or len(subscription) != 2:
+        if not isinstance(sub, FakeSubscription) or sub.is_closed:
             return
-        subject, entry = subscription
+        sub.mark_closed()
+        subject = str(sub.subject)
         entries = self._subscribers.get(subject)
-        if entries is None or entry not in entries:
+        if entries is None or sub.entry not in entries:
             return
-        entries.remove(entry)
-        if not entries:
-            del self._subscribers[subject]
+        entries = _without_one(entries, sub.entry)
+        if entries:
+            self._subscribers = with_entry(self._subscribers, subject, entries)
+        else:
+            self._subscribers = without_entry(self._subscribers, subject)
 
     async def kv_bucket(
         self,
         *,
         name: str,
-        ttl: object | None = None,
+        ttl: timedelta | None = None,
         storage: str = "memory",
         create_if_missing: bool = True,
         history: int = 1,
         direct: bool | None = None,
+        replicas: int | None = None,
     ) -> FakeKvBucket:
         """return existing bucket or create one. idempotent.
 
@@ -1132,7 +1769,7 @@ class FakeNatsClient:
             prefix the real wrapper layers on top
         :ptype name: str
         :param ttl: recorded and reported by :attr:`FakeKvBucket.ttl`; not applied
-        :ptype ttl: object | None
+        :ptype ttl: timedelta | None
         :param storage: recorded and reported by :attr:`FakeKvBucket.storage`, so a test can
             witness which backing a caller asked for. Not otherwise applied -- the fake is
             always in-process
@@ -1143,12 +1780,18 @@ class FakeNatsClient:
         :ptype history: int
         :param direct: recorded and reported by :attr:`FakeKvBucket.direct`; not applied
         :ptype direct: bool | None
+        :param replicas: how many servers hold the bucket; checked as the real one checks it, and
+            otherwise ignored, as the fake broker is one server
+        :ptype replicas: int | None
         :return: fake bucket; the cached handle when this client opened the bucket before, as the real
             client's cache returns it without asking the broker
         :rtype: FakeKvBucket
         :raises KvBucketNotFoundError: when ``create_if_missing=False`` and the bucket was never created
+        :raises ValueError: when ``replicas`` is given and not positive, as the real one
         """
         del history
+        if replicas is not None and replicas <= 0:
+            raise ValueError(f"KV bucket {name!r} needs at least one replica, got {replicas!r}")
         bucket = self._buckets.get(name)
         if bucket is None:
             if not create_if_missing:
@@ -1158,7 +1801,7 @@ class FakeNatsClient:
             bucket = self._new_bucket(
                 name=name, ttl=ttl if isinstance(ttl, timedelta) else None, storage=storage, direct=direct
             )
-            self._buckets[name] = bucket
+            self._buckets = with_entry(self._buckets, name, bucket)
         return bucket
 
     async def ensure_kv_bucket(
@@ -1270,7 +1913,7 @@ class FakeNatsClient:
             )
         if bucket is None:
             bucket = self._new_bucket(name=name, ttl=ttl, storage=storage, direct=direct, max_bytes=max_bytes)
-            self._buckets[name] = bucket
+            self._buckets = with_entry(self._buckets, name, bucket)
         elif create_if_missing:
             # a declaration CREATES a lost bucket with its own shape; a live one keeps its TTL and
             # storage unless the declarer owns the bucket, as the real declaration reconciles them only then
@@ -1299,18 +1942,18 @@ class FakeNatsClient:
         # the real declaration replaces the client's one cached handle with one opened as it asked
         bucket.set_may_create(create_if_missing)
         if create_if_missing:
-            self._remembered.add(name)
+            self._remembered = self._remembered | {name}
             # the latest declaration's refill is the one remembered; one that keeps a refill keeps
             # whatever is still owed
             if still_wanted is None:
-                self._still_wanted.pop(name, None)
+                self._still_wanted = without_entry(self._still_wanted, name)
             else:
-                self._still_wanted[name] = still_wanted
+                self._still_wanted = with_entry(self._still_wanted, name, still_wanted)
             refill = self._refills.get(name)
             if on_restored is None:
-                self._refills.pop(name, None)
+                self._refills = without_entry(self._refills, name)
             elif refill is None:
-                self._refills[name] = _Refill(on_restored=on_restored)
+                self._refills = with_entry(self._refills, name, _Refill(on_restored=on_restored))
             else:
                 refill.on_restored = on_restored
         return bucket

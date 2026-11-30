@@ -10,7 +10,7 @@ the KV value has a size ceiling.
 so this runs the real thing. one NATS container, two collections standing
 in for two pods, and assertions on what actually crosses between them.
 
-requires docker; gated by ``pytest.mark.integration``.
+needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by ``pytest.mark.integration``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import mapbox_vector_tile
+import pyarrow as pa
 import pytest
 from shapely.geometry import Polygon
 from sqlalchemy import Column as SAColumn
@@ -33,6 +34,7 @@ from threetears.geo.collection import LayerDefinition, TileCollection
 from threetears.geo.tiles import BoundingBox, TileId, tile_bounds
 from threetears.nats import NatsClient, set_default_namespace
 from threetears.object_store.filesystem import FilesystemObjectStore
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 pytestmark = pytest.mark.integration
 
@@ -74,6 +76,7 @@ def _metadata(cache_scope: str) -> MetaData:
         SAColumn("x", Integer, primary_key=True),
         SAColumn("y", Integer, primary_key=True),
         SAColumn("mvt", LargeBinary),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -112,9 +115,9 @@ def _make_pod(
     isolated separately, by giving each test its own tile version.
     """
 
-    async def _loader(layer: str, version: int, bounds: BoundingBox) -> list[dict[str, Any]]:
+    async def _loader(layer: str, version: int, bounds: BoundingBox) -> pa.Table:
         calls.append(name)
-        return list(rows)
+        return pa.Table.from_pylist(list(rows))
 
     backend = SQLiteBackend(f"geo_tiles_{isolation}_{name}")
     backend.initialize(_metadata(cache_scope))

@@ -44,10 +44,13 @@ run locally / in the integration lane with a docker daemon available.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import AsyncIterator
+
 import asyncpg
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
+
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from threetears.agent.skills.migrations import register as register_skills
@@ -64,6 +67,8 @@ from threetears.agent.wake.tables import (
 )
 from threetears.conversations.migrations import register as register_conversations
 from threetears.core.data.migrations import MigrationRunner
+
+from packages.core.tests.dialect_support import pg_dialect
 
 from .conftest import AsyncpgStore
 
@@ -109,7 +114,8 @@ def _build_runner() -> MigrationRunner:
     runner = MigrationRunner()
     register_conversations(runner)
     register_skills(runner)
-    register_wake(runner)
+    # the factories describe the tables after the held contract step (v015 drops the unread indexes)
+    register_wake(runner, held_contract=True)
     return runner
 
 
@@ -144,7 +150,7 @@ async def _create_factory_schema(conn: asyncpg.Connection, schema: str) -> None:
     :rtype: None
     """
     metadata = _factory_metadata()
-    dialect = postgresql.dialect()
+    dialect = pg_dialect()
     # Tables in dependency order so every FK target exists before the
     # referencing table is created.
     for table_name in _FACTORY_EMIT_ORDER:
@@ -154,7 +160,7 @@ async def _create_factory_schema(conn: asyncpg.Connection, schema: str) -> None:
             await conn.execute(str(CreateIndex(index).compile(dialect=dialect)))
 
 
-async def _columns(conn: asyncpg.Connection, schema: str, table: str) -> dict[str, tuple]:
+async def _columns(conn: asyncpg.Connection, schema: str, table: str) -> dict[str, tuple[object, ...]]:
     """Return ``column_name -> (data_type, udt_name, is_nullable, default)``.
 
     ``udt_name`` distinguishes e.g. ``jsonb`` / ``bytea`` precisely and
@@ -168,7 +174,7 @@ async def _columns(conn: asyncpg.Connection, schema: str, table: str) -> dict[st
     :param table: table name
     :ptype table: str
     :return: column name -> structural signature tuple
-    :rtype: dict[str, tuple]
+    :rtype: dict[str, tuple[object, ...]]
     """
     rows = await conn.fetch(
         """
@@ -218,11 +224,29 @@ def _normalise_default(value: str | None) -> str | None:
     return base.strip()
 
 
+def _factory_not_valid() -> frozenset[str]:
+    """The foreign keys the factories declare not yet validated (``postgresql_not_valid=True``).
+
+    A ``CREATE TABLE`` validates every constraint it creates (Postgres ignores ``NOT VALID`` there), so the factory
+    schema's catalog cannot show the state; the factory declares it, and the migration schema's catalog must agree.
+
+    :return: their names
+    :rtype: frozenset[str]
+    """
+    return frozenset(
+        str(constraint.name)
+        for table in _factory_metadata().tables.values()
+        for constraint in table.constraints
+        if isinstance(constraint, sa.ForeignKeyConstraint) and constraint.dialect_options["postgresql"]["not_valid"]
+    )
+
+
 async def _constraints(
     conn: asyncpg.Connection,
     schema: str,
     table: str,
-) -> dict[str, tuple]:
+    not_valid: frozenset[str] | None = None,
+) -> dict[str, tuple[object, ...]]:
     """Return constraint signatures keyed by a stable, name-free key.
 
     Primary-key / unique constraints are matched by their structural
@@ -239,8 +263,11 @@ async def _constraints(
     :ptype schema: str
     :param table: table name
     :ptype table: str
-    :return: set-shaped dict of structural constraint signatures
-    :rtype: dict[str, tuple]
+    :param not_valid: the foreign keys declared not yet validated, for a schema built by ``CREATE TABLE`` (whose
+        catalog shows every constraint validated); None reads the state from the catalog
+    :ptype not_valid: frozenset[str] | None
+    :return: set-shaped dict of structural constraint signatures; a foreign key's carries whether it is validated
+    :rtype: dict[str, tuple[object, ...]]
     """
     rows = await conn.fetch(
         """
@@ -249,6 +276,7 @@ async def _constraints(
             c.conname,
             pg_get_constraintdef(c.oid) AS def,
             c.confdeltype,
+            c.convalidated,
             (
                 SELECT array_agg(att.attname ORDER BY k.ord)
                   FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
@@ -263,7 +291,7 @@ async def _constraints(
         schema,
         table,
     )
-    result: dict[str, tuple] = {}
+    result: dict[str, tuple[object, ...]] = {}
     for r in rows:
         contype = r["contype"]
         cols = tuple(r["cols"] or ())
@@ -283,12 +311,16 @@ async def _constraints(
             # with the current schema, which differs between the two
             # compared schemas; strip it so only the structural shape
             # (columns, referenced columns, ON DELETE action) compares.
-            fk_def = _norm_def(r["def"]).replace(f"{schema}.", "")
+            # The validation state is compared on its own: ``pg_get_constraintdef`` ends a key added ``NOT VALID``
+            # with those words, which a ``CREATE TABLE`` never shows.
+            fk_def = _norm_def(r["def"]).replace(f"{schema}.", "").removesuffix(" NOT VALID")
+            validated = r["convalidated"] if not_valid is None else r["conname"] not in not_valid
             result[f"f:{r['conname']}"] = (
                 "f",
                 r["conname"],
                 fk_def,
                 r["confdeltype"],
+                validated,
             )
     return result
 
@@ -375,7 +407,7 @@ async def _apply_both_schemas(
         await conn.execute(f'SET search_path TO "{migration_schema}", public')
         store = AsyncpgStore(conn)
         runner = _build_runner()
-        applied = await runner.apply_for_agent_schema(store)  # type: ignore[arg-type]
+        applied = await runner.apply_for_agent_schema(store)
         assert applied > 0
 
         await conn.execute(f'SET search_path TO "{factory_schema}", public')
@@ -385,15 +417,15 @@ async def _apply_both_schemas(
 
 
 @pytest.fixture
-async def two_schemas(pg_url: str):  # noqa: ANN201 -- async-gen fixture
+async def two_schemas(pg_url: str) -> AsyncIterator[tuple[str, str, str]]:
     """Create two fresh schemas and drop both on teardown.
 
     :param pg_url: testcontainer URL
     :ptype pg_url: str
     :return: tuple ``(url, migration_schema, factory_schema)``
-    :rtype: tuple[str, str, str]
+    :rtype: AsyncIterator[tuple[str, str, str]]
     """
-    base = f"wk_par_{id(object())}".lower()
+    base = f"wk_par_{uuid.uuid4().hex}".lower()
     migration_schema = f"{base}_mig"
     factory_schema = f"{base}_fac"
     conn = await asyncpg.connect(pg_url)
@@ -443,7 +475,7 @@ class TestFactoryMigrationParity:
         conn = await asyncpg.connect(url)
         try:
             mig_cons = await _constraints(conn, mig, table)
-            fac_cons = await _constraints(conn, fac, table)
+            fac_cons = await _constraints(conn, fac, table, _factory_not_valid())
         finally:
             await conn.close()
         assert mig_cons == fac_cons

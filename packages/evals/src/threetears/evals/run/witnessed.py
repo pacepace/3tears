@@ -38,12 +38,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Literal
 
 from threetears.evals.kernel.candidate_kind import CandidateOutput
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host.eval_host import EvalHost
+from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.schema.traces import CellTrace
 from threetears.evals.kernel.identity import resolve_variant_identity
 from threetears.evals.schema.models import (
@@ -71,6 +73,8 @@ from threetears.evals.run.rejudge import (
     recorded_judged_dims,
 )
 from threetears.evals.kernel.offload import run_blocking
+from threetears.evals.kernel.run_pages import iter_stored_results
+from threetears.evals.kernel.usage_capture import maybe_billed_usd
 from threetears.evals.run.runner import (
     DEFAULT_JUDGE_CONCURRENCY,
     assemble_completed_cell,
@@ -79,6 +83,7 @@ from threetears.evals.run.runner import (
     judge_witnessed_output,
     refuse_engine_derived_host_measures,
     refuse_inner_agent_usage,
+    refuse_misfit_host_measures,
 )
 
 #: The stop causes only a conversation the engine drove produces — its simulator's two, and its run's cost cap
@@ -384,9 +389,10 @@ async def record_witnessed_cell(
     hold_to_declaration(candidate_kind, judged_artifact, output)
     # Every refusal the assembly would make of this output, made BEFORE the judge is paid for — as the
     # runner makes them before its judge phase — so no judgement is bought for a record that cannot be
-    # built. The assembly makes the two kind refusals again; the variant is handed to it, not re-derived.
+    # built. The assembly makes these three refusals again; the variant is handed to it, not re-derived.
     refuse_inner_agent_usage(output.telemetry.usage)
     refuse_engine_derived_host_measures(output.host_measures)
+    refuse_misfit_host_measures(output.host_measures, host.profile.measures)
     # Read off the run exactly as execute_run reads it, so the two key a cell the same way.
     variant = resolve_variant_identity(run=run, profile=host.profile)
 
@@ -395,6 +401,7 @@ async def record_witnessed_cell(
             run,
             test_case,
             output,
+            measures=host.profile.measures,
             goal_checks=goal_checks,
             candidate_kind=candidate_kind,
             k_iteration=k_iteration,
@@ -448,7 +455,11 @@ async def record_witnessed_cell(
             # The host's defect is raised to it, and no cell is recorded; but the judge calls made before it was
             # found were paid for, so they count against the run's judge ceiling as a judged cell's would.
             if settled:
-                judging.count_unrecorded(fold_judge_outcomes(settled).cost_usd)
+                fold = fold_judge_outcomes(settled)
+                # Beside their cost, what their dropped sends may have billed, as a judged cell's judging counts it.
+                judging.count_unrecorded(
+                    None if fold.cost_usd is None else fold.cost_usd + maybe_billed_usd(fold.usage, {"judge"})
+                )
             raise
         result, trace = assemble(judged, judge_ms, template.goal_state_checks)
         judging.count(result)
@@ -486,6 +497,7 @@ def _assembled(
     test_case: EvalTestCase,
     output: CandidateOutput,
     *,
+    measures: MeasureRegistry,
     goal_checks: Sequence[str],
     candidate_kind: str,
     k_iteration: int,
@@ -508,6 +520,8 @@ def _assembled(
     :ptype test_case: EvalTestCase
     :param output: What the candidate produced.
     :ptype output: CandidateOutput
+    :param measures: The host's measure registry, which types each of the output's ``host_measures``.
+    :ptype measures: MeasureRegistry
     :param goal_checks: The goal checks of the template the run is judged against; empty for an unjudged run.
     :ptype goal_checks: Sequence[str]
     :param candidate_kind: The kind the run stamped.
@@ -548,6 +562,7 @@ def _assembled(
         variant=variant,
         judge_model=run.judge_model,
         output=output,
+        measures=measures,
         goal_checks=goal_checks,
         judged_artifact=judged_artifact,
         rate_table=external_rates,
@@ -576,7 +591,10 @@ def _judge_spend(result: EvalResult) -> float | None | Literal[False]:
     judging = [row.cost_usd for row in result.usage if row.role == "judge"]
     if not judging:
         return False
-    return None if None in judging else math.fsum(cost for cost in judging if cost is not None)
+    if None in judging:
+        return None
+    # Beside the rows' cost, what the judge's dropped sends may have billed, which no row's cost holds.
+    return math.fsum(cost for cost in judging if cost is not None) + maybe_billed_usd(result.usage, {"judge"})
 
 
 class WitnessedJudging:
@@ -606,13 +624,15 @@ class WitnessedJudging:
         self._lock = asyncio.Lock()
         # The judge spend of the LATEST judgement of every cell judged here, by result id — counted from here
         # rather than from the store, which holds that judgement only once the host saves it.
-        self._latest: dict[str, float | None] = {}
+        # A frozen map rebuilt whole per judged cell: O(the run's cells), as each cell's ceiling check (spent()) already
+        # is, and a cell's judging (model calls) dwarfs both.
+        self._latest: Mapping[str, float | None] = MappingProxyType({})
         # Every judgement that a later judgement of the same cell replaced: re-recording a cell judges it again,
         # and both judgements were paid for, though only the later one will be stored.
         self._superseded: list[float | None] = []
         # The judge spend of each cell the store held at the last ceiling check, by result id: what a cell
         # judged here for the first time replaces, once the host saves it.
-        self._stored: dict[str, float | None] = {}
+        self._stored: Mapping[str, float | None] = MappingProxyType({})
 
     def count(self, result: EvalResult) -> None:
         """Count ``result``'s judging as spent — what :func:`record_witnessed_cell` calls once it has judged a cell.
@@ -630,7 +650,7 @@ class WitnessedJudging:
             self._superseded.append(self._latest[result.id])
         elif result.id in self._stored:
             self._superseded.append(self._stored[result.id])
-        self._latest[result.id] = spend
+        self._latest = MappingProxyType({**self._latest, result.id: spend})
 
     def count_unrecorded(self, spend: float | None) -> None:
         """Count judging that was paid for and that no cell will carry — a judgement a protocol defect stopped.
@@ -640,7 +660,7 @@ class WitnessedJudging:
         """
         self._superseded.append(spend)
 
-    def spent(self, saved: Sequence[EvalResult]) -> list[float | None]:
+    def spent(self, saved: Iterable[tuple[str, float | None | Literal[False]]]) -> list[float | None]:
         """Every judgement of the run's cells to count against its ceiling, given what the store holds now.
 
         A cell judged here counts its latest judgement from here, whether or not the host has saved it; a cell
@@ -648,16 +668,14 @@ class WitnessedJudging:
         replaced counts too. Judgements another :class:`WitnessedJudging` made and its host has not saved, and
         what a re-judge elsewhere replaced, are beyond it — save each pair as it is recorded.
 
-        :param saved: The run's results as the store holds them.
-        :ptype saved: Sequence[EvalResult]
+        :param saved: What each of the run's results as the store holds them spent on its judge, by result id: the
+            sum of its judge rows, ``None`` when any is unpriced, ``False`` when it carries none. A pair per result,
+            so the run is read a page at a time and none of its results is kept.
+        :ptype saved: Iterable[tuple[str, float | None | Literal[False]]]
         :return: Each judgement's spend; ``None`` for an unpriced one.
         :rtype: list[float | None]
         """
-        self._stored = {}
-        for result in saved:
-            spend = _judge_spend(result)
-            if spend is not False:
-                self._stored[result.id] = spend
+        self._stored = MappingProxyType({result_id: spend for result_id, spend in saved if spend is not False})
         from_store = [spend for result_id, spend in self._stored.items() if result_id not in self._latest]
         return [*from_store, *self._latest.values(), *self._superseded]
 
@@ -675,6 +693,15 @@ class WitnessedJudging:
         """
         async with self._lock:
             yield
+
+
+def _saved_judge_spend(host: EvalHost, run: EvalRun) -> list[tuple[str, float | None | Literal[False]]]:
+    """Each stored result of the run and what it spent on its judge (:func:`_judge_spend`), read a page at a time.
+
+    Blocking: :func:`_refuse_past_the_judge_ceiling` calls it on the host's blocking executor, once per witnessed cell,
+    so the run is read a page at a time and only the pair is kept of each result.
+    """
+    return [(result.id, _judge_spend(result)) for result in iter_stored_results(host.storage, run.id, run.scope_id)]
 
 
 async def _refuse_past_the_judge_ceiling(host: EvalHost, run: EvalRun, judging: WitnessedJudging) -> None:
@@ -703,14 +730,14 @@ async def _refuse_past_the_judge_ceiling(host: EvalHost, run: EvalRun, judging: 
     if run.max_cost_usd is None:
         # The host enforces no ceiling, and the run recorded that: uncapped, as a launched run would be.
         return
-    saved = await run_blocking(host.blocking_executor, host.storage.query_eval_results_by_run, run.id, run.scope_id)
+    saved = await run_blocking(host.blocking_executor, _saved_judge_spend, host, run)
     cap = EvalRunCostCap(run.id, run.max_cost_usd, enabled=True)
     judgements = judging.spent(saved)
     for spend in judgements:
         cap.record(spend)
     breach = cap.check()
     if breach is not None:
-        cells = {result.id for result in saved} | judging.judged_ids
+        cells = {result_id for result_id, _ in saved} | judging.judged_ids
         raise BudgetStoppedError(len(cells), len(run.test_case_ids) * run.k_runs, breach)
 
 

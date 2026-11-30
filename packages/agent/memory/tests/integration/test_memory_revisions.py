@@ -22,43 +22,31 @@ from threetears.agent.memory.extraction import MemoryExtractor
 from threetears.agent.memory.revisions import RETRACTED_TAG, retract, supersede
 from threetears.agent.memory.tools import load_memory_add_tool, load_memory_keep_tool
 from threetears.agent.memory.types import MemoryConfig
+from threetears.core.collections import NO_L2
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 
-from threetears.agent.memory.migrations import register as register_memory
-from threetears.conversations.migrations import register as register_conversations
-from threetears.core.data.migrations import MigrationRunner
 
-from .conftest import AsyncpgStore
 from .memory_support import PurposeChatModelFactory, StubEmbeddings, insert_source, make_pool, make_service, vec
 
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture
-async def applied_schema(pg_schema: tuple[str, str]) -> tuple[str, str]:
-    """apply conversations + memory migrations into the per-test schema."""
-    url, schema = pg_schema
-    runner = MigrationRunner()
-    register_conversations(runner)
-    register_memory(runner)
-    conn = await asyncpg.connect(url)
-    try:
-        await conn.execute(f'SET search_path TO "{schema}", public')
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
-    finally:
-        await conn.close()
-    return url, schema
-
-
 def _collections(pool: asyncpg.Pool) -> tuple[MemoriesCollection, MemoryConsolidationsCollection]:
+    """the memories and their consolidations over ``pool``, with no L2 by design (one process, nothing to tell).
+
+    Built with no NATS client they were a wiring gap, warned of once a process at their first write (``collection
+    invalidation is silently disabled``): whichever test wrote first in its worker caught the warning, and the test that
+    asserts its tool warns of nothing failed when it was first (two YugabyteDB gate runs, 2026-11-18). ``NO_L2`` says
+    the absence is meant.
+    """
     registry = CollectionRegistry()
     registry.configure(l3_pool=pool)
     config = DefaultCoreConfig(collection_flush="ALWAYS", collection_flush_tables="")
     memories = MemoriesCollection(
-        registry=registry, config=config, authorizer=MagicMock(spec=MemoryAuthorizerDependencies)
+        registry=registry, config=config, authorizer=MagicMock(spec=MemoryAuthorizerDependencies), nats_client=NO_L2
     )
-    return memories, MemoryConsolidationsCollection(registry=registry, config=config, nats_client=None)
+    return memories, MemoryConsolidationsCollection(registry=registry, config=config, nats_client=NO_L2)
 
 
 async def _row(conn: asyncpg.Connection, memory_id: uuid.UUID) -> dict[str, Any]:

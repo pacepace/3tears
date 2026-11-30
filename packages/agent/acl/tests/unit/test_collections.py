@@ -13,6 +13,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid7
 
+import asyncpg
+import duckdb
 import pytest
 from threetears.agent.acl import (
     GroupCollection,
@@ -29,6 +31,7 @@ from threetears.agent.acl import (
 
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.scan_cache import ScanCache
+from threetears.core.keyed import ThreadedDuckDB
 
 from .collection_support import make_collection
 
@@ -141,38 +144,46 @@ def _assignment_row(
 # ---------------------------------------------------------------------------
 
 
-class TestGroupCollectionListByCustomer:
-    """``GroupCollection.list_by_customer`` filter shape."""
+class TestGroupCollectionPages:
+    """a customer's groups and every group, a keyset page at a time."""
 
     @pytest.mark.asyncio
-    async def test_returns_entities_for_customer(self) -> None:
-        """rows fanned out as ``GroupEntity`` instances."""
+    async def test_a_customers_page_is_by_name_with_a_cursor(self) -> None:
+        """one more row than the page keeps means a next page; the cursor reads past the page's last name."""
         customer_id = uuid7()
-        rows = [
-            _group_row(customer_id=customer_id, name="Group A"),
-            _group_row(customer_id=customer_id, name="Group B"),
-        ]
+        rows = [_group_row(customer_id=customer_id, name=name) for name in ("A", "B", "C")]
         pool = AsyncMock()
         pool.fetch.return_value = rows
         coll = make_collection(GroupCollection, l3_pool=pool)
 
-        result = await coll.list_by_customer(customer_id)
+        page = await coll.page_by_customer(customer_id, limit=2)
 
-        assert len(result) == 2
-        assert {e.name for e in result} == {"Group A", "Group B"}
-        pool.fetch.assert_awaited_once()
+        assert [e.name for e in page.entities] == ["A", "B"]
+        assert page.next_cursor is not None
         sql = pool.fetch.await_args.args[0]
-        assert "row_scope = 'customer'" in sql
-        assert pool.fetch.await_args.args[1] == customer_id
+        assert 't."row_scope" = $1 AND t."customer_id" = $2' in sql
+        # keyset_page orders by the name alone: the pinned columns are constants on every row
+        assert sql.endswith('ORDER BY t."name" ASC LIMIT 3'), sql
+        assert pool.fetch.await_args.args[1:] == ("customer", customer_id)
+
+        pool.fetch.return_value = rows[2:]
+        last = await coll.page_by_customer(customer_id, limit=2, cursor=page.next_cursor)
+        assert [e.name for e in last.entities] == ["C"]
+        assert last.next_cursor is None
+        assert pool.fetch.await_args.args[-1] == "B"
 
     @pytest.mark.asyncio
-    async def test_empty_when_no_rows(self) -> None:
-        """empty fetch returns empty list (not None)."""
+    async def test_every_group_pages_by_id(self) -> None:
         pool = AsyncMock()
         pool.fetch.return_value = []
         coll = make_collection(GroupCollection, l3_pool=pool)
-        result = await coll.list_by_customer(uuid7())
-        assert result == []
+        page = await coll.page_all(limit=5)
+        assert page.entities == [] and page.next_cursor is None
+        sql = pool.fetch.await_args.args[0]
+        # every group, its live rows alone (ROW_STAMPED: a deleted group is marked gone): the guard is the one condition
+        assert (
+            ' WHERE (NOT t."gone") ORDER BY t."group_id"' in sql and sql.count("WHERE") == 1 and sql.endswith("LIMIT 6")
+        )
 
 
 class TestGroupCollectionGetMany:
@@ -234,42 +245,45 @@ class TestGroupGetByName:
         cid = uuid7()
         row = _group_row(customer_id=cid, name="Tenant administrators")
         pool = AsyncMock()
-        pool.fetchrow.return_value = row
+        pool.fetch.return_value = [row]
         coll = make_collection(GroupCollection, l3_pool=pool)
         result = await coll.get_by_name("Tenant administrators", cid)
         assert result is not None
         assert result.name == "Tenant administrators"
         assert result.customer_id == cid
-        pool.fetchrow.assert_awaited_once()
-        sql = pool.fetchrow.await_args.args[0]
-        assert "name = $1" in sql
-        assert "customer_id IS NOT DISTINCT FROM $2" in sql
-        assert pool.fetchrow.await_args.args[1] == "Tenant administrators"
-        assert pool.fetchrow.await_args.args[2] == cid
+        pool.fetch.assert_awaited_once()
+        # a customer's group by the customer's own unique name index (customer_id, name)
+        sql = pool.fetch.await_args.args[0]
+        assert 't."customer_id" = $1 AND t."name" = $2' in sql
+        assert pool.fetch.await_args.args[1] == cid
+        assert pool.fetch.await_args.args[2] == "Tenant administrators"
 
     @pytest.mark.asyncio
     async def test_resolves_platform_scoped_group_with_none_customer(self) -> None:
         """a platform group resolves with ``customer_id=None`` (NULL partition).
 
-        ``IS NOT DISTINCT FROM`` rather than ``=`` is what makes this match: a
-        plain equality against NULL matches nothing.
+        ``customer_id IS NULL`` rather than ``=`` is what makes this match: a
+        plain equality against NULL matches nothing. It is also the predicate of
+        the platform's unique name index, so the read goes through it.
         """
         row = _group_row(customer_id=None, name="Platform administrators")
         row["customer_id"] = None
         row["row_scope"] = "platform"
         pool = AsyncMock()
-        pool.fetchrow.return_value = row
+        pool.fetch.return_value = [row]
         coll = make_collection(GroupCollection, l3_pool=pool)
         result = await coll.get_by_name("Platform administrators", None)
         assert result is not None
         assert result.name == "Platform administrators"
-        assert pool.fetchrow.await_args.args[2] is None
+        sql = pool.fetch.await_args.args[0]
+        assert 't."name" = $1 AND t."customer_id" IS NULL' in sql
+        assert pool.fetch.await_args.args[1:] == ("Platform administrators",)
 
     @pytest.mark.asyncio
     async def test_returns_none_when_absent(self) -> None:
         """no matching group yields ``None`` rather than raising."""
         pool = AsyncMock()
-        pool.fetchrow.return_value = None
+        pool.fetch.return_value = []
         coll = make_collection(GroupCollection, l3_pool=pool)
         result = await coll.get_by_name("does-not-exist", uuid7())
         assert result is None
@@ -308,9 +322,11 @@ class TestGroupMemberLoadForUser:
         pool = AsyncMock()
         pool.fetch.return_value = []
         coll = make_collection(GroupMemberCollection, l3_pool=pool)
-        await coll.load_for_user(uuid7())
-        sql = pool.fetch.await_args.args[0]
-        assert "member_type = 'user'" in sql
+        user = uuid7()
+        await coll.load_for_user(user)
+        sql, member_type, members = pool.fetch.await_args.args
+        assert 't."member_type" = $1' in sql
+        assert (member_type, members) == ("user", [user])
 
 
 class TestGroupMemberLoadForAgent:
@@ -334,21 +350,6 @@ class TestGroupMemberLoadForAgent:
         result = await coll.load_for_agent(agent_id)
         assert len(result) == 1
         assert result[0].member_type == MemberType.AGENT
-
-
-class TestRoleListBuiltin:
-    """``RoleCollection.list_builtin`` filters on ``is_builtin=TRUE``."""
-
-    @pytest.mark.asyncio
-    async def test_filters_builtin(self) -> None:
-        rows = [_role_row(name="Reader"), _role_row(name="Writer")]
-        pool = AsyncMock()
-        pool.fetch.return_value = rows
-        coll = make_collection(RoleCollection, l3_pool=pool)
-        result = await coll.list_builtin()
-        assert len(result) == 2
-        sql = pool.fetch.await_args.args[0]
-        assert "is_builtin = TRUE" in sql
 
 
 class TestRoleGetMany:
@@ -505,6 +506,13 @@ class TestNamespaceListIdsUnderName:
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         result = await coll.list_ids_under_name("tools.pentest")
         assert result == [node_id, child_id]
+        # keyed: the node by name and the byte range of names beneath it, never every namespace
+        assert pool.fetch.await_args.args[1:] == (
+            ["platform", "customer"],
+            "tools.pentest",
+            "tools.pentest.",
+            "tools.pentest/",
+        )
 
     @pytest.mark.asyncio
     async def test_an_empty_node_expands_to_nothing(self) -> None:
@@ -519,7 +527,7 @@ class TestNamespaceListOwnedBy:
 
     @pytest.mark.asyncio
     async def test_the_owned_rows_come_back_as_entities(self) -> None:
-        child_id = uuid7()
+        child_id, owner_id = uuid7(), uuid7()
         pool = AsyncMock()
         pool.fetch.return_value = [
             {
@@ -528,27 +536,22 @@ class TestNamespaceListOwnedBy:
                 "name": "tools.probe.example.1-0",
                 "namespace_type": "tool",
                 "owner_namespace": "agents.owner",
+                "owner_namespace_id": owner_id,
             },
         ]
         coll = make_collection(NamespaceCollection, l3_pool=pool)
-        owned = await coll.list_owned_by("agents.owner")
+        owned = await coll.list_owned_by(owner_id)
         assert [entity.id for entity in owned] == [child_id]
-        assert pool.fetch.await_args.args[1] == "agents.owner"
-
-    @pytest.mark.asyncio
-    async def test_an_empty_owner_owns_nothing_and_asks_nothing(self) -> None:
-        """an empty name must never reach the query, where it would match every row owned by ``''``."""
-        pool = AsyncMock()
-        coll = make_collection(NamespaceCollection, l3_pool=pool)
-        assert await coll.list_owned_by("") == []
-        pool.fetch.assert_not_awaited()
+        # the owner by id, bound after the two row scopes it reads across: never its name
+        assert pool.fetch.await_args.args[1:3] == (["platform", "customer"], owner_id)
+        assert '"owner_namespace_id"' in pool.fetch.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_no_pool_refuses_rather_than_answering_nothing_is_owned(self) -> None:
         """an empty list tells a teardown walker the owner is a leaf; with no pool that is a guess."""
         coll = make_collection(NamespaceCollection, l3_pool=None)
         with pytest.raises(RuntimeError, match="list_owned_by requires an L3 pool"):
-            await coll.list_owned_by("agents.owner")
+            await coll.list_owned_by(uuid7())
 
 
 class TestNamespaceSchemaInUse:
@@ -558,10 +561,11 @@ class TestNamespaceSchemaInUse:
     @pytest.mark.parametrize("named", [True, False])
     async def test_it_answers_what_the_table_says(self, named: bool) -> None:
         pool = AsyncMock()
-        pool.fetchval.return_value = named
+        # the keyed probe answers one row when a namespace names the schema, none when none does
+        pool.fetch.return_value = [{"held": 1}] if named else []
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         assert await coll.schema_in_use("agent_0123") is named
-        assert pool.fetchval.await_args.args[1] == "agent_0123"
+        assert pool.fetch.await_args.args[2] == "agent_0123"
 
     @pytest.mark.asyncio
     async def test_an_empty_schema_name_is_never_in_use_and_asks_nothing(self) -> None:
@@ -569,6 +573,7 @@ class TestNamespaceSchemaInUse:
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         assert await coll.schema_in_use("") is False
         pool.fetchval.assert_not_awaited()
+        pool.fetch.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_pool_refuses_rather_than_answering_the_schema_is_free(self) -> None:
@@ -586,7 +591,8 @@ class TestEnsureGroupRoleAssignment:
         """existing matching row wins; no INSERT; created=False."""
         existing_id = uuid7()
         pool = AsyncMock()
-        pool.fetchrow.return_value = {"assignment_id": existing_id}
+        # the grant's natural-key read (a keyed first page, through fetch) finds it held
+        pool.fetch.return_value = [{"assignment_id": existing_id}]
         coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
         assignment_id, created = await coll.ensure_group_role_assignment(
             group_id=uuid7(),
@@ -609,6 +615,7 @@ class TestEnsureGroupRoleAssignment:
         """missing row triggers INSERT and returns the id it inserted."""
         pool = AsyncMock()
         pool.fetchrow.return_value = None
+        pool.fetch.return_value = []  # no grant held, and the namespace names no customer
         pool.fetchval.side_effect = lambda sql, *args: args[1]
         coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
         coll.invalidate_cache_many = AsyncMock()
@@ -633,8 +640,17 @@ class TestEnsureGroupRoleAssignment:
     async def test_a_lost_race_answers_the_row_that_won(self) -> None:
         """the insert absorbed by the natural-key index: the winner is read back, created=False."""
         winner = uuid7()
+        rereads: list[tuple[Any, ...]] = []
+
+        async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+            # the natural-key read finds none held (nor a namespace customer); the winner read finds the winner
+            if '"date_granted"' in sql:
+                rereads.append((sql, *args))
+                return [{"row_scope": "platform", "assignment_id": winner, "date_granted": None}]
+            return []
+
         pool = AsyncMock()
-        pool.fetchrow.side_effect = [None, {"row_scope": "platform", "assignment_id": winner}]
+        pool.fetch.side_effect = fetch
         pool.fetchval.side_effect = [None]
         coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
         coll.invalidate_cache_many = AsyncMock()
@@ -647,9 +663,15 @@ class TestEnsureGroupRoleAssignment:
             managed_by="bootstrap",
         )
         assert (assignment_id, created) == (winner, False)
-        reread = pool.fetchrow.await_args_list[1]
-        assert reread.args[1:] == (group_id, role_id, "namespace", scope_id, "bootstrap")
-        assert "WHERE row_scope" not in reread.args[0]
+        (reread,) = rereads
+        sql, *args = reread
+        # the winner is read in either row scope (the natural-key index that absorbed ours spans both), by the grant
+        assert '"row_scope" = ANY($1' in sql, sql
+        # the scope written as the literal its natural-key index's predicate names (WHERE scope_type = 'namespace'),
+        # so a generic plan proves the predicate; every other pin bound
+        assert "\"scope_type\" = 'namespace'" in sql, sql
+        assert args[1:] == [group_id, role_id, scope_id, "bootstrap"]
+        assert sorted(args[0]) == ["customer", "platform"]
         # through the broker the absorbed insert still advanced the table: the winner is announced
         coll.invalidate_cache_many.assert_awaited_once_with([("platform", winner)], rows=[{"group_id": group_id}])
 
@@ -657,7 +679,7 @@ class TestEnsureGroupRoleAssignment:
     async def test_an_absorbed_insert_with_no_winner_is_not_reported_as_found(self) -> None:
         """a conflict on something other than the grant is raised, never answered as the grant."""
         pool = AsyncMock()
-        pool.fetchrow.side_effect = [None, None]
+        pool.fetch.return_value = []  # every read finds none, the winner read too
         pool.fetchval.side_effect = [None]
         coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
         with pytest.raises(RuntimeError, match="no row holds that grant"):
@@ -667,6 +689,47 @@ class TestEnsureGroupRoleAssignment:
                 scope_type="namespace",
                 scope_id=uuid7(),
             )
+
+    @pytest.mark.asyncio
+    async def test_a_yugabyte_conflict_on_the_insert_answers_the_winner(self) -> None:
+        """Flips if YugabyteDB's SerializationError on a racing insert escapes the ensure (every hub replica ensures
+        the same grant at deploy): the insert is tried again, absorbed by the winner's row, and the winner answered."""
+        winner = uuid7()
+
+        async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+            # the natural-key read finds none held (nor a namespace customer); the winner read finds the winner
+            if '"date_granted"' in sql:
+                return [{"row_scope": "customer", "assignment_id": winner, "date_granted": None}]
+            return []
+
+        pool = AsyncMock()
+        pool.fetch.side_effect = fetch
+        pool.fetchval.side_effect = [asyncpg.SerializationError("conflict with concurrently committed data"), None]
+        coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
+        coll.invalidate_cache_many = AsyncMock()
+        group_id = uuid7()
+        assignment_id, created = await coll.ensure_group_role_assignment(
+            group_id=group_id, role_id=uuid7(), scope_type="namespace", scope_id=uuid7(), managed_by="bootstrap"
+        )
+        assert (assignment_id, created) == (winner, False)
+        assert pool.fetchval.await_count == 2
+        coll.invalidate_cache_many.assert_awaited_once_with([("customer", winner)], rows=[{"group_id": group_id}])
+
+    @pytest.mark.asyncio
+    async def test_a_conflict_that_never_clears_is_raised(self) -> None:
+        """Flips if a conflict on every attempt is swallowed (the grant would be answered as held, unwritten), or the
+        insert is never tried again."""
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+        pool.fetchval.side_effect = asyncpg.SerializationError("conflict with concurrently committed data")
+        coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
+        coll.invalidate_cache_many = AsyncMock()
+        with pytest.raises(asyncpg.SerializationError):
+            await coll.ensure_group_role_assignment(
+                group_id=uuid7(), role_id=uuid7(), scope_type="namespace", scope_id=uuid7()
+            )
+        assert pool.fetchval.await_count > 1
+        coll.invalidate_cache_many.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_rejects_unsupported_scope_type(self) -> None:
@@ -766,6 +829,22 @@ class TestDeleteByGroupAndScope:
         assert keys == [("platform", ids[0]), ("platform", ids[1])]
 
     @pytest.mark.asyncio
+    async def test_a_revoke_whose_statement_raised_is_still_announced(self) -> None:
+        """Flips if a revoke announces its grants only after its statement returns: one that raised may still have
+        reached L3, and every pod would keep the grants it marked gone."""
+        ids = [uuid7(), uuid7()]
+        pool = AsyncMock()
+        pool.fetch.side_effect = [[{"assignment_id": i} for i in ids], ConnectionError("lost after the statement")]
+        coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
+        coll.invalidate_cache_many = AsyncMock()
+        group_id = uuid7()
+        with pytest.raises(ConnectionError):
+            await coll.delete_by_group_and_scope(group_id=group_id, scope_type="all", scope_id=None)
+        coll.invalidate_cache_many.assert_awaited_once_with(
+            [("platform", i) for i in ids], rows=[{"group_id": group_id}] * 2
+        )
+
+    @pytest.mark.asyncio
     async def test_managed_by_filter_appended(self) -> None:
         """``managed_by`` argument adds a fifth predicate."""
         pool = AsyncMock()
@@ -778,9 +857,12 @@ class TestDeleteByGroupAndScope:
             scope_id=uuid7(),
             managed_by="auto:agent-yaml",
         )
+        # a revoke marks its grants gone in place (ROW_STAMPED), never a DELETE: the gone flag and the risen epoch are
+        # $1 and $2, so the pins follow from $3; the scope is the literal its partial indexes' predicates name
         delete = pool.fetch.await_args_list[1]
-        assert delete.args[0].lstrip().upper().startswith("DELETE")
-        assert "managed_by = $5" in delete.args[0]
+        assert delete.args[0].lstrip().upper().startswith('UPDATE "ROLE_ASSIGNMENTS" SET "GONE" = $1')
+        assert "\"scope_type\" = 'namespace'" in delete.args[0]
+        assert '"managed_by" = $6' in delete.args[0]
         assert delete.args[-1] == "auto:agent-yaml"
 
 
@@ -820,7 +902,7 @@ class TestNamespaceCollectionFindById:
         cid = uuid7()
         row = _namespace_row(customer_id=cid)
         pool = AsyncMock()
-        pool.fetchrow.return_value = row
+        pool.fetch.return_value = [row]
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         result = await coll.find_by_id(row["namespace_id"])
         assert result is not None
@@ -829,7 +911,7 @@ class TestNamespaceCollectionFindById:
     @pytest.mark.asyncio
     async def test_returns_none_when_absent(self) -> None:
         pool = AsyncMock()
-        pool.fetchrow.return_value = None
+        pool.fetch.return_value = []
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         result = await coll.find_by_id(uuid7())
         assert result is None
@@ -843,7 +925,7 @@ class TestNamespaceGetByName:
         cid = uuid7()
         row = _namespace_row(customer_id=cid, name="ws.acme")
         pool = AsyncMock()
-        pool.fetchrow.return_value = row
+        pool.fetch.return_value = [row]
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         result = await coll.get_by_name("ws.acme")
         assert result is not None
@@ -852,7 +934,7 @@ class TestNamespaceGetByName:
     @pytest.mark.asyncio
     async def test_returns_none_when_absent(self) -> None:
         pool = AsyncMock()
-        pool.fetchrow.return_value = None
+        pool.fetch.return_value = []
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         result = await coll.get_by_name("missing")
         assert result is None
@@ -867,6 +949,8 @@ class TestNamespaceGetByNameIsCached:
         # an L1 of its own: the backend's default database is shared by every backend in the process
         cache = ScanCache(SQLiteBackend(f"ns_by_name_{uuid7().hex}"), trusted=lambda _tables: True)
         pool = AsyncMock()
+        # the name read (a keyed read_row: fetch) and the row's read by its key (fetchrow) both answer the row
+        pool.fetch.return_value = [] if row is None else [row]
         pool.fetchrow.return_value = row
         registry = MagicMock()
         registry.get_l1_backend.return_value = None
@@ -882,7 +966,7 @@ class TestNamespaceGetByNameIsCached:
 
     @staticmethod
     def _by_name(pool: AsyncMock) -> int:
-        return sum(1 for call in pool.fetchrow.await_args_list if "WHERE name = $1" in call.args[0])
+        return sum(1 for call in pool.fetch.await_args_list if 'WHERE t."name" = $1' in call.args[0])
 
     @pytest.mark.asyncio
     async def test_a_name_resolved_once_is_not_read_by_name_again(self) -> None:
@@ -916,10 +1000,11 @@ class TestNamespaceGetByNameIsCached:
         await coll.get_by_name("ws.acme")
         renamed = {**row, "name": "ws.renamed"}
 
-        async def answer(sql: str, *args: Any) -> dict[str, Any] | None:
-            return None if "WHERE name = $1" in sql else renamed
+        async def answer(sql: str, *args: Any) -> list[dict[str, Any]]:
+            return [] if 'WHERE t."name" = $1' in sql else [renamed]
 
-        pool.fetchrow.side_effect = answer
+        pool.fetch.side_effect = answer
+        pool.fetchrow.return_value = renamed
         assert await coll.get_by_name("ws.acme") is None
         assert self._by_name(pool) == 2
 
@@ -931,7 +1016,7 @@ class TestNamespaceGetByOwnerAndCustomer:
     async def test_platform_scope_when_customer_none(self) -> None:
         """``customer_id=None`` queries the platform partition."""
         pool = AsyncMock()
-        pool.fetchrow.return_value = None
+        pool.fetch.return_value = []
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         await coll.get_by_owner_and_customer(
             namespace_type="shared",
@@ -939,20 +1024,20 @@ class TestNamespaceGetByOwnerAndCustomer:
             customer_id=None,
         )
         # row_scope is the first parameter
-        assert pool.fetchrow.await_args.args[1] == "platform"
+        assert pool.fetch.await_args.args[1] == "platform"
 
     @pytest.mark.asyncio
     async def test_customer_scope_when_customer_set(self) -> None:
         cid = uuid7()
         pool = AsyncMock()
-        pool.fetchrow.return_value = None
+        pool.fetch.return_value = []
         coll = make_collection(NamespaceCollection, l3_pool=pool)
         await coll.get_by_owner_and_customer(
             namespace_type="memory",
             owner_agent_id=uuid7(),
             customer_id=cid,
         )
-        assert pool.fetchrow.await_args.args[1] == "customer"
+        assert pool.fetch.await_args.args[1] == "customer"
 
 
 class TestNamespaceListIdsByCustomerAndType:
@@ -968,17 +1053,72 @@ class TestNamespaceListIdsByCustomerAndType:
         assert result == ids
 
 
-class TestNamespaceListAllIds:
-    """``list_all_ids`` returns every namespace id."""
+class TestNamespacePageIds:
+    """``page_ids``: every namespace id, a keyset page at a time by id (each page within one partition, its
+    primary key's lead pinned: feat/acl-keyed-methods' page, the hub's caller)."""
 
     @pytest.mark.asyncio
-    async def test_returns_all(self) -> None:
-        ids = [uuid7(), uuid7(), uuid7()]
+    async def test_pages_by_id(self) -> None:
+        ids = sorted([uuid7(), uuid7(), uuid7()])
         pool = AsyncMock()
         pool.fetch.return_value = [{"namespace_id": i} for i in ids]
         coll = make_collection(NamespaceCollection, l3_pool=pool)
-        result = await coll.list_all_ids()
-        assert result == ids
+        page = await coll.page_ids(limit=2)
+        assert [row["namespace_id"] for row in page.rows] == ids[:2]
+        assert page.next_cursor is not None
+        # by id within the partition the page pins (the primary key's lead)
+        assert 'ORDER BY t."namespace_id" ASC LIMIT' in pool.fetch.await_args.args[0]
+
+
+class TestGroupMemberPageByGroup:
+    """``page_by_group``: one group's memberships by its key, a page at a time."""
+
+    @pytest.mark.asyncio
+    async def test_pages_the_groups_key_range(self) -> None:
+        group_id = uuid7()
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+        coll = make_collection(GroupMemberCollection, l3_pool=pool)
+        page = await coll.page_by_group(group_id, limit=10)
+        assert page.entities == [] and page.next_cursor is None
+        sql = pool.fetch.await_args.args[0]
+        # the pinned group is a constant on every row: the page orders by the key alone
+        assert sql.endswith('WHERE t."group_id" = $1 AND (NOT t."gone") ORDER BY t."id" ASC LIMIT 11'), sql
+        assert pool.fetch.await_args.args[1:] == (group_id,)
+
+
+class TestGroupMemberCountByGroup:
+    """``count_by_group``: how many memberships one group holds, counted by the database by the group."""
+
+    @pytest.mark.asyncio
+    async def test_counts_the_groups_memberships_and_no_others(self) -> None:
+        group, other = uuid7(), uuid7()
+        db = duckdb.connect()
+        db.execute("CREATE TABLE group_members (id UUID PRIMARY KEY, group_id UUID, member_type TEXT, member_id UUID)")
+        for owner, count in ((group, 3), (other, 2)):
+            for _ in range(count):
+                db.execute("INSERT INTO group_members VALUES (?, ?, 'user', ?)", [uuid7(), owner, uuid7()])
+        coll = make_collection(GroupMemberCollection, l3_pool=ThreadedDuckDB(db))
+        assert await coll.count_by_group(group) == 3
+        assert await coll.count_by_group(other) == 2
+        assert await coll.count_by_group(uuid7()) == 0
+
+    @pytest.mark.asyncio
+    async def test_one_statement_by_the_group(self) -> None:
+        group = uuid7()
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+        coll = make_collection(GroupMemberCollection, l3_pool=pool)
+        assert await coll.count_by_group(group) == 0
+        pool.fetch.assert_awaited_once()
+        sql, *params = pool.fetch.await_args.args
+        assert 'FROM "group_members"' in sql and '"group_id" = ANY($1::uuid[])' in sql, sql
+        assert params == [[group]]
+
+    @pytest.mark.asyncio
+    async def test_no_pool_counts_nothing(self) -> None:
+        coll = make_collection(GroupMemberCollection, l3_pool=None)
+        assert await coll.count_by_group(uuid7()) == 0
 
 
 class TestGroupMemberLoadForGroups:
@@ -1005,10 +1145,10 @@ class TestGroupMemberLoadForGroups:
             GroupMembership(group_id=parent, member_type=MemberType.GROUP, member_id=children[1], customer_id=customer)
         ]
         pool.fetch.assert_awaited_once()
-        sql, ids = pool.fetch.await_args.args
-        assert "member_type = 'group'" in sql
-        assert "member_id = ANY($1::uuid[])" in sql
-        assert ids == children
+        sql, member_type, ids = pool.fetch.await_args.args
+        assert 't."member_type" = $1' in sql
+        assert 't."member_id" = ANY($2::uuid[])' in sql
+        assert (member_type, ids) == ("group", children)
 
 
 class TestGroupMembershipCycleGuard:
@@ -1034,24 +1174,50 @@ class TestGroupMembershipCycleGuard:
         """adding A into B when B is already inside A closes the loop."""
         group_a = uuid7()
         group_b = uuid7()
-        pool = AsyncMock()
-        # children of B: A already holds B, so walking DOWN from B finds... B's
-        # children include nothing; walking from the CANDIDATE member (B) finds
-        # its children -- the fake answers one level: B's group-children = {A}? no:
-        # the edge that exists is (group_id=A, member=B) -> children of A is B.
-        # candidate insert: (group_id=B, member=A). walk starts at A; A's
-        # children = {B}; B == target group -> cycle.
-        pool.fetch.return_value = [{"member_id": group_b}]
+        # the edge that exists: B is a member of A. The candidate insert puts A inside B.
+        pool = _GroupEdges({(group_a, group_b)})
         coll = make_collection(GroupMemberCollection, l3_pool=pool)
         assert await coll.membership_would_cycle(group_id=group_b, member_group_id=group_a) is True
+        # walked up from B by the members' key: B's parents are {A}, the candidate
+        assert pool.asked == [[group_b]]
+
+    @pytest.mark.asyncio
+    async def test_a_deep_cycle_is_detected_and_an_unrelated_chain_is_not(self) -> None:
+        """C inside B inside A: adding A into C closes the loop three edges up; D into C does not."""
+        group_a, group_b, group_c, group_d = uuid7(), uuid7(), uuid7(), uuid7()
+        pool = _GroupEdges({(group_a, group_b), (group_b, group_c)})
+        coll = make_collection(GroupMemberCollection, l3_pool=pool)
+        assert await coll.membership_would_cycle(group_id=group_c, member_group_id=group_a) is True
+        assert await coll.membership_would_cycle(group_id=group_c, member_group_id=group_d) is False
 
     @pytest.mark.asyncio
     async def test_an_ordinary_edge_is_not_a_cycle(self) -> None:
-        """a child with no group-children accepts a parent cleanly."""
-        pool = AsyncMock()
-        pool.fetch.return_value = []
+        """a parent with no group-parents accepts a child cleanly."""
+        pool = _GroupEdges(set())
         coll = make_collection(GroupMemberCollection, l3_pool=pool)
         assert await coll.membership_would_cycle(group_id=uuid7(), member_group_id=uuid7()) is False
+
+
+class _GroupEdges:
+    """group-in-group edges ``(parent, child)``, answering only the keyed read of the memberships naming members."""
+
+    def __init__(self, edges: set[tuple[Any, Any]]) -> None:
+        self.edges = edges
+        self.asked: list[list[Any]] = []
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        assert sql == (
+            'SELECT t."group_id", t."member_type", t."member_id", t."customer_id" FROM "group_members" AS t'
+            ' WHERE t."member_type" = $1 AND t."member_id" = ANY($2::uuid[]) AND (NOT t."gone")'
+        ), sql
+        member_type, member_ids = params
+        assert member_type == "group", params
+        self.asked.append(list(member_ids))
+        return [
+            {"group_id": parent, "member_type": "group", "member_id": child, "customer_id": None}
+            for parent, child in self.edges
+            if child in member_ids
+        ]
 
 
 class TestSchemasDeclareTheHubTablesDefaults:

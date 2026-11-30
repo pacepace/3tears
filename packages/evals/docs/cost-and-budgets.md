@@ -1,7 +1,7 @@
 # Cost and budgets
 
-**For** anyone launching runs that call paid models or tools. **Answers:** what a launch will cost, what stops
-it spending, how long it takes, and how spend is counted. If you are writing a host, read
+**For** anyone launching runs that call paid models or tools, or writing reports. **Answers:** who sets the
+prices, what a launch or a report will cost, what stops it spending, how long it takes, and how spend is counted. If you are writing a host, read
 [Adopting the engine](adopting-a-host.md) first; the terms used here (arm, run, launcher, cell) are
 defined in [Concepts](concepts.md).
 
@@ -17,9 +17,10 @@ There, the engine does not spend money it has not priced first:
 - Every **run** has a dollar cap. Before a launch starts, the engine predicts what each arm will cost and
   refuses an arm it predicts will blow its cap — or one it cannot predict at all. A capped run stops before its
   next cell once a recorded result is unpriced.
-- Calls made **outside any run** (writing new cases, proposing a rubric, writing an analysis, re-asking a
-  judge) are priced before they are sent, against a separate out-of-run cap, and written to a ledger you
-  can read back.
+- Calls made **outside any run** (writing new cases, proposing a rubric, re-asking a judge) are priced before
+  they are sent, against a separate out-of-run cap, and written to a ledger you can read back.
+- **Writing a campaign report** is held to a budget the host sets, in dollars or, for a model with no price, in
+  tokens and turns. Every turn is admitted before it is sent.
 
 With enforcement off, runs record themselves as `uncapped` (below) and nothing is refused on price. **The quick
 path (`Eval`) runs with enforcement off:** its runner is your own function, whose spend the engine sees only
@@ -27,6 +28,29 @@ afterwards and only if it is reported (an `Answer`, or the calls it makes throug
 price it first or stop it. Bound a quick run's spend inside your runner or your client.
 
 The sections below state each rule exactly.
+
+## Who sets the prices
+
+**The engine counts; the host prices.** A host may pay a negotiated rate, route through its own key, run on a
+subscription or a local model, and the engine cannot know which. So every model call reports what it used: its tokens
+(cache reads, and cache writes by how long they are kept), the model asked for, the model and the provider that
+served it. The money comes from the host's **pricer**, which `Model` is handed and asks for every call, a completion
+or a tool turn alike. It has two halves:
+
+- **Before a call, the rates.** The pricer answers the rates the host is billed for the model on that provider, and
+  whether they are guaranteed. The engine computes the call's bound from them, the same arithmetic for every host, and
+  every cap and budget is checked against that bound. A bound built on rates the host does not guarantee (a router
+  that may serve another provider, the host's own key on a router) is an estimate: it admits the call, disclosed as
+  an estimate, and a report written that way says its cap was checked against estimates. A pricer with no rates for a
+  model leaves the bound to the default pricer.
+- **After a call, the price.** The pricer receives the provider's own usage block as returned (a router's reported
+  cost and whether the key was the host's, say), the provider that served it, and the cache writes split by how long
+  they are kept, and answers the price and where it came from. One it cannot price is `None` with a reason, never
+  `$0`.
+
+**The default pricer** is the package's own, for standalone and development use: Anthropic's published
+rates for a direct Anthropic call, then OpenRouter's public catalogue. A host replaces it. A host that brings its own
+client instead of `Model` prices its own calls and reports what each cost ([below](#how-a-results-cost-is-counted)).
 
 ## Caps
 
@@ -64,24 +88,54 @@ it ran under.
 **Both per-run ceilings are read between cells, against what has landed.** The cost cap and the metered-call ceiling
 (`max_metered_calls`) are checked before each cell starts, against the recorded cells only: their `cost_usd` for the
 cap, their metered calls for the ceiling, a resumed run's earlier holdings' cells included. Once either is reached no
-new cell starts, the cells already running finish whole, and the run ends `budget_stopped` once they are saved.
-**Neither ever refuses a call inside a cell.** A refusal inside a cell made the cell that happened to ask after the
-ceiling was spent the contaminated one, so at width above 1 two identical runs contaminated different cells; a cell is
-the unit of measurement, and it is measured whole or never begun.
+new cell starts, the cells already running finish, and the run ends `budget_stopped` once they are saved.
+**Neither ever refuses a candidate's call inside a cell.** A refusal there made the cell that happened to ask after
+the ceiling was spent the contaminated one, so at width above 1 two identical runs contaminated different cells; a
+candidate is measured whole or never begun.
 
-- **A run may land past a ceiling by up to the width's worth of cells, and that is the design.** The cells
-  running when the stop is decided are not asked and not refused anything, so the overshoot is what they add:
-  at most `width - 1` cells, plus the one whose landing reached the ceiling. A serial run (`measure_latency=True`)
-  has none. A run whose last cell reaches a ceiling stops nothing: no cell was kept from starting.
+- **Judging is admitted against the cost cap, before any of a cell's judge calls is paid for.** Judging is the
+  engine's own spend, and a cell running when the cap was crossed would otherwise judge on past it. A cell's judge
+  phase is priced whole, every call at its client's `price_ceiling`
+  times `JUDGE_CALL_ATTEMPTS`, and admitted when that fits what the run has spent (its recorded cells and its
+  running ones, a running cell's candidate counted from the rows it returned) beside what the phases already
+  admitted hold. A phase that does not fit waits while another holds, since that one's bills may come in under its
+  ceiling, and is set aside once none does. A phase is admitted whole, never call by call: a cell judged on some of
+  its dimensions is set aside all the same, and the calls it made would be spent for nothing. **So judging stays
+  within the cost cap wherever its price ceiling bounds what its calls are billed.** A ceiling can fall short of the
+  bill: a model whose rates are an estimate (`Model.ceiling_is_estimate`) may be billed otherwise, and the shipped
+  adapter prices a resent request as unbilled (below). A judge that cannot price a call is asked one call at a time, with no other
+  phase beside it, each call only while the run is within its cap, so it can pass the cap by that last call alone.
+  When the cap keeps such a phase's next dimension unasked after the judge had failed it on one, the cell is the
+  judge's fault (excluded as one, and a re-judge recovers it), not set aside, and the stop record does not count it.
+  A judged run also starts no new cell once what has landed, what its running cells have spent and the judging they
+  hold reach the cap, reaching it exactly included: such a cell would pay for its candidate and have its judging set
+  aside. A cell whose deadline strikes while its judging waits for the cap's room is set aside the same way, but stops
+  nothing: a phase waits only while another holds room it may not bill, so the cap's shortage was never established,
+  and the cells after it are asked of the cap as every cell is. It is not counted on the cap's record either (its
+  mark is its count: the summary's `n_not_judged`). So a hung judge call holding its room can see several cells pay
+  for their candidates and be set aside this way, within the cap.
+- **A cell whose judging was set aside is never scored low.** It asks the judge nothing; it is marked
+  (`EvalResult.judging_set_aside`) and left out of the judged readings (its dimensions, pass^k and the composite)
+  under its own exclusion cause, `cost_cap` ("cost cap" in a report's loss table), while its measures, checks and cost
+  count as measured, a report it finished among them. Each of its dimensions carries a judge error that names the
+  cap, and a re-judge
+  (`regrade`, or the `result_regrade` action, with `apply`) takes it up from the evidence it stored, without buying its candidate again. A resume does not
+  run it again: its candidate is measured, so the cell is done. The first such cell stops the run as a crossing
+  does (no new cell starts), and the stop record counts the cells (`cells_not_judged`).
+- **A run may still land past the cost cap by what its running cells' candidates spend**, and past the
+  metered-call ceiling by the running cells' calls: at most `width - 1` cells, plus the one whose landing reached
+  the ceiling. A serial run (`measure_latency=True`) has none. A run whose last cell reaches a ceiling stops
+  nothing: no cell was kept from starting.
 - **A looping cell is bounded by the cell timeout, not by a ceiling.** Nothing inside a cell ends it on its
   spend; a candidate that loops until `cell_timeout_s` is excluded as `cell_timeout`, as before.
-- **A call nobody can price** (a client with no `price_ceiling`, or one answering `None`) is made like any other.
-  An unpriced spend still counts: a capped run stops before its next cell once a recorded result's spend could not
+- **A candidate's or a simulated user's call nobody can price** (a client with no `price_ceiling`, or one answering
+  `None`) is made like any other; the engine's judge call is asked one at a time while the run is within its cap
+  (above). An unpriced spend still counts: a capped run stops before its next cell once a recorded result's spend could not
   be priced, because the cap cannot be read against what it cannot count.
-- **A kind reports its spend as it lands** (`CellSink.add_spend`, or settling a `CellSink.reserve` handle, or by
-  wrapping its client in `CappedCompletion`), and returns it on its output, which is what the cap counts once the
-  cell's result is recorded. `CellSink.reserve` never refuses and `CellSink.cost_cap_reached` is always `False`;
-  `CostCapReached` is no longer raised by the engine. They remain so a host that imports them keeps importing.
+- **A kind reports its spend as it lands** (`CellSink.add_spend`, or by wrapping its client in `CappedCompletion`),
+  and returns it on its output, which is what the cap counts once the cell's result is recorded.
+- **The in-cell cap's names are gone.** `CellSink.reserve`, `CellSink.cost_cap_reached` and `CostCapReached` are
+  removed: count a call's cost with `add_spend` once it returns.
   The shipped adapter's resend of a request a provider refused for a setting it carried is not another attempt:
   the refused request generated nothing and is taken to be unbilled (an assumption no provider documents), so its
   `price_ceiling` prices one attempt per request. **It is not free in time.** A refused send can take up to
@@ -90,8 +144,9 @@ the unit of measurement, and it is measured whole or never begun.
   (a host's own, or a cell timeout sized for a number of calls) allows `MAX_RESENDS` × the request timeout past the
   served request's own: up to `MAX_RESENDS + 1` timeouts per call. A host's own client built on `negotiate` is
   bounded the same way.
-- **A call whose ceiling is above the whole cap** is made, and the run stops `budget_stopped` before its next
-  cell having spent more than the cap on it. A launch still refuses such an arm before anything is spent (step 3
+- **A candidate's or a simulated user's call whose ceiling is above the whole cap** is made, and the run stops
+  `budget_stopped` before its next cell having spent more than the cap on it; a judge call above it is never sent,
+  and every cell's judging is set aside. A launch still refuses such an arm before anything is spent (step 3
   below), when its kind prices its calls before launch: a cap smaller than one call cannot bound the run. The
   judge kind's call is priced at the client's `price_ceiling` for the case's prompt times 2 (the judge's parse
   retry, `JUDGE_CALL_ATTEMPTS`), and the judge asks up to `JUDGE_MAX_TOKENS` (10,240) output tokens, so a
@@ -101,11 +156,18 @@ the unit of measurement, and it is measured whole or never begun.
 **What stopped the run is recorded as a typed record, from the counters.** `EvalRun.budget_stops` holds one
 `BudgetStop` per ceiling that stopped it: the `currency` (`cost_usd` or `metered_calls`), the `ceiling`,
 `landed_at_stop` (what had landed when the stop was decided), `landed_final` (once the running cells finished),
-`cells_in_flight` and `cells_not_started`. The overshoot is `landed_final - ceiling`, derived and never stored. When
-both ceilings are reached at the same boundary, both are recorded. The run's summary prints one line written from
-the records, never from prose, for example `stopped by its metered-call ceiling: 40 of 40 at the stop, 47 once 3
-running cells finished (+7); 12 cells not started`; money reads as `$`. A run the wall-clock budget stopped has no
-record, and its `budget_stop_reason` says so. A resume moves the records to the lifetime entry of the holding
+`cells_in_flight`, `cells_not_started` and, for the cost cap, `cells_not_judged`. The overshoot is
+`landed_final - ceiling`, derived and never stored; it is negative when the cap stopped the run by setting a cell's
+judging aside before the cap was reached. When both ceilings are reached at the same boundary, both are recorded. The
+run's summary prints one line written from the records, never from prose, for example `stopped by its metered-call
+ceiling: 40 of 40 at the stop, 47 once 3 running cells finished (+7); 12 cells not started`, which ends `; 2 cells
+not judged, as the cap had too little left for their judging` when the cost cap set any aside; money reads as `$`. A run the wall-clock budget stopped has no
+record, and its `budget_stop_reason` says so. A run the account's refusal or the unserved-model circuit stopped first
+ends `exhausted`, but when the cost cap then set a running cell's judging aside it keeps the cap's record in
+`budget_stops` all the same, so the count of the cells left unjudged is not lost. That record is a count beside the
+stop, never the stop: no stop line is written from it. The run's error names what gave out and how many cells the cap
+left unjudged, its job status is that error, its summary's `stopped_because` is `None`, and its results line counts
+the cells not judged. So `budget_stops` no longer means a ceiling stopped the run; read `status`. A resume moves the records to the lifetime entry of the holding
 they stopped, so the run itself only ever describes its current holding.
 
 **The metered-call ceiling.** `max_metered_calls` bounds the third-party calls a run's tools may make, counted at
@@ -124,6 +186,10 @@ says which. The cap is the per-run cap above, counting each result's reported sp
 judge's); an eval of several arms splits it equally across them. The candidate cannot be priced before it is called, so
 the cap is read between cases against the results already recorded. A run can overshoot by the cases running when
 the cap is reached; `measure_latency=True` runs one case at a time and has none. A runner that returns no `Answer` and calls no `Model` is invisible to it, and the summary says so.
+A judge's examples, graded once the arms have run, draw on what the arms left of the whole cap, read the same way
+before each example's call: the call that crosses it lands, so the eval can end over its cap by that call, and the
+examples' line says what the eval landed against it. Spend nobody priced, the arms' or the examples', stops the
+grading instead, since no cap can bound it, and the line says that.
 
 **The wall-clock budget.** Each run's job also runs under a time budget sized to its matrix (cases × k ×
 the cell timeout, plus a margin, clamped between a floor and an 8-hour cap). When it binds, the run ends
@@ -132,12 +198,13 @@ results already delivered are kept and counted in the run's completeness record.
 the two apart (a clock stop's reason opens with `wall-clock budget`), and `error_details` stays empty,
 because that list counts faults.
 
-**A generation's preparation bound.** An analysis generation's preparation (the bundle, the prompt, the client, the
-default-writer check and the first call's price) makes no model call, so it runs under its own short bound:
-`AnalysisGeneration.preparation_budget_s`, a positive finite number of seconds that defaults to
-`ANALYSIS_PREPARATION_BUDGET_S` (900 s). The host reads it from its own config and may set it per call. A
-preparation that outruns it ends the attempt `failed` with `refused before any call: preparation did not finish in
-<N> s`, N being the budget used, with nothing spent.
+**A report's two time bounds.** Writing a campaign report runs under two bounds the host sets. Its preparation (the
+evidence, the snapshot, the client) makes no model call, so it runs under its own short bound,
+`AnalysisGeneration.preparation_budget_s` (default `ANALYSIS_PREPARATION_BUDGET_S`, 900 s); one that outruns it ends
+the attempt `failed` with nothing spent. The writing itself runs under the job's `budget_s`, which the host derives
+from the engine's own worst case: every analyst round, revision, bounce and editor review the writer's limits allow,
+times the host's bound on one request. Set it above that ceiling, with headroom, so a paid write is never cut short
+([deriving your budgets](adopting-a-host.md#deriving-your-budgets-from-the-engines-ceilings)).
 
 **The cell deadline.** Each cell runs under a deadline: the kind's own (its launcher's
 `KindWiring.cell_timeout_s`, else 600 s). A cell that outlives it is excluded as `cell_timeout`. A launch can
@@ -177,7 +244,8 @@ declaration, so it stays, and no between-cells stop is read from it.
 1. **Plan.** The engine asks the kind what each arm will run (`LaunchableKind.plan_arm` → `ArmPlan`: for
    an arm over stored cases, how many of the template's stored cases it plays, for a generating arm at
    most `n_variations`; the model; the judges it will be scored by, resolved with `plan_judge`; and its
-   simulator).
+   simulator). Then it asks the host's client factory whether each provider still serves the arm's candidate,
+   judge and simulator models (the served-model check, below), with or without a cap.
 2. **Price.** Under an enforced cap, it prices each arm with the host's `LaunchHost.launch_pricer`
    (`ArmQuote.case_source` says which). `threetears.evals.ops.history_launch_pricer` bounds it by the upper
    end of the band of runs launched the same way — template, model, cassette mode, the model each scored
@@ -198,24 +266,33 @@ declaration, so it stays, and no between-cells stop is read from it.
    changed, as does an earlier revision priced only under another judge, simulator, rig or model. The case
    count is not compared: the price scales per-observation cost to the arm's own cases. This is pricing only;
    analysis never pools two revisions.
-3. **Refuse.** First, it refuses an arm whose largest call is reserved above its run's cap on its own
-   (`ArmPlan.call_ceiling`): the run could never make that call, whatever the arm is predicted to cost in
-   all. The kind prices it right after planning (`LaunchableKind.price_largest_call`), on the clients the
-   cells will call through, exactly as a cell reserves it. Two kinds price their largest call exactly, each
-   over every case, keeping the largest:
-   - **The judge kind** prices each case's judge call. What lowers it: a cheaper judge model, shorter frozen
+   A template with no priced result of its own or of an earlier revision borrows from its siblings: other
+   templates in the scope of the same candidate kind (not revisions of its own), drawing only on their runs
+   launched as the arm will be (model, cassette mode, judges, simulator, apparatus and overlays) on the arm's
+   subject. A sibling whose judged dimensions with their judge pins, conversation shape, world seed, allowed tools
+   or kind spec differ is not drawn on, and is named: the price is per case, and a case's cost is not scaled across
+   such a change. The price's `method_id` is `borrowed-history`, where a template's own history reads
+   `usage-history`; its basis opens `borrowed from template '<name>' ('<id>'), <n> result(s): ...`,
+   and a capped launch admits against it as against any price. Its band holds only if the arm's cases cost as the
+   siblings' do, and the basis says so. It runs to the outer ends of a band over the siblings' observations and
+   one over each case's mean cost, never nearer its centre than 3% either side, so it is never narrower than a
+   direct estimate from the same results. It needs results over at least three cases. A borrowed figure budgets a
+   launch only; nothing pools it into a reading. An arm with neither its own nor a sibling's priced history reads
+   unpriced, and its basis says what each lacks, naming a sibling that differs in a launch condition, its subject
+   or its template.
+3. **Refuse.** First, whatever the cap, it refuses an arm naming a model its provider's list does not name
+   (`ArmPlan.served_checks`). Under a cap, it refuses an arm whose largest call cannot be priced
+   (`ArmPlan.call_unpriced`, an `UnpricedCall` naming the call and why): unknown is not $0, and that one call
+   could pass the cap. Then it refuses an arm whose largest call is priced above its run's cap on its own
+   (`ArmPlan.call_ceiling`): a candidate's or a simulated user's such call the run would make and stop
+   `budget_stopped` having spent more than the cap on it, and a judge call above the whole cap would set every
+   cell's judging aside after its candidate was paid for, whatever the arm is predicted to cost in all. The kind prices it right after planning (`LaunchableKind.price_largest_call`), on the clients the
+   cells will call through, built as a cell builds it, each client's prices brought up to date first
+   (`refresh_prices`): a launch or a resume in a process that has read no price catalogue yet reads it here,
+   rather than finding every ceiling unknown. A call a client still cannot price after that (the catalogue could
+   not be read, or holds no row for the model) is the kind's `UnpricedCall`:
+   - **The judge kind** prices each case's judge call exactly and keeps the largest. What lowers it: a cheaper judge model, shorter frozen
      evidence on the largest case, or a judge-role client priced at the output cap the judge asks for.
-   - **The analysis reporter** prices each case's first generator request, built from the frozen bundle, the
-     preset's text and the admitted model exactly as its cell builds it. What lowers it: a cheaper generator
-     model, a smaller bundle on the largest case, or a generator-role client that retries less or prices a
-     smaller output cap. The engine ships no ready reporter entry, so a host wires it into its own:
-     `price_largest_call=lambda request: price_largest_reporter_call(eval_host, request, prompts=..., resolve_model=...)`
-     (from `threetears.evals.ops`), with the same hooks as its `plan_arm` and the `eval_host` its launcher
-     builds the generator client on. That client comes from the host's factory in the `analysis` role. Two
-     calls stay unpriced: the memo's judge call, which judges a memo that does not exist yet, and the
-     generation's repair round-trip, which carries the first call's output. The replay
-     (`AS_RECORDED_MODEL`) calls no generator and prices nothing.
-
    - **A subject kind** (a persona, a classifier, any kind whose launcher builds its judge with
      `build_judge_service`) cannot price its largest call: its judge and simulator prompts carry a transcript
      that does not exist yet. It prices a **floor** under it instead, with `price_subject_call_floor` (from
@@ -233,8 +310,9 @@ declaration, so it stays, and no between-cells stop is read from it.
      The floor is sound on a client whose `price_ceiling` does not fall as a prompt grows, which holds for
      any ceiling priced from a bound on the prompt's length and a fixed output cap. It catches the ceilings the
      output cap and the retry multiplier dominate, whatever the transcript. A ceiling
-     a long transcript dominates it cannot see: a floor under the cap admits the arm, and that call is held to
-     the cap as the run reserves it. A candidate's own calls are the kind's and are not priced. Wire it as
+     a long transcript dominates it cannot see: a floor under the cap admits the arm, and the cell makes that
+     call anyway. Its spend lands when it returns, and the cap is read before the next cell starts, so the run
+     can land past the cap by the calls in flight. A candidate's own calls are the kind's and are not priced. Wire it as
      `price_largest_call=lambda request: price_subject_call_floor(eval_host, request, judged_artifact=...)`,
      with the `eval_host` your launcher builds its judge and simulator clients on and the declaration it hands
      `build_judge_service`. The simulator client comes from the host's factory in the `simulator` role, for
@@ -243,13 +321,39 @@ declaration, so it stays, and no between-cells stop is read from it.
    The refusal names the call, its ceiling and the cap one such call needs (rounded up to the cent, plus the
    arm's predicted spend for room around it, or the host's operator when that is above the host's ceiling),
    and what lowers the ceiling. A floor's refusal says "even the smallest such call this arm could make" is
-   reserved above the cap, and its remedy names the floor as a cap to exceed, not one that would be enough,
+   priced above the cap, and its remedy names the floor as a cap to exceed, not one that would be enough,
    since the real call adds its transcript on top. A kind that does not price its calls before launch
-   (`price_largest_call=None`) is not checked here: such a call is refused only when the run reaches it. Then
+   (`price_largest_call=None`) is not checked here: a cell makes such a call when it reaches it, and the run
+   stops before its next cell once the cap is spent. Then
    it refuses an arm predicted above its run's cap, or one
    nothing can predict — no pricer, no plan, or no history to bound — whose cap the run would merely inherit.
    An unpriceable arm under a cap the launch named runs under it. The estimate reports each arm's largest
-   call as `call_ceiling_usd`, and `call_ceiling_lower_bound` when that figure is a floor.
+   call as `call_ceiling_usd`, and `call_ceiling_lower_bound` when that figure is a floor. With no cap in force
+   there is nothing to check a ceiling against, so an arm whose largest call cannot be priced is admitted.
+
+**The served-model check.** A model a provider has retired answers every call with an error, and a run of it
+would judge each empty reply as the model doing badly. So admission asks the host's client factory, through its
+optional `model_listing(model, *, role)`, what the provider's own list of the models it serves says of each model
+an arm names: the candidate, every judge model and the simulator model. The candidate is asked in the role its kind
+calls it through (`LaunchableKind.candidate_role`: the judge kind's is `judge`). A candidate the host calls through
+its own route is asked with no role, and only the host's factory can say where it goes: the shipped `Clients` does
+not route it, so it answers nothing, and the check is reported skipped rather than read from a list of a provider the
+candidate may never be sent to. A host turns the check on in one line: `candidate_role="<factory role>"` on its kind's
+launch entry when the candidate goes through a factory client, or a factory `model_listing` that answers for
+`role=None` ([adopting a host](adopting-a-host.md#bringing-a-provider)); the skip notice names both. Until one of
+the two is in place, every launch of such a kind carries the notice, and its candidate is checked by nothing but
+the unserved-model circuit once it runs. The shipped `Clients` reads OpenRouter's model list, which is the price catalogue its
+models share, so one read serves this check and the pricing after it: rows younger than the catalogue's
+`refresh_after` are kept, older ones fetched again. A model that list does not name is refused, naming the model
+and the provider. So a model the provider retired within the last `refresh_after` (six hours by default) can pass the
+check; its run's cells then meet the provider's answer, and the unserved-model circuit stops the arm (three cells in a
+row, [adopting a host](adopting-a-host.md)), which is the backstop. A list that cannot be read, or whose refresh failed so it is not current, leaves the arm admitted,
+and the check skipped is said with the reason on the estimate (`ArmEstimate.served_check_skipped`, and its text),
+on the admitted launch (`AdmittedLaunch.notices`), and on the answer of `run_launch`, `sweep_launch`,
+`sweep_resume` and `job_resume` (`JobsStarted.notices`). A model
+whose provider the factory reads no list of (a direct Anthropic or OpenAI model, an OpenAI-compatible `base_url`)
+is not checked, and neither is any model of a factory without `model_listing`, such as a host's own adapter. A
+price from past runs never stands in for this check.
 
 Every arm is planned before any is priced, so `plan_arm` is where a kind makes its request-level refusals
 (no model and no default — `require_candidate_model`, the tail's own refusal — a judge or simulator it
@@ -271,7 +375,14 @@ Holm's correction asks of the family. Its variance comes from earlier runs of th
 noise, and how far two arms disagree about one case (measured where two earlier runs launched differently
 shared cases; otherwise one arm's case-to-case spread, counted twice). With no earlier run, or no repeated
 cases, a reading says it cannot estimate and why; no default variance is ever used. The block states its
-assumptions, among them near-normal per-case differences and that only the one comparison differs.
+assumptions, among them near-normal per-case differences and that only the one comparison differs. The block
+reads every earlier run's results, a page at a time, keeping of each result only its per-case values, so its memory
+holds a page of results and those values (a few of them per reading), never the results themselves. Its read time still grows with the history, so for a template whose earlier runs
+(archived ones left out) hold more than `PLANNING_READ_BUDGET` results by their matrices, or by their stored keys, it
+reads none of their results and says so in its `cannot_estimate`,
+naming the budget and how to narrow (archive earlier runs it need not plan from); the price is still estimated
+and returned, since it does not depend on the block. `detectable_effects` called
+on its own refuses past the budget, as the read tier's aggregates do.
 
 A host therefore prices no arm itself: a wrapper that priced assembled runs would be a second rule, and a
 second pricing of the same arm.
@@ -279,8 +390,9 @@ second pricing of the same arm.
 ## Spend outside any run
 
 These engine calls have no run around them: a launch's case generation (an `llm` variation axis's writer),
-the rubric proposer (`propose_draft`), an analysis generation, a judge repeat, a second judge and a judge
-temperature comparison. Under enforcement, each is bounded in dollars before it spends; every one is ledgered
+the rubric proposer (`propose_draft`), a campaign report, a judge repeat, a second judge and a judge
+temperature comparison. Each is bounded before it spends: in dollars against the out-of-run cap under enforcement,
+or, for a report, against the report budget the host sets (dollars, or tokens and turns). Every one is ledgered
 either way.
 
 **Priced in the call, spent in the job.** No transport call waits on a model, so every one of these that an
@@ -298,10 +410,9 @@ planner returns the `PlannedCall` (`gen.plan_draft` for a proposal, `kernel.plan
 generation), the caller quotes it and admits it under its `OutOfRunBudget` in its call, and the executor
 (`gen.propose_draft`, `gen.generate_variations`) takes the admitted call and only makes it, on the client it was
 priced on. The engine's own jobs (a second judge, a judge repeat, a temperature comparison) admit in their call
-the same way, and each has an estimate that quotes the same plan. An analysis generation is the one exception: its
-plan is built from the campaign's whole bundle, which takes longer to assemble than a host's call budget allows for
-a large campaign, so its job assembles, prices and admits before its first call, and its estimate quotes the same
-plan in its own call.
+the same way, and each has an estimate that quotes the same plan. Writing a report is the one exception: how many
+turns it takes is the analyst's to decide, so its job admits each turn against the report's budget before sending
+it.
 
 **Case generation.** Generation runs before any run exists, so its calls are outside every run's cost cap
 and metered-call ceiling. In the launch's call, the engine builds the writer from the host's client factory,
@@ -318,11 +429,19 @@ proposer prompt written for another draft shape before anything is priced (see
 it in the action's job with `propose_draft(client, admitted, budget=..., axis=..., subject_id=...)`, which
 releases the client. A client admitted and never made is the host's to release.
 
-**Analysis generation.** An analysis generation is held to the host's out-of-run cap
-(`LaunchSettings.max_out_of_run_cost_usd`): its first call is priced in its job before it is sent, and one the
-cap refuses ends the job `failed` with `refused before any call: ...` and nothing spent, which `job_poll` reads
-(`analysis_estimate` prices it in its call, without spending); its one repair round-trip is priced before that is
-sent, and each call is ledgered under purpose `analysis`, so `scope_out_of_run_spend` reads it.
+**A campaign report.** Writing a report (`analysis_generate`) is held to the report budget the host sets, never to
+a figure a caller passes: an action caller cannot raise spend. The budget is dollars, or tokens for a model the host
+has no price for, declared as one or the other, and either may carry a turn cap (`ReportBudget(usd=10.0, turns=60)`):
+dollars bound what a report spends, never how many turns it sends, so the turn cap is what bounds how long it runs
+and what `writer_ceiling_s(..., turns=)` counts. Every turn, the analyst's and the editor's, is admitted on
+its bound before it is sent, and a refusal sends nothing. On rates the host guarantees the budget can refuse a turn but
+never overshoot on one; on rates it does not, the bound is an estimate, and the report says its cap was checked
+against estimates.
+In dollar mode an unpriced turn is refused; in token and turn mode it is written, and the page says the report is
+unpriced. A budget that stops the writing keeps the last reviewed draft. `analysis_estimate` answers the budget as
+the bound. What each role, round and turn cost is on the stored report, and its made line prints the total. The spend is ledgered
+once, under purpose `analysis`, when the job ends, so `scope_out_of_run_spend` reads it; an unpriced share is
+ledgered as unpriced, never as `$0`.
 
 **Judge repeats.** A judge repeat (`judge_repeat`) is held to the same cap, every call — parse retries
 included — priced and admitted before the first is sent, and ledgered under purpose `judge` with the run's
@@ -372,9 +491,18 @@ asked for, and its summary says which model answered is unconfirmed
 **Every surface that states what an arm costs reads `production_replicating_cost`**, the spend of the roles
 production runs: the contrasts, each decision-surface cell, its cost column and a frontier's cost axis (which
 refuses `cost_usd`); the report heads it `Production cost`. `cost_usd` and `program_cost` also sum what a judge
-spent, which is measuring cost: never tested between arms, and labelled `Measuring spend` wherever shown, except in a campaign whose every result is judge-kind (see below), where those dollars are the arm's own spend and read `Spend, all roles`, `Program spend`, `Total spend` and `Mean spend per result`. A judge campaign is the one place the judge is the subject: every call its cells make is the judge under test, metered under the judge role, so there that role is what the arm costs (`production_replicating_cost` reads the result's `candidate_kind`). Where a
-reply costs under a cent on every arm, the report states both per 1,000 replies, and the heading says so
-(`Cost per 1,000 replies`, `Production cost ($/1,000 replies)`).
+spent, which is measuring cost: never tested between arms, and labelled `Measuring spend` wherever shown, except in a campaign whose every result is judge-kind (see below), where those dollars are the arm's own spend and read `Spend, all roles`, `Program spend`, `Total spend` and `Mean spend per result`. A judge campaign is the one place the judge is the subject: every call its cells make is the judge under test, metered under the judge role, so there that role is what the arm costs (`production_replicating_cost` reads the result's `candidate_kind`). Money reads
+one way per set: a column, an axis or a family of figures is spelled by one rule throughout. A cost per reply reads
+per 1,000 replies wherever one ruler applies, on every table and page of a campaign, and per 1,000,000 where an
+amount is under a cent there; the heading says so (`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). Each money measure takes one form on every page of a campaign
+([the number policy](design.md#the-number-policy)). The rule is one count of significant figures, not one count of decimals (owner
+ruling Q3, 2026-11-07, which replaces the 2026-10-27 reading of one decimal count per set), so `$0.0080` sits beside
+`$0.11`, never `$0.1100`: below $1 an amount prints to two significant figures (`$0.020`), from $1 to under $10 in
+cents whether total or rate (`$1.90`, never `$1.9`), and from $10 up a total in cents (`$1,208.00`) and a rate to two
+significant figures (`$75`, its interval `$73 to $77`, `$120` for $123). Only an interval whose two ends would read
+alike takes a third figure, and a cost per 1,000 takes one where two would leave the month printed beside it more than
+half a percent off (`$0.302 per 1,000 calls` beside `$1,208.00 a month`). A difference takes the form of the amounts
+it compares, to the places its interval supports.
 
 **What an arm costs and what the program spent count different results.** A comparison cost — the
 candidate's own spend, `production_replicating_cost`, and every mean of it (`mean_prod_cost_usd` in a run

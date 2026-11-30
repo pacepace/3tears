@@ -6,6 +6,9 @@ L1, and a table whose reads keep reaching L2 or L3 is one whose cache is being l
 never filled. These counters make that visible per table, cheaply: one dictionary increment per read,
 under a lock, since reads also run on worker threads.
 
+:func:`record_tier_read` also counts each read on ``threetears_tier_reads_total{table, tier}``, so a table
+whose reads keep reaching L2 or L3 is a query and an alert rather than a grep through the INFO lines.
+
 :func:`_log_tier_reads` writes the counts since it was last called as one INFO line, when any read happened,
 and starts them again; :func:`_log_tier_reads_every` does that on a timer.
 
@@ -24,12 +27,15 @@ from __future__ import annotations
 import asyncio
 import threading
 import weakref
-from collections import Counter
+from collections.abc import Mapping
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Final
 
+from threetears.core.frozen_state import with_entry
 from threetears.observe import get_logger
 from threetears.observe.background import cancel_and_wait
+from threetears.observe.metrics import counter
 
 __all__ = ["ReadTier", "hold_tier_reads_timer", "record_tier_read", "release_tier_reads_timer", "tier_reads_total"]
 
@@ -52,10 +58,17 @@ class ReadTier(StrEnum):
     L3 = "l3"
 
 
-_counts: Counter[tuple[str, str]] = Counter()
+_counts: Mapping[tuple[str, str], int] = MappingProxyType({})
 #: every read since the process started, never started again: what :func:`tier_reads_total` reads
-_totals: Counter[tuple[str, str]] = Counter()
+_totals: Mapping[tuple[str, str], int] = MappingProxyType({})
+#: both maps are replaced whole under :data:`_lock`, never changed in place (decision 45): one entry a (table, tier),
+#: so a read's copy is of a few dozen entries
 _lock = threading.Lock()
+
+#: the counter's name and help. Fetched where it is incremented, never held at import: a module that a
+#: test re-imports would otherwise register the same name in the process's registry a second time.
+_READS_NAME: Final = "threetears_tier_reads_total"
+_READS_HELP: Final = "collection key reads, by table and the tier that answered (l1, l2, l3)"
 
 
 def record_tier_read(table: str, tier: ReadTier) -> None:
@@ -68,12 +81,17 @@ def record_tier_read(table: str, tier: ReadTier) -> None:
     :return: nothing
     :rtype: None
     """
+    global _counts, _totals
+    key = (table, tier.value)
     with _lock:
-        _counts[(table, tier.value)] += 1
-        _totals[(table, tier.value)] += 1
+        _counts = with_entry(_counts, key, _counts.get(key, 0) + 1)
+        _totals = with_entry(_totals, key, _totals.get(key, 0) + 1)
+    counter(_READS_NAME, description=_READS_HELP, label_names=("table", "tier")).labels(
+        table=table, tier=tier.value
+    ).inc()
 
 
-def _by_table(counts: Counter[tuple[str, str]]) -> dict[str, dict[str, int]]:
+def _by_table(counts: Mapping[tuple[str, str], int]) -> dict[str, dict[str, int]]:
     """counts keyed by (table, tier), as table -> tier -> reads, in table then tier order."""
     by_table: dict[str, dict[str, int]] = {}
     for (table, tier), reads in sorted(counts.items()):
@@ -91,9 +109,7 @@ def tier_reads_total() -> dict[str, dict[str, int]]:
     :return: table -> tier (``l1``, ``l2``, ``l3``) -> reads; a tier no read reached is absent
     :rtype: dict[str, dict[str, int]]
     """
-    with _lock:
-        totals = Counter(_totals)
-    return _by_table(totals)
+    return _by_table(_totals)
 
 
 def _take_tier_reads() -> dict[str, dict[str, int]]:
@@ -102,9 +118,9 @@ def _take_tier_reads() -> dict[str, dict[str, int]]:
     :return: table -> tier -> reads; empty when no read happened
     :rtype: dict[str, dict[str, int]]
     """
+    global _counts
     with _lock:
-        taken = Counter(_counts)
-        _counts.clear()
+        taken, _counts = _counts, MappingProxyType({})
     return _by_table(taken)
 
 

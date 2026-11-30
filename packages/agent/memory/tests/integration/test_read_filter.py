@@ -23,7 +23,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import MagicMock
 
 import asyncpg
@@ -38,18 +38,14 @@ from threetears.agent.memory.collections import (
     MemoryConsolidationsCollection,
 )
 from threetears.agent.memory.extraction import ExtractionResult, MemoryExtractor
-from threetears.agent.memory.migrations import register as register_memory
 from threetears.agent.memory.read_filter import ReadFilter
 from threetears.agent.memory.retrieval_scope import RetrievalScope
 from threetears.agent.memory.revisions import LabelsDifferError, supersede, write_once
 from threetears.agent.memory.tools import load_memory_keep_tool, load_memory_recall_tool
 from threetears.agent.memory.types import MemoryConfig
-from threetears.conversations.migrations import register as register_conversations
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
-from threetears.core.data.migrations import MigrationRunner
 
-from .conftest import AsyncpgStore
 from .memory_support import PurposeChatModelFactory, StubEmbeddings, make_pool, vec, vec_sql
 
 pytestmark = pytest.mark.integration
@@ -80,6 +76,20 @@ _FILTERED: list[tuple[ReadFilter, frozenset[str]]] = [
 ]
 
 
+class _Owner(TypedDict):
+    """the owner every read names."""
+
+    agent_id: uuid.UUID
+    user_id: uuid.UUID
+
+
+class _Window(TypedDict):
+    """a date window holding every row."""
+
+    date_after: datetime
+    date_before: datetime
+
+
 @dataclass
 class World:
     """one owner's three memories, their passages and files, and the collections over them."""
@@ -107,11 +117,11 @@ class World:
         return {back[uuid.UUID(str(i))] for i in ids}
 
     @property
-    def owner(self) -> dict[str, uuid.UUID]:
+    def owner(self) -> _Owner:
         return {"agent_id": self.agent, "user_id": self.user}
 
     @property
-    def window(self) -> dict[str, datetime]:
+    def window(self) -> _Window:
         now = datetime.now(UTC)
         return {"date_after": now - timedelta(days=1), "date_before": now + timedelta(days=1)}
 
@@ -124,21 +134,12 @@ async def expect_filtered(world: World, read: Callable[[], Awaitable[set[str]]])
     assert await read() == LABELS, "a filter answering None"
     for read_filter, readable in _FILTERED:
         world.use(read_filter)
-        assert await read() == readable, read_filter.__name__
+        assert await read() == readable, repr(read_filter)
 
 
 @pytest.fixture
-async def world(pg_schema: tuple[str, str]) -> AsyncIterator[World]:
-    url, schema = pg_schema
-    runner = MigrationRunner()
-    register_conversations(runner)
-    register_memory(runner)
-    conn = await asyncpg.connect(url)
-    try:
-        await conn.execute(f'SET search_path TO "{schema}", public')
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
-    finally:
-        await conn.close()
+async def world(applied_schema: tuple[str, str]) -> AsyncIterator[World]:
+    url, schema = applied_schema
     pool = await make_pool(url, schema)
     registry = CollectionRegistry()
     registry.configure(l3_pool=pool)
@@ -576,7 +577,7 @@ class TestTheFilterIsAskedOnEveryRead:
 
         # each task runs in its own copy of the context, concurrently, over the one collection
         results = await asyncio.gather(read_as("hide"), read_as("secret"), read_as(None))
-        assert results == [{"keep", "secret"}, {"keep", "hide"}, set(LABELS)]
+        assert list(results) == [{"keep", "secret"}, {"keep", "hide"}, set(LABELS)]
 
 
 class TestMemoryKeep:

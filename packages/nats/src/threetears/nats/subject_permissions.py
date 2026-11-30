@@ -64,6 +64,8 @@ from threetears.nats.subjects import Subjects, get_default_namespace, sanitize_s
 __all__ = [
     "AGENT_POD_PLATFORM_BUCKET_SUFFIXES",
     "CROSS_PLATFORM_CACHE_INVALIDATE",
+    "DELTA_FILES_FORWARD_FAMILY",
+    "WRITER_BEAT_KEY_SCOPE",
     "COORDINATION_BUCKET_SUFFIX_GRAMMAR",
     "DATA_VERSIONS_BUCKET_SUFFIX",
     "KV_KEY_SCOPE_GRAMMAR",
@@ -76,6 +78,7 @@ __all__ = [
     "TOOL_POD_POINTERS_BUCKET_SUFFIX",
     "WORKSPACE_LOCKS_BUCKET_SUFFIX",
     "AgentBucketGrant",
+    "EpochChangeGrant",
     "AgentTableGrant",
     "JsCapability",
     "JsResource",
@@ -101,6 +104,16 @@ __all__ = [
 #: the ONE deliberately non-namespaced subject (every 3tears collection in every process listens on
 #: it regardless of env prefix). mirrors :meth:`Subjects.cache_invalidate`.
 CROSS_PLATFORM_CACHE_INVALIDATE = "threetears.cache.invalidate"
+
+#: the owner-routed forward family a pod's copy asks its writer replica to recreate a lost or unreadable delta file in
+#: (``threetears.core.collections.delta_recreate``, docs/design-pod-delta-files.md decision 29). Granted to a tool pod whose
+#: registry row opts in (``build_permissions(..., delta_files=True)``, decision 30), the way ``object_store`` is.
+DELTA_FILES_FORWARD_FAMILY: Final = "delta-files"
+
+#: the first token of every writer beat's key in the platform's ``leases`` bucket
+#: (``threetears.core.collections.lost_writes``): a tool pod that opts in to delta files reads them, never writes, to
+#: tell a load's writer gone (``threetears.core.collections.delta_recreate``)
+WRITER_BEAT_KEY_SCOPE: Final = "write-ledger"
 
 #: grammar every L2 key-scope segment must satisfy, matched as a whole string.
 #:
@@ -158,7 +171,7 @@ WORKSPACE_LOCKS_BUCKET_SUFFIX: Final[str] = "workspace-locks"
 AGENT_POD_PLATFORM_BUCKET_SUFFIXES: Final[tuple[str, ...]] = (WORKSPACE_LOCKS_BUCKET_SUFFIX,)
 
 #: the suffix of a tool pod's OWN Object Store bucket, ``{ns}-{pod scope}-objects``: immutable named
-#: objects the pod writes and reads (a scoped snapshot's columnar chunks). The hub declares it when
+#: objects the pod writes and reads (a copy follower's checkpoint parts). The hub declares it when
 #: the pod asks (``Subjects.hub_object_store_declare``), bounded, on memory storage; the pod binds it
 #: and never creates or purges it, and asks the hub to retire what it no longer serves.
 TOOL_POD_OBJECTS_BUCKET_SUFFIX: Final[str] = "objects"
@@ -877,6 +890,78 @@ class AgentBucketGrant:
         return coordination_bucket_name(self.owner_scope, self.suffix, ns=ns)
 
 
+@dataclass(frozen=True, slots=True)
+class EpochChangeGrant:
+    """one tenant's change records a pod may read in ``{ns}-epoch-changes``: its own schema's, or one table's.
+
+    The change log keys every record ``{tenant}.{table}.e`` (:mod:`threetears.core.tenancy`). A pod reads
+    the records of its OWN agent schema whole (every table in it is its own), and, for each platform table
+    its role already reads, that table's records of its customer and of ``_all``: never a customer's or
+    ``_all``'s whole prefix, which would name platform tables the role cannot read. The host derives the
+    tables from the same source that grants the role its reads of those tables' rows.
+
+    :param tenant: the tenant token (``threetears.core.tenancy.schema_tenant`` /
+        ``value_tenant`` / ``ALL_TENANTS``); one subject token
+    :ptype tenant: str
+    :param table: the one table covered; ``None`` for every table of the tenant, which only an agent's own
+        schema tenant (``s-...``) may be granted
+    :ptype table: str | None
+    """
+
+    tenant: str
+    table: str | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a tenant or table that is not one subject token, and a whole prefix that is not a schema's.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: on a malformed token, or ``table=None`` for a tenant that is not a schema
+        """
+        if not KV_KEY_SCOPE_GRAMMAR.match(self.tenant):
+            raise ValueError(f"an epoch change grant's tenant is one subject token; got {self.tenant!r}")
+        if self.table is None and not self.tenant.startswith("s-"):
+            raise ValueError(
+                f"only an agent's own schema tenant is granted whole; {self.tenant!r} is granted table by table, "
+                "for the tables the role already reads"
+            )
+        if self.table is not None and not KV_KEY_SCOPE_GRAMMAR.match(self.table):
+            raise ValueError(f"an epoch change grant's table is one subject token; got {self.table!r}")
+
+
+def _epoch_change_resources(ns: str, grants: Sequence[EpochChangeGrant] | None) -> tuple[JsResource, ...]:
+    """the change-log grants of one pod: each tenant's keys it may read, never the whole log.
+
+    ``None`` keeps the pre-tenant grant of the whole log, READ ONLY, for a host that does not yet name its
+    pods' tenants (an expand step: a host on this release names them).
+
+    :param ns: the subject namespace prefix
+    :ptype ns: str
+    :param grants: the pod's tenants and tables, or ``None``
+    :ptype grants: Sequence[EpochChangeGrant] | None
+    :return: the resources
+    :rtype: tuple[JsResource, ...]
+    """
+    bucket = f"{ns}-epoch-changes"
+    if grants is None:
+        return (JsResource.kv_bucket_keys(bucket, writable=False),)
+    resources: list[JsResource] = []
+    for grant in dict.fromkeys(grants):
+        if grant.table is None:
+            # the agent's own schema: every table in it is its own; reads and named consumers on {tenant}.>
+            resources.append(JsResource.kv_owner_keys(bucket, scope=grant.tenant, writable=False))
+            continue
+        # one table: its newest record by the direct get on {tenant}.{table}.>, and its walk and watch by a
+        # named consumer filtered on exactly its key, {tenant}.{table}.e (threetears.core.tenancy.epoch_change_key)
+        resources.append(JsResource.kv_table(bucket, scope=grant.tenant, table=grant.table, writable=False))
+        resources.append(
+            JsResource.stream_consumer(
+                kv_stream_name(bucket), filter_subject=f"$KV.{bucket}.{grant.tenant}.{grant.table}.e"
+            )
+        )
+    return tuple(resources)
+
+
 def kv_bucket_names(permissions: PrincipalPermissions) -> tuple[str, ...]:
     """the KV bucket names one principal declares, in declaration order.
 
@@ -1270,6 +1355,8 @@ def build_permissions(
     agent_table_grants: Sequence[AgentTableGrant] | None = None,
     agent_bucket_grants: Sequence[AgentBucketGrant] | None = None,
     object_store: bool = False,
+    delta_files: bool = False,
+    epoch_change_grants: Sequence[EpochChangeGrant] | None = None,
 ) -> PrincipalPermissions:
     """resolve the concrete allow-list for one connecting principal.
 
@@ -1322,15 +1409,28 @@ def build_permissions(
         pointer bucket and the two hub requests that declare and retire them. Only a
         :attr:`Principal.TOOL_POD` may hold it.
     :ptype object_store: bool
+    :param delta_files: this tool pod has opted in to asking and serving delta-file recreates -- the operator's record
+        on its registry row (``aibots tool-pod set-delta-files``), resolved by the auth callout. Grants the
+        :data:`DELTA_FILES_FORWARD_FAMILY` forward family on publish and subscribe, in this namespace, with only the
+        key wildcarded. Only a :attr:`Principal.TOOL_POD` may hold it.
+    :ptype delta_files: bool
+    :param epoch_change_grants: the tenants (and, for a platform table, the tables) of the epoch change log
+        an agent or tool pod may read (:class:`EpochChangeGrant`): its own schema whole, and each platform
+        table it already reads for its customer and for ``_all``. ``None`` keeps the whole log readable, for a
+        host that does not yet name them. Ignored for every other principal: the platform services read
+        every tenant
+    :ptype epoch_change_grants: Sequence[EpochChangeGrant] | None
     :return: the resolved permissions
     :rtype: PrincipalPermissions
-    :raises ValueError: when ``object_store`` is asked for another principal, when a required id for the principal is missing, when a declared
+    :raises ValueError: when ``object_store`` or ``delta_files`` is asked for another principal, when a required id for the principal is missing, when a declared
         coordination bucket suffix is malformed or the declaration exceeds
         :data:`MAX_COORDINATION_BUCKETS`, or when one agent table or one agent bucket is granted
         twice
     """
     if object_store and principal is not Principal.TOOL_POD:
         raise ValueError(f"only a tool pod may hold an Object Store of its own, not a {principal.value}")
+    if delta_files and principal is not Principal.TOOL_POD:
+        raise ValueError(f"only a tool pod may ask and serve delta-file recreates, not a {principal.value}")
     permissions = _RESOLVERS[principal](
         agent_id=agent_id,
         pod_id=pod_id,
@@ -1342,7 +1442,28 @@ def build_permissions(
     )
     if object_store:
         permissions = _with_object_store(permissions, pod_id=_require(pod_id, name="pod_id", principal=principal))
+    if delta_files:
+        permissions = _with_delta_file_recreates(permissions)
+    if epoch_change_grants is not None and principal in (Principal.AGENT_POD, Principal.TOOL_POD):
+        permissions = _with_epoch_change_grants(permissions, epoch_change_grants)
     return permissions
+
+
+def _with_epoch_change_grants(
+    permissions: PrincipalPermissions, grants: Sequence[EpochChangeGrant]
+) -> PrincipalPermissions:
+    """``permissions`` with its whole-log read of the epoch change log replaced by its tenants' keys.
+
+    :param permissions: a pod's resolved permissions
+    :ptype permissions: PrincipalPermissions
+    :param grants: the pod's tenants and tables
+    :ptype grants: Sequence[EpochChangeGrant]
+    :return: the permissions
+    :rtype: PrincipalPermissions
+    """
+    bucket = f"{_ns()}-epoch-changes"
+    kept = tuple(resource for resource in permissions.js_resources if resource.name != bucket)
+    return dataclasses.replace(permissions, js_resources=(*kept, *_epoch_change_resources(_ns(), grants)))
 
 
 def _with_object_store(permissions: PrincipalPermissions, *, pod_id: str) -> PrincipalPermissions:
@@ -1372,6 +1493,35 @@ def _with_object_store(permissions: PrincipalPermissions, *, pod_id: str) -> Pri
             *permissions.js_resources,
             JsResource.object_store(tool_pod_object_store_name(pod_id, ns=ns), writable=True),
             JsResource.kv_bucket_keys(tool_pod_pointers_bucket_name(pod_id, ns=ns), writable=True),
+        ),
+    )
+
+
+def _with_delta_file_recreates(permissions: PrincipalPermissions) -> PrincipalPermissions:
+    """a tool pod's permissions with the :data:`DELTA_FILES_FORWARD_FAMILY` forward family, both halves.
+
+    Every replica of the pod is both sides of the recreate door (decision 29): the lease holder serves the family
+    (``serve_owner`` subscribes it in a queue group and answers on the asker's inbox under the pod's existing
+    ``allow_responses``), and a copy that finds a delta file missing or unreadable asks it (``forward`` publishes to it).
+    The grant is the family's exact token with only the key wildcarded (:meth:`Subjects.forward_scoped_wildcard`)
+    inside this namespace: no unscoped forward key and no other family.
+
+    :param permissions: the tool pod's resolved permissions
+    :ptype permissions: PrincipalPermissions
+    :return: the permissions with the delta-files forward family on publish and subscribe
+    :rtype: PrincipalPermissions
+    """
+    family = str(Subjects.forward_scoped_wildcard(DELTA_FILES_FORWARD_FAMILY))
+    return dataclasses.replace(
+        permissions,
+        publish=(*permissions.publish, family),
+        subscribe=(*permissions.subscribe, family),
+        # the writer confirms a load's intent record once the loading writer is gone, read off that writer's beat in
+        # the platform's ``leases`` bucket (``threetears.core.collections.lost_writes.WriterBeats``): a read of the
+        # beat keys alone, never a write, never another key of the bucket
+        js_resources=(
+            *permissions.js_resources,
+            JsResource.kv_owner_keys(f"{_ns()}-leases", scope=WRITER_BEAT_KEY_SCOPE, writable=False),
         ),
     )
 
@@ -1693,7 +1843,9 @@ def _agent_pod(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
-        f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all seven ops
+        str(Subjects.l3_load_lane_files()),
+        str(Subjects.l3_noted_keys()),
+        f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops
         f"{ns}.channels.deliver.*",  # publishes finished answers (any inbound channel type)
         f"{ns}.hub.stream.{_seg(a)}.*",  # streams tokens for its own (per-request) correlation ids under its own authed agent id
         f"{ns}.agents.complete.*",  # resilience-task-07: per-turn completion signal the router awaits to ack the durable turn (keyed by correlation id)
@@ -1744,6 +1896,9 @@ def _agent_pod(
             # fleet sequences its caches by. No platform pod process opens it today; the grant is
             # the read a pod-side listener's catch-up needs, and nothing more.
             JsResource.kv_bucket_keys(f"{ns}-epochs", writable=False),
+            # each epoch's change record, read for an epoch whose row broadcasts it missed: its rows alone. The
+            # whole log until the host names the pod's tenants (``build_permissions(epoch_change_grants=...)``)
+            JsResource.kv_bucket_keys(f"{ns}-epoch-changes", writable=False),
             # the agent-config HOT CACHE. The hub's ``agents`` table is the source of an agent's config and
             # the hub fills this bucket from it; the pod reads and watches its OWN key and writes
             # nothing. A write would let a pod rewrite the cache the agent router reads its turn
@@ -1881,7 +2036,9 @@ def _tool_pod(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
-        f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all seven ops, as the agent pod holds it
+        str(Subjects.l3_load_lane_files()),
+        str(Subjects.l3_noted_keys()),
+        f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops, as the agent pod holds it
         # a datasource, reached the same way: the hub answers ``{ns}.datasource.{name}.query``
         # for every datasource it serves, verifies the forwarded hub-minted token at the
         # door, and evaluates the pod's own grant on that datasource's namespace. The request
@@ -2043,6 +2200,9 @@ def _tool_pod(
             # today: ``KV_KEY_READ`` names one key that is one subject token, and a generation key
             # is four; and its read is the direct get, which this bucket is not declared for.
             JsResource.kv_bucket_keys(f"{ns}-epochs", writable=False),
+            # each epoch's change record, read for an epoch whose row broadcasts it missed: its rows alone. The
+            # whole log until the host names the pod's tenants (``build_permissions(epoch_change_grants=...)``)
+            JsResource.kv_bucket_keys(f"{ns}-epoch-changes", writable=False),
             # the pod's OWN data-version entry, read and watched while it waits for an upgrade of
             # the tables it owns to finish. keyed on ``tool_pods.id`` -- pinned from the verified
             # key id, as the collections scope above is -- so replicas share one key and no pod can
@@ -2097,7 +2257,7 @@ def _registry(
         str(Subjects.hub_handshake()),
         str(Subjects.l3_query()),
         str(Subjects.l3_batch()),
-        f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all seven ops
+        f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops
         # the hub's ``usage_emitter`` factory, loaded into this process, reports each endpoint tool
         # call's usage
         str(Subjects.hub_endpoint_usage_track()),
@@ -2144,6 +2304,9 @@ def _registry(
             # advances every generation. The whole bucket, for the reason the tool pod's grant
             # gives: nothing narrower can name a four-token key.
             JsResource.kv_bucket_keys(f"{ns}-epochs", writable=False),
+            # each epoch's change record, read for an epoch whose row broadcasts it missed: its rows alone. The
+            # whole log until the host names the pod's tenants (``build_permissions(epoch_change_grants=...)``)
+            JsResource.kv_bucket_keys(f"{ns}-epoch-changes", writable=False),
             # the registry is on BOTH sides of durable delivery: it consumes each pod's result and
             # publishes each agent's reply, so it needs the JetStream control-plane grant for this
             # stream in both roles. it is also the process that DECLARES the stream at startup,
@@ -2239,6 +2402,8 @@ def _hub(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
+        str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",
         str(Subjects.datasource_query_wildcard()),  # answers every datasource's query subject
         str(Subjects.tools_register()),  # materializes tool namespace rows
@@ -2263,6 +2428,8 @@ def _hub(
             # permission problem, so this is the kind of omission that costs a
             # day. the epoch client opens the bucket on its first bump.
             JsResource.kv(f"{ns}-epochs", scope=None, writable=True),
+            # the epoch change log, written beside every generation this principal advances
+            JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True),
             # THE UNDERSCORE SPELLING IS NOT NECESSARILY A TYPO, and that is the whole reason
             # these are here. A bucket created by a DIRECT ``js.create_key_value(bucket=...)``
             # never receives the ``{ns}-`` prefix ``kv_bucket`` layers on, so a component that
@@ -2376,6 +2543,8 @@ def _gateway(
             # permission problem, so this is the kind of omission that costs a
             # day. the epoch client opens the bucket on its first bump.
             JsResource.kv(f"{ns}-epochs", scope=None, writable=True),
+            # the epoch change log, written beside every generation this principal advances
+            JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True),
             # the gateway builds two registries that carry L2 collections (``gateway/acl.py`` and
             # ``gateway/service.py``), so it is a full participant in the shared bucket.
             JsResource.kv(f"{ns}-collections", scope=scope, writable=True),

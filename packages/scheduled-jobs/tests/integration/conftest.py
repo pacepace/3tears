@@ -13,6 +13,7 @@ No ``db_image`` override is needed.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -72,7 +73,7 @@ async def pg_schema(pg_url: str) -> AsyncIterator[tuple[str, str]]:
     :return: tuple of (pg url, fresh schema name)
     :rtype: tuple[str, str]
     """
-    schema = f"sj_it_{id(object())}".lower().replace("-", "_")
+    schema = f"sj_it_{uuid.uuid4().hex}"
     conn = await asyncpg.connect(pg_url)
     try:
         await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
@@ -100,9 +101,9 @@ async def apply_schema(url: str, schema: str) -> asyncpg.Pool:
     try:
         await setup_conn.execute(f'SET search_path TO "{schema}", public')
         runner = MigrationRunner()
-        register_scheduled_jobs(runner)
+        register_scheduled_jobs(runner, held_contract=True)
         store = AsyncpgStore(setup_conn)
-        await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
+        await runner.apply_for_platform_schema(store)
     finally:
         await setup_conn.close()
     pool = await asyncpg.create_pool(

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.analysis.arms import arm_names
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
@@ -61,6 +62,7 @@ def arms_of(bundles: Sequence[AnalysisContextBundle]) -> list[CampaignArm]:
             continue
         arms.append(
             CampaignArm(
+                identity_version=IDENTITY_VERSION,
                 label=names.get(key, key[:12]),
                 role="control" if declared is None and key == realized else "candidate",
                 variant_key=key,
@@ -81,6 +83,18 @@ def label_of(bundle: CampaignBundle, variant_key: str) -> str:
     :rtype: str
     """
     return bundle.label_of(variant_key)
+
+
+def _declared_arms(bundles: Sequence[AnalysisContextBundle], held: Sequence[CampaignArm]) -> list[CampaignArm]:
+    """The arms a person named: the control as its bundle declared it, with the label it declared (not the one code
+    spelled for it among the held arms), else the held control. A title prints a label code spelled as every page does."""
+    declared = next(
+        (bundle.declared.control for bundle in bundles if bundle.declared is not None and bundle.declared.control),
+        None,
+    )
+    if declared is None:
+        return [arm for arm in held if arm.role == "control"]
+    return [declared]
 
 
 def campaign_bundle(
@@ -131,7 +145,7 @@ def campaign_bundle(
             question=question,
             declared_at=None,
             declared_by=None,
-            arms=[arm for arm in held if arm.role == "control"],
+            arms=_declared_arms(bundles, held),
             aspects=[Aspect(label=bundle.aspect, template_id=bundle.template_id) for bundle in bundles],
             floors=declared_floors,
         ),

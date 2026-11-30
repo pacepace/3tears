@@ -47,6 +47,7 @@ from threetears.core.backends.git import (
 )
 from threetears.nats import NatsClient, set_default_namespace
 from threetears.nats.forward import ForwardedHandlerError
+from threetears.nats.kv import KvTimings
 from threetears.nats.oplog import OpLog
 
 pytestmark = pytest.mark.integration
@@ -54,13 +55,15 @@ pytestmark = pytest.mark.integration
 T0 = datetime(2026, 10, 17, 9, 0, tzinfo=UTC)
 
 #: quick timings, so a handover takes seconds rather than the production half minute.
+#: the deployment's forward seal (envelope.py): the same in every process of the test's deployment
+FORWARD_SEED = new_signing_seed()
+
 FAST = {
     "lease_ttl": timedelta(seconds=2),
     "lease_renew": timedelta(milliseconds=500),
     "watch_interval": timedelta(milliseconds=200),
     "forward_timeout": timedelta(seconds=10),
-    # the deployment's forward seal (envelope.py): the same in every process of the test's deployment
-    "forward_signing_seed": new_signing_seed(),
+    "forward_signing_seed": FORWARD_SEED,
 }
 
 
@@ -114,9 +117,9 @@ def namespace() -> str:
 async def connect(nats_container: str, namespace: str) -> AsyncIterator[Callable[..., Awaitable[NatsClient]]]:
     clients: list[NatsClient] = []
 
-    async def make(name: str, url: str | None = None) -> NatsClient:
+    async def make(name: str, url: str | None = None, kv_timings: KvTimings | None = None) -> NatsClient:
         client = await NatsClient.connect(
-            nats_url=url or nats_container, nats_subject_namespace=namespace, client_name=name
+            nats_url=url or nats_container, nats_subject_namespace=namespace, client_name=name, kv_timings=kv_timings
         )
         clients.append(client)
         return client
@@ -125,7 +128,7 @@ async def connect(nats_container: str, namespace: str) -> AsyncIterator[Callable
     for client in clients:
         # a client cut off by the proxy may not close cleanly; that is the point of its test
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(client.close(), timeout=5)
+            await asyncio.wait_for(client.shutdown(), timeout=5)
 
 
 @pytest.fixture()
@@ -229,8 +232,14 @@ async def test_a_writer_cut_off_from_nats_loses_the_lease_and_commits_nothing_af
     await proxy.start()
     try:
         tree = tmp_path / "shared"
+        # after the cut, the cut-off process's commit first forwards to a writer it cannot reach, then tries the
+        # lease: each waits out its own bound, the forward's and the KV operation's. the KV bound also spares the
+        # 5s nats-py API timeout of each re-open and bind a transport failure would otherwise run, twice
         cut = await opened(
-            await connect("cut", f"nats://127.0.0.1:{proxy.port}"), work_tree=tree, remote_url=str(origin)
+            await connect("cut", f"nats://127.0.0.1:{proxy.port}", KvTimings(op_timeout_seconds=2.0)),
+            work_tree=tree,
+            remote_url=str(origin),
+            forward_timeout=timedelta(seconds=2),
         )
         survivor = await opened(await connect("survivor"), work_tree=tree, remote_url=str(origin))
         assert cut.is_writer
@@ -294,7 +303,7 @@ async def test_a_sealed_request_replayed_is_refused_and_the_first_ones_after_a_f
     lease_key = writer.config.lease_key
     sealer = ForwardEnvelope(
         nats,
-        seed=FAST["forward_signing_seed"],
+        seed=FORWARD_SEED,
         audience=lease_key,
         bucket="unused-by-a-sender",
         anchor=GitDirReplayAnchor(tmp_path / "sender-anchor"),
@@ -412,7 +421,7 @@ async def test_saved_edits_survive_the_writer_and_the_next_one_commits_them(
     await tail_a.save(a, payload=line("first"), op_id="op-1")
     committed = await b.commit_intent("stories/one", "edit")  # forwarded to the writer
     assert committed.sha is not None and committed.pushed
-    assert committed_seq_from(a.git.last_commit()[2]) == 1  # type: ignore[index]
+    assert committed_seq_from(a.git.last_commit()[2]) == 1
 
     await tail_a.save(a, payload=line("second"), op_id="op-2")  # saved, never committed
     assert origin_head(origin) == committed.sha
@@ -425,7 +434,7 @@ async def test_saved_edits_survive_the_writer_and_the_next_one_commits_them(
 
     result = await b.commit_intent("stories/one", "edit")
     assert result.sha is not None and result.pushed and origin_head(origin) == result.sha
-    assert committed_seq_from(b.git.last_commit()[2]) == 2  # type: ignore[index]
+    assert committed_seq_from(b.git.last_commit()[2]) == 2
 
 
 async def test_a_products_own_operation_runs_on_the_writer_or_here_when_nobody_is(
@@ -508,7 +517,7 @@ async def test_the_writer_checks_what_it_is_sent_and_runs_only_operations_it_has
     lease_key = writer.config.lease_key
     sealer = ForwardEnvelope(
         nats,
-        seed=FAST["forward_signing_seed"],
+        seed=FORWARD_SEED,
         audience=lease_key,
         bucket="unused-by-a-sender",
         anchor=GitDirReplayAnchor(tmp_path / "sender-anchor"),

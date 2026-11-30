@@ -34,6 +34,7 @@ from threetears.evals.schema import (
     JudgeEvidence,
     RubricDim,
 )
+from threetears.evals.kernel import run_pages
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.schema import SweepableValue
 from threetears.evals.run import (
@@ -44,7 +45,10 @@ from threetears.evals.run import (
     stamp_witnessed_judge,
 )
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
+from packages.evals.tests.bound_client_support import BoundClientDouble
 from packages.evals.tests.factories import make_eval_result, make_eval_run
+from threetears.evals.kernel import EvalStorage
+from threetears.evals.schema.completion import StopReason
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
 
@@ -65,8 +69,9 @@ _EVIDENCE = JudgeEvidence(
 @dataclass(frozen=True)
 class _Completion:
     content: str
-    stop_reason: str = "end_turn"
+    stop_reason: StopReason = "end_turn"
     temperature: float | None = None
+    price_source: str | None = None
     input_tokens: int = 10
     output_tokens: int = 5
     reasoning_tokens: int | None = None
@@ -90,7 +95,7 @@ class _TemperaturelessCompletion:
 
 
 @dataclass
-class _ScriptedJudge:
+class _ScriptedJudge(BoundClientDouble):
     """Scores every dim 4, or answers unparseable text for a failing one, and records what it was sent."""
 
     failing: set[str] = field(default_factory=set)
@@ -108,9 +113,6 @@ class _ScriptedJudge:
         if self.temperatureless:
             return _TemperaturelessCompletion(content=content)  # type: ignore[return-value]
         return _Completion(content=content)
-
-    async def aclose(self) -> None:
-        """Nothing to release."""
 
 
 def _setup(judge: _ScriptedJudge) -> tuple[EvalHost, EvalTemplate, EvalRun, EvalTestCase]:
@@ -195,7 +197,7 @@ def test_stamping_gives_the_run_the_template_and_the_judge_a_launch_would() -> N
     assert (stamped.judge_config_ids, stamped.judge_config_provenance) == ({}, {})
     assert stamped.judge_asked_settings == JUDGE_REQUEST_SETTINGS
     assert stamped.rubric_scales == {_DIM: "ordinal"}
-    assert stamped.model_role_provenance["judge"] == "chosen"
+    assert stamped.model_role_provenance is not None and stamped.model_role_provenance["judge"] == "chosen"
     assert (run.template_id, run.judge_model) == (None, None), "a copy; the run as built is unchanged"
 
 
@@ -242,6 +244,36 @@ async def test_a_judge_completion_breaking_the_protocol_is_raised_to_the_host_no
 
     # No cell is recorded, but the judge call it paid for counts against the run's judge ceiling.
     assert judging.spent([]) == [pytest.approx(0.001)]
+
+
+@dataclass(frozen=True)
+class _ResentTemperaturelessCompletion(_TemperaturelessCompletion):
+    """The defective reply, its first send dropped before any response began and resent."""
+
+    maybe_billed_sends: int = 1
+
+
+@dataclass
+class _ResendingDefectiveJudge(_ScriptedJudge):
+    """Every call answered with the defective reply, after a send that may have been billed too."""
+
+    async def generate(self, *, system: str, user: str, response_format: Any = None) -> _Completion:
+        reply = await super().generate(system=system, user=user, response_format=response_format)
+        return _ResentTemperaturelessCompletion(**vars(reply))  # type: ignore[return-value]
+
+
+async def test_a_protocol_defect_s_judging_counts_what_its_dropped_send_may_have_billed() -> None:
+    """The call that found the defect cost $0.001, and its dropped first send may have cost as much again: no cell is
+    recorded, and the run's judge ceiling counts both, as a judged cell's judging would."""
+    judge = _ResendingDefectiveJudge(temperatureless=True)
+    host, template, run, case = off_loop(_setup, judge)
+    stamped = off_loop(_stamped, host, template, run)
+    judging = WitnessedJudging(stamped.id)
+
+    with pytest.raises(CompletionProtocolDefect, match="check_completion_conformance"):
+        await _record(host, stamped, case, _output(), judging=judging)
+
+    assert judging.spent([]) == [pytest.approx(0.002)]
 
 
 async def test_a_rejudge_whose_judge_completion_breaks_the_protocol_raises_and_stores_nothing() -> None:
@@ -478,6 +510,60 @@ class TestAJudgedRunIsHeldToItsCeiling:
             await _record(host, stamped, case, _output())
         assert len(judge.calls) == 1, "only the cell inside the ceiling was judged"
 
+    async def test_a_judge_send_that_may_have_been_billed_twice_counts_toward_the_ceiling(self) -> None:
+        """A saved cell's judge call met a send that broke before any response began, and was resent: $0.60 on its
+        row, and as much again the provider may have billed. Counted, $1.20 is past a $1.00 ceiling, so the next cell
+        is refused before its judge; from the row's cost alone, $0.60, it was judged."""
+        judge = _ScriptedJudge()
+        host, template, run, case = off_loop(_setup, judge)
+        stamped = off_loop(_stamped, host, template, run, max_cost_usd=1.0)
+        off_loop(host.storage.save_eval_run, stamped)
+        dropped = make_eval_result(
+            id="dropped",
+            scope_id=_SCOPE,
+            eval_run_id=stamped.id,
+            test_case_id=case.id,
+            usage=[
+                RoleUsage(
+                    role="judge", model=_JUDGE, cost_usd=0.6, price_source="script", call_count=1, maybe_billed_sends=1
+                )
+            ],
+        )
+        off_loop(host.storage.save_eval_result, dropped)
+
+        with pytest.raises(BudgetStoppedError, match=r"\$1\.2000 spent against a \$1\.0000 cap"):
+            await _record(host, stamped, case, _output())
+        assert judge.calls == [], "refused before its judge"
+
+    async def test_the_ceiling_reads_the_saved_cells_a_page_at_a_time_and_counts_every_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The check runs once a cell, so it reads the run's keys and its cells by id a page at a time, never whole."""
+        judge = _ScriptedJudge()
+        host, template, run, case = off_loop(_setup, judge)
+        stamped = off_loop(_stamped, host, template, run, max_cost_usd=1.0)
+        off_loop(host.storage.save_eval_run, stamped)
+        for index in range(5):
+            off_loop(_judged_at, host, stamped, case, result_id=f"saved-{index}", judge_cost=0.25)
+        pages: list[int] = []
+        by_id = host.storage.load_eval_results
+
+        def page_read(result_ids: Any, scope_id: str) -> Any:
+            pages.append(len(result_ids))
+            return by_id(result_ids, scope_id)
+
+        def whole_read(*_args: Any) -> Any:
+            raise AssertionError("the ceiling read the run's results whole")
+
+        monkeypatch.setattr(run_pages, "RUN_RESULTS_PAGE", 2)
+        monkeypatch.setattr(host.storage, "load_eval_results", page_read)
+        monkeypatch.setattr(host.storage, "query_eval_results_by_run", whole_read)
+
+        with pytest.raises(BudgetStoppedError, match=r"\$1\.2500 spent against a \$1\.0000 cap"):
+            await _record(host, stamped, case, _output())
+        assert pages == [2, 2, 1], "every saved cell counted, two a read"
+        assert judge.calls == [], "refused before its judge"
+
     async def test_a_judged_cell_the_host_has_not_saved_counts_against_the_next(self) -> None:
         """The store holds only what the host saved; the run's judging counts what it judged and the host has not."""
         judge = _ScriptedJudge()
@@ -625,20 +711,22 @@ async def test_a_clean_witnessed_cell_that_graded_none_of_the_template_s_checks_
     assert judge.calls == [], "refused before any judge call was bought"
 
 
-class _ThreadRecordingStore:
-    """The host's store, recording the thread each call ran on."""
+class _ThreadRecordingStore(EvalStorage):
+    """The host's store, over the same documents, recording the thread each of its calls ran on."""
 
-    def __init__(self, inner: Any, threads: list[tuple[str, int]]) -> None:
-        self._inner = inner
+    def __init__(self, inner: EvalStorage, threads: list[tuple[str, int]]) -> None:
+        # The same storage, not a copy of its documents: every field the inner one holds, this one reads.
+        vars(self).update(vars(inner))
         self._threads = threads
 
-    def __getattr__(self, name: str) -> Any:
-        attribute = getattr(self._inner, name)
-        if not callable(attribute):
+    def __getattribute__(self, name: str) -> Any:
+        attribute = super().__getattribute__(name)
+        if name.startswith("_") or not callable(attribute):
             return attribute
+        threads: list[tuple[str, int]] = super().__getattribute__("_threads")
 
         def recorded(*args: Any, **kwargs: Any) -> Any:
-            self._threads.append((name, threading.get_ident()))
+            threads.append((name, threading.get_ident()))
             return attribute(*args, **kwargs)
 
         return recorded
@@ -657,7 +745,7 @@ async def test_no_store_call_from_recording_a_judged_witnessed_cell_runs_on_the_
 
     assert [score.dim for score in result.rubric_scores] == [_DIM]
     called = {name for name, _ in threads}
-    assert {"load_template", "query_eval_results_by_run"} <= called, (
+    assert {"load_template", "query_eval_result_keys_by_run"} <= called, (
         f"the precondition: the store was read, so no call passes by not happening — {sorted(called)}"
     )
     assert all(ident != loop_thread for _, ident in threads), f"a store call ran on the loop: {threads}"

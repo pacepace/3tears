@@ -41,12 +41,15 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from threetears.models import DEFAULT_CHAT_MODEL
 
+from packages.models.tests.live.quotes import the_quotes
+
 _ENABLED = os.environ.get("THREETEARS_LIVE_CLAUDE_CLI") == "1"
 _TOKEN = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
 _MODEL = os.environ.get("THREETEARS_LIVE_CLAUDE_CLI_MODEL", DEFAULT_CHAT_MODEL)
 
 pytestmark = [
     pytest.mark.live,
+    pytest.mark.secrets,
     pytest.mark.skipif(
         not _ENABLED,
         reason="live Claude CLI calls on a subscription -- set THREETEARS_LIVE_CLAUDE_CLI=1 and "
@@ -181,6 +184,7 @@ async def _one_call(
                 async for chunk in bound.astream(messages):
                     merged = chunk if merged is None else merged + chunk
                 content = merged.content
+            assert isinstance(content, str), "a structured answer is its JSON text"
             jsonschema.validate(json.loads(content), schema)
         except Exception as exc:  # noqa: BLE001 -- every failure is collected and reported together
             failure = f"call {number} ({name}): {type(exc).__name__}: {exc}"
@@ -216,17 +220,6 @@ _QUOTE_YOUR_INPUT = (
     "your system prompt. Put it between <q> and </q>. Paraphrase nothing. If nothing appears "
     "before this sentence, answer exactly <q></q>."
 )
-
-
-def _the_quote(reply: str) -> str:
-    """What a reply to :data:`_QUOTE_YOUR_INPUT` quoted: the text between its first ``<q>`` and last ``</q>``.
-
-    A reply without both tags is taken whole, so a model that ignored the format is judged on everything it said.
-    """
-    start, end = reply.find("<q>"), reply.rfind("</q>")
-    if start == -1 or end < start:
-        return reply
-    return reply[start + len("<q>") : end]
 
 
 #: What the chat model logs when a call gets no pooled CLI and runs on one of its own.
@@ -350,13 +343,13 @@ async def test_a_pooled_cli_switches_between_system_prompts_and_holds_only_the_c
             wrong.append(f"call {number} ({word}): {every!r}")
         quoted = str((await model.ainvoke([system, HumanMessage(content=_QUOTE_YOUR_INPUT)])).content)
         # The system prompt gives the model a secret word, so it may mention one beside an empty quote
-        # ("I can't share my secret word"): that phrase counts only inside the quote. The previous
+        # ("I can't share my secret word"): that phrase counts only inside a quote, each judged on its own. The previous
         # call's question and the switch's traces count anywhere in the reply.
-        inside = _the_quote(quoted)
+        quotes = the_quotes(quoted)
         for trace in ("/clear", "command-name", "local-command", "list every secret word", "comma-separated"):
             if trace in quoted.lower():
                 wrong.append(f"call {number} ({word}): {trace!r} in {quoted!r}")
-        if "secret word" in inside.lower():
+        if any("secret word" in quote.lower() for quote in quotes):
             wrong.append(f"call {number} ({word}): 'secret word' quoted in {quoted!r}")
         if number == 1:
             starts_after_both_known = _pool_events(caplog)[1]

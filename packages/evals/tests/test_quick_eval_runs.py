@@ -17,7 +17,7 @@ import dataclasses
 import functools
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 import pydantic
@@ -27,7 +27,13 @@ from threetears.evals import Eval, grader
 from threetears.evals.analysis import report_markdown
 from threetears.evals.analysis.report.verdict import verdict_line
 from threetears.evals.analysis.stats import wilson_interval
-from threetears.evals.kernel import ValidationFailedError, classifier_label_measure, confusion_cell, confusion_of
+from threetears.evals.kernel import (
+    ClassifierStatistic,
+    ValidationFailedError,
+    classifier_label_measure,
+    confusion_cell,
+    confusion_of,
+)
 from threetears.evals.kernel.host import EvalHost, KindContract
 from threetears.evals.providers.failures import error_from_response
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, field_scorer
@@ -36,6 +42,15 @@ from threetears.evals.run import get_result_trace, list_results, list_runs, list
 from packages.evals.tests.bundle_support import one_batch_bundle
 from packages.evals.tests.fixtures.courierhost import ON_TIME_RATE, courier_host
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.clock_support import frozen_clock
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock() -> Iterator[None]:
+    """Nothing here asserts on the time, so every stamp the code under test makes reads a frozen clock, not the wall's."""
+    with frozen_clock():
+        yield
+
 
 SCOPE = "eval-run-tests"
 CASES = [{"n": 1}, {"n": 2}, {"n": 3}]
@@ -49,7 +64,7 @@ async def double(case: Mapping[str, Any]) -> int:
 
 
 def even(case: Mapping[str, Any], answer: Any) -> bool:
-    return answer % 2 == 0
+    return bool(answer % 2 == 0)
 
 
 def size(case: Mapping[str, Any], answer: Any) -> float:
@@ -141,9 +156,7 @@ async def test_a_run_whose_every_call_the_provider_declined_measured_nothing_and
     assert result.exit_code() == 1
     assert "the run measured nothing" in result.render()
     page = report_markdown(result.report)
-    assert (
-        "No verdict: nothing was measured, because the test setup failed or the provider declined every call." in page
-    )
+    assert "The test setup failed or the provider declined every call, so every trial was lost." in page
     assert "needs no fix" not in page, "a provider that declined every call is not a moment to wait out"
 
 
@@ -173,11 +186,11 @@ async def test_a_page_says_nothing_was_measured_only_of_a_run_that_failed_for_it
     (run_id,) = bundle.incomplete_runs
     assert bundle.incomplete_runs[run_id] == "failed"
     failed = verdict_line(bundle, lambda _key: "calls").text
-    assert failed.startswith("No verdict: nothing was measured,")
+    assert failed.startswith("The test setup failed or the provider declined every call, so every trial was lost.")
     restated = bundle.model_copy(update={"incomplete_runs": {} if status == "completed" else {run_id: status}})
     said = verdict_line(restated, lambda _key: "calls").text
-    assert said.startswith("No verdict: the test setup failed, not the models.")
-    assert "nothing was measured" not in said and "needs no fix, only a rerun" in said
+    assert said.startswith("The test setup failed: it measured the setup instead of the models.")
+    assert "every trial was lost" not in said and "needs no fix, only a rerun" in said
 
 
 async def test_a_run_the_account_stopped_names_the_account_in_its_remedy() -> None:
@@ -369,7 +382,9 @@ async def test_a_grader_the_callers_host_declares_no_measure_for_is_refused() ->
 class _ATemperature(pydantic.BaseModel):
     """A knob a launch could turn, which an eval's run neither turns nor states."""
 
-    temperature: float = pydantic.Field(default=0.0, description="How freely the candidate samples its answer.")
+    temperature: float = pydantic.Field(
+        default=0.0, title="temperature", description="How freely the candidate samples its answer."
+    )
 
 
 def _host_whose_callable_contract_is(contract: KindContract | None) -> EvalHost:
@@ -473,7 +488,7 @@ async def test_an_imperfect_classifier_reports_its_confusion_matrix_and_each_lab
 
     assert (summary.status, summary.n_scored) == ("completed", 5)
     by_name = {measure.name: measure for measure in summary.measures}
-    assert (by_name["match"].mean, by_name["match"].n) == (pytest.approx(0.6), 5)
+    assert by_name["match"].mean == pytest.approx(0.6) and by_name["match"].n == 5
     assert [(cell.expected, cell.predicted, cell.count) for cell in summary.confusion] == [
         ("attack", "attack", 2),
         ("move", "attack", 1),
@@ -483,7 +498,7 @@ async def test_an_imperfect_classifier_reports_its_confusion_matrix_and_each_lab
     labels = {statistics.label: statistics for statistics in summary.labels}
     attack, move, wait = labels["attack"], labels["move"], labels["wait"]
     assert (attack.expected, attack.predicted, attack.correct) == (2, 3, 2)
-    assert (attack.precision, attack.recall, attack.f1) == (pytest.approx(2 / 3), 1.0, pytest.approx(0.8))
+    assert (attack.precision, attack.recall, attack.f1) == pytest.approx((2 / 3, 1.0, 0.8))
     assert attack.precision_interval == wilson_interval(2, 3)
     assert attack.recall_interval == wilson_interval(2, 2)
     assert (move.precision, move.recall, move.f1) == (0.5, 0.5, 0.5)
@@ -514,7 +529,11 @@ async def test_the_analysis_reads_an_evals_classifier_as_it_reads_a_classifier_k
     assert measures["accuracy"].mean == pytest.approx(0.6)
     labels = {statistics.label: statistics for statistics in summary.labels}
     for label, statistics in labels.items():
-        for name, value in (("precision", statistics.precision), ("recall", statistics.recall)):
+        read: tuple[tuple[ClassifierStatistic, float | None], ...] = (
+            ("precision", statistics.precision),
+            ("recall", statistics.recall),
+        )
+        for name, value in read:
             reading = measures.get(classifier_label_measure(name, label))
             assert (None if reading is None else reading.rate) == value, (name, label)
         f1 = measures.get(classifier_label_measure("f1", label))
@@ -703,7 +722,10 @@ def test_a_field_a_case_expects_null_must_be_absent_from_the_answer(expected: An
 
 
 async def test_a_field_with_a_margin_grades_a_case_expecting_null_and_its_miss_shows_the_value() -> None:
-    cases = [{"id": "printed", "label": "a", "total": 12.5}, {"id": "none", "label": "a", "total": None}]
+    cases: list[dict[str, Any]] = [
+        {"id": "printed", "label": "a", "total": 12.5},
+        {"id": "none", "label": "a", "total": None},
+    ]
 
     async def extract(case: Mapping[str, Any]) -> dict[str, Any]:
         return {"label": "a", "total": 12.5}  # states a total on the invoice that prints none
@@ -711,7 +733,11 @@ async def test_a_field_with_a_margin_grades_a_case_expecting_null_and_its_miss_s
     result = await Eval(cases, extract, ["label", grader("total", margin=0.05)], k=1).run(store=MEMORY, scope=SCOPE)
 
     (miss,) = result.misses()
-    assert (miss.case, miss.answer, miss.missed_because) == ("none", {"label": "a", "total": 12.5}, ["total gave 0"])
+    assert (miss.case, miss.answer, miss.missed_because) == (
+        "none",
+        {"label": "a", "total": 12.5},
+        ["Total score is 0"],
+    )
 
 
 @pytest.mark.parametrize(

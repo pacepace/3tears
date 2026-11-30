@@ -12,13 +12,14 @@ Postgres via testcontainers to prove:
 - pre-existing rows pick up the DB-side defaults without a
   backfill (backwards compatibility for TE-08).
 
-requires docker; gated by ``pytest.mark.integration``.
+needs Postgres/NATS (the pool's child processes, or testcontainers off the pool); gated by ``pytest.mark.integration``.
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 import asyncpg
 import pytest
@@ -117,7 +118,7 @@ async def pg_schema(db_container: str) -> AsyncIterator[tuple[str, str]]:
     :return: async iterator yielding the connection URL + schema name
     :rtype: AsyncIterator[tuple[str, str]]
     """
-    schema = f"elig_it_{id(object())}".lower().replace("-", "_")
+    schema = f"elig_it_{uuid4().hex}"
     conn = await asyncpg.connect(db_container)
     try:
         await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
@@ -148,8 +149,12 @@ class TestPlatformMigrationAddsColumns:
             runner = MigrationRunner()
             register(runner)
             store = _AsyncpgStore(conn)
-            count = await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
-            assert count == 3, f"expected v001 + v002 + v003 to apply, applied {count}"
+            count = await runner.apply_for_platform_schema(store)
+            assert count == 4, f"expected v001 through v004 to apply, applied {count}"
+            assert await conn.fetchval(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = 'idx_namespaces_tool_flags'",
+                schema,
+            ), "v004 builds idx_namespaces_tool_flags"
             cols = await conn.fetch(
                 "SELECT column_name, data_type, is_nullable, column_default "
                 "FROM information_schema.columns "
@@ -177,13 +182,13 @@ class TestPlatformMigrationAddsColumns:
             runner = MigrationRunner()
             register(runner)
             store = _AsyncpgStore(conn)
-            first = await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
-            assert first == 3
+            first = await runner.apply_for_platform_schema(store)
+            assert first == 4
             # second apply with a fresh runner: the bookkeeping table
             # remembers the prior apply so the runner does nothing.
             runner_two = MigrationRunner()
             register(runner_two)
-            second = await runner_two.apply_for_platform_schema(store)  # type: ignore[arg-type]
+            second = await runner_two.apply_for_platform_schema(store)
             assert second == 0
 
             # forcibly re-execute the raw SQL -- ``ADD COLUMN IF NOT
@@ -222,7 +227,7 @@ class TestPlatformMigrationAddsColumns:
             runner = MigrationRunner()
             register(runner)
             store = _AsyncpgStore(conn)
-            await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_platform_schema(store)
             cols = await conn.fetch(
                 "SELECT column_name, data_type, is_nullable, column_default "
                 "FROM information_schema.columns "
@@ -253,7 +258,7 @@ class TestPlatformMigrationAddsColumns:
             runner = MigrationRunner()
             register(runner)
             store = _AsyncpgStore(conn)
-            await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
+            await runner.apply_for_platform_schema(store)
             cols = await conn.fetch(
                 "SELECT column_name, data_type, is_nullable, column_default "
                 "FROM information_schema.columns "
@@ -292,8 +297,8 @@ class TestPlatformMigrationAddsColumns:
             runner = MigrationRunner()
             register(runner)
             store = _AsyncpgStore(conn)
-            count = await runner.apply_for_platform_schema(store)  # type: ignore[arg-type]
-            assert count == 3
+            count = await runner.apply_for_platform_schema(store)
+            assert count == 4
             row = await conn.fetchrow(
                 "SELECT tool_eligible, skill_eligible, face_platform_tool, face_api, face_mcp, "
                 "face_rest, face_rest_declaration "

@@ -12,21 +12,21 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import types
-
 import json
+import types
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
-
 from threetears.evals.analysis import JudgeKey, judge_kind_readings
 from threetears.evals.kernel import (
     JUDGE_CASE_KEY,
-    AuthoredJudgeCase,
     JUDGE_KIND,
     JUDGE_LABEL_AGREEMENT_MEASURE,
     JUDGE_PARSE_VALID_MEASURE,
+    AuthoredJudgeCase,
+    AuthoredVerdict,
     JudgeKindOverlays,
     ValidationFailedError,
     VariantConfig,
@@ -48,6 +48,7 @@ from threetears.evals.run import (
     rate_result,
 )
 from threetears.evals.run.judge_service import builtin_judge_config_ids, judge_config_ids_for
+from threetears.evals.run.runner import cell_execution_order
 from threetears.evals.schema import (
     DEFAULT_JUDGE_TEMPERATURE,
     CompletionProtocolDefect,
@@ -58,21 +59,24 @@ from threetears.evals.schema import (
     JudgedArtifact,
     RubricDim,
 )
+from threetears.evals.testing import RecordedCompletions, RecordingRefused
+
+from packages.evals.tests.bound_client_support import BoundClientDouble
 from packages.evals.tests.factories import make_eval_result, make_eval_run
-from packages.evals.tests.scripted_table import FakeCellSink
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_INSTANT, TOYHOST_SCOPE
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.judge import (
     FAITHFULNESS_DIM,
-    toyhost_rubric,
     TOY_JUDGE_MODEL,
     ScriptedJudgeClient,
     ToyJudgeCompletion,
     toyhost_judge_service,
     toyhost_judged_template,
+    toyhost_rubric,
 )
 from packages.evals.tests.fixtures.toyhost.run import RUN_K, execute_toyhost_run
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.scripted_table import FakeCellSink
 
 #: The word the harsh config's prompt carries, which the arm-aware judge below reads.
 _HARSH = "HARSH"
@@ -84,7 +88,13 @@ _UNREADABLE_INVOICE = "Invoice doc-02"
 _RATER = "ana@example.com"
 
 
-class _ArmAwareJudge(ScriptedJudgeClient):
+class _UnpricedJudge(BoundClientDouble):
+    """A judge client bound to the toy judge's model, unable to price a call."""
+
+    model_name = TOY_JUDGE_MODEL
+
+
+class _ArmAwareJudge(ScriptedJudgeClient, _UnpricedJudge):
     """The toy host's scripted judge, read through each arm's system prompt.
 
     Under the built-in prompt it is the toy judge exactly. Under a prompt carrying :data:`_HARSH` it scores one
@@ -285,7 +295,7 @@ async def test_freezing_a_judged_run_makes_one_case_per_judged_output_carrying_w
         stored = off_loop(host.storage.load_test_case, frozen.test_case_id, TOYHOST_SCOPE)
         assert stored is not None and stored.template_id == template.id and stored.stratum == FAITHFULNESS_DIM
         case = judge_case_of(stored)
-        assert case is not None
+        assert case is not None and case.source.result_id is not None
         result = by_result[case.source.result_id]
         trace = off_loop(host.storage.load_eval_trace, result.id, TOYHOST_SCOPE)
         assert trace is not None
@@ -421,7 +431,6 @@ async def test_a_judge_trial_holds_its_call_against_the_runs_cap_and_counts_what
     spent = sum(row.cost_usd or 0.0 for row in answered.telemetry.usage)
     assert spent > 0
     assert room.spent == {"candidate": pytest.approx(spent)}, "the trial's call is counted the moment it returns"
-    assert room.held == [], "its reservation was settled"
 
     spent_already = FakeCellSink()
     spent_already.add_spend("candidate", 1.0)
@@ -431,7 +440,7 @@ async def test_a_judge_trial_holds_its_call_against_the_runs_cap_and_counts_what
     assert again.telemetry.usage and not again.candidate_errors
 
 
-class _ProviderAnswers:
+class _ProviderAnswers(_UnpricedJudge):
     """The judge's client, whose provider answers every call with ``error`` instead of a reply."""
 
     def __init__(self, error: ProviderError) -> None:
@@ -494,7 +503,7 @@ async def test_whose_failure_a_judge_call_was_decides_whether_its_trial_fails_is
         assert output.account_refused is True
 
 
-class _UnreadableThenProviderAnswers:
+class _UnreadableThenProviderAnswers(_UnpricedJudge):
     """The judge's client: its first reply is one no parser reads, and the provider answers the retry with ``error``."""
 
     def __init__(self, inner: Any, error: ProviderError) -> None:
@@ -542,7 +551,7 @@ async def test_a_parse_retry_the_provider_declined_excludes_its_trial_naming_the
     assert sum(row.cost_usd or 0.0 for row in output.telemetry.usage) > 0, "the first call's spend is kept"
 
 
-class _Untempered:
+class _Untempered(_UnpricedJudge):
     """Hands back the judge's replies stripped of ``temperature``: a host completion type short of the protocol."""
 
     def __init__(self, inner: Any) -> None:
@@ -577,12 +586,113 @@ async def test_a_trial_whose_completion_carries_no_temperature_fails_the_run_and
     with pytest.raises(CompletionProtocolDefect, match="check_completion_conformance"):
         await kind.invoke(prepared, stored, sink=room)
 
-    # Raised, but what the call was billed is counted: settled against the cap and reported as the cell's spend,
+    # Raised, but what the call was billed is counted: added to the cell's spend and reported as it,
     # which the runner records on the excluded cell before it fails the run.
-    assert room.held == [], "nothing is left held against the cap"
     assert room.progress is not None
     spent = sum(row.cost_usd or 0.0 for row in room.progress().telemetry.usage)
     assert spent > 0 and room.spent == {"candidate": pytest.approx(spent)}
+
+
+class _ResentUntempered(_Untempered):
+    """The judge's replies stripped of ``temperature``, each counting one send that broke before any response began and
+    was sent again, which the provider may have billed too."""
+
+    async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> Any:
+        reply = await super().generate(system=system, user=user, response_format=response_format)
+        reply.maybe_billed_sends = 1
+        return reply
+
+
+async def test_a_trial_failed_by_a_protocol_defect_counts_its_resent_send_on_its_row() -> None:
+    """A trial whose completion breaks the protocol fails the run with what it was billed. Its first send was dropped
+    and sent again, so its row counts the send the provider may have billed beside the call, as every other row does,
+    and the run's cost cap counts it from there."""
+    campaign = await _campaign()
+    stored = off_loop(campaign.host.storage.load_test_case, campaign.case_ids[0], TOYHOST_SCOPE)
+    assert stored is not None
+    resent = _ResentUntempered(campaign.judge)
+    kind = JudgeKind(
+        clients=lambda role, model, *, temperature=None: resent,
+        model=TOY_JUDGE_MODEL,
+        failure_describer=withhold_failure_detail,
+    )
+    room = FakeCellSink()
+
+    with pytest.raises(CompletionProtocolDefect) as raised:
+        await kind.invoke(await _prepared(kind), stored, sink=room)
+
+    assert raised.value.maybe_billed_sends == 1
+    assert room.progress is not None
+    [row] = room.progress().telemetry.usage
+    assert row.call_count == 1 and row.maybe_billed_sends == 1
+    assert row.cost_usd is not None and row.cost_usd > 0
+
+
+async def test_a_judge_under_test_whose_replay_misses_on_one_trial_fails_the_run_naming_the_call(
+    tmp_path: Path,
+) -> None:
+    """The judge under test replays a recording made of every trial but the last one the run asks, so the recording
+    serves each of those and cannot serve the last. The trials it serves score; the one it misses once came back graded
+    no_reply and charged to the judge, and then was excluded alone, so the campaign finished on fewer trials in silence.
+    A judge call's miss now fails the run, as a scoring judge's does (owner ruling, #1162): that cell is recorded
+    apparatus_failed naming the call, and the run raises the miss."""
+    campaign = await _campaign()
+    template = _judge_template()
+    run = make_eval_run(
+        id="judge-arm-replay-missed",
+        scope_id=TOYHOST_SCOPE,
+        template_id=template.id,
+        candidate_kind=JUDGE_KIND,
+        candidate_model=TOY_JUDGE_MODEL,
+        k_runs=1,
+        test_case_ids=list(campaign.case_ids),
+    )
+    off_loop(campaign.host.storage.save_eval_run, run)
+    cases = off_loop(campaign.host.storage.load_test_cases_by_ids, list(campaign.case_ids), TOYHOST_SCOPE)
+    order = [case for _, case in cell_execution_order(run, cases)]
+    *held, missed = order
+    assert held, "the campaign holds more than one case, so some trials are served"
+
+    path = tmp_path / "judge.jsonl"
+    async with RecordedCompletions.record(campaign.judge, path, settings=None) as recorder:
+        recording = JudgeKind(
+            clients=lambda role, model, *, temperature=None: recorder,
+            model=TOY_JUDGE_MODEL,
+            failure_describer=describe_failure,
+        )
+        for case in held:
+            await recording.invoke(await _prepared(recording), case, sink=FakeCellSink())
+    replay = RecordedCompletions.replay(path, settings=None)
+    kind = JudgeKind(
+        clients=lambda role, model, *, temperature=None: replay,
+        model=TOY_JUDGE_MODEL,
+        failure_describer=describe_failure,
+    )
+
+    with pytest.raises(RecordingRefused, match=r"recording .+judge\.jsonl: the prompt .+; re-record "):
+        await execute_run(
+            campaign.host,
+            run=run,
+            template=template,
+            test_cases=cases,
+            judge_service=None,
+            options=RunnerOptions(candidate_kinds={JUDGE_KIND: lambda _cell: kind}),
+        )
+
+    results = {
+        result.test_case_id: result
+        for result in off_loop(campaign.host.storage.query_eval_results_by_run, run.id, TOYHOST_SCOPE)
+    }
+    assert set(results) == {case.id for case in order}
+    failed = results.pop(missed.id)
+    assert failed.termination == "apparatus_failed"
+    assert failed.infra_error is not None and failed.infra_error.startswith("apparatus: RecordingRefused: recording ")
+    assert str(path) in failed.infra_error and "re-record" in failed.infra_error
+    assert failed.kind_payload is None, "no trial is graded on a call the rig could not serve"
+    for served in results.values():
+        assert served.termination == "completed"
+        trial = judge_trial_of(served.kind_payload)
+        assert trial is not None and trial.outcome == "scored"
 
 
 def test_a_config_pinning_another_model_than_the_arm_is_refused() -> None:
@@ -591,7 +701,7 @@ def test_a_config_pinning_another_model_than_the_arm_is_refused() -> None:
     )
     with pytest.raises(ValueError, match="pins model 'other/model'"):
         JudgeKind(
-            clients=lambda role, model, *, temperature=None: None,
+            clients=lambda role, model, *, temperature=None: _ArmAwareJudge(),
             model=TOY_JUDGE_MODEL,
             failure_describer=withhold_failure_detail,
             configs={FAITHFULNESS_DIM: config},
@@ -717,9 +827,9 @@ async def test_a_label_follows_a_byte_identical_output_into_its_case_and_never_c
     for frozen in again.cases:
         stored = off_loop(host.storage.load_test_case, frozen.test_case_id, TOYHOST_SCOPE)
         assert stored is not None
-        case = judge_case_of(stored)
-        assert case is not None
-        assert [label.rating_id for label in case.labels] == [later.id]
+        judged = judge_case_of(stored)
+        assert judged is not None
+        assert [label.rating_id for label in judged.labels] == [later.id]
 
 
 class _ServedJudge(_ArmAwareJudge):
@@ -778,7 +888,7 @@ async def test_a_label_outlives_its_evidence_and_still_calibrates_a_judge_after_
         stored = off_loop(host.storage.load_test_case, frozen.test_case_id, TOYHOST_SCOPE)
         assert stored is not None
         case = judge_case_of(stored)
-        assert case is not None and case.labels
+        assert case is not None and case.labels and case.source.result_id is not None
         assert case.evidence == read[case.source.result_id], "the case is the evidence the rater read"
         assert case.source.first_score is None and case.source.test_case_id is None
     run = await _judge_arm(
@@ -876,7 +986,7 @@ _AUTHORED_INVOICE = "\n".join(
 _AUTHOR = "cy@example.com"
 
 
-def _authored(fields: dict[str, str], expected: int | str, note: str, **overrides: Any) -> AuthoredJudgeCase:
+def _authored(fields: dict[str, str], expected: AuthoredVerdict, note: str, **overrides: Any) -> AuthoredJudgeCase:
     """One hand-written case on the toy criterion, judged against :data:`_AUTHORED_INVOICE`."""
     (criterion,) = toyhost_rubric()
     return AuthoredJudgeCase(
@@ -1001,7 +1111,7 @@ async def test_authored_cases_freeze_beside_stored_ones_into_one_case_set() -> N
     ],
 )
 def test_an_authored_verdict_its_criterion_s_scale_cannot_hold_is_refused_naming_both(
-    scale: str, verdict: int | str, named: str
+    scale: str, verdict: AuthoredVerdict, named: str
 ) -> None:
     (criterion,) = toyhost_rubric()
     if scale == "pass_fail":
