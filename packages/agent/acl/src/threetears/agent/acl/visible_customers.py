@@ -119,37 +119,25 @@ def _within(column: str, placeholder: str, *, platform_rows: bool) -> str:
 _USER: Final[Const] = Const("user")
 _GROUP: Final[Const] = Const("group")
 
-#: every column of the walk's rows that holds an id, each read as a :class:`UUID` before it is compared (:func:`_ids_as_uuids`)
-_WALK_ID_COLUMNS: Final[tuple[str, ...]] = (
-    "member_id",
-    "group_id",
-    "customer_id",
-    "scope_customer_id",
-    "scope_namespace_id",
-    "role_id",
-    "role_customer_id",
-    "group_customer_id",
-    "group_row_id",
-    "namespace_customer_id",
-)
+#: the columns the walk reads off each membership edge: who is in which group, and the customer the row names (the
+#: wall's input)
+_WALK_COLUMNS: Final[tuple[str, ...]] = ("member_id", "group_id", "customer_id")
 
 
-def _ids_as_uuids(row: Mapping[str, Any]) -> dict[str, Any]:
-    """the walk's row with each id read as a :class:`UUID`, whatever pool answered it.
+def _as_uuid(value: Any) -> Any:
+    """``value`` as a :class:`UUID`: one the pool already answered as a UUID (asyncpg's pgproto subclass compares and
+    hashes as the stdlib one) or None kept as it is, an id answered as its text read as one (core's ``coerce_uuid``).
 
-    WHY: the set compares ids -- the caller against each membership edge, each group against the groups the caller
-    reaches, each customer against the ones the chain names -- and the caller arrives as a :class:`UUID`. A direct
-    asyncpg pool answers a uuid column as one, but the NATS proxy an agent pod reads L3 through answers it as its text
-    (JSON has no uuid). Compared as they came, the wall reached no group from the caller, so every grant counted for
-    nothing and every agent's knowledge listing saw platform rows alone (3tears 0.95.0, cobalt dev and prod
-    2026-11-30: no customer playbook entry or concept reached an agent turn, the hub's own listings unaffected).
+    WHY the UUID kept, not handed to ``coerce_uuid``: that copies a pgproto UUID into a stdlib one, which only
+    SQLite's binder needs, and the hub's direct pool would pay it on every id of every walk row for a fix only the
+    proxy's text needs; the walk is held to twice the old statement by ``test_visible_customers_speed_live``.
 
-    :param row: one row of the walk
-    :ptype row: Mapping[str, Any]
-    :return: the row, its ids as UUIDs (None kept)
-    :rtype: dict[str, Any]
+    :param value: an id as the pool answered it
+    :ptype value: Any
+    :return: the id as a UUID, or None
+    :rtype: Any
     """
-    return {**row, **{column: coerce_uuid(row[column]) for column in _WALK_ID_COLUMNS if column in row}}
+    return value if value is None or isinstance(value, UUID) else coerce_uuid(value)
 
 
 #: the partitions a group is written in: a grant's group is read by its id in either
@@ -200,6 +188,40 @@ _WALK_JOINS: Final[tuple[Joined, ...]] = (
 )
 
 
+#: every column of the walk's rows that holds an id, each read as a :class:`UUID` before it is compared
+#: (:func:`_ids_as_uuids`): derived from the walk's own columns and each join's, every name ending ``_id``, so a column
+#: added to either is read as a UUID with no list to keep in step
+_WALK_ID_COLUMNS: Final[tuple[str, ...]] = tuple(
+    name
+    for name in (*_WALK_COLUMNS, *(alias for join in _WALK_JOINS for alias in join.columns))
+    if name.endswith("_id")
+)
+
+
+def _ids_as_uuids(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """the walk's row with each id read as a :class:`UUID`, whatever pool answered it.
+
+    WHY: the set compares ids -- the caller against each membership edge, each group against the groups the caller
+    reaches, each customer against the ones the chain names -- and the caller arrives as a :class:`UUID`. A direct
+    asyncpg pool answers a uuid column as one, but the NATS proxy an agent pod reads L3 through answers it as its text
+    (JSON has no uuid). Compared as they came, the wall reached no group from the caller, so every grant counted for
+    nothing and every agent's knowledge listing saw platform rows alone (3tears 0.95.0, cobalt dev and prod
+    2026-11-30: no customer playbook entry or concept reached an agent turn, the hub's own listings unaffected).
+    A row whose ids are all UUIDs already (the direct pool's) is returned as it came, uncopied.
+
+    :param row: one row of the walk
+    :ptype row: Mapping[str, Any]
+    :return: the row, its ids as UUIDs (None kept)
+    :rtype: Mapping[str, Any]
+    """
+    texts = {
+        column: _as_uuid(value)
+        for column in _WALK_ID_COLUMNS
+        if not ((value := row.get(column)) is None or isinstance(value, UUID))
+    }
+    return {**row, **texts} if texts else row
+
+
 async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | None) -> VisibleCustomers:
     """the customers ``user_id``'s grants cover for ``namespace_type``: the caller's groups and their grants, by key, in
     one statement.
@@ -248,14 +270,13 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
         on="member_id",
         to="group_id",
         by={"member_type": _GROUP},
-        # each membership edge: who is in which group, and the customer the row names (the wall's input)
-        columns=("member_id", "group_id", "customer_id"),
+        columns=_WALK_COLUMNS,
         depth=MAX_GROUP_MEMBERSHIP_DEPTH,
         joins=_WALK_JOINS,
     )
     # one caller's grants, function-local: each id read as a UUID, as the caller is (_ids_as_uuids says why)
     rows = [_ids_as_uuids(row) for row in walked]
-    wall = _CustomerWall(UUID(str(user_id)), rows)
+    wall = _CustomerWall(_as_uuid(user_id), rows)
     # a role is decoded and asked once a call: the walk answers it beside every grant that binds it (one role on six
     # grants in the speed test's world: decoding each row's cost ~5 us of the set's ~25 us of Python, 2026-11-21)
     acting: dict[tuple[Any, str | None], bool] = {}
@@ -316,13 +337,13 @@ class _CustomerWall:
     it. The edges into such a group still carry the walk: the evaluator's membership walk reads no group row.
     """
 
-    def __init__(self, user_id: UUID, rows: Sequence[dict[str, Any]]) -> None:
+    def __init__(self, user_id: UUID, rows: Sequence[Mapping[str, Any]]) -> None:
         """index the walk's membership edges by member.
 
         :param user_id: the caller, the walk's first member
         :ptype user_id: UUID
         :param rows: the walk's rows, each a membership edge beside a grant of its group
-        :ptype rows: Sequence[dict[str, Any]]
+        :ptype rows: Sequence[Mapping[str, Any]]
         """
         self._user_id = user_id
         self._edges: dict[UUID, set[tuple[UUID, UUID | None]]] = {}
@@ -361,11 +382,11 @@ class _CustomerWall:
             self._reached = with_entry(self._reached, customer, frozenset(reached))
         return self._reached[customer]
 
-    def passes(self, row: dict[str, Any], customer: UUID | None) -> bool:
+    def passes(self, row: Mapping[str, Any], customer: UUID | None) -> bool:
         """whether the grant on ``row`` counts on a namespace of ``customer``.
 
         :param row: a walk row holding a grant
-        :ptype row: dict[str, Any]
+        :ptype row: Mapping[str, Any]
         :param customer: the namespace's customer, or None for a platform namespace
         :ptype customer: UUID | None
         :return: whether the wall lets it through
@@ -378,12 +399,12 @@ class _CustomerWall:
             and row["role_customer_id"] in (None, customer)
         )
 
-    def named(self, row: dict[str, Any]) -> set[UUID]:
+    def named(self, row: Mapping[str, Any]) -> set[UUID]:
         """every customer a fleet-wide grant on ``row`` can count on short of every customer: one some row of its chain
         names (a customer no row names is refused by the row naming another).
 
         :param row: a walk row holding a grant
-        :ptype row: dict[str, Any]
+        :ptype row: Mapping[str, Any]
         :return: the customers
         :rtype: set[UUID]
         """

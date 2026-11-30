@@ -38,7 +38,10 @@ class _Conn:
         :param grants: what the group's grants cover: ``is_all``, and ``customer_ids`` (each a ``type_customer``
             grant on the ``knowledge`` type), each through a role reading ``knowledge``; ``role`` the permissions of
             the role every grant binds instead; ``group_absent`` the group has no row (the walk's lookup finds none);
-            ``ids_as_text`` the walk answers each id as its text, as the NATS proxy an agent pod reads through does
+            ``ids_as_text`` the walk answers each id as its text, as the NATS proxy an agent pod reads through does;
+            ``customer`` the caller's membership edge, the group and the role each name that customer (a
+            customer-scoped chain, the wall's input); ``namespace_grants`` each a grant on a ``customer`` namespace of
+            that customer (the customer-admin path), through the role
         :ptype grants: dict[str, Any]
         :param pages: each page read's rows, in turn
         :ptype pages: list[list[dict[str, Any]]]
@@ -58,11 +61,25 @@ class _Conn:
                 "scope_namespace_id": None,
                 "role_id": _ROLE,
                 "role_permissions": role,
-                "role_customer_id": None,
+                "role_customer_id": self.grants.get("customer"),
                 "namespace_type": None,
             }
             for customer in self.grants["customer_ids"]
         ]
+        rows.extend(
+            {
+                "scope_type": "namespace",
+                "scope_customer_id": None,
+                "scope_namespace_type": None,
+                "scope_namespace_id": UUID(int=97),
+                "role_id": _ROLE,
+                "role_permissions": role,
+                "role_customer_id": self.grants.get("customer"),
+                "namespace_customer_id": customer,
+                "namespace_type": "customer",
+            }
+            for customer in self.grants.get("namespace_grants", [])
+        )
         if self.grants["is_all"]:
             rows.append(
                 {
@@ -99,8 +116,8 @@ class _Conn:
             edge = {
                 "member_id": caller,
                 "group_id": _GROUP,
-                "customer_id": None,
-                "group_customer_id": None,
+                "customer_id": self.grants.get("customer"),
+                "group_customer_id": self.grants.get("customer"),
                 "group_row_id": group_row_id,
             }
             rows = [{**edge, "namespace_customer_id": None, **grant} for grant in self._grant_rows()]
@@ -304,3 +321,32 @@ async def test_a_walk_answered_through_the_nats_proxy_covers_what_a_direct_pool_
         _Conn({"is_all": True, "customer_ids": [], "ids_as_text": True}, []), user_id=caller, namespace_type="knowledge"
     )
     assert every == VisibleCustomers(is_all=True, customer_ids=())
+
+
+async def test_a_customer_scoped_chain_and_a_namespace_grant_read_through_the_proxy_count_as_through_a_direct_pool() -> (
+    None
+):
+    """Flips if any id the wall or the namespace grant compares stays text through the NATS proxy: a membership edge,
+    a group and a role each naming the customer (``_CustomerWall``'s inputs), and a grant on the customer's namespace
+    through a role acting on it (the customer-admin path) each cover the customer read through the proxy as through
+    a direct pool. Each id is the one its own column answers, so leaving any of ``customer_id``,
+    ``group_customer_id``, ``role_customer_id`` or ``namespace_customer_id`` text loses the customer."""
+    caller, customer = UUID(int=5), UUID(int=7)
+    worlds: list[dict[str, Any]] = [
+        {"is_all": False, "customer_ids": [customer], "customer": customer},
+        {"is_all": False, "customer_ids": [], "namespace_grants": [customer], "role": {"customer": ["customer.read"]}},
+        {
+            "is_all": False,
+            "customer_ids": [],
+            "namespace_grants": [customer],
+            "role": {"customer": ["customer.read"]},
+            "customer": customer,
+        },
+    ]
+    for world in worlds:
+        direct = await visible_customers(_Conn(world, []), user_id=caller, namespace_type="knowledge")
+        proxied = await visible_customers(
+            _Conn({**world, "ids_as_text": True}, []), user_id=caller, namespace_type="knowledge"
+        )
+        assert direct == VisibleCustomers(is_all=False, customer_ids=(customer,)), world
+        assert proxied == direct, world
