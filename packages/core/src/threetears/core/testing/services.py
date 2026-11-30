@@ -1121,6 +1121,7 @@ def _yugabyte_process() -> Iterator[str]:
                 (directory / name).mkdir()
                 child = _spawn(argv, log_path=directory / f"{name}.out")
                 servers[name] = (child, directory / name / "yb-data" / name / "logs" / f"yb-{name}.INFO")
+            # prawduct:allow prawduct/credential-shape -- YugabyteDB's stock superuser password, on a throwaway loopback test cluster this helper starts
             url = f"postgresql://{_YB_USER}:{_YB_PASSWORD}@{address}:{_YB_YSQL_PORT}/{_YB_DATABASE}"
             _await_yugabyte(servers, url)
             yield url
