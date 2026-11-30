@@ -24,6 +24,10 @@ estimate its own :class:`LaunchEstimate`, priced by the launch's rule), with the
 and its siblings) beside them, so a command line and an agent read one rendering.
 :class:`RegressionWatch` reads the history for a launching host as each run completes, and hands each
 regression on the step into it to the host's :class:`RegressionSink` (a :class:`RegressionAlert` each).
+A schedule (:func:`schedule_create`) is one launch a host's trigger re-runs unattended: the trigger calls
+:meth:`ScheduleTicker.tick`, which decides and launches whatever is due, holds the day's cap, suspends a stuck schedule,
+and hands every outcome other than completed to the host's :class:`ScheduleSink` (a :class:`ScheduleOutcome` each).
+:func:`spend_by_mode` totals a scope's recorded spend by the mode each launch stated.
 :func:`scope_out_of_run_spend` reads the out-of-run ledger — the spend no run's results carry — into an
 :class:`OutOfRunSpendReport` of its own, with :func:`out_of_run_spend_text` beside it.
 
@@ -173,6 +177,22 @@ from threetears.evals.ops.judge_profiles import (
     judge_profiles_record,
 )
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
+from threetears.evals.ops.schedules import (
+    ScheduleOutcome,
+    ScheduleOutcomeKind,
+    ScheduleSink,
+    ScheduleTick,
+    ScheduleTicker,
+    SpendByMode,
+    schedule_create,
+    schedule_fires,
+    schedule_pause,
+    schedule_resume,
+    schedule_run_now,
+    schedule_update,
+    schedules_list,
+    spend_by_mode,
+)
 from threetears.evals.ops.results import (
     ResultDetail,
     ResultLine,
@@ -294,6 +314,20 @@ __all__ = [
     "RegressionAlert",
     "RegressionSink",
     "RegressionWatch",
+    "ScheduleOutcome",
+    "ScheduleOutcomeKind",
+    "ScheduleSink",
+    "ScheduleTick",
+    "ScheduleTicker",
+    "SpendByMode",
+    "schedule_create",
+    "schedule_fires",
+    "schedule_pause",
+    "schedule_resume",
+    "schedule_run_now",
+    "schedule_update",
+    "schedules_list",
+    "spend_by_mode",
     "JudgeCaseAuthor",
     "JudgeCasesFreeze",
     "JudgeConfigLine",

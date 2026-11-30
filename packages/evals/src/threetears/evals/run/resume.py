@@ -188,6 +188,9 @@ _UNPINNED_FIELDS: frozenset[str] = frozenset(
         "metered_calls_refused",
         # When it ran beside its sibling arms: scheduling, not measurement.
         "launch_group_id",
+        # What its launch spent for, and the schedule that launched it: a budget's bookkeeping, which the take-up keeps.
+        "spend_mode",
+        "schedule",
         # How the run stands and ended, which a take-up reopens, and its curation.
         "status",
         "completeness",
@@ -269,10 +272,13 @@ def _planned_cells(rows: _StoredRows) -> StoredCells:
     )
 
 
-def _counted_spend(rows: Sequence[StoredCell]) -> list[float | None]:
+def counted_spend(rows: Iterable[StoredCell]) -> list[float | None]:
     """What a run's stored rows spent, as its cost cap counts it: each row's attempt, and the attempts it was written
     over (``EvalResult.superseded_spend_usd``), so a cell cut short and run again counts every attempt once. ``None``
     is spend nobody priced.
+
+    The one count of a run's stored spend: a take-up seeds the run's cap with it, and a schedule's day cap holds an
+    ended run's spend by it (:mod:`~threetears.evals.ops.schedules`), so the two never disagree about what a run spent.
 
     The out-of-run spend ledger (``OutOfRunSpend``) is not counted: it records calls made outside every run, such as
     case generation, which no run's cap counted while the run was uninterrupted, and none of a run's cell spend.
@@ -494,7 +500,7 @@ class RunResumption:
     :ivar cases: Its frozen cases, in its own order: the launcher freezes these.
     :ivar stored: What it holds of its matrix (:func:`_planned_cells`).
     :ivar rows: Every row stored for it, done or run again, as a :class:`~threetears.evals.run.runner.StoredCell`:
-        what its cost cap and metered-call ceiling count (:func:`_counted_spend`).
+        what its cost cap and metered-call ceiling count (:func:`counted_spend`).
     :ivar holder: The process taking it up.
     :ivar epoch: The lease epoch it is taken up under.
     :ivar cell_order_seed: What its cells were ordered by when that was its launch's group, shared with its sibling
@@ -644,7 +650,7 @@ class RunResumption:
         :raises ValidationFailedError: The stored rows have landed the metered calls the run's ceiling allows, so the
             take-up would run nothing.
         """
-        for spend in _counted_spend(self.rows):
+        for spend in counted_spend(self.rows):
             cap.record(spend)
         metered.land_earlier(
             calls=sum(row.metered_calls or 0 for row in self.rows),
@@ -762,7 +768,7 @@ def _why_not_taken_up(
                 remedy="call job_resume again once its job has stopped (job_poll reads it done)",
             )
         )
-    spent = sum(amount for amount in _counted_spend(rows) if amount is not None)
+    spent = sum(amount for amount in counted_spend(rows) if amount is not None)
     if run.status == "budget_stopped" and cap is not None and spent >= cap:
         reasons.append(
             ValidationFailedError(
@@ -1359,7 +1365,7 @@ def _ended(run: EvalRun) -> ResumableEnding:
 def _offered(run: EvalRun, template_id: str, stored: _StoredRows) -> ResumableJob:
     """One resumable run as it is offered, read off its record and its stored rows."""
     rows = stored.every
-    spend = _counted_spend(rows)
+    spend = counted_spend(rows)
     spent = sum(amount for amount in spend if amount is not None)
     cap = run.max_cost_usd
     # The take-up's own rules, against the cap and the metered-call ceiling the run recorded: one it inherited moves

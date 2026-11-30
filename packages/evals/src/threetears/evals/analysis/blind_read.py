@@ -388,6 +388,24 @@ def _pick(
     )
 
 
+def sheet_criterion(dim: RubricDim) -> SheetCriterion:
+    """A criterion as a rater reads it: its question, its scale, and each answer it admits with its guide's meaning.
+
+    The one wording every blind page shows a criterion in: a blind read's sheet and the label queue's items.
+
+    :param dim: The criterion, as worded where it is asked.
+    :return: The criterion as shown.
+    """
+    return SheetCriterion(
+        dim=dim.name,
+        question=dim.description,
+        scale=dim.scale,
+        levels=[
+            SheetLevel(value=level, meaning=dim.scoring_guide.get(level, "")) for level in SCALES[dim.scale].levels
+        ],
+    )
+
+
 def blind_sheet(read: BlindRead, *, rater: str | None = None, label_keys: bool = True) -> BlindSheet:
     """The blinded view of ``read``: what a rater is shown, and nothing else.
 
@@ -405,18 +423,7 @@ def blind_sheet(read: BlindRead, *, rater: str | None = None, label_keys: bool =
         read_id=read.id,
         name=read.name,
         instructions=SHEET_INSTRUCTIONS,
-        criteria=[
-            SheetCriterion(
-                dim=dim.name,
-                question=dim.description,
-                scale=dim.scale,
-                levels=[
-                    SheetLevel(value=level, meaning=dim.scoring_guide.get(level, ""))
-                    for level in SCALES[dim.scale].levels
-                ],
-            )
-            for dim in read.criteria
-        ],
+        criteria=[sheet_criterion(dim) for dim in read.criteria],
         items=[
             SheetItem(
                 item=item.item,
@@ -1288,5 +1295,6 @@ __all__ = [
     "read_preference",
     "read_sample",
     "shares_family",
+    "sheet_criterion",
     "single_verdicts",
 ]

@@ -543,7 +543,7 @@ def hold_to_read_budget(
     :param returned: How many results the read returned; ``None`` before anything is read.
     :raises ValidationFailedError: The runs are estimated past the budget, or the read returned more than it.
     """
-    estimate = sum(_results_estimate(run) for run in runs)
+    estimate = sum(results_estimate(run) for run in runs)
     if returned is None and estimate > budget:
         raise _refuse_past_budget(
             lens, scope_id, estimate=estimate, runs=len(runs), returned=None, how=how, budget=budget
@@ -658,7 +658,7 @@ def _aggregate_results[T](
     :return: The rows read, whether they are the narrowed runs' alone, and the path and store calls of the reads made.
     :raises ValidationFailedError: The runs this call reads are estimated past the budget, or a read returned more.
     """
-    whole = sum(_results_estimate(run) for run in corpus)
+    whole = sum(results_estimate(run) for run in corpus)
     calls = 0
     if whole <= budget:
         walk = read(None)
@@ -684,7 +684,7 @@ def _aggregate_results[T](
         raise _refuse_past_budget(
             lens, scope_id, estimate=whole, runs=len(corpus), returned=None, how=remedy, budget=budget
         )
-    estimate = sum(_results_estimate(run) for run in narrowed)
+    estimate = sum(results_estimate(run) for run in narrowed)
     if estimate > budget:
         raise _refuse_past_budget(
             lens, scope_id, estimate=estimate, runs=len(narrowed), returned=None, how=remedy, budget=budget
@@ -1313,8 +1313,8 @@ def orphaned_runs(storage: LensStore, scope_id: str, *, list_runs: RunLister) ->
     return orphans
 
 
-def _results_estimate(run: EvalRun) -> int:
-    """The results a run holds, as its listing tells it before any is read.
+def results_estimate(run: EvalRun) -> int:
+    """The results a run holds, as its listing tells it before any is read: what every read held to a budget counts.
 
     Its matrix (cases × k), or the cells it recorded persisting when those are more (a run that ran past what it
     committed to). A run still writing holds fewer; one whose results outlived a deletion of their run is in no
@@ -1445,7 +1445,7 @@ def export_results(
             cursor=cursor,
             after_case_id=case_cursor,
         )
-    if cursor is None and sum(_results_estimate(run) for run in all_runs) <= EXPORT_PAGE_RESULTS:
+    if cursor is None and sum(results_estimate(run) for run in all_runs) <= EXPORT_PAGE_RESULTS:
         # Without the verbatim fields: an export's rows are the projection's, which reads neither.
         results = storage.query_eval_results(scope_id, elide=VERBATIM_RESULT_FIELDS)
         if len(results) <= EXPORT_PAGE_RESULTS:
@@ -1500,7 +1500,7 @@ def _export_named(
     # unnamed case, which is the one that did not ask.
     named = sorted((run for run in all_runs if run.id in requested), key=lambda run: (run.created_at, run.id))
     runs = [run for run in named if run.status == status] if status else named
-    if cursor is not None or sum(_results_estimate(run) for run in runs) > EXPORT_PAGE_RESULTS:
+    if cursor is not None or sum(results_estimate(run) for run in runs) > EXPORT_PAGE_RESULTS:
         return _export_page(
             storage,
             scope_id,
@@ -1580,7 +1580,7 @@ def _export_page(
     # A named export's archived runs are read like any it names; only the scope's are left out unread.
     archived_run_ids = {run.id for run in all_runs if run.archived} if named is None else set()
     outside = sum(1 for run in all_runs if considered(run) and not narrowed(run))
-    if inside is not None or (remaining and _results_estimate(remaining[0]) > EXPORT_PAGE_RESULTS):
+    if inside is not None or (remaining and results_estimate(remaining[0]) > EXPORT_PAGE_RESULTS):
         return _export_run_page(
             storage,
             scope_id,
@@ -1600,7 +1600,7 @@ def _export_page(
     page: list[EvalRun] = []
     estimate = 0
     for run in remaining:
-        size = _results_estimate(run)
+        size = results_estimate(run)
         if page and estimate + size > EXPORT_PAGE_RESULTS:
             break
         page.append(run)

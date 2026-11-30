@@ -42,7 +42,14 @@ from threetears.evals.kernel.host.eval_host import CompletionRole, EvalHost, Mod
 from threetears.evals.kernel.host.kinds import freeze
 from threetears.evals.schema.completion import ModelListing
 from threetears.evals.schema.web_search import WebSearch
-from threetears.evals.schema.models import ArmSchedule, EvalTemplate, RunDisclosure, WorldPlacement
+from threetears.evals.schema.models import (
+    ArmSchedule,
+    EvalTemplate,
+    RunDisclosure,
+    ScheduleStamp,
+    SpendMode,
+    WorldPlacement,
+)
 
 from threetears.evals.kernel.arguments import normalize_blank
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
@@ -178,6 +185,17 @@ class LaunchSettings(BaseModel):
         ``None`` declares no ceiling of the host's own: a launch may then only LOWER its kind's deadline (the
         one the kind's launcher wires, or :data:`~threetears.evals.run.runner.DEFAULT_CELL_TIMEOUT_S`), so a
         host that declares nothing cannot be overridden upward.
+    :ivar monitoring_max_cost_usd: The most a scheduled (``monitoring``) launch may cap each of its runs at, in
+        dollars: a schedule whose ``max_cost_usd`` is above it is refused at its tick, naming this setting. ``None``
+        declares no monitoring figure, and every scheduled launch is refused saying so: a host runs schedules only
+        once it has set what they may spend.
+    :ivar monitoring_day_cap_usd: The most every scheduled launch of the environment may spend in one UTC day, in
+        dollars: the day's recorded spend of scheduled runs, plus every unfinished scheduled run at its full cap, plus
+        the launch's own runs at theirs. A tick that would pass it is refused, naming this setting. ``None`` declares
+        none, and every scheduled launch is refused saying so. Apparatus and decision launches never count toward it.
+    :ivar monitoring_max_cases: The most cases a scheduled launch's case set may hold; ``None`` bounds none.
+    :ivar monitoring_max_k_runs: The most repeats of each case a scheduled launch may ask; ``None`` bounds none.
+    :ivar monitoring_max_arms: The most arms (models) a scheduled launch may name; ``None`` bounds none.
     :ivar setting_names: What the host calls each of the fields above, keyed by field name, so a
         refusal names the knob an operator turns. A field the host does not name here is
         called by its own name; the engine names no host setting of its own.
@@ -195,6 +213,11 @@ class LaunchSettings(BaseModel):
     max_out_of_run_cost_usd: float = Field(gt=0)
     judge_alternate_model: str | None = Field(default=None, min_length=1)
     max_cell_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    monitoring_max_cost_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    monitoring_day_cap_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    monitoring_max_cases: int | None = Field(default=None, gt=0)
+    monitoring_max_k_runs: int | None = Field(default=None, gt=0)
+    monitoring_max_arms: int | None = Field(default=None, gt=0)
     setting_names: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -915,6 +938,9 @@ class LaunchGroup:
     launched under (:attr:`LaunchHost.clock`, :attr:`LaunchHost.ids`), the sources its ending is stamped from too.
 
     :ivar id: The group's id, stamped on every member run.
+    :ivar spend_mode: What the launch spends for (:data:`~threetears.evals.schema.SpendMode`), stamped on every member
+        run it starts.
+    :ivar schedule: The schedule that launched it, stamped on every member run beside the mode; ``None`` for none.
     :ivar candidate_models: Every candidate model the launch names, across all its arms — the set the
         judge is chosen against (:func:`resolve_judge_pin`, and the launch tail that holds a launcher to
         it), so a candidate that is also the default judge moves every sibling's judge rather than its
@@ -933,6 +959,8 @@ class LaunchGroup:
         *,
         arm_schedule: ArmSchedule | None = None,
         group_id: str | None = None,
+        spend_mode: SpendMode = "apparatus",
+        schedule: ScheduleStamp | None = None,
     ) -> None:
         """Mint the group's id, or take the one given; it is stamped on every member run.
 
@@ -945,8 +973,13 @@ class LaunchGroup:
             cells keep the order that id gave them and a member it launches anew joins that launch; a new launch the
             engine forms passes one minted from its host's :attr:`LaunchHost.ids`, as a host composing its own group
             under ids of its own does. ``None`` mints a uuid7 (:func:`~threetears.evals.schema.stamps.fresh_id`).
+        :param spend_mode: What the launch spends for, stamped on every member run a launch starts (``EvalRun.spend_mode``)
+            and on its record.
+        :param schedule: The schedule that launched it, stamped beside the mode; ``None`` for a launch no schedule made.
         """
         self.id = group_id if group_id is not None else str(fresh_id())
+        self.spend_mode: SpendMode = spend_mode
+        self.schedule = schedule
         self.candidate_models = list(candidate_models)
         self.asked_schedule = arm_schedule
         self.arm_schedule: ArmSchedule | None = None
@@ -2015,6 +2048,8 @@ async def start_run(
     margins: Mapping[str, float] | None = None,
     measure_latency: bool = False,
     arm_schedule: ArmSchedule | None = None,
+    spend_mode: SpendMode = "apparatus",
+    schedule: ScheduleStamp | None = None,
 ) -> list[EvalRun]:
     """Refuse what no kind can run, admit the launch, and dispatch each arm to its kind's launcher.
 
@@ -2099,6 +2134,12 @@ async def start_run(
         (the default) is ``interleaved``, or ``sequential`` when latency is under test, which takes no other. Every
         run records it (``EvalRun.arm_schedule``). Ignored with ``launch_group``, whose caller built the group with
         its own.
+    :param spend_mode: What the launch spends for (:data:`~threetears.evals.schema.SpendMode`), recorded on every run
+        it starts (``EvalRun.spend_mode``) and on its record: ``apparatus`` (the default, what a launch stating nothing
+        is) or ``decision``. ``monitoring`` is a schedule's tick's alone, and refused without ``schedule``. Ignored with
+        ``launch_group``, whose caller built the group with its own.
+    :param schedule: The schedule that launched it, recorded beside the mode (``EvalRun.schedule``); ``None`` for a
+        launch no schedule made. Ignored with ``launch_group``.
 
 
     **Every arm is priced before any launcher runs, by one rule.** Before calling the launcher this asks
@@ -2158,6 +2199,8 @@ async def start_run(
             margins=margins,
             measure_latency=measure_latency,
             arm_schedule=arm_schedule,
+            spend_mode=spend_mode,
+            schedule=schedule,
         )
     ).start()
 
@@ -2188,6 +2231,9 @@ async def admit_launch(
     margins: Mapping[str, float] | None = None,
     measure_latency: bool = False,
     arm_schedule: ArmSchedule | None = None,
+    spend_mode: SpendMode = "apparatus",
+    schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
 ) -> AdmittedLaunch:
     """The first half of :func:`start_run`: every refusal it makes and every arm priced — no launcher run, nothing
     spent.
@@ -2200,10 +2246,16 @@ async def admit_launch(
     (:func:`~threetears.evals.ops.run_launch`), so its call waits on no model.
 
     Its parameters and refusals are :func:`start_run`'s, except the refusals a kind's launcher makes, which
-    :meth:`AdmittedLaunch.start` raises.
+    :meth:`AdmittedLaunch.start` raises; and ``launch_id``, the id the launch's group (and so its record,
+    :class:`~threetears.evals.run.EvalLaunch`) takes, minted by a caller that records it before the launch starts, so
+    a launch whose caller stopped before recording it is still found by it. None mints one; refused beside
+    ``launch_group``, whose id the group already has.
 
     :return: The admitted launch.
+    :raises ValueError: ``launch_id`` beside ``launch_group``.
     """
+    if launch_id is not None and launch_group is not None:
+        raise ValueError("a launch into a caller's group takes that group's id; name launch_id or launch_group")
     # The host's settings, read ONCE for the whole launch: every refusal and every arm's tail reads this snapshot.
     return await _admit_run(
         host,
@@ -2231,6 +2283,9 @@ async def admit_launch(
         margins=margins,
         measure_latency=measure_latency,
         arm_schedule=arm_schedule,
+        spend_mode=spend_mode,
+        schedule=schedule,
+        launch_id=launch_id,
     )
 
 
@@ -2484,6 +2539,9 @@ async def _admit_run(
     arm_schedule: ArmSchedule | None = None,
     resuming: RunResumption | None = None,
     attach: Callable[[list[EvalRun]], Awaitable[None]] | None = None,
+    spend_mode: SpendMode = "apparatus",
+    schedule: ScheduleStamp | None = None,
+    launch_id: str | None = None,
 ) -> AdmittedLaunch:
     """:func:`admit_launch` under a settings snapshot its caller read.
 
@@ -2498,6 +2556,14 @@ async def _admit_run(
     # refusal for every kind — each kind's plan (or, for one that plans nothing, its launcher) makes its own.
     # A schedule latency cannot be read under is refused before anything is read or reserved.
     resolve_arm_schedule(arm_schedule, measure_latency=measure_latency)
+    # Only a schedule's tick spends in monitoring mode, which its day cap bounds; a hand launch stating it would spend
+    # under no day cap at all.
+    if spend_mode == "monitoring" and schedule is None:
+        raise ValidationFailedError(
+            "a launch states spend mode 'monitoring', which only a schedule's tick launches in",
+            remedy="launch it as 'apparatus' (or 'decision'); an unattended monitoring launch is a declared "
+            "schedule's, launched by its host's trigger",
+        )
     mode = _refuse_launch_arguments(
         host,
         settings,
@@ -2603,7 +2669,13 @@ async def _admit_run(
         :return: The group, and what the dispatch resolved with the priced requests.
         """
         dispatched = await dispatch()
-        group = LaunchGroup(candidate_models=models, arm_schedule=arm_schedule, group_id=str(host.ids()))
+        group = LaunchGroup(
+            candidate_models=models,
+            arm_schedule=arm_schedule,
+            group_id=launch_id if launch_id is not None else str(host.ids()),
+            spend_mode=spend_mode,
+            schedule=schedule,
+        )
         return group, (dispatched, await priced(group, dispatched))
 
     # This call is the whole launch. A caller holding a ticket for several launches
@@ -4423,8 +4495,10 @@ async def launch_run(host: LaunchHost, request: LaunchRequest, wiring: KindWirin
             options.cell_timeout_s,
         )
         if request.resuming is None:
-            # A run taken up again keeps the launch it was started in.
+            # A run taken up again keeps the launch it was started in, and what that launch spent for.
             run.launch_group_id = launch_group.id
+            run.spend_mode = launch_group.spend_mode
+            run.schedule = launch_group.schedule
         launch_group.add(run, work, job_timeout_s, teardown)
     except BaseException:
         # The work function never ran, so its teardown never will.
