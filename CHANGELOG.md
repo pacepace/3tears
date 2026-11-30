@@ -16,6 +16,16 @@ their deadline moves to 0.97.0 (Pace, 2026-11-30); their removal is its own rele
 The write-mark contract step (`WRITE_MARKS_CONTRACT_RELEASE`: dropping the empty `collection_write_marks` and
 retiring `WriteBackstop.drop_leftover_write_mark_triggers`) moves to 0.97.0 with it.
 
+### core: the use-the-helper proof holds a read since paged through `keyset_rows`
+
+**Added:** a rewrite manifest entry can record a read whose `read_by` call was later paged through `keyset_rows`
+(shape `rows`). The generated equivalence test holds it to the statement it replaced: every row the call reads page
+after page, in several statements past each other's places, against the statement's rows. A column the call reads
+beyond the statement's must be a sort column. `threetears.core.testing.rewrites.record_paged` writes such an entry
+from the call the module now makes; `python -m threetears.enforcement.no_whole_reads.rewrite repaged` re-records
+every manifest entry whose call was paged that way and lists any it cannot. Repos whose manifests record no paged
+read need do nothing.
+
 ### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
 
 **Fixed:** `visible_customers` compared the caller (a `UUID`) with the walk's ids as the pool answered them. The NATS
