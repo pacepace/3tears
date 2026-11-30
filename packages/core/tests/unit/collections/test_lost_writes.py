@@ -313,10 +313,14 @@ async def test_a_dead_writer_s_whole_change_recorded_again_is_counted_as_a_lost_
     writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
     holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
 
+    # the counter is the process's: another test of this worker may have counted this table's lost writes before this
+    # one runs (1 failure in about 61,000 on the pool, 2026-11-30, and four since 11-26), so the migration's window is
+    # held to counting nothing more, never to the counter reading zero
+    at_start = _lost_writes_reloads(VERSIONED)
     migrated = await holder.announce_window(_at(_START - 1), _at(_START + 1))
     assert migrated.advanced == (VERSIONED,)
     before = _lost_writes_reloads(VERSIONED)
-    assert before == 0.0, "a migration's own window is no lost write"
+    assert before == at_start, "a migration's own window is no lost write"
 
     await writer.beat()
     clock.at += _STALE + 1
