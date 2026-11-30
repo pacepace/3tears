@@ -26,6 +26,17 @@ tenant: the memberships naming a caller or a level of groups, a set of groups' m
 id, a role's and a scope type's grants, and a group delete's grants (whose pages asked 1,001 rows). A read of fewer
 rows is still one statement. Hosts need do nothing but take the release.
 
+### agent-acl: an agent pod lists knowledge for a caller reaching more than 1,000 grants through nested groups
+
+**Fixed:** `visible_customers` read the caller's groups and their grants as one recursive walk answering a row a
+grant. A caller reaching more than 1,000 grants through nested groups (cobalt prod: a bundle nesting 51 state groups
+of 18 grants each) had that answer cut and refused by the NATS proxy, so every agent knowledge listing of theirs failed
+(0.95.0). The walk's statement now answers at most 999 rows (`read_reached` takes a `limit`); a caller reaching more
+is read a page at a time instead: the walk's membership edges alone, then the reached groups' grants (`keyset_rows`,
+in `idx_role_assignments_group_scope`'s order), then their roles, groups and namespaces by id, each statement under
+the cap and each grant read once. The set is the same either way; a caller under the cap is still one statement.
+Hosts need do nothing but take the release.
+
 ### ci: the release's unit gate runs on the testament pool
 
 **Fixed:** `release.yml`'s `unit` job ran the GitHub shards, which had not passed on a GitHub runner since the 0.95
