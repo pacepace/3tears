@@ -121,7 +121,6 @@ __all__ = [
     "ChangedRow",
     "EpochChange",
     "EpochChangeReader",
-    "EpochChangesReader",
     "EpochLogExtent",
     "EpochLogNewest",
     "EpochQuiet",
@@ -636,7 +635,7 @@ class EpochChangeReader(Protocol):
 
 
 @runtime_checkable
-class EpochChangesReader(Protocol):
+class _EpochChangesReader(Protocol):
     """reads the change records of some epochs of one table together: a log whose read costs a round trip a read.
 
     :class:`threetears.epoch.EpochGenerationReader` is: one read of the log a key for the run of epochs asked.
@@ -659,7 +658,7 @@ class EpochChangesReader(Protocol):
 async def read_changes(
     reader: EpochChangeReader, table_name: str, tokens: Sequence[str]
 ) -> tuple[EpochChange | None, ...]:
-    """the records of some epochs of one table: read together when the reader can (:class:`EpochChangesReader`),
+    """the records of some epochs of one table: read together when the reader can (:class:`_EpochChangesReader`),
     else one at a time.
 
     Why together: a copy follower's pass of one load read its 560 epochs' records one at a time, each a read of the
@@ -678,7 +677,7 @@ async def read_changes(
     """
     if not tokens:
         return ()
-    if isinstance(reader, EpochChangesReader):
+    if isinstance(reader, _EpochChangesReader):
         return await reader.changes_of(table_name, tokens)
     return tuple([await reader.change(table_name, token) for token in tokens])
 
