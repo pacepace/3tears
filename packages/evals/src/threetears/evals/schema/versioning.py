@@ -1095,10 +1095,14 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   reads the type (every read selects by ``doc_type``); its operator wipe of durable documents leaves these in place,
 #:   and its deletes never reach them (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-#: - **v17.13** — a schedule's watch may state each watched measure's own thresholds: ``ScheduleWatch.thresholds``
-#:   (a map from measure name to ``MeasureThreshold``: ``min_absolute_change`` and ``min_relative_change``, each None
-#:   to take the watch's own pair; default empty), since measures share no unit. A measure with no entry is checked at
-#:   the watch's pair, as before.
+#: - **v17.13** — a schedule's watch may check further measures, each at figures of its own, since measures share no
+#:   unit: ``ScheduleWatch.thresholds`` (a map from measure name to ``MeasureThreshold``: ``min_absolute_change`` and
+#:   ``min_relative_change``; default empty). A schedule is written with a measure in ``measures`` or in
+#:   ``thresholds``, never both, so ``measures`` and the pair beside it mean what they meant; a v17.12 build's edit can
+#:   store one in both, which reads, and is checked at the pair, as that build checks it. An edit there that declares
+#:   the watch anew, rather than from the stored one, leaves ``thresholds`` out, as any declaration not stating it does. A v17.12 ticker checks ``measures`` at that pair, as
+#:   this build does, and does not check the measures in ``thresholds``: a slot it settles raises no alert on them, and
+#:   a settled slot is not read again. Declare ``thresholds`` once every process that ticks runs this build.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 DURABLE_SCHEMA_MINOR: int = 13
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""

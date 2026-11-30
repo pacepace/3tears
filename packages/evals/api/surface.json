@@ -1133,7 +1133,7 @@
     },
     "threetears.evals.schema.MeasureThreshold": {
       "kind": "model",
-      "signature": "MeasureThreshold(min_absolute_change: float | None = None, min_relative_change: float | None = None)",
+      "signature": "MeasureThreshold(min_absolute_change: float = 0.0, min_relative_change: float = 0.0)",
       "tier": "host-contract"
     },
     "threetears.evals.schema.METERED_CALL_ORIGINS": {

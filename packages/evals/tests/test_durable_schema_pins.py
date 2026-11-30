@@ -73,7 +73,7 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     "claim_read": "3fd204d2967a92e29dff539cecd77f0652afd4a51acd20625433085b0ab15fef",
     "eval_analyst_gap": "6ac09df4f7f6214d62afda0b3da86d0d32864dae52b95a50b1706430a068e617",
     "eval_campaign": "e359c03c63efb2b7f4d12615b2dded5892ab97b3f401b1a3c722d1b59e7e65fb",
-    "eval_schedule": "4ff9e27f79f696e50bb1aa908b637777112a365ae956e86378dfe1e4a07f0ce5",
+    "eval_schedule": "387bdeacdd7c76c0d1d654944d801c915bd3583795741e923a2e73d2ebcd3c29",
     "eval_template": "8ab5400578a2a4733328a4c9d9f79fe73f6edfac20e1dc3f544f9ff674a8a88b",
     "eval_test_case": "3328d8f3922aee3cdf74d3b74c9df12a26cecade1f2a3f126adcd34a136693d0",
     "judge_config": "106cd533dad1ca4f06fe5ef970d2268ebfb3d75d649034342f6f7bf68833e2a3",

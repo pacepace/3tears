@@ -23,13 +23,13 @@ next tick. Read what a test needs from the tick that launched it.
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass, field
 
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobHandle, JobsStarted, launch_job_id
 from threetears.evals.ops.runs import LaunchArguments
 from threetears.evals.schema.models import ScheduleStamp
+from threetears.evals.schema.stamps import fresh_id
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -79,7 +79,7 @@ class RecordingLauncher:
             arguments=arguments,
             scope_id=scope_id,
             schedule=schedule,
-            launch_id=launch_id if launch_id is not None else uuid.uuid4().hex,
+            launch_id=launch_id if launch_id is not None else fresh_id().hex,
         )
         self.launches.append(recorded)
         return JobsStarted(

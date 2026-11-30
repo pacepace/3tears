@@ -158,53 +158,44 @@ class ScheduleCadence(EvalDocumentModel, CoreShapeModel):
 
 
 class MeasureThreshold(EvalDocumentModel, CoreShapeModel):
-    """The smallest move of one watched measure that counts. A threshold left None takes the schedule-level default on
-    :class:`ScheduleWatch`."""
+    """The smallest move of one measure that counts, in that measure's own terms. Both bounds must be passed."""
 
-    min_absolute_change: float | None = Field(
-        default=None, ge=0.0, description="The smallest move counted, in the measure's unit; None takes the default."
-    )
-    min_relative_change: float | None = Field(
-        default=None, ge=0.0, description="The smallest move counted, as a fraction; None takes the default."
-    )
+    min_absolute_change: float = Field(default=0.0, ge=0.0, description="The smallest move counted, in its unit.")
+    min_relative_change: float = Field(default=0.0, ge=0.0, description="The smallest move counted, as a fraction.")
 
 
 class ScheduleWatch(EvalDocumentModel, CoreShapeModel):
     """The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move
-    of each that counts: what :class:`~threetears.evals.ops.RegressionWatch` is built with for each measure.
+    of each that counts: what :class:`~threetears.evals.ops.RegressionWatch` is built with for each completed run.
 
-    Measures share no unit (a score, dollars, milliseconds), so ``thresholds`` states a measure's own figures by name.
-    A measure with no entry, or an entry leaving a threshold None, takes the schedule-level pair.
+    Measures share no unit (a score, dollars, milliseconds). The measures in ``measures`` share the one pair of figures
+    beside them; each measure in ``thresholds`` is checked at figures of its own. A measure goes in one of them, so a
+    build from before ``thresholds`` checks ``measures`` as they are meant and the others not at all. That is held
+    where a schedule is written (``schedule_create``, ``schedule_update``), never where a stored one is read: a build
+    from before ``thresholds`` keeps the field without knowing it and can add one of its measures to ``measures``.
     """
 
-    measures: list[str] = Field(default_factory=list, description="Measures to check; empty checks none.")
-    min_absolute_change: float = Field(
-        default=0.0, ge=0.0, description="Default for a measure stating none: the smallest move counted, in its unit."
+    measures: list[str] = Field(
+        default_factory=list, description="Measures to check at the pair below; empty checks none at it."
     )
-    min_relative_change: float = Field(
-        default=0.0, ge=0.0, description="Default for a measure stating none: the smallest move, as a fraction."
-    )
+    min_absolute_change: float = Field(default=0.0, ge=0.0, description="The smallest move counted, in its unit.")
+    min_relative_change: float = Field(default=0.0, ge=0.0, description="The smallest move counted, as a fraction.")
     thresholds: dict[str, MeasureThreshold] = Field(
-        default_factory=dict, description="Each measure's own thresholds, by measure name; a key is one of `measures`."
+        default_factory=dict,
+        description="Further measures to check, each at its own figures, by measure name; none is in `measures`.",
     )
 
-    @model_validator(mode="after")
-    def _each_threshold_is_for_a_watched_measure(self) -> Self:
-        """Refuse a threshold for a measure not watched. A measure named twice is refused where a schedule is written:
-        a document stored before that rule still reads.
-
-        :raises ValueError: A threshold names a measure the watch does not.
-        """
-        if unwatched := sorted(set(self.thresholds) - set(self.measures)):
-            raise ValueError(f"thresholds are stated for measures the watch does not name: {unwatched}")
-        return self
-
-    def thresholds_of(self, measure: str) -> tuple[float, float]:
-        """The absolute and relative thresholds ``measure`` is checked at: its own, else the defaults."""
-        own = self.thresholds.get(measure, MeasureThreshold())
-        absolute = self.min_absolute_change if own.min_absolute_change is None else own.min_absolute_change
-        relative = self.min_relative_change if own.min_relative_change is None else own.min_relative_change
-        return absolute, relative
+    def watched(self) -> dict[tuple[float, float], list[str]]:
+        """Every measure checked, by the absolute and relative figures it is checked at. A stored measure in both
+        ``measures`` and ``thresholds`` is checked at the pair, as a build from before ``thresholds`` checks it."""
+        held: dict[tuple[float, float], list[str]] = {}
+        if self.measures:
+            held[(self.min_absolute_change, self.min_relative_change)] = list(self.measures)
+        for measure, own in self.thresholds.items():
+            if measure in self.measures:
+                continue
+            held.setdefault((own.min_absolute_change, own.min_relative_change), []).append(measure)
+        return held
 
 
 class ScheduleSuspension(EvalDocumentModel, CoreShapeModel):

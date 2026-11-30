@@ -326,12 +326,31 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
     if repeated := sorted({measure for measure in named if named.count(measure) > 1}):
         raise ValidationFailedError(
             f"schedule {declaration.name!r} watches each measure once, and {repeated} repeat",
-            remedy="name each measure once in watch.measures; its own figures go in watch.thresholds",
+            remedy="name each measure once in watch.measures",
             details={"measures": repeated},
         )
-    if named:
+    own = declaration.watch.thresholds
+    if both := sorted(set(named) & set(own)):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} watches {both} both in watch.measures and in watch.thresholds",
+            remedy="leave a measure with figures of its own out of watch.measures",
+            details={"measures": both},
+        )
+    # A watch edited by model_copy was validated by nothing, and a figure the stored read refuses makes the schedule
+    # unreadable, which leaves every schedule in its scope unticked.
+    stated = [
+        ("watch", declaration.watch.min_absolute_change, declaration.watch.min_relative_change),
+        *((measure, at.min_absolute_change, at.min_relative_change) for measure, at in own.items()),
+    ]
+    if bad := sorted(name for name, absolute, relative in stated if not (absolute >= 0.0 and relative >= 0.0)):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} states a regression figure that is not a size of move: {bad}",
+            remedy="state each min_absolute_change and min_relative_change as 0 or more",
+            details={"figures": bad},
+        )
+    if every := [*named, *own]:
         try:
-            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=named)
+            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=every)
         except ValueError as unseriesable:
             raise ValidationFailedError(
                 f"schedule {declaration.name!r} watches a measure its runs cannot be checked on: {unseriesable}",
@@ -1075,14 +1094,11 @@ class ScheduleTicker:
     async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire, previous: EvalScheduleFire) -> None:
         """Check each completed run of the slot on the schedule's watched measures against the schedule's previous
         completed slot's runs, never another launch's, and hand on each regression."""
-        watched: ScheduleWatch = schedule.declaration.watch
-        if self.regressions is None or not watched.measures:
+        stated: ScheduleWatch = schedule.declaration.watch
+        if self.regressions is None:
             return
         # Measures held to the same figures share one watch, so the judged results it tiers are read once for them all.
-        held: dict[tuple[float, float], list[str]] = {}
-        for measure in watched.measures:
-            held.setdefault(watched.thresholds_of(measure), []).append(measure)
-        for (absolute, relative), measures in held.items():
+        for (absolute, relative), measures in stated.watched().items():
             watch = RegressionWatch(
                 host=self.host.eval_host,
                 sink=self.regressions,

@@ -132,7 +132,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>values: `'transcript'`, `'document'`, `'unjudged'`
 - **`JudgeEvidence`** · model · Everything a judge reads about one cell's candidate, rendered by the kind that ran it.
 - **`LatencyMetrics`** · model · Per-result latency decomposition: harvested OTel spans, plus what they miss.
-- **`MeasureThreshold`** · *host contract* · model · The smallest move of one watched measure that counts. A threshold left None takes the schedule-level default on `ScheduleWatch`.
+- **`MeasureThreshold`** · *host contract* · model · The smallest move of one measure that counts, in that measure's own terms. Both bounds must be passed.
 - **`ModelListing`** · *host contract* · dataclass · What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - **`OutOfRunSpend`** · model · One call the engine made outside any run, as it was admitted and as the provider reported it.
 - **`Precondition`** · model · One thing a template presumes about the world before the subject's first turn.
@@ -148,7 +148,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`ScheduleCadence`** · *host contract* · model · When a schedule is due.
 - **`ScheduleDeclaration`** · *host contract* · model · What a person declares of a schedule: everything but its version and state.
 - **`ScheduledLaunch`** · *host contract* · model · The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
-- **`ScheduleWatch`** · *host contract* · model · The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move of each that counts: what `RegressionWatch` is built with for each measure.
+- **`ScheduleWatch`** · *host contract* · model · The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move of each that counts: what `RegressionWatch` is built with for each completed run.
 - **`SecondJudge`** · model · A judge other than the one a run was scored by: a model, the prompt per dimension, and a temperature.
 - **`Segment`** · model · One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - **`StoreCalledOnEventLoop`** · *host contract* · exception · A store call was made on a thread that is running an event loop.
@@ -666,7 +666,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
   <br>`= 15`
 - **`DECLARED_NAME_CHARS`** · *host contract* · constant (int) · The most characters a declared display name holds: an aspect's short name, a goal check's name, a stratum's name.
   <br>`= 32`
-- **`GOAL_CHECK`** · *host contract* · constant (str) · What a page calls a goal check its template names nothing and whose expression names no subject a reader can read (`_check_subject`): numbered where an aspect reads several such (`check_names`).
+- **`GOAL_CHECK`** · *host contract* · constant (str) · What a page calls a goal check its template names nothing and whose expression names no subject a reader can read (`_check_subject`): numbered where an aspect reads several such.
   <br>`= 'Goal check'`
 - **`READ_TIER_ROW_BUDGET`** · *host contract* · constant (int) · The readings readers' budget (`READING_BUDGET`) under the name a host already reads; also how many projected score records one call may carry before its observer line is logged at WARNING (#652), a signal set to fire before a page is slow, not a latency limit (`elapsed_ms` rides on the same line for a host that would rather alert on time).
   <br>`= 66003`

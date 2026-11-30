@@ -1777,7 +1777,6 @@ await schedule_create(
         environment="prod",
         suspend_after=3,
         watch=ScheduleWatch(
-            measures=["composite", "cost_usd", "total_ms"],
             thresholds={
                 "composite": MeasureThreshold(min_absolute_change=0.05),  # a score: an absolute move
                 "cost_usd": MeasureThreshold(min_relative_change=0.25),  # dollars: a relative move
@@ -1801,11 +1800,12 @@ async def trigger() -> None:  # started once your eval host has booted
         await ticker.tick()
 ```
 
-Measures share no unit, so `ScheduleWatch.thresholds` states a measure's own `min_absolute_change` and
-`min_relative_change`, by name. A measure or threshold it leaves out takes the default on `ScheduleWatch` itself
-(`min_absolute_change`, `min_relative_change`, both 0.0 unless set). A `ScheduleWatch` refuses thresholds for a measure
-it does not watch. `schedule_create` and `schedule_update` refuse one that names a measure twice or watches a measure
-your host does not declare.
+Measures share no unit, so `ScheduleWatch.thresholds` names each measure with its own `min_absolute_change` and
+`min_relative_change` (0.0 unless set). Measures that do share figures go in `measures`, checked at the pair on
+`ScheduleWatch` itself. A measure goes in one of them: `schedule_create` and `schedule_update` refuse a watch that
+names one in both, names one twice in `measures`, states a figure below 0 or watches a measure your host does not
+declare. A stored schedule naming one in both (an older build's edit) still reads, and checks it at the pair. A process running a build from before `thresholds` does not check the measures in it, and a slot
+it settles is not read again, so declare them once every process that ticks runs this build.
 
 **In your tests.** Build the ticker with `launcher=RecordingLauncher()` from `threetears.evals.testing`. A due slot is
 then claimed, recorded `launched` and handed its launch id as in production, but nothing is admitted or run, and no

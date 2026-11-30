@@ -67,14 +67,14 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
 - `schema.EvalBaseModel`: Base model for the eval engine's own Pydantic models.
 - `schema.IdSource`: What returns a fresh, time-ordered id.
-- `schema.MeasureThreshold`: The smallest move of one watched measure that counts.
+- `schema.MeasureThreshold`: The smallest move of one measure that counts, in that measure's own terms.
 - `schema.ModelListing`: What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - `schema.ProviderFailure`: What eval is allowed to know about a completion call that raised.
 - `schema.RunDisclosure`: What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
 - `schema.ScheduleCadence`: When a schedule is due.
 - `schema.ScheduleDeclaration`: What a person declares of a schedule: everything but its version and state.
 - `schema.ScheduledLaunch`: The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
-- `schema.ScheduleWatch`: The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move of each that counts: what `RegressionWatch` is built with for each measure.
+- `schema.ScheduleWatch`: The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move of each that counts: what `RegressionWatch` is built with for each completed run.
 - `schema.WebPage`: One result a search returned, as the port read it.
 - `schema.WebSearchResult`: What one search answered: its results, and what the port knows of how it answered.
 - `kernel.default_job_timeout`: Enforce a job budget with `asyncio.timeout` and nothing else.
@@ -761,7 +761,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `run.SIMULATOR_REQUEST_SETTINGS`: The simulator role's request settings as ONE value: what the host's client builder applies to the simulated user's client, and what a run launched with a simulated user records as `simulator_asked_settings`.
 - `analysis.CELL_MODEL_VERSION`: The cell model this module implements, stamped onto every analysis generated under it (`GenerationProvenance.cell_model_version`).
 - `analysis.DECLARED_NAME_CHARS`: The most characters a declared display name holds: an aspect's short name, a goal check's name, a stratum's name.
-- `analysis.GOAL_CHECK`: What a page calls a goal check its template names nothing and whose expression names no subject a reader can read (`_check_subject`): numbered where an aspect reads several such (`check_names`).
+- `analysis.GOAL_CHECK`: What a page calls a goal check its template names nothing and whose expression names no subject a reader can read (`_check_subject`): numbered where an aspect reads several such.
 - `analysis.READ_TIER_ROW_BUDGET`: The readings readers' budget (`READING_BUDGET`) under the name a host already reads; also how many projected score records one call may carry before its observer line is logged at WARNING (#652), a signal set to fire before a page is slow, not a latency limit (`elapsed_ms` rides on the same line for a host that would rather alert on time).
 - `gen.EVAL_BOUNDARY_GEN_TEMPLATE_DEFAULT`: The seeded default `eval_boundary_gen` template: drafts a battery of simulated actors that pressure a subject's boundaries, and the refusal dimensions they are scored on.
 - `gen.EVAL_PROPOSER_TEMPLATE_DEFAULT`: The seeded default `eval_proposer` template: drafts a capability rubric and the variation axes that stress it.

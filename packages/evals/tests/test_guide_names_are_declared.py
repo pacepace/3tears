@@ -27,11 +27,15 @@ exports (a module, a logger, a field) is not a name this reads.
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from pydantic import BaseModel
+
+from threetears.evals import PUBLIC_ROOTS
 from threetears.evals.actions import eval_catalogue
 from threetears.evals.kernel import METRIC_DESCRIPTORS
 
@@ -152,9 +156,24 @@ def removed_names() -> dict[str, str]:
     }
 
 
-def removed_named(text: str, removed: Mapping[str, str], keep: frozenset[str] = frozenset()) -> dict[str, int]:
+def public_fields() -> frozenset[str]:
+    """Every field of a model a public root exports, as a page naming a document's keys spells it."""
+    return frozenset(
+        field
+        for root in PUBLIC_ROOTS
+        for exported in (getattr(importlib.import_module(root), name) for name in importlib.import_module(root).__all__)
+        if isinstance(exported, type) and issubclass(exported, BaseModel)
+        for field in exported.model_fields
+    )
+
+
+def removed_named(
+    text: str, removed: Mapping[str, str], keep: frozenset[str] = frozenset(), fields: frozenset[str] = frozenset()
+) -> dict[str, int]:
     """Each removed name one page names as code, with the first line that does. ``removed`` maps a word to the name it
-    spells; a bare word ``keep`` holds is something else, and counts only spelled in full or attributed."""
+    spells; a bare word ``keep`` holds is something else, and counts only spelled in full or attributed. A word
+    ``fields`` holds is a document's key where it stands alone: it still counts called, in full, attributed or in a
+    Python block."""
     found: dict[str, int] = {}
     for name, offset in _taught_names(_prose(text)).items():
         if any(name == old or name.startswith(f"{old}.") for old in removed.values()):
@@ -165,6 +184,7 @@ def removed_named(text: str, removed: Mapping[str, str], keep: frozenset[str] = 
             (bare := _BARE_SPELLING.match(span[1]))
             and bare[1] in removed
             and bare[1] not in keep
+            and not (bare[1] in fields and span[1] == bare[1])
             and not _REMOVAL_MARK.match(prose, span.end())
         ):
             found.setdefault(removed[bare[1]], text.count("\n", 0, span.start()) + 1)
@@ -256,7 +276,7 @@ def test_no_page_names_a_removed_name() -> None:
     named = {
         f"{name} <- {page.relative_to(PACKAGE)} line {line}"
         for page in PAGES
-        for name, line in removed_named(page.read_text(encoding="utf-8"), removed, keep).items()
+        for name, line in removed_named(page.read_text(encoding="utf-8"), removed, keep, public_fields()).items()
     }
     assert not named, (
         "a shipped page names these as code, and MIGRATIONS.toml records each leaving its root: write the replacement "
@@ -283,6 +303,17 @@ def test_the_readers_see_each_spelling_of_a_name_as_code() -> None:
         "```text\njudge_config_of(recorded)\n```\n",
     ):
         assert not removed_named(words, removed, frozenset({"judge_config_of"})), f"a word read as the name: {words!r}"
+    field = frozenset({"judge_config_of"})
+    assert not removed_named("| `judge_config_of` | the digest |", removed, fields=field), "a key read as the function"
+    for spelling in (
+        "Call `threetears.evals.schema.judge_config_of` on it.",
+        "Read it with `judge_config_of` (`threetears.evals.schema`).",
+        "Call `judge_config_of(recorded)` on it.",
+        "Decorate it with `@judge_config_of`.",
+        "```python\nconfig = judge_config_of(recorded)\n```\n",
+    ):
+        assert removed_named(spelling, removed, fields=field), f"a field's name hid the function in {spelling!r}"
+    assert "host_declarations_digest" in public_fields()
     for marked in ("`judge_config_of` (removed) is gone.", "Its names (`x`, `y` and `judge_config_of`, all retired)."):
         assert not removed_named(marked, removed), f"a record of the removal read as the name: {marked!r}"
     assert bare_names(GUIDE, text="Declare it on the function (`@measure(...)`).") == {"measure": 1}
