@@ -35,7 +35,7 @@ from threetears.core.frozen_state import frozen
 from threetears.observe import get_logger
 
 from threetears.agent.acl.cache import ActorMembershipKey
-from threetears.agent.acl.evaluator import _parent_rows
+from threetears.agent.acl.evaluator import _group_grants, _parent_rows
 from threetears.agent.acl.loader import HeldAssignmentsLoader, MembershipLoader, ParentGroupsLoader
 from threetears.agent.acl.types import MAX_GROUP_MEMBERSHIP_DEPTH, GroupMembership, MemberType
 
@@ -537,9 +537,10 @@ async def access_footprint(cache: AclCache, *, shape: AccessShape, agent_ids: Co
     Read through the access cache's own layers (and its loaders on a miss), widening the shape's and
     the agents' direct groups through nesting up to :data:`MAX_GROUP_MEMBERSHIP_DEPTH`, as the
     evaluator does but with no customer filter, then listing the roles the groups hold assignments
-    of in one read. Every change that could widen the footprint names a group already in it (a new
-    nesting names its child, a new assignment its group), so a footprint read before a change is
-    made stale by that change, never silently incomplete.
+    of through the cache's group-grants layer (a read only of the groups it lacks). Every change
+    that could widen the footprint names a group already in it (a new nesting names its child, a
+    new assignment its group), so a footprint read before a change is made stale by that change,
+    never silently incomplete.
 
     :param cache: the access cache the answer is evaluated through
     :ptype cache: AclCache
@@ -570,8 +571,9 @@ async def access_footprint(cache: AclCache, *, shape: AccessShape, agent_ids: Co
         frontier = tuple(widened)
     groups = frozenset(seen)
     roles: frozenset[UUID] | None = None
-    loader = cache.grant_loader
-    if isinstance(loader, HeldAssignmentsLoader):
-        held = await loader.load_assignments_held_by_groups(tuple(seen)) if seen else ()
-        roles = frozenset(assignment.role_id for assignment in held)
+    if isinstance(cache.grant_loader, HeldAssignmentsLoader):
+        # through the cache's group-grants layer, as the evaluator reads them: a group another answer or check
+        # already read is not read again
+        held = await _group_grants(tuple(seen), cache) if seen else {}
+        roles = frozenset(role_id for entry in held.values() for role_id in entry.role_ids)
     return AccessFootprint(groups=groups, roles=roles, agents=frozenset(agent_ids))

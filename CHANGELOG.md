@@ -26,6 +26,16 @@ tenant: the memberships naming a caller or a level of groups, a set of groups' m
 id, a role's and a scope type's grants, and a group delete's grants (whose pages asked 1,001 rows). A read of fewer
 rows is still one statement. Hosts need do nothing but take the release.
 
+### agent-acl: each group's grants are read once a process, not once a tool
+
+**Fixed:** the evaluator cached a group's grants per (group, namespace), so each tool's first check in a process read
+every grant of the caller's whole group set again (cobalt prod: 65 groups, ~1,120 grants, ~18 report tools, so ~18
+paged reads a person a process). `AclCache` now holds each group's grants whole, with their roles and the group's
+row (`get_group_grants`/`put_group_grants`): a check on any namespace reads only the groups it has never read, so a
+later tool check, or another caller sharing the groups, reads none, and `access_footprint` reads through the same
+layer. Eviction is per group and exact, as before: a grant, a `groups` row or a role it binds evicts that group alone.
+Hosts need do nothing but take the release.
+
 ### agent-acl: an agent pod lists knowledge for a caller reaching more than 1,000 grants through nested groups
 
 **Fixed:** `visible_customers` read the caller's groups and their grants as one recursive walk answering a row a
