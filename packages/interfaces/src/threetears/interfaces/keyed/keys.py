@@ -73,6 +73,7 @@ from threetears.interfaces.keyed.page import Sort, past_condition
 
 __all__ = [
     "DeclaredIndex",
+    "Declarations",
     "StampedTable",
     "TableKey",
     "VersionedTable",
@@ -90,10 +91,12 @@ __all__ = [
     "registered_generation",
     "versioned_table",
     "declared_columns",
+    "declarations",
     "default_projection",
     "live_guard",
     "live_relation",
     "register_stamped_table",
+    "restore_declarations",
     "stamped_table",
     "index_hint",
     "not_null_predicate",
@@ -1379,6 +1382,59 @@ def stamped_table(table: Any, *, l3: bool) -> StampedTable | None:
     :rtype: StampedTable | None
     """
     return _stamped(table) if l3 else None
+
+
+@dataclass(frozen=True)
+class Declarations:
+    """every registration the process's table declarations made here, as one value: what
+    :func:`restore_declarations` puts back.
+
+    A test harness holds a test module's own declarations to that module's tests (``threetears.core.testing.declaration_isolation``):
+    the registrations are per process, so a table one test module declares at import (``TableSchema(name="results",
+    ...)``) is judged in every other module the same process collects, where a table of the same name is another
+    one (CI's integration step, one process over whole packages, 2026-11-30).
+
+    :ivar keys: the tables' keys (:func:`register_table_keys`)
+    :ivar stated: the texts their partial indexes state (:func:`register_partial_predicates`)
+    :ivar indexes: their B-tree indexes (:func:`register_table_indexes`)
+    :ivar versioned: the versioned tables (:func:`register_versioned_table`)
+    :ivar stamped: the stamped tables (:func:`register_stamped_table`)
+    """
+
+    keys: tuple[tuple[Relation, TableKey], ...]
+    stated: tuple[tuple[Relation, str, str], ...]
+    indexes: tuple[tuple[Relation, DeclaredIndex], ...]
+    versioned: tuple[tuple[Relation, VersionedTable], ...]
+    stamped: tuple[tuple[Relation, StampedTable], ...]
+
+
+def declarations() -> Declarations:
+    """every registration made so far, as one value.
+
+    :return: the registrations
+    :rtype: Declarations
+    """
+    return Declarations(_KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED)
+
+
+def restore_declarations(saved: Declarations) -> None:
+    """put back the registrations :func:`declarations` returned, dropping every one made since, and raise
+    :func:`registered_generation`, so no answer computed from the dropped ones is held.
+
+    :param saved: the registrations to put back
+    :ptype saved: Declarations
+    :return: nothing
+    :rtype: None
+    """
+    global _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED
+    _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED = (
+        saved.keys,
+        saved.stated,
+        saved.indexes,
+        saved.versioned,
+        saved.stamped,
+    )
+    _bump_generation()
 
 
 def live_guard(declared: StampedTable, row: str | None = "t") -> str:

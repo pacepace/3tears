@@ -79,6 +79,7 @@ pytest_plugins = [
     "tests.clock_isolation",
     "tests.require_services",
     "tests.timing_suite",
+    "threetears.core.testing.declaration_isolation",
     "pytester",
 ]
 
