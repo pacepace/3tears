@@ -66,6 +66,7 @@ from threetears.agent.acl.types import (
 )
 from threetears.agent.acl.types import Namespace as AclNamespace
 from threetears.core import keyed as k
+from threetears.core.backends.protocol import L3_RAIL_ROW_CAP
 from threetears.core.collections import DeleteCascade, DeleteRestrict
 from threetears.core.collections.delete_cascade import CascadedRows
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -105,7 +106,7 @@ from threetears.core.keyed import (
 from threetears.core.namespaces import NAMESPACE_NAME_SEPARATOR, namespace_contains
 from threetears.core.tenancy import no_tenant, tenant_column
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
-from threetears.interfaces.keyed.keys import TableKey, register_table_keys
+from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys
 from threetears.observe import get_logger
 from threetears.core.eviction import Declared, Policy
 
@@ -143,8 +144,40 @@ _ENSURE_FIRST_WAIT: Final[float] = 0.005
 #: rows a listing's page keeps unless its caller asks for fewer
 LISTING_PAGE: Final[int] = 200
 
-#: rows a group delete's cascade read takes a statement, its members a page at a time
-_CASCADE_PAGE: Final[int] = 1000
+#: rows each statement of a read that takes every row a prefix names keeps (:func:`keyset_rows`, ``page``): it asks one
+#: more, so each answer stays under the L3 rail's row cap, which the NATS proxy an agent pod or the registry reads
+#: through answers whole. WHY: a group set's grants read in one statement were cut at the cap and refused
+#: (``L3AnswerCutError``), so every tool call of a caller whose groups hold more than 1,000 grants was denied
+#: (3tears 0.95.0, cobalt prod 2026-11-30). A read of fewer rows is still one statement
+_RAIL_PAGE: Final[int] = L3_RAIL_ROW_CAP - 2
+
+#: rows a group delete's cascade read takes a statement, its members a page at a time: under the rail's cap (it was
+#: 1,000, so each statement asked 1,001 and the proxy cut it)
+_CASCADE_PAGE: Final[int] = _RAIL_PAGE
+
+#: the order a group set's grants are paged in: idx_role_assignments_group_scope's (group_id, scope_type), the grant
+#: id the tiebreak (row_scope, the key's partition column, places a row and never tells two apart)
+_GRANTS_OF_GROUP_ORDER: Final[tuple[Sort, ...]] = (
+    Sort("group_id", "uuid"),
+    Sort("scope_type"),
+    Sort("assignment_id", "uuid"),
+)
+
+
+def _every_column(table: str) -> tuple[str, ...]:
+    """the columns a read of every column of the stamped access table ``table`` names, as :func:`read_by` reads them
+    when given none: its declared ones, never its gone flag or restore bucket (``keys.declared_columns``).
+
+    :param table: the table
+    :ptype table: str
+    :return: the columns
+    :rtype: tuple[str, ...]
+    :raises RuntimeError: when ``table`` is not a registered stamped table
+    """
+    columns = declared_columns(table)
+    if columns is None:
+        raise RuntimeError(f"{table} is not a registered stamped table: its columns are not declared")
+    return columns
 
 
 #: the character just past the separator: the exclusive end of the range of names beneath a node
@@ -498,25 +531,17 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
                 order=[Sort("id", "uuid")],
                 page=_CASCADE_PAGE,
             )
-            # cache-bypass: the same cascade's assignments, by group across both partitions
+            # cache-bypass: the same cascade's assignments, by group across both partitions, a page at a time through
+            # idx_role_assignments_group_scope (group_id, scope_type), the grant id the tiebreak
             assignments = [
                 {"row_scope": row["row_scope"], "assignment_id": row["assignment_id"]}
-                for row in await read_by(
+                for row in await keyset_rows(
                     pool,
                     "role_assignments",
-                    by={"group_id": AnyOf([group_id], cast="uuid")},
-                    columns=(
-                        "row_scope",
-                        "assignment_id",
-                        "role_id",
-                        "group_id",
-                        "scope_type",
-                        "scope_namespace_id",
-                        "scope_namespace_type",
-                        "scope_customer_id",
-                        "scope_namespace_name",
-                    ),
-                    records=True,
+                    columns=("row_scope", "assignment_id", "scope_type"),
+                    by={"group_id": group_id},
+                    order=(Sort("scope_type"), Sort("assignment_id", "uuid")),
+                    page=_CASCADE_PAGE,
                 )
             ]
         return GroupCascade(
@@ -749,15 +774,17 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[GroupEntity] = []
         if self.l3_pool is not None and len(group_ids) > 0:
-            # both row scopes and the ids: whole primary keys
-            rows = await read_by(
+            # both row scopes and the ids: whole primary keys, a page at a time under the rail's cap
+            rows = await keyset_rows(
                 self.l3_pool,
                 "groups",
+                columns=_every_column("groups"),
                 by={
                     "row_scope": AnyOf(("platform", "customer"), cast=None),
                     "group_id": AnyOf(list(group_ids), cast="uuid"),
                 },
-                records=True,
+                order=(Sort("group_id", "uuid"), Sort("row_scope")),
+                page=_RAIL_PAGE,
             )
             for row in rows:
                 data = self._coerce_row(dict(row))
@@ -889,12 +916,15 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
         """
         result: list[GroupMembership] = []
         if self.l3_pool is not None and len(member_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, through idx_group_members_reverse (member_type, member_id), the
+            # row's key the tiebreak: a level of the parent walk can name more memberships than one answer holds
+            rows = await keyset_rows(
                 self.l3_pool,
                 "group_members",
+                columns=("group_id", "member_type", "member_id", "customer_id", "id"),
                 by={"member_type": member_type, "member_id": AnyOf(list(member_ids), cast="uuid")},
-                columns=("group_id", "member_type", "member_id", "customer_id"),
-                records=True,
+                order=(Sort("member_id", "uuid"), Sort("group_id", "uuid"), Sort("id", "uuid")),
+                page=_RAIL_PAGE,
             )
             result = [
                 GroupMembership(
@@ -997,11 +1027,14 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
         """
         result: list[GroupMembership] = []
         if self.l3_pool is not None and len(group_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, in the key's order (group_members_live_by_group)
+            rows = await keyset_rows(
                 self.l3_pool,
                 "group_members",
+                columns=("group_id", "member_type", "member_id", "customer_id", "id"),
                 by={"group_id": AnyOf(list(group_ids), cast="uuid")},
-                columns=("group_id", "member_type", "member_id", "customer_id"),
+                order=(Sort("group_id", "uuid"), Sort("id", "uuid")),
+                page=_RAIL_PAGE,
             )
             result = [
                 GroupMembership(
@@ -1281,12 +1314,14 @@ class RoleCollection(SchemaBackedCollection[RoleEntity]):
         """
         result: list[Role] = []
         if self.l3_pool is not None and len(role_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, in the key's order
+            rows = await keyset_rows(
                 self.l3_pool,
                 "roles",
-                by={"role_id": AnyOf(list(role_ids), cast="uuid")},
                 columns=("role_id", "name", "permissions", "is_builtin", "customer_id"),
-                records=True,
+                by={"role_id": AnyOf(list(role_ids), cast="uuid")},
+                order=(Sort("role_id", "uuid"),),
+                page=_RAIL_PAGE,
             )
             result = [
                 Role(
@@ -1727,11 +1762,12 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             # row_scope spans both 'platform' (scope_type='all' / NULL
             # scope_customer_id) and 'customer' grants; the unified
             # evaluator's hot path needs every assignment regardless
-            # of scope.
-            rows = await read_by(
+            # of scope. Read a page at a time under the L3 rail's cap
+            # (_RAIL_PAGE: the why) through idx_role_assignments_group_scope
+            # (group_id, scope_type), the grant id the tiebreak.
+            rows = await keyset_rows(
                 self.l3_pool,
                 "role_assignments",
-                by={"group_id": AnyOf(list(group_ids), cast="uuid")},
                 columns=(
                     "row_scope",
                     "assignment_id",
@@ -1743,7 +1779,9 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                     "scope_customer_id",
                     "scope_namespace_name",
                 ),
-                records=True,
+                by={"group_id": AnyOf(list(group_ids), cast="uuid")},
+                order=_GRANTS_OF_GROUP_ORDER,
+                page=_RAIL_PAGE,
             )
             result = [
                 RoleAssignment(
@@ -1828,10 +1866,14 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[RoleAssignmentEntity] = []
         if self.l3_pool is not None:
-            rows = await read_by(
+            # a page at a time in role_assignments_page_by_role_scope_type's order (role_id, scope_type, assignment_id)
+            rows = await keyset_rows(
                 self.l3_pool,
                 "role_assignments",
+                columns=_every_column("role_assignments"),
                 by={"role_id": role_id},
+                order=(Sort("scope_type"), Sort("assignment_id", "uuid")),
+                page=_RAIL_PAGE,
             )
             result = self._promoted(rows, read_ticket)
         return result
@@ -1915,10 +1957,14 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[RoleAssignmentEntity] = []
         if self.l3_pool is not None:
-            rows = await read_by(
+            # a page at a time in role_assignments_page_by_scope_type's order (scope_type, assignment_id)
+            rows = await keyset_rows(
                 self.l3_pool,
                 "role_assignments",
+                columns=_every_column("role_assignments"),
                 by={"scope_type": scope_type.value},
+                order=(Sort("assignment_id", "uuid"),),
+                page=_RAIL_PAGE,
             )
             result = self._promoted(rows, read_ticket)
         return result
@@ -2873,11 +2919,14 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: dict[UUID, NamespaceEntity] = {}
         if self.l3_pool is not None and len(namespace_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, in the key's order
+            rows = await keyset_rows(
                 self.l3_pool,
                 "namespaces",
+                columns=_every_column("namespaces"),
                 by={"namespace_id": AnyOf(list(namespace_ids), cast="uuid")},
-                records=True,
+                order=(Sort("namespace_id", "uuid"),),
+                page=_RAIL_PAGE,
             )
             for row in rows:
                 data = self._coerce_row(dict(row))

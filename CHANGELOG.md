@@ -16,6 +16,16 @@ every grant counted for nothing, and `visible_rows` saw platform rows alone: on 
 concept reached any agent turn (cobalt dev and prod), while the hub's own listings, on a direct pool, were right.
 Each id of the walk is now read as a `UUID` before it is compared. Hosts need do nothing but take the release.
 
+### agent-acl: a caller whose groups hold more than 1,000 grants is authorized again
+
+**Fixed:** `RoleAssignmentCollection.load_for_groups` read every grant of a caller's groups in one statement. Through
+the NATS proxy (an agent pod, the registry) an answer stops at 1,000 rows and a cut one is refused, so every tool call
+of such a caller was denied ("authorization ... could not be decided ... L3AnswerCutError"; 0.95.0, cobalt prod). It
+now reads them a page at a time under the cap (`keyset_rows`), as do the evaluator's other reads that grow with a
+tenant: the memberships naming a caller or a level of groups, a set of groups' members, roles, groups and namespaces by
+id, a role's and a scope type's grants, and a group delete's grants (whose pages asked 1,001 rows). A read of fewer
+rows is still one statement. Hosts need do nothing but take the release.
+
 ### ci: the release's unit gate runs on the testament pool
 
 **Fixed:** `release.yml`'s `unit` job ran the GitHub shards, which had not passed on a GitHub runner since the 0.95
