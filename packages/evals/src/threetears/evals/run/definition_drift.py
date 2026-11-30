@@ -36,7 +36,7 @@ results of two revisions never pool (:mod:`threetears.evals.analysis.revisions`)
 - **A template's cases are part of its revision.** They are what a launch of it runs, so cases that changed under one
   template id would pool the old cases' results with the new ones'. A judge case is therefore reset with its judge
   template, and a template case with its template: the new revision holds exactly the corpus's cases for it, written
-  afresh, and the corpus's case sets over a judge template are minted again over them. A case set whose cases are all
+  afresh, and the corpus's case sets over the template (its judge cases, or its own) are minted again over them. A case set whose cases are all
   current is minted alone. A template the corpus gives no cases (and not of the judge kind) is reset bare: its cases
   are generated, not authored.
 - **Live cases the corpus does not carry are carried on asking** (``carry_live_cases``): cases people froze into a
@@ -696,9 +696,9 @@ class _Survey:
     def _read_case_set(self, corpus_set: SeedCaseSet, stored: CaseSet | None) -> DefinitionReading:
         key = _definition_key("case_set", corpus_set.name)
         authored = {case.name: built for case, built, _digest in self.built.values() if case.name}
-        seed = seed_case_set_digest(corpus_set, authored)
+        seed = seed_case_set_digest(corpus_set, authored, self.corpus.template_cases)
         if stored is None:
-            listed = [_definition_key("judge_case", corpus_set.template, name) for name in corpus_set.judge_cases]
+            listed = [_listed_key(corpus_set, name) for name in corpus_set.case_names]
             if withheld := [k for k in listed if self.readings[k].state == "stale" and not self.readings[k].stored_id]:
                 # The seed withholds a set listing a case it withholds (`needs_reset`): only a reset mints it.
                 return DefinitionReading(
@@ -877,7 +877,7 @@ def reset_definitions(
             with_template(key, survey.own[key][0].template)
         elif reading.definition_type == "case_set":
             corpus_set = corpus_sets[key.removeprefix("case_set/")]
-            listed = [_listed_key(survey, corpus_set.template, name) for name in corpus_set.judge_cases]
+            listed = [_listed_key(corpus_set, name) for name in corpus_set.case_names]
             if corpus_set.template in survey.current and all(readings[k].state == "current" for k in listed):
                 sets[corpus_set.name] = None
             else:
@@ -1081,15 +1081,14 @@ def _entry(reading: DefinitionReading, written_id: str, written: str) -> ResetDe
     )
 
 
-def _listed_key(survey: _Survey, judge_template: str, name: str) -> str:
-    return _definition_key("judge_case", judge_template, name)
+def _listed_key(corpus_set: SeedCaseSet, name: str) -> str:
+    """The key a drift read names a case a corpus set lists by: a judge case's or a template case's."""
+    return _definition_key(corpus_set.source, corpus_set.template, name)
 
 
 def _current_case_ids(survey: _Survey, corpus_set: SeedCaseSet) -> list[str]:
     """The stored ids of a set's corpus cases on its template's current revision, every one of which reads current."""
-    return [
-        survey.readings[_listed_key(survey, corpus_set.template, name)].stored_id for name in corpus_set.judge_cases
-    ]
+    return [survey.readings[_listed_key(corpus_set, name)].stored_id for name in corpus_set.case_names]
 
 
 def _admitted(
@@ -1151,8 +1150,8 @@ def _reset_template(
 ) -> tuple[list[ResetDefinition], dict[str, str]]:
     """Write a template's next revision, archive the one it supersedes, and write its corpus cases into it: a judge
     template's battery, frozen, with its corpus case sets minted over it, or any other template's own cases, beside a
-    copy of each of ``carry``, re-homed to the new revision and naming its source. Returns the entries, and each
-    carried case's id -> its copy's."""
+    copy of each of ``carry``, re-homed to the new revision and naming its source; either way the corpus's case sets
+    over the template are minted over it. Returns the entries, and each carried case's id -> its copy's."""
     storage, scope = survey.host.storage, survey.corpus.scope_id
     key = _definition_key("eval_template", admitted.name)
     prior = survey.templates.get(admitted.name, [])
@@ -1190,20 +1189,22 @@ def _reset_template(
                 f"revision, which no retried reset carries: {', '.join(left)}"
             ) from failed
         copies[source.id] = copied.id
+    # Each corpus case written into the revision, by its corpus name: what the corpus's sets over it list.
+    frozen: dict[str, str] = {}
     if written.candidate_kind != JUDGE_KIND:
         for case_key, own_case in survey.own_of(admitted.name):
             written_case = own_case.test_case(written)
             storage.save_test_case(written_case)
+            frozen[own_case.name] = written_case.id
             entries.append(_entry(survey.readings[case_key], written_case.id, f"a case of revision {revision}"))
-        return entries, copies
-    frozen: dict[str, str] = {}
-    for case_key, (case, authored, _digest) in survey.built_of(admitted.name):
-        stored = freeze_seeded_judge_case(
-            storage, template=written, scope_id=scope, authored=authored, seed_name=case.name
-        )
-        if case.name:
-            frozen[case.name] = stored.test_case_id
-        entries.append(_entry(survey.readings[case_key], stored.test_case_id, f"a case of revision {revision}"))
+    else:
+        for case_key, (case, authored, _digest) in survey.built_of(admitted.name):
+            stored = freeze_seeded_judge_case(
+                storage, template=written, scope_id=scope, authored=authored, seed_name=case.name
+            )
+            if case.name:
+                frozen[case.name] = stored.test_case_id
+            entries.append(_entry(survey.readings[case_key], stored.test_case_id, f"a case of revision {revision}"))
     for corpus_set in survey.corpus.case_sets:
         if corpus_set.template != admitted.name:
             continue
@@ -1212,7 +1213,7 @@ def _reset_template(
             scope_id=scope,
             name=corpus_set.name,
             template_id=written.id,
-            test_case_ids=[frozen[name] for name in corpus_set.judge_cases],
+            test_case_ids=[frozen[name] for name in corpus_set.case_names],
             tracked=corpus_set.tracked,
             seed_digest=survey.readings[_definition_key("case_set", corpus_set.name)].seed_digest,
         )

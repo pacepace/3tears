@@ -4538,7 +4538,7 @@
     },
     "threetears.evals.run.SeedCaseSet": {
       "kind": "model",
-      "signature": "SeedCaseSet(name: str, template: str, judge_cases: tuple[str, ...], tracked: bool = True)",
+      "signature": "SeedCaseSet(name: str, template: str, judge_cases: tuple[str, ...] = (), template_cases: tuple[str, ...] = (), tracked: bool = True)",
       "tier": "host-contract"
     },
     "threetears.evals.run.SeedCorpus": {
