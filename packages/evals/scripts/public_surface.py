@@ -675,6 +675,7 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.ops.spend_by_mode",
         "threetears.evals.schema.ScheduleCadence",
         "threetears.evals.schema.ScheduleDeclaration",
+        "threetears.evals.schema.MeasureThreshold",
         "threetears.evals.schema.ScheduleWatch",
         "threetears.evals.schema.ScheduledLaunch",
         # Launching: the launch host, a kind's launch entry and wiring, and the calls that start and run a run.

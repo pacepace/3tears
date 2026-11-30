@@ -322,9 +322,15 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
             remedy="lower the schedule's caps, cases, repeats or arms to the monitoring figures, or ask the host's "
             "operator to set them",
         )
-    if declaration.watch.measures:
+    named = declaration.watch.measures
+    if repeated := sorted({measure for measure in named if named.count(measure) > 1}):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} watches each measure once, and {repeated} repeat",
+            details={"measures": repeated},
+        )
+    if named:
         try:
-            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=declaration.watch.measures)
+            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=named)
         except ValueError as unseriesable:
             raise ValidationFailedError(
                 f"schedule {declaration.name!r} watches a measure its runs cannot be checked on: {unseriesable}",
@@ -1068,15 +1074,20 @@ class ScheduleTicker:
         watched: ScheduleWatch = schedule.declaration.watch
         if self.regressions is None or not watched.measures:
             return
-        watch = RegressionWatch(
-            host=self.host.eval_host,
-            sink=self.regressions,
-            measures=watched.measures,
-            min_absolute_change=watched.min_absolute_change,
-            min_relative_change=watched.min_relative_change,
-        )
-        for run_id in fire.run_ids:
-            await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
+        # Measures held to the same figures share one watch, so the judged results it tiers are read once for them all.
+        held: dict[tuple[float, float], list[str]] = {}
+        for measure in watched.measures:
+            held.setdefault(watched.thresholds_of(measure), []).append(measure)
+        for (absolute, relative), measures in held.items():
+            watch = RegressionWatch(
+                host=self.host.eval_host,
+                sink=self.regressions,
+                measures=measures,
+                min_absolute_change=absolute,
+                min_relative_change=relative,
+            )
+            for run_id in fire.run_ids:
+                await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
 
     async def _suspended_if_stuck(
         self, schedule: EvalSchedule, recent: Sequence[EvalScheduleFire], report: ScheduleTick

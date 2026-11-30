@@ -306,6 +306,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.ops.ScheduleOutcome": "received",
         "threetears.evals.schema.ScheduleDeclaration": "bound",
         "threetears.evals.schema.ScheduleCadence": "bound",
+        "threetears.evals.schema.MeasureThreshold": "bound",
         "threetears.evals.schema.ScheduleWatch": "bound",
         "threetears.evals.schema.ScheduledLaunch": "bound",
         # The markers a host writes on its own kind's level fields, which the engine reads off its model.

@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 103 names a host implements or hands the engine
+## The host's contract: 104 names a host implements or hands the engine
 
 ### Ports a host implements (20)
 
@@ -60,19 +60,20 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.KindFactory`: Builds the candidate kind for one cell.
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (83)
+### What a host builds and hands the engine (84)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
 - `schema.EvalBaseModel`: Base model for the eval engine's own Pydantic models.
 - `schema.IdSource`: What returns a fresh, time-ordered id.
+- `schema.MeasureThreshold`: The smallest move of one watched measure that counts.
 - `schema.ModelListing`: What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - `schema.ProviderFailure`: What eval is allowed to know about a completion call that raised.
 - `schema.RunDisclosure`: What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
 - `schema.ScheduleCadence`: When a schedule is due.
 - `schema.ScheduleDeclaration`: What a person declares of a schedule: everything but its version and state.
 - `schema.ScheduledLaunch`: The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
-- `schema.ScheduleWatch`: The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move that counts: what `RegressionWatch` is built with for each completed run.
+- `schema.ScheduleWatch`: The measures a completed scheduled run is checked on against the schedule's previous runs, and the smallest move of each that counts: what `RegressionWatch` is built with for each measure.
 - `schema.WebPage`: One result a search returned, as the port read it.
 - `schema.WebSearchResult`: What one search answered: its results, and what the port knows of how it answered.
 - `kernel.default_job_timeout`: Enforce a job budget with `asyncio.timeout` and nothing else.
@@ -839,12 +840,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 109 | a host implements it or hands it to the engine |
+| `bound` | 110 | a host implements it or hands it to the engine |
 | `action` | 17 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 106 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 275 | a value someone is handed and reads |
 | `tests` | 17 | a kit, recorder or guard a host runs in its own tests |
-| all | 536 | |
+| all | 537 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.
