@@ -40,6 +40,7 @@ from threetears.evals.ops import (
 )
 from threetears.evals.run import EvalLaunch, LaunchSettings
 from threetears.evals.schema import (
+    LatencyMetrics,
     CaseSetRef,
     EvalRun,
     EvalSchedule,
@@ -50,6 +51,7 @@ from threetears.evals.schema import (
     ScheduleDeclaration,
     ScheduleStamp,
     ScheduleWatch,
+    MeasureThreshold,
     ScheduledLaunch,
 )
 from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult
@@ -705,7 +707,9 @@ _WATCH_SCOPE = "uni-1"
 _WATCH_CASES = [f"c{i}" for i in range(12)]
 
 
-def _results(run: EvalRun, *, cost: float, transcript: int) -> list[EvalResult]:
+def _results(
+    run: EvalRun, *, cost: float, transcript: int, ms: float = 1000.0, ms_per_case: float = 3.0
+) -> list[EvalResult]:
     return [
         make_eval_result(
             id=f"{run.id}-{case}",
@@ -713,6 +717,7 @@ def _results(run: EvalRun, *, cost: float, transcript: int) -> list[EvalResult]:
             scope_id=_WATCH_SCOPE,
             test_case_id=case,
             cost_usd=cost + index * 0.0001,
+            latency=LatencyMetrics(total_ms=ms + index * ms_per_case),
             transcript_score=RubricScore(
                 dim=TRANSCRIPT_DIM_ID,
                 score=transcript,
@@ -747,7 +752,13 @@ def _completed_slots(storage: EvalStorage, schedule: EvalSchedule, *, later_judg
     )
     for run, cost in ((earlier, 0.01), (later, 0.05)):
         storage.save_eval_run(run)
-        for result in _results(run, cost=cost, transcript=5 if run is earlier else 1):
+        for result in _results(
+            run,
+            cost=cost,
+            transcript=5 if run is earlier else 1,
+            ms=1000.0 if run is earlier else 1400.0,
+            ms_per_case=3.0 if run is earlier else 8.0,  # one move for every case is never called separated
+        ):
             storage.save_eval_result(result)
     base = dict(scope_id=_WATCH_SCOPE, schedule_id=schedule.id, schedule_version=1)
     storage.save_schedule_fire(
@@ -794,10 +805,12 @@ def _completed_slots(storage: EvalStorage, schedule: EvalSchedule, *, later_judg
     )
 
 
-def _watched_schedule(storage: EvalStorage, measures: Sequence[str]) -> EvalSchedule:
+def _watched_schedule(
+    storage: EvalStorage, measures: Sequence[str], thresholds: dict[str, MeasureThreshold]
+) -> EvalSchedule:
     at = "2026-11-28T05:00:00+00:00"
     declaration = _declaration().model_copy(
-        update={"watch": ScheduleWatch(measures=list(measures), min_absolute_change=0.01)}
+        update={"watch": ScheduleWatch(measures=list(measures), min_absolute_change=0.01, thresholds=thresholds)}
     )
     schedule = EvalSchedule(
         id=schedule_doc_id(declaration.name),
@@ -829,12 +842,16 @@ def _hand_run_between(storage: EvalStorage) -> None:
 
 
 async def _settle_watched(
-    *, measures: Sequence[str], later_judge: str, hand_run_between: bool = False
+    *,
+    measures: Sequence[str],
+    later_judge: str,
+    hand_run_between: bool = False,
+    thresholds: dict[str, MeasureThreshold] | None = None,
 ) -> tuple[_Alerts, _Outcomes]:
     clock = _Clock(_START.replace(hour=6, minute=40))
     host = _host(clock)
     storage = host.eval_host.storage
-    schedule = off_loop(_watched_schedule, storage, measures)
+    schedule = off_loop(_watched_schedule, storage, measures, thresholds or {})
     off_loop(_completed_slots, storage, schedule, later_judge=later_judge)
     if hand_run_between:
         off_loop(_hand_run_between, storage)
@@ -900,3 +917,132 @@ async def test_a_daily_cadence_is_due_at_its_local_time() -> None:
     await _tick(ticker, clock, datetime(2026, 11, 29, 14, 1, tzinfo=UTC))
 
     assert [fire.slot for fire in _fires(host)] == ["daily:2026-11-29"]
+
+
+async def test_each_watched_measure_is_checked_at_its_own_thresholds() -> None:
+    """Cost moved 0.04 and latency 400 ms or more on every case, both past the watch's 0.01; each with figures of its
+    own is held to those."""
+    alerts, _ = await _settle_watched(
+        measures=("cost_usd",),
+        thresholds={"total_ms": MeasureThreshold(min_absolute_change=1000.0)},
+        later_judge="judge-a",
+    )
+    assert [alert.measure for alert in alerts.alerts] == ["cost_usd"], "latency moved less than its own 1000 ms"
+
+    alerts, _ = await _settle_watched(
+        measures=(),
+        thresholds={
+            "cost_usd": MeasureThreshold(min_absolute_change=10.0),
+            "total_ms": MeasureThreshold(min_relative_change=0.25),
+        },
+        later_judge="judge-a",
+    )
+    assert [alert.measure for alert in alerts.alerts] == ["total_ms"], "cost moved less than its own 10 dollars"
+
+
+async def test_measures_without_thresholds_of_their_own_are_checked_at_the_watch_s_pair() -> None:
+    watch = ScheduleWatch(
+        measures=["cost_usd"],
+        min_absolute_change=0.01,
+        min_relative_change=0.5,
+        thresholds={
+            "total_ms": MeasureThreshold(min_absolute_change=5.0),
+            "composite": MeasureThreshold(min_absolute_change=0.01, min_relative_change=0.5),
+        },
+    )
+    assert watch.watched() == {(0.01, 0.5): ["cost_usd", "composite"], (5.0, 0.0): ["total_ms"]}
+    assert ScheduleWatch().watched() == {}, "a watch of nothing checks nothing"
+
+    alerts, _ = await _settle_watched(measures=("cost_usd", "total_ms"), later_judge="judge-a")
+    assert {alert.measure for alert in alerts.alerts} == {"cost_usd", "total_ms"}, "both moved past the pair's 0.01"
+
+
+async def test_a_watch_naming_a_measure_twice_or_one_the_host_does_not_declare_is_refused() -> None:
+
+    host = _host(_Clock(_START))
+    twice = _declaration().model_copy(update={"watch": ScheduleWatch(measures=["cost_usd", "cost_usd"])})
+    with pytest.raises(ValidationFailedError, match="each measure once"):
+        await schedule_create(host, twice, TOYHOST_SCOPE, created_by="ops")
+    unknown = _declaration().model_copy(update={"watch": ScheduleWatch(measures=["no_such"])})
+    with pytest.raises(ValidationFailedError, match="no_such"):
+        await schedule_create(host, unknown, TOYHOST_SCOPE, created_by="ops")
+    unknown_own = ScheduleWatch(thresholds={"no_such": MeasureThreshold(min_absolute_change=1.0)})
+    with pytest.raises(ValidationFailedError, match="no_such"):
+        await schedule_create(
+            host, _declaration().model_copy(update={"watch": unknown_own}), TOYHOST_SCOPE, created_by="ops"
+        )
+    stored = await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    with pytest.raises(ValidationFailedError, match="each measure once"):
+        await schedule_update(host, twice, TOYHOST_SCOPE, version=stored.version)
+    with pytest.raises(ValidationFailedError, match="no_such"):
+        await schedule_update(host, unknown, TOYHOST_SCOPE, version=stored.version)
+
+
+async def test_a_written_watch_that_could_not_be_read_or_names_a_measure_two_ways_is_refused() -> None:
+    """``model_copy`` validates nothing, so what it builds is refused where a schedule is written, created or edited:
+    a stored schedule that does not read leaves every schedule in its scope unticked."""
+    host = _host(_Clock(_START))
+    stored = await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    own = ScheduleWatch(measures=["cost_usd"], thresholds={"total_ms": MeasureThreshold(min_absolute_change=5.0)})
+    below = MeasureThreshold().model_copy(update={"min_absolute_change": -1.0})
+    for watch, match in (
+        (own.model_copy(update={"measures": ["cost_usd", "total_ms"]}), "both in watch.measures and"),
+        (own.model_copy(update={"thresholds": {"total_ms": below}}), "not a size of move"),
+        (own.model_copy(update={"min_relative_change": float("nan")}), "not a size of move"),
+    ):
+        declaration = _declaration().model_copy(update={"watch": watch})
+        with pytest.raises(ValidationFailedError, match=match):
+            await schedule_create(
+                host, declaration.model_copy(update={"name": "another"}), TOYHOST_SCOPE, created_by="ops"
+            )
+        with pytest.raises(ValidationFailedError, match=match):
+            await schedule_update(host, declaration, TOYHOST_SCOPE, version=stored.version)
+
+
+async def test_a_stored_watch_naming_a_measure_two_ways_reads_is_ticked_and_is_checked_at_the_pair() -> None:
+    """What a build from before ``thresholds`` can store: it keeps the field unread and edits ``measures``."""
+    own = ScheduleWatch(
+        measures=["cost_usd"],
+        min_absolute_change=0.01,
+        thresholds={"total_ms": MeasureThreshold(min_absolute_change=1e6)},
+    )
+    overlap = own.model_copy(update={"measures": ["cost_usd", "total_ms"]})
+    assert ScheduleWatch.model_validate(overlap.model_dump()) == overlap
+    assert overlap.watched() == {(0.01, 0.0): ["cost_usd", "total_ms"]}
+
+    alerts, outcomes = await _settle_watched(
+        measures=("cost_usd", "total_ms"),
+        thresholds={"total_ms": MeasureThreshold(min_absolute_change=1e6)},
+        later_judge="judge-a",
+    )
+    assert {alert.measure for alert in alerts.alerts} == {"cost_usd", "total_ms"}, "latency is held to the pair's 0.01"
+    assert outcomes.outcomes == [], "the scope is read: no outcome says it was not"
+
+
+def test_a_stored_schedule_round_trips_its_per_measure_thresholds() -> None:
+    watch = ScheduleWatch(
+        measures=["total_ms"],
+        thresholds={
+            "composite": MeasureThreshold(min_absolute_change=0.05),
+            "cost_usd": MeasureThreshold(min_relative_change=0.25),
+        },
+    )
+    declaration = _declaration().model_copy(update={"watch": watch})
+    at = "2026-11-28T05:00:00+00:00"
+    schedule = EvalSchedule(
+        id=schedule_doc_id(declaration.name),
+        scope_id=_WATCH_SCOPE,
+        version=1,
+        declaration=declaration,
+        active_since=at,
+        created_by="ops",
+        created_at=at,
+        updated_at=at,
+    )
+    assert EvalSchedule.from_dict(schedule.to_dict()) == schedule
+    stored = schedule.to_dict()
+    assert stored["declaration"]["watch"]["measures"] == ["total_ms"], "what a v17.12 ticker checks, at the pair alone"
+    del stored["declaration"]["watch"]["thresholds"]  # as v17.12 stored it
+    assert EvalSchedule.from_dict(stored).declaration.watch.thresholds == {}
+    stored["declaration"]["watch"]["measures"] = ["cost_usd", "cost_usd"]  # v17.12 let a watch name a measure twice
+    assert EvalSchedule.from_dict(stored).declaration.watch.measures == ["cost_usd", "cost_usd"]

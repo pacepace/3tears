@@ -585,8 +585,8 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.run.require_delete_confirmation",
         "threetears.evals.schema.CallLedger",
         "threetears.evals.schema.is_pass",
-        # Taught by the host guide's label queue: a host's own route calls the catalogue's actions in process, as the
-        # caller it resolved from its session, through the standard tool.
+        # A host's own route calls the catalogue's actions in process, as the caller it resolved from its session,
+        # through the standard tool (docs/serving.md), and a host's production code does.
         "threetears.evals.actions.Caller",
         "threetears.evals.actions.eval_catalogue",
         "threetears.evals.actions.standard_tools",
@@ -675,8 +675,23 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.ops.spend_by_mode",
         "threetears.evals.schema.ScheduleCadence",
         "threetears.evals.schema.ScheduleDeclaration",
+        "threetears.evals.schema.MeasureThreshold",
         "threetears.evals.schema.ScheduleWatch",
         "threetears.evals.schema.ScheduledLaunch",
+        # What a host's regressions sink is handed: the ticker's `regressions` and a RegressionWatch's `sink` each
+        # receive one per regression, so a host's sink binds to its fields.
+        "threetears.evals.ops.RegressionAlert",
+        # A host's test of its trigger builds the ticker with the recording launcher, which launches nothing and
+        # records what a tick asked for (docs/adopting-a-host.md, "Running a schedule unattended").
+        "threetears.evals.testing.RecordingLauncher",
+        "threetears.evals.testing.RecordedLaunch",
+        # The label queue as a host's own routes call it: the two operations and the shapes a route returns
+        # (docs/adopting-a-host.md, "Labels through your host").
+        "threetears.evals.ops.label_queue_list",
+        "threetears.evals.ops.label_queue_rate",
+        "threetears.evals.ops.LabelQueue",
+        "threetears.evals.ops.LabelItem",
+        "threetears.evals.ops.LabelRecorded",
         # Launching: the launch host, a kind's launch entry and wiring, and the calls that start and run a run.
         "threetears.evals.run.LaunchHost",
         "threetears.evals.run.LaunchSettings",
@@ -1101,6 +1116,13 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.actions.ConformanceStage",
         "threetears.evals.ops.OpsHost",
         "threetears.evals.ops.RegressionWatch",
+        # What ScheduleTicker.tick returns: a host's trigger reads it, and is handed it through no port of its own.
+        "threetears.evals.ops.ScheduleTick",
+        # The launcher a ScheduleTicker takes: run_launch's shape, which the testing kit's recording launcher satisfies.
+        "threetears.evals.ops.RunLauncher",
+        # The history's verdict on a step, which a RegressionAlert carries whole: a host's tests of its regressions sink
+        # build one.
+        "threetears.evals.analysis.RegressionFlag",
         "threetears.evals.transports.fastmcp.CallTimedOut",
         "threetears.evals.transports.fastmcp.CallerResolver",
         "threetears.evals.transports.fastmcp.HostResolution",

@@ -97,6 +97,10 @@ from threetears.evals.schema.reference import ReferenceKey
 
 log = get_logger(__name__)
 
+#: The catalogue action that records a person's claim-read answer: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+CLAIM_READ_ANSWER_ACTION: Final = "claim_read_answer"
+
 #: Where a caller finds a read's id.
 FIND_CLAIM_READ: Final = "claim_reads_list names this scope's claim reads"
 
@@ -722,7 +726,7 @@ def claim_read_answer(
         scope_id=scope_id,
         collected_by=collected_by,
         person=person,
-        operation="claim_read_answer",
+        operation=CLAIM_READ_ANSWER_ACTION,
         what="claim-read answer",
         unchecked_remedy=_UNCHECKED_REMEDY,
         refused_remedy=_REFUSED_REMEDY,
@@ -1198,6 +1202,7 @@ async def claim_read_repeat(
 
 
 __all__ = [
+    "CLAIM_READ_ANSWER_ACTION",
     "ClaimReadLine",
     "ClaimReadListing",
     "ClaimSheet",

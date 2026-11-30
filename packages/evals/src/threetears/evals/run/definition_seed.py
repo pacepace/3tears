@@ -87,13 +87,14 @@ began, and one whose content the revision already holds is ``already present``. 
 changed, for a revision already holding cases is withheld under ``needs_reset`` until ``reset_definitions`` writes the
 template's next revision with every corpus case of it.
 
-**A case set over authored cases seeds too.** A template carries no list of its cases, and an authored case's stored
-id is derived from its judge template's generated id, so a set a launch targets (``hard_negatives v1``) cannot be
-implied by a template or written as stored ids. A ``case_sets`` slot holds :class:`SeedCaseSet` values instead: a
-name, the judge template by name, and the corpus judge cases it lists by their corpus names, in order. Every list is
-checked against the corpus when the :class:`SeedCorpus` is built (each name carried, once, and frozen into the set's
-template), so a bad set refuses the whole corpus; its cases are built with the rest before anything is written. Once
-they are frozen, each set is minted over their stored ids through
+**A case set over seeded cases seeds too.** A template carries no list of its cases, and a seeded case's stored id is
+derived from its template's generated id, so a set a launch targets (``hard_negatives v1``, a monitoring suite over a
+template's own cases) cannot be implied by a template or written as stored ids. A ``case_sets`` slot holds
+:class:`SeedCaseSet` values instead: a name, the template by name, and the corpus cases it lists by their corpus names,
+in order, from one source: a judge template's authored cases (``judge_cases``) or a template's own cases
+(``template_cases``). Every list is checked against the corpus when the :class:`SeedCorpus` is built (one source, each
+name carried for the set's template, once), so a bad set refuses the whole corpus; its cases are built with the rest
+before anything is written. Once they are stored, each set is minted over their stored ids through
 :func:`~threetears.evals.run.case_sets.mint_case_set`, the path ``case_set_mint`` takes. Its slot is its name: a scope
 holding any version of it is already seeded, and the next version is ``case_set_mint``'s to mint.
 
@@ -322,12 +323,14 @@ def stored_template_case_digest(case: EvalTestCase) -> str:
 
 
 class SeedCaseSet(EvalBaseModel):
-    """One named case set a seed corpus mints: a judge template's authored cases, listed by name, in order.
+    """One named case set a seed corpus mints over one template's cases, listed by name, in order.
 
-    A corpus file holds this shape (``case_sets/*.json``). A template carries no list of its cases, and an authored
-    case's stored id is derived from its judge template's id, which a corpus cannot know, so a set over authored cases
-    names them by their corpus names (:attr:`SeedJudgeCase.name`). The seed mints it through
-    :func:`~threetears.evals.run.case_sets.mint_case_set`, the path ``case_set_mint`` takes, once its cases are frozen,
+    A corpus file holds this shape (``case_sets/*.json``). A template carries no list of its cases, and a seeded
+    case's stored id is derived from its template's generated id, which a corpus cannot know, so a set names its cases
+    by their corpus names. It names its source by the list it fills: ``judge_cases``, a judge template's authored cases
+    (:attr:`SeedJudgeCase.name`), or ``template_cases``, a template's own cases (:attr:`SeedTemplateCase.name`, unique
+    within ``template``), never both. The seed mints it through
+    :func:`~threetears.evals.run.case_sets.mint_case_set`, the path ``case_set_mint`` takes, once its cases are stored,
     so a fresh scope boots with ``<name> v1`` listing exactly them. Its slot is its ``name``: a scope holding any
     version of the set is already seeded, and a corpus whose list changed mints nothing over it (the store is master;
     ``case_set_mint`` mints the next version).
@@ -336,14 +339,34 @@ class SeedCaseSet(EvalBaseModel):
     model_config = ConfigDict(frozen=True)
 
     name: str = Field(min_length=1, description="The set's name, as a launch targets it (`<name> v<version>`).")
-    template: str = Field(min_length=1, description="The judge template whose cases it lists, by name.")
-    judge_cases: tuple[str, ...] = Field(
+    template: str = Field(
         min_length=1,
-        description="The corpus judge cases it lists, by their names, in order; each a case of `template`.",
+        description="The template whose cases it lists, by name: a judge template for `judge_cases`, a template the "
+        "corpus gives its own cases for `template_cases`.",
+    )
+    judge_cases: tuple[str, ...] = Field(
+        default=(),
+        description="The corpus judge cases it lists, by their names, in order; each a case of `template`. Empty when "
+        "it lists `template_cases`.",
+    )
+    template_cases: tuple[str, ...] = Field(
+        default=(),
+        description="The corpus template cases it lists, by their names, in order; each a case of `template`. Empty "
+        "when it lists `judge_cases`.",
     )
     tracked: bool = Field(
         default=True, description="Whether the set is a standing suite followed over time, or made for one launch."
     )
+
+    @property
+    def source(self) -> Literal["judge_case", "template_case"]:
+        """What its cases are, as a drift read types them: ``template_case`` when it lists ``template_cases``."""
+        return "template_case" if self.template_cases else "judge_case"
+
+    @property
+    def case_names(self) -> tuple[str, ...]:
+        """The corpus names of the cases it lists, in order, from whichever list it fills."""
+        return self.template_cases or self.judge_cases
 
 
 @dataclass(frozen=True)
@@ -359,8 +382,9 @@ class SeedCorpus:
         ``rubric_dim_id``, a state no authoring path can produce — archive all but the one a
         run should inherit, and name the others by id in a launch's ``judge_config_ids``. And two
         identical judge cases, which would freeze into one stored case. And two judge cases under one name, two
-        case sets under one name, and a case set listing a case twice, naming a case the corpus does not carry,
-        or naming one of another judge template than its own. And a template case naming a template the corpus
+        case sets under one name, and a case set listing no case, listing judge cases and template cases both,
+        listing a case twice, naming a case the corpus does not carry for its template, or naming a judge case of
+        another judge template than its own. And a template case naming a template the corpus
         does not carry, or one of the judge kind, and two template cases of one template under one name or
         with one content.
     """
@@ -434,9 +458,26 @@ class SeedCorpus:
         return defects
 
     def _case_set_defects(self, case_set: SeedCaseSet) -> list[str]:
-        """Why a case set cannot be minted over this corpus's judge cases: each, or none."""
-        named = {case.name: case for case in self.judge_cases if case.name}
+        """Why a case set cannot be minted over this corpus's cases: each, or none."""
         what = f"case set {case_set.name!r}"
+        if case_set.judge_cases and case_set.template_cases:
+            return [
+                f"{what} mixes sources, listing judge cases {', '.join(map(repr, case_set.judge_cases))} and template "
+                f"cases {', '.join(map(repr, case_set.template_cases))}: a set lists a judge template's authored "
+                "cases or a template's own, never both"
+            ]
+        if not case_set.case_names:
+            return [f"{what} lists no cases: name them under `judge_cases` or `template_cases`"]
+        if case_set.template_cases:
+            held = {case.name for case in self.template_cases if case.template == case_set.template}
+            defects = [f"{what} lists template case {k!r} twice" for k in _repeated(case_set.template_cases)]
+            defects += [
+                f"{what} names template case {k!r}, which the corpus does not carry for template {case_set.template!r}"
+                for k in case_set.template_cases
+                if k not in held
+            ]
+            return defects
+        named = {case.name: case for case in self.judge_cases if case.name}
         defects = [f"{what} lists judge case {k!r} twice" for k in _repeated(case_set.judge_cases)]
         defects += [
             f"{what} names judge case {k!r}, which the corpus does not carry"
@@ -777,9 +818,11 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
     the templates, before anything is written, and frozen into their judge templates after the
     templates are written; each is reported under ``judge_case``, keyed
     ``<judge template>/<test case id>``. Then each case set (``corpus.case_sets``) whose name the scope
-    holds no version of is minted over its cases' stored ids through ``mint_case_set``, the path
-    ``case_set_mint`` takes, reported under ``case_set`` keyed by its label (``<name> v1``); one whose
-    cases did not all land (a write the store refused) is counted failed and minted on the next boot.
+    holds no version of is minted over its cases' stored ids (judge cases or template cases, as it lists them)
+    through ``mint_case_set``, the path ``case_set_mint`` takes, reported under ``case_set`` keyed by its label
+    (``<name> v1``); one listing a case withheld under ``needs_reset``, ``archived`` or ``conflicted`` is withheld
+    with it, by name, and one whose cases did not all land (a write the store refused) is counted failed and minted
+    on the next boot.
 
     :param host: The host: the store being seeded, the profile a template is held to, and the template checks
         ``create_template`` reads (``template_checks``).
@@ -885,12 +928,18 @@ def seed_eval_definitions(host: EvalHost, corpus: SeedCorpus) -> SeedOutcome:
         conflicts=lambda c: not c.archived and c.rubric_dim_id in dims_with_an_active_config,
         deleted={(t.rubric_dim_id, t.name) for t in storage.query_judge_config_tombstones(corpus.scope_id)},
     )
-    if corpus.template_cases:
-        _seed_template_cases(outcome, host, corpus.scope_id, corpus.template_cases)
+    own_ids = (
+        _seed_template_cases(outcome, host, corpus.scope_id, corpus.template_cases) if corpus.template_cases else {}
+    )
     frozen = _seed_judge_cases(outcome, host, corpus.scope_id, cases, drifted=to_reset) if cases or to_reset else {}
     if corpus.case_sets:
         _seed_case_sets(
-            outcome, host, corpus, frozen, {case.name: authored for case, authored in (*cases, *to_reset) if case.name}
+            outcome,
+            host,
+            corpus,
+            frozen,
+            {case.name: authored for case, authored in (*cases, *to_reset) if case.name},
+            own_ids,
         )
 
     return outcome
@@ -1048,7 +1097,7 @@ def authored_seed_cases(
 
 def _seed_template_cases(
     outcome: SeedOutcome, host: EvalHost, scope_id: str, cases: Sequence[SeedTemplateCase]
-) -> None:
+) -> dict[tuple[str, str], str]:
     """Write each template case into its template's current revision, recording it under ``template_case``: created,
     already present (the revision holds its content), withheld (``needs_reset``, or ``conflicted`` for a stored judge
     template of that name), absent (``archived``: the template's every revision is archived, so an operator retired
@@ -1059,8 +1108,12 @@ def _seed_template_cases(
     **A case joins only an empty revision**, as a judge case joins only an empty battery and for the same reason: a
     template's live cases are what a launch of it runs, so a case added to a revision already holding cases would
     change, under the same revision id, what runs before and after this boot were measured against.
+
+    :return: Each case that is stored on its template's current revision now, created or already present, by its
+        ``(template, name)``: its test case id, which a corpus case set over the template's cases lists.
     """
     storage = host.storage
+    stored: dict[tuple[str, str], str] = {}
     created_keys: list[str] = []
     withheld: list[str] = []
     conflicted: list[str] = []
@@ -1098,17 +1151,20 @@ def _seed_template_cases(
             case _NameFillContended():
                 fill_contended.append(key)
         if case.digest() in revision.held:
+            stored[(case.template, case.name)] = revision.held[case.digest()]
             skipped += 1
             continue
         if revision.held:
             withheld.append(key)
             continue
+        written = case.test_case(template)
         try:
-            storage.save_test_case(case.test_case(template))
+            storage.save_test_case(written)
         except StorageError:
             failed += 1
             continue
         revision.carried.add(case.name)
+        stored[(case.template, case.name)] = written.id
         created_keys.append(key)
     outcome.created["template_case"] = len(created_keys)
     outcome.created_keys["template_case"] = created_keys
@@ -1126,6 +1182,7 @@ def _seed_template_cases(
         outcome.name_fill_failed["template_case"] = fill_failed
     if fill_contended:
         outcome.name_fill_contended["template_case"] = fill_contended
+    return stored
 
 
 @dataclass
@@ -1138,9 +1195,9 @@ class _StoredRevision:
     say: a name filled or a case created is carried, and a case filled is nameless no longer.
     """
 
-    held: frozenset[str]
-    """The digests of every case the revision held (archived too): a corpus case among them is already present, and
-    a revision holding any case takes no new one."""
+    held: Mapping[str, str]
+    """The digest of every case the revision held (archived too) -> its id, a live case's where one holds it: a corpus
+    case among them is already present, and a revision holding any case takes no new one."""
     carried: set[str]
     """The names the revision's live cases carry."""
     nameless: dict[str, list[EvalTestCase]]
@@ -1162,8 +1219,10 @@ class _StoredRevision:
         for c in live:
             if not c.name:
                 nameless.setdefault(template_case_content_digest(c), []).append(c)
+        # Archived first, so a live case of one content is the id the index keeps.
+        ordered = sorted(stored, key=lambda c: not c.archived)
         return cls(
-            held=frozenset(stored_template_case_digest(c) for c in stored),
+            held={stored_template_case_digest(c): c.id for c in ordered},
             carried={c.name for c in live if c.name},
             nameless=nameless,
         )
@@ -1330,29 +1389,45 @@ def _seed_case_sets(
     corpus: SeedCorpus,
     frozen: Mapping[str, str],
     authored: Mapping[str, AuthoredJudgeCase],
+    own: Mapping[tuple[str, str], str],
 ) -> None:
     """Mint each corpus case set whose name the scope holds no version of, recording it under ``case_set``: created
-    (as ``<name> v<version>``), already present (some version is stored), or failed (a case of it, or its judge
-    template, did not land, or the store refused the set; the next boot retries it).
+    (as ``<name> v<version>``), already present (some version is stored), withheld (``needs_reset``: it lists a case
+    only a reset writes; ``archived`` or ``conflicted``: its template's cases are, as ``template_case`` records them),
+    or failed (a case of it, or its template, did not land, or the store refused the set; the next boot retries it).
 
-    Every case a set lists was refused at build unless the corpus carries it, frozen into the set's template, so a
-    set reaching here names only cases this seed froze, or failed to.
+    Every case a set lists was refused at build unless the corpus carries it for the set's template, so a set reaching
+    here names only cases this seed stored, or failed to: a judge case by its corpus name (``frozen``), a template
+    case by its template and name (``own``).
     """
     storage = host.storage
     created_keys: list[str] = []
-    withheld = set(outcome.needs_reset.get("judge_case", []))
     needs_reset: list[str] = []
+    archived: list[str] = []
+    conflicted: list[str] = []
     skipped = failed = 0
     for case_set in corpus.case_sets:
         if storage.query_case_sets(corpus.scope_id, name=case_set.name):
             skipped += 1
             continue
-        if any(f"{case_set.template}/{name}" in withheld for name in case_set.judge_cases):
+        listed = [f"{case_set.template}/{name}" for name in case_set.case_names]
+        if any(key in outcome.needs_reset.get(case_set.source, []) for key in listed):
             # It lists a case only a reset can write, so it is minted with that reset.
             needs_reset.append(case_set.name)
             continue
-        judge = storage.load_template_by_name(case_set.template, corpus.scope_id)
-        if judge is None or any(name not in frozen for name in case_set.judge_cases):
+        if any(key in outcome.archived.get(case_set.source, []) for key in listed):
+            # Its template is retired, so it is absent here as its cases are.
+            archived.append(case_set.name)
+            continue
+        if any(key in outcome.conflicted.get(case_set.source, []) for key in listed):
+            conflicted.append(case_set.name)
+            continue
+        template = storage.load_template_by_name(case_set.template, corpus.scope_id)
+        if case_set.template_cases:
+            ids = [own.get((case_set.template, name)) for name in case_set.template_cases]
+        else:
+            ids = [frozen.get(name) for name in case_set.judge_cases]
+        if template is None or None in ids:
             failed += 1
             continue
         try:
@@ -1360,10 +1435,10 @@ def _seed_case_sets(
                 storage,
                 scope_id=corpus.scope_id,
                 name=case_set.name,
-                template_id=judge.id,
-                test_case_ids=[frozen[name] for name in case_set.judge_cases],
+                template_id=template.id,
+                test_case_ids=[case_id for case_id in ids if case_id is not None],
                 tracked=case_set.tracked,
-                seed_digest=seed_case_set_digest(case_set, authored),
+                seed_digest=seed_case_set_digest(case_set, authored, corpus.template_cases),
             )
         except (StorageError, ConflictError) as refused:
             # NOSILENT: logged and counted failed, which the seed's summary names; the next boot retries an empty slot.
@@ -1377,20 +1452,33 @@ def _seed_case_sets(
     outcome.failed["case_set"] = failed
     if needs_reset:
         outcome.needs_reset["case_set"] = needs_reset
+    if archived:
+        outcome.archived["case_set"] = archived
+    if conflicted:
+        outcome.conflicted["case_set"] = conflicted
 
 
-def seed_case_set_digest(case_set: SeedCaseSet, authored: Mapping[str, AuthoredJudgeCase]) -> str:
+def seed_case_set_digest(
+    case_set: SeedCaseSet,
+    authored: Mapping[str, AuthoredJudgeCase],
+    template_cases: Sequence[SeedTemplateCase] = (),
+) -> str:
     """The digest of a corpus case set's content: its name, template, ``tracked`` and each listed case's content.
+
+    A listed case's content is what its stored copy's ``content_hash`` holds: a judge case's content digest, or a
+    template case's content (:func:`~threetears.evals.run.definition_digests.template_case_content_digest`). Which
+    source a set lists is not digested: a template's kind decides it.
 
     :param case_set: The corpus set.
     :param authored: Each corpus judge case the set may list, built, by its corpus name.
+    :param template_cases: The corpus's template cases, which a set over ``template_cases`` lists.
     """
-    return case_set_digest(
-        name=case_set.name,
-        template=case_set.template,
-        tracked=case_set.tracked,
-        cases=[JudgeCase.from_authored(authored[name]).content_digest() for name in case_set.judge_cases],
-    )
+    if case_set.template_cases:
+        own = {case.name: case for case in template_cases if case.template == case_set.template}
+        cases = [template_case_content_digest(own[name]) for name in case_set.template_cases]
+    else:
+        cases = [JudgeCase.from_authored(authored[name]).content_digest() for name in case_set.judge_cases]
+    return case_set_digest(name=case_set.name, template=case_set.template, tracked=case_set.tracked, cases=cases)
 
 
 def _seed_doc_type[D](

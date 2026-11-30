@@ -8,7 +8,7 @@ admits the work and returns its one job, and the job does the work and writes it
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal, Protocol
 
 from pydantic import Field, model_validator
 
@@ -71,6 +71,10 @@ from threetears.evals.kernel.status_filter import StatusFilterError, validate_st
 from threetears.evals.run.reads import list_runs_page
 
 log = get_logger(__name__)
+
+#: The catalogue action that records a person's rating relayed by a caller: its ``Action`` name, and the
+#: ``operation`` the host's ``attests_person`` check is asked about.
+RESULT_RATE_PERSON_ACTION: Final = "result_rate_person"
 
 
 class TemplateLine(EvalBaseModel):
@@ -582,6 +586,32 @@ def run_get(host: EvalHost, run_id: str, scope_id: str) -> EvalSummary:
     return summarize_run(host, run_id, scope_id)
 
 
+class RunLauncher(Protocol):
+    """What starts a launch from its arguments: :func:`run_launch`, which a :class:`~threetears.evals.ops.ScheduleTicker`
+    calls unless it is built with another (a host's test hands it the kit's
+    :class:`~threetears.evals.testing.RecordingLauncher`, which launches nothing)."""
+
+    async def __call__(
+        self,
+        host: OpsHost,
+        arguments: LaunchArguments,
+        scope_id: str,
+        *,
+        schedule: ScheduleStamp | None = None,
+        launch_id: str | None = None,
+    ) -> JobsStarted:
+        """Start one launch, as :func:`run_launch` does.
+
+        :param host: The launching host.
+        :param arguments: What the launch names.
+        :param scope_id: The scope the runs live in.
+        :param schedule: The schedule that launches it, or None.
+        :param launch_id: The id the launch is recorded under; None mints one.
+        :return: The launch's one job.
+        """
+        ...  # pragma: no cover — protocol
+
+
 async def run_launch(
     host: OpsHost,
     arguments: LaunchArguments,
@@ -843,7 +873,7 @@ def result_rate_person(
         scope_id=scope_id,
         collected_by=collected_by,
         person=person,
-        operation="result_rate_person",
+        operation=RESULT_RATE_PERSON_ACTION,
         what="rating",
         unchecked_remedy=_PERSON_UNCHECKED_REMEDY,
         refused_remedy=_PERSON_REFUSED_REMEDY,
@@ -879,8 +909,9 @@ def attested_person(
     """The person's name as the host knows them, when the host attests ``collected_by`` relaying their ``what``.
 
     The one trust boundary every operation that records something as a person's, on a caller's word, passes: a
-    person's rating (``result_rate_person``) and an authored judge case, whose verdict is read as its author's label
-    (``judge_case_author``).
+    person's rating (``result_rate_person``), a label from the label queue (``label_queue_rate``), a blind-read or
+    claim-read answer (``blind_read_answer``, ``claim_read_answer``), a person's campaign call (``campaign_record``)
+    and an authored judge case, whose verdict is read as its author's label (``judge_case_author``).
     The engine never decides it: the host's check (``EvalHost.attests_person``) does. A refusal is logged as a
     warning, so an operator sees it, and raised to the caller; the operation writes nothing.
 
@@ -890,7 +921,9 @@ def attested_person(
     :param scope_id: The scope the write would land in, as the host resolved it for the call.
     :param collected_by: The calling identity that relays it, as the host resolved it.
     :param person: Who the caller says it is from, in the caller's spelling.
-    :param operation: The operation asking, as its log event names it (``eval.<operation> refused ...``).
+    :param operation: The catalogue action asking (``label_queue_rate``, ``result_rate_person``, ...): the host's
+        check is asked about it, so a host may vouch a person for one operation and not another, and its log event
+        and refusal name it (``eval.<operation> refused ...``).
     :param what: What is relayed, as a refusal words it after "no" and "a" (``rating``, ``judge case``,
         ``reader verdict``).
     :param unchecked_remedy: The refusal's remedy when the host supplies no check.
@@ -912,12 +945,12 @@ def attested_person(
         )
         raise EvalServiceError(
             f"host {host.profile.host_id!r} vouches for no person (it supplies no attests_person), so no {what} is "
-            "recorded as a person's through an action",
+            f"recorded as a person's through an action ({operation})",
             status_code=403,
-            details={"person": person, "collected_by": collected_by},
+            details={"person": person, "collected_by": collected_by, "operation": operation},
             remedy=unchecked_remedy,
         )
-    canonical = attests(scope_id=scope_id, caller=collected_by, person=person)
+    canonical = attests(scope_id=scope_id, caller=collected_by, person=person, operation=operation)
     if canonical is not None and (not isinstance(canonical, str) or not canonical.strip()):
         raise TypeError(
             f"host {host.profile.host_id!r}'s attests_person returned {canonical!r}; it returns the person's name as "
@@ -932,10 +965,10 @@ def attested_person(
             scope_id,
         )
         raise EvalServiceError(
-            f"the host does not attest {collected_by!r} relaying a {what} for {person!r}, so it is not recorded as "
-            "that person's",
+            f"the host does not attest {collected_by!r} relaying a {what} for {person!r} through {operation}, so it "
+            "is not recorded as that person's",
             status_code=403,
-            details={"person": person, "collected_by": collected_by},
+            details={"person": person, "collected_by": collected_by, "operation": operation},
             remedy=refused_remedy,
         )
     # one person, one name: checked stripped above, so returned (and stored) stripped too
@@ -1266,6 +1299,8 @@ def run_delete(host: EvalHost, run_id: str, scope_id: str, *, confirm: str | Non
 
 
 __all__ = [
+    "RESULT_RATE_PERSON_ACTION",
+    "RunLauncher",
     "CaseSetLine",
     "CaseSetListing",
     "CaseSetMint",

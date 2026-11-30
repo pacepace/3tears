@@ -115,7 +115,7 @@ def code(text: str) -> str:
 
 
 #: What a page calls a goal check its template names nothing and whose expression names no subject a reader can read
-#: (:func:`_check_subject`): numbered where an aspect reads several such (:func:`check_names`).
+#: (:func:`_check_subject`): numbered where an aspect reads several such.
 GOAL_CHECK = "Goal check"
 
 

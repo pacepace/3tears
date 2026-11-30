@@ -22,7 +22,9 @@ into a JSONL file once and replays them exactly with no network, refusing by nam
 (:mod:`threetears.evals.testing.recorded_completions`). Beside it, the recorded tool turns,
 :class:`RecordedTurns`, which keep a tool-calling loop's replies alone, per named session and in order, with the
 snapshot id a placeholder, and replay them while the tools run live, a session asked one turn more than it holds
-refused naming the turn (:mod:`threetears.evals.testing.recorded_turns`). And the recorded web search,
+refused naming the turn (:mod:`threetears.evals.testing.recorded_turns`). The recording launcher,
+:class:`RecordingLauncher`, which a host's test builds a schedule ticker with: it records each launch a tick asks for as a
+:class:`RecordedLaunch` and starts nothing (:mod:`threetears.evals.testing.recorded_launches`). And the recorded web search,
 :class:`RecordedWebSearch`, which records a host's web search port once and replays it by port and query, refusing a
 query it does not hold (:mod:`threetears.evals.testing.recorded_web_search`). The negotiation check:
 :func:`check_refusal_negotiation` scripts
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
         RecordingRefused,
         ReplayedCompletion,
     )
+    from threetears.evals.testing.recorded_launches import RecordedLaunch, RecordingLauncher
     from threetears.evals.testing.recorded_turns import RecordedTurns
     from threetears.evals.testing.recorded_web_search import RecordedWebSearch
     from threetears.evals.testing.store_conformance import (
@@ -111,9 +114,11 @@ __all__ = [
     "ReaderSample",
     "ResultReadingsConformanceCase",
     "RecordedCompletions",
+    "RecordedLaunch",
     "RecordedPrompt",
     "RecordedTurns",
     "RecordedWebSearch",
+    "RecordingLauncher",
     "RecordingRefused",
     "ReplayedCompletion",
     "StoreConformanceCase",
@@ -146,8 +151,10 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "ResultReadingsConformanceCase": "threetears.evals.testing.readings_conformance",
         "RecordedCompletions": "threetears.evals.testing.recorded_completions",
         "RecordedPrompt": "threetears.evals.testing.recorded_completions",
+        "RecordedLaunch": "threetears.evals.testing.recorded_launches",
         "RecordedTurns": "threetears.evals.testing.recorded_turns",
         "RecordedWebSearch": "threetears.evals.testing.recorded_web_search",
+        "RecordingLauncher": "threetears.evals.testing.recorded_launches",
         "RecordingRefused": "threetears.evals.testing.recorded_completions",
         "ReplayedCompletion": "threetears.evals.testing.recorded_completions",
         "StoreConformanceCase": "threetears.evals.testing.store_conformance",

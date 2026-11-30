@@ -27,9 +27,13 @@ regression on the step into it to the host's :class:`RegressionSink` (a :class:`
 A schedule (:func:`schedule_create`) is one launch a host's trigger re-runs unattended: the trigger calls
 :meth:`ScheduleTicker.tick`, which decides and launches whatever is due, holds the day's cap, suspends a stuck schedule,
 and hands every outcome other than completed to the host's :class:`ScheduleSink` (a :class:`ScheduleOutcome` each).
+It launches through :func:`run_launch` unless it is built with another :class:`RunLauncher`.
 :func:`spend_by_mode` totals a scope's recorded spend by the mode each launch stated.
 :func:`scope_out_of_run_spend` reads the out-of-run ledger — the spend no run's results carry — into an
 :class:`OutOfRunSpendReport` of its own, with :func:`out_of_run_spend_text` beside it.
+
+The label queue is read by :func:`label_queue_list` (a :class:`LabelQueue` of :class:`LabelItem` each) and a person's
+label of one item recorded by :func:`label_queue_rate` (a :class:`LabelRecorded`): what a host's own label routes call.
 
 A stored case is renamed by :func:`case_rename` (a :class:`CaseRenamed`): its name and nothing else, so it keeps
 its id and its history and the report calls it by the new name.
@@ -176,6 +180,7 @@ from threetears.evals.ops.judge_profiles import (
     judge_profiles_list,
     judge_profiles_record,
 )
+from threetears.evals.ops.label_queue import LabelItem, LabelQueue, LabelRecorded, label_queue_list, label_queue_rate
 from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
 from threetears.evals.ops.schedules import (
     ScheduleOutcome,
@@ -213,6 +218,7 @@ from threetears.evals.ops.runs import (
     LaunchArguments,
     ResultRated,
     RunDeleted,
+    RunLauncher,
     RunLine,
     RunListing,
     TemplateLine,
@@ -333,6 +339,9 @@ __all__ = [
     "JudgeConfigLine",
     "JudgeConfigListing",
     "JudgeTemplateCreate",
+    "LabelItem",
+    "LabelQueue",
+    "LabelRecorded",
     "JudgeProfileEntry",
     "JudgeProfileListing",
     "JudgeProfileRecording",
@@ -343,6 +352,7 @@ __all__ = [
     "ResultPart",
     "ResultRated",
     "RunDeleted",
+    "RunLauncher",
     "RunLine",
     "RunListing",
     "UnreadableRunLine",
@@ -387,6 +397,8 @@ __all__ = [
     "judge_template_create",
     "judge_profiles_list",
     "judge_profiles_record",
+    "label_queue_list",
+    "label_queue_rate",
     "job_poll",
     "history_launch_pricer",
     "launch_estimate",

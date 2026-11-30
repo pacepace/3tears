@@ -263,7 +263,7 @@
     },
     "threetears.evals.schema.CalibrationRating": {
       "kind": "model",
-      "signature": "CalibrationRating(schema_minor: DurableSchemaMinor = 12, doc_type: Literal['calibration_rating'] = 'calibration_rating', schema_version: DurableSchemaVersion = 17, scope_id: str, run_id: str, result_id: str, rubric_dim: DimName, rater: str, rater_kind: RaterKind, source: str | None = None, collected_by: str | None = None, id: str = <lambda>(), scale: RubricScale, score: int, reason: str, rated_at: str = utc_now_iso(), output_fingerprint: str | None = None, criterion_fingerprint: str | None = None, rated: RatedOutput | None = None, rated_withheld: str | None = None, confirmed_draft: ConfirmedDraft | None = None)",
+      "signature": "CalibrationRating(schema_minor: DurableSchemaMinor = 13, doc_type: Literal['calibration_rating'] = 'calibration_rating', schema_version: DurableSchemaVersion = 17, scope_id: str, run_id: str, result_id: str, rubric_dim: DimName, rater: str, rater_kind: RaterKind, source: str | None = None, collected_by: str | None = None, id: str = <lambda>(), scale: RubricScale, score: int, reason: str, rated_at: str = utc_now_iso(), output_fingerprint: str | None = None, criterion_fingerprint: str | None = None, rated: RatedOutput | None = None, rated_withheld: str | None = None, confirmed_draft: ConfirmedDraft | None = None)",
       "tier": "stable"
     },
     "threetears.evals.schema.CallLedger": {
@@ -308,7 +308,7 @@
     },
     "threetears.evals.schema.CatalogRubricDim": {
       "kind": "model",
-      "signature": "CatalogRubricDim(schema_minor: DurableSchemaMinor = 12, id: str = <lambda>(), doc_type: Literal['rubric_dim'] = 'rubric_dim', schema_version: DurableSchemaVersion = 17, scope_id: str, key: str, dim: RubricDim, axis: RubricAxis = 'capability', universal: bool = False, seed_digest: str | None = None, archived: bool = False, created_at: str = utc_now_iso(), updated_at: str = utc_now_iso())",
+      "signature": "CatalogRubricDim(schema_minor: DurableSchemaMinor = 13, id: str = <lambda>(), doc_type: Literal['rubric_dim'] = 'rubric_dim', schema_version: DurableSchemaVersion = 17, scope_id: str, key: str, dim: RubricDim, axis: RubricAxis = 'capability', universal: bool = False, seed_digest: str | None = None, archived: bool = False, created_at: str = utc_now_iso(), updated_at: str = utc_now_iso())",
       "tier": "stable"
     },
     "threetears.evals.schema.CaveatReach": {
@@ -778,12 +778,12 @@
     },
     "threetears.evals.schema.EvalTemplate": {
       "kind": "model",
-      "signature": "EvalTemplate(schema_minor: DurableSchemaMinor = 12, id: str = <lambda>(), doc_type: Literal['eval_template'] = 'eval_template', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', intent: str, candidate_kind: str, tools_required: list[str] = list(), universal: bool = False, tools_allowed: list[str] | None = None, variation_axes: list[VariationAxis] = list(), conversation: ConversationSpec | None = None, world_seed: WorldSeed = WorldSeed(), kind_spec: dict[str, Any] = dict(), preconditions: list[Precondition] = list(), goal_state_checks: list[str] = list(), goal_check_controls: GoalCheckControls | None = None, rubric: list[RubricDim] = list(), goal_check_names: dict[str, str] = dict(), claim_criteria: list[ClaimCriterion] = list(), claim_unit_names: dict[str, str] = dict(), stratum_names: dict[str, str] = dict(), revision: int = 1, seed_digest: str | None = None, archived: bool = False, created_at: str = utc_now_iso(), updated_at: str = utc_now_iso())",
+      "signature": "EvalTemplate(schema_minor: DurableSchemaMinor = 13, id: str = <lambda>(), doc_type: Literal['eval_template'] = 'eval_template', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', intent: str, candidate_kind: str, tools_required: list[str] = list(), universal: bool = False, tools_allowed: list[str] | None = None, variation_axes: list[VariationAxis] = list(), conversation: ConversationSpec | None = None, world_seed: WorldSeed = WorldSeed(), kind_spec: dict[str, Any] = dict(), preconditions: list[Precondition] = list(), goal_state_checks: list[str] = list(), goal_check_controls: GoalCheckControls | None = None, rubric: list[RubricDim] = list(), goal_check_names: dict[str, str] = dict(), claim_criteria: list[ClaimCriterion] = list(), claim_unit_names: dict[str, str] = dict(), stratum_names: dict[str, str] = dict(), revision: int = 1, seed_digest: str | None = None, archived: bool = False, created_at: str = utc_now_iso(), updated_at: str = utc_now_iso())",
       "tier": "host-contract"
     },
     "threetears.evals.schema.EvalTestCase": {
       "kind": "model",
-      "signature": "EvalTestCase(schema_minor: DurableSchemaMinor = 12, id: str = <lambda>(), doc_type: Literal['eval_test_case'] = 'eval_test_case', schema_version: DurableSchemaVersion = 17, scope_id: str, template_id: str | None, variation_params: dict[str, str] = dict(), host_payload: VerbatimObject = dict(), reference: ReferenceKey | None = None, stratum: str | None = None, name: str | None = None, content_hash: str | None = None, archived: bool = False, archived_reason: str | None = None, seed_name: str | None = None, seed_digest: str | None = None, carried_from: str | None = None, created_at: str = utc_now_iso())",
+      "signature": "EvalTestCase(schema_minor: DurableSchemaMinor = 13, id: str = <lambda>(), doc_type: Literal['eval_test_case'] = 'eval_test_case', schema_version: DurableSchemaVersion = 17, scope_id: str, template_id: str | None, variation_params: dict[str, str] = dict(), host_payload: VerbatimObject = dict(), reference: ReferenceKey | None = None, stratum: str | None = None, name: str | None = None, content_hash: str | None = None, archived: bool = False, archived_reason: str | None = None, seed_name: str | None = None, seed_digest: str | None = None, carried_from: str | None = None, created_at: str = utc_now_iso())",
       "tier": "host-contract"
     },
     "threetears.evals.schema.EvalTrace": {
@@ -988,7 +988,7 @@
     },
     "threetears.evals.schema.JudgeConfig": {
       "kind": "model",
-      "signature": "JudgeConfig(schema_minor: DurableSchemaMinor = 12, id: str = <lambda>(), doc_type: Literal['judge_config'] = 'judge_config', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', rubric_dim_id: DimName, prompt_template: str, model: str = '', temperature: float = 0.0, seed_digest: str | None = None, archived: bool = False, created_at: str = utc_now_iso())",
+      "signature": "JudgeConfig(schema_minor: DurableSchemaMinor = 13, id: str = <lambda>(), doc_type: Literal['judge_config'] = 'judge_config', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', rubric_dim_id: DimName, prompt_template: str, model: str = '', temperature: float = 0.0, seed_digest: str | None = None, archived: bool = False, created_at: str = utc_now_iso())",
       "tier": "stable"
     },
     "threetears.evals.schema.JudgeConfigTombstone": {
@@ -1130,6 +1130,11 @@
       "kind": "model",
       "signature": "",
       "tier": "provisional"
+    },
+    "threetears.evals.schema.MeasureThreshold": {
+      "kind": "model",
+      "signature": "MeasureThreshold(min_absolute_change: float = 0.0, min_relative_change: float = 0.0)",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.METERED_CALL_ORIGINS": {
       "kind": "constant (tuple)",
@@ -1488,7 +1493,7 @@
     },
     "threetears.evals.schema.ScheduleWatch": {
       "kind": "model",
-      "signature": "ScheduleWatch(measures: list[str] = list(), min_absolute_change: float = 0.0, min_relative_change: float = 0.0)",
+      "signature": "ScheduleWatch(measures: list[str] = list(), min_absolute_change: float = 0.0, min_relative_change: float = 0.0, thresholds: dict[str, MeasureThreshold] = dict())",
       "tier": "host-contract"
     },
     "threetears.evals.schema.SecondJudge": {
@@ -2263,7 +2268,7 @@
     },
     "threetears.evals.kernel.EvalCampaign": {
       "kind": "model",
-      "signature": "EvalCampaign(schema_minor: DurableSchemaMinor = 12, id: str = <lambda>(), doc_type: Literal['eval_campaign'] = 'eval_campaign', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', subject_id: str, subject_kind: str = '', behavior: str, question: str = '', arms: list[CampaignArm] = list(), aspects: list[Aspect], floors: list[Floor] = list(), declared_at: str | None = None, declared_by: str = '', volume_per_month: float | None = None, call: CampaignCall | None = None, archived: bool = False, looks_rule: int | None = None, created_at: str = utc_now_iso(), created_by: str)",
+      "signature": "EvalCampaign(schema_minor: DurableSchemaMinor = 13, id: str = <lambda>(), doc_type: Literal['eval_campaign'] = 'eval_campaign', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', subject_id: str, subject_kind: str = '', behavior: str, question: str = '', arms: list[CampaignArm] = list(), aspects: list[Aspect], floors: list[Floor] = list(), declared_at: str | None = None, declared_by: str = '', volume_per_month: float | None = None, call: CampaignCall | None = None, archived: bool = False, looks_rule: int | None = None, created_at: str = utc_now_iso(), created_by: str)",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.EvalGenerationSlot": {
@@ -4538,7 +4543,7 @@
     },
     "threetears.evals.run.SeedCaseSet": {
       "kind": "model",
-      "signature": "SeedCaseSet(name: str, template: str, judge_cases: tuple[str, ...], tracked: bool = True)",
+      "signature": "SeedCaseSet(name: str, template: str, judge_cases: tuple[str, ...] = (), template_cases: tuple[str, ...] = (), tracked: bool = True)",
       "tier": "host-contract"
     },
     "threetears.evals.run.SeedCorpus": {
@@ -5973,8 +5978,8 @@
     },
     "threetears.evals.analysis.RegressionFlag": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "RegressionFlag(label: ChangeLabel, delta: float | None = None, relative_delta: float | None = None, significant: bool | None = None, exceeds_threshold: bool | None = None, hedges_g: float | None = None, p: float | None = None, equivalence_p: float | None = None, equivalence_margin: float | None = None, equivalence_untested_reason: str | None = None, not_separated_reason: str | None = None, n_pairs: int = 0, crosses_epoch: bool = False, crosses_cassette_mode: bool = False, attribution_withheld: bool = False, test: str, min_absolute_change: float, min_relative_change: float)",
+      "tier": "stable"
     },
     "threetears.evals.analysis.RemainderState": {
       "kind": "literal",
@@ -6566,6 +6571,11 @@
       "signature": "RecordedCompletions(path: Path, *, inner: CompletionClient | None, settings: ClientRequestSettings | None, recorded: Mapping[str, tuple[ClientRequestSettings | None, Sequence[ReplayedCompletion]]], rerecord: str | None = None) -> None",
       "tier": "host-contract"
     },
+    "threetears.evals.testing.RecordedLaunch": {
+      "kind": "dataclass",
+      "signature": "RecordedLaunch(arguments: LaunchArguments, scope_id: str, schedule: ScheduleStamp | None, launch_id: str)",
+      "tier": "host-contract"
+    },
     "threetears.evals.testing.RecordedPrompt": {
       "kind": "class",
       "signature": "RecordedPrompt(system: str, user: str, response_format: dict[str, Any] | None = None)",
@@ -6580,6 +6590,11 @@
       "kind": "class",
       "signature": "",
       "tier": "provisional"
+    },
+    "threetears.evals.testing.RecordingLauncher": {
+      "kind": "dataclass",
+      "signature": "RecordingLauncher(launches: list[RecordedLaunch] = list())",
+      "tier": "host-contract"
     },
     "threetears.evals.testing.RecordingRefused": {
       "kind": "exception",
@@ -7266,6 +7281,31 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.ops.label_queue_list": {
+      "kind": "function",
+      "signature": "label_queue_list(host: EvalHost, scope_id: str, *, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, criteria: Sequence[str] | None = None, limit: int = 20, offset: int = 0) -> LabelQueue",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.label_queue_rate": {
+      "kind": "function",
+      "signature": "label_queue_rate(host: EvalHost, scope_id: str, *, collected_by: str, person: str, handle: str, campaign_id: str | None = None, run_ids: Sequence[str] | None = None, read_id: str | None = None, verdicts: Mapping[str, str] | None = None, prefer: BlindPreferenceAnswer | None = None, skipped: bool = False, reason: str = '', draft_by: str | None = None) -> LabelRecorded",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.LabelItem": {
+      "kind": "model",
+      "signature": "LabelItem(handle: str, kind: Literal['single', 'pair'], case_material: str, outputs: list[SheetOutput], criteria: list[SheetCriterion], ask: SheetAsk)",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.LabelQueue": {
+      "kind": "model",
+      "signature": "LabelQueue(source: Literal['judged', 'blind_read'], order: Literal['judge_disagreement', 'drawn_order'], instructions: str, items: list[LabelItem], total: int, offset: int, next_offset: int | None, measured: int | None, labelled: dict[LabelledBy, int], excluded: dict[str, int])",
+      "tier": "host-contract"
+    },
+    "threetears.evals.ops.LabelRecorded": {
+      "kind": "model",
+      "signature": "LabelRecorded(handle: str, labelled_by: LabelledBy, recorded: Literal['rating', 'blind_read_answer'], replaced: bool | None)",
+      "tier": "host-contract"
+    },
     "threetears.evals.ops.launch_estimate": {
       "kind": "async function",
       "signature": "",
@@ -7328,8 +7368,8 @@
     },
     "threetears.evals.ops.RegressionAlert": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "RegressionAlert(scope_id: str, run_id: str, previous_run_id: str, subject_id: str, subject_label: str, variant_key: str, variant_identity_version: int, model: str, measure: str, regression: RegressionFlag, graded_by: GradedBy, evidence_tier: JudgedEvidenceTier | None, narrowed_read_disclosure: str | None = None)",
+      "tier": "host-contract"
     },
     "threetears.evals.ops.RegressionSink": {
       "kind": "protocol",
@@ -7441,6 +7481,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.ops.RunLauncher": {
+      "kind": "protocol",
+      "signature": "RunLauncher{__call__(self, host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted}",
+      "tier": "stable"
+    },
     "threetears.evals.ops.RunLine": {
       "kind": "model",
       "signature": "RunLine(id: str, status: str, candidate_model: str, template_id: str | None, created_at: str, archived: bool, labels: list[str] = list(), spend_mode: SpendMode | None = None)",
@@ -7528,12 +7573,12 @@
     },
     "threetears.evals.ops.ScheduleTick": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "ScheduleTick(decided: list[EvalScheduleFire] = list(), settled: list[EvalScheduleFire] = list(), suspended: list[str] = list(), unread: list[str] = list())",
+      "tier": "stable"
     },
     "threetears.evals.ops.ScheduleTicker": {
       "kind": "dataclass",
-      "signature": "ScheduleTicker(host: OpsHost, environment: str, scope_ids: Sequence[str], outcomes: ScheduleSink | None = None, regressions: RegressionSink | None = None, claim_timeout_s: float = 600.0, _serial: asyncio.Lock (derived))",
+      "signature": "ScheduleTicker(host: OpsHost, environment: str, scope_ids: Sequence[str], outcomes: ScheduleSink | None = None, regressions: RegressionSink | None = None, claim_timeout_s: float = 600.0, launcher: RunLauncher = …, _serial: asyncio.Lock (derived))",
       "tier": "host-contract"
     },
     "threetears.evals.ops.scope_export": {

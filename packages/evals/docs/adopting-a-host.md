@@ -177,9 +177,12 @@ pass it to every entrypoint. It holds:
   store, and returns the admitted template or raises the refusal;
 - if callers relay people's ratings, blind-read answers or campaign calls (an agent carrying a person's verdicts),
   your word on who may (it is the one check every such action asks; see "Blind reads through your host" below):
-  `attests_person=<check>`, called as `check(scope_id=, caller=, person=)` (`AttestsPerson`, from
+  `attests_person=<check>`, called as `check(scope_id=, caller=, person=, operation=)` (`AttestsPerson`, from
   `threetears.evals.kernel.host`). It returns your own name for that person when that caller relays their ratings,
-  and `None` otherwise. The `result_rate_person` action asks it before it reads anything, and stores the rating under
+  and `None` otherwise. `operation` is the catalogue action asking (`result_rate_person`, `label_queue_rate`,
+  `blind_read_answer`, `claim_read_answer`, `campaign_record`, `judge_case_author`), so you may vouch a person for one
+  and not another ("Labels through your host" below); it is required, so a check written without it raises
+  `TypeError` on the first call, and nothing is written. The `result_rate_person` action asks it before it reads anything, and stores the rating under
   the name you return, so two spellings you know as one person are one rater. On `None`, or with no check (`None`, the
   default), the call is refused (`refused`, 403), a warning names the caller, the person and the scope, and nothing
   is written. A check that raises propagates as your defect, and nothing is written. The `judge_case_author` action
@@ -1752,7 +1755,9 @@ can launch, and call `tick` from your own loop. Call it once with `deploy=` when
 
 ```python
 from threetears.evals.ops import ScheduleOutcome, ScheduleTicker, schedule_create
-from threetears.evals.schema import ScheduleCadence, ScheduleDeclaration, ScheduledLaunch, ScheduleWatch
+from threetears.evals.schema import (
+    ScheduleCadence, ScheduleDeclaration, MeasureThreshold, ScheduledLaunch, ScheduleWatch,
+)
 
 
 async def post_outcome(outcome: ScheduleOutcome) -> None:  # a ScheduleSink: your channel, your pager
@@ -1771,7 +1776,13 @@ await schedule_create(
         cadence=ScheduleCadence(kind="daily", at="06:00", time_zone="Europe/London"),
         environment="prod",
         suspend_after=3,
-        watch=ScheduleWatch(measures=["cost_usd", "composite"], min_absolute_change=0.05),
+        watch=ScheduleWatch(
+            thresholds={
+                "composite": MeasureThreshold(min_absolute_change=0.05),  # a score: an absolute move
+                "cost_usd": MeasureThreshold(min_relative_change=0.25),  # dollars: a relative move
+                "total_ms": MeasureThreshold(min_relative_change=0.25),  # milliseconds: a relative move
+            },
+        ),
     ),
     scope_id,
     created_by=operator,
@@ -1788,6 +1799,36 @@ async def trigger() -> None:  # started once your eval host has booted
         await asyncio.sleep(60)
         await ticker.tick()
 ```
+
+Measures share no unit, so `ScheduleWatch.thresholds` names each measure with its own `min_absolute_change` and
+`min_relative_change` (0.0 unless set). Measures that do share figures go in `measures`, checked at the pair on
+`ScheduleWatch` itself. A measure goes in one of them: `schedule_create` and `schedule_update` refuse a watch that
+names one in both, names one twice in `measures`, states a figure below 0 or watches a measure your host does not
+declare. A stored schedule naming one in both (an older build's edit) still reads, and checks it at the pair. A process running a build from before `thresholds` does not check the measures in it, and a slot
+it settles is not read again, so declare them once every process that ticks runs this build.
+
+**In your tests.** Build the ticker with `launcher=RecordingLauncher()` from `threetears.evals.testing`. A due slot is
+then claimed, recorded `launched` and handed its launch id as in production, but nothing is admitted or run, and no
+model is called. The launcher records each launch a tick asked for, so your test reads what would have launched:
+
+```python
+from threetears.evals.ops import ScheduleTicker
+from threetears.evals.testing import RecordedLaunch, RecordingLauncher
+
+
+async def test_a_due_slot_launches_the_stored_launch(ops_host, scope_id, template_id) -> None:
+    launches = RecordingLauncher()
+    ticker = ScheduleTicker(host=ops_host, environment="test", scope_ids=[scope_id], launcher=launches)
+    tick = await ticker.tick()  # your store's clock past the schedule's due time
+    [launch] = launches.launches
+    assert isinstance(launch, RecordedLaunch)
+    assert launch.arguments.template_id == template_id and launch.arguments.spend_mode == "monitoring"
+    assert [fire.launch_id for fire in tick.decided] == [launch.launch_id]
+```
+
+A recorded launch never starts, and no launch record is written under its id. A later tick over the same store cannot
+settle that slot: it logs the failed read at ERROR and leaves the slot `launched`. Assert on the tick that launched
+it. In production leave `launcher` unset: it is `run_launch`.
 
 A tick raises nothing a store or a schedule does, so the loop needs no `try`. A scope whose schedules cannot be read is
 listed in the tick's `unread` and reaches your sink as `unread`, and the other scopes are still ticked. A schedule
@@ -2048,44 +2089,67 @@ become ratings when it closes, as any blind read's do. The result's `labelled_by
 
 The same page serves a pairwise read: draw a blind read over a campaign's control and a `candidate`
 (`blind_read_create`), and list it by `read_id`. Your route resolves the person from its own session and calls the
-actions as that caller:
+two operations from `threetears.evals.ops`, the ones the actions call. Each reads and writes your store, so run it on
+your blocking executor. A refusal is an `EvalServiceError` carrying its `status_code`: `label_queue_rate` raises one with
+status 403 when your `attests_person` does not vouch, before anything is read.
 
 ```python
-from threetears.evals.actions import Caller, eval_catalogue, standard_tools
+from functools import partial
 
-evals = {tool.name: tool for tool in eval_catalogue().mount_all(standard_tools())}["evals"]
+from threetears.evals.kernel import EvalServiceError
+from threetears.evals.ops import LabelQueue, LabelRecorded, label_queue_list, label_queue_rate
+from threetears.evals.run import run_blocking
 
 
-async def label_page(request):
-    caller = Caller(scope_id=request.scope_id, identity="label-page")
-    source = {"read_id": request.query["read"]} if "read" in request.query else {"campaign_id": request.query["campaign"]}
-    page = await evals.call({"action": "label_queue_list", **source, "limit": 12}, host=ops_host, caller=caller)
-    return render_blind_page(page.structured["items"], instructions=page.structured["instructions"])
+def _source(params) -> dict[str, str]:  # the page's source, which the page hands back with each label
+    return {"read_id": params["read"]} if "read" in params else {"campaign_id": params["campaign"]}
+
+
+async def label_page(request) -> LabelQueue:
+    host = ops_host.eval_host
+    list_page = partial(label_queue_list, limit=12, **_source(request.query))
+    return await run_blocking(host.blocking_executor, list_page, host, request.scope_id)
 
 
 async def label_submit(request):
-    caller = Caller(scope_id=request.scope_id, identity="label-page")
+    host = ops_host.eval_host
     form = await request.json()
-    outcome = await evals.call(
-        {
-            "action": "label_queue_rate",
-            **form["source"],                  # the source the page was listed from
-            "handle": form["handle"],
-            "person": request.user.login,      # your attests_person vouches for label-page relaying this login
-            "verdicts": form.get("verdicts", {}),
-            "prefer": form.get("prefer"),
-            "answer_reason": form.get("note", ""),
-        },
-        host=ops_host,
-        caller=caller,
+    rate = partial(
+        label_queue_rate,
+        collected_by=f"web-session:{request.user.login}",  # the caller relaying the label, as your session resolved it
+        person=request.user.login,                         # the session's own login: attests_person vouches for it alone
+        handle=form["handle"],
+        verdicts=form.get("verdicts", {}),
+        prefer=form.get("prefer"),
+        reason=form.get("note", ""),
+        **form["source"],                                  # the source the page was listed from
     )
-    if outcome.refusal is not None:
-        return json_response({"refused": outcome.text}, status=outcome.refusal.status)
-    return json_response(outcome.structured)
+    try:
+        recorded: LabelRecorded = await run_blocking(host.blocking_executor, rate, host, request.scope_id)
+    except EvalServiceError as refused:
+        return json_response({"refused": str(refused)}, status=refused.status_code)
+    return json_response(recorded.model_dump(mode="json"))
 ```
 
-Vouch for the page's own identity relaying the logins your session authenticates, and for nothing else: a check that
-vouches for every caller makes any caller's opinion a person's label.
+A page renders `page.items` (each a `LabelItem`) under `page.instructions`. An agent reaches the same two operations
+through the catalogue's `label_queue_list` and `label_queue_rate` actions, as the caller your transport resolved.
+
+**Vouch per operation.** Your check is told which action asks (`operation`), so it can hold the queue's labels to
+a stricter word than your other person-tier writes: a label only from an owner's own authenticated web session, while
+an agent you trust still relays a person's rating, blind-read answer or campaign call in good faith. A refusal names
+the operation refused, and nothing is written for it:
+
+```python
+def attests_person(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    if operation == "label_queue_rate":
+        # a label is vouched only for an owner's own authenticated session, never relayed
+        own_session = caller == f"web-session:{person}"
+        return person if own_session and accounts.owns(scope_id, person) else None
+    # every other person-tier write: relayed in good faith by an agent you trust, under your name for the person
+    return accounts.canonical(person) if caller in trusted_relays else None
+```
+
+A check that vouches for every caller makes any caller's opinion a person's label.
 
 
 ## Campaign reports: what your host supplies
@@ -2362,6 +2426,23 @@ another judge template refuses the whole corpus when it is built. Once the cases
 scope holds no version of is minted over their stored ids through `mint_case_set`, the path `case_set_mint` takes,
 and reported under `case_set` as `<name> v1`; a scope holding any version keeps it (the next version is
 `case_set_mint`'s), so a host's own minting script over `case_set_mint` can be dropped.
+
+**A set over a template's own cases seeds the same way.** A standing suite over a template's own cases (a monitoring
+suite a schedule launches by name and version) lists them under `template_cases` instead of `judge_cases`, by the
+template's corpus name and the cases' names (a case file's name without `.json`, or its own `name`):
+
+```json
+{"name": "persona-monitor", "template": "support-persona", "template_cases": ["calm-buyer", "hurried-buyer"]}
+```
+
+The list a set fills names its source, and a file listing only `judge_cases` reads as it always has. A set listing
+both, a name the template's corpus cases do not hold, or a name twice refuses the whole corpus when it is built,
+naming each. The seed resolves each name to the case's stored id on the template's current revision, a case it
+writes in the same pass or one already present, and mints `<name> v1` over them in order under the same slot rule:
+a scope holding any version keeps it, and a set listing a case the seed withholds under `needs_reset` is withheld
+with it. `definitions_drift` reads it as `case_set/<name>`, as it reads a set over judge cases, so an edited list
+reads stale, and a definitions reset mints its next version: alone when its cases are current, or over the
+template's new revision when the template resets.
 
 **The seed, and a reset, give a stored template the corpus's presentation names it lacks.** The template digest a
 reset reads leaves `goal_check_names` and `stratum_names` out, so a name your corpus later declares for a template the

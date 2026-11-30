@@ -18,7 +18,13 @@ from threetears.evals.actions.catalogue import Action, Caller
 from threetears.evals.actions.params import CampaignId, Limit, Offset
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.host import OpsHost
-from threetears.evals.ops.label_queue import LabelQueue, LabelRecorded, label_queue_list, label_queue_rate
+from threetears.evals.ops.label_queue import (
+    LABEL_QUEUE_RATE_ACTION,
+    LabelQueue,
+    LabelRecorded,
+    label_queue_list,
+    label_queue_rate,
+)
 from threetears.evals.ops.runs import PERSON_DESCRIPTION
 from threetears.evals.schema.base import EvalBaseModel
 
@@ -153,7 +159,7 @@ def label_queue_actions(workflow: str) -> tuple[Action, ...]:
             ),
         ),
         Action(
-            name="label_queue_rate",
+            name=LABEL_QUEUE_RATE_ACTION,
             summary="Record a person's label of one queue item, relayed by a caller the host attests for them.",
             workflow=workflow,
             permission="write",

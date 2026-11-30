@@ -72,8 +72,8 @@ class _Attests:
     names: dict[str, str]
     asked: list[dict[str, str]] = field(default_factory=list)
 
-    def __call__(self, *, scope_id: str, caller: str, person: str) -> str | None:
-        self.asked.append({"scope_id": scope_id, "caller": caller, "person": person})
+    def __call__(self, *, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+        self.asked.append({"scope_id": scope_id, "caller": caller, "person": person, "operation": operation})
         return self.names.get(person) if caller == self.caller else None
 
 
@@ -188,7 +188,7 @@ def test_a_host_check_that_answers_other_than_a_name_is_a_defect_and_nothing_is_
     """A bare yes, or a blank name, is the host's defect, raised before a template is read, never the caller's."""
     fixture = _fixture()
 
-    def answers(*, scope_id: str, caller: str, person: str) -> Any:
+    def answers(*, scope_id: str, caller: str, person: str, operation: str) -> Any:
         return answer
 
     with pytest.raises(TypeError, match=f"attests_person returned {answer!r}"):
@@ -204,7 +204,7 @@ def test_a_host_check_that_answers_other_than_a_name_is_a_defect_and_nothing_is_
 async def test_a_host_check_that_raises_propagates_and_nothing_is_written() -> None:
     fixture = _fixture()
 
-    def broken(*, scope_id: str, caller: str, person: str) -> str | None:
+    def broken(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
         raise RuntimeError("the host's account directory is down")
 
     with pytest.raises(RuntimeError, match="account directory is down"):
@@ -227,7 +227,14 @@ def test_an_attested_case_is_the_persons_under_the_hosts_name_and_records_its_re
         collected_by=CALLER.identity,
     )
 
-    assert attests.asked == [{"scope_id": TOYHOST_SCOPE, "caller": CALLER.identity, "person": "Ana@Example.com"}]
+    assert attests.asked == [
+        {
+            "scope_id": TOYHOST_SCOPE,
+            "caller": CALLER.identity,
+            "person": "Ana@Example.com",
+            "operation": "judge_case_author",
+        }
+    ]
     (frozen,) = report.cases
     assert frozen.created and (frozen.authored_by, frozen.collected_by) == (PERSON, CALLER.identity)
     (stored,) = _stored_cases(fixture)
@@ -247,7 +254,9 @@ def test_omitting_the_person_asks_whether_the_caller_authors_as_itself() -> None
         _host(fixture, attests).eval_host, JudgeCaseAuthor.model_validate(_case()), TOYHOST_SCOPE, collected_by=PERSON
     )
 
-    assert attests.asked == [{"scope_id": TOYHOST_SCOPE, "caller": PERSON, "person": PERSON}]
+    assert attests.asked == [
+        {"scope_id": TOYHOST_SCOPE, "caller": PERSON, "person": PERSON, "operation": "judge_case_author"}
+    ]
     (frozen,) = report.cases
     assert (frozen.authored_by, frozen.collected_by) == (PERSON, PERSON)
 
@@ -288,7 +297,9 @@ async def test_the_action_records_the_host_resolved_caller_as_the_relay() -> Non
     )
 
     assert not outcome.is_error, outcome.text
-    assert attests.asked == [{"scope_id": TOYHOST_SCOPE, "caller": other.identity, "person": PERSON}]
+    assert attests.asked == [
+        {"scope_id": TOYHOST_SCOPE, "caller": other.identity, "person": PERSON, "operation": "judge_case_author"}
+    ]
     (line,) = [line for line in outcome.text.splitlines() if line.startswith("- test_case_id=")]
     assert f"authored_by={PERSON}" in line and f"collected_by={other.identity}" in line, "the receipt names the relay"
     (stored,) = _stored_cases(fixture)

@@ -520,6 +520,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "testing/reader_conformance.py": {},
     "testing/readings_conformance.py": {},
     "testing/recorded_completions.py": {},
+    "testing/recorded_launches.py": {},
     "testing/recorded_turns.py": {},
     "testing/recorded_web_search.py": {},
     "testing/store_conformance.py": {},
