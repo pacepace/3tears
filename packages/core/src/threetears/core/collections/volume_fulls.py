@@ -55,7 +55,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final
@@ -968,7 +968,8 @@ class StagedFull:
     :ivar marks: each table's oldest version, of the table and its parts: where the copy catches up from (staged by
         state, the oldest of the states asked for)
     :ivar changes: each table's stage, to apply in one transaction: whole, or staged by state the states' keys the copy
-        held (``keys``, which leave) and their parts' rows
+        held (``keys``, which leave) and their parts' rows. Empty when each table's was applied as it was staged
+        (:meth:`VolumeFulls.stage`'s ``apply_each``)
     :ivar rows: the rows staged
     """
 
@@ -1008,6 +1009,7 @@ class VolumeFulls:
         states: Collection[str] | None = None,
         reads: CopyReads | None = None,
         whole_kind: WholeKind = "cold_start",
+        apply_each: Callable[[StagedChange], Awaitable[Any]] | None = None,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -1034,6 +1036,13 @@ class VolumeFulls:
             under the same declaration: ``cold_start`` for a start from the full, ``recovery`` for a running copy's
             reload of a table waiting for it (``CopyFollower._reload_from_volume``)
         :ptype whole_kind: WholeKind
+        :param apply_each: staged whole, each table's change is handed to it (the copy applies it) as soon as the table
+            is staged, before the next table is read, and is not returned. Why (0.96.1, cobalt prod 2026-12-01): staged
+            all at once, a reports pod's start held the whole full beside the copy (19 tables, 11,212,963 rows,
+            lsf_projections 6,829,491) and applied it as one change, and was OOMKilled at 16 GiB about 40 s after the
+            full was staged; a table at a time, its peak is the copy so far plus one table. None returns every change,
+            to apply in one transaction
+        :ptype apply_each: Callable[[StagedChange], Awaitable[Any]] | None
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
@@ -1087,10 +1096,27 @@ class VolumeFulls:
                 raise
             # a start from the full fills an empty copy: its apply empties the table as a cold start, as a checkpoint's;
             # a running copy's reload of a waiting table replaces it as the recovery it is
-            changes.append(StagedChange(table=name, key=table.key, rows=stage, whole=True, whole_kind=whole_kind))
+            change = StagedChange(table=name, key=table.key, rows=stage, whole=True, whole_kind=whole_kind)
+            if apply_each is None:
+                changes.append(change)
+                continue
+            try:
+                # applied before the next table is read: its stage is let go, so the next one is staged beside the
+                # copy alone (a failed apply leaves nothing staged: the next look stages it again)
+                await apply_each(change)
+            except BaseException:
+                await asyncio.to_thread(backend.drop_stage, stage)
+                raise
         log.info(
             "full staged from the volume",
-            extra={"extra_data": {"manifest": manifest.name, "tables": len(changes), "rows": rows}},
+            extra={
+                "extra_data": {
+                    "manifest": manifest.name,
+                    "tables": len(self.tables),
+                    "rows": rows,
+                    "applied_each": apply_each is not None,
+                }
+            },
         )
         return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
 
