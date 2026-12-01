@@ -35,17 +35,26 @@ MARKER="# installed by scripts/install-hooks.sh"
 HOOKS_DIR="$(git rev-parse --path-format=absolute --git-path hooks)"
 mkdir -p "$HOOKS_DIR"
 
+# is_foreign <hook>: a hook is there that this script did not write
+is_foreign() {
+    [ -e "$HOOKS_DIR/$1" ] && ! grep -qF "$MARKER" "$HOOKS_DIR/$1"
+}
+
+# refuse_conflict <hook>: a foreign hook whose place aside is taken by a different one stops the install
+refuse_conflict() {
+    local hook="$HOOKS_DIR/$1" chained="$HOOKS_DIR/$1.chained"
+    if is_foreign "$1" && [ -e "$chained" ] && ! cmp -s "$hook" "$chained"; then
+        echo "error: $hook was not installed by this script, and $chained already holds a different hook;" >&2
+        echo "       refusing to move either. merge them by hand, then run this again." >&2
+        exit 1
+    fi
+}
+
 # keep_foreign <hook>: move a hook this script did not write aside, to <hook>.chained
 keep_foreign() {
-    local hook="$HOOKS_DIR/$1" chained="$HOOKS_DIR/$1.chained"
-    if [ -e "$hook" ] && ! grep -qF "$MARKER" "$hook"; then
-        if [ -e "$chained" ] && ! cmp -s "$hook" "$chained"; then
-            echo "error: $hook was not installed by this script, and $chained already holds a different hook;" >&2
-            echo "       refusing to move either. merge them by hand, then run this again." >&2
-            exit 1
-        fi
-        mv -f "$hook" "$chained"
-        echo "==> kept the existing $1 hook; it now runs first, as $chained"
+    if is_foreign "$1"; then
+        mv -f "$HOOKS_DIR/$1" "$HOOKS_DIR/$1.chained"
+        echo "==> kept the existing $1 hook; it now runs first, as $HOOKS_DIR/$1.chained"
     fi
 }
 
@@ -59,7 +68,9 @@ install() {
     echo "==> $1 hook installed: $HOOKS_DIR/$1"
 }
 
-# both foreign hooks are settled before either of this script's is written, so a refusal installs nothing
+# both hooks are checked before either is moved, so a refusal leaves every hook where it was
+refuse_conflict commit-msg
+refuse_conflict pre-push
 keep_foreign commit-msg
 keep_foreign pre-push
 
@@ -102,13 +113,17 @@ while read -r _local_ref local_sha remote_ref _remote_sha; do
     esac
     # a deleted tag has no commit: its hash is all zeros
     case "\$local_sha" in *[!0]*) ;; *) continue ;; esac
-    commit="\$(git rev-parse --verify --quiet "\$local_sha^{commit}")" || continue
+    commit="\$(git rev-parse --verify --quiet "\$local_sha^{commit}")" || {
+        echo "pre-push: \$remote_ref names no commit; its statistics certificate is not checked" >&2
+        continue
+    }
     if ! git cat-file -e "\$commit:\$check" 2>/dev/null; then
         echo "pre-push: \$remote_ref's commit has no \$check; its statistics certificate is not checked" >&2
         continue
     fi
     # the tagged commit's own script, whichever branch this worktree has checked out
-    git show "\$commit:\$check" | python3 - "\$commit" >&2 || refused=1
+    script="\$(git show "\$commit:\$check")" && [ -n "\$script" ] &&
+        printf '%s\n' "\$script" | python3 - "\$commit" >&2 || refused=1
 done <<PUSHED
 \$pushed
 PUSHED

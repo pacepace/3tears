@@ -117,6 +117,12 @@ class TestTheCheck:
         _commit(repo)
         assert _check(repo).returncode == 2
 
+    def test_it_checks_the_whole_commit_from_any_directory(self, repo: Path) -> None:
+        (repo / "a.py").write_text("other\n")
+        _commit(repo)
+        done = _run("python3", f"../{_SCRIPT}", "HEAD", cwd=repo / "deep")
+        assert done.returncode == 1 and "a.py" in done.stderr
+
     def test_a_commit_that_does_not_exist_is_never_a_pass(self, repo: Path) -> None:
         assert _check(repo, "nowhere").returncode == 2
 
@@ -126,7 +132,7 @@ class TestTheHook:
     def pushed(self, repo: Path, tmp_path: Path) -> Path:
         _git(tmp_path, "init", "-q", "--bare", "remote.git")
         _git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
-        assert _run("bash", "scripts/install-hooks.sh", cwd=repo).returncode == 0
+        assert _run("./scripts/install-hooks.sh", cwd=repo).returncode == 0
         return repo
 
     def _push(self, repo: Path, *refs: str) -> subprocess.CompletedProcess[str]:
@@ -185,6 +191,32 @@ class TestTheHook:
         done = self._push(pushed, "old")
         assert done.returncode == 0 and "not checked" in done.stderr
 
+    def test_a_tag_that_names_no_commit_is_said_to_be_unchecked(self, pushed: Path) -> None:
+        _git(pushed, "tag", "blob", _git(pushed, "rev-parse", "HEAD:a.py"))
+        done = self._push(pushed, "blob")
+        assert done.returncode == 0 and "names no commit" in done.stderr
+
+    def test_a_check_script_that_is_empty_refuses_the_push(self, pushed: Path) -> None:
+        (pushed / _SCRIPT).write_text("")
+        _commit(pushed)
+        _git(pushed, "tag", "bad")
+        assert self._push(pushed, "bad").returncode != 0
+
+    def test_a_refused_install_moves_no_hook(self, repo: Path) -> None:
+        """a foreign pre-push whose place aside is taken stops the install before the commit-msg hook is moved."""
+        hooks = repo / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        for name in ("commit-msg.chained", "pre-push.chained"):
+            (hooks / name).unlink(missing_ok=True)
+        before = {"commit-msg": "#!/bin/sh\nexit 0\n", "pre-push": "#!/bin/sh\n:\n", "pre-push.chained": "#!/bin/sh\n"}
+        for name, text in before.items():
+            (hooks / name).write_text(text)
+            (hooks / name).chmod(0o755)
+        done = _run("./scripts/install-hooks.sh", cwd=repo)
+        assert done.returncode != 0 and "pre-push" in done.stderr
+        assert {name: (hooks / name).read_text() for name in before} == before
+        assert not (hooks / "commit-msg.chained").exists()
+
     def test_a_pre_push_hook_it_did_not_write_still_runs_with_its_input(self, repo: Path, tmp_path: Path) -> None:
         hook = repo / ".git" / "hooks" / "pre-push"
         hook.parent.mkdir(exist_ok=True)
@@ -194,7 +226,7 @@ class TestTheHook:
         _git(tmp_path, "init", "-q", "--bare", "remote.git")
         _git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
         for _ in range(2):
-            assert _run("bash", "scripts/install-hooks.sh", cwd=repo).returncode == 0
+            assert _run("./scripts/install-hooks.sh", cwd=repo).returncode == 0
         self._move(repo)
         _git(repo, "tag", "bad")
         assert self._push(repo, "bad").returncode != 0

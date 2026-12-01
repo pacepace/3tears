@@ -146,7 +146,7 @@ The engine builds the analyst and editor loop and records the gaps it hits as is
 ```bash
 git clone https://github.com/pacepace/3tears.git && cd 3tears
 uv sync
-./scripts/install-hooks.sh    # once per clone: a commit-msg hook that refuses agent attribution
+./scripts/install-hooks.sh    # once per clone: this repository's git hooks
 ```
 
 Use the scripts; never run `pytest`, `ruff` or `mypy` directly. Extra arguments pass through to the tool.

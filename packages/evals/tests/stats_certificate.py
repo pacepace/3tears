@@ -15,8 +15,8 @@ newcomers to bound. Running them through ``Eval.run`` on every build took hours,
   its whole committed path does (``null_newcomers.drained_held``), whose rate the ``horizon`` claims bound.
 
 Running the certification (:data:`COMMAND`, ``packages/evals/scripts/certify_stats.py``) writes
-:data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files that
-decide it (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
+:data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files it
+was certified on (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
 those that compute a reading or state a claim (:data:`DECIDES`) has changed since; and fails on any claim whose count
 does not clear its target. The rest of the closure (the runner, the engine, what they import) is held at a tag, all of
 it, by ``scripts/check-stats-certificate.py``.
@@ -79,21 +79,28 @@ _EVALS = "packages/evals/src/threetears/evals/"
 
 #: What makes the certificate stale between tags: the modules that compute a reading, and those that state the claims and
 #: draw what they are counted on. Every other file of the closure is held at a tag, so a change that could move a count
-#: only through one of those (a runner that drops a cell, say) is found there.
+#: only through one of those (a runner that drops a cell, say) is found there. Every package module one of these imports is
+#: listed here or given its reason to be held at a tag (``test_stats_certificate.py``), so a new one has to be placed.
 DECIDES = (
     # every reading's arithmetic, the bets and the intervals
     _EVALS + "analysis/stats.py",
     _EVALS + "analysis/significance.py",
+    _EVALS + "analysis/permutation.py",
     # which readings a family is made of, over which cells and trials, in which committed order
     _EVALS + "analysis/bundle/comparisons.py",
     _EVALS + "analysis/bundle/measures.py",
     _EVALS + "analysis/bundle/design.py",
     _EVALS + "analysis/bundle/cell_reads.py",
     _EVALS + "analysis/bundle/trials.py",
+    _EVALS + "analysis/cells.py",
     _EVALS + "schema/hashing.py",
-    # what a cell's figure is
+    # which results count, and what a cell's figure is
+    _EVALS + "kernel/result_condition.py",
+    _EVALS + "kernel/metrics.py",
     _EVALS + "kernel/scoring.py",
+    _EVALS + "kernel/claims/readings.py",
     _EVALS + "analysis/reporting.py",
+    _EVALS + "analysis/confusion.py",
     # a claim read's draw, interval and lean test
     _EVALS + "analysis/claim_read.py",
     # the claims, and what they are counted on
@@ -182,37 +189,51 @@ def _imported(path: Path, name: str) -> set[str]:
     return with_parents
 
 
-def closure() -> list[str]:
-    """Every repository file the certification imports, from :data:`ENTRY_POINTS`, as paths from the repository's
-    root, in path order: what decides every claim. Computed from the code as it stands, at certify time and at check
-    time, so a module the reading comes to import joins the digest without anyone listing it."""
-    roots = _source_roots()
-    # Every module of the workspace's ``src`` trees, indexed once by name; ``packages.*`` is looked for under the root.
+def _module_index() -> dict[str, Path]:
+    """Every module of the workspace's ``src`` trees, by name; ``packages.*`` is looked for under the root instead."""
     indexed: dict[str, Path] = {}
-    for root in roots[:-1]:
+    for root in _source_roots()[:-1]:
         for found in root.rglob("*.py"):
             indexed.setdefault(_module_name(found, [root]), found)
+    return indexed
+
+
+def imported_files(paths: Sequence[str], *, deep: bool = False) -> list[str]:
+    """The repository files that ``paths`` import, as paths from the root in path order: those each imports itself, or,
+    ``deep``, at any depth and ``paths`` among them."""
+    roots = _source_roots()
+    index = _module_index()
+    resolved: dict[str, Path | None] = {}
 
     def module_file(module: str) -> Path | None:
-        if module.startswith("packages."):
-            return _module_file(module, [ROOT])
-        return indexed.get(module)
+        if module not in resolved:
+            resolved[module] = _module_file(module, [ROOT]) if module.startswith("packages.") else index.get(module)
+        return resolved[module]
 
-    resolved: dict[str, Path | None] = {}
-    seen: set[Path] = set()
-    pending = [(ROOT / entry, _module_name(ROOT / entry, roots)) for entry in ENTRY_POINTS]
+    read: set[Path] = set()
+    reached: set[Path] = set()
+    pending = [(ROOT / path, _module_name(ROOT / path, roots)) for path in paths]
+    if deep:
+        reached.update(path for path, _ in pending)
     while pending:
         path, name = pending.pop()
-        if path in seen:
+        if path in read:
             continue
-        seen.add(path)
+        read.add(path)
         for module in _imported(path, name):
-            if module not in resolved:
-                resolved[module] = module_file(module)
-            found = resolved[module]
-            if found is not None and found not in seen:
-                pending.append((found, module))
-    return sorted(str(path.relative_to(ROOT)) for path in seen)
+            found = module_file(module)
+            if found is not None:
+                reached.add(found)
+                if deep:
+                    pending.append((found, module))
+    return sorted(str(path.relative_to(ROOT)) for path in reached)
+
+
+def closure() -> list[str]:
+    """Every repository file the certification imports, from :data:`ENTRY_POINTS`, as paths from the repository's
+    root, in path order: what decides every claim. Computed from the code as it stands, so a module the reading comes
+    to import joins the digest without anyone listing it."""
+    return imported_files(ENTRY_POINTS, deep=True)
 
 
 def file_digest(path: str) -> str:

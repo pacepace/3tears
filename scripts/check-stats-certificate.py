@@ -9,8 +9,9 @@ must be, in the commit, byte for byte the one it counted, and every claim must h
 the commit it publishes, and the pre-push hook (scripts/install-hooks.sh) on every commit a tag is pushed for.
 
 It reads the commit through git, so it needs no checkout of it and nothing but the standard library. A file that came to
-be imported since is caught by the file that imports it, which the certificate names. A commit from before the
-certificate existed has nothing to check.
+be imported since is caught by the file that imports it, which the certificate names, unless the import was already
+there and only now resolves to a file of this repository. A commit from before the certificate existed has nothing to
+check.
 
 Exit 0: current, or nothing to check. Exit 1: refused, saying what moved. Exit 2: the commit or certificate is unreadable.
 """
@@ -39,7 +40,7 @@ def main(argv: "list[str]") -> int:
         print(f"error: {argv[1]!r} names no commit", file=sys.stderr)
         return 2
     commit = resolved.stdout.decode().strip()
-    listed = git("ls-tree", "-r", "-z", commit)
+    listed = git("ls-tree", "-r", "-z", "--full-tree", commit)
     if listed.returncode != 0:
         print(f"error: cannot list {commit}: {listed.stderr.decode(errors='replace')}", file=sys.stderr)
         return 2

@@ -364,6 +364,24 @@ def test_a_run_the_pool_keeps_moving_never_stalls(command: ModuleType, tmp_path:
     assert code in (0, 1)
 
 
+def test_a_read_back_that_keeps_answering_never_stalls(command: ModuleType, tmp_path: Path) -> None:
+    """Each metric read back is progress: calls that take longer together than three times the stall limit, each well
+    inside it, never trip it."""
+    testament, key_file = _stub(tmp_path, metrics=_every_metric(command), metrics_sleep=1.0)
+    started = time.monotonic()
+    code, log, stops = _run(
+        command,
+        tmp_path,
+        ["--stall-minutes", str(2 / 60)],
+        testament=testament,
+        worker=_NEVER_HERE,
+        key_file=key_file,
+    )
+    assert time.monotonic() - started > 6, "the read-back was not three times the limit long"
+    assert not stops and "stalled" not in log, log
+    assert code in (0, 1)
+
+
 def test_a_request_queued_behind_others_never_stalls(command: ModuleType, tmp_path: Path) -> None:
     """The pool busy with others' work: the request is listed, nothing of it runs or finishes, for three times the
     stall limit and past the stuck limit; it is waiting, not stalled."""

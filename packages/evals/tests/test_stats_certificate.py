@@ -27,6 +27,7 @@ from packages.evals.tests.stats_certificate import (
     ROOT,
     closure,
     file_digest,
+    imported_files,
     judge,
     moved_statistics,
     read,
@@ -117,7 +118,7 @@ def test_the_certificate_is_current() -> None:
         + "\n  ".join(moved_statistics(document))
         + "\nstale claims:\n  "
         + "\n  ".join(out_of_date)
-        + f"\nRe-certify from the repository's root (at most 15 minutes; docs/testing.md): {COMMAND}"
+        + f"\nRe-certify from the repository's root (docs/testing.md): {COMMAND}"
     )
 
 
@@ -156,6 +157,97 @@ def test_every_simulation_module_is_one_that_decides() -> None:
         if path.startswith("packages/evals/tests/") and "/fixtures/" not in path and path not in held_at_a_tag
     }
     assert sorted(support - set(DECIDES)) == []
+
+
+_SRC = "packages/evals/src/threetears/evals/"
+
+#: The package modules a deciding file imports that are held at a tag rather than making the certificate stale, under why.
+#: A module that computes or selects a figure a claim counts belongs in ``DECIDES`` instead.
+HELD_AT_A_TAG = {
+    "a package's front door: names re-exported, no figure computed": (
+        "__init__.py",
+        "actions/__init__.py",
+        "analysis/__init__.py",
+        "analysis/bundle/__init__.py",
+        "kernel/__init__.py",
+        "kernel/claims/__init__.py",
+        "kernel/host/__init__.py",
+        "ops/__init__.py",
+        "quick/__init__.py",
+        "run/__init__.py",
+        "schema/__init__.py",
+        "storage/__init__.py",
+    ),
+    "what the product claims run through: the catalogue, the operations, the quick path, the stores": (
+        "actions/catalogue.py",
+        "analysis/campaigns.py",
+        "ops/jobs.py",
+        "quick/one_call.py",
+    ),
+    "a stored or reported shape, its validation and its values": (
+        "analysis/bundle/schema.py",
+        "kernel/campaign.py",
+        "kernel/declaration.py",
+        "kernel/result_reading.py",
+        "kernel/surface.py",
+        "schema/base.py",
+        "schema/campaign_upgrade.py",
+        "schema/claim_read.py",
+        "schema/models.py",
+        "schema/reading_states.py",
+        "schema/values.py",
+    ),
+    "what a host declares, and how it is resolved": (
+        "kernel/analysis_measures.py",
+        "kernel/host/measures.py",
+        "kernel/host/profile.py",
+        "kernel/host/sweepables.py",
+    ),
+    "what identifies a cell, a judge or an arm: a name or digest, no figure": (
+        "analysis/agreement.py",
+        "analysis/arms.py",
+        "analysis/bundle/config.py",
+        "analysis/bundle/observations.py",
+        "kernel/candidate_kind.py",
+        "kernel/claims/grading.py",
+        "kernel/claims/repeat.py",
+        "kernel/identity.py",
+    ),
+    "a disclosure, a limit on what is shown, or a wording beside a figure": (
+        "analysis/aspects.py",
+        "analysis/bundle/caps.py",
+        "analysis/bundle/mechanisms.py",
+        "analysis/checks.py",
+        "analysis/completeness.py",
+        "analysis/depth.py",
+        "analysis/style.py",
+        "kernel/claims/derived.py",
+        "kernel/covariates.py",
+        "kernel/errors.py",
+        "kernel/evidence_tiers.py",
+        "kernel/numbers.py",
+        "kernel/run_pages.py",
+        "schema/logs.py",
+    ),
+    "a time, a token or a price, which no certified claim counts": (
+        "analysis/contention.py",
+        "analysis/latency_partition.py",
+        "kernel/provider.py",
+        "kernel/usage_capture.py",
+    ),
+}
+
+
+def test_every_package_module_a_deciding_file_imports_is_placed() -> None:
+    """Each decides, or is held at a tag for a stated reason; a module newly imported, or no longer, fails here."""
+    imported = imported_files(DECIDES)
+    package = {path for path in imported if path.startswith(_SRC)}
+    held = [_SRC + path for paths in HELD_AT_A_TAG.values() for path in paths]
+    assert len(held) == len(set(held)), "a module is held for two reasons"
+    unplaced = sorted(package - set(DECIDES) - set(held))
+    assert unplaced == [], f"imported by a file that decides, neither in DECIDES nor held at a tag: {unplaced}"
+    no_longer = sorted(set(held) - package)
+    assert no_longer == [], f"held at a tag but imported by no file that decides: {no_longer}"
 
 
 @pytest.mark.parametrize("path", DECIDES)

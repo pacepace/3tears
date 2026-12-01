@@ -331,7 +331,7 @@ are not run on every build. Instead:
   its seeds, and the digest of every file that decides them. That digest is no list anyone keeps: it is the import
   closure of the certification's entry points (`stats_certificate.closure()`), every repository file they import, at
   module level, inside a function, under `TYPE_CHECKING` or by name for a lazy export, computed from the code at
-  certify time and at check time; `test_stats_certificate.py` also runs a few simulations in a fresh interpreter and
+  certify time; `test_stats_certificate.py` also runs a few simulations in a fresh interpreter and
   checks every repository file they load is in it. Most claims are counted on the reading restated over the bet alone
   (`null_newcomers.py`: the package's own statistics functions over the same seeded answers, no `Eval.run`), which
   the `restated-as-product` claims hold read for read to several hundred newcomers through `Eval.run`. The claims
@@ -348,7 +348,9 @@ are not run on every build. Instead:
 - **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
   (`stats_certificate.DECIDES`: the statistics, what a family is made of, and the simulations themselves) has changed
   since the certificate was written, naming the files, each stale claim and the command; and fails on any claim whose
-  count does not clear its target. A change anywhere else in the closure needs no certification of its own.
+  count does not clear its target. A change anywhere else in the closure needs no certification of its own. Every
+  package module a deciding file imports is in `DECIDES` or has its reason to be held at a tag in that test, so a
+  module split out of one, or newly imported by one, has to be placed.
 - **A tag is held to the whole closure.** `scripts/check-stats-certificate.py <commit>` refuses a commit where any file
   the certification imported is not the one it counted, or a claim does not hold. The release workflow runs it on the
   commit it publishes, and the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is
