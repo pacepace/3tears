@@ -19,15 +19,15 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from threetears.observe import get_logger
 
-__all__ = ["STOPPED_TEXT", "close_unanswered", "unanswered_calls"]
+__all__ = ["close_unanswered"]
 
 log = get_logger(__name__)
 
 #: what a stopped tool call is answered with, unless the caller says otherwise
-STOPPED_TEXT: Final = "Not run: the turn was stopped before this tool call finished."
+_STOPPED_TEXT: Final = "Not run: the turn was stopped before this tool call finished."
 
 
-def unanswered_calls(messages: list[BaseMessage]) -> list[dict[str, Any]]:
+def _unanswered_calls(messages: list[BaseMessage]) -> list[dict[str, Any]]:
     """
     the tool calls of the last ``AIMessage`` that no later ``ToolMessage`` answers, in the order asked.
 
@@ -45,7 +45,7 @@ def unanswered_calls(messages: list[BaseMessage]) -> list[dict[str, Any]]:
     return [dict(call) for call in ai.tool_calls or [] if call.get("id") and call["id"] not in answered]
 
 
-async def close_unanswered(graph: Any, config: dict[str, Any], *, text: str = STOPPED_TEXT) -> int:
+async def close_unanswered(graph: Any, config: dict[str, Any], *, text: str = _STOPPED_TEXT) -> int:
     """
     answer every tool call the thread's last model message left unanswered, with ``text`` as an error.
 
@@ -66,7 +66,7 @@ async def close_unanswered(graph: Any, config: dict[str, Any], *, text: str = ST
     if getattr(state, "interrupts", None):
         return 0
     values = getattr(state, "values", None) or {}
-    calls = unanswered_calls(list(values.get("messages", []) or []))
+    calls = _unanswered_calls(list(values.get("messages", []) or []))
     if not calls:
         return 0
     results = [

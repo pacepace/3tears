@@ -13,7 +13,10 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
 
-from threetears.langgraph.stopped import STOPPED_TEXT, close_unanswered, unanswered_calls
+from threetears.langgraph.stopped import close_unanswered
+
+#: what a closed call's result says: the text close_unanswered is handed
+_CLOSED = "closed by the test"
 
 started = asyncio.Event()
 
@@ -54,7 +57,6 @@ def _graph(calls: list[dict[str, Any]]) -> Any:
 
 def _check_complete(messages: list[Any]) -> None:
     """every tool call answered before the next model message: what a provider requires"""
-    assert unanswered_calls(messages) == []
     for i, m in enumerate(messages):
         if isinstance(m, AIMessage) and m.tool_calls:
             after = {x.tool_call_id for x in messages[i + 1 :] if isinstance(x, ToolMessage)}
@@ -70,12 +72,12 @@ async def test_a_run_cancelled_mid_tool_is_closed_and_the_thread_carries_on() ->
     run.cancel()
     with pytest.raises(asyncio.CancelledError):
         await run
-    before = (await graph.aget_state(config)).values["messages"]
-    assert [c["id"] for c in unanswered_calls(before)] == ["c1", "c2"]
-
-    assert await close_unanswered(graph, config) == 2
+    assert await close_unanswered(graph, config, text=_CLOSED) == 2
     closed = (await graph.aget_state(config)).values["messages"]
-    assert [m.content for m in closed if isinstance(m, ToolMessage)] == [STOPPED_TEXT, STOPPED_TEXT]
+    assert [(m.tool_call_id, m.content) for m in closed if isinstance(m, ToolMessage)] == [
+        ("c1", _CLOSED),
+        ("c2", _CLOSED),
+    ]
     assert all(m.status == "error" for m in closed if isinstance(m, ToolMessage))
 
     out = await graph.ainvoke({"messages": [HumanMessage("and now?")]}, config)
@@ -101,15 +103,29 @@ async def test_a_finished_thread_has_nothing_to_close() -> None:
     assert await close_unanswered(graph, config) == 0
 
 
-def test_only_the_last_model_message_counts() -> None:
-    msgs = [
-        HumanMessage("a"),
-        AIMessage(content="", tool_calls=[{"id": "x", "name": "slow", "args": {}}]),
-        ToolMessage(content="ok", tool_call_id="x"),
-        AIMessage(
-            content="", tool_calls=[{"id": "y", "name": "slow", "args": {}}, {"id": "z", "name": "slow", "args": {}}]
-        ),
-        ToolMessage(content="ok", tool_call_id="y"),
-    ]
-    assert [c["id"] for c in unanswered_calls(msgs)] == ["z"]
-    assert unanswered_calls([HumanMessage("only")]) == []
+async def test_only_the_last_model_message_counts() -> None:
+    graph, config = _graph([]), {"configurable": {"thread_id": "t4"}}
+    await graph.aupdate_state(
+        config,
+        {
+            "messages": [
+                HumanMessage("a"),
+                AIMessage(content="", tool_calls=[{"id": "x", "name": "slow", "args": {}}]),
+                ToolMessage(content="ok", tool_call_id="x"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "y", "name": "slow", "args": {}}, {"id": "z", "name": "slow", "args": {}}],
+                ),
+                ToolMessage(content="ok", tool_call_id="y"),
+            ]
+        },
+    )
+    assert await close_unanswered(graph, config, text=_CLOSED) == 1
+    closed = (await graph.aget_state(config)).values["messages"]
+    assert [(m.tool_call_id, m.content) for m in closed if isinstance(m, ToolMessage)][-1] == ("z", _CLOSED)
+
+
+async def test_a_thread_of_one_person_message_has_nothing_to_close() -> None:
+    graph, config = _graph([]), {"configurable": {"thread_id": "t5"}}
+    await graph.aupdate_state(config, {"messages": [HumanMessage("only")]})
+    assert await close_unanswered(graph, config) == 0
