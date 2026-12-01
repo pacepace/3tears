@@ -17,7 +17,8 @@ from langchain_core.tools import BaseTool
 import pytest
 from pydantic import BaseModel, Field
 
-from threetears.conversations.requests import AskMode, ConfirmationRule, confirmation_rule_for
+from threetears.conversations.requests import AskMode, ConfirmationRule
+from threetears.conversations.requests.yolo import gated
 from threetears.agent.tools.base_tool import MCPToolDefinition, TearsTool, ToolResult
 from threetears.agent.tools.builtin.calculator import CalculatorTool
 from threetears.agent.tools.builtin.context_recall import ContextRecallTool
@@ -282,9 +283,9 @@ class TestTheConfirmationFlagTravels:
         """
         wrapped = to_langchain_tool(_RuledStoryboard())
         assert wrapped.confirmation is _RULE  # type: ignore[attr-defined]
-        assert confirmation_rule_for(wrapped) is _RULE
-        assert confirmation_rule_for(to_langchain_tool(_GatedStoryboard())) == ConfirmationRule()
-        assert confirmation_rule_for(to_langchain_tool(_Storyboard())) is None
+        assert [rule for _, rule in gated([wrapped]).values()] == [_RULE]
+        assert [rule for _, rule in gated([to_langchain_tool(_GatedStoryboard())]).values()] == [ConfirmationRule()]
+        assert gated([to_langchain_tool(_Storyboard())]) == {}
 
 
 # parity-exempt: the one ToolContextManager method context_recall calls, answering a fixed item by id

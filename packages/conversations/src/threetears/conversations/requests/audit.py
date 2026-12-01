@@ -13,7 +13,7 @@ gated tool -- so audit readers move over without a gap. the
 ``security.tool.approver.*`` grant events are the hub's and are unchanged.
 
 events are built here and nowhere else, and handed to an :class:`AuditSink`.
-:class:`NatsAuditSink` publishes them with
+:class:`_NatsAuditSink` publishes them with
 :func:`~threetears.agent.audit.publish_audit`; a consumer with its own audit
 store implements the protocol.
 """
@@ -38,7 +38,6 @@ __all__ = [
     "EVENT_REQUEST_EXPIRED",
     "EVENT_REQUEST_REOPENED",
     "EVENT_REQUEST_WITHDRAWN",
-    "NatsAuditSink",
 ]
 
 #: a request was recorded.
@@ -96,7 +95,7 @@ class AuditSink(Protocol):
         ...
 
 
-class NatsAuditSink:
+class _NatsAuditSink:
     """an :class:`AuditSink` that publishes on ``{namespace}.audit.{event_type}``.
 
     :param nats_client: the connected 3tears NATS client, or ``None`` for a no-op

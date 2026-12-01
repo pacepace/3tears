@@ -36,7 +36,6 @@ from threetears.conversations.requests import (
     RequestRefused,
     RequestStatus,
     SessionVerifier,
-    StaticAddressResolver,
     register_requests,
 )
 from threetears.core.backends.sql import SqlL3Backend
@@ -47,6 +46,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
 
 from .conftest import AsyncpgStore
+from .static_resolver import StaticAddressResolver
 
 pytestmark = pytest.mark.integration
 

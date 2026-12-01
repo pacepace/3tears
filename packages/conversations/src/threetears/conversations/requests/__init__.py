@@ -15,9 +15,7 @@ brokers and asks tables, is ``docs/conversation-requests-design.md``.
 from __future__ import annotations
 
 from threetears.conversations.requests.addresses import (
-    AclAddressResolver,
     AddressResolver,
-    StaticAddressResolver,
 )
 from threetears.conversations.requests.audit import (
     EVENT_REQUEST_ANSWERED,
@@ -29,7 +27,6 @@ from threetears.conversations.requests.audit import (
     EVENT_REQUEST_REOPENED,
     EVENT_REQUEST_WITHDRAWN,
     AuditSink,
-    NatsAuditSink,
 )
 from threetears.conversations.requests.broker import (
     AnswerResult,
@@ -57,12 +54,6 @@ from threetears.conversations.requests.delivery import (
     RequestListener,
     StreamChannel,
 )
-from threetears.conversations.requests.expiry import (
-    EXPIRY_JOB_KIND,
-    expiry_dispatch,
-    expiry_job_payload,
-)
-from threetears.conversations.requests.hitl import interrupt_on_for, record_pause
 from threetears.conversations.requests.identity import Answerer, AnswererVerifier, SessionVerifier
 from threetears.conversations.requests.migrations import register_requests
 from threetears.conversations.requests.model import (
@@ -83,22 +74,10 @@ from threetears.conversations.requests.model import (
     RequestStatus,
 )
 from threetears.conversations.requests.policies import (
-    RequestPolicy,
     Verdict,
     policy_for,
-    register_policy,
-    registered_policies,
 )
 from threetears.conversations.requests.store import MemoryRequestStore, RequestStore, StaleRequestError
-from threetears.conversations.requests.wire import (
-    RequestEventBody,
-    RequestRecordBody,
-    RequestRecordReply,
-    RequestResolveBody,
-    RequestResolveReply,
-    RequestToolRef,
-    RequestWithdrawBody,
-)
 from threetears.conversations.requests.stream import Authenticate, stream_app
 from threetears.conversations.requests.words import read_yes_no
 from threetears.conversations.requests.yolo import (
@@ -107,7 +86,6 @@ from threetears.conversations.requests.yolo import (
     SkippedCall,
     YoloLedger,
     YoloSwitch,
-    confirmation_rule_for,
 )
 
 __all__ = [
@@ -120,9 +98,7 @@ __all__ = [
     "EVENT_REQUEST_EXPIRED",
     "EVENT_REQUEST_REOPENED",
     "EVENT_REQUEST_WITHDRAWN",
-    "EXPIRY_JOB_KIND",
     "SETTLED_BY_TIMEOUT",
-    "AclAddressResolver",
     "Address",
     "AddressKind",
     "AddressResolver",
@@ -145,7 +121,6 @@ __all__ = [
     "DeliveryStatus",
     "HeldCallRunner",
     "MemoryRequestStore",
-    "NatsAuditSink",
     "NewRequest",
     "Notice",
     "OnTimeout",
@@ -154,40 +129,24 @@ __all__ = [
     "RequestBroker",
     "RequestDeliveriesCollection",
     "RequestEvent",
-    "RequestEventBody",
     "RequestKind",
     "RequestListener",
-    "RequestPolicy",
-    "RequestRecordBody",
-    "RequestRecordReply",
     "RequestRefused",
-    "RequestResolveBody",
-    "RequestResolveReply",
     "RequestStatus",
     "RequestStore",
-    "RequestToolRef",
-    "RequestWithdrawBody",
     "SessionVerifier",
     "SkippedCall",
     "StaleRequestError",
-    "StaticAddressResolver",
     "StreamChannel",
     "Verdict",
     "YoloLedger",
     "YoloSwitch",
     "channel_class",
-    "confirmation_rule_for",
     "delivery_body",
-    "expiry_dispatch",
-    "expiry_job_payload",
-    "interrupt_on_for",
     "notice_body",
     "policy_for",
     "read_yes_no",
-    "record_pause",
     "register_channel",
-    "register_policy",
     "register_requests",
-    "registered_policies",
     "stream_app",
 ]

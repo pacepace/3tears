@@ -5,10 +5,10 @@ nothing here pauses, resumes or runs anything. a consumer builds its agent with
 the stock ``HumanInTheLoopMiddleware``; this module only:
 
 - builds the middleware's ``interrupt_on`` map from each tool's gate rule
-  (:func:`interrupt_on_for`), using the middleware's own ``when`` predicate to
+  (:func:`_interrupt_on_for`), using the middleware's own ``when`` predicate to
   let yolo skip a call and noting the skip on a :class:`YoloLedger`;
 - after a turn ends paused, records one request per pending interrupt, keyed by
-  the interrupt's id (:func:`record_pause`), so the answer resumes exactly that
+  the interrupt's id (:func:`_record_pause`), so the answer resumes exactly that
   interrupt with ``Command(resume=...)`` on the consumer's own graph.
 """
 
@@ -39,10 +39,7 @@ from threetears.conversations.requests.yolo import (
 )
 from threetears.langgraph.streaming import PendingInterrupt, detect_interrupts
 
-__all__ = [
-    "interrupt_on_for",
-    "record_pause",
-]
+__all__ = []
 
 #: the HITL decision types a gate may offer.
 _DECISIONS: Final[frozenset[str]] = frozenset({"approve", "edit", "reject", "respond"})
@@ -87,7 +84,7 @@ def _when(name: str, rule: ConfirmationRule, yolo: YoloSwitch, ledger: YoloLedge
     return when
 
 
-def interrupt_on_for(
+def _interrupt_on_for(
     tools: Sequence[object],
     *,
     yolo: YoloSwitch,
@@ -152,7 +149,7 @@ def _addresses(
     return tuple(found)
 
 
-async def record_pause(
+async def _record_pause(
     broker: RequestBroker,
     graph: Any,
     config: Mapping[str, Any],

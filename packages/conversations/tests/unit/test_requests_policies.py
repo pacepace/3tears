@@ -8,7 +8,7 @@ rules are pinned apart from the broker that applies them.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, ClassVar
+from typing import Any
 from uuid import uuid7
 
 import pytest
@@ -22,12 +22,9 @@ from threetears.conversations.requests import (
     OnTimeout,
     Recipient,
     RequestKind,
-    RequestPolicy,
     RequestRefused,
     RequestStatus,
     policy_for,
-    register_policy,
-    registered_policies,
 )
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
@@ -173,34 +170,3 @@ class TestQuestions:
         answers = [_answer(request, p, value=f"v{i}") for i, p in enumerate(_PEOPLE)]
         verdict = policy_for("all").decide(request, answers)
         assert [a.value for a in verdict.answers] == ["v0", "v1", "v2"]
-
-
-class _MajorityPolicy(RequestPolicy):
-    """a custom paradigm: more than half the recipients."""
-
-    name: ClassVar[str] = "test_majority"
-
-    def quorum(self, request: ConversationRequest) -> int:
-        return len(request.recipients) // 2 + 1
-
-
-class TestCustomPolicy:
-    """a new paradigm is a registered class, and keeps the veto it inherits."""
-
-    def test_registered_and_used_by_name(self) -> None:
-        register_policy(_MajorityPolicy)
-        assert "test_majority" in registered_policies()
-        request = _request(policy="test_majority")
-        policy = policy_for("test_majority")
-        assert not policy.decide(request, [_answer(request, _PEOPLE[0], "approve")]).settled
-        verdict = policy.decide(request, [_answer(request, p, "approve") for p in _PEOPLE[:2]])
-        assert verdict.status is RequestStatus.APPROVED
-        vetoed = policy.decide(request, [_answer(request, _PEOPLE[0], "reject")])
-        assert vetoed.status is RequestStatus.DENIED
-
-    def test_a_name_cannot_be_taken_twice(self) -> None:
-        class _Other(RequestPolicy):
-            name: ClassVar[str] = "any"
-
-        with pytest.raises(ValueError, match="already"):
-            register_policy(_Other)

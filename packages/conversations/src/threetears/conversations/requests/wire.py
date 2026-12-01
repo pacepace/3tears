@@ -23,18 +23,10 @@ from pydantic import Field
 
 from threetears.core.wire import TolerantWireModel
 
-__all__ = [
-    "RequestEventBody",
-    "RequestRecordBody",
-    "RequestRecordReply",
-    "RequestResolveBody",
-    "RequestResolveReply",
-    "RequestToolRef",
-    "RequestWithdrawBody",
-]
+__all__ = []
 
 
-class RequestToolRef(TolerantWireModel):
+class _RequestToolRef(TolerantWireModel):
     """one gated tool, by name and version, as the agent names it.
 
     :param name: the tool's name
@@ -47,7 +39,7 @@ class RequestToolRef(TolerantWireModel):
     version: str = ""
 
 
-class RequestRecordBody(TolerantWireModel):
+class _RequestRecordBody(TolerantWireModel):
     """``hub.approval.record``: an agent records a request (its own pause, a question, a message).
 
     the first six fields are the approval-only body this subject always carried;
@@ -60,7 +52,7 @@ class RequestRecordBody(TolerantWireModel):
     :param conversation_id: where it was asked
     :ptype conversation_id: UUID
     :param tools: the gated tools of an approval
-    :ptype tools: list[RequestToolRef]
+    :ptype tools: list[_RequestToolRef]
     :param interrupt_id: the LangGraph interrupt a settled request resumes
     :ptype interrupt_id: str | None
     :param prompt: the rendered prompt, for a surface that cannot render the payload
@@ -102,7 +94,7 @@ class RequestRecordBody(TolerantWireModel):
     identity_token: str
     correlation_id: UUID
     conversation_id: UUID
-    tools: list[RequestToolRef] = Field(default_factory=list)
+    tools: list[_RequestToolRef] = Field(default_factory=list)
     interrupt_id: str | None = None
     prompt: str | None = None
     request_id: UUID | None = None
@@ -122,7 +114,7 @@ class RequestRecordBody(TolerantWireModel):
     made_against: Any = None
 
 
-class RequestRecordReply(TolerantWireModel):
+class _RequestRecordReply(TolerantWireModel):
     """the reply to ``hub.approval.record``.
 
     :param success: whether it was recorded
@@ -147,7 +139,7 @@ class RequestRecordReply(TolerantWireModel):
     status: str | None = None
 
 
-class RequestResolveBody(TolerantWireModel):
+class _RequestResolveBody(TolerantWireModel):
     """``hub.approval.resolve``: a door forwards an answer.
 
     the first seven fields are the body this subject always carried: a typed reply
@@ -188,7 +180,7 @@ class RequestResolveBody(TolerantWireModel):
     value: Any = None
 
 
-class RequestResolveReply(TolerantWireModel):
+class _RequestResolveReply(TolerantWireModel):
     """the reply to ``hub.approval.resolve``.
 
     ``status`` keeps the values doors already branch on -- ``resume``,
@@ -221,7 +213,7 @@ class RequestResolveReply(TolerantWireModel):
     error_code: str = ""
 
 
-class RequestWithdrawBody(TolerantWireModel):
+class _RequestWithdrawBody(TolerantWireModel):
     """``hub.request.withdraw``: the asking agent takes its request back.
 
     :param identity_token: the agent's identity assertion; only the asker withdraws
@@ -239,7 +231,7 @@ class RequestWithdrawBody(TolerantWireModel):
     request_id: UUID
 
 
-class RequestEventBody(TolerantWireModel):
+class _RequestEventBody(TolerantWireModel):
     """``hub.request.events``: a request changed; a channel updates its card.
 
     :param request_id: the request

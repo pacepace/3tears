@@ -31,8 +31,8 @@ from threetears.conversations.requests import (
     RequestRefused,
     RequestStatus,
     SessionVerifier,
-    StaticAddressResolver,
 )
+from .static_resolver import StaticAddressResolver
 
 _CUSTOMER = uuid7()
 _OTHER_CUSTOMER = uuid7()

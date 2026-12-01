@@ -34,12 +34,12 @@ from threetears.conversations.requests import (
     RequestEvent,
     RequestKind,
     SessionVerifier,
-    StaticAddressResolver,
     StreamChannel,
     channel_class,
     register_channel,
     stream_app,
 )
+from .static_resolver import StaticAddressResolver
 
 _CUSTOMER = uuid7()
 _ASKER = Address.agent(uuid7())

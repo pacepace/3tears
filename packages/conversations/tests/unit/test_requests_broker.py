@@ -34,10 +34,10 @@ from threetears.conversations.requests import (
     RequestStatus,
     SessionVerifier,
     SkippedCall,
-    StaticAddressResolver,
     YoloLedger,
     YoloSwitch,
 )
+from .static_resolver import StaticAddressResolver
 
 _CUSTOMER = uuid7()
 _CONVERSATION = uuid7()

@@ -36,7 +36,6 @@ __all__ = [
     "SkippedCall",
     "YoloLedger",
     "YoloSwitch",
-    "confirmation_rule_for",
 ]
 
 
@@ -123,7 +122,7 @@ class YoloLedger:
         return len(self._skipped)
 
 
-def confirmation_rule_for(tool: object) -> ConfirmationRule | None:
+def _confirmation_rule_for(tool: object) -> ConfirmationRule | None:
     """
     a tool's gate rule, read from its ``confirmation`` and ``requires_confirmation``.
 
@@ -156,7 +155,7 @@ def gated(tools: Sequence[object]) -> dict[str, tuple[object, ConfirmationRule]]
     """
     result: dict[str, tuple[object, ConfirmationRule]] = {}
     for tool in tools:
-        rule = confirmation_rule_for(tool)
+        rule = _confirmation_rule_for(tool)
         if rule is not None and rule.ask is not AskMode.NEVER:
             result[str(getattr(tool, "name", ""))] = (tool, rule)
     return result

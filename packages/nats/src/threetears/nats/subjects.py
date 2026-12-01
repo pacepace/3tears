@@ -1448,7 +1448,7 @@ class Subjects:
         A consuming AGENT records a conversation request with the hub: an
         approval of the tool calls it PAUSED on (a ``requires_confirmation``
         gate), a question, or a message. The body is
-        :class:`threetears.conversations.requests.RequestRecordBody`, which still
+        :class:`threetears.conversations.requests.wire._RequestRecordBody`, which still
         reads the approval-only body older agents send. The agent forwards its
         ``identity_token``; the hub verifies it, derives the owning customer and
         the asking agent, records the request through the conversation-requests
@@ -1466,7 +1466,7 @@ class Subjects:
 
         The channel router (sandboxed, NATS-only) forwards an inbound reply for a
         conversation that may hold an open request. The body is
-        :class:`threetears.conversations.requests.RequestResolveBody`. The hub
+        :class:`threetears.conversations.requests.wire._RequestResolveBody`. The hub
         finds the request, reads the answer (typed approve/deny words, structured
         decisions, or a question's value), checks the replier fills one of the
         request's addresses (for a tool gate, ``tool.approve`` on each gated
@@ -1486,7 +1486,7 @@ class Subjects:
         The asking agent takes back a request it recorded on
         :meth:`hub_approval_record` (the question is moot, the call no longer
         wanted). The body is
-        :class:`threetears.conversations.requests.RequestWithdrawBody`; the hub
+        :class:`threetears.conversations.requests.wire._RequestWithdrawBody`; the hub
         verifies the forwarded ``identity_token`` and withdraws only a request
         whose asker is that agent. Not granted to any principal until a
         consumer publishes on it.
@@ -1502,7 +1502,7 @@ class Subjects:
 
         A channel showing a request (an approval card, a question) follows it
         here to update or close the card. The body is
-        :class:`threetears.conversations.requests.RequestEventBody`. Not granted
+        :class:`threetears.conversations.requests.wire._RequestEventBody`. Not granted
         to any principal until a consumer subscribes to it.
 
         :return: subject ``{ns}.hub.request.events``

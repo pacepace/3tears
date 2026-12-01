@@ -5,7 +5,7 @@ a policy reads a request and the answers it has so far and returns a
 :class:`Verdict`: still open, or settled with a final status and the outcome
 the consumer resumes with. three are built in -- ``any`` (the default), ``all``
 and ``n_of`` -- and a new paradigm is a subclass registered with
-:func:`register_policy`.
+:func:`_register_policy`.
 
 the rules every policy keeps, because :meth:`RequestPolicy.decide` keeps them
 and a subclass changes only how many approvals settle an action:
@@ -38,11 +38,8 @@ from threetears.conversations.requests.model import (
 )
 
 __all__ = [
-    "RequestPolicy",
     "Verdict",
     "policy_for",
-    "register_policy",
-    "registered_policies",
 ]
 
 #: decision types that count toward approving an action.
@@ -65,7 +62,7 @@ class Verdict:
     answers: tuple[Answer, ...] = ()
 
 
-class RequestPolicy:
+class _RequestPolicy:
     """the base every policy derives from: per-action approvals, veto, and question settling.
 
     a subclass sets :attr:`name` and overrides :meth:`quorum` (how many approvals
@@ -207,13 +204,13 @@ class RequestPolicy:
         return result
 
 
-class AnyPolicy(RequestPolicy):
+class AnyPolicy(_RequestPolicy):
     """the default: one approval settles an action, the first answer settles a question."""
 
     name: ClassVar[str] = "any"
 
 
-class AllPolicy(RequestPolicy):
+class AllPolicy(_RequestPolicy):
     """every recipient must approve, or answer.
 
     a ``right:`` address has no list of holders to count, so a request under
@@ -250,7 +247,7 @@ class AllPolicy(RequestPolicy):
             )
 
 
-class NOfPolicy(RequestPolicy):
+class NOfPolicy(_RequestPolicy):
     """``n`` approvals settle an action; ``n`` answers settle a question.
 
     :param n: how many, at least one
@@ -301,17 +298,17 @@ class NOfPolicy(RequestPolicy):
             )
 
 
-_REGISTRY: Mapping[str, type[RequestPolicy]] = frozen()
+_REGISTRY: Mapping[str, type[_RequestPolicy]] = frozen()
 
 
-def register_policy(policy: type[RequestPolicy]) -> type[RequestPolicy]:
+def _register_policy(policy: type[_RequestPolicy]) -> type[_RequestPolicy]:
     """
     make a policy class available by its name; usable as a class decorator.
 
     :param policy: the class; its :attr:`RequestPolicy.name` is the key
-    :ptype policy: type[RequestPolicy]
+    :ptype policy: type[_RequestPolicy]
     :return: the class, unchanged
-    :rtype: type[RequestPolicy]
+    :rtype: type[_RequestPolicy]
     :raises ValueError: when the name is empty, or taken by another class
     """
     global _REGISTRY
@@ -324,7 +321,7 @@ def register_policy(policy: type[RequestPolicy]) -> type[RequestPolicy]:
     return policy
 
 
-def registered_policies() -> tuple[str, ...]:
+def _registered_policies() -> tuple[str, ...]:
     """
     the names a request may use.
 
@@ -334,7 +331,7 @@ def registered_policies() -> tuple[str, ...]:
     return tuple(sorted(_REGISTRY))
 
 
-def policy_for(name: str, args: Mapping[str, Any] | None = None) -> RequestPolicy:
+def policy_for(name: str, args: Mapping[str, Any] | None = None) -> _RequestPolicy:
     """
     build the policy a request names.
 
@@ -343,15 +340,15 @@ def policy_for(name: str, args: Mapping[str, Any] | None = None) -> RequestPolic
     :param args: the request's ``policy_args``
     :ptype args: Mapping[str, Any] | None
     :return: the policy
-    :rtype: RequestPolicy
+    :rtype: _RequestPolicy
     :raises RequestRefused: ``unknown_policy`` for an unregistered name; ``bad_policy_args`` from the class
     """
     policy = _REGISTRY.get(name)
     if policy is None:
-        raise RequestRefused("unknown_policy", f"{name!r} is not one of {registered_policies()}")
+        raise RequestRefused("unknown_policy", f"{name!r} is not one of {_registered_policies()}")
     return policy(**dict(args or {}))
 
 
-register_policy(AnyPolicy)
-register_policy(AllPolicy)
-register_policy(NOfPolicy)
+_register_policy(AnyPolicy)
+_register_policy(AllPolicy)
+_register_policy(NOfPolicy)
