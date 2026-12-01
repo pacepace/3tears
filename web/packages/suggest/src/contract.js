@@ -10,7 +10,9 @@
 /** @typedef {{code: string, retry_after_ms?: number}} Failure */
 
 export const MAX_TEXT = 256;
-const MAX_LABEL = 512, MAX_ROWS = 100, MAX_CONTEXT_BYTES = 4096, MAX_CODE = 64, MAX_BODY_BYTES = 262144;
+const MAX_LABEL = 512, MAX_ROWS = 100, MAX_CONTEXT_BYTES = 4096, MAX_CODE = 64;
+/** How much of a body a client reads. */
+export const MAX_BODY_BYTES = 262144;
 /** @param {string} s */ const bytes = (s) => new TextEncoder().encode(s).length;
 
 /** How many code points `s` has. @param {string} s */

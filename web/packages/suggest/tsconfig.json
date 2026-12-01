@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "types": []
   },
-  "include": ["src/contract.js", "src/session.js"]
+  "include": ["src/contract.js", "src/session.js", "src/picker.js"]
 }

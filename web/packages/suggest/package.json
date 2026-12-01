@@ -1,7 +1,7 @@
 {
   "name": "@3tears/web-suggest",
   "version": "0.96.0",
-  "description": "Suggestions while typing: the contract and the session, for any page and any answerer",
+  "description": "Suggestions while typing: the contract, the session and a picker, for any page and any answerer",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -18,12 +18,18 @@
       "types": "./types/session.d.ts",
       "default": "./src/session.js"
     },
+    "./picker": {
+      "types": "./types/picker.d.ts",
+      "default": "./src/picker.js"
+    },
+    "./picker.bundle.js": "./picker.bundle.js",
     "./package.json": "./package.json"
   },
   "files": [
     "src",
     "types",
     "spec",
+    "picker.bundle.js",
     "README.md",
     "LICENSE"
   ],
@@ -36,6 +42,8 @@
   },
   "scripts": {
     "types": "tsc -p tsconfig.json",
-    "test": "node --test test/*.test.js"
+    "bundle": "node build.js",
+    "test": "node --test test/*.test.js",
+    "test:browser": "node --test --test-concurrency=1 test/browser/*.test.js"
   }
 }

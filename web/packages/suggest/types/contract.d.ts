@@ -72,6 +72,8 @@ export function decide(answer: Resolved, hows?: string[]): {
 /** @typedef {{outcome: "one" | "several" | "none" | "unsure", rows: Row[], how?: string, reason?: string}} Resolved */
 /** @typedef {{code: string, retry_after_ms?: number}} Failure */
 export const MAX_TEXT: 256;
+/** How much of a body a client reads. */
+export const MAX_BODY_BYTES: 262144;
 export function codePoints(s: string): number;
 export function isBroken(s: string): boolean;
 export type Piece = [string, boolean];
