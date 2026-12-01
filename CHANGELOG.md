@@ -6,6 +6,40 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's start waits for no writer to confirm a load's file the log or the full already confirms
+
+**Fixed:** a reports pod started while data updates were frozen (no lease holder) took 17.5 minutes to Ready (cobalt
+prod, 2026-12-01). Its catch-up told the copy to wait for the writer's confirmation of 1,627 load intent records. Each
+was superseded by the hub's confirmed record later in the same walk, and each file was on the volume. The copy asked
+6,761 times, every answer `no_writer`, until 500,000 held changes tripped the cap and reloaded 50 states.
+
+- The registry's catch-up skips a load intent record whose file a later record of the same walk names: that record
+  applies the file alone, as the writer's `superseded` answer says (`epoch_change.superseded_intents`, new; the rule
+  itself is `epoch_change.names_file_after`, new, which the writer's answer now uses too).
+- A copy whose ask is answered `no_writer` (or `failed`) judges a load's unconfirmed file itself: no wait when the
+  full it loaded covers the file by name, or when a later record names it. It reads the epoch log, never L3.
+  `StagedFull.entries` (new) carries each loaded table's manifest entry for that.
+- A load that may have failed part way, named by no later record and covered by no full, still waits for a writer to
+  confirm it from L3 (ruling C of 2026-11-23).
+
+### core: a writer can fold every open delta before it lets go of the lease
+
+**Added:** `DeltaFolds.fold_open(within=None)`, the quiet fold. It folds every state's open deltas whatever their share
+of their parts, marks every part current to the newest change of its table told, and waits for that round. Why: the
+half-a-part rule left the full a frozen writer published with 21 deltas open (`lsf_projections` parts at 10520-11106,
+head 11304), and the next start staged 2,229,178 keys before its copy was current. **Hosts:** call it at the writer's
+last commit before it lets go of the write lease (the reports pod: the end of a load's holding). `close()` does not
+call it: a stop inside its grace period cuts the round, and the next writer re-learns the open deltas from the log.
+
+### core: a copy follower's pass stages at most `PASS_STAGE_KEYS` keys at a time
+
+**Fixed:** a start's one catch-up pass staged 1,276,014 rows (2,229,178 keys) at once. The serving process peaked at
+10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A pass whose backlog passes
+`copy_follower.PASS_STAGE_KEYS` (250,000 keys, new) takes whole states up to it. It holds every other state at the
+epoch the copy holds it at, as a write in progress's states are held, and the next pass takes the next. A state is
+never split, so a pass stages at most the bound or its largest state. A copy keeping up (some 175,000 rows a load)
+still applies one pass a change. Hosts need do nothing but take the release.
+
 ## v0.96.1 -- 2026-11-30
 
 ### core: a copy's start from the volume's full stages and applies one table at a time
