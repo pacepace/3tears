@@ -49,6 +49,26 @@ server = McpServer(
 
 Both are optional. Left unset, the version is advertised empty and no instructions are sent, as before.
 
+### Instructions for the caller
+
+`instructions` may be a callable of the caller instead of a string. It is called for each `initialize` (handshake
+era) and each `server/discover` (2026-07-28) with the `Identity` the server's identity provider resolves for the
+request carrying it (over HTTP, that request's bearer), and answers the text, or `None` to send none. It may be async.
+
+```python
+def guide(identity: Identity | None) -> str | None:
+    if identity is None:
+        return "Sign in to see the tools."
+    return ADMIN_GUIDE if identity.is_admin else USER_GUIDE
+
+server = McpServer(..., instructions=guide)
+```
+
+A caller whose identity cannot be resolved (no bearer, one that no longer resolves) is given `None`: a client reads
+the instructions before it is refused anything. A stateful session keeps the instructions its `initialize` was
+answered, whatever bearer a later message carries; on stdio the caller is the server's one identity. A callable that
+raises fails the request with a JSON-RPC error that names no detail of its own, and logs the error.
+
 ## Tool metadata
 
 `McpTool` (and `register_tool`) take three optional fields, listed by `tools/list` under their
@@ -90,6 +110,26 @@ def integers(arguments):
 What it answers is what the schema checks, an authorizer that sees the call sees, and the handler is called with. A
 hook that raises is logged and the call refused as `INVALID_ARGUMENTS`; so is one that answers something other than a
 dict. A tool without one is unchanged.
+
+### Answering bad input in the tool's own shape
+
+`McpTool(..., enforce_input_schema=False)` makes the listed schema advice to the client. The server lists it as
+before but does not check a call against it, so a wrong type, a missing argument or a name the schema does not
+admit reaches the authorizer and the handler (after `prepare_arguments`, when the tool has one), which answers it
+in the server's own error envelope:
+
+```python
+async def count(**arguments):
+    if not isinstance(arguments.get("n"), int):
+        return tool_error({"ok": False, "error": "n must be a whole number"}, code="INVALID_ARGUMENTS", argument="n")
+    ...
+
+McpTool(name="count", ..., handler=count, enforce_input_schema=False)
+```
+
+The handler then takes whatever a client sends: `**kwargs`, or a `prepare_arguments` that keeps only the names it
+takes. A keyword it does not take fails the call as `HANDLER_ERROR`. An argument named as its context parameter is
+still refused. The default, `True`, refuses a mismatch as `INVALID_ARGUMENTS` before anything else sees it, as before.
 
 ## Results and tool errors
 
@@ -185,6 +225,8 @@ async def build(*, target: str, ctx: CallContext) -> dict:
 | `cancelled`, `wait_cancelled()` | Set when the call is cancelled: the client sent `notifications/cancelled` or went away. The handler itself sees the cancellation as `CancelledError` at its next `await`. The signal is for work the call started outside its own task, such as a worker thread or a task in a longer-lived group. `wait_cancelled()` returns only on cancellation; a call that ends normally never sets it, so whoever starts such a waiter stops it when the call returns. |
 | `log_levels` | The levels of log entry the client takes for this call (empty when it takes none); `log` sends nothing at any other. A handler that forwards the call elsewhere, over the 3tears mesh, asks for entries at these levels only. |
 | `tool_name`, `request_id` | The tool being called and the call's protocol request id. |
+| `identity` | The caller, the `Identity` the server resolved and the authorizer allowed for this call, `host` and all. `None` only in a context a test built without one. |
+| `headers` | The headers of the HTTP request that carried this call, read-only: names lower case, looked up in any case, `Authorization` included as sent. In a stateful session they are the call's own POST's. `None` over stdio. |
 
 The context holds no MCP SDK type, so a handler needs no SDK import to use it. Its parameter is
 passed by keyword, and may be annotated `CallContext | None` (or `Optional[CallContext]`) with a
@@ -198,13 +240,31 @@ of it included, or the qualified `threetears.mcp.CallContext`, is the call conte
 logged as a warning, once per tool and parameter, instead of passing it nothing in silence. An argument with the context's name, admitted by a
 schema that allows extra properties, is refused as an input validation error before the handler runs.
 A test of a handler builds its own `CallContext(tool_name=..., progress_token=..., progress_sender=...,
-log_sender=..., log_levels=...)` with senders that record what they are given (every level when `log_levels` is not
-given).
+log_sender=..., log_levels=..., identity=..., headers=...)` with senders that record what they are given (every
+level when `log_levels` is not given).
 
 A handler that serves a tool running elsewhere on the 3tears mesh hands the call its own context, and its client gets
 the remote tool's progress for its own progress token and its log entries at the levels it takes:
 `await ToolCallClient.call(name, version, arguments, updates=ctx)` (3tears-registry's README, "Updates while the call
 runs").
+
+### The host's own object on an identity
+
+`Identity(..., host=...)` carries whatever the host keeps about a caller (its user record, its session, its grants),
+from the identity provider or bearer resolver that builds the identity to the authorizer, `tools_for`, the
+instructions callable and each handler (`ctx.identity.host`). The package never reads it. It takes no part in
+equality, hashing or `repr`, so an unhashable or sensitive object is safe there, and two identities for one
+principal compare equal whatever each carries. A host that set the caller in a context variable of its own reads it
+from the call's context instead.
+
+```python
+async def resolve(token: str) -> Identity:
+    account = await accounts.by_token(token)
+    return Identity(principal_type="user", principal_id=account.id, host=account)
+
+async def whoami(*, ctx: CallContext) -> str:
+    return ctx.identity.host.handle
+```
 
 ### Progress, logging and cancellation over Streamable HTTP
 
@@ -251,6 +311,31 @@ call to keep, and every level is sent as before. The SDK's server warns that the
 deprecated as of 2026-07-28; `McpServer` serves it on purpose for the handshake-era protocols and
 builds its SDK server without that warning.
 
+## A call log
+
+`McpServer(..., call_observer=fn)` tells `fn` of every `tools/call` as it ends, once per call, with a `CallRecord`:
+
+| Field | What it holds |
+|---|---|
+| `tool_name` | The tool the call named; `None` when the request named none |
+| `identity` | The caller as the server resolved it (resolved for the record when the call was refused first); `None` when it has none |
+| `code` | The error code the result carries under `_meta`: the server's own refusals (`UNKNOWN_TOOL`, `INVALID_ARGUMENTS`, `IDENTITY_UNAVAILABLE`, `PERMISSION_DENIED`, `AUTHZ_ERROR`, `TOOLS_UNAVAILABLE`), the authorizer's or the tool's own code, `HANDLER_ERROR` for a raised error; `MALFORMED_REQUEST` for a request the SDK refused before the server saw it. `None` for a success, and for a call cancelled before it had an answer |
+| `duration` | Seconds from the request reaching the server to its answer or its cancellation |
+| `cancelled` | The client cancelled the call, closed its session, or dropped its connection (which still answers `HANDLER_ERROR`) |
+| `error` | The exception the server answered for: the handler's, the tool provider's, the authorizer's, `prepare_arguments`', the identity provider's, or the SDK's refusal |
+
+`record.succeeded` is a call that answered a result that is not an error. The observer is called on the serving loop
+as the answer goes out, so it is a plain function that returns quickly; a host that writes somewhere slow queues the
+record. One that raises is logged (with the record's tool and code) and counted, and the call's answer is unchanged.
+Without one, nothing is observed, as before.
+
+```python
+def log_call(record: CallRecord) -> None:
+    call_log.info("tool call", extra={"tool": record.tool_name, "code": record.code, "ms": record.duration * 1000})
+
+server = McpServer(..., call_observer=log_call)
+```
+
 ## A live tool set
 
 `McpServer` takes either a fixed `registry=` or a `tool_provider=`. A provider is a callable that
@@ -272,6 +357,30 @@ Tool names must be unique in each answer. If the provider raises, or returns two
 `tools/call` answers `TOOLS_UNAVAILABLE` and logs an error, and a `tools/list` fails with a JSON-RPC
 error. When the set changes, `await server.notify_tools_changed()` tells the clients that can be told
 (stateful mode, below); every other client sees the changed set on its next `tools/list`.
+
+### Each caller's own tools
+
+`tools_for=` in place of `registry=` takes the caller: a callable given the resolved `Identity` that answers the
+tools that caller may see and call (it may be async). The server resolves the caller first, then asks, on every
+`tools/list` and every `tools/call`:
+
+```python
+server = McpServer(
+    name="statements",
+    identity_provider=identity_provider,
+    authorizer=authorizer,
+    tools_for=lambda identity: [tool for tool in all_tools if may_use(identity, tool)],
+)
+```
+
+A caller is listed only what its answer holds, and a call naming a tool its answer leaves out is answered
+`UNKNOWN_TOOL`, word for word as a name nobody registered, its handler never run. A caller that cannot be resolved
+gets no tools: its `tools/list` is a JSON-RPC `IDENTITY_UNAVAILABLE` error, and its `tools/call` answers
+`IDENTITY_UNAVAILABLE` before any tool is looked up (with `registry=` or `tool_provider=`, an unknown tool still
+answers `UNKNOWN_TOOL` first, as before). The authorizer still decides each call the answer lets through.
+
+`notify_tools_changed()` tells every client that can be told, whichever callers' lists changed; each lists again
+as itself, so a list that did not change comes back the same.
 
 ## Resources
 
