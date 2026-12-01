@@ -6,8 +6,9 @@ the shape. The exact text, every constant and every case belong to the specifica
 
 ## 1. Shape
 
-The product is a published specification with recorded cases. The Python and JavaScript packages are its first two
-implementations, with no standing over a third.
+The product is a published specification with recorded cases. The first build is one working picker for a web page,
+and a checker for a host's own route (section 5). The Python and JavaScript packages are implementations of the
+specification, with no standing over a third.
 
 ```
    widgets: web · React · native      (optional, per platform)
@@ -117,6 +118,19 @@ the rest only where its app says so [C6], so an app with a looser rule keeps it,
 host reads them to the end and applies access wherever it likes; one that stops early answers `unsure`, never `one` or
 `none` [P3].
 
+**An answerer without the text tables** may resolve all the same, in this way and no other. It looks for every visible
+thing whose label, or another of its names, is equal to the typed text by Unicode's canonical caseless match (both in
+NFD, given full case folding, in NFD again), by its own runtime. Two or more are `several`. One is `one`, with
+`how` `name` only where the two texts are the same code points, and `other` otherwise. None is `none`. A runtime that
+cannot do that folding, a database's `lower()` among them, reads candidates with what it has and compares them in code
+that can; where its candidates might leave an equal one out, it says `unsure`, never `one` or `none`.
+
+Measured on Unicode 16: that match and a table built one code point at a time agree on every single code point, and on
+400,000 random strings of letters and marks differ only where an iota subscript is followed by other marks (580 pairs,
+none of them ordinary Greek). The canonical match is the definition; the strict table must reproduce it, with a case for
+that mark, before the text rule is frozen. A database's NFC and `lower()` leave 224 pairs of code points apart that the
+match joins, so on their own they can't say `none`.
+
 ### Failure
 `{"error": {"code": "throttled", "message": "...", "retry_after_ms": 500}}`, the family's shape
 (`sidecar-http-contract.md`).
@@ -170,9 +184,10 @@ A loaded list is a source that answers at once, by the text layer, near fallback
 | | |
 |---|---|
 | `packages/suggest/src/threetears/suggest/spec/` | the single source: the normative text (`spec.txt`, so CI does not take it for documentation), the tables with the Unicode licence, JSON Schemas (2020-12), and the cases as JSON lines |
-| `3tears-suggest` | `.text`, `.contract`: standard library only |
+| `3tears-suggest` | `.text`, `.contract`: standard library only. `.check` runs the recorded questions against a host's own route and says where an answer breaks the contract, so a host in any language can be checked [C2] |
 | `3tears-suggest[wire]` | `.wire`: `TolerantWireModel` for questions, answers and failures, from core. It parses bytes itself and raises its own error, built of a code and a place, since pydantic's `.errors()` and `JSONDecodeError.doc` hold what was typed [P1] |
-| `@3tears/web-suggest` | `/contract`, `/session`, `/text`: no dependency, no DOM, no bundler. The tables ship as a generated module, held to the source by a test |
+| `@3tears/web-suggest` | `/contract`, `/session`, `/text`: no dependency, no DOM, no bundler. The tables ship as a generated module, held to the source by a test. `/picker`: the listbox, the one module that touches the DOM |
+| `picker.js` | the contract, the session and the picker in one file that imports nothing, generated from the modules above and held to them by a test, so a page with no bundler can vendor it by its hash |
 
 A C probe of the text rule, about a hundred and fifty lines, runs in CI, so a step that needs a Unicode library fails
 there **[ours]**.
@@ -194,13 +209,16 @@ there **[ours]**.
 
 ## 7. Order
 
-Each is its own plan and release.
+Each is its own plan. A step that needs no family release says so, and may ship as a vendored file from a commit.
 
-1. **The specification**: text, tables, schemas and cases, with a Python implementation that produces none of its cases.
-   It is frozen when a second port, in another language and by someone new, passes with no question left.
-2. **The packages**: Python wire, JavaScript text, contract and session, proven by one resolver and one local list.
-3. **The web listbox, then React**, proven on two apps' pickers.
-4. The word index, once a host has shipped its own. Native, with its first app.
+1. **One picker** (no family release): the contract, whole, with its schemas and cases; the session with its cases; the
+   web listbox; the one file; and the checker. A second port of the contract and session, in another language and by
+   someone new, passes with no question left before the version is frozen. It is a pre-release, and may still change,
+   until a second, different app has used it. A host in any language can build its route against the checker first.
+2. **The text rule**: the specification of it, its tables and cases, the Python implementation that produces none of
+   them, and JavaScript. Local lists, misspellings and the strict fold's `name` come with it. Proven by one resolver
+   and one local list. React follows the listbox, proven on a second app's picker.
+3. The word index, once a host has shipped its own. Native, with its first app.
 
 ## 8. What differs from the issue
 
@@ -216,5 +234,6 @@ Each is its own plan and release.
 | label only | `via`, `kind`, `detail` | aliases, mixed lists and namesakes are in most apps |
 | access checked after the range | still the host's, in its query or after; the answer may not claim more than it looked at | a visible thing behind hidden ones was reported as absent |
 | session in JavaScript | a reducer any language can port | timers and sockets are what don't port |
+| the text rule first | a whole picker first, the text rule second | the list is what apps get wrong, and no picker the survey found needs our matching to be drawn |
 | the word index and word list | stay in the issue | the issue's own order; what the review found goes there |
 | a chat platform and native as takers | none today | the one chat autocomplete handler found answers empty, and no native search field was found |

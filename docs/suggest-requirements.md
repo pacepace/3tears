@@ -126,8 +126,11 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
 - **F5** A change to the specification runs every implementation's cases in CI, its prose included.
 - **F4** Current stable platforms only.
 
-### Widgets (W), for the later release
-From the issue, unchanged: highlight kept by row id and apart from the chosen value (`aria-activedescendant`, with
+### Widgets (W)
+The picker of the first step. **A page without its script still works**: the picker takes over an existing input in an
+existing form, adds no method or address of its own, and where the script fails to load, or a browser lacks what it
+needs, the input and the form are what they were. A page that forbids every origin but its own, with no inline script
+and no bundler, can use it. From the issue, unchanged: highlight kept by row id and apart from the chosen value (`aria-activedescendant`, with
 `aria-selected` the app's); keys ignored while composing (`isComposing` or `keyCode` 229); a press lands before the blur
 that closes the list; an approximate row is never highlighted until the person moves to it; first row, wrapping, open on
 focus, Enter with nothing highlighted, Tab and action rows are options; announcements are the app's words, from the
@@ -142,7 +145,7 @@ host has shipped its own (the issue's order, step 3).
 
 ## 5. Accepted when
 
-1. Every implementation passes the recorded cases for the profiles it claims.
+1. Every implementation passes the recorded cases for the profiles it claims, and a host's own route passes the checker.
 2. A client in a language with no 3tears package is written from the published files alone, by someone who did not write
    them, and passes the cases with no question left to answer. The first draft failed this: 36 points were undetermined.
 3. Hearsay uses text, contract, session and, when built, the listbox (the issue's condition).
