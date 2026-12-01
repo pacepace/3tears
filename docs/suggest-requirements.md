@@ -1,0 +1,147 @@
+# Suggestions while typing: requirements
+
+**Status:** second draft for the owner, 2026-12-01 (issue #1357), after an adversarial review and a port written from
+the first draft alone. Nothing is built. The design is
+[suggest-design.md](suggest-design.md).
+
+Marks: **[owner]** the owner said it, **[seen]** read in an existing app, **[measured]**, **[ours]** a rule this
+document originates, which the owner may drop in a word.
+
+## 1. What it is for
+
+A person, an agent or a program has part of a name and wants the thing. The family's apps each solve this by hand.
+The work gives them one way to say what matches, one question and answer, and one account of when to ask, usable from
+any language, with a screen or without one. Screens are a separate, optional layer **[owner, 2026-11-30]**.
+
+## 2. Who uses it
+
+A profile is what a client takes. A client may be several. None needs a profile below it in the table.
+
+| | Profile | Example seen | Takes |
+|---|---|---|---|
+| P1 | **Asker**: sends a question, reads an answer | a React picker; a CLI; any language, with no 3tears package | contract |
+| P2 | **Answerer**: a service that answers | a host's route, a NATS responder, an MCP tool | contract; text if its rule is ours |
+| P3 | **Resolver**: no screen; must act on one thing, or be told why not | agent tools that resolve a member, a house device, a todo, an entry | contract (its resolve half) |
+| P4 | **Local list**: the rows are already in the process | a command palette, a settings search, an offline page | text |
+| P5 | **Typist's session**: asks as text changes | every live picker, a terminal UI, a native field | contract, session |
+| P6 | **Widget**: draws it | web, React, later native | any of the above |
+
+What a survey of twelve app repositories found (2026-12-01), which the requirements answer:
+
+- No app cancels a superseded picker request. Two drop neither the request nor its late answer.
+- Seven or more endpoints take the typed text in a URL. Two apps can write it to a log.
+- No picker checks for composition. No app has a native search field, and the one chat-platform autocomplete handler
+  answers with an empty list.
+- Resolving a name with no screen is as common as picking one on a screen, and each copy has its own rule for "several
+  match". It is the case the first draft of the issue did not cover.
+- The text matched is often not the label: aliases, keywords, an email, a second name.
+- Lists mix kinds of thing. Namesakes need a second line to tell them apart.
+- The most common rule is "contains". Others are all-words, any-word with a rank, subsequence, meaning and sound. No one
+  rule serves them, so a source's rule is its own, and the contract can't assume ours.
+
+## 3. Requirements
+
+### Text (T)
+- **T1** One rule, the same result in every language, on every runtime version. **[measured: written naively, Python
+  and JavaScript differ on 327 code points when folding and 4,699 when finding words]**
+- **T2** It needs no Unicode library, locale, collation or regular-expression class of the runtime's.
+- **T3** Case, accents, width, ligatures, invisible characters, the alphabet's own digits and the choice of apostrophe or
+  dash never hide a name. Too many rows is a smaller fault than a missing one.
+- **T4** A mark that carries a vowel or a tone in an Indic or Southeast Asian script, or voicing in Japanese, is kept.
+  Diacritics are dropped even where they make another letter (ñ, й), by T3. Marks in another order are the same text.
+- **T5** Once a letter, digit or symbol is typed, every later stage of typing a name finds it, a Korean syllable half
+  composed included.
+- **T6** Folding twice is folding once.
+- **T7** Every name that shows something can be found. One of punctuation alone (`!!!`) is found by typing that.
+- **T8** A match starts any word. A word begins after a space, a symbol, or an apostrophe inside a word (*Oréal* in
+  *L'Oréal*). What was typed is one run.
+- **T9** An entry may be matched on several texts, and the answer says which one matched.
+- **T10** The matched part comes back as pieces of the text as written, never as offsets.
+- **T11** The rule has one name, covering fold, keys, word starts, near and pieces. It changes whenever any result does.
+- **T12** A misspelling is offered only when an exact search looked at everything and found nothing
+  **[owner, 2026-12-01]**, and only in the scripts it was measured for or that are like them **[ours]**.
+- **T13** Cost grows with the text given, linearly, and every text is bounded.
+- **T14** A list in the process may match anywhere, every typed word in any order. It is what the surveyed palettes and
+  filters do, so without it none of them can adopt this without a visible loss **[seen; ours; widens the issue]**.
+- **T15** Telling two names apart uses a second, strict fold: case and canonical form only. *C#* is not *C*, *Hồng* is not
+  *Hông*.
+
+### Contract (C)
+- **C1** JSON, independent of transport. HTTP is a binding; NATS, MCP and in-process calls carry the same messages.
+- **C2** A client is writable in an afternoon in a language with JSON, from the schema and the recorded cases alone.
+- **C3** It assumes nothing of how a source matches, ranks or stores.
+- **C4** A row is enough to choose by without knowing its payload: identity, label, kind, and a line that tells namesakes
+  apart.
+- **C5** An empty list has one meaning: everything was searched and nothing matched. Nothing searched, a bound reached
+  and a failure are each something else. A source that doesn't know whether it reached the end can say so.
+- **C6** Suggesting and resolving are different questions. A resolver is told one, several, none or can't-say, and how
+  the one was found, and by default acts only on an id or a strictly equal name. Nothing is inferred from a list of
+  suggestions.
+- **C7** An additive change breaks no deployed client or server. An unknown field is ignored; an unknown word in an open
+  vocabulary has a stated safe reading, which is never "act" and never "there is none".
+- **C8** A failure carries a stable code and may carry words. An unknown code is read by the transport's own status.
+- **C9** Every text, list and payload is bounded, in the schema where JSON Schema can say it and by a recorded case where
+  it can't.
+
+### Session (S)
+- **S1** It holds no clock, timer, socket, thread or screen. Events and the time go in; a snapshot and effects come out.
+- **S2** It waits for at most one answer from each source. A new text cancels the old question, and an answer to an
+  older text is dropped however it arrives. (A transport that can't cancel may still be working: the session can't know.)
+- **S3** A slow or failing source never holds back another.
+- **S4** It reports facts, and no words, highlight or focus.
+- **S5** No source stays `asking` for ever, whatever the clock does.
+- **S6** A change of context is a new question, and rows of another context are never shown.
+- **S7** A source that said when to come back is not asked before then.
+
+### Security and privacy (P)
+- **P1** Typed text is never logged, traced, measured or put in a URL by any part of this, nor by an error or a `repr`.
+- **P2** Who is asking is authenticated, never asserted: by the HTTP session, or in the family's NATS envelope by its
+  identity token. The question's own fields never establish a caller or a tenant.
+- **P3** A source says which kind it is. A **scoped** source reads only rows its asker may see, and nothing in its answer
+  depends on any other. A **filtered** source drops hidden rows after reading a bounded number, so the rows it has room
+  for, and where it stopped, can depend on hidden ones. That is stated where it is chosen, with the remedy (put
+  visibility in the key). Resolving is always scoped: its equality read applies visibility in the query. Timing is out of
+  scope and said to be.
+- **P4** A stored index and any word list are kept per tenant.
+- **P5** Labels are text. No part of this produces or accepts markup.
+- **P6** Derived rows hold personal data: erasing a name erases them, in the same transaction, by an indexed read.
+
+### Scale and cost (N)
+- **N1** An answer reads a bounded number of stored rows, whatever the list holds and however short the text.
+- **N2** No store extension, and no index shape YugabyteDB refuses.
+- **N3** An asker or a session loads no text table. Budget for the browser, compressed: 5 KB without text, 40 KB with
+  **[ours]**.
+- **N4** A local list of 10,000 rows answers an exact keystroke within a 16 ms frame on a mid-range phone **[ours; 0.5 ms
+  on a desktop, not yet measured on a phone]**. A near search, which runs only after an exact one found nothing, may
+  take longer (57 ms on a desktop, unoptimised) and never blocks the exact one.
+
+### Family (F)
+- **F1** Lockstep version, bounds, namespace packages, no heavy dependency, no build step for a browser app.
+- **F2** Every public name has a caller, here or recorded.
+- **F3** Layers are separate and a test holds them so: text imports no contract, contract no text or session, none a
+  store or a screen.
+- **F5** A change to the specification runs every implementation's cases in CI, its prose included.
+- **F4** Current stable platforms only.
+
+### Widgets (W), for the later release
+From the issue, unchanged: highlight kept by row id and apart from the chosen value (`aria-activedescendant`, with
+`aria-selected` the app's); keys ignored while composing (`isComposing` or `keyCode` 229); a press lands before the blur
+that closes the list; an approximate row is never highlighted until the person moves to it; first row, wrapping, open on
+focus, Enter with nothing highlighted, Tab and action rows are options; announcements are the app's words, from the
+session's facts; WCAG 2.2 AA by keyboard and screen reader in a real browser.
+
+## 4. Out of scope
+
+Ranking, sound-alike and meaning-based search, word breaks in scripts written without spaces, paging, streaming,
+combining several sources into one resolve, several picks at once, and a trigger inside longer text (`@name`). A source
+may rank or match by meaning and still speak the contract. The word index and its word list stay in the issue until a
+host has shipped its own (the issue's order, step 3).
+
+## 5. Accepted when
+
+1. Every implementation passes the recorded cases for the profiles it claims.
+2. A client in a language with no 3tears package is written from the published files alone, by someone who did not write
+   them, and passes the cases with no question left to answer. The first draft failed this: 36 points were undetermined.
+3. Hearsay uses text, contract, session and, when built, the listbox (the issue's condition).
+4. One React picker replaces its copy with no change its users see but the composition fix (the issue's).
+5. One local list, and one resolver with no screen, in different apps, use it.
