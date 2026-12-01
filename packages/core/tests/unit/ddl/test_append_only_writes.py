@@ -41,8 +41,18 @@ from threetears.core.ddl.row_epoch import (
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, run_marker_insert_sql
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
-#: a stamp of now, as a transaction's clock draws one: a commit whose lowest stamp is older than W is refused
-_NOW = wall_clock_ms() << 15
+
+@pytest.fixture
+def now() -> int:
+    """a stamp of now, as a transaction's clock draws one, drawn when the test runs.
+
+    a commit whose lowest stamp is older than W is refused, so a stamp drawn at import goes stale in a long session:
+    a serial run on a slow runner reached these tests 447 s after import, past W's 300 s.
+
+    :return: the stamp
+    :rtype: int
+    """
+    return wall_clock_ms() << 15
 
 
 def _held(conn: MagicMock) -> MagicMock:
@@ -228,7 +238,7 @@ def test_an_arrow_plan_of_a_versioned_table_appends_its_versions_and_its_gone_ma
         )
 
 
-async def test_an_arrow_append_goes_through_the_door_as_an_append() -> None:
+async def test_an_arrow_append_goes_through_the_door_as_an_append(now: int) -> None:
     store = _store(_CANDIDATES)
     conn = _held(MagicMock(write_arrow=True))
     conn.write_arrow_rows = AsyncMock(return_value=1)
@@ -238,7 +248,7 @@ async def test_an_arrow_append_goes_through_the_door_as_an_append() -> None:
             "office_key": ["sn_NC1"],
             "candidate": ["a"],
             "join_state_code": ["NC"],
-            EPOCH_COLUMN: pa.array([_NOW + 1], pa.int64()),
+            EPOCH_COLUMN: pa.array([now + 1], pa.int64()),
             GONE_COLUMN: [True],
         }
     )
@@ -248,7 +258,7 @@ async def test_an_arrow_append_goes_through_the_door_as_an_append() -> None:
         await store.write_arrow("ve_results", rows, plan, conn=conn)
     kwargs = conn.write_arrow_rows.await_args.kwargs
     assert kwargs["append"] is True and kwargs["delete"] is False and kwargs["conflict_columns"] == ()
-    assert _touches(conn) == [(_NOW + 1, ["NC"])]
+    assert _touches(conn) == [(now + 1, ["NC"])]
 
 
 # -- a delete appends a gone marker, never a DELETE -------------------------------------------------------------------
@@ -267,21 +277,21 @@ async def test_a_versioned_table_is_never_deleted_from() -> None:
     pool.execute.assert_not_called()
 
 
-async def test_a_gone_marker_is_an_insert_of_the_key_the_scope_and_a_newer_epoch() -> None:
+async def test_a_gone_marker_is_an_insert_of_the_key_the_scope_and_a_newer_epoch(now: int) -> None:
     conn = _held(MagicMock())
     conn.execute = AsyncMock(return_value="INSERT 0 2")
     store = _store(_CANDIDATES)
     async with CallerTransaction(conn):
         appended = await store.mark_gone(
-            "ve_results", [("sn_NC1", "a"), ("sn_NC1", "b")], epoch=_NOW + 9, scope="NC", max_rows=10, conn=conn
+            "ve_results", [("sn_NC1", "a"), ("sn_NC1", "b")], epoch=now + 9, scope="NC", max_rows=10, conn=conn
         )
         assert appended == 2
         [call] = conn.execute.await_args_list
-    assert _touches(conn) == [(_NOW + 9, ["NC"])]
+    assert _touches(conn) == [(now + 9, ["NC"])]
     sql, *params = call.args
     assert sql.startswith("INSERT INTO ve_results (office_key, candidate, join_state_code, epoch, gone) VALUES ($1")
     assert "ON CONFLICT" not in sql and "DELETE" not in sql
-    assert params == ["sn_NC1", "a", "NC", _NOW + 9, True, "sn_NC1", "b", "NC", _NOW + 9, True]
+    assert params == ["sn_NC1", "a", "NC", now + 9, True, "sn_NC1", "b", "NC", now + 9, True]
     with pytest.raises(ValueError, match="name the deletes' scope"):
         await store.mark_gone("ve_results", [("sn_NC1", "a")], epoch=1, scope=None, max_rows=10, conn=conn)
 
@@ -298,7 +308,7 @@ def test_a_run_marker_casts_its_prefix_to_text_by_the_database() -> None:
     assert "to_char(" in run_marker_insert_sql(["timestamp with time zone"], 0)
 
 
-async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_prefix() -> None:
+async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_prefix(now: int) -> None:
     conn = _held(MagicMock())
     conn.execute = AsyncMock(return_value="INSERT 0 1")
     conn.fetchrow = AsyncMock(return_value={"whole": None, "reach": None, "guard": "g", "noted": None})
@@ -312,15 +322,15 @@ async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_pref
                 {"join_state_code": "PA", "run_id": 7},
             ],
             conn=conn,
-            epoch=_NOW + 3,
+            epoch=now + 3,
         )
     assert marked == 2
-    assert _touches(conn) == [(_NOW + 3, ["PA"])]
+    assert _touches(conn) == [(now + 3, ["PA"])]
     statements = [call.args for call in conn.execute.await_args_list]
     inserts = [args for args in statements if args[0].startswith("INSERT INTO threetears_run_markers")]
     assert [args[1:] for args in inserts] == [
-        ("ve_projections", _NOW + 3, "PA", 7),
-        ("ve_projections", _NOW + 3, "PA", 8),
+        ("ve_projections", now + 3, "PA", 7),
+        ("ve_projections", now + 3, "PA", 8),
     ]
     # nothing deleted, nothing marked: the run markers are the delete (no no-row DELETE, no prefix marks)
     assert [args[0] for args in statements if args[0].startswith("DELETE")] == []
