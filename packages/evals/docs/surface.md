@@ -148,7 +148,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 92
+## Functions a host's code calls: 94
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -253,11 +253,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `gen.plan_draft`: The one call a rubric proposal sends, on either axis, built before anything is priced or made.
 - `gen.propose_draft`: Make an admitted rubric proposal on `axis` and read its draft.
 
-### `ops` (5)
+### `ops` (7)
 
 - `ops.schedule_create`: Store a new schedule at version 1, active from now.
+- `ops.schedule_pause`: Pause a schedule: its ticks launch nothing, and record no missed day, until it is resumed.
 - `ops.schedule_resume`: Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
 - `ops.schedule_run_now`: Run a schedule's stored launch now, by hand, as an `apparatus` launch.
+- `ops.schedule_update`: Edit a schedule: its declaration replaced, at the next version.
 - `ops.spend_by_mode`: What a scope's runs recorded spending, totalled by the mode their launch stated.
 - `ops.start_paid_call`: Start a host action's one paid model call: admitted against its cap in the call, made in a job.
 
@@ -853,10 +855,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 111 | a host implements it or hands it to the engine |
 | `action` | 19 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 106 | a function a host's own code calls, to make the engine act or do one step its way |
+| `invoked` | 108 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 281 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 548 | |
+| all | 550 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

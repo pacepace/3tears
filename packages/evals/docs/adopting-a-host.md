@@ -1868,8 +1868,10 @@ for the runs stored before a launch recorded one), and `spend_by_mode` totals a 
 report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
 
 ```python
-from threetears.evals.ops import schedule_resume, schedule_run_now, spend_by_mode
+from threetears.evals.ops import schedule_pause, schedule_resume, schedule_run_now, schedule_update, spend_by_mode
 
+paused = await schedule_pause(ops_host, "persona-nightly", scope_id)  # ticks launch nothing until it is resumed
+await schedule_update(ops_host, declaration, scope_id, version=paused.version)  # an edit, refused if it moved since
 await schedule_resume(ops_host, "persona-nightly", scope_id)  # after a suspension, once the cause is fixed
 started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an apparatus launch: a JobsStarted
 week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...

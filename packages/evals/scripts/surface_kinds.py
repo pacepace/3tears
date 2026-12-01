@@ -300,8 +300,10 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.kernel.RoleUsageLedger": "bound",
         # A schedule's operations a host's own code calls, and the outcome its sink is handed.
         "threetears.evals.ops.schedule_create": "invoked",
+        "threetears.evals.ops.schedule_pause": "invoked",
         "threetears.evals.ops.schedule_resume": "invoked",
         "threetears.evals.ops.schedule_run_now": "invoked",
+        "threetears.evals.ops.schedule_update": "invoked",
         "threetears.evals.ops.spend_by_mode": "invoked",
         "threetears.evals.ops.ScheduleOutcome": "received",
         "threetears.evals.schema.ScheduleDeclaration": "bound",

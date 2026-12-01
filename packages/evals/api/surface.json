@@ -7533,8 +7533,8 @@
     },
     "threetears.evals.ops.schedule_pause": {
       "kind": "async function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "schedule_pause(host: OpsHost, name: str, scope_id: str) -> EvalSchedule",
+      "tier": "host-contract"
     },
     "threetears.evals.ops.schedule_resume": {
       "kind": "async function",
@@ -7548,8 +7548,8 @@
     },
     "threetears.evals.ops.schedule_update": {
       "kind": "async function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "schedule_update(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int) -> EvalSchedule",
+      "tier": "host-contract"
     },
     "threetears.evals.ops.ScheduleOutcome": {
       "kind": "model",

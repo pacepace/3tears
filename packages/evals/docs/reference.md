@@ -849,10 +849,14 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
 - **`schedule_create`** · *host contract* · async function · Store a new schedule at version 1, active from now.
   <br>`schedule_create(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, created_by: str) -> EvalSchedule`
+- **`schedule_pause`** · *host contract* · async function · Pause a schedule: its ticks launch nothing, and record no missed day, until it is resumed.
+  <br>`schedule_pause(host: OpsHost, name: str, scope_id: str) -> EvalSchedule`
 - **`schedule_resume`** · *host contract* · async function · Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
   <br>`schedule_resume(host: OpsHost, name: str, scope_id: str) -> EvalSchedule`
 - **`schedule_run_now`** · *host contract* · async function · Run a schedule's stored launch now, by hand, as an `apparatus` launch.
   <br>`schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStarted`
+- **`schedule_update`** · *host contract* · async function · Edit a schedule: its declaration replaced, at the next version.
+  <br>`schedule_update(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int) -> EvalSchedule`
 - **`scope_history`** · *host contract* · function · One measure over time for each contestant in the scope, with its regressions flagged.
   <br>`scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed') -> HistoryResult`
 - **`spend_by_mode`** · *host contract* · async function · What a scope's runs recorded spending, totalled by the mode their launch stated.
