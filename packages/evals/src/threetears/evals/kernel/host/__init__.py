@@ -53,6 +53,7 @@ from threetears.evals.kernel.host.eval_host import (
     EvalHost,
     IgnoresTemplateFields,
     ModelListingReader,
+    PersonOperation,
     TemplateCaseFields,
     TemplateChecks,
 )
@@ -136,6 +137,7 @@ __all__ = [
     "ReplayMiss",
     "Bar",
     "DEFAULT_PASS_THRESHOLD",
+    "PersonOperation",
     "PassThreshold",
     "load_bar_registry",
     "AttestsPerson",

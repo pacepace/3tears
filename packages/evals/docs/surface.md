@@ -148,7 +148,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 94
+## Functions a host's code calls: 96
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -253,13 +253,15 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `gen.plan_draft`: The one call a rubric proposal sends, on either axis, built before anything is priced or made.
 - `gen.propose_draft`: Make an admitted rubric proposal on `axis` and read its draft.
 
-### `ops` (7)
+### `ops` (9)
 
 - `ops.schedule_create`: Store a new schedule at version 1, active from now.
+- `ops.schedule_fires`: A schedule's latest slot records, the latest due first.
 - `ops.schedule_pause`: Pause a schedule: its ticks launch nothing, and record no missed day, until it is resumed.
 - `ops.schedule_resume`: Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
 - `ops.schedule_run_now`: Run a schedule's stored launch now, by hand, as an `apparatus` launch.
 - `ops.schedule_update`: Edit a schedule: its declaration replaced, at the next version.
+- `ops.schedules_list`: Every schedule in a scope, oldest first.
 - `ops.spend_by_mode`: What a scope's runs recorded spending, totalled by the mode their launch stated.
 - `ops.start_paid_call`: Start a host action's one paid model call: admitted against its cap in the call, made in a job.
 
@@ -451,7 +453,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 281 values a reader is handed
+## Shapes: 284 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -696,16 +698,19 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (14)
+### Other (17)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
 - `schema.ClaimEvidence`: What a cell's claims are listed from and graded against, as its kind rendered it.
+- `schema.EvalSchedule`: One schedule, as stored: its declaration at its current version, and whether it may launch.
+- `schema.EvalScheduleFire`: What one tick decided for one due slot of one schedule, and how its launch ended.
 - `schema.GradedClaim`: One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `schema.Segment`: One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
 - `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
+- `kernel.host.PersonOperation`: The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
 - `run.Regrade`: What re-grading one stored result found, and whether it was written.
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
 - `analysis.RegressionFlag`: A descriptive verdict on the change from the previous point in the series.
@@ -855,10 +860,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 111 | a host implements it or hands it to the engine |
 | `action` | 19 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 108 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 281 | a value someone is handed and reads |
+| `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
+| `received` | 284 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 550 | |
+| all | 555 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

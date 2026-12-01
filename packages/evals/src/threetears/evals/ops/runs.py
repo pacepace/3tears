@@ -15,7 +15,7 @@ from pydantic import Field, model_validator
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.kernel.errors import EvalServiceError, ValidationFailedError
-from threetears.evals.kernel.host import EvalHost
+from threetears.evals.kernel.host import EvalHost, PersonOperation
 from threetears.evals.schema.models import (
     DEFAULT_LAUNCH_K_RUNS,
     CalibrationRating,
@@ -74,7 +74,7 @@ log = get_logger(__name__)
 
 #: The catalogue action that records a person's rating relayed by a caller: its ``Action`` name, and the
 #: ``operation`` the host's ``attests_person`` check is asked about.
-RESULT_RATE_PERSON_ACTION: Final = "result_rate_person"
+RESULT_RATE_PERSON_ACTION: Final[PersonOperation] = "result_rate_person"
 
 
 class TemplateLine(EvalBaseModel):
@@ -901,7 +901,7 @@ def attested_person(
     scope_id: str,
     collected_by: str,
     person: str,
-    operation: str,
+    operation: PersonOperation,
     what: str,
     unchecked_remedy: str,
     refused_remedy: str,
@@ -909,9 +909,8 @@ def attested_person(
     """The person's name as the host knows them, when the host attests ``collected_by`` relaying their ``what``.
 
     The one trust boundary every operation that records something as a person's, on a caller's word, passes: a
-    person's rating (``result_rate_person``), a label from the label queue (``label_queue_rate``), a blind-read or
-    claim-read answer (``blind_read_answer``, ``claim_read_answer``), a person's campaign call (``campaign_record``)
-    and an authored judge case, whose verdict is read as its author's label (``judge_case_author``).
+    person's rating, a label from the label queue, a blind-read or claim-read answer, a person's campaign call and an
+    authored judge case, whose verdict is read as its author's label (:data:`~threetears.evals.kernel.host.PersonOperation`).
     The engine never decides it: the host's check (``EvalHost.attests_person``) does. A refusal is logged as a
     warning, so an operator sees it, and raised to the caller; the operation writes nothing.
 
@@ -921,7 +920,7 @@ def attested_person(
     :param scope_id: The scope the write would land in, as the host resolved it for the call.
     :param collected_by: The calling identity that relays it, as the host resolved it.
     :param person: Who the caller says it is from, in the caller's spelling.
-    :param operation: The catalogue action asking (``label_queue_rate``, ``result_rate_person``, ...): the host's
+    :param operation: The catalogue action asking: the host's
         check is asked about it, so a host may vouch a person for one operation and not another, and its log event
         and refusal name it (``eval.<operation> refused ...``).
     :param what: What is relayed, as a refusal words it after "no" and "a" (``rating``, ``judge case``,

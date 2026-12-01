@@ -179,9 +179,10 @@ pass it to every entrypoint. It holds:
   your word on who may (it is the one check every such action asks; see "Blind reads through your host" below):
   `attests_person=<check>`, called as `check(scope_id=, caller=, person=, operation=)` (`AttestsPerson`, from
   `threetears.evals.kernel.host`). It returns your own name for that person when that caller relays their ratings,
-  and `None` otherwise. `operation` is the catalogue action asking (`result_rate_person`, `label_queue_rate`,
-  `blind_read_answer`, `claim_read_answer`, `campaign_record`, `judge_case_author`), so you may vouch a person for one
-  and not another ("Labels through your host" below); it is required, so a check written without it raises
+  and `None` otherwise. `operation` is the catalogue action asking, a `PersonOperation` (`threetears.evals.kernel.host`,
+  the one list of them), so you may vouch a person for one
+  and not another ("Labels through your host" below); name those you vouch for and refuse the rest, so one added later
+  is refused until you decide on it. It is required, so a check written without it raises
   `TypeError` on the first call, and nothing is written. The `result_rate_person` action asks it before it reads anything, and stores the rating under
   the name you return, so two spellings you know as one person are one rater. On `None`, or with no check (`None`, the
   default), the call is refused (`refused`, 403), a warning names the caller, the person and the scope, and nothing
@@ -1868,10 +1869,20 @@ for the runs stored before a launch recorded one), and `spend_by_mode` totals a 
 report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
 
 ```python
-from threetears.evals.ops import schedule_pause, schedule_resume, schedule_run_now, schedule_update, spend_by_mode
+from threetears.evals.ops import (
+    schedule_fires,
+    schedule_pause,
+    schedule_resume,
+    schedule_run_now,
+    schedule_update,
+    schedules_list,
+    spend_by_mode,
+)
 
-paused = await schedule_pause(ops_host, "persona-nightly", scope_id)  # ticks launch nothing until it is resumed
-await schedule_update(ops_host, declaration, scope_id, version=paused.version)  # an edit, refused if it moved since
+[schedule] = [each for each in await schedules_list(ops_host, scope_id) if each.declaration.name == "persona-nightly"]
+slots = await schedule_fires(ops_host, "persona-nightly", scope_id, limit=10)  # the latest due first: what each decided
+await schedule_pause(ops_host, "persona-nightly", scope_id)  # ticks launch nothing until it is resumed
+await schedule_update(ops_host, declaration, scope_id, version=schedule.version)  # an edit, refused if it moved since
 await schedule_resume(ops_host, "persona-nightly", scope_id)  # after a suspension, once the cause is fixed
 started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an apparatus launch: a JobsStarted
 week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...
@@ -2142,16 +2153,25 @@ an agent you trust still relays a person's rating, blind-read answer or campaign
 the operation refused, and nothing is written for it:
 
 ```python
-def attests_person(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+from threetears.evals.kernel.host import PersonOperation
+
+RELAYED: frozenset[PersonOperation] = frozenset({"result_rate_person", "blind_read_answer", "campaign_record"})
+
+
+def attests_person(*, scope_id: str, caller: str, person: str, operation: PersonOperation) -> str | None:
     if operation == "label_queue_rate":
         # a label is vouched only for an owner's own authenticated session, never relayed
         own_session = caller == f"web-session:{person}"
         return person if own_session and accounts.owns(scope_id, person) else None
-    # every other person-tier write: relayed in good faith by an agent you trust, under your name for the person
-    return accounts.canonical(person) if caller in trusted_relays else None
+    if operation in RELAYED:
+        # relayed in good faith by an agent you trust, under your name for the person
+        return accounts.canonical(person) if caller in trusted_relays else None
+    return None  # every other operation, one added later included
 ```
 
-A check that vouches for every caller makes any caller's opinion a person's label.
+`PersonOperation` is every operation that asks, and a type checker refuses a misspelt one. A check that ends by vouching
+vouches for every operation added later; end it by refusing. A check that vouches for every caller makes any caller's
+opinion a person's label.
 
 
 ## Campaign reports: what your host supplies

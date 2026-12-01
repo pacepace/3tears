@@ -768,13 +768,13 @@
     },
     "threetears.evals.schema.EvalSchedule": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "EvalSchedule(schema_minor: DurableSchemaMinor = 13, id: str, doc_type: Literal['eval_schedule'] = 'eval_schedule', schema_version: DurableSchemaVersion = 17, scope_id: str, version: int, declaration: ScheduleDeclaration, spend_mode: Literal['monitoring'] = 'monitoring', paused: bool = False, suspended: ScheduleSuspension | None = None, active_since: str, created_by: str, created_at: str, updated_at: str)",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.EvalScheduleFire": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "EvalScheduleFire(schema_minor: CoreSchemaMinor = 25, id: str, doc_type: Literal['eval_schedule_fire'] = 'eval_schedule_fire', schema_version: CoreSchemaVersion = 15, scope_id: str, schedule_id: str, schedule_version: int, slot: str, due_at: str, decided_at: str, day: str, spend_mode: SpendMode = 'monitoring', state: FireState, outcome: FireOutcome | None = None, reason: str | None = None, launch_id: str | None = None, run_ids: list[str] = list(), reserved_usd: float = 0.0, boundary: list[str] = list(), settled_at: str | None = None, reported: bool = False)",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.EvalTemplate": {
       "kind": "model",
@@ -3589,6 +3589,11 @@
     "threetears.evals.kernel.host.PassThreshold": {
       "kind": "dataclass",
       "signature": "PassThreshold(behavior: str, threshold: int, rationale: str)",
+      "tier": "host-contract"
+    },
+    "threetears.evals.kernel.host.PersonOperation": {
+      "kind": "literal",
+      "signature": "'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'judge_case_author'",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.host.ProductionDepartureReader": {
@@ -7528,8 +7533,8 @@
     },
     "threetears.evals.ops.schedule_fires": {
       "kind": "async function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "schedule_fires(host: OpsHost, name: str, scope_id: str, *, limit: int = 30) -> list[EvalScheduleFire]",
+      "tier": "host-contract"
     },
     "threetears.evals.ops.schedule_pause": {
       "kind": "async function",
@@ -7563,8 +7568,8 @@
     },
     "threetears.evals.ops.schedules_list": {
       "kind": "async function",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "schedules_list(host: OpsHost, scope_id: str) -> list[EvalSchedule]",
+      "tier": "host-contract"
     },
     "threetears.evals.ops.ScheduleSink": {
       "kind": "protocol",

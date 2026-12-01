@@ -37,7 +37,7 @@ from pydantic import Field
 from threetears.evals.analysis.blind_read import SHEET_INSTRUCTIONS, blind_sheet, sheet_criterion
 from threetears.evals.analysis.label_queue import LabelPopulation, QueuedOutput, label_handle, label_population
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
-from threetears.evals.kernel.host.eval_host import EvalHost
+from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.ops.blind_reads import FIND_BLIND_READ, blind_read_answer
@@ -66,7 +66,7 @@ log = get_logger(__name__)
 
 #: The catalogue action that records a person's label of a queue item: its ``Action`` name, and the
 #: ``operation`` the host's ``attests_person`` check is asked about.
-LABEL_QUEUE_RATE_ACTION: Final = "label_queue_rate"
+LABEL_QUEUE_RATE_ACTION: Final[PersonOperation] = "label_queue_rate"
 
 #: What a page tells the person labelling judged outputs, in one paragraph.
 LABEL_INSTRUCTIONS: Final = (

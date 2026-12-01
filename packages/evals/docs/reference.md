@@ -117,6 +117,8 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`EvalBaseModel`** · model · Base model for the eval engine's own Pydantic models.
 - **`EvalResult`** · *host contract* · model · One test case x one model x one k-iteration.
 - **`EvalRun`** · *host contract* · model · One execution of a template (or explicit test case set) against one candidate model.
+- **`EvalSchedule`** · *host contract* · model · One schedule, as stored: its declaration at its current version, and whether it may launch.
+- **`EvalScheduleFire`** · *host contract* · model · What one tick decided for one due slot of one schedule, and how its launch ended.
 - **`EvalTemplate`** · *host contract* · model · Abstract scenario blueprint — subject-agnostic, domain-level.
 - **`EvalTestCase`** · *host contract* · model · Concrete, immutable inputs generated from an `EvalTemplate`.
 - **`EvalTrace`** · *host contract* · model · The candidate's output, what its judge read, and the OTel spans — stored beside a result, not inside it.
@@ -431,6 +433,8 @@ The host contract — what a consuming product declares, and what the engine nev
   <br>`Callable[[ClaimView], 'Mapping[str, float | bool]']`
 - **`CompletionRole`** · *host contract* · literal · The apparatus roles the engine asks a host for a completion client in.
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
+- **`PersonOperation`** · *host contract* · literal · The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
+  <br>`'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'judge_case_author'`
 
 **Constants**
 
@@ -849,6 +853,8 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`runs_list(host: EvalHost, scope_id: str, *, status: str | None = None, include_archived: bool = False, label: str | None = None, spend_mode: SpendMode | Literal['not_stated'] | None = None, cursor: str | None = None, limit: int = 100) -> RunListing`
 - **`schedule_create`** · *host contract* · async function · Store a new schedule at version 1, active from now.
   <br>`schedule_create(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, created_by: str) -> EvalSchedule`
+- **`schedule_fires`** · *host contract* · async function · A schedule's latest slot records, the latest due first.
+  <br>`schedule_fires(host: OpsHost, name: str, scope_id: str, *, limit: int = 30) -> list[EvalScheduleFire]`
 - **`schedule_pause`** · *host contract* · async function · Pause a schedule: its ticks launch nothing, and record no missed day, until it is resumed.
   <br>`schedule_pause(host: OpsHost, name: str, scope_id: str) -> EvalSchedule`
 - **`schedule_resume`** · *host contract* · async function · Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
@@ -857,6 +863,8 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`schedule_run_now(host: OpsHost, name: str, scope_id: str) -> JobsStarted`
 - **`schedule_update`** · *host contract* · async function · Edit a schedule: its declaration replaced, at the next version.
   <br>`schedule_update(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, version: int) -> EvalSchedule`
+- **`schedules_list`** · *host contract* · async function · Every schedule in a scope, oldest first.
+  <br>`schedules_list(host: OpsHost, scope_id: str) -> list[EvalSchedule]`
 - **`scope_history`** · *host contract* · function · One measure over time for each contestant in the scope, with its regressions flagged.
   <br>`scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed') -> HistoryResult`
 - **`spend_by_mode`** · *host contract* · async function · What a scope's runs recorded spending, totalled by the mode their launch stated.

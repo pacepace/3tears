@@ -20,7 +20,7 @@ from typing import Annotated, Final, Literal, Self
 from pydantic import Field, model_validator
 
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
-from threetears.evals.kernel.host import EvalHost
+from threetears.evals.kernel.host import EvalHost, PersonOperation
 from threetears.evals.kernel.judge_cases import JUDGE_KIND, AuthoredVerdict, judge_case_of
 from threetears.evals.kernel.remedies import FIND_TEMPLATE
 from threetears.evals.ops.host import OpsHost
@@ -154,7 +154,7 @@ class JudgeCaseAuthor(EvalBaseModel):
 
 #: The catalogue action that authors a judge case for a person: its ``Action`` name, and the ``operation`` the
 #: host's ``attests_person`` check is asked about.
-JUDGE_CASE_AUTHOR_ACTION: Final = "judge_case_author"
+JUDGE_CASE_AUTHOR_ACTION: Final[PersonOperation] = "judge_case_author"
 
 #: What a caller authoring a judge case does when the host vouches for no one.
 _AUTHOR_UNCHECKED_REMEDY = (

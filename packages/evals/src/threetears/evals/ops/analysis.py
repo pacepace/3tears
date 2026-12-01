@@ -116,7 +116,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.storage import CampaignsPage
 from threetears.evals.kernel.provider import describe_failure, traceback_is_safe
 from threetears.evals.kernel.refusals import job_refusal
-from threetears.evals.kernel.host import EvalHost, HostProfile
+from threetears.evals.kernel.host import EvalHost, HostProfile, PersonOperation
 from threetears.evals.ops.analyst import snapshot_input
 from threetears.evals.ops.host import AnalysisGeneration, OpsHost
 from threetears.evals.ops.jobs import JobHandle, JobsStarted, analysis_job_id, generation_key
@@ -137,7 +137,7 @@ log = get_logger(__name__)
 
 #: The catalogue action that records a campaign call: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
-CAMPAIGN_RECORD_ACTION: Final = "campaign_record"
+CAMPAIGN_RECORD_ACTION: Final[PersonOperation] = "campaign_record"
 
 
 #: The most characters a campaign's name may hold when it is created or renamed: a qualifier beside the title code
