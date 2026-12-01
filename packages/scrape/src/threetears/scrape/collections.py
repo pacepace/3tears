@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from datetime import datetime
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal, cast, get_args
 
 from threetears.core.backends.protocol import DurableStore
@@ -41,12 +42,14 @@ from threetears.core.collections.base import (
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import CoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.observe import contain, get_logger
 from uuid_utils import uuid7
 
 from .driver import NavStep
 from .extraction import FieldSchema
-from .migrations import LEGACY_EMPTY_ENRICHMENT_FAILURE
+from .migrations import legacy_enrichment_translation
+from threetears.core.tenancy import no_tenant
 
 __all__ = [
     "ENRICHMENT_STATUSES",
@@ -523,42 +526,6 @@ EnrichmentStatus = Literal["enriched", "failed"]
 ENRICHMENT_STATUSES: frozenset[str] = frozenset(get_args(EnrichmentStatus))
 
 
-def _legacy_enrichment_translation(row: dict[str, Any]) -> dict[str, Any]:
-    """The enrichment fields a pre-0.55.0 row must read as, or ``{}`` when it needs none.
-
-    The read-side half of ``migrations.v013_extraction_enrichment_status``, with the same
-    rules. v013 translates L3 once. A copy of a row cached in L1 or L2 before v013 ran is
-    not in L3, so v013 cannot reach it, and nothing in 3tears re-keys or wipes a
-    collection's cache when its stored shape changes. Such a copy carries notes and no
-    status, and read as-is it says "never ran" beside ``{}`` -- the ambiguity v013 removes.
-    Every tier builds its entity through :class:`ScrapeExtraction`'s constructor, so this
-    runs at that one point and a cached copy reads exactly as its L3 row now does.
-
-    A row that has a status is never touched, and neither is one with no notes (the pass
-    never ran). A current writer always sets the status beside the notes, so only a row
-    written before 0.55.0 reaches the translation.
-
-    :param row: the raw row, after defaults
-    :ptype row: dict[str, Any]
-    :return: the fields to overwrite, or ``{}``
-    :rtype: dict[str, Any]
-    """
-    translation: dict[str, Any] = {}
-    raw_notes = row.get("enrichment_notes")
-    if row.get("enrichment_status") is None and raw_notes is not None:
-        notes = _decode_json_field(raw_notes, None)
-        # ``"{}"`` is the empty object double-encoded as a JSON string, which v013 matches too.
-        if notes == {} or notes == "{}":
-            translation = {
-                "enrichment_status": "failed",
-                "enrichment_notes": None,
-                "enrichment_failure": LEGACY_EMPTY_ENRICHMENT_FAILURE,
-            }
-        else:
-            translation = {"enrichment_status": "enriched"}
-    return translation
-
-
 class ScrapeExtraction(BaseEntity):
     """One row per fetch -- the actual output.
 
@@ -597,7 +564,7 @@ class ScrapeExtraction(BaseEntity):
         normalized.setdefault("enrichment_notes", None)
         normalized.setdefault("enrichment_status", None)
         normalized.setdefault("enrichment_failure", None)
-        normalized.update(_legacy_enrichment_translation(normalized))
+        normalized.update(legacy_enrichment_translation(normalized))
         normalized.setdefault("validation_status", "needs_review")
         super().__init__(normalized, is_new=is_new, collection=collection)
 
@@ -755,7 +722,8 @@ class ScrapeCollection(BaseCollection[EntityT]):
         :return: nothing
         :rtype: None
         """
-        self._rows: dict[Any, dict[str, Any]] = {}
+        # the no-L3 fallback (unit tests, local dev): a read-only snapshot replaced whole
+        self._rows: Mapping[Any, dict[str, Any]] = EMPTY
         super().__init__(registry, config, nats_client)
 
     @property
@@ -869,7 +837,7 @@ class ScrapeCollection(BaseCollection[EntityT]):
             pk_value = data.get(pk_column)
             if pk_value is None:
                 raise ValueError(f"{type(self).__name__}: save_to_store() row is missing its primary key {pk_column!r}")
-            self._rows[pk_value] = dict(data)
+            self._rows = with_entry(self._rows, pk_value, dict(data))
             result = 1
         return result
 
@@ -879,7 +847,7 @@ class ScrapeCollection(BaseCollection[EntityT]):
         if store is not None:
             await store.delete(self.table_name, {self._single_pk_column(): entity_id})
             return
-        self._rows.pop(entity_id, None)
+        self._rows = without_entry(self._rows, entity_id)
 
     def serialize(self, data: dict[str, Any]) -> bytes:
         """Serialize a row dict to JSON bytes for the L2 (NATS KV) cache tier."""
@@ -941,6 +909,8 @@ class ScrapeCollection(BaseCollection[EntityT]):
 class ScrapeTargetCollection(ScrapeCollection[ScrapeTarget]):
     """Collection of onboarded scrape targets, keyed by ``target_id``."""
 
+    tenancy = no_tenant("the platform scrape catalogue; rows carry no customer column")
+
     primary_key_column = "target_id"
 
     @property
@@ -956,6 +926,8 @@ class ScrapeTargetCollection(ScrapeCollection[ScrapeTarget]):
 
 class ScrapeRecipeCollection(ScrapeCollection[ScrapeRecipe]):
     """Collection of extraction recipes, one per target, keyed by ``target_id``."""
+
+    tenancy = no_tenant("the platform scrape catalogue; rows carry no customer column")
 
     primary_key_column = "target_id"
     datetime_columns: ClassVar[frozenset[str]] = ScrapeCollection.datetime_columns | {
@@ -976,6 +948,8 @@ class ScrapeRecipeCollection(ScrapeCollection[ScrapeRecipe]):
 
 class ScrapeExtractionCollection(ScrapeCollection[ScrapeExtraction]):
     """Collection of per-fetch extraction rows, keyed by uuid7 ``id``."""
+
+    tenancy = no_tenant("the platform scrape catalogue; rows carry no customer column")
 
     datetime_columns: ClassVar[frozenset[str]] = ScrapeCollection.datetime_columns | {"retrieved_at"}
 

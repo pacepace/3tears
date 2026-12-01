@@ -11,6 +11,8 @@ from sqlalchemy import Boolean, Column, DateTime, Integer, MetaData, Numeric, St
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB
 from sqlalchemy.sql.sqltypes import UUID as SAUuid
 
+from threetears.interfaces.keyed import Selected, quote_identifier
+from threetears.interfaces.keyed.rows import KeyColumn
 from threetears.core.backends.protocol import parse_rowcount
 from threetears.core.backends.schema_sql import decode_vector as _decode_vector, encode_vector as _encode_vector
 from threetears.core.collections.base import NATS_CLIENT_FROM_REGISTRY, BaseCollection
@@ -18,10 +20,14 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import require_pgvector
 from threetears.core.config import CoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.keyed.point import read_row
+from threetears.core.keyed.writes import delete_keyed
 from threetears.core.serialization import deserialize_from_json, serialize_to_json
 from threetears.observe import get_logger
 
 from threetears.core.data.schema import TableDef
+from threetears.core.eviction import Declared, Policy
+from threetears.core.cache.l1_lru import L1_EVICTION_INFO
 
 __all__ = [
     "create_dynamic_collection",
@@ -117,20 +123,6 @@ def _stored_row(data: dict[str, Any], wall_clock_columns: frozenset[str]) -> dic
     }
 
 
-def _build_fetch_sql(table_name: str, pk_column: str) -> str:
-    """build SELECT SQL for fetching single entity by primary key.
-
-    :param table_name: name of database table
-    :ptype table_name: str
-    :param pk_column: primary key column name
-    :ptype pk_column: str
-    :return: parameterized SELECT SQL string
-    :rtype: str
-    """
-    result = f"SELECT * FROM {table_name} WHERE {pk_column} = $1"
-    return result
-
-
 def _build_upsert_sql(
     table_name: str,
     columns: list[str],
@@ -173,20 +165,6 @@ def _build_upsert_sql(
     return result
 
 
-def _build_delete_sql(table_name: str, pk_column: str) -> str:
-    """build DELETE SQL for removing entity by primary key.
-
-    :param table_name: name of database table
-    :ptype table_name: str
-    :param pk_column: primary key column name
-    :ptype pk_column: str
-    :return: parameterized DELETE SQL string
-    :rtype: str
-    """
-    result = f"DELETE FROM {table_name} WHERE {pk_column} = $1"
-    return result
-
-
 def _build_sa_metadata(table_def: TableDef) -> Any:
     """build SQLAlchemy MetaData for L1 cache initialization.
 
@@ -220,11 +198,20 @@ def _build_sa_metadata(table_def: TableDef) -> Any:
         else:
             sa_type = sa_type_map.get(col.column_type, String(255))
         sa_columns.append(Column(col.name, sa_type, primary_key=col.primary_key, nullable=col.nullable))
-    Table(table_def.name, metadata, *sa_columns)
+    Table(
+        table_def.name,
+        metadata,
+        *sa_columns,
+        info={
+            L1_EVICTION_INFO: Declared(
+                Policy.EVICTABLE, "a dynamic collection's rows cached on a read by key; a miss reads L2/L3 and refills"
+            )
+        },
+    )
     return metadata
 
 
-def _find_pk_column(table_def: TableDef) -> str:
+def _find_pk_column(table_def: TableDef) -> KeyColumn:
     """find primary key column name from table definition.
 
     :param table_def: table definition with column metadata
@@ -276,12 +263,20 @@ def create_dynamic_collection(
     pk_column = _find_pk_column(table_def)
     field_types = _build_field_types(table_def)
     column_names = [col.name for col in table_def.columns]
+    shape_columns = tuple((col.name, col.column_type) for col in table_def.columns)
     vector_columns = frozenset(col.name for col in table_def.columns if col.column_type == "vector")
+    # a vector column read as its text, as the write binds it: asyncpg has no vector codec, and where no
+    # ``init_connection`` registered a text one (a raw pool, the integration guide's shape) it reads PostgreSQL's
+    # extension type as text but refuses YugabyteDB's built-in ``vector`` (OID 8078: "unhandled standard data type");
+    # the cast reads the same text on either engine, whatever the pool registered
+    read_columns: list[str | Selected] | None = (
+        [Selected(f"t.{quote_identifier(col)}::text", col) if col in vector_columns else col for col in column_names]
+        if vector_columns
+        else None
+    )
     wall_clock_columns = frozenset(col.name for col in table_def.columns if col.column_type == "timestamp")
     instant_columns = frozenset(col.name for col in table_def.columns if col.column_type == "timestamptz")
-    fetch_sql = _build_fetch_sql(tbl_name, pk_column)
     upsert_sql = _build_upsert_sql(tbl_name, column_names, pk_column, vector_columns)
-    delete_sql = _build_delete_sql(tbl_name, pk_column)
     sa_metadata = _build_sa_metadata(table_def)
 
     # initialize L1 backend with table schema if available
@@ -301,6 +296,8 @@ def create_dynamic_collection(
         # a ``timestamptz`` column names an instant: normalised aware on every cache write and
         # rehydrated on every L2 read, as any collection's declared timestamp columns are
         datetime_columns: ClassVar[frozenset[str]] = instant_columns
+        # its L2 shape tag (threetears.core.collections.l2_shape) covers the table definition's columns, in order
+        l2_shape_columns: ClassVar[tuple[tuple[str, str], ...]] = shape_columns
 
         @property
         def table_name(self) -> str:
@@ -330,10 +327,10 @@ def create_dynamic_collection(
             pool = self.l3_pool
             if pool is None:
                 return None
-            rows = await pool.fetch(fetch_sql, entity_id)
-            if not rows:
+            found = await read_row(pool, tbl_name, by={pk_column: entity_id}, columns=read_columns)
+            if found is None:
                 return None
-            result = dict(rows[0])
+            result = found
             for vec_col in vector_columns:
                 if vec_col in result:
                     result[vec_col] = _decode_vector(result[vec_col])
@@ -398,7 +395,7 @@ def create_dynamic_collection(
             pool = self.l3_pool
             if pool is None:
                 return
-            await pool.execute(delete_sql, entity_id)
+            await delete_keyed(pool, tbl_name, by={pk_column: entity_id})
 
         def serialize(self, data: dict[str, Any]) -> bytes:
             """serialize entity data to JSON bytes for L2 cache.

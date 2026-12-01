@@ -49,6 +49,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid7
 
+from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.keyed import read_row
 from threetears.observe import get_logger
 
 __all__ = [
@@ -139,10 +141,10 @@ async def ensure_platform_builtin_tool_user_role(
             "has no l3_pool bound; cannot resolve or create the role",
         )
     # cache-bypass: a lookup by name, which no cache tier is keyed on, made once
-    # at platform bootstrap through the Collection's own pool.
-    existing = await pool.fetchrow(
-        "SELECT role_id FROM roles WHERE name = $1",
-        PLATFORM_BUILTIN_TOOL_USER_ROLE_NAME,
+    # at platform bootstrap through the Collection's own pool: the platform role by
+    # its name, through the collection's own keyed read (uq_roles_platform_name)
+    existing = await read_row(
+        pool, "roles", by={"name": PLATFORM_BUILTIN_TOOL_USER_ROLE_NAME, "customer_id": None}, records=True
     )
     if existing is not None:
         result: UUID = existing["role_id"] if isinstance(existing["role_id"], UUID) else UUID(str(existing["role_id"]))
@@ -164,16 +166,18 @@ async def ensure_platform_builtin_tool_user_role(
     # caller that writes a roles-shaped permissions payload.
     # cache-bypass: a row no tier holds yet, written once at platform bootstrap;
     # a later read by id pulls it through the Collection's tiers.
+    # stamped (ROW_STAMPED): the row carries its write's epoch, a fresh stamp of its own statement
     await pool.execute(
         "INSERT INTO roles ("
         "role_id, name, description, permissions, is_builtin, "
-        "date_created, date_updated"
-        ") VALUES ($1, $2, $3, $4::jsonb, TRUE, $5, $5)",
+        "date_created, date_updated, epoch"
+        ") VALUES ($1, $2, $3, $4::jsonb, TRUE, $5, $5, $6)",
         new_id,
         PLATFORM_BUILTIN_TOOL_USER_ROLE_NAME,
         PLATFORM_BUILTIN_TOOL_USER_ROLE_DESCRIPTION,
         _json.dumps(PLATFORM_BUILTIN_TOOL_USER_ROLE_PERMISSIONS),
         now,
+        CallerTransaction.stamp_for(None, "roles"),
     )
     # the table carries a write generation: announce the row, in one advance, so a pod following
     # ``roles`` hears the insert rather than finding an advance with no row and dropping the table

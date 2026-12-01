@@ -34,8 +34,8 @@ from threetears.evals.analysis import (
 )
 from threetears.evals.analysis.report.build import CHECK_PROOF_WORDS, NOT_SHOWN_TO_MEASURE, analysis_lead
 from threetears.evals.analysis.report.campaign.names import measure_name_of
-from threetears.evals.analysis.report_arms import fact_arms
-from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.report.fact_arms import fact_arms
+from threetears.evals.analysis.report.input_build import report_input
 from threetears.evals.analysis.report.words import (
     PASS_RATE,
     campaign_arm_tags,
@@ -48,6 +48,7 @@ from threetears.evals.analysis.report.words import (
 from threetears.evals.analysis.report.model import DisclosureBlock, ReportBlock, TableBlock
 from threetears.evals.analysis.report.parts.words import reading_words
 from threetears.evals.analysis.style import CANNOT_TELL_APART, cannot_tell_apart, lint_prose
+from threetears.evals import Eval
 from threetears.evals.quick.files import load_evals
 from threetears.evals.quick.result import Result
 
@@ -103,6 +104,7 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
                 (runnable,) = load_evals(copy / file)
             else:
                 runnable = getattr(load(copy / file, Path(file).stem, monkeypatch), attribute)
+            assert isinstance(runnable, Eval), (name, attribute)
             result = asyncio.run(runnable.run(store=":memory:"))
         (lead,) = _said(result.page.blocks, "verdict", "answer")
         (verdict,) = _said(result.report.blocks, "verdict", "header")
@@ -204,15 +206,15 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
 def test_a_margin_lead_opens_on_its_cell_s_reading_then_says_an_arm_lies_below_the_control() -> None:
     """qwen3.8-flash's interval on its drop lies wholly below zero and within the 15-point margin: the lead opens on the
     reading in the scorecard cell's own term, as 1017's does, then says it lies below September, September the
-    subject of its own count. Every figure reads at the pass rate's whole points, as Kairo's pages print it (number
-    policy, rule 2)."""
+    subject of its own count. Every figure reads at the pass rate's tenth of a point, as Kairo's pages print it (number
+    policy, rule 2: two significant figures of its narrowest interval's width, 7.0 points)."""
     page = kairo_page()
     (lead,) = _said(page.blocks, "verdict", "answer")
     assert lead.text == (
         "Pass rate: qwen3.8-flash against September no worse than the margin, though below September. Of 897 trials, "
-        "September passed 765. Of 895, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 3 and 11 "
+        "September passed 765. Of 895, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 3.4 and 10.8 "
         "points worse. Pass rate: 1017 against September no worse than the margin. Of 897 trials each, September "
-        "passed 765 and 1017 738. The interval allows 1017 to be as much as 6 points worse or 1 better."
+        "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better."
     )
     # Each arm's first clause carries its scorecard cell's reading term, word for word.
     (rows,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects"]

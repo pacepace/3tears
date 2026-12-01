@@ -13,12 +13,14 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Coroutine, Final, Iterable
 from uuid import NAMESPACE_DNS, UUID, uuid5, uuid7
 
 from datetime import timedelta
 
 from pydantic import BaseModel, ValidationError
+from threetears.core.frozen_state import frozen, with_entry, without_entries
 from threetears.core.collections.tier_reads import hold_tier_reads_timer, release_tier_reads_timer
 from threetears.core.tool_wire.context import CallContext, bind_log_context
 from threetears.core.tool_wire.messages import (
@@ -37,6 +39,7 @@ from threetears.core.tool_wire.messages import (
 
 from threetears.agent.audit import AuditEvent, publish_audit
 from threetears.agent.tools.base_tool import TearsTool, ToolResult
+from threetears.agent.tools.call_updates import CallUpdatePublisher, mesh_call_context
 from threetears.agent.tools.call_scope import (
     ToolCallScope,
     build_call_scope,
@@ -68,7 +71,7 @@ from threetears.agent.tools.config import (
 from threetears.agent.tools.engagement_resolver import HubEngagementScopeResolver
 from threetears.agent.tools.object_resolver import HubObjectResolver, ObjectResolutionCache
 from threetears.core.namespaces import build_tool_namespace_name
-from threetears.core.coordination.replay_guard import ReplayGuard
+from threetears.core.coordination.replay_guard import ReplayGuard, ReplayLedger
 from threetears.core.security import (
     IDENTITY_REFUSED,
     IDENTITY_REFUSED_MESSAGE,
@@ -105,9 +108,9 @@ from threetears.nats import (
     inbox_prefix_for,
     kv_key_scope_for,
     nats_user_jwt_ttl_seconds,
+    progress_subject_is_owned_by_pod,
     result_subject_is_owned_by_pod,
     result_subject_prefix_for_pod,
-    set_default_namespace,
 )
 from threetears.nats.errors import NatsClientError, PublishError, RequestError, SubscribeError
 from threetears.observe import (
@@ -700,7 +703,7 @@ class ToolServer:
         customer_id: UUID | None = None,
         jwks_provider: Callable[[], dict[str, Any]] | None = None,
         jwks_refresh: Callable[[], Awaitable[bool]] | None = None,
-        assertion_replay_guard: "ReplayGuard | None" = None,
+        assertion_replay_guard: "ReplayLedger | None" = None,
         assertion_replay_anchor: "ReplayAnchor | None" = None,
         object_store: "ObjectStore | None" = None,
         object_resolver: "ObjectResolver | None" = None,
@@ -892,7 +895,7 @@ class ToolServer:
             verify time either way: a pod with no guard refuses every call rather than skipping
             single-use enforcement. An injected guard must be sized for this pod's assertion
             leeway
-        :ptype assertion_replay_guard: ReplayGuard | None
+        :ptype assertion_replay_guard: ReplayLedger | None
         :raises ValueError: when neither ``nats_url`` nor
             ``nats_client`` carries a usable value, ``max_concurrent_calls`` /
             ``max_call_seconds`` is set to a non-positive value, ``max_calls_in_flight`` is below 1,
@@ -981,7 +984,7 @@ class ToolServer:
         # the causes of temporary refusals already logged in their current episode, so each is
         # logged once however many heartbeats and polls repeat it; a cause leaves the set when a
         # reply stops carrying it, so its next episode is logged too.
-        self._temporary_causes_logged: set[str] = set()
+        self._temporary_causes_logged: frozenset[str] = frozenset()
         # whether this pod has logged that the registry answering its discovery is older than it.
         self._older_registry_logged = False
         self._heartbeat_interval = heartbeat_interval
@@ -1015,14 +1018,15 @@ class ToolServer:
         # every per-call ToolCallScope so consuming tools resolve ids ambiently.
         self._object_resolver = object_resolver
         # the pod's two-tier resolution store, attached by the lifecycle owner once the
-        # collection stack exists (see attach_object_resolution_cache). None -> the
-        # self-provisioned resolver falls back to its own in-process cache.
+        # collection stack exists (see attach_object_resolution_cache). None -> no resolver is
+        # self-provisioned (there is no in-process fallback cache).
         self._object_resolution_cache: "ObjectResolutionCache | None" = None
         # the pod's single engagement-scope resolver; None here is self-provisioned
         # in serve() from the NATS client (needs no S3 creds), then installed on
         # every per-call ToolCallScope so tools re-authorize against the engagement.
         self._engagement_resolver = engagement_resolver
-        self._tools: dict[str, TearsTool] = {}
+        # a read-only snapshot keyed name@version, replaced whole on each register or unregister
+        self._tools: Mapping[str, TearsTool] = frozen()
         self._nc: "NatsClient | None" = nats_client
         self._owns_nats_connection: bool = nats_client is None
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -1043,7 +1047,7 @@ class ToolServer:
         self._assertion_replay_anchor = assertion_replay_anchor
         if assertion_replay_guard is not None:
             assertion_replay_guard.require_covers(timedelta(seconds=_ASSERTION_LEEWAY_SECONDS))
-        self._assertion_replay_guard: ReplayGuard | None = assertion_replay_guard
+        self._assertion_replay_guard: ReplayLedger | None = assertion_replay_guard
         # leak-safe in-flight-requests gauge bracketed around every handle_call:
         # the tool-pod bootstrap serves it on the shared HealthServer's /metrics
         # route so KEDA's prometheus scaler can autoscale the pod's Deployment on
@@ -1082,11 +1086,12 @@ class ToolServer:
         self._held_subscription: Any = None
         self._joining_held: asyncio.Task[None] | None = None
         # a subscription that completed after the task awaiting it was cancelled, being drained
-        self._dropping_subscriptions: set[asyncio.Task[Any]] = set()
+        self._dropping_subscriptions: frozenset[asyncio.Future[Any]] = frozenset()
         # lifecycle hooks the OWNER of this server registers before ``serve()``, run once the
         # connection exists and before anything is subscribed or registered. see
         # :meth:`add_connected_callback`.
-        self._connected_callbacks: list[Callable[["NatsClient"], Awaitable[None]]] = []
+        # small and bounded (a callback per lifecycle owner): a tuple replaced whole, never changed in place
+        self._connected_callbacks: tuple[Callable[["NatsClient"], Awaitable[None]], ...] = ()
 
     def add_connected_callback(self, callback: Callable[["NatsClient"], Awaitable[None]]) -> None:
         """register a hook run once this server's NATS connection is established.
@@ -1110,7 +1115,7 @@ class ToolServer:
         :return: nothing
         :rtype: None
         """
-        self._connected_callbacks.append(callback)
+        self._connected_callbacks = (*self._connected_callbacks, callback)
 
     def attach_object_resolution_cache(self, cache: "ObjectResolutionCache") -> None:
         """hand the self-provisioned object resolver the pod's two-tier resolution store.
@@ -1544,7 +1549,7 @@ class ToolServer:
         # to be stable across restarts and distinct per pod identity, and the
         # subject already is both -- it carries the pod id, so two DIFFERENT tool
         # pods never share a group and a restarted replica rejoins its own.
-        call_subject = Subjects.tools_internal(self._pod_id)
+        call_subject = Subjects.tools_internal(self._pod_id, namespace=self._namespace)
         # concurrent: a slow call never holds the calls behind it (:data:`CALLS_IN_FLIGHT`)
         assert self._nc is not None  # serve() connected first
         subscription = await self._subscribe_or_drop(
@@ -1594,7 +1599,7 @@ class ToolServer:
         :rtype: None
         """
         await self._answering_held.wait()
-        call_subject = Subjects.tools_internal(self._pod_id)
+        call_subject = Subjects.tools_internal(self._pod_id, namespace=self._namespace)
         queue = f"{call_subject.path}{HELD_QUEUE_SUFFIX}"
         while self._call_state is _CallState.HELD and self._running:
             try:
@@ -1681,8 +1686,18 @@ class ToolServer:
         if self._nc is None:
             return
         dropping = asyncio.ensure_future(self._nc.drain(subscription, timeout=LEAVE_CALLS_SECONDS))
-        self._dropping_subscriptions.add(dropping)
-        dropping.add_done_callback(self._dropping_subscriptions.discard)
+        self._dropping_subscriptions = self._dropping_subscriptions | {dropping}
+        dropping.add_done_callback(self._dropped_subscription)
+
+    def _dropped_subscription(self, dropping: asyncio.Future[Any]) -> None:
+        """forget a drained subscription's task once it is done.
+
+        :param dropping: the finished drain
+        :ptype dropping: asyncio.Future[Any]
+        :return: nothing
+        :rtype: None
+        """
+        self._dropping_subscriptions = self._dropping_subscriptions - {dropping}
 
     async def handle_held_call(self, msg: IncomingMessage) -> None:
         """a call handed to the held group: answered when it names a control tool, else left to the call group.
@@ -1771,7 +1786,7 @@ class ToolServer:
                 tool_name=tool.mcp_name(),
             )
         key = f"{tool.mcp_name()}@{tool.mcp_version()}"
-        self._tools[key] = tool
+        self._tools = with_entry(self._tools, key, tool)
         log.info(
             "registered tool",
             extra={"extra_data": {"tool_key": key, "pod_id": self._pod_id}},
@@ -1796,8 +1811,7 @@ class ToolServer:
         """
         prefix = f"{mcp_name}@"
         matched_keys = [key for key in self._tools if key.startswith(prefix)]
-        for key in matched_keys:
-            del self._tools[key]
+        self._tools = without_entries(self._tools, matched_keys)
         removed = len(matched_keys) > 0
         if removed:
             log.info(
@@ -1909,14 +1923,10 @@ class ToolServer:
                     }
                 },
             )
-        # the server's configured ``namespace`` is the one that must
-        # appear on every subject built below. when the server opens
-        # its own connection :class:`NatsClient.connect` already binds
-        # the prefix; when a caller injects a pre-connected client, we
-        # bind here so :class:`Subjects` builders pick up the same
-        # prefix the server was constructed with rather than whatever
-        # the injected client picked up at connect time.
-        set_default_namespace(self._namespace)
+        # every subject this server builds names its own ``namespace`` explicitly: it never reads or writes the
+        # process's default. Written here (and on every registration) it let the last of two servers in one process
+        # win the global, and the other's subjects land in that one's namespace (the hub's NoRespondersError on
+        # ``intg_*.tools.discover``, a pod left over from an earlier test, 2026-11-18)
         self._running = True
 
         # self-provision the pod's verifier dependencies over this connection: a Hub-JWKS provider
@@ -1934,7 +1944,9 @@ class ToolServer:
             await connected_callback(self._nc)
 
         if self._jwks_provider is None:
-            owned = CachedHubJwksProvider(self._nc, request_timeout_seconds=get_jwks_request_timeout())
+            owned = CachedHubJwksProvider(
+                self._nc, request_timeout_seconds=get_jwks_request_timeout(), namespace=self._namespace
+            )
             await owned.start()
             self._jwks_provider = owned
             self._owned_jwks_provider = owned
@@ -1943,20 +1955,22 @@ class ToolServer:
             # refresh + re-verify. only set when the pod self-provisions; an injected provider keeps
             # whatever (possibly None) trigger the constructor was given.
             self._jwks_refresh = owned.refresh_now
-        if self._object_resolver is None:
+        if self._object_resolver is None and self._object_resolution_cache is not None:
             # self-provision the object-id resolver over this connection so
             # consuming tools can turn an object id into its stored key. it
             # needs only NATS (the hub verifies the caller's identity_token +
             # owns the objects table), so -- unlike the object store -- the pod
             # does not have to be wired with S3 creds to resolve.
             #
-            # the resolution cache is whatever the lifecycle owner attached above --
-            # the pod's two-tier store when it has a collection stack, ``None`` when
-            # it does not, in which case the resolver keeps its own in-process cache.
+            # it caches in the pod's two-tier store the lifecycle owner attached above
+            # (ToolServerBootstrap attaches one on every pod). a server given none gets no
+            # resolver: there is no in-process fallback cache (decision 41), and a tool that
+            # needs one is refused by name (consume.resolve_object).
             self._object_resolver = HubObjectResolver(
                 self._nc,
                 request_timeout_seconds=get_object_resolve_request_timeout(),
                 resolution_cache=self._object_resolution_cache,
+                namespace=self._namespace,
             )
         if self._engagement_resolver is None:
             # self-provision the engagement-scope resolver over this connection so
@@ -1967,6 +1981,7 @@ class ToolServer:
             self._engagement_resolver = HubEngagementScopeResolver(
                 self._nc,
                 request_timeout_seconds=get_engagement_scope_request_timeout(),
+                namespace=self._namespace,
             )
         if self._assertion_replay_guard is None:
             # ANCHORED WHERE THE POD HAS SOMEWHERE TO ANCHOR. Without one the guard cannot tell
@@ -2023,7 +2038,7 @@ class ToolServer:
         if self._call_state is _CallState.STARTING:
             await self._subscribe_calls()
 
-        probe_subject = Subjects.tools_probe(self._pod_id)
+        probe_subject = Subjects.tools_probe(self._pod_id, namespace=self._namespace)
         # sender-posture: read-only -- answers a probe ack and nothing else
         await self._nc.subscribe(subject=probe_subject, queue=probe_subject.path, cb=self.handle_probe)
         log.info(
@@ -2192,7 +2207,7 @@ class ToolServer:
                     )
                 )
                 response = await self._nc.request(
-                    subject=Subjects.tools_discover(),
+                    subject=Subjects.tools_discover(namespace=self._namespace),
                     message=request,
                     response_type=DiscoveryProbeResponse,
                     timeout=request_timeout,
@@ -2357,12 +2372,6 @@ class ToolServer:
         nc = self._nc
         if nc is None:
             raise RuntimeError("publish_registration called before NATS connected")
-        # idempotent re-bind so :class:`Subjects` builders below render
-        # against this server's configured namespace even when callers
-        # invoke :meth:`publish_registration` directly without going
-        # through :meth:`serve` (e.g. dynamic register_tool / deregister_tool
-        # flows on a server constructed with an injected nats_client).
-        set_default_namespace(self._namespace)
         tools_list: list[ToolManifestEntry] = []
         for tool in self._tools.values():
             schema = tool.mcp_schema()
@@ -2424,7 +2433,7 @@ class ToolServer:
             proves_delegation=self._proves_delegation(),
         )
 
-        subject = Subjects.tools_register()
+        subject = Subjects.tools_register(namespace=self._namespace)
         reply: RegistrationResponse | None = None
         if await_reply:
             reply = await self._register_and_read_reply(nc, subject, manifest)
@@ -2551,7 +2560,7 @@ class ToolServer:
         current_causes = set(temporary) | ({unexplained_cause} if unexplained_cause is not None else set())
         # an episode ends when a reply stops carrying its cause: forget it, so its return warns again
         cleared = self._temporary_causes_logged - current_causes
-        self._temporary_causes_logged &= current_causes
+        self._temporary_causes_logged = self._temporary_causes_logged & current_causes
         if cleared and not current_causes:
             log.info(
                 "the registry admitted this pod's tools after a temporary refusal",
@@ -2603,7 +2612,7 @@ class ToolServer:
         """
         if cause in self._temporary_causes_logged:
             return
-        self._temporary_causes_logged.add(cause)
+        self._temporary_causes_logged = self._temporary_causes_logged | {cause}
         log.warning(message, extra={"extra_data": {"pod_id": self._pod_id, "cause": cause}})
 
     def _load_pod_jwks(self, tool_name: str) -> dict[str, Any]:
@@ -3281,15 +3290,67 @@ class ToolServer:
         :raises HardCallTimeout: the call ran past ``max_call_seconds``
         """
 
+        publisher, arguments, cancelled = self._with_call_updates(tool, request)
+
         async def _run() -> ToolResult:
             async with enter_call_scope(scope):
-                return await tool.run(**request.arguments)
+                return await tool.run(**arguments)
 
         ceiling = _effective_ceiling(self._max_call_seconds, request.deadline_seconds)
-        if self._call_semaphore is None:
-            return await self._run_with_hard_timeout(_run, scope, ceiling)
-        async with self._call_semaphore:
-            return await self._run_with_hard_timeout(_run, scope, ceiling)
+        try:
+            if self._call_semaphore is None:
+                return await self._run_with_hard_timeout(_run, scope, ceiling)
+            async with self._call_semaphore:
+                return await self._run_with_hard_timeout(_run, scope, ceiling)
+        except BaseException:
+            # cut short on the pod (its hard ceiling, a shutdown) or failed: work the tool started outside its own
+            # task sees it through the context
+            cancelled.set()
+            raise
+        finally:
+            if publisher is not None:
+                # what the tool reported leaves before its answer does
+                await publisher.close()
+
+    def _with_call_updates(
+        self, tool: TearsTool, request: CallRequest
+    ) -> tuple[CallUpdatePublisher | None, dict[str, Any], asyncio.Event]:
+        """the call's arguments, with the call context added when its caller asked for updates and ``execute`` takes
+        one; the publisher that sends them; the context's cancellation signal.
+
+        a call that asked for nothing, or whose tool declares no context, is run with its arguments alone, exactly as
+        a mesh call was before updates existed. An updates subject that is not this pod's own is not published to:
+        the broker would refuse it without a word, so it is logged here and the call runs without updates.
+
+        :param tool: the tool
+        :ptype tool: TearsTool
+        :param request: the verified call request
+        :ptype request: CallRequest
+        :return: the publisher (or ``None``), the arguments to run with, the cancellation signal
+        :rtype: tuple[CallUpdatePublisher | None, dict[str, Any], asyncio.Event]
+        """
+        cancelled = asyncio.Event()
+        updates = request.updates
+        nc = self._nc
+        if updates is None or not updates.wants_any() or nc is None:
+            return None, request.arguments, cancelled
+        tool_key = f"{tool.mcp_name()}@{tool.mcp_version()}"
+        if not progress_subject_is_owned_by_pod(updates.subject, pod_id=self._pod_id, namespace=self._namespace):
+            log.warning(
+                "a call's updates subject is not this pod's own; the call runs without updates",
+                extra={"extra_data": {"tool_key": tool_key, "subject": updates.subject, "pod_id": self._pod_id}},
+            )
+            return None, request.arguments, cancelled
+
+        async def _publish(subject: Subject, payload: bytes) -> None:
+            await nc.publish_raw(subject=subject, payload=payload)
+
+        publisher = CallUpdatePublisher(_publish, updates, tool_key=tool_key)
+        passed = mesh_call_context(tool, updates, publisher, cancelled)
+        if passed is None:
+            return None, request.arguments, cancelled
+        parameter, context = passed
+        return publisher, {**request.arguments, parameter: context}, cancelled
 
     async def _run_with_hard_timeout(
         self,
@@ -3458,7 +3519,7 @@ class ToolServer:
                 if delivery_subject is None:
                     refusal = (
                         f"result subject {request.result_subject!r} is not this pod's to publish; "
-                        f"expected one token under {result_subject_prefix_for_pod(self._pod_id)!r}"
+                        f"expected one token under {result_subject_prefix_for_pod(self._pod_id, namespace=self._namespace)!r}"
                     )
                     await self._respond(
                         msg,
@@ -3732,7 +3793,7 @@ class ToolServer:
         :rtype: Subject | None
         """
         result: Subject | None = None
-        if result_subject_is_owned_by_pod(candidate, pod_id=self._pod_id):
+        if result_subject_is_owned_by_pod(candidate, pod_id=self._pod_id, namespace=self._namespace):
             result = Subject.raw(candidate)
         return result
 
@@ -4062,7 +4123,7 @@ class ToolServer:
         nc = self._nc
         if nc is None:
             raise RuntimeError("_heartbeat_loop started before NATS connected")
-        subject = Subjects.tools_heartbeat(self._pod_id)
+        subject = Subjects.tools_heartbeat(self._pod_id, namespace=self._namespace)
         consecutive_unhealthy = 0
         while self._running:
             heartbeat = HeartbeatMessage(

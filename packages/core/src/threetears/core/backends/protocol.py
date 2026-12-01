@@ -12,7 +12,7 @@ so a non-SQL backend (e.g. a git working tree) can be a first-class L3:
 - :class:`DurableStore` — the **high-level structured ops**: ``fetch_one`` / ``upsert``
   / ``delete`` / ``scan``, keyed by table + column dict + pk, **no SQL string**. This
   is the level the standard CRUD lifecycle uses. A SQL backend implements it by
-  *generating* SQL; a ``GitL3Backend`` (scriob) implements it as file read / write /
+  *generating* SQL; the git store (:class:`~threetears.core.backends.git.GitDurableStore`) implements it as file read / write /
   delete + commit. **This is the seam that makes a non-SQL durable backend possible.**
 
 The two are independent: a backend MAY implement only :class:`DurableStore` (a git
@@ -27,27 +27,45 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from threetears.core.collections.schema_backed import TableSchema
 
 __all__ = [
     "ArrowL3Reader",
+    "ArrowWritePlan",
+    "ArrowWritingStore",
     "L3_RAIL_ROW_CAP",
+    "L3Page",
+    "ManyKeyReadingStore",
+    "ReturningDeletingStore",
     "LOAD_FILES_MAX_WAIT_SECONDS",
+    "copy_bounds",
+    "ANALYZE_AFTER_ROWS",
+    "AnalyzingStore",
     "BulkDeletingStore",
     "BulkDurableStore",
     "CopyingStore",
     "DurableStore",
     "FileLoad",
+    "ArrowGoneMarkingStore",
+    "GoneMarkingStore",
     "KeyLedReadingStore",
     "L3AnswerCutError",
     "L3Backend",
+    "L3PoolLike",
     "L3Reader",
     "LoadFile",
     "LoadResult",
     "LoadingStore",
     "OrderedDurableStore",
+    "PrefixDeletingStore",
+    "RawL3Pool",
     "RowcountUnreadableError",
+    "TransactionTooLargeError",
+    "SchemaRegisteringStore",
     "TruncatingStore",
     "load_requests",
     "load_wait_seconds",
@@ -59,8 +77,8 @@ __all__ = [
 class L3Reader(Protocol):
     """the read half of :class:`L3Backend` a whole-table copy needs: parameterized SELECTs.
 
-    Every :class:`L3Backend` is one. The copies (:mod:`threetears.core.collections.complete_copy`,
-    the scoped snapshot) take this narrower seam so a test double need answer only the reads they
+    Every :class:`L3Backend` is one. The whole-table copies (:mod:`threetears.core.collections.complete_copy`)
+    take this narrower seam so a test double need answer only the reads they
     make, while mypy still refuses an object that cannot run SQL at all (a :class:`DurableStore`).
     """
 
@@ -96,6 +114,32 @@ class ArrowL3Reader(Protocol):
 #: asyncpg pool, which cuts nothing but does not say so -- is taken to be the rail, which costs a
 #: needless split at worst and never a row.
 L3_RAIL_ROW_CAP: Final = 1000
+
+
+@dataclass(frozen=True)
+class L3Page:
+    """one keyset page as a transport that may cut it answers it: its rows, whether the transport cut them
+    short of what the statement matched, and how many bytes its reply took.
+
+    A transport answers a keyset page with ``fetch_page`` or ``fetch_arrow_page``. A broker that cuts a read's
+    reply by its bytes announces the cap in every reply (``max_reply_bytes``); a cut page is still the
+    statement's first rows in its order, so a keyset read takes it as a short page and steps past its last
+    row, and sizes its next page's rows to the cap (:mod:`threetears.core.keyset`).
+
+    :ivar rows: the rows: a list of dicts of its own from ``fetch_page`` (no other holder; a reader keeps them as they
+        are), a ``pyarrow.Table`` from ``fetch_arrow_page``
+    :ivar truncated: the transport answered fewer rows than the statement matched
+    :ivar reply_bytes: the reply's size as the broker cuts it (an Arrow reply's: what its JSON would take), from
+        which the next page's rows are sized; 0 when unknown (an Arrow reply that does not say), and the next page
+        keeps this one's rows
+    :ivar reply_cap: the bytes the broker announced it cuts a reply at; None from one that cuts at its row
+        cap (an older hub), or a transport that cuts nothing, whose pages keep their row count
+    """
+
+    rows: Any
+    truncated: bool
+    reply_bytes: int
+    reply_cap: int | None = None
 
 
 class L3AnswerCutError(RuntimeError):
@@ -189,7 +233,7 @@ class DurableStore(Protocol):
     """Structured, **SQL-free** durable-tier operations keyed by table + columns + pk.
 
     This is the seam the collection CRUD lifecycle uses and the one a non-SQL backend
-    implements: a SQL backend generates SQL from the table/columns; a ``GitL3Backend``
+    implements: a SQL backend generates SQL from the table/columns; the git store (``GitDurableStore``)
     reads/writes/deletes the entity's file in a working tree and stages it. No method
     takes or returns a SQL string. ``pk`` is a column→value mapping (single- or
     composite-pk); a row is a column→value mapping. Conformance is asserted via
@@ -256,6 +300,63 @@ class DurableStore(Protocol):
 
 
 @runtime_checkable
+class SchemaRegisteringStore(Protocol):
+    """A durable store that takes a table's :class:`TableSchema` before the table is used.
+
+    A schema-backed collection hands its schema to such a store when it is built: ``SqlL3Backend`` generates its
+    statements from it, ``SqliteL3Backend`` also creates or checks the table in its file.
+    """
+
+    def register_schema(self, table: str, schema: TableSchema) -> None:
+        """take ``schema`` as ``table``'s.
+
+        :param table: the table's name
+        :ptype table: str
+        :param schema: its schema
+        :ptype schema: TableSchema
+        :return: nothing
+        :rtype: None
+        """
+        ...
+
+
+class RawL3Pool(Protocol):
+    """a raw asyncpg-shaped pool: the surface :class:`~threetears.core.backends.sql.SqlL3Backend` wraps.
+
+    A bare asyncpg ``Pool`` or the L3 rail's ``NatsProxyL3Backend``: parameterized SQL and pooled
+    connections, none of the structured :class:`DurableStore` ops. The wrapper sends its raw-SQL
+    methods here (``fetch`` / ``fetchrow`` / ``execute``, and ``fetchval`` / ``transaction`` when the
+    pool has them) and takes connections from ``acquire`` for its own transactions. Parameters are
+    positional-only so a pool naming its SQL parameter differently still is one.
+    """
+
+    def acquire(self) -> Any:
+        """an asyncpg-Pool-style ``acquire()`` async context manager yielding a connection."""
+        ...
+
+    async def fetch(self, query: str, /, *params: Any) -> Any:
+        """run a SELECT and return its rows."""
+        ...
+
+    async def fetchrow(self, query: str, /, *params: Any) -> Any:
+        """run a SELECT and return its first row, or ``None``."""
+        ...
+
+    async def execute(self, query: str, /, *params: Any) -> Any:
+        """run a statement and return its status tag."""
+        ...
+
+
+#: what a registry (:meth:`~threetears.core.collections.registry.CollectionRegistry.configure`,
+#: ``register``, ``bind_table``) and a collection's ``l3_pool`` accept as L3. A :class:`DurableStore`
+#: (a :class:`~threetears.core.backends.sql.SqlL3Backend`, or a non-SQL store such as the git store,
+#: ``GitDurableStore``) is held unchanged; a :class:`RawL3Pool` is wrapped in a ``SqlL3Backend`` (by the
+#: registry when configured, by the collection on first use when assigned directly), which gains it
+#: the structured ops. An :class:`L3Backend` that is not also a ``DurableStore`` is a raw pool too.
+type L3PoolLike = L3Backend | DurableStore | RawL3Pool
+
+
+@runtime_checkable
 class BulkDurableStore(Protocol):
     """A durable store that saves many rows of one table at once.
 
@@ -308,6 +409,7 @@ class CopyingStore(Protocol):
         max_rows: int,
         max_bytes: int,
         conn: Any,
+        append: bool = False,
     ) -> int:
         """Insert every row of ``rows`` into ``table``; a key already held fails the write.
 
@@ -321,7 +423,90 @@ class CopyingStore(Protocol):
         :param conn: the caller's transaction handle the copies bind to. A failing copy fails that
             transaction whole
         :ptype conn: Any
+        :param append: the rows are a versioned table's new versions (``TableSchema.versioned``): copied alike, but
+            noted a row each as the upsert they replace was, never as a bulk copy's one whole-table note
+        :ptype append: bool
         :return: rows written
+        :rtype: int
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ArrowWritePlan:
+    """how one Arrow table's rows are written through a store's Arrow write door (:class:`ArrowWritingStore`), decided
+    from the table's schema and the rows' column types before any row is read.
+
+    :ivar kind: ``"upsert"``, ``"copy"`` (new rows, insert-only), ``"delete"`` (the rows are keys) or ``"append"`` (a
+        versioned table's new versions or "gone" markers, inserted with no conflict clause and noted a row each)
+    :ivar columns: each column the request carries, in order: its name, the rows' column it is read from (None: every
+        value null, a nullable column the rows leave out) and the Arrow type it is carried as (None with no column)
+    :ivar conflict_columns: an upsert's conflict target, the table's primary key; empty for a copy or a delete
+    :ivar update_columns: the columns an upsert's ``DO UPDATE`` sets (the bulk upsert's ``SET`` list); empty for
+        ``DO NOTHING``, a copy or a delete
+    :ivar sort_by: the columns the rows are ordered by before they are sent (a copy's key); empty keeps their order
+    """
+
+    kind: Literal["upsert", "copy", "delete", "append"]
+    columns: tuple[tuple[str, str | None, Any], ...]
+    conflict_columns: tuple[str, ...] = ()
+    update_columns: tuple[str, ...] = ()
+    sort_by: tuple[str, ...] = ()
+
+
+@runtime_checkable
+class ArrowWritingStore(Protocol):
+    """A durable store that writes an Arrow table's rows as they are, the rows never Python values a row.
+
+    The seam :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.save_arrow` and
+    :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.delete_arrow` write through. A store may
+    have it and still decline a write (:meth:`arrow_write_plan` answers None): its connection has no Arrow door, or a
+    column is of a type the door does not carry. The collection then writes the rows as Python values. No method takes
+    SQL.
+    """
+
+    def arrow_write_plan(
+        self,
+        table: str,
+        columns: Sequence[str],
+        types: Sequence[Any],
+        *,
+        kind: Literal["upsert", "copy", "delete", "gone"],
+        conn: Any,
+    ) -> ArrowWritePlan | None:
+        """how rows of these columns are written to ``table`` on ``conn``; None when this store cannot write them so.
+
+        :param table: the table; its schema must be registered
+        :ptype table: str
+        :param columns: the rows' columns
+        :ptype columns: Sequence[str]
+        :param types: each column's Arrow type, in the order of ``columns``
+        :ptype types: Sequence[pyarrow.DataType]
+        :param kind: an upsert, a copy of new rows, a delete of keys, or a versioned table's "gone" markers
+        :ptype kind: Literal["upsert", "copy", "delete", "gone"]
+        :param conn: the caller's connection, its transaction open
+        :ptype conn: Any
+        :return: the plan, or None
+        :rtype: ArrowWritePlan | None
+        """
+        ...
+
+    async def write_arrow(
+        self, table: str, rows: Any, plan: ArrowWritePlan, *, conn: Any, max_rows: int | None = None
+    ) -> int:
+        """write ``rows`` to ``table`` as ``plan`` says, on the caller's transaction; a failing write fails it.
+
+        :param table: the table
+        :ptype table: str
+        :param rows: the rows, of the columns and types the plan was made for
+        :ptype rows: pyarrow.Table
+        :param plan: :meth:`arrow_write_plan`'s answer for them
+        :ptype plan: ArrowWritePlan
+        :param conn: the caller's connection
+        :ptype conn: Any
+        :param max_rows: the most rows one statement writes; None for no bound but the request's bytes
+        :ptype max_rows: int | None
+        :return: the rows the database counted: inserted, upserted or deleted
         :rtype: int
         """
         ...
@@ -336,11 +521,13 @@ class TruncatingStore(Protocol):
     leaves one per row; it is not transactional and runs alone. No method takes SQL.
     """
 
-    async def truncate(self, table: str) -> None:
+    async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """Remove every row of ``table``; an empty table is not an error.
 
         :param table: the table
         :ptype table: str
+        :param reason: ``"reset"`` for an operator's reset, which the epoch a broker records for it names
+        :ptype reason: str | None
         :return: nothing
         :rtype: None
         """
@@ -529,6 +716,59 @@ class LoadResult:
     files: tuple[FileLoad, ...]
 
 
+#: the rows a reload (``SchemaBackedCollection.load_files(reload=True)``) writes to a table from which the table is
+#: analysed after it (:class:`AnalyzingStore`); a smaller reload, any other load and ordinary writes are left to the
+#: database's auto-analyze, which keeps up with them. The hub's broker asks the same of its loads
+ANALYZE_AFTER_ROWS: Final = 10_000
+
+
+def copy_bounds(conn: Any, rows: int) -> tuple[int | None, int | None]:
+    """the row and byte bounds of one copy of ``rows`` rows on ``conn``, when its caller names neither.
+
+    - The L3 rail, its hub's cap announced (``copy_budget_bytes``): bytes alone cut it, each request sized to
+      that cap, so a reload is a few requests, not one a thousand rows.
+    - A connection that streams a copy (no ``copy_request_bytes``: asyncpg's own): one ``COPY`` of every row,
+      which is what the database's bulk path costs; cut, it cost two and a half times that on YugabyteDB.
+    - The rail of a hub that announces no cap: None, None, so the caller's fixed batches stand.
+
+    :param conn: the connection the copy goes to
+    :ptype conn: Any
+    :param rows: the rows copied
+    :ptype rows: int
+    :return: the most rows and the most bytes one copy carries, each None where the caller's default stands
+    :rtype: tuple[int | None, int | None]
+    """
+    budget = getattr(conn, "copy_budget_bytes", None)
+    announced = budget() if callable(budget) else None
+    if isinstance(announced, int) and not isinstance(announced, bool) and announced > 0:
+        return max(rows, 1), announced
+    if not callable(getattr(conn, "copy_request_bytes", None)):
+        return max(rows, 1), None
+    return None, None
+
+
+@runtime_checkable
+class AnalyzingStore(Protocol):
+    """A durable store that refreshes a table's planner statistics after a reload.
+
+    A reload truncates a table and loads it again; the truncate leaves the planner no row count until the
+    table is analysed, and YugabyteDB plans its reads blind meanwhile (a state's rows of some geographies:
+    a primary-key scan and a sort, 157 ms against 0.4 ms once analysed). On the L3 rail the broker analyses
+    a loaded table itself, once its loads settle; a direct store does it when asked, after the load's last
+    request.
+    """
+
+    async def analyze(self, table: str) -> None:
+        """refresh ``table``'s planner statistics, where this store is the one to; nothing where it is not.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        ...
+
+
 @runtime_checkable
 class LoadingStore(Protocol):
     """A durable store that loads one table from files, outside any transaction of the caller's.
@@ -567,6 +807,9 @@ class LoadingStore(Protocol):
         constants: Mapping[str, Any],
         rows_per_transaction: int,
         timeout_ms: int,
+        key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """Insert every row of ``files`` into ``table``, insert-only; a key already held fails the load.
 
@@ -583,8 +826,81 @@ class LoadingStore(Protocol):
         :ptype rows_per_transaction: int
         :param timeout_ms: the most time one transaction may take, in milliseconds
         :ptype timeout_ms: int
+        :param key_prefixes: the key prefixes the load's rows fall in, which the epoch a broker records for it names
+        :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the ``ScopeEpochs`` writer lane the load writes in, whose marks its scope touch names; None for
+            the default lane (a caller names it only under a lane, so a store before it is called as ever)
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress; given with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
+        """
+        ...
+
+
+@runtime_checkable
+class ManyKeyReadingStore(Protocol):
+    """A durable store that reads many rows of one table by whole key at once.
+
+    The seam :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.delete_rows` reads the rows
+    it deletes through, when the collection's messages carry columns of each. A store without it is asked a key at
+    a time through :meth:`DurableStore.fetch_one`.
+    """
+
+    async def fetch_many(
+        self,
+        table: str,
+        keys: Sequence[Sequence[Any]],
+        *,
+        max_rows: int,
+        conn: Any = None,
+    ) -> dict[tuple[Any, ...], dict[str, Any]]:
+        """Read every row of ``table`` whose primary key is one of ``keys``, each as ``fetch_one`` reads it.
+
+        :param table: the table
+        :ptype table: str
+        :param keys: each row's key values, in the schema's key order
+        :ptype keys: Sequence[Sequence[Any]]
+        :param max_rows: the most keys one read may name
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: each held row under its key as ``keys`` names it; a key no row holds left out
+        :rtype: dict[tuple[Any, ...], dict[str, Any]]
+        """
+        ...
+
+
+@runtime_checkable
+class ReturningDeletingStore(Protocol):
+    """A durable store that deletes many rows of one table by key and returns the rows it deleted.
+
+    The seam :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.delete_rows` deletes
+    through when the collection's messages carry columns of each row: one statement a batch reads and deletes,
+    where a read then a delete took two.
+    """
+
+    async def delete_many_returning(
+        self,
+        table: str,
+        keys: Sequence[Sequence[Any]],
+        *,
+        max_rows: int,
+        conn: Any = None,
+    ) -> dict[tuple[Any, ...], dict[str, Any]]:
+        """Delete every row of ``table`` whose primary key is one of ``keys``, returning each as ``fetch_one`` reads it.
+
+        :param table: the table
+        :ptype table: str
+        :param keys: each row's key values, in the schema's key order
+        :ptype keys: Sequence[Sequence[Any]]
+        :param max_rows: the most keys one statement may name
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: each deleted row under its key as ``keys`` names it; a key no row held left out
+        :rtype: dict[tuple[Any, ...], dict[str, Any]]
         """
         ...
 
@@ -618,6 +934,108 @@ class BulkDeletingStore(Protocol):
             backend's own. A failing delete fails that transaction whole
         :ptype conn: Any
         :return: keys named (a key no row holds is not an error)
+        :rtype: int
+        """
+        ...
+
+
+@runtime_checkable
+class PrefixDeletingStore(Protocol):
+    """A durable store that deletes every row of some primary-key prefixes of one table, on the caller's transaction,
+    in statements whose count does not grow with the rows the prefixes hold.
+
+    The seam :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.delete_prefixes` deletes
+    through. No row is read back: the change it makes is recorded by its prefixes (a whole-table change narrowed to
+    them), never key by key. No method takes SQL.
+    """
+
+    async def delete_prefixes(
+        self,
+        table: str,
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        conn: Any,
+        epoch: int | None = None,
+    ) -> int:
+        """Delete every row of ``table`` whose key leads with one of ``prefixes``; return how many rows went. A
+        versioned table (``TableSchema.versioned``) is never deleted from: each prefix is ONE run marker at ``epoch``
+        (:mod:`~threetears.core.ddl.run_markers`), and the count returned is the markers written; its one empty prefix,
+        alone, is the whole table, its reset marker (``SchemaBackedCollection.reset_table``).
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param prefixes: each prefix, the key's leading columns and their values, already checked to lead the key
+        :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param conn: the caller's transaction handle the delete binds to; a failing delete fails it whole
+        :ptype conn: Any
+        :param epoch: a versioned table's delete epoch, required for one and refused for any other table
+        :ptype epoch: int | None
+        :return: the rows deleted, or the run markers written
+        :rtype: int
+        """
+        ...
+
+
+@runtime_checkable
+class GoneMarkingStore(Protocol):
+    """A durable store that deletes keys of a versioned table (``TableSchema.versioned``) by appending a "gone" marker
+    a key at the delete's epoch, on the caller's transaction: the seam
+    :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.delete_rows` deletes a versioned table's
+    keys through. No method takes SQL.
+    """
+
+    async def mark_gone(
+        self,
+        table: str,
+        keys: Sequence[Sequence[Any]],
+        *,
+        epoch: int,
+        scope: Any,
+        max_rows: int,
+        conn: Any,
+    ) -> int:
+        """Append a "gone" marker for each of ``keys`` at ``epoch``; return how many were appended.
+
+        :param table: the versioned table; its schema registered with the store
+        :ptype table: str
+        :param keys: each key's values, in the schema's key order
+        :ptype keys: Sequence[Sequence[Any]]
+        :param epoch: the delete's epoch
+        :ptype epoch: int
+        :param scope: the scope column's value of every key, when the key does not name it; None when it does
+        :ptype scope: Any
+        :param max_rows: the most markers one statement appends
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle; a failing append fails it whole
+        :ptype conn: Any
+        :return: the markers appended
+        :rtype: int
+        """
+        ...
+
+
+@runtime_checkable
+class ArrowGoneMarkingStore(Protocol):
+    """A durable store that marks a stamped table's (``ROW_STAMPED``) keys gone in place from Arrow key columns, on the
+    caller's transaction: the seam
+    :meth:`~threetears.core.collections.schema_backed.SchemaBackedCollection.delete_arrow` deletes a stamped table's
+    keys through, the keys never a Python object each. No method takes SQL.
+    """
+
+    async def mark_gone_arrow(self, table: str, keys: Any, *, epoch: int, max_rows: int, conn: Any) -> int:
+        """Mark each key's row of the stamped ``table`` gone at ``epoch``; return how many keys were named.
+
+        :param table: the stamped table; its schema registered with the store
+        :ptype table: str
+        :param keys: the keys, a column for each of the table's key columns (others are not sent)
+        :ptype keys: pyarrow.Table
+        :param epoch: the delete's stamp
+        :ptype epoch: int
+        :param max_rows: the most keys one statement names
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle; a failing statement fails it whole
+        :ptype conn: Any
+        :return: the keys named
         :rtype: int
         """
         ...
@@ -700,6 +1118,15 @@ class RowcountUnreadableError(ValueError):
     "no rows": a fenced update that "lost", a delete that "found nothing" are decisions a caller
     makes on 0, and this is not 0. A :class:`ValueError` so a caller already treating a bad tag as
     a value error keeps doing so.
+    """
+
+
+class TransactionTooLargeError(RuntimeError):
+    """a transaction the store cannot carry as one unit; nothing in it was written.
+
+    Raised before anything is sent: the store's own bound (a git change set forwarded to its writer as one NATS
+    request, which the broker's ``max_payload`` caps) refuses the whole. A caller that batched for speed, as a
+    write-buffered flush does, writes the rows one by one instead; that is the expected answer, not a failure.
     """
 
 

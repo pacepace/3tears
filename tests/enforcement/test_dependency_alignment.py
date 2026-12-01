@@ -60,6 +60,18 @@ _DEPENDENCY_FLOORS = (
         ),
     ),
     DependencyFloor(
+        package="packages/tool-contract",
+        allowed=("3tears-observe", "3tears-tool-schema"),
+        rationale=(
+            "the TearsTool contract installable on its own: a host that serves its tools locally -- over MCP, with "
+            "no platform behind it -- takes TearsTool, ToolResult and MCPToolDefinition and must not install a NATS "
+            "client, a Postgres driver, LangGraph or LangChain, which 3tears-agent-tools' base pulls. TearsTool.run "
+            "reports a coercion fallback through observe's contain() and reads declared types through tool-schema; "
+            "the REST face's type comes from core for type checking only. The MCP face rides the [mcp] extra. "
+            "tests/enforcement/test_tool_contract_installs_light.py checks what the lock resolves an install to"
+        ),
+    ),
+    DependencyFloor(
         package="packages/iam",
         allowed=(
             "3tears-observe",
@@ -86,12 +98,14 @@ _DEPENDENCY_FLOORS = (
     ),
     DependencyFloor(
         package="packages/evals",
-        allowed=("httpx", "pydantic"),
+        allowed=("httpx", "pydantic", "3tears-interfaces"),
         rationale=(
-            "owner ruling 2026-10-11: 3tears-evals depends on no other 3tears package. A base install "
-            "with no family dependency installs beside a family pinned at any other version, which is "
-            "what let the production host run pre-release tags against a frozen family and what lets a "
-            "product outside the family adopt it. The fastmcp transport is the one extra"
+            "owner ruling 2026-10-11: 3tears-evals depends on no 3tears package that brings a closure. A "
+            "product outside the family adopts it at the cost of httpx and pydantic alone. Owner ruling "
+            "2026-11-11: its one family dependency is 3tears-interfaces, which depends on nothing, for the "
+            "SQLite store's keyed statements (the shared builders, never SQL written by hand). Bounded to the "
+            "family's minor like every intra-family dependency, so evals installs beside a family of its own "
+            "minor. The fastmcp transport is the one extra"
         ),
     ),
 )
@@ -209,6 +223,7 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "3tears-nats",
             "3tears-observe",
             "3tears-search",
+            "3tears-tool-contract",
             "3tears-tool-schema",
             "langchain-core",
             "httpx",
@@ -282,6 +297,9 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "packages/core",
         (
+            # owner ruling 2026-11-11: the keyed helpers' vocabulary and pure builders live in the interfaces
+            # package, which core re-exports and runs
+            "3tears-interfaces",
             "3tears-observe",
             "3tears-nats",
             "sqlalchemy",
@@ -289,6 +307,9 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "pydantic",
             "pyyaml",
             "pydantic-core",
+            # pyarrow is NOT here (Pace 2026-11-15): it is the arrow / snapshot extras' only. A lost change log's
+            # restore folds as Arrow (core.change_note_fold), so the keeper lives in core.collections.log_keeper,
+            # apart from the readers every epoch follower imports; test_core_imports_without_arrow.py holds it
         ),
     ),
     (
@@ -300,6 +321,9 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "pydantic",
             "asyncpg",
             "pyyaml",
+            # the query client measures a reply's width as the hub does (pydantic_core.to_json): pydantic's own core,
+            # pinned by pydantic, declared where it is imported (test_imports_declared)
+            "pydantic-core",
         ),
     ),
     (
@@ -327,6 +351,8 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "3tears-interfaces",
             "shapely",
             "mapbox-vector-tile",
+            "pyarrow",
+            "numpy",
         ),
     ),
     (

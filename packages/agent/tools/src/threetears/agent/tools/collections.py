@@ -11,27 +11,34 @@ by the L1 cache bootstrap.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import MetaData, Table
-
+from threetears.agent.tools.entities import ContextItemEntity
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     JSONB_TYPE,
     STRING_TYPE,
     UUID_TYPE,
     Column,
-    ForeignKey as SchemaForeignKey,
-    Index as SchemaIndex,
     SchemaBackedCollection,
     TableSchema,
 )
+from threetears.core.collections.schema_backed import (
+    ForeignKey as SchemaForeignKey,
+)
+from threetears.core.collections.schema_backed import (
+    Index as SchemaIndex,
+)
 from threetears.core.data.migrations import ConnectionSession, database_ddl_lock
+from threetears.core.keyed import Count, Fragment, Sort, aggregate_keyed, keyset_page, read_by, update_keyed
+from threetears.core.data.migrations.backfill import backfill_pages
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import contain, get_logger
-
-from threetears.agent.tools.entities import ContextItemEntity
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "ContextItemCollection",
@@ -83,6 +90,8 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
     shape is per-collection.
     """
 
+    tenancy = TENANT_BY_SCHEMA
+
     primary_key_column: str | tuple[str, ...] = ("conversation_id", "context_id")
     # v0.8.0 enrichment: ``long_desc`` carries ``server_default="''"``
     # to match prod (the v001 migration declared this default; prod
@@ -96,8 +105,8 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
     # mirror the v001 migration + the ``ix_context_items_var_key``
     # partial-unique that ``upsert_variable`` requires for its
     # ``ON CONFLICT (conversation_id, key) WHERE context_type =
-    # 'variable'`` clause + the ``ix_context_items_lru`` LRU index
-    # that ``evict_lru`` reads.
+    # 'variable'`` clause (v003's ``ix_context_items_lru`` is dropped by
+    # the held contract step v006: no read uses it).
     schema = TableSchema(
         name="context_items",
         primary_key=("conversation_id", "context_id"),
@@ -126,16 +135,21 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
             ),
         ),
         indexes=(
-            SchemaIndex("ix_context_items_conv", "conversation_id"),
+            # v007: a conversation's rows oldest first (the read pins only the partition column); it covers and
+            # replaces v003's ix_context_items_conv
+            SchemaIndex(
+                "ix_context_items_conv_created",
+                "conversation_id",
+                "date_created",
+                purpose="packages/agent/tools/src/threetears/agent/tools/collections.py::"
+                "ContextItemCollection.find_by_conversation",
+                plan_test="packages/agent/tools/tests/integration/test_index_plans.py::test_conv_created",
+                reason="context_items carries four indexes: a conversation's context in creation order",
+            ),
             SchemaIndex(
                 "ix_context_items_type",
                 "conversation_id",
                 "context_type",
-            ),
-            SchemaIndex(
-                "ix_context_items_lru",
-                "conversation_id",
-                "date_accessed",
             ),
             # A variable's name and a tool result's dedup key are each one row per
             # agent (v005): two agents in one conversation keep two. NULLS NOT
@@ -159,6 +173,7 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
                 nulls_not_distinct=True,
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -196,14 +211,14 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         cid = conversation_id if isinstance(conversation_id, UUID) else UUID(str(conversation_id))
         assert self.l3_pool is not None
-        rows = await self.l3_pool.fetch(
-            """
-            SELECT * FROM context_items
-            WHERE conversation_id = $1 AND ($2::uuid IS NULL OR agent_id = $2)
-            ORDER BY date_created ASC
-            """,
-            cid,
-            agent_id,
+        # one conversation's rows, by the primary key's lead (conversation_id); the agent, when named, narrows them
+        rows = await read_by(
+            self.l3_pool,
+            "context_items",
+            by={"conversation_id": cid},
+            where=[_agent_guard(agent_id)],
+            order=[Sort("date_created")],
+            records=True,
         )
         entities: list[ContextItemEntity] = []
         for row in rows:
@@ -371,11 +386,8 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
         # Update L1 immediately. composite-pk row keyed on
         # (conversation_id, context_id) tuple per the partition layout.
         if self._l1 is not None:
-            row = self._l1.select_by_id(
-                self.table_name,
-                (conversation_id, cid),
-                self.primary_key_columns,
-            )
+            # through the one L1 read, so a row of a table being dropped is never read back and re-cached
+            row = self._select_from_l1((conversation_id, cid))
             if row is not None:
                 row["date_accessed"] = now
                 self._l1.upsert(self.table_name, row, self.primary_key_columns)
@@ -385,11 +397,11 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
         # partition-column enforcement.
         try:
             assert self.l3_pool is not None
-            await self.l3_pool.execute(
-                "UPDATE context_items SET date_accessed = $3 WHERE conversation_id = $1 AND context_id = $2",
-                conversation_id,
-                cid,
-                now,
+            await update_keyed(
+                self.l3_pool,
+                "context_items",
+                values={"date_accessed": now},
+                by={"conversation_id": conversation_id, "context_id": cid},
             )
         except Exception as exc:
             contain(
@@ -415,16 +427,15 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
         """
         cid = conversation_id if isinstance(conversation_id, UUID) else UUID(str(conversation_id))
         assert self.l3_pool is not None
-        row = await self.l3_pool.fetchrow(
-            """
-            SELECT COUNT(*) AS cnt FROM context_items
-            WHERE conversation_id = $1 AND context_type = 'tool_result'
-              AND ($2::uuid IS NULL OR agent_id = $2)
-            """,
-            cid,
-            agent_id,
+        # one conversation's tool results, by ix_context_items_type (conversation_id, context_type)
+        (counted,) = await aggregate_keyed(
+            self.l3_pool,
+            "context_items",
+            aggregates={"n": Count()},
+            by={"conversation_id": cid, "context_type": "tool_result"},
+            where=[_agent_guard(agent_id)],
         )
-        return int(row["cnt"]) if row else 0
+        return int(counted["n"] or 0)
 
     async def evict_lru(self, conversation_id: str | UUID, result_limit: int, agent_id: UUID | None = None) -> int:
         """evict oldest tool_result items exceeding the limit.
@@ -450,18 +461,20 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
 
         to_evict = count - result_limit
         assert self.l3_pool is not None
-        evict_rows = await self.l3_pool.fetch(
-            """
-            SELECT context_id FROM context_items
-            WHERE conversation_id = $1 AND context_type = 'tool_result'
-              AND ($3::uuid IS NULL OR agent_id = $3)
-            ORDER BY date_accessed ASC
-            LIMIT $2
-            """,
-            cid,
-            to_evict,
-            agent_id,
-        )
+        # the least recently read tool results of the conversation (ix_context_items_type's rows, sorted by their
+        # last read; the key breaks a tie, which LIMIT alone left to the engine)
+        evict_rows = (
+            await keyset_page(
+                self.l3_pool,
+                "context_items",
+                columns=("context_id", "date_accessed"),
+                by={"conversation_id": cid, "context_type": "tool_result"},
+                where=[_agent_guard(agent_id)],
+                order=[Sort("date_accessed"), Sort("context_id", "uuid")],
+                limit=to_evict,
+                records=True,
+            )
+        ).rows
 
         evicted = 0
         for row in evict_rows:
@@ -487,6 +500,16 @@ class ContextItemCollection(SchemaBackedCollection[ContextItemEntity]):
             )
 
         return evicted
+
+
+def _agent_guard(agent_id: UUID | None) -> Fragment:
+    """the rows of one agent's turns when ``agent_id`` names one; every row when it is None."""
+    return Fragment("($1::uuid IS NULL OR t.agent_id = $1)", (agent_id,))
+
+
+def _long_desc_from_content(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """an empty ``long_desc`` filled from the first 1000 characters of the row's ``content``; None for one set."""
+    return {"long_desc": Fragment('LEFT("content", 1000)')} if row["long_desc"] == "" else None
 
 
 async def migrate_context_items_schema(pool: Any) -> bool:
@@ -543,7 +566,16 @@ async def migrate_context_items_schema(pool: Any) -> bool:
                 await conn.execute(
                     "ALTER TABLE context_items ADD COLUMN IF NOT EXISTS long_desc TEXT NOT NULL DEFAULT ''"
                 )
-                await conn.execute("UPDATE context_items SET long_desc = LEFT(content, 1000) WHERE long_desc = ''")
+                key = ContextItemCollection.schema.pk_columns
+                await backfill_pages(
+                    conn,
+                    "context_items",
+                    key,
+                    columns=("long_desc",),
+                    fill=_long_desc_from_content,
+                    casts=("uuid",) * len(key),
+                    lead_array=ContextItemCollection.schema.hashed_lead_array(key),
+                )
                 log.info("Added context_items.long_desc, backfilled from content")
 
             # Drop legacy check constraint (allow any context_type)

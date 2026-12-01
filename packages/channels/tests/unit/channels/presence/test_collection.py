@@ -7,7 +7,6 @@ raise-loudly guards, entry serialize/deserialize round-trips, the
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 
 import pytest
@@ -186,7 +185,7 @@ class TestSerialization:
         pod, _ = make_pod(bus)
         coll = pod.connections
         naive_iso = "2024-06-01T12:00:00"
-        payload = json.dumps(
+        payload = coll.encode_l2_entry(
             {
                 "connection_id": "c",
                 "room_id": "cust:story:main:scene.md",
@@ -197,7 +196,7 @@ class TestSerialization:
                 "date_created": naive_iso,
                 "date_updated": naive_iso,
             }
-        ).encode()
+        )
         bucket = await bus.kv_bucket(name=coll.L2_BUCKET_SUFFIX)
         await bucket.put(key=coll.l2_key("c"), value=payload)
 
@@ -386,6 +385,19 @@ class TestAPresenceWriteL2RefusedRaises:
         peer, _ = make_pod(bus)
         assert await peer.connections.get("conn-1") is not None
 
+    async def test_a_delete_joining_a_callers_transaction_is_refused_and_the_row_stays(
+        self, bus: InMemoryNatsBus
+    ) -> None:
+        """Flips if presence's delete takes a caller's L3 transaction (``BaseCollection.delete(conn=...)``) and
+        deletes outside it: presence holds no L3 row, so its delete is never part of one."""
+        collection, _ = make_pod(bus)
+        await collection.connections.save_entity(collection.connections.create(_connection_row()))
+
+        with pytest.raises(ValueError, match="joins no L3 transaction"):
+            await collection.connections.delete("conn-1", conn=object())
+
+        assert await collection.connections.get("conn-1") is not None
+
     async def test_a_join_whose_presence_row_l2_refused_raises(self, bus: InMemoryNatsBus) -> None:
         collection, _ = make_pod(bus)
         state = RoomState(collection, pod_id="pod-a")
@@ -393,3 +405,10 @@ class TestAPresenceWriteL2RefusedRaises:
 
         with pytest.raises(KvError, match="was not saved"):
             await state.join("cust:story:main:scene.md", "conn-1", "user-1", "cust")
+
+
+async def test_a_presence_delete_refuses_a_callers_transaction() -> None:
+    """presence rows live in L1 and L2 only: there is no L3 transaction for a delete to join."""
+    presence, _registry = make_pod(None)
+    with pytest.raises(ValueError, match="cannot delete inside a caller's transaction"):
+        await presence.connections.delete("conn-1", conn=object())

@@ -42,6 +42,7 @@ from typing import Any
 from uuid import UUID
 
 from threetears.core.collections import repoint_user_rows
+from threetears.core.keyed import Fragment, KeyBatch, Lock, delete_keyed, read_by, read_keyed
 from threetears.observe import get_logger
 
 __all__ = ["MemoryRepointResult", "repoint_user"]
@@ -106,44 +107,78 @@ class MemoryRepointResult:
         return merged
 
 
-# the collision predicate: a source memory whose alias a master memory under the same agent
-# already holds. ``$1`` is the source user, ``$2`` the master.
-_COLLISION_PREDICATE = (
-    "m.user_id = $1 AND m.alias IS NOT NULL "
-    "AND EXISTS ("
-    "    SELECT 1 FROM memories m2 "
-    "    WHERE m2.user_id = $2 "
-    "      AND m2.agent_id = m.agent_id "
-    "      AND m2.alias = m.alias"
-    ")"
-)
+async def lock_colliding_memories(conn: Any, *, from_user_id: UUID, to_user_id: UUID, agent_id: UUID) -> list[Any]:
+    """lock the source's memories whose alias the master already holds under the agent, ``FOR UPDATE``.
 
-# a set of composite keys bound as two parallel uuid arrays.
-_KEY_SET = "(SELECT * FROM unnest({agents}::uuid[], {ids}::uuid[]))"
-
-
-def _key_set(agents: str, ids: str) -> str:
-    """render a composite-key set bound as two parallel uuid-array parameters.
-
-    :param agents: the placeholder carrying the ``agent_id`` array (``$1``)
-    :ptype agents: str
-    :param ids: the placeholder carrying the matching id array (``$2``)
-    :ptype ids: str
-    :return: a subquery yielding the ``(agent_id, id)`` pairs
-    :rtype: str
+    :param conn: asyncpg transaction connection bound to the agent schema
+    :ptype conn: Any
+    :param from_user_id: source user whose colliding memories are locked
+    :ptype from_user_id: UUID
+    :param to_user_id: master user whose memories win the alias
+    :ptype to_user_id: UUID
+    :param agent_id: the agent the schema holds
+    :ptype agent_id: UUID
+    :return: the locked memories' ``agent_id`` and ``memory_id``
+    :rtype: list[Any]
     """
-    return _KEY_SET.format(agents=agents, ids=ids)
+    # the collision guard: a source memory whose alias a master memory under the same agent already holds. Beside
+    # the pins (the schema's agent and the source user) and ``alias IS NOT NULL`` (the partial index's predicate), a
+    # correlated EXISTS bound to the master user and matched on the outer row's agent and alias: the source's named
+    # memories are read through ix_memories_user_alias (agent_id, user_id, alias) WHERE alias IS NOT NULL, the
+    # master's alias by a point of the same index (test_index_plans::test_memories_user_alias)
+    return await read_by(
+        conn,
+        "memories",
+        by={"agent_id": agent_id, "user_id": from_user_id},
+        columns=["agent_id", "memory_id"],
+        lock=Lock.UPDATE,
+        where=[
+            Fragment("t.alias IS NOT NULL"),
+            Fragment(
+                "EXISTS (SELECT 1 FROM memories m2 WHERE m2.user_id = $1"
+                " AND m2.agent_id = t.agent_id AND m2.alias = t.alias)",
+                (to_user_id,),
+            ),
+        ],
+    )
 
 
-def _columns(keys: list[tuple[Any, ...]]) -> tuple[list[Any], list[Any]]:
-    """split ``(agent_id, id)`` keys into the two parallel arrays :func:`_key_set` binds.
+async def delete_colliding_memories(
+    conn: Any, *, from_user_id: UUID, to_user_id: UUID, agent_id: UUID, memory_ids: list[Any]
+) -> list[dict[str, Any]]:
+    """delete exactly the locked memories, the collision guard re-checked as the hand-written DELETE re-checked it.
 
-    :param keys: composite keys
-    :ptype keys: list[tuple[Any, ...]]
-    :return: the agent ids and the ids, index-aligned
-    :rtype: tuple[list[Any], list[Any]]
+    :param conn: asyncpg transaction connection bound to the agent schema
+    :ptype conn: Any
+    :param from_user_id: source user whose colliding memories are deleted
+    :ptype from_user_id: UUID
+    :param to_user_id: master user whose memories win the alias
+    :ptype to_user_id: UUID
+    :param agent_id: the agent the schema holds
+    :ptype agent_id: UUID
+    :param memory_ids: the memories :func:`lock_colliding_memories` locked
+    :ptype memory_ids: list[Any]
+    :return: the deleted memories' ``agent_id`` and ``memory_id``
+    :rtype: list[dict[str, Any]]
     """
-    return [key[0] for key in keys], [key[1] for key in keys]
+    # by the primary key's (agent_id, memory_id) under the source user, the guard as the lock wrote it: the hand-written
+    # DELETE named the locked keys as an ``(agent_id, memory_id) IN unnest(...)`` tuple set beside the predicate
+    deleted = await delete_keyed(
+        conn,
+        "memories",
+        by={"agent_id": agent_id, "user_id": from_user_id},
+        keys=KeyBatch(("memory_id",), [list(memory_ids)], casts=("uuid",)),
+        where=[
+            Fragment("memories.alias IS NOT NULL"),
+            Fragment(
+                "EXISTS (SELECT 1 FROM memories m2 WHERE m2.user_id = $1"
+                " AND m2.agent_id = memories.agent_id AND m2.alias = memories.alias)",
+                (to_user_id,),
+            ),
+        ],
+        returning=["agent_id", "memory_id"],
+    )
+    return deleted.rows
 
 
 async def _delete_alias_collisions(
@@ -151,6 +186,7 @@ async def _delete_alias_collisions(
     *,
     from_user_id: UUID,
     to_user_id: UUID,
+    agent_id: UUID,
 ) -> MemoryRepointResult:
     """delete source memories whose alias collides with a master memory, naming every row it removes.
 
@@ -175,65 +211,78 @@ async def _delete_alias_collisions(
     :ptype from_user_id: UUID
     :param to_user_id: master user whose memories win the alias
     :ptype to_user_id: UUID
+    :param agent_id: the agent the schema holds, pinned beside the users
+    :ptype agent_id: UUID
     :return: the deleted memories and every child their deletion cascaded to, in
         :attr:`MemoryRepointResult.removed`; nothing repointed yet
     :rtype: MemoryRepointResult
     """
-    result = MemoryRepointResult()
-    removed = result.removed
-    locked = await conn.fetch(
-        f"SELECT m.agent_id, m.memory_id FROM memories m WHERE {_COLLISION_PREDICATE} FOR UPDATE OF m",
-        from_user_id,
-        to_user_id,
-    )
+    # filled call-locally, then handed to the result whole: the result is never changed after it is built
+    removed = _per_table(_REMOVED_TABLES)
+    locked = await lock_colliding_memories(conn, from_user_id=from_user_id, to_user_id=to_user_id, agent_id=agent_id)
     if not locked:
-        return result
-    memory_agents, memory_ids = _columns([(row["agent_id"], row["memory_id"]) for row in locked])
-    memories = _key_set("$1", "$2")
+        return MemoryRepointResult(removed=removed)
+    # every child read by key: the colliding memories (or their media) are all the schema's agent's, so each read pins
+    # the agent and names the parents, through the index each table's cascade follows
+    pinned = {"agent_id": agent_id}
+    named = [row["memory_id"] for row in locked]
 
-    media_rows = await conn.fetch(
-        f"SELECT agent_id, media_id FROM media WHERE (agent_id, memory_id) IN {memories} FOR UPDATE",
-        memory_agents,
-        memory_ids,
+    media_rows = await read_keyed(
+        conn,
+        "media",
+        keys=KeyBatch(("memory_id",), [named], casts=("uuid",)),
+        by=pinned,
+        columns=["agent_id", "media_id"],
+        lock=Lock.UPDATE,
     )
     removed["media"] = [(row["agent_id"], row["media_id"]) for row in media_rows]
-    media_agents, media_ids = _columns(removed["media"])
 
-    content_rows = await conn.fetch(
-        f"SELECT agent_id, content_id FROM media_content WHERE (agent_id, media_id) IN {_key_set('$1', '$2')}",
-        media_agents,
-        media_ids,
+    content_rows = await read_keyed(
+        conn,
+        "media_content",
+        keys=KeyBatch(("media_id",), [[media_id for _, media_id in removed["media"]]], casts=("uuid",)),
+        by=pinned,
+        columns=["agent_id", "content_id"],
     )
     removed["media_content"] = [(row["agent_id"], row["content_id"]) for row in content_rows]
 
-    chunk_rows = await conn.fetch(
-        f"SELECT agent_id, chunk_id FROM memory_chunks WHERE (agent_id, memory_id) IN {memories}",
-        memory_agents,
-        memory_ids,
+    chunk_rows = await read_keyed(
+        conn,
+        "memory_chunks",
+        keys=KeyBatch(("memory_id",), [named], casts=("uuid",)),
+        by=pinned,
+        columns=["agent_id", "chunk_id"],
     )
     removed["memory_chunks"] = [(row["agent_id"], row["chunk_id"]) for row in chunk_rows]
 
-    edge_rows = await conn.fetch(
-        "SELECT agent_id, consolidated_memory_id, source_memory_id FROM memory_consolidations WHERE "
-        f"(agent_id, consolidated_memory_id) IN {memories} OR (agent_id, source_memory_id) IN {memories}",
-        memory_agents,
-        memory_ids,
+    # an edge with either end on a colliding memory: by the consolidated end (the key's lead), then by the source end
+    # (idx_memory_consolidations_source); an edge between two colliding memories is named once
+    edge_columns = ["agent_id", "consolidated_memory_id", "source_memory_id"]
+    by_consolidated = await read_keyed(
+        conn,
+        "memory_consolidations",
+        keys=KeyBatch(("consolidated_memory_id",), [named], casts=("uuid",)),
+        by=pinned,
+        columns=edge_columns,
     )
-    removed["memory_consolidations"] = [
-        (row["agent_id"], row["consolidated_memory_id"], row["source_memory_id"]) for row in edge_rows
-    ]
+    by_source = await read_keyed(
+        conn,
+        "memory_consolidations",
+        keys=KeyBatch(("source_memory_id",), [named], casts=("uuid",)),
+        by=pinned,
+        columns=edge_columns,
+    )
+    edges = {
+        (row["agent_id"], row["consolidated_memory_id"], row["source_memory_id"]): None
+        for row in (*by_consolidated, *by_source)
+    }
+    removed["memory_consolidations"] = list(edges)
 
-    deleted = await conn.fetch(
-        f"DELETE FROM memories m WHERE {_COLLISION_PREDICATE} "
-        f"AND (m.agent_id, m.memory_id) IN {_key_set('$3', '$4')} "
-        "RETURNING agent_id, memory_id",
-        from_user_id,
-        to_user_id,
-        memory_agents,
-        memory_ids,
+    deleted = await delete_colliding_memories(
+        conn, from_user_id=from_user_id, to_user_id=to_user_id, agent_id=agent_id, memory_ids=named
     )
     removed["memories"] = [(row["agent_id"], row["memory_id"]) for row in deleted]
-    return result
+    return MemoryRepointResult(removed=removed)
 
 
 async def repoint_user(
@@ -241,6 +290,7 @@ async def repoint_user(
     *,
     from_user_id: UUID,
     to_user_id: UUID,
+    agent_id: UUID,
 ) -> MemoryRepointResult:
     """repoint every memory owned by ``from_user_id`` to ``to_user_id``.
 
@@ -258,33 +308,44 @@ async def repoint_user(
     per-table RBAC filtering), so each is repointed directly rather than
     relying on a parent join.
 
+    the caller names the agent whose schema ``conn`` is bound to as
+    ``agent_id``: every statement pins ``agent_id`` beside ``user_id`` and
+    reads the table's ``(agent_id, user_id)`` index. the schema holds only
+    that agent's rows, so it moves every row the source user holds there.
+
     :param conn: asyncpg transaction connection bound to the agent schema
     :ptype conn: Any
     :param from_user_id: source user whose memories move
     :ptype from_user_id: UUID
     :param to_user_id: master user the memories move to
     :ptype to_user_id: UUID
+    :param agent_id: the agent the schema holds
+    :ptype agent_id: UUID
     :return: keys removed + repointed, grouped by table
     :rtype: MemoryRepointResult
     """
-    result = await _delete_alias_collisions(
+    collisions = await _delete_alias_collisions(
         conn,
         from_user_id=from_user_id,
         to_user_id=to_user_id,
+        agent_id=agent_id,
     )
-    repointed = result.repointed
+    # filled call-locally, then handed to the result whole: the result is never changed after it is built
+    repointed = _per_table(_REPOINTED_TABLES)
     repointed["memories"] = await repoint_user_rows(
         conn,
-        table="memories",
         user_column="user_id",
+        table="memories",
+        agent_id=agent_id,
         pk_columns=["agent_id", "memory_id"],
         from_user_id=from_user_id,
         to_user_id=to_user_id,
     )
     repointed["media"] = await repoint_user_rows(
         conn,
-        table="media",
         user_column="user_id",
+        table="media",
+        agent_id=agent_id,
         pk_columns=["agent_id", "media_id"],
         from_user_id=from_user_id,
         to_user_id=to_user_id,
@@ -292,8 +353,9 @@ async def repoint_user(
     )
     repointed["media_content"] = await repoint_user_rows(
         conn,
-        table="media_content",
         user_column="user_id",
+        table="media_content",
+        agent_id=agent_id,
         pk_columns=["agent_id", "content_id"],
         from_user_id=from_user_id,
         to_user_id=to_user_id,
@@ -301,13 +363,15 @@ async def repoint_user(
     )
     repointed["memory_chunks"] = await repoint_user_rows(
         conn,
-        table="memory_chunks",
         user_column="user_id",
+        table="memory_chunks",
+        agent_id=agent_id,
         pk_columns=["agent_id", "chunk_id"],
         from_user_id=from_user_id,
         to_user_id=to_user_id,
         touch_column=None,
     )
+    result = MemoryRepointResult(repointed=repointed, removed=collisions.removed)
     removed = result.removed
     log.info(
         "repointed memories from user %s to %s (deleted %d alias collision(s), cascading to %d media, "
