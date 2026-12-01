@@ -127,6 +127,7 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "judge_second_estimate": "read",
         "judge_repeat": "spend",
         "judge_repeat_estimate": "read",
+        "judge_repeat_agreement": "read",
         "judge_drift_check": "spend",
         "judge_temperature": "spend",
         "judge_temperature_estimate": "read",

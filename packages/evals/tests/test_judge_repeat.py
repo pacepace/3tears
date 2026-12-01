@@ -17,6 +17,8 @@ What is pinned:
   repeated ten times, or a judge declining a third of its repeats, does not;
 * a judge whose model takes no temperature is repeated through the ``judge_repeat`` action as it was first judged:
   asked for the run's temperature, sent none, both scores recording the model's default;
+* ``judge_repeat_agreement`` reads back exactly what ``judge_self_agreement`` reads off the stored repeats, and on a
+  pass/fail dimension counts each side's passes and fails over the same pairs, a repeat that cannot be paired left out;
 * a write race keeps the other writer's change; a result that cannot be read back is reported unwritten
   and the report still returns; a call whose ledger row could not be written is still counted and costed on
   the report; an account refusal stops the repeat before any later call.
@@ -51,7 +53,7 @@ from threetears.evals.analysis import JudgeKey, judge_agreement, judge_evidence_
 from threetears.evals.kernel import EvalStorage, JobLeases, run_pages
 from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink, CellSpanWindow, VariantConfig
 from threetears.evals.kernel.cassettes import CellCassettes
-from threetears.evals.kernel.errors import ConflictError, StorageError, ValidationFailedError
+from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.kernel.evidence_tiers import SEPARATION_MIN_RESULTS
 from threetears.evals.kernel.host.eval_host import CompletionRole, EvalHost
 from threetears.evals.kernel.identity import resolve_variant_identity
@@ -72,7 +74,14 @@ from threetears.evals.schema.models import (
 from threetears.evals.schema.completion import ProviderFailure, StopReason
 from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
-from threetears.evals.ops import JobsStarted, OpsHost, await_job, judge_repeat
+from threetears.evals.ops import (
+    JobsStarted,
+    JudgeRepeatAgreement,
+    OpsHost,
+    await_job,
+    judge_repeat,
+    judge_repeat_agreement,
+)
 from threetears.evals.run import (
     JudgeRepeatEstimate,
     JudgeRepeatReport,
@@ -86,7 +95,7 @@ from threetears.evals.run.launch import build_judge_service
 from threetears.evals.run.runner import RunnerOptions, run_one_result
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.bound_client_support import ClientDouble
-from packages.evals.tests.factories import make_eval_run
+from packages.evals.tests.factories import make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.launch import toyhost_launch_host
 from packages.evals.tests.off_loop import off_loop
@@ -446,6 +455,110 @@ class TestAJudgeThatTakesNoTemperatureIsRepeatedAtItsDefault:
                 MODEL_DEFAULT_TEMPERATURE,
                 MODEL_DEFAULT_TEMPERATURE,
             )
+
+
+_PF_DIM = "doc.cites"
+_PF_JUDGE = "judge/pf"
+
+
+def _pf_repeat(first: int, again: int | None, *, served: str = _PF_JUDGE) -> JudgeRepeat:
+    """One repeat of :data:`_PF_DIM`: its first score beside the answer — ``None`` is a "can't tell"."""
+    return JudgeRepeat(
+        judge_model=_PF_JUDGE,
+        judge_config_ids={_PF_DIM: "cfg-pf"},
+        scores=[
+            RepeatedScore(
+                dim=_PF_DIM,
+                scale="pass_fail",
+                first_score=first,
+                first_served_model=_PF_JUDGE,
+                first_judge_config_id="cfg-pf",
+                first_judge_temperature=0.0,
+                repeat=None
+                if again is None
+                else RubricScore(
+                    dim=_PF_DIM,
+                    scale="pass_fail",
+                    score=again,
+                    served_model=served,
+                    axis="capability",
+                    judge_temperature=0.0,
+                ),
+                cannot_tell="the page does not say" if again is None else None,
+            )
+        ],
+    )
+
+
+class TestTheAgreementReadsTheRepeats:
+    async def test_the_action_reads_what_judge_self_agreement_reads_off_the_stored_repeats(self) -> None:
+        judge = _PricedJudge()
+        host, run_id = await _judged_run(judge, cases=4)
+        judge.drift = -1
+        await _repeated(host, run_id, _SCOPE, out_of_run_cap_usd=1.0)
+        launch, _client = toyhost_launch_host(storage=host.storage, clients=host.clients)
+        tools = {action.name: tool for tool in eval_catalogue().mount_all(standard_tools()) for action in tool.actions}
+        judge.calls.clear()
+
+        outcome = await tools["judge_repeat_agreement"].call(
+            {"action": "judge_repeat_agreement", "run_id": run_id},
+            host=OpsHost(launch=launch),
+            caller=Caller(scope_id=_SCOPE, identity="agent:test"),
+        )
+
+        assert not outcome.is_error, outcome.text
+        read = JudgeRepeatAgreement.model_validate(outcome.structured)
+        assert judge.calls == [], "a read makes no model call"
+        assert read.agreement == judge_self_agreement(off_loop(_results, host, run_id))
+        assert (read.results_read, read.results_repeated, read.pass_fail) == (4, 4, [])
+        ((row,),) = [read.agreement.dimensions]
+        assert (row.rubric_dim, row.n) == (_DIM, 4)
+
+    def test_a_pass_fail_dimension_counts_each_side_over_the_pairs_alone(self) -> None:
+        storage = EvalStorage(InMemoryDocumentStore())
+        host = toyhost_host(storage=storage)
+        run = make_eval_run(scope_id=_SCOPE, status="completed", judge_model=_PF_JUDGE)
+        storage.save_eval_run(run)
+        repeats = [
+            [_pf_repeat(1, 1)],
+            [_pf_repeat(1, 0)],
+            [_pf_repeat(0, None)],
+            # Served by another model: not the same judge, so not a pair, and in no count.
+            [_pf_repeat(0, 1, served="judge/other")],
+            [],
+        ]
+        for index, judge_repeats in enumerate(repeats):
+            storage.save_eval_result(
+                make_eval_result(
+                    scope_id=_SCOPE, eval_run_id=run.id, test_case_id=f"tc-{index}", judge_repeats=judge_repeats
+                )
+            )
+
+        read = judge_repeat_agreement(host, run.id, _SCOPE)
+
+        assert read.agreement == judge_self_agreement(storage.query_eval_results_by_run(run.id, _SCOPE))
+        assert (read.results_read, read.results_repeated) == (5, 4)
+        ((row,),) = [read.agreement.dimensions]
+        (sides,) = read.pass_fail
+        assert [entry.reason for entry in read.agreement.unpaired] == ["judge_changed"]
+        assert (sides.rubric_dim, sides.judge_model, sides.judge_config_id) == (_PF_DIM, _PF_JUDGE, "cfg-pf")
+        assert (sides.first_pass, sides.first_fail) == (2, 1)
+        assert (sides.repeat_pass, sides.repeat_fail, sides.repeat_cannot_tell) == (1, 1, 1)
+        assert sides.first_pass + sides.first_fail == row.n == 3
+        assert sides.repeat_pass + sides.repeat_fail + sides.repeat_cannot_tell == row.n
+        assert sides.repeat_cannot_tell == row.n_cannot_tell
+
+    def test_a_run_that_is_not_there_is_not_found(self) -> None:
+        with pytest.raises(NotFoundError):
+            judge_repeat_agreement(toyhost_host(storage=EvalStorage(InMemoryDocumentStore())), "no-such-run", _SCOPE)
+
+    def test_a_result_named_outside_the_run_is_refused(self) -> None:
+        storage = EvalStorage(InMemoryDocumentStore())
+        run = make_eval_run(scope_id=_SCOPE, status="completed", judge_model=_PF_JUDGE)
+        storage.save_eval_run(run)
+
+        with pytest.raises(ValidationFailedError, match="not results of run"):
+            judge_repeat_agreement(toyhost_host(storage=storage), run.id, _SCOPE, result_ids=["elsewhere"])
 
 
 class TestARepeatMeasuresTheJudgeAndChangesNothing:

@@ -12,8 +12,10 @@ packages (bumped in lock-step).
 (`run_id`, optional `result_ids`; the scope is the caller's). `judge_repeat` starts a job whose `job_poll` result is the
 `JudgeRepeatReport`; `judge_repeat_estimate` prices it against the out-of-run cap without spending. A judge that takes
 no temperature is repeated as it was first judged, at its own default: the measurement of its self-agreement that a
-temperature comparison refuses and a second judge cannot make. A host serving the standard tools gets both actions
-with no code of its own.
+temperature comparison refuses and a second judge cannot make. `judge_repeat_agreement` (read, no model call) reads
+the repeats back: per dimension and judge, n, exact agreement and kappa as `judge_self_agreement` reads them, and on a
+pass/fail dimension the passes and fails on each side of the pairs (`ops.judge_repeat_agreement`, provisional). A host
+serving the standard tools gets all three actions with no code of its own.
 
 ### evals tooling: the statistics are certified when they change, and before every tag
 

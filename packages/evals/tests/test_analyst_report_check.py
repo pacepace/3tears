@@ -510,7 +510,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when it gained judge_repeat and judge_repeat_estimate: each a help page and a help-index
 #: line, and their names in the input schema's action list (their parameters, run_id and result_ids, were there
 #: already). Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "a99aa75c39a5aaa4f95eb93e0f92b07eb83d0c257969665168bb43ef34e8f65b"
+#: The evals tool moved again when it gained judge_repeat_agreement (a help page, a help-index line, its name in the
+#: input schema's action list). Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "68646e2f39f13d7f398a7335d6c319eb3b41b282644b4d8ee2025ea0bf06818e"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

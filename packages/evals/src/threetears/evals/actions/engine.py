@@ -71,6 +71,7 @@ from threetears.evals.ops import (
     InsightListing,
     JobsStarted,
     JobStatus,
+    JudgeRepeatAgreement,
     LaunchArguments,
     OpsHost,
     OutOfRunSpendReport,
@@ -116,6 +117,7 @@ from threetears.evals.ops import (
     run_job_id,
     judge_drift_check,
     judge_repeat,
+    judge_repeat_agreement,
     judge_repeat_estimate,
     judge_second,
     judge_second_estimate,
@@ -1079,7 +1081,7 @@ ResultIds = Annotated[
 
 
 class JudgeRepeatParams(EvalBaseModel):
-    """``judge_repeat`` and ``judge_repeat_estimate``."""
+    """``judge_repeat``, ``judge_repeat_estimate`` and ``judge_repeat_agreement``."""
 
     run_id: RunId
     result_ids: ResultIds = None
@@ -1836,6 +1838,17 @@ async def _judge_repeat(host: OpsHost, caller: Caller, params: JudgeRepeatParams
 
 async def _judge_repeat_estimate(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatEstimate:
     return await judge_repeat_estimate(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
+async def _judge_repeat_agreement(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatAgreement:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(judge_repeat_agreement, result_ids=params.result_ids),
+        eval_host,
+        params.run_id,
+        caller.scope_id,
+    )
 
 
 async def _judge_drift_check(host: OpsHost, caller: Caller, params: JudgeDriftParams) -> JobsStarted:
@@ -2706,6 +2719,26 @@ def _engine_actions() -> tuple[Action, ...]:
             render=render.render_model,
             example={"run_id": run_id},
             detail="The repeat's own collection and admission, so would_start is judge_repeat's answer.",
+        ),
+        Action(
+            name="judge_repeat_agreement",
+            summary="Read how a run's judge agreed with itself over its recorded repeats, per dimension; no call.",
+            workflow=ANALYSE,
+            permission="read",
+            params=JudgeRepeatParams,
+            result=JudgeRepeatAgreement,
+            handler=_judge_repeat_agreement,
+            render=render.render_model,
+            example={"run_id": run_id},
+            detail=(
+                "Reads the repeats judge_repeat recorded on the run's results (every result, or those named) and "
+                "returns, per dimension and judge, n, exact agreement and kappa (quadratic-weighted too on 1-5) — "
+                "the figures the separation tier reads — with the can't-tell repeats counted as disagreements, and "
+                "on a pass/fail dimension how many paired scores passed and failed on each side. A repeat whose "
+                "judge, config, temperature or request settings differ from its first score's is not paired and is "
+                "listed with why. No dimension means nothing was repeated: the judge's consistency is unmeasured, "
+                "not zero. Makes no model call."
+            ),
         ),
         Action(
             name="judge_drift_check",

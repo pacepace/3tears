@@ -172,6 +172,7 @@ from threetears.evals.ops.judge_cases import (
     judge_cases_freeze,
     judge_template_create,
 )
+from threetears.evals.ops.judge_repeat_agreement import JudgeRepeatAgreement, PassFailSides, judge_repeat_agreement
 from threetears.evals.ops.judge_profiles import (
     JudgeProfileEntry,
     JudgeProfileListing,
@@ -346,6 +347,8 @@ __all__ = [
     "JudgeProfileListing",
     "JudgeProfileRecording",
     "JudgeProfilesRecord",
+    "JudgeRepeatAgreement",
+    "PassFailSides",
     "ResultDetail",
     "ResultLine",
     "ResultListing",
@@ -423,6 +426,7 @@ __all__ = [
     "scope_pivot",
     "templates_list",
     "judge_repeat",
+    "judge_repeat_agreement",
     "judge_repeat_estimate",
     "judge_temperature",
     "judge_temperature_estimate",

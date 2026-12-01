@@ -7201,6 +7201,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.ops.judge_repeat_agreement": {
+      "kind": "function",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.ops.judge_repeat_estimate": {
       "kind": "async function",
       "signature": "",
@@ -7270,6 +7275,11 @@
       "kind": "model",
       "signature": "JudgeProfilesRecord(judge_run_ids: list[str])",
       "tier": "stable"
+    },
+    "threetears.evals.ops.JudgeRepeatAgreement": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
     },
     "threetears.evals.ops.JudgeTemperatureComparison": {
       "kind": "model",
@@ -7352,6 +7362,11 @@
       "tier": "provisional"
     },
     "threetears.evals.ops.OutOfRunSpendReport": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.ops.PassFailSides": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"

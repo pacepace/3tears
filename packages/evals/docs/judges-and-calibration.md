@@ -531,7 +531,9 @@ self_agreement = judge_self_agreement(results)
 
 A repeat runs as a job, as every model-calling operation does: `judge_repeat_work` makes the refusals and admits
 the calls, and `run_job_work` runs it in the foreground. A transport starts it with the `judge_repeat` action
-(`ops.judge_repeat`) and polls it; the job's result is the report. `judge_repeat_estimate` prices it first.
+(`ops.judge_repeat`) and polls it; the job's result is the report. `judge_repeat_estimate` prices it first, and
+`judge_repeat_agreement` reads the repeats back, making no call: `judge_self_agreement`'s figures per dimension and
+judge, and on a pass/fail dimension how many paired scores passed and failed on each side.
 
 Every call is priced and admitted against `out_of_run_cap_usd` before the first is sent. `None` enforces no cap.
 Under a cap, a client that cannot price its calls (`price_ceiling` returns `None`, as a lent quick-path client

@@ -1576,6 +1576,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `judge_second_estimate` | `read` | `run_id`, `second_judge_model`, `second_judge_config_ids?`, `second_judge_temperature?`, `result_ids?`, `sample_fraction?`, `sample_seed?` | Price a second judge's pass over a run against the host's out-of-run cap, without spending. |
 | `judge_repeat` | `spend`, job | `run_id`, `result_ids?` | Ask a finished run's own judge to score its results again, as a job, to measure its self-agreement. |
 | `judge_repeat_estimate` | `read` | `run_id`, `result_ids?` | Price repeating a run's judge scores against the host's out-of-run cap, without spending. |
+| `judge_repeat_agreement` | `read` | `run_id`, `result_ids?` | Read how a run's judge agreed with itself over its recorded repeats, per dimension; no call. |
 | `judge_drift_check` | `spend`, job | `run_id`, `second_judge_model`, `second_judge_config_ids?`, `second_judge_temperature?`, `result_ids?` | Re-score every judged result of a run under a changed judge, as a job; read how far each moved. |
 | `judge_temperature` | `spend`, job | `run_id`, `selection?`, `repeats?`, `result_ids?` | Re-judge a run's borderline cases at temperature 0 and at the provider default, as a job; compare. |
 | `judge_temperature_estimate` | `read` | `run_id`, `selection?`, `repeats?`, `result_ids?` | Price a judge temperature comparison against the host's out-of-run cap, without spending. |
