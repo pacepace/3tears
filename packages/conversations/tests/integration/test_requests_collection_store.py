@@ -3,7 +3,7 @@
 pins what only a database can: the request tables' migration applies and replays; the collection
 store's compare-and-set holds under concurrent writers (an approval settles once, one sender claims a
 copy, a held call runs once); an answerer's second answer is dropped by the table; the scans (open,
-due, a dead sender's claims) read what was written; and v012's yolo pair round-trips.
+due, a dead sender's claims) read what was written; and v016's yolo pair round-trips.
 """
 
 from __future__ import annotations
@@ -217,7 +217,7 @@ async def test_due_requests_expire(store: CollectionRequestStore) -> None:
 
 
 async def test_yolo_round_trips_on_the_conversation(pg_schema: tuple[str, str], store: CollectionRequestStore) -> None:
-    """v012's pair round-trips through ConversationsCollection, and its check refuses half a pair."""
+    """v016's pair round-trips through ConversationsCollection, and its check refuses half a pair."""
     url, schema = pg_schema
     pool = await asyncpg.create_pool(
         url, min_size=1, max_size=2, server_settings={"search_path": f'"{schema}",public'}, init=init_connection

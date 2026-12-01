@@ -14,7 +14,7 @@ Exports (see `src/threetears/conversations/__init__.py`):
 
 - `Conversation` -- `BaseEntity` subclass for a single row.
 - `ConversationsCollection` -- three-tier (`L1` SQLite / `L2` NATS KV / `L3` postgres) collection with the usual `get` / `save` / `subscript` semantics.
-- `Conversation.turn_yolo_on` / `turn_yolo_off` / `yolo` -- the conversation's yolo switch (v012).
+- `Conversation.turn_yolo_on` / `turn_yolo_off` / `yolo` -- the conversation's yolo switch (v016).
 - `register(runner)` -- agent-scope migration entry point. Contributes the `conversations` table creation to a canonical `threetears.core.data.migrations.MigrationRunner`. No `depends_on` edges; this is the root of the agent-schema dependency graph, so memory / workspace / tools migrations that reference `conversations.id` sort after it.
 
 ## Minimal usage
