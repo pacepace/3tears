@@ -31,7 +31,7 @@ import random
 from collections.abc import Collection, Sequence
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -58,6 +58,7 @@ from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_
 from threetears.evals.analysis.report.model import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.number_forms.intervals import interval_level
 from threetears.evals.analysis.report.parts.full_results import every_table
+from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.parts.words import UNSHOWN_PLAN_LEVEL
 from threetears.evals.analysis.report_input import CaveatEntry, FalseSeparation, ReportInput, report_input_digest
@@ -78,6 +79,7 @@ from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.declaration import CostLower, DecisionClause, MembershipChange, RateDrop
 from threetears.evals.run.curation import delete_run
@@ -241,7 +243,7 @@ def _bundle(
     membership: list[MembershipChange] = []
     for index, launch in enumerate(launches):
         group, start, cases = launch[0], launch[1], launch[2]
-        sides: Sides = launch[3] if len(launch) == 4 else "both"  # type: ignore[misc]  # the optional fourth
+        sides: Sides = launch[3] if len(launch) == 4 else "both"  # the optional fourth
         for side, model in enumerate((_CONTROL, _CANDIDATE)):
             if sides != "both" and sides != ("control", "candidate")[side]:
                 continue
@@ -324,7 +326,12 @@ def _bundle(
         design=minimal_aspect_design(merit_axes=["quality"], planned_looks=planned),
         question="is the candidate better?",
         asked_at=_stamp(declared),
-        control=CampaignArm(label="control", role="control", variant_key=fixture_variant_key(_CONTROL)),
+        control=CampaignArm(
+            label="control",
+            role="control",
+            variant_key=fixture_variant_key(_CONTROL),
+            identity_version=IDENTITY_VERSION,
+        ),
         margin=margin,
         floors=floors,
         scope_id=runs[0].scope_id,
@@ -611,7 +618,12 @@ def test_a_p_between_alpha_over_three_and_alpha_separates_with_no_plan_and_not_u
 
 
 def _candidate_arm() -> CampaignArm:
-    return CampaignArm(label="candidate", role="candidate", variant_key=fixture_variant_key(_CANDIDATE))
+    return CampaignArm(
+        label="candidate",
+        role="candidate",
+        variant_key=fixture_variant_key(_CANDIDATE),
+        identity_version=IDENTITY_VERSION,
+    )
 
 
 def _readings(bundle: AnalysisContextBundle, campaign: EvalCampaign) -> CampaignReadings:
@@ -765,12 +777,12 @@ def _built(bundle: AnalysisContextBundle, campaign: EvalCampaign):  # type: igno
     return report_input(build_campaign_bundle(campaign, [bundle], arms=arms, readings=readings))
 
 
-def _looks_caveats(built):  # type: ignore[no-untyped-def]  # the input's caveats on looks
+def _looks_caveats(built: ReportInput) -> list[CaveatEntry]:  # the input's caveats on looks
     return [entry for entry in caveat_list(built) if entry.kind == "looks"]
 
 
 #: Two launches and a candidate clearly ahead on accuracy: the aspect claims a gain.
-_TWO_LOOKS_AND_A_GAIN = dict(shift=0.08, seed="gain-0")
+_TWO_LOOKS_AND_A_GAIN: dict[str, Any] = dict(shift=0.08, seed="gain-0")
 
 
 def _quoted(test: SeparationTest, planned: int | None, taken: int, *, launched: int | None = None) -> FalseSeparation:
@@ -792,7 +804,7 @@ def _quoted(test: SeparationTest, planned: int | None, taken: int, *, launched: 
 def test_a_reader_of_a_campaign_that_took_an_undeclared_second_look_is_told_two_looks_none_planned_and_one_caveat() -> (
     None
 ):
-    built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[arg-type]
+    built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_TWO_LOOKS_AND_A_GAIN)[:2])
     (aspect,) = built.aspects
     assert aspect.looks is not None
     assert aspect.looks.model_copy(update={"tests": [], "launched": None, "largest_step": None}) == Looks(
@@ -819,7 +831,7 @@ def _restated(built: ReportInput, **looks: object) -> ReportInput:
 @pytest.fixture(scope="module")
 def gained() -> ReportInput:
     """A campaign whose aspect claims a gain, read once."""
-    return _built(*_bundle([("g1", 0, range(20))], **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[arg-type,no-any-return]
+    return _built(*_bundle([("g1", 0, range(20))], **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[no-any-return]
 
 
 #: Each situation a caveat on looks quotes for, and the row it quotes (None: not measured for it, no rate stated).
@@ -1083,7 +1095,7 @@ def _written_level(held: ReportInput) -> dict[str, str]:
     spec, faults = complete_chart(planned, held, "chart", forms=forms)
     assert not faults
     chart = resolve_chart(spec, look, title="", forms=forms).chart
-    return {"level cell": str(row["level"].value), "chart head": drawn_head(chart.data)}
+    return {"level cell": str(row["level"].value), "chart head": drawn_head(cast("ChartBlock", chart).data)}
 
 
 @pytest.mark.parametrize("where", ["level cell", "chart head"])
@@ -1096,7 +1108,7 @@ def test_a_written_page_prints_no_level_for_a_family_of_one_where_its_plan_is_no
         [("g1", 0, range(20)), ("g2", 120, range(20, 40))],
         planned=2,
         stripped=False,
-        **_TWO_LOOKS_AND_A_GAIN,  # type: ignore[arg-type]
+        **_TWO_LOOKS_AND_A_GAIN,
     )
     (family,) = bundle.multiple_comparisons.families
     assert (family.family_size, family.interval_level) == (1, 0.975)
@@ -1228,7 +1240,7 @@ def test_a_second_look_at_an_aspect_that_claims_nothing_qualifies_the_method_onl
 
 def test_a_second_look_at_a_campaign_created_before_looks_were_counted_qualifies_the_method_only() -> None:
     built = _built(
-        *_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], stamped=False, **_TWO_LOOKS_AND_A_GAIN)[:2]  # type: ignore[arg-type]
+        *_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], stamped=False, **_TWO_LOOKS_AND_A_GAIN)[:2]
     )
     (looks,) = _looks_caveats(built)
     assert looks.reach == "method" and looks.looks is not None and looks.looks.plannable is False
@@ -1238,7 +1250,7 @@ def test_a_plan_whose_keeping_the_count_cannot_show_raises_the_caveat_with_the_c
     """A run deleted after its look: the count is a lower count, so looks past the plan cannot be ruled out. More looks
     may have been taken and no row is a floor, so the count is shown alone, with no rate."""
     gone = MembershipChange(run_id="gone", change="left", at=_stamp(300))
-    built = _built(*_bundle([("g1", 0, range(20))], planned=2, left=[gone], **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[arg-type]
+    built = _built(*_bundle([("g1", 0, range(20))], planned=2, left=[gone], **_TWO_LOOKS_AND_A_GAIN)[:2])
     (aspect,) = built.aspects
     assert aspect.looks is not None
     stripped = aspect.looks.model_copy(update={"tests": [], "launched": None, "largest_step": None})
@@ -1251,19 +1263,19 @@ def test_a_campaign_whose_looks_were_not_recorded_says_so_with_no_rate_and_no_co
     """Joined before durable 17.3 recorded membership, its evidence changed by two launches: one entry at method
     reach, the looks carried as not recorded, no rate."""
     built = _built(
-        *_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], recorded=False, **_TWO_LOOKS_AND_A_GAIN)[:2]  # type: ignore[arg-type]
+        *_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], recorded=False, **_TWO_LOOKS_AND_A_GAIN)[:2]
     )
     (aspect,) = built.aspects
     assert aspect.looks is not None and aspect.looks.recorded is False and aspect.looks.taken is None
     (looks,) = _looks_caveats(built)
     assert (looks.reach, looks.false_separation) == ("method", [])
-    assert looks.looks == aspect.looks and looks.looks.evidence_changes == 2
+    assert looks.looks == aspect.looks and cast("Looks", looks.looks).evidence_changes == 2
     dumped = looks.model_dump(by_alias=True)
     assert "false_separation" not in dumped and dumped["looks"]["taken"] is None
 
 
 def test_a_campaign_whose_looks_were_not_recorded_and_whose_evidence_changed_once_raises_nothing() -> None:
-    built = _built(*_bundle([("g1", 0, range(20))], recorded=False, **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[arg-type]
+    built = _built(*_bundle([("g1", 0, range(20))], recorded=False, **_TWO_LOOKS_AND_A_GAIN)[:2])
     assert built.aspects[0].looks is None, "one change of the evidence and no plan: nothing to state"
     assert not _looks_caveats(built)
 
@@ -1274,7 +1286,7 @@ def test_a_campaign_extended_after_the_record_raises_at_report_reach_with_the_lo
     built = _built(
         *_bundle(
             [("g1", 0, range(20)), ("g2", 120, range(20, 40))], unrecorded={0}, stamped=False, **_TWO_LOOKS_AND_A_GAIN
-        )[:2]  # type: ignore[arg-type]
+        )[:2]
     )
     (aspect,) = built.aspects
     assert aspect.looks is not None
@@ -1287,7 +1299,7 @@ def test_a_campaign_extended_after_the_record_raises_at_report_reach_with_the_lo
 
 def test_a_campaign_whose_looks_were_recorded_gets_a_count_and_a_rate() -> None:
     """The same two launches, recorded: a count of looks, and the rate measured for it."""
-    built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[arg-type]
+    built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_TWO_LOOKS_AND_A_GAIN)[:2])
     (looks,) = _looks_caveats(built)
     assert looks.looks is not None and looks.looks.taken == 2
     assert looks.false_separation and all(quote.rate is not None for quote in looks.false_separation)

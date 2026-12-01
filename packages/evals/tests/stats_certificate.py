@@ -34,7 +34,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -182,7 +182,7 @@ def _imported(path: Path, name: str) -> set[str]:
     for listed in _IMPORT.findall(text):
         found.update(_names(listed))
     found.update(_NAMED.findall(text))
-    with_parents = set()
+    with_parents: set[str] = set()
     for module in found:
         parts = module.split(".")
         with_parents.update(".".join(parts[: index + 1]) for index in range(len(parts)))
@@ -694,7 +694,7 @@ def run_restated(shard: Shard) -> dict[str, int]:
             worse=sum(c.strong_worse for c in came),
         )
     if shard.job == "small-planned":
-        planned = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
+        planned: dict[str, Any] = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
         came = [
             quick.came_to(quick.small_continued(args["null"], f"planned-{args['null']}-{s}-{i}", **planned))
             for s in args["shards"]
@@ -725,7 +725,11 @@ def run_restated(shard: Shard) -> dict[str, int]:
         )
     if shard.job in ("advice-margin", "advice-arms"):
         advised_of = advice.margin_advised if shard.job == "advice-margin" else advice.arms_advised
-        return advice.count_of(advised_of, args["family"], range(args["start"], args["start"] + args["count"]))
+        return advice.count_of(
+            cast("Callable[[str, int], dict[str, bool]]", advised_of),
+            args["family"],
+            range(args["start"], args["start"] + args["count"]),
+        )
     if shard.job == "small-cover":
         sides = [
             quick.missed_side(quick.small_covers(f"cover-{s}-{i}")) for s in args["shards"] for i in range(args["per"])
@@ -846,7 +850,11 @@ async def _equivalence(flow: str, null: quick.Null | None, tags: Sequence[str]) 
             product, restated = await quick.small_continued_product(null, tag), quick.small_continued(null, tag)
         elif flow == "small-planned":
             assert null is not None
-            planned = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
+            planned: dict[str, Any] = {
+                "start": quick.PLANNED_START,
+                "reads": quick.PLANNED_READS,
+                "add": quick.PLANNED_ADD,
+            }
             product = await quick.small_continued_product(null, tag, **planned)
             restated = quick.small_continued(null, tag, **planned)
         elif flow in ("small-gate", "small-late", "small-gate-once", "small-late-once"):
@@ -1315,17 +1323,17 @@ def _claims() -> list[Claim]:
                 f"claim-loss-{row}-<index>, 0-{held.draws - 1} in shards of 100, through the bundle's judged measures",
             )
         )
-    for row, read in claim_read.ROWS.items():
+    for row, drawn in claim_read.ROWS.items():
         group = f"claim-read-{row}"
         seeds = (
-            f"claim-read-{row}-<index>, 0-{read.draws - 1} in shards of 100, through draw_claim_read and its reading"
+            f"claim-read-{row}-<index>, 0-{drawn.draws - 1} in shards of 100, through draw_claim_read and its reading"
         )
-        arms = len(read.arms)
+        arms = len(drawn.arms)
         if row.startswith("lopsided"):
             claims.append(
                 Claim(
                     f"claim-read.{row}.lean",
-                    f"A claim read of {read.planned} labels over two arms whose instrument catches 80% and 45% of their "
+                    f"A claim read of {drawn.planned} labels over two arms whose instrument catches 80% and 45% of their "
                     f"false claims reads a lean at least {CLAIM_READ_POWER_FLOOR:.0%} of the time. Power is certified "
                     "for two arms of one verdict mix only; on truth the test is conservative.",
                     group,
@@ -1340,9 +1348,9 @@ def _claims() -> list[Claim]:
             f"{arms} arms alike"
             if row.startswith("equal")
             else f"{arms} arms whose verdict mixes, base rates and cell sizes differ sharply, the instrument fair, on "
-            f"{'groundedness under the draw by truth verdict' if read.question == 'grounded' else 'truth'}"
+            f"{'groundedness under the draw by truth verdict' if drawn.question == 'grounded' else 'truth'}"
         )
-        common = f"At {arms_read}, {read.planned} labels and at most two claims a cell"
+        common = f"At {arms_read}, {drawn.planned} labels and at most two claims a cell"
         claims.extend(
             [
                 Claim(

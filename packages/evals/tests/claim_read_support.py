@@ -8,6 +8,7 @@ The text is invented: a reading room's almanac and its shelf of pamphlets. Read 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 from threetears.evals.analysis.claim_read import GradedCell
 from threetears.evals.kernel.claims.grading import claim_evidence_digest
@@ -93,7 +94,7 @@ def graded_cell(
             "ground_citations": (ClaimCitation(ref="S2", stance="supports", quote=texts[0]),) if ground else (),
         }
         if verdict in ("supported", "contradicted"):
-            stance = "supports" if verdict == "supported" else "contradicts"
+            stance: Literal["supports", "contradicts"] = "supports" if verdict == "supported" else "contradicts"
             fields.update(
                 graded_against="case",
                 truth_citations=(ClaimCitation(ref="S1", stance=stance, quote=_CATALOGUE),),

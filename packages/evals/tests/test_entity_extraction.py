@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -46,7 +46,7 @@ from threetears.evals.kernel import (
 from threetears.evals.kernel.host import ApparatusError, MeasureRegistry
 from threetears.evals.kernel.result_condition import ResultOutcome, classify_result
 from threetears.evals.run import RunnerOptions, execute_run, run_blocking
-from threetears.evals.schema import EvalTestCase
+from threetears.evals.schema import CompletionClient, EvalTestCase
 from threetears.evals.schema.reference import ReferenceKey
 
 _MODEL = "scripted/extractor"
@@ -115,7 +115,7 @@ def _listing(*entities: dict[str, Any]) -> _Reply:
 
 
 def _extractor(client: _FakeScriptedClient, *, fields: tuple[str, ...] = ("country",)) -> EntityExtractor:
-    return EntityExtractor(client=client, entity_kind="cities", fields=fields)
+    return EntityExtractor(client=cast("CompletionClient", client), entity_kind="cities", fields=fields)
 
 
 async def test_the_extractor_returns_the_entities_in_the_replys_order_with_the_fields_stated() -> None:
@@ -235,7 +235,7 @@ async def test_blank_text_names_nothing_and_makes_no_call(text: str) -> None:
 
 def test_a_client_that_names_no_model_is_refused() -> None:
     with pytest.raises(ValueError, match="names its model"):
-        EntityExtractor(client=_FakeUnnamedClient(), entity_kind="cities")
+        EntityExtractor(client=cast("CompletionClient", _FakeUnnamedClient()), entity_kind="cities")
 
 
 @pytest.mark.parametrize(
@@ -244,7 +244,9 @@ def test_a_client_that_names_no_model_is_refused() -> None:
 )
 def test_a_blank_kind_or_a_blank_or_repeated_field_is_refused(entity_kind: str, fields: tuple[str, ...]) -> None:
     with pytest.raises(ValueError, match="entity_kind|fields"):
-        EntityExtractor(client=_FakeScriptedClient([]), entity_kind=entity_kind, fields=fields)
+        EntityExtractor(
+            client=cast("CompletionClient", _FakeScriptedClient([])), entity_kind=entity_kind, fields=fields
+        )
 
 
 async def test_a_ledger_of_another_role_is_refused() -> None:
@@ -263,7 +265,7 @@ def test_the_identity_names_the_model_and_moves_with_how_the_list_is_made() -> N
     assert len(base.identity.rsplit(":", 1)[1]) == 12
     assert base.identity == _extractor(_FakeScriptedClient([])).identity
     others = {
-        EntityExtractor(client=client, entity_kind="museums", fields=("country",)).identity,
+        EntityExtractor(client=cast("CompletionClient", client), entity_kind="museums", fields=("country",)).identity,
         _extractor(client, fields=()).identity,
         _extractor(client, fields=("country", "region")).identity,
         _extractor(_FakeScriptedClient([], model_name="scripted/other")).identity,
@@ -334,7 +336,11 @@ class _ProseGradingKind(ToyExtractorKind):
 
 async def test_a_cell_whose_extraction_fails_is_excluded_as_apparatus_failed_and_never_scored() -> None:
     client = _FakeDocumentClient()
-    grader = SetGrader("picks", reader_label="Picks", extractor=EntityExtractor(client=client, entity_kind="cities"))
+    grader = SetGrader(
+        "picks",
+        reader_label="Picks",
+        extractor=EntityExtractor(client=cast("CompletionClient", client), entity_kind="cities"),
+    )
     profile = replace(
         toyhost_profile(),
         measures=MeasureRegistry(

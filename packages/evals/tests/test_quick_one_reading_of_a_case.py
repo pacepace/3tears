@@ -24,7 +24,7 @@ import re
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -178,7 +178,7 @@ def _host_page(
             label=label,
             role="control" if index == 0 else "candidate",
             variant_key=fixture_variant_key(label),
-            **({"named_at": ASKED_AT} if index == 0 else {}),
+            **cast("dict[str, Any]", {"named_at": ASKED_AT} if index == 0 else {}),
         )
         for index, label in enumerate(("production", "candidate"))
     ]
@@ -343,7 +343,7 @@ async def test_an_error_line_calls_the_case_by_its_place_from_1() -> None:
     assert "  error: case 2: the candidate raised RuntimeError: no" in result.render().splitlines()
 
 
-def no_verdict_on_b(case, out):
+def no_verdict_on_b(case, out):  # type: ignore[no-untyped-def]
     """A check (no annotation) that falls off its end on the case whose text is ``b``: a value no check can hold."""
     if case["text"] != "b":
         return True

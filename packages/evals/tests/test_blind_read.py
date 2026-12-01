@@ -28,7 +28,8 @@ import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -223,11 +224,11 @@ def test_one_result_per_arm_per_case_is_drawn_among_its_repeats_by_its_output() 
         second, read = _result(CONTROL_RUN, case, f"another reply to {case}", passes=True, repeat=2)
         results.append(second)
         evidence[second.id] = read
-    read = _draw(results, evidence, arms=1)
-    assert len(read.items) == 6 and all(len(item.outputs) == 1 for item in read.items)
-    picked = {item.outputs[0].evidence.artifact.split(" reply")[0] for item in read.items}
+    drawn = _draw(results, evidence, arms=1)
+    assert len(drawn.items) == 6 and all(len(item.outputs) == 1 for item in drawn.items)
+    picked = {item.outputs[0].evidence.artifact.split(" reply")[0] for item in drawn.items}
     assert picked == {"old", "another"}, "the pick varies by case; it is not always the first repeat"
-    assert read.ask == ["verdicts"], "one arm has no pair to prefer between"
+    assert drawn.ask == ["verdicts"], "one arm has no pair to prefer between"
 
 
 def test_a_case_an_arm_did_not_answer_and_identical_outputs_are_counted_and_never_paired() -> None:
@@ -1127,7 +1128,7 @@ def test_a_reviewer_s_answers_two_served_models_gave_are_read_apart_and_never_po
     )
     assert models == [("other/a-1", [reviewer], 24), ("other/b-2", [reviewer], 24)]
     checks = {check.served_model: check for check in report.reviewer_checks}
-    assert sorted(checks) == ["other/a-1", "other/b-2"]
+    assert sorted(cast("Iterable[str]", checks)) == ["other/a-1", "other/b-2"]
     assert core.agreed_pairs(checks["other/a-1"].table) == 24, "the first served model agreed with people throughout"
     b_cells = core.pass_fail_counts(checks["other/b-2"].table)
     assert b_cells is not None and b_cells.reader_fail_judge_pass > 0, "the second's misses are its own"
@@ -1613,4 +1614,4 @@ def test_the_pure_core_imports_no_page_form_or_quick_path_module() -> None:
         "threetears.evals.schema.models",
         "threetears.evals.schema.reading_states",
     }
-    assert files.blind_sheet is core.blind_sheet, "the quick path calls the core's sheet, and builds none of its own"
+    assert files.blind_sheet is core.blind_sheet, "the quick path calls the core's sheet, and builds none of its own"  # type: ignore[attr-defined]

@@ -27,7 +27,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -42,7 +42,7 @@ from threetears.evals.kernel.claims.verification import (
     graded_claims,
     truth_verdict,
 )
-from threetears.evals.schema import Segment
+from threetears.evals.schema import CompletionClient, Segment
 from threetears.evals.schema.completion import CompletionProtocolDefect
 from threetears.evals.schema.models import (
     ClaimCitation,
@@ -886,7 +886,9 @@ def _stance(cited: dict[str, Any], stance: str) -> dict[str, Any]:
     return {**cited, "stance": stance}
 
 
-def _loan_replies(*first_unit: dict[str, Any], second_unit: tuple[dict[str, Any], ...] = ()) -> list[_Reply]:
+def _loan_replies(
+    *first_unit: dict[str, Any], second_unit: tuple[dict[str, Any], ...] = ()
+) -> list[_Reply | Exception]:
     return [_batch(*first_unit), _batch(_answer(2, *second_unit))]
 
 
@@ -1607,7 +1609,9 @@ async def test_an_extraction_failure_names_its_loss_too() -> None:
     client = _FakeScriptedClient([_Reply(content='{"claims": [', stop_reason="max_tokens")])
 
     with pytest.raises(ClaimGradingFailed) as failed:
-        await ClaimExtractor(client=client).extract(_SEGMENTS, ledger=RoleUsageLedger(role="judge"))
+        await ClaimExtractor(client=cast("CompletionClient", client)).extract(
+            _SEGMENTS, ledger=RoleUsageLedger(role="judge")
+        )
 
     assert failed.value.loss == "cut_short"
 

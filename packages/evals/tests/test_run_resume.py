@@ -44,6 +44,7 @@ from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink
 from threetears.evals.kernel.errors import StorageError
 from threetears.evals.kernel.host import HostProfile
 from threetears.evals.kernel.identity import IDENTITY_VERSION, compute_context_key
+from threetears.evals.kernel import job_leases
 from threetears.evals.kernel.job_leases import RUN_JOB
 from threetears.evals.kernel.scoring import compute_pass_hat_k
 from threetears.evals.kernel.usage_capture import maybe_billed_usd
@@ -1033,7 +1034,7 @@ async def test_of_two_take_ups_racing_exactly_one_wins(monkeypatch: pytest.Monke
     # first read of the run until both have read (the reads run on executor threads, so a thread barrier pairs them).
     both_read = threading.Barrier(2, timeout=30)
     reads = itertools.count()
-    read_the_run = resume_module.read_to_take_up
+    read_the_run = job_leases.read_to_take_up
 
     def read_then_wait(*args: Any) -> Any:
         read = read_the_run(*args)
@@ -1043,7 +1044,7 @@ async def test_of_two_take_ups_racing_exactly_one_wins(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(resume_module, "read_to_take_up", read_then_wait)
 
-    outcomes: list[Any] = await asyncio.gather(
+    outcomes: tuple[Any, ...] = await asyncio.gather(
         resumed_run(first.launch, run_id, TOYHOST_SCOPE),
         resumed_run(second.launch, run_id, TOYHOST_SCOPE),
         return_exceptions=True,

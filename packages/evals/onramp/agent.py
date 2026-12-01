@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -124,7 +124,7 @@ def read_reply(content: str) -> tuple[Act | None, str, str]:
     tool = value.get("tool")
     if tool not in READS:
         return None, f"tool {tool!r} is none of read, write, run, done; {SHAPE}", ""
-    missing = [name for name in READS[tool] if name not in value]
+    missing = [name for name in READS[cast("str", tool)] if name not in value]
     if missing:
         return None, f"{tool} reads {', '.join(missing)}, which the reply left out; {SHAPE}", ""
     try:

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -218,7 +218,10 @@ def test_a_result_holding_only_an_unanswered_candidate_row_read_first_is_summari
         _host([_result([_UNANSWERED, _JUDGED], case="tc-0"), _result([_ANSWERED, _JUDGED], case="tc-1")]), _RUN, _SCOPE
     )
     candidate = summary.role_spend("candidate")
-    assert candidate is not None and (candidate.calls, candidate.cost_usd) == (1, pytest.approx(0.001))
+    assert candidate is not None and cast("tuple[int, Any]", (candidate.calls, candidate.cost_usd)) == (
+        1,
+        pytest.approx(0.001),
+    )
     assert summary.total_cost_usd == pytest.approx(0.005) == _counted_dollars(summary)
     assert "candidate spend: $0.0010 over 1 call(s)" in summary.render()
 

@@ -1109,13 +1109,12 @@ async def test_an_operators_freeze_into_a_template_that_holds_cases_writes_its_n
     (first,) = held.cases
     for name in ("faithfulness", "left behind"):
         off_loop(
-            lambda name=name: mint_case_set(
-                host.storage,
-                scope_id=TOYHOST_SCOPE,
-                name=name,
-                template_id=template.id,
-                test_case_ids=[first.test_case_id],
-            )
+            mint_case_set,
+            host.storage,
+            scope_id=TOYHOST_SCOPE,
+            name=name,
+            template_id=template.id,
+            test_case_ids=[first.test_case_id],
         )
     freeze = JudgeCasesFreeze(
         template_id=template.id,

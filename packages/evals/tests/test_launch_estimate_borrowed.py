@@ -411,7 +411,9 @@ def _priced_among(*, engine_only: bool, with_a_match: bool) -> tuple[dict[int, A
 
 
 @pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
-def test_an_unpriced_arm_reads_and_says_the_same_however_many_unpriced_siblings_the_scope_holds(engine_only: bool):
+def test_an_unpriced_arm_reads_and_says_the_same_however_many_unpriced_siblings_the_scope_holds(
+    engine_only: bool,
+) -> None:
     """Each unpriced sibling run had its results read in search of a priced one, a read of results per run per arm:
     about 53 ms a sibling run on Discodon's store. Which runs hold a priced result is now one grouped count, and the
     reason the arm is unpriced, closest priced run and all, reads as it did."""
@@ -438,7 +440,7 @@ def test_an_unpriced_arm_reads_and_says_the_same_however_many_unpriced_siblings_
 @pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
 def test_a_borrowed_price_reads_and_reads_out_the_same_however_many_unpriced_siblings_the_scope_holds(
     engine_only: bool,
-):
+) -> None:
     priced, reads = _priced_among(engine_only=engine_only, with_a_match=True)
 
     assert priced[5] == priced[50], (priced[5], priced[50])

@@ -55,7 +55,9 @@ from threetears.evals.kernel.claims.readings import (
     template_claim_readings,
 )
 from threetears.evals.kernel.declaration import BarOverride, UnreadableBarName, resolve_bar_name
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.result_condition import resolve_result_condition
+from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.scoring import result_composite
 from threetears.evals.schema import ClaimCriterion, EvalResult, EvalRun, EvalTemplate, PageBudget, RepairBudget
 from threetears.evals.schema.models import ClaimJudgeCounts, ClaimTally, EvalCaseStratum
@@ -222,7 +224,13 @@ def _bundle(memory: Any = _memory_cell, lookup: Any = _lookup_cell, *, strata: b
         design=minimal_aspect_design(merit_axes=["quality"]),
         question="does looking the rules up make answers truer?",
         asked_at=asked,
-        control=CampaignArm(label="memory", role="control", variant_key=fixture_variant_key(MEMORY), named_at=asked),
+        control=CampaignArm(
+            label="memory",
+            role="control",
+            variant_key=fixture_variant_key(MEMORY),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
+        ),
         scope_id=runs[0].scope_id,
         name="claim ranking",
         subject_id=runs[0].subject_snapshot.subject_id,
@@ -445,6 +453,7 @@ def test_a_lopsided_loss_withholds_the_reading_and_keeps_it_out_of_the_family() 
 
 def test_a_withheld_claim_reading_raises_its_withheld_caveat_on_each_arm() -> None:
     built = report_input(campaign_bundle(_bundle(lookup=_lookup_losing("cut_short", share=2))))
+    assert built.caveat_list is not None
     withheld = [
         caveat
         for caveat in built.caveat_list
@@ -475,6 +484,7 @@ def test_a_pending_tally_is_counted_apart_never_as_a_loss_and_an_arm_skewed_back
     assert (lookup.n_claim_pending, lookup.n_claim_lost) == (CASES * K // 2, 0)
     assert measure.withheld is not None and measure.withheld.reason == "trials_lost"
     built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
     assert f"claims_lost:{RULES}" not in {c.id for c in built.caveat_list}, "pending is never a loss"
     page = report_markdown(
         build_code_only_report(
@@ -572,6 +582,7 @@ def test_equal_silence_on_both_arms_withholds_nothing() -> None:
 def test_a_silent_arm_raises_a_class_b_caveat_naming_it_and_the_page_says_so() -> None:
     bundle = _bundle(lookup=_lookup_silent)
     built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
     caveat = next(c for c in built.caveat_list if c.id == f"claims_silent:{RULES}")
     reading = built.judged[f"{RULES}_false_per_unit"]
 
@@ -629,6 +640,7 @@ def test_undeclared_documents_on_one_arm_withhold_the_grounded_share_alone_as_a_
     assert measures[f"{RULES}_false_per_unit"].withheld is None
     assert measures[f"{RULES}_false_unit_share"].withheld is None
     built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
     lost = next(c for c in built.caveat_list if c.id == f"claims_lost:{RULES}")
     assert lost.readings == [f"rules/{RULES}_grounded_share"] and len(lost.arms) == 1
 
@@ -654,7 +666,9 @@ def _all_on_one_arm(cases: int) -> bool:
         for case in range(cases)
     ]
     records = project_score_records(runs, results, archived_run_ids=None, profile=toyhost_profile()).records
-    by_cell = {(fixture_variant_key(m), "rig"): [r for r in results if r.model == m] for m in (MEMORY, LOOKUP)}
+    by_cell: dict[tuple[str, str], list[ResultView]] = {
+        (fixture_variant_key(m), "rig"): [r for r in results if r.model == m] for m in (MEMORY, LOOKUP)
+    }
     measured = judged_measures(records, by_cell, None, tiers=[])
     return next(m for m in measured if m.name == f"{RULES}_false_per_unit").withheld is not None
 
@@ -724,7 +738,9 @@ def test_no_bar_is_read_on_a_claim_reading_ranked_diagnostic_or_withheld() -> No
     runs, results = _campaign(lookup=_lookup_losing("cut_short", share=2))
     every = [result for held in results.values() for result in held]
     records = project_score_records(runs, every, archived_run_ids=None, profile=toyhost_profile()).records
-    by_cell = {(fixture_variant_key(m), "rig"): [r for r in every if r.model == m] for m in (MEMORY, LOOKUP)}
+    by_cell: dict[tuple[str, str], list[ResultView]] = {
+        (fixture_variant_key(m), "rig"): [r for r in every if r.model == m] for m in (MEMORY, LOOKUP)
+    }
     assert next(
         m for m in judged_measures(records, by_cell, None, tiers=[]) if m.name == f"{RULES}_false_per_unit"
     ).withheld
@@ -757,6 +773,7 @@ def test_an_arm_that_lost_every_cell_counts_its_losses_on_the_grounded_share_too
     assert (lookup.n, lookup.n_claim_lost) == (0, CASES * K)
     assert grounded.withheld is not None, "an arm that lost everything differs from one that lost nothing"
     built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
     lost_caveat = next(c for c in built.caveat_list if c.id == f"claims_lost:{RULES}")
     assert f"rules/{RULES}_grounded_share" in lost_caveat.readings and len(lost_caveat.arms) == 1
 
@@ -796,7 +813,7 @@ def test_the_page_calls_a_per_unit_rate_a_number_and_a_share_a_share_never_a_sco
 
 def test_losses_pending_cells_and_skipped_web_checks_each_raise_a_class_b_caveat_naming_the_arm() -> None:
     def lookup(case: int, k: int) -> dict[str, Any]:
-        held = _lookup_losing("cut_short", share=6)(case, k)
+        held: dict[str, Any] = _lookup_losing("cut_short", share=6)(case, k)
         if case == 1 and k == 1:
             del held["claim_tallies"][RULES]
             held["claim_failures"] = {RULES: "trace_pending"}
@@ -807,8 +824,9 @@ def test_losses_pending_cells_and_skipped_web_checks_each_raise_a_class_b_caveat
         return held
 
     built = report_input(campaign_bundle(_bundle(lookup=lookup)))
+    assert built.caveat_list is not None
     caveats = {caveat.id: caveat for caveat in built.caveat_list}
-    lookup_label = built.judged[f"{RULES}_false_per_unit"].lost and next(
+    lookup_label: Any = built.judged[f"{RULES}_false_per_unit"].lost and next(
         iter(built.judged[f"{RULES}_false_per_unit"].lost)
     )
 
@@ -824,7 +842,7 @@ def test_the_aspect_page_says_each_claims_caveat_under_its_scoreboard_on_the_arm
     control, which lost nothing, is named in none."""
 
     def lookup(case: int, k: int) -> dict[str, Any]:
-        held = _lookup_losing("cut_short", share=6)(case, k)
+        held: dict[str, Any] = _lookup_losing("cut_short", share=6)(case, k)
         if case == 1 and k == 1:
             del held["claim_tallies"][RULES]
             held["claim_failures"] = {RULES: "trace_pending"}
@@ -877,6 +895,7 @@ def test_a_claim_the_web_never_checked_is_never_a_false_claim() -> None:
 
 def test_a_claims_judge_with_no_check_ranks_among_the_unchecked_judges() -> None:
     built = report_input(campaign_bundle(_ranked()))
+    assert built.caveat_list is not None
     uncalibrated = [caveat for caveat in built.caveat_list if caveat.cls == "C"]
 
     assert uncalibrated, "a claim criterion's judge is checked against nothing yet"
