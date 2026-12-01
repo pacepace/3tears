@@ -79,6 +79,11 @@ TOOL_POD_AUDIT_TOKEN: Final[str] = "tool_pod"
 #: renders it, so one pod has one spelling and the grant and the subject cannot disagree.
 _POD_ID_TOKEN: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
+#: what the event name of a tool pod's own event subject may be: ONE subject token, with no wildcard and no
+#: separator. A consumer's grant on a pod's events filters on ``{pod}.*``, and a consumer filter may not end in
+#: ``>`` (``threetears.nats.subject_permissions``), so an event of two tokens would be stored and never delivered.
+_EVENT_TOKEN: Final[re.Pattern[str]] = re.compile(r"[-_a-zA-Z0-9]+")
+
 
 PipeDirection = Literal["up", "down"]
 """which half of a byte-pipe stream a subject addresses.
@@ -1161,6 +1166,71 @@ class Subjects:
         :rtype: Subject
         """
         return Subject(path=f"{_ns()}.tools.updates.*.*", kind="pattern")
+
+    # ------------------------------------------------------------------
+    # a tool pod's own events: what it tells a consumer outside any call
+    #
+    # ``tools.events.{pod_id}.{event}`` -- named with the publishing pod's
+    # own ``tool_pods.id`` on a standing grant, so no pod can publish under
+    # another pod's id. JetStream, not core NATS: the family is captured by
+    # the ``{ns}-tool-events`` stream (``threetears.nats.tool_events``), so an
+    # event outlives a consumer that is offline. A consumer reads a pod's
+    # events only when its grant names that pod.
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def tool_pod_events(cls, pod_id: str | UUID, event: str, *, namespace: str | None = None) -> Subject:
+        """the subject one tool pod publishes one kind of its own events on.
+
+        :param pod_id: the publishing tool pod's ``tool_pods.id``
+        :ptype pod_id: str | UUID
+        :param event: the event's name: one subject token of letters, digits, ``-`` and ``_``
+        :ptype event: str
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.tools.events.{pod_id}.{event}``
+        :rtype: Subject
+        :raises ValueError: if ``pod_id`` is not a uuid, or ``event`` is not one such token
+        """
+        if not _EVENT_TOKEN.fullmatch(event):
+            raise ValueError(
+                f"a tool pod's event name is one subject token matching {_EVENT_TOKEN.pattern}, got {event!r}; "
+                f"a consumer's grant filters on one token after the pod id, so any other shape is never delivered"
+            )
+        prefix = cls.tool_pod_events_pod_wildcard(pod_id, namespace=namespace).path.removesuffix("*")
+        return Subject(path=f"{prefix}{event}", kind="point")
+
+    @classmethod
+    def tool_pod_events_pod_wildcard(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
+        """every event subject of ONE tool pod: the pod's publish grant, and a granted consumer's filter.
+
+        A single ``*`` tail, not ``>``, as :meth:`tools_reply_agent_subtree` has: a consumer grant's filter
+        may not carry ``>``, and the pod's publish grant is kept to exactly what a consumer can be granted.
+
+        :param pod_id: the tool pod's ``tool_pods.id``
+        :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.tools.events.{pod_id}.*``
+        :rtype: Subject
+        :raises ValueError: if ``pod_id`` is not a uuid -- a token rendered from anything else is not
+            provably one pod's
+        """
+        # convert at border: the pod id becomes one subject token, canonicalised first so a pod given in upper
+        # case or without hyphens still names its one granted subtree, as tool_pod_audit_wildcard does
+        pod_token = str(pod_id if isinstance(pod_id, UUID) else UUID(str(pod_id)))
+        return Subject(path=f"{_ns_or(namespace)}.tools.events.{pod_token}.*", kind="pattern")
+
+    @classmethod
+    def tool_pod_events_wildcard(cls, *, namespace: str | None = None) -> Subject:
+        """every tool pod's events: the subjects the ``{ns}-tool-events`` stream captures.
+
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.tools.events.>``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns_or(namespace)}.tools.events.>", kind="pattern")
 
     # ------------------------------------------------------------------
     # gateway (AI model gateway)

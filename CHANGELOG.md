@@ -6,6 +6,43 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats, registry, core: a tool pod's own events reach the agents granted that pod, kept while they are away
+
+**Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`
+(`{ns}.tools.events.{pod_id}.{event}`; `pod_id` is the pod's `tool_pods.id`, canonicalised, and `event` is one token
+of letters, digits, `-` and `_`), with `Subjects.tool_pod_events_pod_wildcard(pod_id)` (`{ns}.tools.events.{pod_id}.*`)
+and `Subjects.tool_pod_events_wildcard()` (`{ns}.tools.events.>`). A tool pod's minted grant publishes its own subtree
+and no other pod's. The registry declares the `{ns}-tool-events` stream over the family at startup
+(`threetears.nats.tool_events`: `TOOL_EVENTS_STREAM_SUFFIX`, `TOOL_EVENTS_RETENTION_SECONDS`, `TOOL_EVENTS_MAX_BYTES`,
+`tool_events_stream_name()`, `tool_events_consumer_name()`), limits retention bounded by
+`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds and `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES`
+(`threetears.registry.config.get_tool_events_max_age` / `get_tool_events_max_bytes`; seven days and 128 MiB by default,
+oldest first), on memory storage: a broker restart that takes every copy takes the stored events. The pod publishes with
+`NatsClient.jetstream_publish(..., headers={"Nats-Msg-Id": <its event id>})` and counts an event published once the
+`PubAck` arrives. **Added:** `build_permissions(..., tool_pod_event_grants: Sequence[str | UUID] | None = None)`, the
+`tool_pods.id` of each pod whose events an agent pod reads, as the operator declared them on the agent's row: each
+becomes one `JsCapability.STREAM_CONSUMER` grant on the stream filtered to that pod's subtree and pinned to the one
+consumer name `tool_events_consumer_name(agent_id, pod_id)`, so the agent creates that consumer (durable if it likes)
+with that filter in its create subject, reads nothing else, and no other agent can re-create it.
+**Added:** `JsResource.stream_consumer(..., consumer_name: str | None = None)` and
+`js_api_grants_for_stream(..., consumer_name=None)`: a consumer grant pinned to one name; `None` keeps any name. Refused
+(`ValueError`) for any other principal and for an id that is not a uuid. A host's auth callout passes it to enable
+the grant; omitted, nothing changes. The registry principal's grant names the stream; the L2 sizing declares its kind
+(`tool-events`, kept).
+
+**Fixed:** an agent pod's minted grant now subscribes its own `{ns}.tools.updates.{agent_id}.*` subtree
+(`Subjects.tools_updates_caller_subtree`, named with the authenticated agent id), so an agent that calls a tool
+through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
+accepted the subscription and delivered nothing.
+
+**Fixed:** a tool's failure reaches a caller through the registry with its `content` and `metadata`, not only its
+`error_code` and `error`. **Added:** `ToolCallError(..., content: str = "", metadata: dict[str, Any] | None = None)`,
+read as `ToolCallError.content` and `ToolCallError.metadata`: the failed answer's, unchanged (`""` and `None` when it
+carried none, and on the client's own refusals and transport faults). `ToolCallError.error_code` is unchanged: a
+platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
+its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
+Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
+
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the

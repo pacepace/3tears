@@ -74,6 +74,7 @@ def js_api_grants_for_stream(
     bucket: str | None = None,
     scope: str | None = None,
     filter_subject: str | None = None,
+    consumer_name: str | None = None,
 ) -> list[str]:
     """the JetStream control-plane subjects scoped to ONE stream ``stream``, pinned by literal name.
 
@@ -233,6 +234,9 @@ def js_api_grants_for_stream(
     :param filter_subject: the pattern a :attr:`JsCapability.STREAM_CONSUMER` holder's consumers
         filter on; required for that capability and ignored by every other
     :ptype filter_subject: str | None
+    :param consumer_name: the one consumer name a :attr:`JsCapability.STREAM_CONSUMER` holder may create, rendered
+        as a literal token in place of the ``*``; ``None`` admits any name
+    :ptype consumer_name: str | None
     :return: the per-stream JS-API control-plane allow-list (publish subjects)
     :rtype: list[str]
     :raises ValueError: if a scoped capability is requested without both ``bucket`` and ``scope``,
@@ -270,7 +274,7 @@ def js_api_grants_for_stream(
                 f"$JS.API.CONSUMER.CREATE.{stream}.*.<filter>, and with no filter a consumer could read "
                 f"every principal's messages"
             )
-        grants = [f"$JS.API.CONSUMER.CREATE.{stream}.*.{filter_subject}"]
+        grants = [f"$JS.API.CONSUMER.CREATE.{stream}.{consumer_name or '*'}.{filter_subject}"]
     elif not capability_is_scoped(capability):
         grants = [
             f"$JS.API.STREAM.*.{stream}",
@@ -454,6 +458,7 @@ def mint_user_jwt(
                 bucket=bucket,
                 scope=resource.key_prefix,
                 filter_subject=resource.filter_subject,
+                consumer_name=resource.consumer_name,
             )
         )
     if permissions.js_resources:

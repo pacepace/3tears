@@ -368,6 +368,26 @@ def _pod_token(priv: Any, *, pod_id: UUID, holder_key: Ed25519PrivateKey) -> str
     )
 
 
+def _agent_token(priv: Any, *, agent_id: UUID, holder_key: Ed25519PrivateKey) -> str:
+    """an agent's hub-minted token: its own agent id, a customer, no user."""
+    now = int(time.time())
+    return sign_identity_token(
+        IdentityClaims(
+            sub=str(agent_id),
+            customer_id=str(uuid4()),
+            user_id=None,
+            sid="sid-1",
+            pod_id="agent-pod-1",
+            iss="hub",
+            iat=now,
+            exp=now + 600,
+            cnf=jwk_thumbprint(holder_key.public_key()),
+        ),
+        signing_key=priv,
+        kid="kid-1",
+    )
+
+
 class _Mesh:
     """caller, registry and pod wired over one bus."""
 
@@ -378,7 +398,9 @@ class _Mesh:
         self.hop = hop
 
 
-async def _mesh(tool: TearsTool, *, bus: _Bus | None = None, max_call_seconds: float | None = None) -> _Mesh:
+async def _mesh(
+    tool: TearsTool, *, bus: _Bus | None = None, max_call_seconds: float | None = None, agent_caller: bool = False
+) -> _Mesh:
     hub_priv, hub_pub = generate_signing_keypair()
     seed = base64.urlsafe_b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
     proxy_signer = ProxyAssertionSigner.from_secret(SecretStr(seed))
@@ -419,7 +441,11 @@ async def _mesh(tool: TearsTool, *, bus: _Bus | None = None, max_call_seconds: f
     await proxy.start(proxy_nats)  # type: ignore[arg-type]
     caller_id = uuid7()
     holder_key = Ed25519PrivateKey.generate()
-    token = _pod_token(hub_priv, pod_id=caller_id, holder_key=holder_key)
+    token = (
+        _agent_token(hub_priv, agent_id=caller_id, holder_key=holder_key)
+        if agent_caller
+        else _pod_token(hub_priv, pod_id=caller_id, holder_key=holder_key)
+    )
     client = ToolCallClient(
         _CallerNats(proxy, proxy_nats, bus),
         principal_id=caller_id,
@@ -451,6 +477,24 @@ class TestUpdatesCrossTheMesh:
         # the tool was given the caller's own progress token
         [ctx] = tool.contexts
         assert ctx is not None and ctx.progress_token == "tok-1"
+
+    @pytest.mark.asyncio
+    async def test_an_agent_caller_gets_the_tools_progress_before_the_answer(self) -> None:
+        """the usual caller is an agent: the registry relays to the agent's own subtree, which its grant subscribes
+        (``build_permissions(AGENT_POD)``, ``tools_updates_caller_subtree(agent_id)``)."""
+        mesh = await _mesh(_Building(), bus=_QueuedBus(), agent_caller=True)
+        sink = _Sink(progress_token="tok-agent", log_levels=_INFO_AND_UP)
+
+        reply = await mesh.client.call(_TOOL, _VERSION, {}, updates=sink)
+
+        assert reply.content == "built"
+        assert sink.received == [
+            ("progress", 1.0, 3.0, "cloning"),
+            ("log", "info", {"phase": "clone"}),
+            ("progress", 3.0, 3.0, "done"),
+        ]
+        relayed = {path.rsplit(".", 1)[0] for path, _payload in mesh.bus.published if ".tools.updates." in path}
+        assert relayed == {f"{_NS}.tools.updates.{mesh.caller_id}"}
 
     @pytest.mark.asyncio
     async def test_a_long_calls_last_progress_still_arrives(self) -> None:
