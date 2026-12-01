@@ -238,6 +238,23 @@ PART THREE: AN ANSWERER OVER HTTP
   An answer has a status from 200 to 299, and is what its schema and section 1 say. No two of its rows have the same `id`. An
   answer to a suggest question has no more rows than the question's `limit`.
 
+  What the words of an answer mean, and so when they may be sent:
+
+    `searched`  `all` where every row the asker may see was looked at; `skipped` where nothing was asked; `some`
+                otherwise. No rows and `all` is read as "there is none".
+    `more`      `yes` where there are rows that match and were not sent, `no` where there are none, and otherwise
+                `unknown`.
+    `match`     `exact` where the text is in the row as the host matches text; `approximate` where it is only near.
+    `outcome`   `one` where every thing the asker may see was looked at and exactly one is it; `none` where every one was and
+                none is, its rows close ones; `several` where two or more are, its rows the candidates; `unsure` otherwise, a
+                bound included.
+    `how`       `id` where the text is the thing's id; `name` where it is strictly equal to a name of it; `loose` where it is
+                equal only when folded by the text rule; `other` for any rule of the host's own, a unique part of a name
+                among them.
+
+  An answerer without the text rule's tables says `name` only where the text and the name are the same code points, and
+  `other` for anything looser. Where it may have missed a thing that is equal, it says `unsure`, and never `one` or `none`.
+
   A failure has a status outside 200 to 299, and is what its schema says. Where its code is one of these, its status is the
   one beside it: `invalid` 400, `unsupported_version` 400, `unauthenticated` 401, `forbidden` 403, `too_large` 413,
   `throttled` 429, `unavailable` 503. No part of it, its headers and its message among them, holds the text that was typed,

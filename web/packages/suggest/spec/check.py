@@ -433,7 +433,9 @@ def check_case(case: Case, response: Response, report: Report) -> Iterator[Findi
     if code is None:
         return
     if code not in REFUSALS:
-        yield Finding(name, "error.code", "the route failed, so this was not checked", checked=False)
+        # a code of the contract's own, and otherwise the status: a host's own code may hold anything
+        how = code if code in STATUS else response.status
+        yield Finding(name, "error.code", f"the route failed ({how}), so this was not checked", checked=False)
     elif case["expect"] == "answer":
         yield Finding(name, "error.code", f"is {code}, and this is a question")
     elif code != case["expect"]:
@@ -467,8 +469,12 @@ def check_route(
         report.asked += 1
         try:
             response = _ask(send, body_of(case, context), sleep)
-        except OSError:
-            report.findings.append(Finding(case["case"], "response", "none came, so this was not checked", False))
+        except OSError as error:
+            # what kind of error, and never its words; urllib puts the one that says why inside its own
+            reason = getattr(error, "reason", None)
+            kind = type(reason if isinstance(reason, OSError) else error).__name__
+            rule = f"none came ({kind}), so this was not checked"
+            report.findings.append(Finding(case["case"], "response", rule, False))
             continue
         report.findings.extend(check_case(case, response, report))
     if report.rows == 0:

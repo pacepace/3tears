@@ -12,7 +12,7 @@ const BOOT = `import { attach, post } from "/picker.js";
 const q = new URLSearchParams(location.search), o = JSON.parse(q.get("o") ?? "{}");
 const take = (id, more = {}) => attach(document.getElementById(id), { label: "Names", say: (facts, rows) => rows.length + " names. ",
   sources: (o.sources ?? ["a"]).map((name) => ({ name, ask: post("/suggest/" + name), wait: 40, quiet: o.quiet ?? null, ...o.source })),
-  onChoose: (row) => { document.getElementById("picked").textContent = row.source + ":" + row.id; }, ...o.options, ...more });
+  onChoose: (row) => { document.getElementById("picked").textContent = row.source + ":" + row.id; }, ...o.options, ...(o.take ? { limit: o.take.limit, context: () => ({ in: o.take.within }) } : {}), ...more });
 window.p = take("a"); window.take = take; if (o.two) window.p2 = take("other");
 if (o.hold) document.getElementById("f").addEventListener("submit", (e) => e.preventDefault());`;
 

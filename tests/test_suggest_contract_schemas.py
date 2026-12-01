@@ -36,3 +36,17 @@ def test_every_schema_has_cases_both_ways() -> None:
 def test_a_value_is_valid_or_not_as_its_case_says(case: dict[str, Any]) -> None:
     errors = list(Draft202012Validator(_SCHEMAS[case["schema"]]).iter_errors(case["value"]))
     assert (errors == []) is case["valid"], [error.message[:120] for error in errors]
+
+
+def _words(schema: Any) -> set[str]:
+    if isinstance(schema, dict):
+        return set(schema.get("enum", ())).union(*map(_words, schema.values()))
+    return set().union(*map(_words, schema)) if isinstance(schema, list) else set()
+
+
+def test_the_specification_says_when_each_word_of_an_answer_is_sent() -> None:
+    said = (_SPEC / "spec.txt").read_text(encoding="utf-8").partition("\n12. ")[2]
+    said = said[said.index("What the words of an answer mean") : said.index("A failure has a status")]
+    words = _words(_SCHEMAS["suggest-answer"]) | _words(_SCHEMAS["resolve-answer"])
+    assert {"all", "skipped", "unsure", "loose", "approximate"} <= words
+    assert sorted(word for word in words if f"`{word}`" not in said) == []

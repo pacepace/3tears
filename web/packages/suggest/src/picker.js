@@ -38,14 +38,23 @@ const CLICK_MS = 500;
 /** What a source has unless it says otherwise: the first change after a quiet at once, then a short wait, old rows kept. */
 const SOURCE = { wait: 60, quiet: 600, least: 1, give_up: 10_000, keep: true };
 
-/** A source as the session takes it. @param {PickerSource} given @returns {import("./session.js").Source} */
-function sourceOf({ ask: _, ...given }) {
+/** The most an app may have remembered, so that a name a person has lost is shown for no longer than this. */
+const MOST = { remember: 30, fresh: 30_000 };
+
+/** A source as the session takes it: what section 7 says of one, checked. @param {PickerSource} given @returns {import("./session.js").Source} */
+function sourceOf({ ask, ...given }) {
   const set = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined));
   const source = /** @type {any} */ ({ ...SOURCE, ...set });
   if (source.quiet === null) delete source.quiet;
+  /** @param {string} name @param {boolean} good */
+  const need = (name, good) => { if (!good) throw new RangeError(`not a source: ${name}`); };
+  need("name", typeof source.name === "string" && source.name !== "");
+  need("ask", typeof ask === "function");
   for (const name of ["wait", "quiet", "least", "give_up", "remember", "fresh"]) {
-    if (name in source && !(Number.isFinite(source[name]) && source[name] >= 0)) throw new RangeError(`not a source: ${name}`);
+    const most = name === "remember" || name === "fresh" ? MOST[name] : Infinity;
+    need(name, !(name in source) || (Number.isInteger(source[name]) && source[name] >= 0 && source[name] <= most));
   }
+  need("fresh", !source.remember || source.fresh > 0);
   return source;
 }
 
@@ -116,7 +125,9 @@ export function attach(input, options) {
   const id = `suggest-${(pickers += 1)}`;
   const closing = new AbortController(), { signal } = closing, { form } = input, { label } = options;
   const asks = new Map(options.sources.map((source) => [source.name, source.ask]));
-  let state = createState(options.sources.map(sourceOf));
+  const sources = options.sources.map(sourceOf);
+  if (asks.size < sources.length) throw new RangeError("not a source: name");
+  let state = createState(sources);
   /** @type {Map<number, AbortController>} */ const out = new Map();
   /** @type {import("./session.js").Event[]} */ const waiting = [];
   // what is drawn and the question it answers, changed only by `put`, with the list's own children
@@ -143,7 +154,9 @@ export function attach(input, options) {
     try {
       for (let next = waiting.shift(); next !== undefined; next = waiting.shift()) {
         const [after, effects] = step(state, next, Math.floor(performance.now()));
+        const changed = after.question !== state.question;
         state = after;
+        if (changed) highlight(-1);
         for (const effect of effects) hand(effect);
       }
     } finally {
@@ -173,9 +186,10 @@ export function attach(input, options) {
     try {
       const response = await /** @type {Ask} */ (asks.get(source))(question, abort.signal);
       read = readSuggest(response.status, response.body);
-    } catch {
-      // no status: the request did not reach an answerer, or an app's own `ask` threw. Nothing of it is kept: it may
-      // hold what was typed.
+    } catch (error) {
+      // no status: the request did not reach an answerer, or an app's own `ask` threw. Its message may hold what was
+      // typed, so the developer is told its kind and nothing else of it.
+      if (!abort.signal.aborted) console.error(`suggest: source ${source}: ${error instanceof Error ? error.name : typeof error}`);
       read = readSuggest(null, "");
     }
     out.delete(number);
@@ -276,12 +290,11 @@ export function attach(input, options) {
     target.addEventListener(type, listener, { signal, capture });
 
   on(input, "input", () => {
-    highlight(-1);
-    if (!composing || options.composing !== false) ask(); else { mark(); if (undrawn) draw(); }
+    if (!composing || options.composing !== false) ask(); else { highlight(-1); mark(); if (undrawn) draw(); }
   });
   on(input, "compositionstart", () => { composing = true; });
   on(input, "compositionend", () => { composing = false; ask(); });
-  on(input, "focus", () => { if (options.openOnFocus === true) { ask(); tell({ type: "open" }); } });
+  on(input, "focus", () => { stays(); if (options.openOnFocus === true) open(); });
   on(input, "keydown", (event) => {
     if (composing || event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") arrow(event);
@@ -293,7 +306,7 @@ export function attach(input, options) {
   /** @param {KeyboardEvent} event */
   function arrow(event) {
     event.preventDefault();
-    if (drawn.length === 0) { ask(); tell({ type: "open" }); return; }
+    if (drawn.length === 0) { open(); return; }
     const choices = drawn.map((_, i) => i).filter(usable);
     if (choices.length === 0) return;
     const down = event.key === "ArrowDown", at = choices.indexOf(highlighted);
@@ -318,6 +331,9 @@ export function attach(input, options) {
   };
   const outside = (/** @type {unknown} */ target) => target !== input && !(target instanceof Node && list.contains(target));
 
+  /** A press whose click asks for the list, or comes back to the box, leaves nothing. */
+  function stays() { if (press !== null) press.leaves = false; }
+  function open() { stays(); ask(); tell({ type: "open" }); }
   function leave() { if (press !== null) press.leaves = true; else stop(); }
 
   /** The press is over, unless it was already, or the picker is closed. */
@@ -341,8 +357,12 @@ export function attach(input, options) {
     if (press.list && optionAt(document.elementFromPoint(event.clientX, event.clientY)) !== press.row) release(); else releaseIn(CLICK_MS);
   }, true);
   on(document, "click", (event) => {
-    if (press === null) return;
     const row = optionAt(event.target);
+    if (press === null) {
+      // no pointer made it, so none can have moved off its row: what assistive technology may send alone
+      if (row !== null && event.detail === 0) choose([...list.children].indexOf(row));
+      return;
+    }
     if (row === null || row !== press.row) { releaseIn(0); return; }
     clearTimeout(ending);
     press = null;
@@ -368,10 +388,11 @@ export function attach(input, options) {
   for (const [name, value] of [["autocapitalize", "none"], ["autocorrect", "off"], ["spellcheck", "false"]]) if (!input.hasAttribute(name)) input.setAttribute(name, value);
 
   return {
-    open: () => { ask(); tell({ type: "open" }); },
+    open,
     forget: () => tell({ type: "forget" }),
     facts: () => snapshot(state),
     close: () => {
+      if (closed) return;
       closed = true;
       closing.abort();
       tell({ type: "close" });

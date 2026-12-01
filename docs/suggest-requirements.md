@@ -94,8 +94,8 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
 - **S7** A source that said when to come back is not asked before then.
 - **S8** The first change after a quiet is asked at once, and those that follow soon wait little (60 ms in the picker)
   **[owner, 2026-12-01]**.
-- **S9** A source may remember its answers in memory, for a short time and no more than a few: off unless the app turns it
-  on, forgotten when the context changes or the app says so, never a failure, never on disk. The cost is that a name may
+- **S9** A source may remember its answers in memory, up to 30 of them for up to 30 seconds (the picker refuses more): off
+  unless the app turns it on, forgotten when the context changes or the app says so, never a failure, never on disk. The cost is that a name may
   be shown for that long after access to it was lost, to a person it was already shown to **[owner, 2026-12-01]**.
 
 ### Security and privacy (P)
@@ -213,3 +213,9 @@ host has shipped its own (the issue's order, step 3).
   answerer takes, as there is one **[owner, 2026-12-01]**.
   - `docs/suggest-design.md`, section 3, Failure: change. `spec.txt` section 12, `failure.json`, `check.py`: checked,
     unaffected; none of them had it.
+- **LR-4** (2026-12-01 · why: constraint · surfaced: Chunk 03) — When an answerer may send each word of an answer is in the
+  specification and not only in the design, so that a resolver written from the specification alone can't have a client act
+  on the wrong thing.
+  - `spec.txt` section 12: change, from the design's section 3. `docs/suggest-design.md`: change; an answerer without the
+    tables says `other` for anything looser, as the owner ruled, where an edit had it say `loose`.
+  - The schemas, the cases and the JavaScript: checked, unaffected; the words are those they had.

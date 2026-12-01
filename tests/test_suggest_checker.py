@@ -536,6 +536,24 @@ def test_the_command_follows_no_redirect() -> None:
     assert {path for _, path, _ in seen} == {"/s"}
 
 
+@pytest.mark.parametrize(
+    ("code", "how"), [("unauthenticated", "unauthenticated"), ("throttled", "throttled"), ("SecretCode", "401")]
+)
+def test_a_route_that_fails_is_said_how_and_by_no_word_of_its_own(code: str, how: str) -> None:
+    body = json.dumps({"error": {"code": code}}).encode()
+    report = _run("suggest", lambda _: check.Response(401, _JSON, body))
+    assert f"the route failed ({how}), so this was not checked" in {f.rule for f in report.findings}
+    assert not [f for f in report.findings if "SecretCode" in f.rule]
+
+
+def test_a_route_that_can_not_be_reached_is_said_how() -> None:
+    with _served(lambda _: None, []) as gone:
+        pass
+    done = _command("route", "suggest", f"{gone}/s")
+    assert (done.returncode, done.stderr) == (2, "")
+    assert "none came (ConnectionRefusedError), so this was not checked" in done.stdout
+
+
 def test_a_response_that_is_not_http_could_not_be_checked() -> None:
     with _served(lambda _: None, []) as url:
         done = _command("route", "suggest", f"{url}/s")

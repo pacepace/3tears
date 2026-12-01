@@ -202,7 +202,7 @@ for (const [label, hold, move, picked] of [["a tap", 40, 0, "a:one"], ["a press 
 it("a click that comes well after the release is still the press's", async (t) => {
   await t.type("ma"); await t.until(1); await t.answer(0); await t.page.evaluate(async () => {
     const o = document.querySelector("[role=option]"), b = o.getBoundingClientRect(), at = { bubbles: true, clientX: b.x + 4, clientY: b.y + 4, pointerType: "touch" };
-    o.dispatchEvent(new PointerEvent("pointerdown", at)); o.dispatchEvent(new PointerEvent("pointerup", at)); await new Promise((r) => setTimeout(r, 300)); o.dispatchEvent(new MouseEvent("click", at));
+    o.dispatchEvent(new PointerEvent("pointerdown", at)); o.dispatchEvent(new PointerEvent("pointerup", at)); await new Promise((r) => setTimeout(r, 300)); o.dispatchEvent(new MouseEvent("click", { ...at, detail: 1 }));
   }); eq(await t.picked(), "a:one");
 });
 it("where the app highlights the first row, a change of text with an answer waiting highlights nothing of the earlier text", async (t) => {
@@ -273,3 +273,62 @@ it("where the app highlights the first row, an arrow past the end still goes to 
   await t.type("ma"); await t.until(3); await t.answer("a", ["one"]); eq(await t.lit(), "one"); await t.answer("b", ["two"]); await t.key("ArrowDown"); eq(await t.lit(), null); eq(await t.shown(), ["one", "two"]);
   await t.answer("c", ["six"]); eq(await t.shown(), ["one", "two", "six"]); eq(await t.lit(), null);
 }, { o: { sources: ["a", "b", "c"], options: { first: true } } });
+const button = (t, focuses = false) => t.page.evaluate((first) => { const b = document.createElement("button"); b.id = "x"; b.type = "button"; b.textContent = "X"; b.addEventListener("click", () => { if (first) document.getElementById("a").focus(); window.p.open(); }); document.body.append(b); }, focuses);
+const press = async (t, selector) => { await t.down(await t.box(selector)); await t.up(); await t.quiet(60); };
+it("a press on an app's own button that opens the list opens it", async (t) => {
+  await button(t); await t.page.fill("#a", "ma"); await t.until(1); await t.answer(0); await t.key("Escape"); eq(await t.shown(), []);
+  await press(t, "#x"); await t.until(2); await t.answer(1, ["again"]); eq(await t.shown(), ["again"]);
+});
+it("and one that focuses the box first", async (t) => {
+  await button(t, true); await t.page.fill("#a", "ma"); await t.until(1); await t.answer(0); await t.key("Escape"); await t.page.focus("#other");
+  await press(t, "#x"); await t.until(2); await t.answer(1, ["again"]); eq(await t.shown(), ["again"]); await t.key("ArrowDown"); eq(await t.lit(), "again");
+});
+it("a press on the box's own label opens the list where focus does", async (t) => {
+  await press(t, "label"); await t.until(1); await t.answer(0, ["recent"]); eq(await t.shown(), ["recent"]);
+}, { o: { options: { openOnFocus: true }, source: { empty: true } } });
+it("a press elsewhere after the list was opened by a button still closes it", async (t) => {
+  await button(t); await t.page.fill("#a", "ma"); await t.until(1); await t.answer(0); await press(t, "#x"); eq(await t.shown(), ["one", "two"]); await press(t, "#other"); eq(await t.shown(), []);
+});
+for (const how of ["opened by the app", "focused again"]) {
+  it(`a question changed while a row is highlighted, ${how}, takes the highlight and draws what comes`, async (t) => {
+    await t.page.evaluate(() => { window.p.close(); window.within = "x"; window.p = window.take("a", { openOnFocus: true, context: () => ({ in: window.within }) }); });
+    await t.type("ma"); await t.until(1); await t.page.waitForFunction(() => window.p.facts().text === "ma"); await t.quiet(); const n = t.asked.length; await t.answer(n - 1); await t.key("ArrowDown"); eq(await t.lit(), "one"); await t.page.evaluate((opened) => { const a = document.getElementById("a"); window.within = "y"; if (opened) window.p.open(); else { a.blur(); a.focus(); } }, how === "opened by the app"); eq(await t.lit(), null); eq(await t.shown(), []);
+    await t.until(n + 1); await t.answer(n, ["there"]); eq(await t.shown(), ["there"]); await t.key("ArrowDown"); eq(await t.lit(), "there");
+  }, { o: { source: { empty: true } } });
+}
+it("the same question asked again keeps the highlight", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await t.key("ArrowDown"); await t.page.evaluate(() => window.p.open()); eq(await t.lit(), "one"); });
+it("a row activated with no press, as assistive technology may, is chosen", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await t.page.evaluate(() => document.querySelector("[role=option]").click()); eq(await t.picked(), "a:one"); });
+it("but not a pointer's click whose press is over", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await t.page.evaluate(() => document.querySelector("[role=option]").dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }))); eq(await t.picked(), ""); });
+it("nor a row of an earlier text", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await t.page.keyboard.type("r"); await t.page.evaluate(() => document.querySelector("[role=option]").click()); eq(await t.picked(), ""); });
+it("what a question is asked within, and how many rows, reach it", async (t) => { await t.type("ma"); await t.until(1); eq(t.asked[0].question, { v: 1, ask: "suggest", text: "ma", limit: 3, context: { in: "x" } }); }, { o: { take: { limit: 3, within: "x" } } });
+it("rows of another context are never shown", async (t) => {
+  await t.page.evaluate(() => { window.p.close(); window.within = "x"; window.p = window.take("a", { context: () => ({ in: window.within }) }); });
+  await t.type("ma"); await t.until(1); await t.answer(0); await t.page.evaluate(() => { window.within = "y"; }); await t.page.keyboard.type("r"); await t.quiet(20); eq(await t.shown(), []); await t.until(2); eq(t.asked[1].question.context, { in: "y" });
+});
+it("the app is told what there is after every change, failures too", async (t) => {
+  await t.page.evaluate(() => { window.p.close(); window.facts = []; window.p = window.take("a", { onFacts: (f) => window.facts.push([f.sources[0].asking, f.sources[0].rows.length, f.sources[0].failed]) }); });
+  const last = () => t.page.evaluate(() => window.facts.at(-1));
+  await t.type("ma"); await t.until(1); eq(await last(), [true, 0, null]); await t.answer(0); eq(await last(), [false, 2, null]);
+  await t.page.keyboard.type("r"); await t.until(2); await t.reply(1, { status: 503, body: "" }); eq(await last(), [false, 0, "unavailable"]);
+});
+it("a source that is not one is refused when the picker is attached", async (t) => {
+  eq(await t.page.evaluate(() => {
+    window.p.close(); const ask = async () => ({}), a = { name: "a", ask };
+    const bad = [[a, a], [{ ...a, remember: 3 }], [{ ...a, remember: 0.5, fresh: 9 }], [{ ...a, wait: 1.5 }], [{ ...a, quiet: -1 }], [{ ...a, remember: 31, fresh: 9 }], [{ ...a, remember: 1, fresh: 30_001 }], [{ name: "a" }], [{ ask }]];
+    const said = bad.map((sources) => { try { window.take("a", { sources }).close(); return "taken"; } catch (e) { return `${e.name} ${e.message}`; } });
+    const good = [[{ ...a, remember: 30, fresh: 30_000 }], [a, { ...a, name: "b" }], [{ ...a, remember: 0 }]].map((sources) => { try { window.take("a", { sources }).close(); return "taken"; } catch (e) { return String(e); } });
+    return [said, good];
+  }), [["name", "fresh", "remember", "wait", "quiet", "remember", "fresh", "ask", "name"].map((x) => `RangeError not a source: ${x}`), ["taken", "taken", "taken"]]);
+});
+it("a picker closed twice leaves the one attached since alone", async (t) => { await t.page.evaluate(() => { const old = window.p; old.close(); window.p = window.take("a"); old.close(); }); eq(await t.page.getAttribute("#a", "role"), "combobox"); });
+it("a source's own fault is said to the developer by its kind, and nothing of what was typed is", async (t) => {
+  const heard = []; t.page.on("console", (m) => heard.push(m.text()));
+  await t.page.evaluate(() => { window.p.close(); window.p = window.take("a", { sources: [{ name: "a", ask: (q) => { throw new TypeError(`no ${q.text}`); } }] }); });
+  await t.type("secret"); await t.page.waitForFunction(() => window.p.facts().sources[0].failed === "unavailable"); await t.quiet(50);
+  assert.ok(heard.length > 0 && heard.every((x) => x === "suggest: source a: TypeError"), heard.join("|"));
+});
+it("a question cancelled is not a fault, and nothing is said of it", async (t) => {
+  const heard = []; t.page.on("console", (m) => heard.push(m.text())); await t.type("ma"); await t.until(1); await t.page.keyboard.type("r"); await t.until(2); await t.quiet(60); eq(heard.filter((x) => x.startsWith("suggest:")), []);
+});
+it("composed text that is not asked takes the highlight", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await t.key("ArrowDown"); eq(await t.lit(), "one"); await compose(t, "mat"); eq(await t.lit(), null); }, { o: { options: { composing: false } } });
+it("a press on the box's own label leaves the list open", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await press(t, "label"); eq(await t.shown(), ["one", "two"]); });

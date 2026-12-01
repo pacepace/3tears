@@ -131,7 +131,7 @@ never `one` or `none` [P3].
 **An answerer without the text tables** may resolve all the same, in this way and no other. It looks for every visible
 thing whose label, or another of its names, is equal to the typed text by Unicode's canonical caseless match (both in
 NFD, given full case folding, in NFD again), by its own runtime. Two or more are `several`. One is `one`, with
-`how` `name` only where the two texts are the same code points, and `loose` otherwise. None is `none`. A runtime that
+`how` `name` only where the two texts are the same code points, and `other` otherwise **[owner, 2026-12-01]**. None is `none`. A runtime that
 cannot do that folding, a database's `lower()` among them, reads candidates with what it has and compares them in code
 that can; where its candidates might leave an equal one out, it says `unsure`, never `one` or `none`.
 
@@ -219,7 +219,7 @@ A loaded list is a source that answers at once, by the text layer, near fallback
 **Step 1, as built.** Everything is in `web/packages/suggest/`: `spec/` (the specification, its schemas and cases, and the
 checker, `spec/check.py`, one script a host runs on Python 3.12 or later), `src/`, and the one file, `picker.bundle.js`.
 A Python package now would need a release of the family, which this step has none of **[owner, 2026-12-01]**. `spec/` moves
-to `packages/suggest` in step 2, and there is one copy of it before and after. The table is the shape after step 2.
+to `packages/suggest` in step 2 **[ours]**, and there is one copy of it before and after. The table is the shape after step 2.
 
 | | |
 |---|---|
