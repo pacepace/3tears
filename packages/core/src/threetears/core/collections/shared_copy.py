@@ -808,6 +808,12 @@ class ApplyPlan:
     :ivar run_times: where the runs' times the merges see are held (:class:`RunTimes`); None for none
     :ivar columns: the product's computed columns (:class:`ColumnHooks`); None for none
     :ivar places: each handed page's places (:attr:`ChangePage.places`), in order; empty when none has any
+    :ivar landing: tables whose whole change this job lands a state at a time (:meth:`SharedCopyBackend._land_by_state`):
+        its part files' states written and each such state's other held parts dropped, every other state left as held,
+        no packs index or locator written
+    :ivar landed: tables whose whole change earlier jobs landed a state at a time, each with the parts they wrote: the
+        version holds them, so this job writes none of them, drops every other part the table holds, and gives the
+        hooks the landed parts as the change
     """
 
     root: str
@@ -826,6 +832,8 @@ class ApplyPlan:
     run_times: RunTimes | None = None
     columns: ColumnHooks | None = None
     places: tuple[tuple[tuple[int, int], ...], ...] = ()
+    landing: frozenset[str] = frozenset()
+    landed: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -914,6 +922,10 @@ class _Tables:
     run_times: RunTimes | None = None
     #: the product's computed columns; None for none
     columns: ColumnHooks | None = None
+    #: tables whose whole change this job lands a state at a time (:attr:`ApplyPlan.landing`)
+    landing: frozenset[str] = frozenset()
+    #: tables earlier jobs landed a state at a time, and the parts they wrote (:attr:`ApplyPlan.landed`)
+    landed: Mapping[str, frozenset[str]] = EMPTY
 
     def unread(self, table: str) -> Collection[str]:
         """``table``'s columns computed in the worker (:class:`ColumnHooks`), which a rows page may lack."""
@@ -2166,8 +2178,10 @@ def _apply_pages(
     for kind, table, rows in pages:
         if table not in tables.rules:
             raise ValueError(f"a change to {table!r}, a table the copy does not hold")
+        if table in tables.landed:
+            raise ValueError(f"a change to {table!r}, a table its earlier jobs landed whole a state at a time")
         by_table.setdefault(table, []).append((kind, rows))
-    for table in tables.whole:
+    for table in tables.whole - frozenset(tables.landed):
         by_table.setdefault(table, [])
     as_is = frozenset(table for table, table_pages in by_table.items() if _loads_as_is(tables, table, table_pages))
     settled = frozen(
@@ -2183,7 +2197,12 @@ def _apply_pages(
         spec = tables.run_times
         times = scans[spec.table].times if spec.table in scans else _change_run_times(tables, files, settled)
         tables = replace(tables, times=times)
-    loaded = frozen((table, _loaded_as_is(tables, table, scans[table], files, result)) for table in sorted(as_is))
+    loaded = frozen(
+        [
+            *((table, _loaded_as_is(tables, table, scans[table], files, result)) for table in sorted(as_is)),
+            *((table, _landed_table(tables, table, parts, files, result)) for table, parts in tables.landed.items()),
+        ]
+    )
     after = frozen(
         [
             *(
@@ -2442,19 +2461,65 @@ def _loaded_as_is(
         pack(filling)
     held = _parts_of(files, table)
     written = {part for part, _ in after}
-    for part in sorted(set(held) - written):
-        result.drop(table, part)
-    index = pa.Table.from_arrays(
-        [pa.array(packed_scopes, pa.string()), pa.array(packed_into, pa.string())], schema=_INDEX
-    )
-    _write_index(result, f"{_PACKED_PREFIX}{table}", index)
-    located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
-    _write_locator(result, table, located, Locator(), Locator(), whole=True)
+    if table in tables.landing:
+        # a state at a time (:meth:`SharedCopyBackend._land_by_state`): this part's states switch whole -- each one's
+        # held parts it did not write again go with it (a tier the new cut has not) -- and every other state stays
+        for part in sorted(set(held) - written):
+            if _scope_part(part) in touched:
+                result.drop(table, part)
+    else:
+        for part in sorted(set(held) - written):
+            result.drop(table, part)
+        index = pa.Table.from_arrays(
+            [pa.array(packed_scopes, pa.string()), pa.array(packed_into, pa.string())], schema=_INDEX
+        )
+        _write_index(result, f"{_PACKED_PREFIX}{table}", index)
+        located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
+        _write_locator(result, table, located, Locator(), Locator(), whole=True)
     loaded = _concat(schema, [part_rows for _, part_rows in sorted(after)])
     change = _Settled(
         rows=loaded, deleted=pa.schema([schema.field(c) for c in key]).empty_table(), named=loaded.select(list(key))
     )
     return change, _TableApplied(frozen(sorted(after)), schema.empty_table(), frozenset(touched))
+
+
+def _landed_table(
+    tables: _Tables, table: str, landed: frozenset[str], files: Mapping[str, Any], result: _Result
+) -> tuple[_Settled, _TableApplied]:
+    """a whole change earlier jobs landed a state at a time (:meth:`SharedCopyBackend._land_by_state`), finished: the
+    version holds every part they wrote, so none is written again; every other part the table holds (a state the
+    full no longer has) is dropped, and its packs index and locator are written as a whole load writes them. The hooks
+    see the landed parts, mapped from the version, as the change's rows (no row read into this process's memory).
+
+    :param tables: the job's tables
+    :ptype tables: _Tables
+    :param table: the table
+    :ptype table: str
+    :param landed: the parts the earlier jobs wrote
+    :ptype landed: frozenset[str]
+    :param files: the version's files (the last landing's version)
+    :ptype files: Mapping[str, Any]
+    :param result: the job's result
+    :ptype result: _Result
+    :return: the change as the hooks see it and the table as applied
+    :rtype: tuple[_Settled, _TableApplied]
+    """
+    rule, schema = tables.rules[table], tables.schemas[table]
+    held = _parts_of(files, table)
+    for part in sorted(set(held) - landed):
+        result.drop(table, part)
+    _write_index(result, f"{_PACKED_PREFIX}{table}", _INDEX.empty_table())
+    located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
+    _write_locator(result, table, located, Locator(), Locator(), whole=True)
+    after = [(part, _map(held[part], schema)) for part in sorted(landed) if part in held]
+    loaded = _concat(schema, [part_rows.select(schema.names).cast(schema) for _, part_rows in after])
+    change = _Settled(
+        rows=loaded,
+        deleted=pa.schema([schema.field(c) for c in rule.key]).empty_table(),
+        named=loaded.select(list(rule.key)),
+    )
+    touched = frozenset(_scope_part(part) for part in landed)
+    return change, _TableApplied(frozen(after), schema.empty_table(), touched)
 
 
 def _locator_of(files: Mapping[str, Any], table: str, locators: Mapping[str, Locator] = EMPTY) -> Locator:
@@ -2821,6 +2886,8 @@ def _tables_of(plan: ApplyPlan) -> _Tables:
         canonical=frozen((table, frozen(columns)) for table, columns in plan.canonical),
         run_times=plan.run_times,
         columns=plan.columns,
+        landing=plan.landing,
+        landed=frozen(plan.landed),
     )
 
 
@@ -3931,11 +3998,13 @@ class SharedCopyBackend:
             turn = time.monotonic()
             await self._tiered_before(sent, whole)
             tiered = time.monotonic()
+            sent, landed = await self._land_by_state(sent, whole, reloads)
+            landing = time.monotonic()
             current = self._store.current
             base = None if current is None else current.name
             done = await self._pool.run(
                 apply_job,
-                self._plan(sent, whole, reloads),
+                replace(self._plan(sent, whole, reloads), landed=landed),
                 read=False if base is None else base,
                 tables={f"p{at}": page.rows for at, page in enumerate(sent)} or None,
                 result_pieces=apply_piece_bytes(self._store.max_bytes, sent, self._held_largest(base, sent)),
@@ -3975,12 +4044,15 @@ class SharedCopyBackend:
                     "parts_written": len(outcome.parts) + len(outcome.staged),
                     "written_bytes": outcome.written_bytes,
                     "files": files,
+                    # states a whole change landed a publish each before this one (_land_by_state)
+                    "states_landed": sum(len(parts) for _, parts in landed),
                     # the apply worker's peak private memory while the change applied (0.96.2: judged during a job)
                     "worker_private_peak": self._pool.last_private,
                     "seconds": {
                         "waited_turn": round(turn - began, 3),
                         "tiered_before": round(tiered - turn, 3),
-                        "worker": round(worked - tiered, 3),
+                        "landed_by_state": round(landing - tiered, 3),
+                        "worker": round(worked - landing, 3),
                         "publish": round(published - worked, 3),
                         "let_go": round(let_went - published, 3),
                         "close": round(closed - let_went, 3),
@@ -4007,6 +4079,100 @@ class SharedCopyBackend:
             let_go=let_gone,
             rules_changed=changed,
         )
+
+    async def _land_by_state(
+        self, pages: Sequence[ChangePage], whole: Collection[str], reloads: tuple[Reloaded, ...]
+    ) -> tuple[list[ChangePage], tuple[tuple[str, frozenset[str]], ...]]:
+        """land each whole change of a table the version holds, loaded from a full's part files as they are, a part
+        file at a time: one apply job and one publish each, on the version current then, the store settled after it
+        (the superseded version retired, its replaced parts' files removed) before the next part is written. What is
+        left of the change -- its other pages, the hooks, the mark, the table's leftover parts dropped -- applies after
+        (:attr:`ApplyPlan.landed`).
+
+        **Why** (Pace, 2026-12-01: "yes as long as the state data isn't partial"): a whole change wrote every new part
+        into its result while the version it replaces held every old one, so a whole-table republish held two whole
+        copies of the table in shared memory (2 x 2.5-3 GB at LSF size). A part at a time it holds the copy and one
+        part's states (``test_whole_republish_holds_one_state_beside_the_copy``). A reader meanwhile may find some
+        states new and some old, never a state partly either: each publish switches a part file's states whole, their
+        held parts it did not write again dropped in the same publish.
+
+        Only a change :func:`_loads_as_is` loads (part files, a split table keyed by its scope, nothing computed or
+        respelled) of a table held a part a state (no pack, not held whole) is landed so, and only when it names more
+        than one part file: a first load holds no old copy, and any other shape applies in one job as before. A failure
+        part way leaves the states landed so far new and the rest as held (stale, never missing); the change raises.
+
+        :param pages: the change's pages
+        :ptype pages: Sequence[ChangePage]
+        :param whole: the tables it replaces whole
+        :ptype whole: Collection[str]
+        :param reloads: a reload's staged tables (none landed so)
+        :ptype reloads: tuple[Reloaded, ...]
+        :return: the pages left to apply, and each table landed with the parts its jobs wrote
+        :rtype: tuple[list[ChangePage], tuple[tuple[str, frozenset[str]], ...]]
+        """
+        current = self._store.current
+        if current is None or reloads or not whole:
+            return list(pages), ()
+        candidates = [table for table in sorted(set(whole)) if self._lands_as_is(table, pages)]
+        if not candidates:
+            return list(pages), ()
+        files = await asyncio.to_thread(version_files, self._store.root, current.name)
+        stepping = [table for table in candidates if _held_by_state(_parts_of(files, table))]
+        landed: list[tuple[str, frozenset[str]]] = []
+        for table in stepping:
+            written: set[str] = set()  # function-local: a part name a state's part, never a row
+            for page in (page for page in pages if page.table == table):
+                for at in range(page.rows.num_rows):
+                    written.update(await self._landed_part(table, ChangePage(PARTS, table, page.rows.slice(at, 1))))
+            landed.append((table, frozenset(written)))
+        done = frozenset(table for table, _ in landed)
+        return [page for page in pages if page.table not in done], tuple(landed)
+
+    def _lands_as_is(self, table: str, pages: Sequence[ChangePage]) -> bool:
+        """whether a whole change of ``table`` loads as is (:func:`_loads_as_is`, from the backend's own declarations:
+        no row read) and names more than one part file."""
+        rule = self._rules.get(table)
+        mine = [page for page in pages if page.table == table]
+        return (
+            rule is not None
+            and bool(mine)
+            and all(page.kind == PARTS for page in mine)
+            and sum(page.rows.num_rows for page in mine) > 1
+            and rule.split
+            and rule.scope_column in rule.key
+            and rule.locator is None
+            and self._pack_below == 0
+            and not (self._columns is not None and self._columns.computed.get(table))
+            and not any(name == table and columns for name, columns in self._instants)
+            and not any(name == table and columns for name, columns in self._canonical)
+        )
+
+    async def _landed_part(self, table: str, page: ChangePage) -> frozenset[str]:
+        """one part file of a whole change landed (:meth:`_land_by_state`): applied in the apply worker on the version
+        current now, published as the next version, and the store settled; the parts written."""
+        current = self._store.current
+        base = None if current is None else current.name
+        plan = replace(self._plan([page], {table}), hooks=None, landing=frozenset({table}))
+        done = await self._pool.run(
+            apply_job,
+            plan,
+            read=False if base is None else base,
+            tables={"p0": page.rows},
+            result_pieces=apply_piece_bytes(self._store.max_bytes, [page], self._held_largest(base, [page])),
+            result_minimum=APPLY_PIECE_MINIMUM_BYTES,
+            result_grow_to=APPLY_PIECE_BYTES,
+        )
+        outcome: _Outcome = done.value
+        version = f"c-{self._next}"
+        try:
+            await asyncio.to_thread(self._publish_change, version, base, outcome, done.segment, None)
+            self._next += 1
+        finally:
+            if done.segment is not None:
+                await asyncio.to_thread(done.segment.close)
+        # the version it superseded retired and the replaced parts' files gone before the next part is written
+        await asyncio.to_thread(self._store.settle)
+        return frozenset(part for name, part, out in outcome.parts if name == table and out is not None)
 
     async def _let_go_after(
         self, version: str, let_go: tuple[tuple[str, str], ...], segment: MappedSegment
@@ -4369,6 +4535,13 @@ class SharedCopyBackend:
         :rtype: None
         """
         await self._pool.close()
+
+
+def _held_by_state(held: Collection[str]) -> bool:
+    """whether a split table's held parts are each of one state (a scope's part, or a tier of one): none a pack or
+    the table held whole, so a state's parts switch whole by its own parts alone (:meth:`SharedCopyBackend.
+    _land_by_state`). False for a table held as nothing (a first load holds no old copy to bound)."""
+    return bool(held) and WHOLE_PART not in held and not any(is_pack(part) for part in held)
 
 
 def _table_bytes(files: Mapping[str, VersionFile], schemas: Collection[str]) -> Mapping[str, int]:

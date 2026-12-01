@@ -8,6 +8,26 @@ packages (bumped in lock-step).
 
 ## v0.96.2 -- 2026-12-01
 
+### core: a whole-table republish lands a state at a time and never holds two copies of the table
+
+**Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
+into its result while the version it replaces held every old one, so the copy's shared memory doubled during the
+publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: "yes as long as the state data isn't
+partial".
+
+- `SharedCopyBackend` lands such a change a part file at a time (`_land_by_state`): one apply job and one publish
+  each, on the version current then, the store settled (the superseded version retired, its replaced parts removed)
+  before the next part is written. What is left (the change's other pages, the hooks, the mark, the parts of states
+  the full no longer has) applies after, in one job. The apply's log says `states_landed` and `landed_by_state`.
+- Each publish switches a part file's states whole: their held parts it did not write again (a tier the new cut has
+  not) are dropped in the same publish. A reader meanwhile may find some states new and some old, never a state
+  partly either. A failure part way leaves the states landed so far new and the rest as held (stale, never missing).
+- Only a change that loads as is (a full's part files, a split table keyed by its scope, no pack, nothing computed or
+  respelled) of a table held a part a state is landed so; a first load (no old copy) and every other shape apply in
+  one job as before.
+- Measured (`test_copy_whole_republish`, 12 states, a 16.6 MB copy, 1.4 MB a state): the store held at most 31.8 MB
+  during the republish on 66e4a998d (the copy and the whole new table), 18.0 MB now (the copy and one state).
+
 ### core: a delta file is written uncompressed and in key order too
 
 **Changed:** a delta (change) file is written with no codec inside and its rows in the table's key order, a key's rows
