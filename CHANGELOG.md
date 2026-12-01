@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.2 -- 2026-12-01
+
 ### core: a copy's start waits for no writer to confirm a load's file the log or the full already confirms
 
 **Fixed:** a reports pod started while data updates were frozen (no lease holder) took 17.5 minutes to Ready (cobalt
@@ -15,8 +17,8 @@ was superseded by the hub's confirmed record later in the same walk, and each fi
 
 - The registry's catch-up skips a load intent record whose file a later record of the same walk names: that record
   applies the file alone, as the writer's `superseded` answer says (`epoch_change.superseded_intents`, new; the rule
-  itself is `epoch_change.names_file_after`, new, which the writer's answer now uses too).
-- A copy whose ask is answered `no_writer` (or `failed`) judges a load's unconfirmed file itself: no wait when the
+  itself is `epoch_change.names_file_after`, new, which `DeltaRecreator`'s answer now uses too, unchanged).
+- A `CopyFollower` whose ask is answered `no_writer` (or `failed`) judges a load's unconfirmed file itself: no wait when the
   full it loaded covers the file by name, or when a later record names it. It reads the epoch log, never L3.
   `StagedFull.entries` (new) carries each loaded table's manifest entry for that.
 - A load that may have failed part way, named by no later record and covered by no full, still waits for a writer to
@@ -35,7 +37,7 @@ call it: a stop inside its grace period cuts the round, and the next writer re-l
 
 **Fixed:** a start's one catch-up pass staged 1,276,014 rows (2,229,178 keys) at once. The serving process peaked at
 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A pass whose backlog passes
-`copy_follower.PASS_STAGE_KEYS` (250,000 keys, new) takes whole states up to it. It holds every other state at the
+`copy_follower.PASS_STAGE_KEYS` (250,000 keys, new) takes whole states up to it (`CopyFollower`'s catch-up). It holds every other state at the
 epoch the copy holds it at, as a write in progress's states are held, and the next pass takes the next. A state is
 never split, so a pass stages at most the bound or its largest state. A copy keeping up (some 175,000 rows a load)
 still applies one pass a change. Hosts need do nothing but take the release.

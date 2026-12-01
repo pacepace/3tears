@@ -58,6 +58,15 @@
 # callers.
 
 [[release]]
+version = "0.96.2"
+since = "v0.96.1"
+summary = """
+Core copy-follower and delta-fold fixes only. No public name of 3tears-evals moved or was removed, and no judge wording
+changed.
+"""
+notes = []
+
+[[release]]
 version = "0.96.1"
 since = "v0.96.0"
 summary = """
