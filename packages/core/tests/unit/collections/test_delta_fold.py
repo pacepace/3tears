@@ -331,6 +331,36 @@ async def test_a_state_folds_once_its_deltas_reach_half_its_part_and_not_before(
     await writer.folds.close()
 
 
+async def test_a_state_a_copy_asks_for_folds_now_and_its_part_is_current_to_the_newest_change_told(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy's ask for some states (``fold_states``, 0.96.1) waits for the half-size rule, or leaves the part
+    at its own newest change: a copy past its held cap waits for those parts at or past the newest change it heard,
+    and before 0.96.1 that full never came (lsf_county_projections from 03:54:39 on, cobalt prod 2026-12-01). The state
+    asked for folds at once and its part is current to the table's newest change told, another state's change pending
+    included; a state not asked for keeps its part and its pending change, as decision 10 says."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))
+    tx, va = _part(tmp_path, "votes", "state:TX"), _part(tmp_path, "votes", "state:VA")
+    assert tx is not None and va is not None and (tx.version, va.version) == ("inc:1", "inc:2")
+    await writer.commit(_votes("TX", range(1), 99))
+    await writer.commit(_votes("VA", range(1), 99))
+    assert _part(tmp_path, "votes", "state:TX") == tx, "a small change is not due"
+
+    assert writer.folds.fold_states("votes", frozenset({"state:TX"}))
+    await writer.folds.wait()
+
+    now = _part(tmp_path, "votes", "state:TX")
+    assert now is not None and now.file != tx.file, "the state asked for folded at once"
+    assert now.version == "inc:4", f"current to the newest change told: {now.version}"
+    assert {"state": "TX", "geo_id": 0, "votes": 99, "note": "n"} in _part_rows(tmp_path, now)
+    assert _part(tmp_path, "votes", "state:VA") == va, "a state not asked for keeps its part"
+    assert writer.files[3] in writer.folds.unfolded, "and its change stays pending"
+    await writer.folds.close()
+
+
 def _unfolded(metric: str, table: str = "votes") -> float | None:
     return REGISTRY.get_sample_value(f"delta_fold_unfolded_{metric}", {"table": table})
 
