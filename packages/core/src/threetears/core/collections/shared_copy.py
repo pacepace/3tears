@@ -3998,7 +3998,7 @@ class SharedCopyBackend:
             turn = time.monotonic()
             await self._tiered_before(sent, whole)
             tiered = time.monotonic()
-            sent, landed = await self._land_by_state(sent, whole, reloads)
+            sent, landed, landed_bytes = await self._land_by_state(sent, whole, reloads)
             landing = time.monotonic()
             current = self._store.current
             base = None if current is None else current.name
@@ -4042,7 +4042,7 @@ class SharedCopyBackend:
                     # part files of a full put in key order as they loaded (an older writer's: 0.96.2)
                     "parts_resorted": outcome.resorted,
                     "parts_written": len(outcome.parts) + len(outcome.staged),
-                    "written_bytes": outcome.written_bytes,
+                    "written_bytes": outcome.written_bytes + landed_bytes,
                     "files": files,
                     # states a whole change landed a publish each before this one (_land_by_state)
                     "states_landed": sum(len(parts) for _, parts in landed),
@@ -4067,12 +4067,16 @@ class SharedCopyBackend:
             parts.setdefault(table, {})[part] = True
         for table, part, name in outcome.parts:
             parts.setdefault(table, {})[part] = name is not None
+        for table, landed_parts in landed:
+            # written by the landing's own publishes, before this version: the change's parts all the same
+            for part in landed_parts:
+                parts.setdefault(table, {}).setdefault(part, True)
         self._count_let_go(let_gone)
         return Applied(
             version=version,
             parts=frozen((table, frozen(done_parts)) for table, done_parts in parts.items()),
             rows=outcome.rows,
-            written_bytes=outcome.written_bytes,
+            written_bytes=outcome.written_bytes + landed_bytes,
             worker=outcome.worker,
             files=files,
             merge_due=outcome.pack_due or over or bool(changed),
@@ -4082,7 +4086,7 @@ class SharedCopyBackend:
 
     async def _land_by_state(
         self, pages: Sequence[ChangePage], whole: Collection[str], reloads: tuple[Reloaded, ...]
-    ) -> tuple[list[ChangePage], tuple[tuple[str, frozenset[str]], ...]]:
+    ) -> tuple[list[ChangePage], tuple[tuple[str, frozenset[str]], ...], int]:
         """land each whole change of a table the version holds, loaded from a full's part files as they are, a part
         file at a time: one apply job and one publish each, on the version current then, the store settled after it
         (the superseded version retired, its replaced parts' files removed) before the next part is written. What is
@@ -4107,26 +4111,29 @@ class SharedCopyBackend:
         :ptype whole: Collection[str]
         :param reloads: a reload's staged tables (none landed so)
         :ptype reloads: tuple[Reloaded, ...]
-        :return: the pages left to apply, and each table landed with the parts its jobs wrote
-        :rtype: tuple[list[ChangePage], tuple[tuple[str, frozenset[str]], ...]]
+        :return: the pages left to apply, each table landed with the parts its jobs wrote, and the bytes they wrote
+        :rtype: tuple[list[ChangePage], tuple[tuple[str, frozenset[str]], ...], int]
         """
         current = self._store.current
         if current is None or reloads or not whole:
-            return list(pages), ()
+            return list(pages), (), 0
         candidates = [table for table in sorted(set(whole)) if self._lands_as_is(table, pages)]
         if not candidates:
-            return list(pages), ()
+            return list(pages), (), 0
         files = await asyncio.to_thread(version_files, self._store.root, current.name)
         stepping = [table for table in candidates if _held_by_state(_parts_of(files, table))]
         landed: list[tuple[str, frozenset[str]]] = []
+        wrote = 0
         for table in stepping:
             written: set[str] = set()  # function-local: a part name a state's part, never a row
             for page in (page for page in pages if page.table == table):
                 for at in range(page.rows.num_rows):
-                    written.update(await self._landed_part(table, ChangePage(PARTS, table, page.rows.slice(at, 1))))
+                    parts, size = await self._landed_part(table, ChangePage(PARTS, table, page.rows.slice(at, 1)))
+                    written.update(parts)
+                    wrote += size
             landed.append((table, frozenset(written)))
         done = frozenset(table for table, _ in landed)
-        return [page for page in pages if page.table not in done], tuple(landed)
+        return [page for page in pages if page.table not in done], tuple(landed), wrote
 
     def _lands_as_is(self, table: str, pages: Sequence[ChangePage]) -> bool:
         """whether a whole change of ``table`` loads as is (:func:`_loads_as_is`, from the backend's own declarations:
@@ -4147,9 +4154,9 @@ class SharedCopyBackend:
             and not any(name == table and columns for name, columns in self._canonical)
         )
 
-    async def _landed_part(self, table: str, page: ChangePage) -> frozenset[str]:
+    async def _landed_part(self, table: str, page: ChangePage) -> tuple[frozenset[str], int]:
         """one part file of a whole change landed (:meth:`_land_by_state`): applied in the apply worker on the version
-        current now, published as the next version, and the store settled; the parts written."""
+        current now, published as the next version, and the store settled; the parts written and their bytes."""
         current = self._store.current
         base = None if current is None else current.name
         plan = replace(self._plan([page], {table}), hooks=None, landing=frozenset({table}))
@@ -4172,7 +4179,8 @@ class SharedCopyBackend:
                 await asyncio.to_thread(done.segment.close)
         # the version it superseded retired and the replaced parts' files gone before the next part is written
         await asyncio.to_thread(self._store.settle)
-        return frozenset(part for name, part, out in outcome.parts if name == table and out is not None)
+        written = frozenset(part for name, part, out in outcome.parts if name == table and out is not None)
+        return written, outcome.written_bytes
 
     async def _let_go_after(
         self, version: str, let_go: tuple[tuple[str, str], ...], segment: MappedSegment
