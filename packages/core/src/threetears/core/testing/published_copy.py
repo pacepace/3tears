@@ -280,6 +280,8 @@ class SharedCopy:
     :ptype hooks: ApplyHooks | None
     :param preload: modules the apply worker holds from its start (the hooks')
     :ptype preload: Sequence[str]
+    :param max_bytes: the bytes the store may hold (a test at election-night size needs more than the default)
+    :ptype max_bytes: int
     """
 
     def __init__(
@@ -291,10 +293,11 @@ class SharedCopy:
         derived: Mapping[str, tuple[pa.Schema, PartRule]] | None = None,
         hooks: ApplyHooks | None = None,
         preload: Sequence[str] = (),
+        max_bytes: int = _STORE_BYTES,
     ) -> None:
         self._root = Path(tempfile.mkdtemp(prefix="shared-copy-"))
         #: the store the copy publishes in
-        self.store = SharedArrowStore(self._root / "shm", max_bytes=_STORE_BYTES)
+        self.store = SharedArrowStore(self._root / "shm", max_bytes=max_bytes)
         schemas = {table.name: pa.schema(list(rail_arrow_types(table.columns).items())) for table in tables}
         held = dict(part_rules(tables) if rules is None else rules)
         for name, (schema, rule) in (derived or {}).items():

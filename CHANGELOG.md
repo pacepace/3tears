@@ -8,6 +8,19 @@ packages (bumped in lock-step).
 
 ## v0.96.2 -- 2026-12-01
 
+### core: a copy's start is held to 2 minutes at election-night size
+
+**Added:** `test_copy_start_budget` (a `loop_timing` test): the real follower over the shared copy starts from a full
+on the volume at election-night size plus every delta a night holds between folds, and fails past 120 s from its
+start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). Fold timing is unchanged.
+
+- The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
+  held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
+  part): 6.7M rows in 2,295 files, an epoch each.
+- Measured on markpace-mbp (host factor 1.00), 2026-12-01: 129.8 s over 51 passes, past the budget. The test fails
+  until the start is made faster.
+- `testing.published_copy.SharedCopy` takes `max_bytes` (new keyword) for a store past its 1 GiB default.
+
 ### core: a table waiting on the writer never blanks the site
 
 **Fixed:** a copy follower's table waiting for its full or a file whose states it could not name (a reset, a lost
