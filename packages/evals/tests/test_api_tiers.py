@@ -30,6 +30,7 @@ import textwrap
 from functools import cache
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -147,7 +148,7 @@ kinds_of = load_script("surface_kinds.py")
 
 
 @cache
-def declared_kinds() -> object:
+def declared_kinds() -> Any:
     return kinds_of.declared_kinds(surface.load_snapshot())
 
 

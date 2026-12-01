@@ -20,6 +20,7 @@ cell's figures under the arm's name; the split line dropped from the page; a spl
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any, cast
 
 import pytest
 
@@ -39,6 +40,7 @@ from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm, RateDrop
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.schema.models import EvalResult, EvalRun, RoleUsage
 from packages.evals.tests.campaign_support import ASKED_AT, QUESTION
 from packages.evals.tests.factories import fixture_variant_key, make_aspect_campaign, minimal_aspect_design
@@ -102,7 +104,8 @@ class _Read:
                 label=label,
                 role="control" if label == _CONTROL else "candidate",
                 variant_key=fixture_variant_key(label),
-                **({"named_at": ASKED_AT} if label == _CONTROL else {}),
+                identity_version=IDENTITY_VERSION,
+                **cast("dict[str, Any]", {"named_at": ASKED_AT} if label == _CONTROL else {}),
             )
             for label in (_CONTROL, _ALIAS)
         ]
@@ -269,7 +272,11 @@ def test_a_one_arm_campaign_whose_arm_was_answered_by_two_models_reads_no_pooled
         run = run_of(_ALIAS).model_copy(update={"id": f"run-solo-{index}"})
         trials.append((run, _results(run, served, CASES if index else 1)))
     runs = [run for run, _ in trials]
-    arms = [CampaignArm(label=_ALIAS, role="candidate", variant_key=fixture_variant_key(_ALIAS))]
+    arms = [
+        CampaignArm(
+            label=_ALIAS, role="candidate", variant_key=fixture_variant_key(_ALIAS), identity_version=IDENTITY_VERSION
+        )
+    ]
     campaign = make_aspect_campaign(
         id="campaign-answer-split-solo",
         label=ASPECT,

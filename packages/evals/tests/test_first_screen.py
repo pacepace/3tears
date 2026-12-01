@@ -21,7 +21,7 @@ import json
 import random
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -302,7 +302,7 @@ def test_r8_holds_for_class_e_alone() -> None:
 
 @pytest.mark.parametrize("made_by", ["person", "model", None])
 def test_r9_the_call_is_copied_through_and_is_never_a_reason(made_by: str | None) -> None:
-    call = CallRead(arm="candidate", made_by=made_by, model="reviewer-1" if made_by == "model" else None)
+    call = CallRead(arm="candidate", made_by=cast(Any, made_by), model="reviewer-1" if made_by == "model" else None)
     nine = [caveat(f"late:criterion-{index}") for index in range(9)]
 
     value = shown(nine, call=call)
@@ -311,7 +311,7 @@ def test_r9_the_call_is_copied_through_and_is_never_a_reason(made_by: str | None
     assert len(value.reasons) == 3 and value.remainder == 6
     assert shown(nine).call is None
     with pytest.raises(ValidationError):
-        CallRead(arm="candidate", made_by="committee")
+        CallRead(arm="candidate", made_by=cast(Any, "committee"))
 
 
 def test_r10_the_count_of_open_report_wide_caveats_is_the_same_under_a_gate() -> None:

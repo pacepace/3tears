@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -374,7 +375,7 @@ def standings(app: ModuleType, twin: ModuleType, root: Path) -> Reach:
     def placed(module: ModuleType, night: dict[str, Any]) -> float:  # Any: one quiz night
         published = {p["team"]: p["place"] for p in night["published"]}
         table = module.table([module.Entry.from_row(e) for e in night["entries"]])
-        return sum(published[p.team] == p.place for p in table) / len(published)
+        return cast(float, sum(published[p.team] == p.place for p in table) / len(published))
 
     worse = sum(placed(twin, n) > placed(app, n) for n in nights)
     better = sum(placed(app, n) > placed(twin, n) for n in nights)

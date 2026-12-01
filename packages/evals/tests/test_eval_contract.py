@@ -15,7 +15,7 @@ from collections.abc import Mapping
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import pytest
 from pydantic import BaseModel, Field
@@ -631,7 +631,7 @@ async def test_an_older_to_label_sheet_still_reads_and_counts_as_not_drawn_at_ra
     again = await ev.run(store=":memory:")
 
     (calibration,) = again.calibrations
-    assert (calibration.labels, calibration.kappa) == (4, pytest.approx(1.0))
+    assert (calibration.labels, calibration.kappa) == (4, cast(Any, pytest.approx(1.0)))
     read, loose = _blind(again)
     assert len(loose) == 4 and read.report is not None and read.report.samples == []
     (reading,) = read.report.agreement
@@ -756,7 +756,7 @@ async def test_a_model_answers_the_blind_read_and_is_read_as_a_model_never_as_a_
         ("model", "not_separated", "exact_sign", 4)
     ]
     assert [(r.reviewer, r.calls, r.reused, r.cost_usd) for r in found.reviews] == [
-        ("scripted/reviewer", 8, 0, pytest.approx(0.0008))
+        ("scripted/reviewer", 8, 0, cast(Any, pytest.approx(0.0008)))
     ]
     # No person has read, so the person's first step leads, never dropped beside a model's read.
     assert result.calibration_lines()[0].startswith("judge: 0 of 8 cases read blind by a person: judge not checked (")
