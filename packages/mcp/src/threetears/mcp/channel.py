@@ -276,7 +276,9 @@ class ChannelBridge:
                         if response.status_code in (401, 403):
                             log.warning("the request stream refused the key", extra={"status": response.status_code})
                         elif not response.is_success:
-                            log.warning("the request stream answered with an error", extra={"status": response.status_code})
+                            log.warning(
+                                "the request stream answered with an error", extra={"status": response.status_code}
+                            )
                         response.raise_for_status()
                         log.info("following the request stream", extra={"url": self.url})
                         wait = 1.0

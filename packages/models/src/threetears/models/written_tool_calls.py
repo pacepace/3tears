@@ -303,7 +303,7 @@ def _calls_in(body: str) -> list[tuple[str, dict[str, Any]]] | None:
                 args = _literal(node.args[0]) if len(node.args) == 1 else None
             else:
                 args = {kw.arg: _literal(kw.value) for kw in node.keywords if kw.arg}
-        except (ValueError, TypeError, SyntaxError):  # NOSILENT: an argument that isn't a literal makes no call
+        except ValueError, TypeError, SyntaxError:  # NOSILENT: an argument that isn't a literal makes no call
             return None
         if not isinstance(args, dict):
             return None

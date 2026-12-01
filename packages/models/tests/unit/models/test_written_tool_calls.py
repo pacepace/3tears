@@ -392,4 +392,3 @@ class TestBracketedCalls:
         promoted = promote_written_tool_calls(message, ["send_request"])
         assert [c["name"] for c in promoted] == ["send_request"]
         assert message.tool_calls and message.content == "I'm sending that to the dev agent now."
-
