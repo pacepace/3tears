@@ -32,6 +32,7 @@ Static parsing only -- no imports executed, no network -- consistent with the re
 from __future__ import annotations
 
 import ast
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from threetears.enforcement.common.scan_cache import file_facts
@@ -73,11 +74,11 @@ def _imported_modules(tree: ast.Module) -> set[str]:
     return names
 
 
-def _matches(imported: set[str], refused: frozenset[str]) -> set[str]:
+def _matches(imported: AbstractSet[str], refused: frozenset[str]) -> set[str]:
     """Return the refused modules `imported` names, exactly or as a package prefix.
 
     :param imported: dotted module names a file imports
-    :ptype imported: set[str]
+    :ptype imported: AbstractSet[str]
     :param refused: dotted module names that are not allowed
     :ptype refused: frozenset[str]
     :return: the refused names actually imported

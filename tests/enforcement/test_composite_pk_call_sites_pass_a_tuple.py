@@ -164,10 +164,10 @@ def _pk_arities() -> dict[str, int]:
     changed = True
     while changed:
         changed = False
-        for name, parents in bases.items():
+        for name, ancestors in bases.items():
             if name in resolved:
                 continue
-            for parent in parents:
+            for parent in ancestors:
                 if parent in resolved:
                     resolved[name] = resolved[parent]
                     changed = True

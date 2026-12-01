@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.enforcement.scan_cache import ScanCache, private_binding_scan
+from tests.enforcement.scan_cache import private_binding_scan
+from threetears.enforcement.common.scan_cache import ScanCache
 from threetears.enforcement.underscore_access import (
     PrivateBindingScan,
     private_binding_findings,

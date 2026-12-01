@@ -258,9 +258,27 @@ def referenced_and_defined(tree: ast.Module, *, re_exports: bool) -> tuple[froze
     :rtype: tuple[frozenset[str], frozenset[str]]
     """
     used: set[str] = set()
+    # a function's own local (``smallest = max(...)`` in a function) is no call of a module's name of the same spelling
+    local: set[int] = set()
+    for function in ast.walk(tree):
+        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            bound = {node.arg for node in ast.walk(function.args) if isinstance(node, ast.arg)}
+            bound |= {
+                node.id
+                for node in ast.walk(function)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del)
+            }
+            bound -= {
+                name
+                for node in ast.walk(function)
+                if isinstance(node, ast.Global | ast.Nonlocal)
+                for name in node.names
+            }
+            local.update(id(node) for node in ast.walk(function) if isinstance(node, ast.Name) and node.id in bound)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
-            used.add(node.id)
+            if id(node) not in local:
+                used.add(node.id)
         elif isinstance(node, ast.Attribute):
             used.add(node.attr)
         elif isinstance(node, ast.ImportFrom) and re_exports:

@@ -79,7 +79,7 @@ def _marks_by_file() -> dict[Path, frozenset[str]]:
 
 def _integration_files() -> dict[str, frozenset[str]]:
     """Each test file marking a test ``integration``, repo-relative, with every mark it applies."""
-    found: dict[str, set[str]] = {}
+    found: dict[str, frozenset[str]] = {}
     for path, marks in _marks_by_file().items():
         if "integration" in marks:
             found[str(path.relative_to(_REPO_ROOT))] = marks

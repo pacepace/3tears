@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-from typing import Any
 import os
 from pathlib import Path
 
@@ -779,7 +778,7 @@ class TestEveryShapeReadsOneParse:
         def counting(source: str | bytes, filename: str = "<unknown>", *args: object, **kwargs: object) -> ast.AST:
             if str(filename).startswith(str(tmp_path)):  # the planted module, not the code key's own reads
                 parses.append(str(filename))
-            return real_parse(source, filename, *args, **kwargs)  # type: ignore[call-overload]
+            return real_parse(source, filename, *args, **kwargs)  # type: ignore[call-overload,no-any-return]
 
         monkeypatch.setattr(ast, "parse", counting)
         src = tmp_path / "src"

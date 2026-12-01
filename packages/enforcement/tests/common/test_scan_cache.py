@@ -415,7 +415,7 @@ def test_a_module_imported_for_the_first_time_while_computing_does_not_refuse_th
     monkeypatch.delitem(sys.modules, "first_import_only_here", raising=False)
 
     def imports_lazily(item: str) -> str:
-        import first_import_only_here  # noqa: PLC0415  (the first import is the point)
+        import first_import_only_here  # type: ignore[import-not-found]  # noqa: PLC0415  (the first import is the point)
 
         assert first_import_only_here.VALUE == "loaded"
         return (tmp_path / "inputs" / item).read_text().upper()
@@ -769,7 +769,7 @@ def test_an_import_index_parses_each_module_once_across_processes(
     def counting(source: str | bytes, filename: str = "<unknown>", *args: object, **kwargs: object) -> ast.AST:
         if Path(filename).is_relative_to(tmp_path):
             parsed.append("threetears." + Path(filename).stem)
-        return real(source, filename, *args, **kwargs)  # type: ignore[call-overload]
+        return real(source, filename, *args, **kwargs)  # type: ignore[call-overload,no-any-return]
 
     monkeypatch.setattr(ast, "parse", counting)
 
