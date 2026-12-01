@@ -12,12 +12,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, ItemsView, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
+from packages.evals.tests.read_path_support import HookedDocuments, hook_reads
 from threetears.evals.schema import DocumentStore, ResultReadings, StoreClock
 from threetears.evals.storage import DocTypeRoute, InMemoryDocumentStore, RoutedDocumentStore
 from threetears.evals.testing import RESULT_READINGS_CONFORMANCE_CASES, ResultReadingsConformanceCase
@@ -38,22 +39,9 @@ _ALL_IN_EVIDENCE = DocTypeRoute(
 _EVIDENCE_TIME = datetime(2026, 3, 1, tzinfo=UTC)
 
 
-class _HookedDocuments(dict[tuple[str, str], dict[str, Any]]):
-    """A store's documents, calling the installed hook on each pass a read makes over them."""
-
-    hook: Callable[[], None] | None = None
-
-    def items(self) -> ItemsView[tuple[str, str], dict[str, Any]]:
-        if self.hook is not None:
-            self.hook()
-        return super().items()
-
-
-def _hooked(store: InMemoryDocumentStore) -> _HookedDocuments:
-    """Swap the store's documents for hooked ones, and return them."""
-    documents = _HookedDocuments(store.documents)
-    store.documents = documents
-    return documents
+def _hooked(store: InMemoryDocumentStore) -> HookedDocuments:
+    """Hook each pass the store's reads make over its documents, and return the hook's holder."""
+    return hook_reads(store)
 
 
 def _installer(store: InMemoryDocumentStore) -> Callable[[Callable[[], None]], None]:

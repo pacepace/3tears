@@ -35,6 +35,9 @@ from threetears.core.collections.schema_backed import (
 )
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+
+from packages.core.tests.durable_support import ConnOnlyPool
 
 LAYER = TableSchema(
     name="layer",
@@ -46,6 +49,7 @@ LAYER = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=TEST_L1_TABLE,
 )
 
 ONE_KEY = TableSchema(
@@ -57,6 +61,7 @@ ONE_KEY = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=TEST_L1_TABLE,
 )
 
 #: a statement is key-led when its WHERE opens on the leading key column, as an array or one value
@@ -97,8 +102,11 @@ class _Table:
             held = held[: int(limit.group(1))]
         return [{c: r[c] for c in columns} for r in held[: self.cap]]
 
+    async def fetchrow(self, sql: str, *params: Any) -> Any:
+        raise AssertionError(f"a key-led read asks for pages of rows, never one: {sql!r}")
 
-class _Pool:
+
+class _Pool(ConnOnlyPool):
     """a raw transport the collection wraps as its SQL store; statements go to the connection given.
 
     It says how many rows it answers a statement, as the L3 rail's client does.
@@ -273,7 +281,7 @@ def test_a_key_led_delete_names_one_key_column_as_an_array_and_fixes_the_rest() 
 
 
 def test_a_key_column_with_no_array_form_is_refused() -> None:
-    schema = TableSchema(name="docs", primary_key="doc", columns=[Column("doc", JSONB_TYPE)])
+    schema = TableSchema(name="docs", primary_key="doc", columns=[Column("doc", JSONB_TYPE)], l1_eviction=TEST_L1_TABLE)
     with pytest.raises(ValueError, match="docs"):
         build_key_led_delete_sql(schema, varying="doc")
 
@@ -330,6 +338,7 @@ DOCS = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, immutable=True),
         Column("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=TEST_L1_TABLE,
 )
 
 
@@ -351,9 +360,10 @@ async def test_keys_sharing_no_value_go_max_rows_a_statement_led_by_the_key() ->
     async with CallerTransaction(conn):
         assert await collection.delete_rows(keys, conn=conn, max_rows=2) == 5
 
+    # each key looked up by the whole key: on YugabyteDB one batched request on the primary key (the hint)
     assert [sql for sql, _ in conn.executed] == [
-        "DELETE FROM layer WHERE feature_id = ANY($1::text[]) "
-        "AND (feature_id, source_version) IN (SELECT * FROM unnest($1::text[], $2::bigint[]))"
+        "DELETE /*+ YbBatchedNL(named doomed) */ FROM layer AS doomed "
+        "WHERE (feature_id, source_version) IN (SELECT * FROM unnest($1::text[], $2::bigint[]) AS named)"
     ] * 3
     assert [params for _, params in conn.executed] == [
         (["f0000", "f0001"], [0, 1]),
@@ -397,7 +407,7 @@ async def test_a_transport_that_cuts_nothing_is_never_read_again() -> None:
 async def test_a_transport_that_says_nothing_is_taken_to_cut_at_the_rail_s_cap() -> None:
     collection = collection_for_schema(LAYER, entity_class=_Shape)(CollectionRegistry(), DefaultCoreConfig(), None)
 
-    class _Silent:
+    class _Silent(ConnOnlyPool):
         """a raw transport that does not say how many rows it answers."""
 
     collection.l3_pool = _Silent()
@@ -481,6 +491,9 @@ class _Versions:
         ]
         return held[: int(limit.group(1))]
 
+    async def fetchrow(self, sql: str, *params: Any) -> Any:
+        raise AssertionError(f"a whole-table read asks for pages of rows, never one: {sql!r}")
+
 
 async def test_a_whole_table_read_hands_over_each_page_before_it_asks_for_the_next() -> None:
     table = _Versions(25)
@@ -507,6 +520,7 @@ JSONB_KEYED = TableSchema(
     name="tiles",
     primary_key=("tile", "doc"),
     columns=[Column("tile", STRING_TYPE), Column("doc", JSONB_TYPE)],
+    l1_eviction=TEST_L1_TABLE,
 )
 
 
@@ -533,3 +547,49 @@ async def test_a_paged_cursor_binds_each_key_value_with_its_write_cast() -> None
     # the batch, the first page, then a page past a cursor whose jsonb value keeps its cast
     assert len(transport.fetched) == 3
     assert "WHERE tile = $1 AND (doc) > ($2::jsonb) ORDER BY doc LIMIT 2" in transport.fetched[2]
+
+
+# -- a partition cleared by its key prefixes -------------------------------------------------------
+
+
+class _TableConn(_Table):
+    """a caller's connection over one table: the key-led read answers from the rows, a delete is recorded."""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        super().__init__(rows, cap=L3_RAIL_ROW_CAP)
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.executed.append((sql, params))
+        return "DELETE 1"
+
+
+def _deleted(executed: list[tuple[str, tuple[Any, ...]]]) -> list[tuple[str, int]]:
+    keys: list[tuple[str, int]] = []
+    for sql, (first, second) in executed:
+        if isinstance(first, list) and isinstance(second, list):
+            keys += list(zip(first, second, strict=True))  # each key whole, its columns unnested side by side
+        elif "feature_id = ANY" in sql:
+            keys += [(feature, second) for feature in first]
+        else:
+            keys += [(second, version) for version in first]
+    return sorted(keys)
+
+
+async def test_a_partition_is_cleared_by_its_key_prefixes_read_led_by_the_key_and_deleted_by_key() -> None:
+    collection, conn = _layer(), _TableConn(_rows(4, 3))
+    async with CallerTransaction(conn):
+        await collection.clear_partition(
+            [{"feature_id": "f0001"}, {"feature_id": "f0003", "source_version": 2}], conn=conn
+        )
+    [(sql, params)] = conn.fetched
+    assert sql.endswith("WHERE feature_id = ANY($1::text[])") and sorted(params[0]) == ["f0001", "f0003"]
+    assert _deleted(conn.executed) == [("f0001", 0), ("f0001", 1), ("f0001", 2), ("f0003", 2)]
+
+
+async def test_a_prefix_that_does_not_lead_the_key_clears_nothing() -> None:
+    collection, conn = _layer(), _TableConn(_rows(2, 2))
+    async with CallerTransaction(conn):
+        with pytest.raises(ValueError, match="not a key prefix"):
+            await collection.clear_partition([{"source_version": 1}], conn=conn)
+    assert conn.fetched == [] and conn.executed == []

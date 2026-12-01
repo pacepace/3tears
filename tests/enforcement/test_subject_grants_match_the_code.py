@@ -199,9 +199,9 @@ def _l3(*, truncates: bool = True) -> tuple[str, ...]:
     """the L3 broker subjects ``NatsProxyL3Backend`` requests, every transaction op included.
 
     :param truncates: whether the site empties and reloads tables (``l3.truncate``,
-        ``l3.load_files``); a reader that never does, the registry, is not granted them
+        ``l3.load_files``, ``l3.load_lane_files``); a reader that never does, the registry, is not granted them
     :ptype truncates: bool
-    :return: query, batch, truncate and load_files when asked, and each transaction op
+    :return: query, batch, truncate, load_files and noted_keys when asked, and each transaction op
     :rtype: tuple[str, ...]
     """
     ops: tuple[Literal["begin", "execute", "fetch", "fetchrow", "copy", "commit", "rollback"], ...] = (
@@ -213,7 +213,18 @@ def _l3(*, truncates: bool = True) -> tuple[str, ...]:
         "commit",
         "rollback",
     )
-    truncate = (str(Subjects.l3_truncate()), str(Subjects.l3_load_files())) if truncates else ()
+    # a pod that reloads its tables follows them too: it asks the notes for a large commit's keys (l3.noted_keys)
+    # and loads under a writer lane on their own door (l3.load_lane_files)
+    truncate = (
+        (
+            str(Subjects.l3_truncate()),
+            str(Subjects.l3_load_files()),
+            str(Subjects.l3_load_lane_files()),
+            str(Subjects.l3_noted_keys()),
+        )
+        if truncates
+        else ()
+    )
     return (
         str(Subjects.l3_query()),
         str(Subjects.l3_batch()),
@@ -270,10 +281,11 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
         },
         "packages/channels/src/threetears/channels/presence/fanout.py::RoomFanout._subscribe_locked": _NOT_WIRED,
         "packages/core/src/threetears/core/collections/registry.py::CollectionRegistry.start_invalidation_listener": every,
-        "packages/core/src/threetears/core/collections/scoped_snapshot.py::ScopedSnapshot._follow": _ON_THE_INBOX,
         # a write generation is followed through the KV key watch, on the inbox: the change log's, or an
         # L2-kept table's generation key in the collections bucket
         "packages/nats/src/threetears/nats/kv.py::NatsChangeLog.watch": _ON_THE_INBOX,
+        # a batched KV read's replies, on an inbox made for the one request and ended with it
+        "packages/nats/src/threetears/nats/kv.py::NatsKvBucket._batch_get_latest.ask": _ON_THE_INBOX,
         "packages/core/src/threetears/core/collections/base.py::BaseCollection.watch_l2_write_generation": _ON_THE_INBOX,
         "packages/epoch/src/threetears/epoch/listener.py::EpochListener.subscribe": {
             # hub gateway/service.py:660, the catalog epoch; the hub's mcp.rbac listener is ungated
@@ -283,10 +295,9 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
         # constructed by a consumer's own process (samhla, scriob); no deployed 3tears, SDK or hub process opens a repository
         "packages/core/src/threetears/core/backends/git/advanced.py::AdvancedListener.register": _NOT_WIRED,
         "packages/core/src/threetears/core/backends/git/writer.py::WriterRole._serve_one": _NOT_WIRED,
-        "packages/mcp/src/threetears/mcp/auth.py::LocalGrantAuthorizer.start": {
-            # constructed by the hub alone (aibots/hub/app.py); no agent pod builds one
-            Principal.HUB: (str(Subjects.mcp_rbac_epoch()),),
-        },
+        # the delta-files writer's recreate door (decision 29): no deployed process serves it until reports wires it,
+        # and the reports pod's grant of the delta-files forward family comes with that wiring
+        "packages/core/src/threetears/core/collections/delta_recreate.py::serving_recreates": _NOT_WIRED,
         "packages/nats/src/threetears/nats/_named_read.py::read_through_named_consumer": _ON_THE_INBOX,
         "packages/nats/src/threetears/nats/auth_callout_responder.py::AuthCalloutResponder.start": (
             "the auth callout's own user in the system account, which no Principal describes"
@@ -321,6 +332,17 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
             Principal.REGISTRY: (str(Subjects.tools_call()),),
         },
         "packages/registry/src/threetears/registry/proxy.py::CallProxy._forward_call_durable": _ON_THE_INBOX,
+        # a forwarded call's updates, one exact subject per forward, from a tool pod or an in-process server
+        "packages/registry/src/threetears/registry/proxy.py::CallProxy._relaying_updates": {
+            Principal.REGISTRY: (
+                str(Subjects.tools_progress(_TOOL_POD_ID, _MINTED_ID)),
+                str(Subjects.tools_progress(inprocess, _MINTED_ID)),
+            ),
+        },
+        # the updates of a call a tool pod makes through the registry, relayed to its own subtree
+        "packages/registry/src/threetears/registry/client.py::ToolCallClient._subscribe_updates": {
+            Principal.TOOL_POD: (str(Subjects.tools_updates(_TOOL_POD_ID, _MINTED_ID)),),
+        },
         "packages/registry/src/threetears/registry/registration.py::RegistrationHandler.start": {
             Principal.REGISTRY: (str(Subjects.tools_register()),),
         },
@@ -394,7 +416,9 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     jwks = _here(
-        "packages/core/src/threetears/core/security/jwks_provider.py", "Subjects.hub_jwks()", str(Subjects.hub_jwks())
+        "packages/core/src/threetears/core/security/jwks_provider.py",
+        "Subjects.hub_jwks(namespace=self._namespace)",
+        str(Subjects.hub_jwks()),
     )
     l3 = _here("packages/core/src/threetears/core/backends/nats_proxy.py", "Subjects.l3_tx(", *_l3())
     server = "packages/agent/tools/src/threetears/agent/tools/server.py"
@@ -413,7 +437,7 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
             _there("sdk:src/aibots_agents/runtime/catalog.py:270", str(Subjects.hub_object_commit())),
             _here(
                 "packages/agent/tools/src/threetears/agent/tools/object_resolver.py",
-                "Subjects.hub_object_resolve()",
+                "Subjects.hub_object_resolve(namespace=self._namespace)",
                 str(Subjects.hub_object_resolve()),
             ),
             _there("sdk:src/aibots_agents/runtime/nats_transport.py:1937", str(Subjects.hub_approval_record())),
@@ -435,12 +459,14 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
             jwks,
             _there("sdk:src/aibots_agents/runtime/gateway_model.py:419", str(Subjects.gateway_completion())),
             _there("sdk:src/aibots_agents/runtime/gateway_embedding.py:257", str(Subjects.gateway_embedding())),
-            _here(server, "Subjects.tools_discover()", str(Subjects.tools_discover())),
+            _here(server, "Subjects.tools_discover(namespace=self._namespace)", str(Subjects.tools_discover())),
             _there("sdk:src/aibots_agents/runtime/tools.py:508", str(Subjects.tools_call())),
-            _here(server, "Subjects.tools_register()", str(Subjects.tools_register())),
+            _here(server, "Subjects.tools_register(namespace=self._namespace)", str(Subjects.tools_register())),
             _here(server, "Subjects.tools_heartbeat(", str(Subjects.tools_heartbeat(inprocess))),
             # the in-process server's durable result, a JetStream publish
             _here(server, "jetstream_publish(", str(Subjects.tools_result(inprocess, _MINTED_ID))),
+            # the in-process server's updates for a call that asked for them
+            _here(server, "nc.publish_raw(subject=subject", str(Subjects.tools_progress(inprocess, _MINTED_ID))),
             _here(audit, "Subjects.audit_event(", str(Subjects.audit_event("tool.call"))),
             _here(
                 "packages/agent/knowledge/src/threetears/agent/knowledge/integration.py",
@@ -468,10 +494,10 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
             invalidate,
         ),
         Principal.TOOL_POD: (
-            _here(server, "Subjects.tools_register()", str(Subjects.tools_register())),
+            _here(server, "Subjects.tools_register(namespace=self._namespace)", str(Subjects.tools_register())),
             _here(server, "Subjects.tools_heartbeat(", str(Subjects.tools_heartbeat(_TOOL_POD_ID))),
             # wait_until_ready polls discovery
-            _here(server, "Subjects.tools_discover()", str(Subjects.tools_discover())),
+            _here(server, "Subjects.tools_discover(namespace=self._namespace)", str(Subjects.tools_discover())),
             # tool_pod_identity.py:425 drives the handshake for a pod's own token
             _there("sdk:src/aibots_agents/runtime/handshake.py:284", str(Subjects.hub_handshake())),
             l3,
@@ -516,12 +542,12 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
             ),
             _here(
                 "packages/agent/tools/src/threetears/agent/tools/object_resolver.py",
-                "Subjects.hub_object_resolve()",
+                "Subjects.hub_object_resolve(namespace=self._namespace)",
                 str(Subjects.hub_object_resolve()),
             ),
             _here(
                 "packages/agent/tools/src/threetears/agent/tools/engagement_resolver.py",
-                "Subjects.hub_engagement_scope()",
+                "Subjects.hub_engagement_scope(namespace=self._namespace)",
                 str(Subjects.hub_engagement_scope()),
             ),
             # the discovery client moved where a tool pod can reach it
@@ -531,6 +557,8 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
                 str(Subjects.namespace_discover()),
             ),
             _here(server, "jetstream_publish(", str(Subjects.tools_result(_TOOL_POD_ID, _MINTED_ID))),
+            # the pod's updates for a call that asked for them
+            _here(server, "nc.publish_raw(subject=subject", str(Subjects.tools_progress(_TOOL_POD_ID, _MINTED_ID))),
             _here("packages/nats/src/threetears/nats/client.py", "SERVER_USER_INFO_SUBJECT", SERVER_USER_INFO_SUBJECT),
             invalidate,
             _here(
@@ -568,6 +596,12 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
                 "packages/registry/src/threetears/registry/proxy.py",
                 "jetstream_publish(",
                 str(Subjects.tools_reply(_AGENT, _MINTED_ID)),
+            ),
+            # a call's updates relayed to its verified caller
+            _here(
+                "packages/registry/src/threetears/registry/proxy.py",
+                "publish_raw(subject=self._caller_subject",
+                str(Subjects.tools_updates(_AGENT, _MINTED_ID)),
             ),
             # the hub's registry_identity factory, loaded into the registry process, handshakes
             _there("hub:src/aibots/hub/tools/registry_identity.py:281", str(Subjects.hub_handshake())),

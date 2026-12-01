@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from threetears.core.cache import sqlite as sqlite_module
 from threetears.core.cache.base import stored_time
 from threetears.core.cache.sqlite import SQLiteBackend
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 _IDS = itertools.count(1)
@@ -43,7 +44,7 @@ def _duckdb() -> Any:
     return DuckDBBackend()
 
 
-def _metadata(*extra: Column) -> MetaData:
+def _metadata(*extra: Column[Any]) -> MetaData:
     metadata = MetaData()
     Table(
         "clock_rows",
@@ -53,6 +54,7 @@ def _metadata(*extra: Column) -> MetaData:
         Column("wall", Time),
         Column("zoned", Time(timezone=True)),
         *extra,
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -75,7 +77,7 @@ def make_backend(request: pytest.FixtureRequest) -> Iterator[Callable[[MetaData]
 def _round_trip(backend: Any, **values: Any) -> dict[str, Any]:
     entity_id = str(_fresh_id())
     backend.upsert("clock_rows", {"id": entity_id, **values})
-    row = backend.select_by_id("clock_rows", entity_id)
+    row: dict[str, Any] | None = backend.select_by_id("clock_rows", entity_id)
     assert row is not None
     return row
 

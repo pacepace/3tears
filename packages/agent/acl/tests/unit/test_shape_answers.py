@@ -52,14 +52,24 @@ from threetears.agent.acl.types import (
     RoleAssignment,
     ScopeType,
 )
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import tier_reads_total
+from threetears.core.collections.generation import GenerationMarks, GenerationVerdict
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
 from threetears.core.collections.epoch_change import EpochChange, EpochWalk
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 
 from .fake_loaders import FakeBatchingStore
+
+
+def _settle(marks: GenerationMarks, table: str, token: str | None) -> GenerationVerdict:
+    """judge ``token`` and take it as the mark unless current: a catch-up whose epochs all applied."""
+    verdict = marks.judge(table, token)
+    if verdict is not GenerationVerdict.CURRENT:
+        marks.adopt_generation(table, token)
+    return verdict
 
 
 _IDS = itertools.count(1)
@@ -186,14 +196,14 @@ class _Replica:
 def _sighted(registry: CollectionRegistry, token: str = "inc:0") -> None:
     for table in _TABLES:
         registry.generation_marks.follow(table)
-        registry.generation_marks.settle(table, token)
+        _settle(registry.generation_marks, table, token)
 
 
 async def _replica(bus: FakeNatsClient, store: _Store, *, token: str = "inc:0") -> _Replica:
     l1 = SQLiteBackend(db_name=f"shapes-l1-{_fresh_id().hex}")
     l1.initialize(MetaData())
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=None, kv_key_scope=_SCOPE)
     actors = ShapeActors(store)
     acl = AclCache(membership_loader=actors, grant_loader=store)
     dependencies = ShapeDependencies(registry, _TABLES)
@@ -206,7 +216,7 @@ async def _replica(bus: FakeNatsClient, store: _Store, *, token: str = "inc:0") 
         actors=actors,
         dependencies=dependencies,
     )
-    await registry.start_invalidation_listener(bus)  # type: ignore[arg-type]
+    await registry.start_invalidation_listener(bus)
     _sighted(registry, token)
     # the access cache is bound and followed first, as a host follows it, so a row reaches it first
     bind_acl_cache_to_access_tables(registry, acl)
@@ -250,7 +260,7 @@ async def _ask(
 
 
 def _row(
-    table: str, *, generation: str | None, ids: list[str] | None = None, **columns: str
+    table: str, *, generation: str | None, ids: list[str] | None = None, **columns: str | None
 ) -> CacheInvalidationMessage:
     ids = ids if ids is not None else [f"{_fresh_id()}"]
     return CacheInvalidationMessage(
@@ -557,7 +567,7 @@ class TestAStaleAnswerIsNeverServedByAReplicaThatHeardTheChange:
             key=joined.answers.l2_key(joined.answers.key_of(_KIND, estate.customer, shape))
         )
         assert raw is not None
-        stamp = json.loads(json.loads(raw)["stamp"])
+        stamp = json.loads(json.loads(without_shape_header(raw))["stamp"])
         assert set(stamp.values()) == {"inc:5"}
 
     async def test_a_row_naming_no_generation_stays_stale_until_a_later_one_is_applied(
@@ -764,11 +774,15 @@ class TestWhatIsRecorded:
         await _ask(replica, estate, shape, _Computer())
         bucket = await _bucket(bus)
         key = replica.answers.l2_key(replica.answers.key_of(_KIND, estate.customer, shape))
-        await bucket.put(key=key, value=b"{")
+        held = await bucket.get(key=key)
+        assert held is not None
+        # the entry's own shape tag, then bytes its codec cannot read: a corrupt entry, not another shape's
+        unreadable = held[: held.index(b"{")] + b"{"
+        await bucket.put(key=key, value=unreadable)
         compute = _Computer()
         assert (await _ask(other, estate, shape, compute)).outcome is ShapeAnswerOutcome.DERIVED
         assert "an access-shape L2 entry could not be decoded" in caplog.text
-        await bucket.put(key=key, value=b"{")
+        await bucket.put(key=key, value=unreadable)
         replica.hear(_assignment_row(estate.states[0]))
         await replica.settle()
         assert key not in bucket.keys()

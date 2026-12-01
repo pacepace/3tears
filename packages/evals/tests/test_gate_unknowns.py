@@ -1,6 +1,6 @@
 """A gate with no figure for an option at a place it reads is unknown there, never a fail.
 
-Contracts held here (``report_margins``' unknown places and undecided options, ``report_gates``' findings, the count
+Contracts held here (``report_margins``' unknown places and undecided options, ``report.gates``' findings, the count
 keys, and the analyst's dominance, sensitivity, settle and weakest-margin refusal), on every fixture input (r1 to r5,
 the misfits, Kairo round 2, s1 to s3), with expectations read off the input's own tables:
 
@@ -34,8 +34,8 @@ from threetears.evals.analysis.analyst.settle import settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.figure_keys import resolve
-from threetears.evals.analysis.report_decision import surviving_options
-from threetears.evals.analysis.report_gates import gate_check, gate_findings
+from threetears.evals.analysis.report.call import surviving_options
+from threetears.evals.analysis.report.gates import gate_check, gate_findings
 from threetears.evals.analysis.report_input import Criterion, ReportInput
 from threetears.evals.kernel.errors import RefusedInput
 
@@ -122,8 +122,8 @@ def test_dominance_lists_the_undecided_apart_from_the_removed(name: str) -> None
     for row in result.out:
         assert all(gate.status == "fail" for gate in row.gates)
         assert all(gate.status == "unknown" for gate in row.unknown)
-    for row in result.undecided:
-        assert row.unknown and all(gate.status == "unknown" for gate in row.unknown)
+    for undecided_row in result.undecided:
+        assert undecided_row.unknown and all(gate.status == "unknown" for gate in undecided_row.unknown)
         assert all({figure.key.rsplit(".", 1)[1] for figure in gate.figures} == {"threshold"} for gate in row.unknown)
     assert any("undecided" in note for note in result.notes) == bool(undecided)
 
@@ -232,4 +232,5 @@ def test_a_floor_read_stating_no_margin_for_one_arm_is_refused_as_a_key_never_an
     with pytest.raises(UnresolvableReference):
         resolve(f"settle.floor.{first.aspect}.{first.floor}.{first.arm}.line", mixed)
     other = others[0]
+    assert other.margin is not None
     assert resolve(f"settle.floor.{other.aspect}.{other.floor}.{other.arm}.line", mixed).value == -float(other.margin)

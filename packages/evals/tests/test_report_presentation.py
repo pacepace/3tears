@@ -467,7 +467,7 @@ async def test_a_case_its_author_named_is_named_so_everywhere_and_numbered_other
     said = r"production passed \d+ of 12 trials on 4 cases\. Cases that failed a trial: queue-\d(, queue-\d)*\."
     assert re.fullmatch(said, verdict.text), verdict.text
     (cases,) = [b for b in report.blocks if isinstance(b, TableBlock) and b.name == "cases"]
-    assert sorted(row["case"] for row in cases.values()) == [f"queue-{index}" for index in range(4)]
+    assert sorted(str(row["case"]) for row in cases.values()) == [f"queue-{index}" for index in range(4)]
     # Only a failed or lost trial has a record, so its summary is read off the first record the page lays out; a
     # passed trial names its case in the closed table instead.
     trials = [block for block in report.blocks if isinstance(block, TrialBlock)]
@@ -682,10 +682,11 @@ async def test_a_transcript_is_quoted_whole_and_none_of_it_is_the_report_s_struc
 
 def test_an_author_s_words_open_no_block_of_their_own_in_markdown() -> None:
     """An author's words, as a report document's lede and captions lay them out (``md_parts.paragraphs``): paragraphs
-    and bullet lists, every other block a line would open escaped, so they add no heading to the page's outline."""
+    and bullet lists, every other block a line would open escaped (a tag as an entity, as everywhere in a line), so they
+    add no heading to the page's outline."""
     body = "## music\n\n- # Persona\n- plain\n\n```\n\n> quoted\n\n1. first\n\n<details>"
     markdown = "\n".join(paragraphs(body))
-    assert markdown == "\\## music\n\n- \\# Persona\n- plain\n\n\\```\n\n\\> quoted\n\n1\\. first\n\n\\<details>"
+    assert markdown == "\\## music\n\n- \\# Persona\n- plain\n\n\\```\n\n\\> quoted\n\n1\\. first\n\n&lt;details>"
     assert _outline(markdown) == []
 
 
@@ -729,7 +730,7 @@ async def test_a_failed_check_reads_as_its_name_in_the_trials_table_its_expressi
     assert name == "Queue track calls check"
     # A name that says it is a check is never told so twice (``check: Queue track calls check``).
     assert name in whys and f"check: {name}" not in whys
-    assert not [why for why in whys if why and expression in why]
+    assert not [why for why in whys if why and expression in str(why)]
     markdown = report_markdown(report)
     assert "Pass rate of" not in markdown and "call count(" not in markdown
     assert f"- `{name}`: `{expression}`" in markdown

@@ -46,6 +46,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from threetears.evals.analysis.report.blocks import TrialDetail
+from threetears.evals.analysis.report.serialize import ReportFormat
+
 import pytest
 
 from threetears.evals.analysis import comparison_sets, orphaned_runs, program_budget
@@ -57,6 +60,7 @@ from threetears.evals.ops import report_read
 from threetears.evals.ops.lenses import detectable_effects, scope_frontier, scope_history, scope_pivot
 from threetears.evals.ops.regressions import RegressionAlert, RegressionWatch
 from threetears.evals.run.reads import list_runs
+from threetears.evals.schema.world_events import WorldEvent
 from threetears.evals.schema.models import (
     TRANSCRIPT_DIM_ID,
     AsyncDelivery,
@@ -72,7 +76,6 @@ from threetears.evals.schema.models import (
     SecondJudge,
     SecondJudgeScore,
     SecondJudging,
-    WorldEvent,
 )
 from packages.evals.tests.factories import make_eval_result, memory_storage
 from packages.evals.tests.fixtures.courierhost import COURIER_SCOPE, COURIER_TEMPLATE_ID, courier_cases
@@ -98,7 +101,7 @@ COURIER_CAPTURE = Path(__file__).parent / "fixtures" / "hot_path_oracle" / "inpu
 #: The pages a report is read as, ``(format, trials)``. A page reads nothing of a result that its bundle's assembly
 #: did not (every form and both trial details were measured to read the same set over the scaled campaign), so two
 #: pages cover ``report_read``'s own path at a fraction of the cost.
-PAGES = (("markdown", "all"), ("json", "table"))
+PAGES: tuple[tuple[ReportFormat, TrialDetail], ...] = (("markdown", "all"), ("json", "table"))
 
 #: The scope of the campaign built for the regression watch: the scaled corpus with one regressed step added.
 REGRESSED_SCOPE = "hot-path-regressed"
@@ -276,6 +279,11 @@ def _enriched(result: EvalResult, index: int) -> dict[str, Any]:
             cost_usd=0.004,
         )
     ]
+    outcome: dict[str, Any] = (
+        {"cannot_tell": "the transcript ends before the refund is decided"}
+        if index % 2
+        else {"error": "the judge's repeat timed out"}
+    )
     unanswered = RepeatedScore(
         dim=first.dim,
         scale=first.scale,
@@ -284,11 +292,7 @@ def _enriched(result: EvalResult, index: int) -> dict[str, Any]:
         first_judge_config_id=result.judge_config_ids.get(first.dim),
         first_judge_temperature=first.judge_temperature,
         first_judge_sent_settings=first.judge_sent_settings,
-        **(
-            {"cannot_tell": "the transcript ends before the refund is decided"}
-            if index % 2
-            else {"error": "the judge's repeat timed out"}
-        ),
+        **outcome,
     )
     fields["judge_repeats"] = [
         JudgeRepeat(
@@ -574,6 +578,7 @@ PINNED: dict[str, frozenset[str]] = {
             "async_deliveries[].reasoning_tokens",
             "async_deliveries[].requested_by",
             "async_deliveries[].served_model",
+            "async_deliveries[].served_provider",
             "async_deliveries[].status",
             "async_deliveries[].substituted",
             "async_deliveries[].summary",
@@ -655,6 +660,8 @@ PINNED: dict[str, frozenset[str]] = {
             "metered_calls_refused",
             "model",
             "model_copy()",
+            "model_unserved",
+            "judging_set_aside",
             "outcome_score",
             "outcome_score.axis",
             "outcome_score.criterion_fingerprint",
@@ -742,7 +749,9 @@ PINNED: dict[str, frozenset[str]] = {
             "usage[].sent_settings[].reasoning_max_tokens",
             "usage[].sent_settings[].strict_output",
             "usage[].served_model",
+            "usage[].served_provider",
             "usage[].unanswered_lost",
+            "usage[].maybe_billed_sends",
             "usage[].unanswered_retried",
             "variant_key",
         }
@@ -800,6 +809,8 @@ PINNED: dict[str, frozenset[str]] = {
             "latency.total_ms",
             "model",
             "model_copy()",
+            "model_unserved",
+            "judging_set_aside",
             "outcome_score",
             "outcome_score.criterion_fingerprint",
             "outcome_score.dim",
@@ -869,6 +880,7 @@ PINNED: dict[str, frozenset[str]] = {
             "async_deliveries[].reasoning_tokens",
             "async_deliveries[].requested_by",
             "async_deliveries[].served_model",
+            "async_deliveries[].served_provider",
             "async_deliveries[].status",
             "async_deliveries[].substituted",
             "async_deliveries[].summary",
@@ -907,6 +919,8 @@ PINNED: dict[str, frozenset[str]] = {
             "metered_calls_refused",
             "model",
             "model_copy()",
+            "model_unserved",
+            "judging_set_aside",
             "outcome_score",
             "outcome_score.axis",
             "outcome_score.criterion_fingerprint",
@@ -974,7 +988,9 @@ PINNED: dict[str, frozenset[str]] = {
             "usage[].sent_settings",
             "usage[].sent_settings[].model_dump()",
             "usage[].served_model",
+            "usage[].served_provider",
             "usage[].unanswered_lost",
+            "usage[].maybe_billed_sends",
             "usage[].unanswered_retried",
             "variant_key",
         }
@@ -1003,6 +1019,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1077,6 +1094,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1151,6 +1169,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1194,6 +1213,8 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_seconds[].scores[].second.score",
                 "judge_seconds[].scores[].second.served_model",
                 "model_copy()",
+                "model_unserved",
+                "judging_set_aside",
                 "outcome_score.axis",
                 "outcome_score.criterion_fingerprint",
                 "outcome_score.dim",
@@ -1256,6 +1277,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1309,6 +1331,8 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "latency.tool_ms",
                 "latency.total_ms",
                 "model_copy()",
+                "model_unserved",
+                "judging_set_aside",
                 "outcome_score.axis",
                 "outcome_score.criterion_fingerprint",
                 "outcome_score.dim",
@@ -1468,6 +1492,8 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "latency.llm_ms",
                 "latency.tool_ms",
                 "model_copy()",
+                "model_unserved",
+                "judging_set_aside",
                 "outcome_score.criterion_fingerprint",
                 "outcome_score.dim",
                 "outcome_score.judge_sent_settings",
@@ -1527,6 +1553,8 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "latency.tool_ms",
                 "latency.total_ms",
                 "model_copy()",
+                "model_unserved",
+                "judging_set_aside",
                 "outcome_score.criterion_fingerprint",
                 "outcome_score.dim",
                 "outcome_score.judge_sent_settings",
@@ -1611,6 +1639,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "latency.tool_ms",
                 "latency.total_ms",
                 "model_copy()",
+                "model_unserved",
                 "rubric_scores[].clears()",
                 "scope_id",
                 "scored_at",
@@ -1640,6 +1669,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1674,6 +1704,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1712,6 +1743,8 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "metered_calls_refused",
                 "model",
                 "model_copy()",
+                "model_unserved",
+                "judging_set_aside",
                 "outcome_score",
                 "outcome_score.axis",
                 "outcome_score.criterion_fingerprint",
@@ -1779,7 +1812,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "usage[].sent_settings",
                 "usage[].sent_settings[].model_dump()",
                 "usage[].served_model",
+                "usage[].served_provider",
                 "usage[].unanswered_lost",
+                "usage[].maybe_billed_sends",
                 "usage[].unanswered_retried",
                 "variant_key",
             }
@@ -1801,6 +1836,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "async_deliveries[].reasoning_tokens",
                 "async_deliveries[].requested_by",
                 "async_deliveries[].served_model",
+                "async_deliveries[].served_provider",
                 "async_deliveries[].status",
                 "async_deliveries[].substituted",
                 "async_deliveries[].summary",
@@ -1815,6 +1851,8 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "latency.tool_ms",
                 "latency.total_ms",
                 "model_copy()",
+                "model_unserved",
+                "judging_set_aside",
                 "outcome_score.axis",
                 "outcome_score.criterion_fingerprint",
                 "outcome_score.dim",

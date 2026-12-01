@@ -10,6 +10,7 @@ PostgreSQL session holding the lock alone would.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -143,6 +144,10 @@ class FakeDataStore:
         if "TO_REGCLASS(" in normalized:
             result = [{"present": self.migrations_table_created}]
             return result
+        if "CLOCK_TIMESTAMP()" in normalized:
+            # the run's window, on the database's clock (a run announces its writes from it)
+            result = [{"now": datetime.now(UTC), "schema_name": self._schema}]
+            return result
         if "CURRENT_SCHEMA()" in normalized:
             result = [{"schema_name": self._schema}]
             return result
@@ -267,6 +272,20 @@ class FakeLockingPool:
         self.direct.append(sql)
         return []
 
+    async def fetchrow(self, sql: str, *params: Any) -> dict[str, Any] | None:
+        """
+        record a single-row query sent to the pool itself.
+
+        :param sql: SQL text
+        :ptype sql: str
+        :param params: positional parameters
+        :ptype params: Any
+        :return: no row
+        :rtype: dict[str, Any] | None
+        """
+        self.direct.append(sql)
+        return None
+
     def next_applied(self) -> int:
         """
         return the next ``date_applied`` stamp.
@@ -382,6 +401,9 @@ class FakeLockingConnection:
         result: list[dict[str, Any]] = []
         if "CURRENT_DATABASE()" in normalized:
             result = [{"database_name": "appdb"}]
+        elif "CLOCK_TIMESTAMP()" in normalized:
+            # the run's window, on the database's clock (a run announces its writes from it)
+            result = [{"now": datetime.now(UTC), "schema_name": "public"}]
         elif "PG_TRY_ADVISORY_LOCK" in normalized:
             granted = pool.lock_holder in (None, self)
             if granted:

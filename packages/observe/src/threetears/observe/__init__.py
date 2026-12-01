@@ -20,9 +20,10 @@ except _PackageNotFoundError:  # pragma: no cover - dev fallback
     __version__ = "unknown"
 
 from threetears.observe.background import cancel_and_wait, spawn_background
-from threetears.observe.build_once import BuildOnce
-from threetears.observe.containment import ContainedLevel, contain, contained, remove_tree
+from threetears.observe.build_once import BuildOnce, WeakBuildOnce
+from threetears.observe.containment import ContainedLevel, contain, contained, frames_released, remove_tree
 from threetears.observe.erasure import ANONYMIZED_MARKER
+from threetears.observe.frozen_weak import FrozenWeakKeys, FrozenWeakSet, FrozenWeakValues
 from threetears.observe.periodic import NextDelay, PeriodicTask, TickResult
 from threetears.observe.health import HealthCheck, HealthServer, HealthTier
 from threetears.observe.call_metrics import CallMetrics
@@ -41,6 +42,7 @@ from threetears.observe.logging import (
 )
 from threetears.observe.metrics import counter, gauge, histogram, metered
 from threetears.observe.resilience import retry_bounded, retry_until_done, retry_with_backoff
+from threetears.observe.slow_path import slow_path
 from threetears.observe.tracing import set_span_attribute, traced
 
 __all__ = [
@@ -49,6 +51,9 @@ __all__ = [
     "CallMetrics",
     "ContainedLevel",
     "ContextFormatter",
+    "FrozenWeakKeys",
+    "FrozenWeakSet",
+    "FrozenWeakValues",
     "HealthCheck",
     "HealthServer",
     "HealthTier",
@@ -57,6 +62,7 @@ __all__ = [
     "PeriodicTask",
     "ThreeTearsLogger",
     "TickResult",
+    "WeakBuildOnce",
     "clear_context",
     "NOISY_LIBRARY_LOGGERS",
     "configure_logging",
@@ -64,6 +70,7 @@ __all__ = [
     "cancel_and_wait",
     "contain",
     "contained",
+    "frames_released",
     "remove_tree",
     "counter",
     "gauge",
@@ -74,6 +81,7 @@ __all__ = [
     "representative_exception",
     "set_context",
     "set_span_attribute",
+    "slow_path",
     "retry_bounded",
     "retry_until_done",
     "retry_with_backoff",

@@ -126,7 +126,8 @@ def _is_always_allowed(rel_posix: str) -> bool:
 
 
 def _collect_files() -> list[Path]:
-    """collect every ``.py`` under each ``packages/*/{src,tests}`` tree.
+    """collect every ``.py`` under each package's ``src`` and ``tests`` trees: a package is a directory under
+    ``packages/`` holding a ``pyproject.toml``, so the agent family's (``packages/agent/<name>``) are walked too.
 
     :return: sorted list of python source paths to walk
     :rtype: list[Path]
@@ -134,14 +135,13 @@ def _collect_files() -> list[Path]:
     files: list[Path] = []
     packages_root = _PROJECT_ROOT / "packages"
     if packages_root.exists():
-        for package_dir in sorted(packages_root.iterdir()):
-            if not package_dir.is_dir():
-                continue
+        for manifest in sorted(packages_root.rglob("pyproject.toml")):
+            package_dir = manifest.parent
             for subdir in _PACKAGE_SUBDIRS:
                 tree_root = package_dir / subdir
                 if tree_root.exists():
                     files.extend(p for p in tree_root.rglob("*.py") if "__pycache__" not in str(p))
-    return sorted(files)
+    return sorted(set(files))
 
 
 def _violations_in_file(src_file: Path, tree: ast.Module) -> tuple[str, ...]:

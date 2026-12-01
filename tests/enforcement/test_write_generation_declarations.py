@@ -30,6 +30,9 @@ while three things stay true across the family, and each is a rule here:
    in :data:`_TABLES_NAMED_PER_INSTANCE` with why; the registry's own refusal
    (``CollectionRegistry.register``) covers those at run time.
 
+(Rule 5, every switched-on table noted by a change-note trigger, retired with the ring in 0.95: a switched-on table
+is judged by the epoch it carries, at its migration run, ``epoch_catalog.refuse_tables_without_epoch``.)
+
 **What rule 4 cannot reach from here, stated rather than implied.** Classes in other repositories.
 No check in this repository sees them. The census ships in ``threetears.enforcement`` so each
 product repository runs it over its own trees with the framework's classes joined
@@ -60,7 +63,9 @@ _DECLARATION = "write_generation"
 _SWITCHED_ON = "WRITE_GENERATION"
 _NAMED_DECLARATIONS = frozenset({_SWITCHED_ON, "L2_WRITE_GENERATION", "WRITE_GENERATION_UNDECLARED"})
 _OPT_OUT = "NoWriteGeneration"
-_PASSES = frozenset({"generation_catchup_tick", "follow_generation_key"})
+#: what judges a followed table's generation: the timed pass, the key watch, or the supervised watches that
+#: run the key watch (``follow_tables`` starts a ``TableFollower``, one ``follow_generation_key`` per table)
+_PASSES = frozenset({"generation_catchup_tick", "follow_generation_key", "follow_tables"})
 
 #: the module that defines ``follow_generation``, and the one whose watcher calls it and IS a pass.
 _FOLLOW_DEFINERS = frozenset(
@@ -489,6 +494,22 @@ class TestTheWalkersBite:
             ]
         )
 
+    def test_a_concrete_class_with_no_tenancy_is_flagged(self, tmp_path: Path) -> None:
+        source = _PLANTED_HEAD + _planted("Loose", "loose_rows", tenancy=None) + _planted("Kept", "kept_rows")
+        problems = find_census_problems(run_census(_source_roots(_plant(tmp_path, "loose.py", source))), {})
+        assert [p.split(":")[0] for p in problems] == ["threetears.planted.loose.Loose"]
+        assert "declares no tenancy" in problems[0]
+
+    def test_every_tenancy_declaration_passes(self, tmp_path: Path) -> None:
+        source = (
+            _PLANTED_HEAD
+            + "from threetears.core.tenancy import TENANT_BY_SCHEMA, tenant_column\n"
+            + _planted("BySchema", "schema_rows", tenancy="TENANT_BY_SCHEMA")
+            + _planted("ByColumn", "column_rows", tenancy='tenant_column("customer_id")')
+            + _planted("Shared", "shared_rows", tenancy='no_tenant("platform-wide")')
+        )
+        assert find_census_problems(run_census(_source_roots(_plant(tmp_path, "tenants.py", source))), {}) == []
+
     def test_a_module_that_does_not_import_is_flagged(self, tmp_path: Path) -> None:
         root = _plant(tmp_path, "broken.py", "import threetears.planted.nowhere\n")
         problems = find_census_problems(run_census(_source_roots(root)), {})
@@ -499,22 +520,27 @@ class TestTheWalkersBite:
 _PLANTED_HEAD = """from typing import Any
 
 from threetears.core.collections import WRITE_GENERATION, BaseCollection
+from threetears.core.tenancy import no_tenant
 """
 
 
-def _planted(name: str, table: str | None) -> str:
+def _planted(name: str, table: str | None, tenancy: str | None = 'no_tenant("planted")') -> str:
     """a concrete planted collection class naming ``table`` (or a table named per instance).
 
     :param name: the class name
     :ptype name: str
     :param table: the literal table name, or ``None`` for one read off the instance
     :ptype table: str | None
+    :param tenancy: the class's tenancy declaration as source, or ``None`` for none
+    :ptype tenancy: str | None
     :return: the class source
     :rtype: str
     """
     answer = repr(table) if table is not None else "self.scoped_table"
+    declared = f"    tenancy = {tenancy}\n\n" if tenancy is not None else ""
     return (
         f"\n\nclass {name}(BaseCollection[Any]):\n"
+        f"{declared}"
         f"    @property\n    def table_name(self) -> str:\n        return {answer}\n\n"
         f"    @property\n    def entity_class(self) -> Any:\n        return dict\n\n"
         f"    async def fetch_from_store(self, entity_id: Any) -> Any:\n        return None\n\n"

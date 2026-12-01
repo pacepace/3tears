@@ -3,7 +3,7 @@
 constructs a minimal `McpServer` against an in-memory `ToolRegistry`,
 then calls tools the way a client does: a real MCP ``ClientSession``
 over the server's own Streamable-HTTP app (``build_http_app``, served
-in-process through ``httpx.ASGITransport``). Every assertion is on the
+in-process through ``httpx2.ASGITransport``). Every assertion is on the
 ``CallToolResult`` the client receives, so the tests cover what reaches
 the wire -- including the SDK's wrapping of a content list into
 ``isError=False`` -- rather than an intermediate return value.
@@ -14,20 +14,35 @@ authorizer raise, denied), handler failure, and the happy path.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from collections.abc import AsyncGenerator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-import httpx
+import httpx2
 import mcp.types as mcp_types
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+from threetears.core.collections.registry import CollectionRegistry
 from threetears.mcp.auth import BearerTokenIdentityProvider, Identity, LocalGrantAuthorizer
 from threetears.mcp.server import McpServer
 from threetears.mcp.tool import McpTool, ToolRegistry
+
+
+class _NoGeneration:
+    """a generation reader over a table with no change log yet: it reads ``None`` and is pushed ``None``."""
+
+    async def read(self, table_name: str) -> str | None:
+        return None
+
+    async def watch(self, table_name: str) -> AsyncGenerator[str | None]:
+        yield None
+        await asyncio.Event().wait()
 
 
 # ---------------------------------------------------------------------
@@ -98,11 +113,10 @@ async def _call_tool(server: McpServer, tool_name: str, arguments: dict[str, Any
     """
     await server.start()
     app = server.build_http_app()
-    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://mcp.test")
+    client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://mcp.test")
     try:
         async with app.router.lifespan_context(app), client:
-            async with streamable_http_client("http://mcp.test/mcp", http_client=client) as streams:
-                read, write = streams[0], streams[1]  # 1.x yields a third value (the session id), 2.x two
+            async with streamable_http_client("http://mcp.test/mcp", http_client=client) as (read, write):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     result = await session.call_tool(tool_name, arguments)
@@ -122,7 +136,8 @@ def _payload_from_result(result: mcp_types.CallToolResult) -> dict[str, Any]:
     """parse the JSON envelope inside a CallToolResult error content."""
     text_block = result.content[0]
     assert isinstance(text_block, mcp_types.TextContent)
-    return json.loads(text_block.text)
+    payload: dict[str, Any] = json.loads(text_block.text)
+    return payload
 
 
 def _content_text(result: mcp_types.CallToolResult) -> str:
@@ -255,9 +270,13 @@ class TestDispatchHappyPath:
     @pytest.mark.asyncio
     async def test_handler_returning_call_tool_result_passes_through(self) -> None:
         """handler that returns a full CallToolResult (isError=True downstream envelope) is forwarded verbatim."""
-        error_result = mcp_types.CallToolResult(
-            content=[mcp_types.TextContent(type="text", text='{"error": {"code": "INSUFFICIENT_CREDITS"}}')],
-            isError=True,
+        # From the wire names, as McpServer builds one: 1.x's field is ``isError`` and 2.x's
+        # ``is_error``, so a constructor keyword is wrong on one major while a validated dict is right on both.
+        error_result = mcp_types.CallToolResult.model_validate(
+            {
+                "content": [mcp_types.TextContent(type="text", text='{"error": {"code": "INSUFFICIENT_CREDITS"}}')],
+                "isError": True,
+            }
         )
 
         async def handler(**_kwargs: Any) -> mcp_types.CallToolResult:
@@ -351,7 +370,7 @@ class TestDispatchErrorPaths:
         """only the Protocol's RuntimeError means "no identity"; any other raise is a bug and propagates.
 
         the dispatch does not answer it, so it reaches the MCP SDK's own catch-all, which answers the
-        request with a JSON-RPC error the client raises, on either SDK major, rather than this server's
+        request with a JSON-RPC error the client raises, rather than this server's
         ``IDENTITY_UNAVAILABLE`` result.
         """
         provider = MagicMock()
@@ -366,7 +385,7 @@ class TestDispatchErrorPaths:
         try:
             result = await _call_tool(server, "probe", {})
         except BaseException as raised:  # noqa: BLE001 -- the client raises the server's JSON-RPC error
-            reported = [str(leaf) for leaf in _leaves(raised) if type(leaf).__name__ in {"MCPError", "McpError"}]
+            reported = [str(leaf) for leaf in _leaves(raised) if isinstance(leaf, MCPError)]
         else:
             pytest.fail(f"a bug escaping the dispatch answered a result, not a JSON-RPC error: {result!r}")
         assert reported == ["a bug in the provider"]
@@ -393,16 +412,12 @@ class TestDispatchErrorPaths:
     @pytest.mark.asyncio
     async def test_a_grant_cache_that_never_loaded_is_an_authz_error_not_a_denial(self) -> None:
         """a failed first load used to start empty, so every caller read as lacking the permission."""
-        listener = MagicMock()
-        listener.subscribe = AsyncMock()
-        listener.catch_up = AsyncMock(return_value=0)
-        epoch_client = MagicMock()
-        epoch_client.current = AsyncMock(return_value=0)
         authz = LocalGrantAuthorizer(
             grant_loader=AsyncMock(side_effect=RuntimeError("L3 down")),
-            epoch_client=epoch_client,
-            epoch_listener=listener,
-            catchup_interval_seconds=3600.0,
+            grant_reader=AsyncMock(return_value=None),
+            registry=CollectionRegistry(),
+            generation_reader=_NoGeneration(),
+            retry_interval_seconds=3600.0,
         )
         identity = Identity(principal_type="user", principal_id=uuid4())
         server = McpServer(
@@ -420,16 +435,12 @@ class TestDispatchErrorPaths:
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         """the authorizer logged the failed reload with its traceback; each refusal adds nothing new."""
-        listener = MagicMock()
-        listener.subscribe = AsyncMock()
-        listener.catch_up = AsyncMock(return_value=0)
-        epoch_client = MagicMock()
-        epoch_client.current = AsyncMock(return_value=0)
         authz = LocalGrantAuthorizer(
             grant_loader=AsyncMock(side_effect=RuntimeError("L3 down")),
-            epoch_client=epoch_client,
-            epoch_listener=listener,
-            catchup_interval_seconds=3600.0,
+            grant_reader=AsyncMock(return_value=None),
+            registry=CollectionRegistry(),
+            generation_reader=_NoGeneration(),
+            retry_interval_seconds=3600.0,
         )
         server = McpServer(
             name="test",
@@ -490,12 +501,9 @@ class TestDispatchErrorPaths:
 # ---------------------------------------------------------------------
 
 
-class TestTheSdkDecoratorsDutiesHoldOnEitherSdk:
-    """what mcp 1.x's ``call_tool`` decorator did for the server, McpServer now does on 2.x too.
-
-    2.x's low-level server dropped the decorator: it neither checks arguments against the tool's
-    ``inputSchema`` nor fills in a missing ``arguments``. 3tears supports both majors until the owner drops 1.x,
-    and each of these holds on both (``scripts/test-mcp-v1.sh`` runs this file on 1.x).
+class TestMcpServerDoesWhatTheLowLevelSdkDoesNot:
+    """the SDK's low-level server neither checks arguments against the tool's ``inputSchema`` nor
+    fills in a missing ``arguments``, so McpServer does both.
     """
 
     @pytest.mark.asyncio
