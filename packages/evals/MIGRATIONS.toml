@@ -58,9 +58,9 @@
 
 [[release]]
 version = "unreleased"
-since = "v0.95.0"
+since = "v0.96.0"
 summary = """
-What v0.95.0 shipped is in its own section. Since it: a large stored analysis or report snapshot is kept in parts, runs
+What v0.95.0 and v0.96.0 shipped is in their own sections. Since them: a large stored analysis or report snapshot is kept in parts, runs
 may be scheduled and their watched measures checked at figures of their own, a host is asked to vouch for a person per
 operation, and names no host, example or page uses leave the public roots. The durable versions are in `notes`.
 """
@@ -562,6 +562,15 @@ production code imports and no shipped example or page uses: they leave the publ
 use each from the module defining it, where it stays. Port: nothing; a host that used one reads the value or behaviour
 through the declared name that carries it.
 """
+
+[[release]]
+version = "0.96.0"
+since = "v0.95.0"
+summary = """
+Agent-acl fixes and a per-group grants cache only. No public name of 3tears-evals moved or was removed, and no judge
+wording changed.
+"""
+notes = []
 
 [[release]]
 version = "0.95.0"

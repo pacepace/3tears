@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # CI's unit + enforcement suite on the testament pool: ci.yml's `route` and `unit (testament pool)` jobs.
 #
-#   ./scripts/ci-unit-pool.sh route   choose the route: the pool if it answers a probe, else the GitHub shards
-#   ./scripts/ci-unit-pool.sh run     run the suite on the pool; say whether it passed, failed, or was lost
+#   ./scripts/ci-unit-pool.sh route              choose the route: the pool if it answers a probe, else the GitHub shards
+#   ./scripts/ci-unit-pool.sh run                run the unit suite (`default`) on the pool; say whether it passed,
+#                                                failed, or was lost
+#   ./scripts/ci-unit-pool.sh run loop_timing    the same for the loop_timing suite, each batch alone on a quiet runner
 #
 # The same tests `./scripts/ci-unit-tests.sh` runs on GitHub's runners: .testament.toml's unit suite
 # (`default`) selects packages/ and tests/ with -m "not integration and not loop_timing and not docker
-# and not secrets and not long_simulation", and the pool spreads them
-# over its runners, so GitHub's job only waits; the loop_timing tests run apart (`-m`, below). docs/testing.md, "CI on the
-# testament pool", lists every difference.
+# and not secrets and not long_simulation", and the pool spreads them over its runners, so GitHub's job only waits. The
+# loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN, below).
+# docs/testing.md, "CI on the testament pool", lists every difference.
 #
 # THE ROUTE (`route`, writes pool=true|false and why=<text> to $GITHUB_OUTPUT). The shards run,
 # and the pool does not, when any of these holds, checked in this order:
@@ -44,8 +46,8 @@
 #   narrows, never replaces (the client sends -m "(<the suite's expression>) and (not
 #   loop_timing)"). On a shared runner they run beside other batches,
 #   and a bound on the code becomes a bound on the machine (#1140; run 43087460269: two of them
-#   22 ms late). ci.yml's `unit (testament pool)` job runs them after this, serially on its own
-#   runner (`ci-unit-tests.sh --loop-timing`), unless the pool was lost and the shards run them.
+#   22 ms late). ci.yml's `unit (testament pool)` job runs them after this, in their own suite
+#   (`run loop_timing`, below), unless the pool was lost and the shards run them.
 # The outcome, from testament's exit code and its envelope (classify, below):
 #   passed       exit 0
 #   failed       exit 1 (a test failed), any failed or errored test in the report whatever the
@@ -59,6 +61,20 @@
 # once more before it counts. `run` exits 0 for passed and unreachable (the shards decide then; an
 # annotation says so) and 1 for failed.
 #
+# THE LOOP_TIMING RUN (`run loop_timing`, the same outputs, exit codes and classification):
+#   testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary
+# The manifest's `loop_timing` suite: packages/ and tests/ with -m "loop_timing and not integration
+# and not docker and not secrets", the tests `ci-unit-tests.sh --loop-timing` runs serially on a
+# GitHub runner, less `docker` and `secrets` (the default suite leaves those out too). The suite is
+# `exclusive`: each batch alone on a quiet runner that offers it, so a wall-clock bound measures the
+# code, and the loop-stall guard holds it to exactly 0.25 s (no host factor). No quiet runner within
+# the coordinator's wait ends it `runners_loaded` (exit 75, verdict unavailable, retryable): no
+# verdict, which classifies as `unreachable` like any other. ci.yml then runs the tests serially on
+# its own shared runner (`ci-unit-tests.sh --loop-timing`) as the fallback, and that run's result is
+# the job's. Why not that runner every time: on GitHub's shared 2-4 core runner one absolute bound
+# cannot be met (2026-11-30: test_copy_follower_stage_speed.py's wire-speed test took 12.95 s there
+# against its 12.23 s bound, 8.0 s on the pool's runner).
+#
 # Environment:
 #   TESTAMENT_KEY          a client key: the owner mints it in the testament console (People, your
 #                          own page, "+ New client key", named ci-3tears) and stores it as the
@@ -69,7 +85,9 @@
 #   TESTAMENT_CI           `route`: "off" sends CI to the shards
 #   TESTAMENT_PROBE_TIMEOUT  `route`: seconds the probe may take before it counts as no answer (default 60)
 #   EVENT_NAME HEAD_REPO REPO   `route`: the event, the pull request's head repo, and this repo
-#   OUT                    `run`: where the envelope and JUnit report go (default: a new temporary directory)
+#   OUT                    `run`: where the envelope and JUnit report go (default: a new temporary directory);
+#                          the default suite's are envelope.json and unit.xml, loop_timing's
+#                          loop_timing-envelope.json and loop_timing.xml
 #
 # THE CLIENT. testament is private and not on PyPI. The console serves its current release's wheel
 # at /api/v1/cli/wheel to any client key, the same build its runners run, and names its sha256 in
@@ -80,10 +98,11 @@
 set -uo pipefail
 
 mode="${1:-}"
-case "$mode" in
-    route | run) ;;
+suite="${2:-default}"
+case "$mode:$#:$suite" in
+    route:1:default | run:1:default | run:2:default | run:2:loop_timing) ;;
     *)
-        echo "usage: $0 route|run" >&2
+        echo "usage: $0 route | run [default|loop_timing]" >&2
         exit 2
         ;;
 esac
@@ -96,12 +115,14 @@ oneline() { printf '%s' "$*" | tr '\r\n' '  '; }
 
 output() { printf '%s=%s\n' "$1" "$(oneline "$2")" >>"${GITHUB_OUTPUT:-/dev/null}"; }
 
-# an annotation on the run's page: level (notice|warning|error) and message
+# an annotation on the run's page: level (notice|warning|error) and message, titled for the suite
+annotate_title="unit route"
+[ "$suite" = loop_timing ] && annotate_title="loop_timing route"
 annotate() {
     local message
     message="$(oneline "${*:2}")"
     message="${message//%/%25}"
-    echo "::$1 title=unit route::${message}"
+    echo "::$1 title=${annotate_title}::${message}"
 }
 
 summary() {
@@ -140,7 +161,12 @@ install_client() {
     headers="$(tr -d '\r' <"$wheels/headers")"
     wheel="$(printf '%s\n' "$headers" | sed -En 's/^[Cc]ontent-[Dd]isposition:.*filename="?([^";/]+)"?.*/\1/p' | tail -n 1)"
     want="$(printf '%s\n' "$headers" | sed -En 's/^[Xx]-[Tt]estament-[Ww]heel-[Ss][Hh][Aa]256: *([0-9a-f]+).*/\1/p' | tail -n 1)"
-    got="$(sha256sum "$wheels/wheel.bin" | cut -d' ' -f1)"
+    # sha256sum on Linux (the runners); macOS keeps it in /sbin, off a plain PATH, and has shasum in /usr/bin
+    if command -v sha256sum >/dev/null 2>&1; then
+        got="$(sha256sum "$wheels/wheel.bin" | cut -d' ' -f1)"
+    else
+        got="$(shasum -a 256 "$wheels/wheel.bin" | cut -d' ' -f1)"
+    fi
     case "$wheel" in
         testament-*.whl) ;;
         *)
@@ -278,16 +304,31 @@ run() {
     OUT="${OUT:-$(mktemp -d)}"
     mkdir -p "$OUT"
 
-    local outcome retry verdict code attempt
+    local outcome retry verdict code attempt envelope title heading
+    if [ "$suite" = loop_timing ]; then
+        envelope="$OUT/loop_timing-envelope.json"
+        title="loop_timing (testament pool)"
+        heading="### loop_timing (testament pool, each batch alone on a quiet runner)"
+    else
+        envelope="$OUT/envelope.json"
+        title="unit (testament pool)"
+        heading="### unit + enforcement (testament pool)"
+    fi
     if ! install_client; then
         outcome=unreachable
         why="the client could not be had: ${why}"
     else
         for attempt in 1 2; do
             code=0
-            testament run --suite default --fresh --no-cache --no-fallback --json=summary \
-                --junit-xml "$OUT/unit.xml" -- -m "not loop_timing" >"$OUT/envelope.json" || code=$?
-            verdict="$(classify "$code" "$OUT/envelope.json")"
+            if [ "$suite" = loop_timing ]; then
+                # no selection: the suite's own expression and default_selection (packages/, tests/)
+                testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary \
+                    --junit-xml "$OUT/loop_timing.xml" >"$envelope" || code=$?
+            else
+                testament run --suite default --fresh --no-cache --no-fallback --json=summary \
+                    --junit-xml "$OUT/unit.xml" -- -m "not loop_timing" >"$envelope" || code=$?
+            fi
+            verdict="$(classify "$code" "$envelope")"
             outcome="${verdict%% *}"
             verdict="${verdict#* }"
             retry="${verdict%% *}"
@@ -298,22 +339,27 @@ run() {
             fi
             break
         done
-        report "$OUT/envelope.json"
+        report "$envelope" "$heading"
     fi
     output outcome "$outcome"
     output why "$why"
-    case "$outcome" in
-        passed)
+    case "$outcome:$suite" in
+        passed:*)
             summary "" "**Passed on the pool.**"
             exit 0
             ;;
-        unreachable)
+        unreachable:loop_timing)
+            annotate warning "the pool gave no verdict on the loop_timing suite (${why}): running them serially on this shared GitHub runner instead, as the fallback"
+            summary "" "**No verdict from the pool** (${why}): the loop_timing tests run serially on this shared GitHub runner instead, as the fallback, and that run's result is the job's."
+            exit 0
+            ;;
+        unreachable:*)
             annotate warning "pool unreachable during the run (${why}): running the GitHub shards"
             summary "" "**Pool unreachable during the run** (${why}): the GitHub shards run instead, and their verdict is the check's."
             exit 0
             ;;
         *)
-            echo "::error title=unit (testament pool)::$(oneline "$why")"
+            echo "::error title=${title}::$(oneline "$why")"
             summary "" "**Failed on the pool:** $(oneline "$why")"
             exit 1
             ;;
@@ -322,10 +368,10 @@ run() {
 
 # --- what happened, on the run's page: counts, error, and each failing test
 report() {
-    python3 - "$1" <<'PY'
+    python3 - "$1" "$2" <<'PY'
 import json, os, sys
 
-lines = ["### unit + enforcement (testament pool)", ""]
+lines = [sys.argv[2], ""]
 try:
     d = json.load(open(sys.argv[1]))
 except (OSError, ValueError) as e:

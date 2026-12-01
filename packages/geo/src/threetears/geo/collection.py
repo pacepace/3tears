@@ -28,17 +28,26 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from types import MappingProxyType
+from typing import Any, ClassVar, Final
+
+import pyarrow as pa
 
 from threetears.core.collections.derived import DerivedCollection
 from threetears.core.entities.base import BaseEntity
-from threetears.geo.attributes import coerce_attributes
 from threetears.geo.bands import AggregateSpec, BandResult, FeatureSpec, aggregate_band, feature_band
 from threetears.geo.features import FeatureCache
-from threetears.geo.geometry import decode_geometry, point_geometry
+from threetears.geo.geometry import (
+    RowGeometries,
+    decode_geometry,
+    point_geometries,
+    point_geometry,
+    wkb_geometries,
+)
 from threetears.geo.mvt import encode_tile
 from threetears.geo.scope import check_cache_scope
 from threetears.geo.tiles import BoundingBox, TileId, tile_bounds, tile_for_point
+from threetears.geo.workers import INLINE_ROWS, GeometryColumns, mapped_rows, ran_inline, rows_of, run_over_rows
 from threetears.interfaces.media.keys import build_object_key
 from threetears.observe import counter, get_logger, traced
 from shapely.geometry.base import BaseGeometry
@@ -161,6 +170,50 @@ class LayerDefinition:
         assert self.longitude_column is not None and self.latitude_column is not None  # noqa: S101 - __post_init__
         return point_geometry(row, self.longitude_column, self.latitude_column)
 
+    def geometries_of(self, table: pa.Table) -> RowGeometries:
+        """every row's geometry, from a whole table at once: :meth:`geometry_of` over columns.
+
+        :param table: source rows
+        :ptype table: pa.Table
+        :return: each row's geometry, and which rows have one that could not be read
+        :rtype: RowGeometries
+        """
+        if self.geometry_column is not None:
+            return wkb_geometries(table, self.geometry_column)
+        assert self.longitude_column is not None and self.latitude_column is not None  # noqa: S101 - __post_init__
+        return point_geometries(table, self.longitude_column, self.latitude_column)
+
+    @property
+    def bounds_of(self) -> GeometryColumns:
+        """this layer's :data:`~threetears.geo.features.BoundsOf`, for its
+        :class:`~threetears.geo.features.FeatureCache`: every row's bounding rectangle, from a whole table at once,
+        null where the row's geometry is absent, empty or will not decode. plain data, so the cache reads it in a
+        worker process.
+
+        :return: this layer's geometry columns
+        :rtype: GeometryColumns
+        """
+        return GeometryColumns(self.geometry_column, self.longitude_column, self.latitude_column)
+
+    def columns(self) -> tuple[str, ...]:
+        """every source column a build of this layer reads, once each, in declaration order.
+
+        :return: the column names
+        :rtype: tuple[str, ...]
+        """
+        named = (
+            self.feature_id_column,
+            self.geometry_column,
+            self.longitude_column,
+            self.latitude_column,
+            self.aggregate.rollup_column,
+            *self.aggregate.measures,
+            *self.features.attributes,
+            self.features.feature_id_column,
+            self.features.rank_column,
+        )
+        return tuple(dict.fromkeys(name for name in named if name is not None))
+
 
 class TileEntity(BaseEntity):
     """one built tile.
@@ -180,9 +233,10 @@ class TileEntity(BaseEntity):
     primary_key_field = "z"
 
 
-#: fetches source rows for a layer, generation and rectangle. the collection
-#: does not own the query because only the caller knows the datasource.
-SourceLoader = Callable[[str, int, BoundingBox], Awaitable[list[dict[str, Any]]]]
+#: fetches source rows for a layer, generation and rectangle, as one Arrow table: the same
+#: callable as :data:`~threetears.geo.features.FeatureLoader`. the collection does not own the
+#: query because only the caller knows the datasource.
+SourceLoader = Callable[[str, int, BoundingBox], Awaitable[pa.Table]]
 
 
 class TileCollection(DerivedCollection[TileEntity]):
@@ -234,8 +288,9 @@ class TileCollection(DerivedCollection[TileEntity]):
         self._datasource_name = datasource_name
         # optional per-layer feature caches. absent is a supported
         # configuration -- builds then read L3 per tile, which is correct and
-        # only slower -- so a deployment without an L1 backend still works.
-        self._feature_caches = feature_caches or {}
+        # only slower -- so a deployment without an L1 backend still works. A read-only copy: the map never changes
+        # after construction.
+        self._feature_caches = MappingProxyType(dict(feature_caches or {}))
 
     @property
     def table_name(self) -> str:
@@ -357,10 +412,16 @@ class TileCollection(DerivedCollection[TileEntity]):
 
         tile = TileId(z=z, x=x, y=y)
         rows = await self._features_for(definition, version, tile)
-        band = self._build_band(rows, tile=tile, definition=definition)
-        # both bands meet here, so this is where a tile built over unreadable rows is marked:
-        # the per-bucket property covers only buckets that kept a feature
-        payload = encode_tile({layer_name: band.features}, tile, undecodable={layer_name: band.undecodable})
+        # the build is CPU (decode, simplify, project, encode), so it runs in a worker process over a shared-memory
+        # hand-off of the rows and the loop only waits; a tile of a few rows builds here, where the round trip would
+        # cost the loop more than the build (threetears.geo.workers)
+        rows = rows.select([name for name in definition.columns() if name in rows.column_names])
+        if rows.num_rows <= INLINE_ROWS:
+            ran_inline("tile")
+            answer = _build(rows, definition, tile)
+        else:
+            answer = await run_over_rows(_build_tile, rows, _layer_plain(definition), z, x, y, work="tile")
+        payload, band = _built(answer)
 
         if band.undecodable:
             counter(
@@ -391,7 +452,7 @@ class TileCollection(DerivedCollection[TileEntity]):
             )
         return {"layer": layer_name, "version": version, "z": z, "x": x, "y": y, "mvt": payload}
 
-    async def _features_for(self, definition: LayerDefinition, version: int, tile: TileId) -> list[dict[str, Any]]:
+    async def _features_for(self, definition: LayerDefinition, version: int, tile: TileId) -> pa.Table:
         """source rows for one tile, through the per-pod feature cache.
 
         the cache loads coarse chunks and tracks which it has fully covered,
@@ -404,28 +465,6 @@ class TileCollection(DerivedCollection[TileEntity]):
         if cache is None:
             return await self._loader(definition.name, version, tile_bounds(tile))
         return await cache.features_in_bbox(definition.name, version, tile_bounds(tile))
-
-    def _build_band(self, rows: list[dict[str, Any]], *, tile: TileId, definition: LayerDefinition) -> BandResult:
-        """route a tile to the aggregate or feature band by zoom.
-
-        below the crossover a tile spans too much ground for individual
-        features to mean anything, so it carries rollups with real totals
-        instead of an arbitrary surviving sample.
-        """
-        if tile.z <= definition.crossover_zoom:
-            return aggregate_band(
-                rows,
-                tile=tile,
-                spec=definition.aggregate,
-                geometry_of=definition.geometry_of,
-            )
-        return feature_band(
-            rows,
-            tile=tile,
-            spec=definition.features,
-            geometry_of=definition.geometry_of,
-            attributes_of=coerce_attributes,
-        )
 
     # ------------------------------------------------------------------
     # serialization for L1 / L2
@@ -459,3 +498,103 @@ class TileCollection(DerivedCollection[TileEntity]):
             "y": int(parts[4]),
             "mvt": parts[5],
         }
+
+
+# ----------------------------------------------------------------------
+# the build, as a worker process runs it: plain data in and out
+# ----------------------------------------------------------------------
+
+
+def _layer_plain(definition: LayerDefinition) -> tuple[Any, ...]:
+    """a layer as plain data, for :func:`_layer_of` in a worker."""
+    aggregate, features = definition.aggregate, definition.features
+    return (
+        definition.name,
+        definition.feature_id_column,
+        definition.geometry_column,
+        definition.longitude_column,
+        definition.latitude_column,
+        (aggregate.rollup_column, tuple(aggregate.measures.items())),
+        (features.attributes, features.feature_id_column, features.max_features_per_tile, features.rank_column),
+        definition.crossover_zoom,
+        definition.minzoom,
+        definition.maxzoom,
+    )
+
+
+def _layer_of(plain: tuple[Any, ...]) -> LayerDefinition:
+    """the layer :func:`_layer_plain` made plain."""
+    name, feature_id, geometry, longitude, latitude, aggregate, features, crossover, minzoom, maxzoom = plain
+    rollup, measures = aggregate
+    attributes, features_id, cap, rank = features
+    return LayerDefinition(
+        name=name,
+        feature_id_column=feature_id,
+        geometry_column=geometry,
+        longitude_column=longitude,
+        latitude_column=latitude,
+        aggregate=AggregateSpec(rollup_column=rollup, measures=dict(measures)),
+        features=FeatureSpec(
+            attributes=tuple(attributes), feature_id_column=features_id, max_features_per_tile=cap, rank_column=rank
+        ),
+        crossover_zoom=crossover,
+        minzoom=minzoom,
+        maxzoom=maxzoom,
+    )
+
+
+#: the values that cross back from a worker as they are; any other first-undecodable id crosses as its text
+_PLAIN_IDS: Final = (str, int, float, bool, bytes, type(None))
+
+
+def _build_tile(
+    handoff: tuple[str, str, tuple[str, ...], int], layer: tuple[Any, ...], z: int, x: int, y: int
+) -> tuple[Any, ...]:
+    """build one tile in a worker process, from its rows mapped out of the shared-memory hand-off.
+
+    :param handoff: the rows' hand-off (:func:`~threetears.geo.workers.run_over_rows`)
+    :ptype handoff: tuple[str, str, tuple[str, ...], int]
+    :param layer: the layer, as :func:`_layer_plain` made it
+    :ptype layer: tuple[Any, ...]
+    :return: as :func:`_build`
+    :rtype: tuple[Any, ...]
+    """
+    with mapped_rows(handoff) as mapped:
+        return _build(rows_of(mapped), _layer_of(layer), TileId(z=z, x=x, y=y))
+
+
+def _build(table: pa.Table, definition: LayerDefinition, tile: TileId) -> tuple[Any, ...]:
+    """build one tile from its source rows: the bands over whole columns, then the encoding.
+
+    below the crossover a tile spans too much ground for individual
+    features to mean anything, so it carries rollups with real totals
+    instead of an arbitrary surviving sample.
+
+    :param table: the tile's source rows
+    :ptype table: pa.Table
+    :param definition: the layer
+    :ptype definition: LayerDefinition
+    :param tile: the tile
+    :ptype tile: TileId
+    :return: ``(mvt, truncated, dropped, undecodable, first_undecodable)``: plain data
+    :rtype: tuple[Any, ...]
+    """
+    geometries = definition.geometries_of(table)
+    if tile.z <= definition.crossover_zoom:
+        band = aggregate_band(table, geometries, tile=tile, spec=definition.aggregate)
+    else:
+        band = feature_band(table, geometries, tile=tile, spec=definition.features)
+    # both bands meet here, so this is where a tile built over unreadable rows is marked:
+    # the per-bucket property covers only buckets that kept a feature
+    payload = encode_tile({definition.name: band.features}, tile, undecodable={definition.name: band.undecodable})
+    first = band.first_undecodable if isinstance(band.first_undecodable, _PLAIN_IDS) else str(band.first_undecodable)
+    return (payload, band.truncated, band.dropped, band.undecodable, first)
+
+
+def _built(answer: tuple[Any, ...]) -> tuple[bytes, BandResult]:
+    """a :func:`_build_tile` answer: the tile's bytes, and its band's accounting (no features: they stayed in the
+    worker)."""
+    payload, truncated, dropped, undecodable, first = answer
+    return payload, BandResult(
+        features=[], truncated=truncated, dropped=dropped, undecodable=undecodable, first_undecodable=first
+    )

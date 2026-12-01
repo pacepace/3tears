@@ -21,12 +21,24 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Annotated, Any, Final, TYPE_CHECKING
 from uuid import UUID
 
+from threetears.interfaces.keyed.filters import quote_identifier
+from threetears.interfaces.keyed.keys import newest_relation, versioned_table
+from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn, KeyColumns
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, rising_epoch_assignment
+from threetears.core.ddl.tenant_moves import (
+    MoveRecord,
+    moved_assignments,
+    moved_columns,
+    moved_returning,
+    with_moves_appended,
+)
+from threetears.core.loop_turns import LoopTurns
 from threetears.core.serialization import json_datetime
 from threetears.core.sql_fragments import as_written, equality_conditions
 
@@ -46,6 +58,7 @@ __all__ = [
     "MAX_STATEMENT_PARAMS",
     "PGVECTOR_TYPES",
     "build_bulk_insert_sql",
+    "returning_rows_sql",
     "build_cas_params",
     "build_cas_update_sql",
     "build_cas_upsert_params",
@@ -57,12 +70,15 @@ __all__ = [
     "build_key_led_delete_sql",
     "build_led_by_select_sql",
     "build_ordered_upsert_sql",
+    "build_prefix_delete_sql",
     "build_select_column_list",
     "build_where_pk",
     "build_whole_key_delete_sql",
+    "build_whole_key_select_sql",
     "bulk_batches",
     "bulk_insert_batches",
     "bulk_insert_row_sql",
+    "bulk_update_columns",
     "cas_mutable_columns_for_data",
     "coerce_datetime_for_read_tz",
     "coerce_datetime_for_write_tz",
@@ -77,11 +93,16 @@ __all__ = [
     "insert_columns_for_data",
     "json_default",
     "key_array_type",
+    "moving_columns",
+    "moving_returning",
+    "with_moves_returning",
     "normalize_read_value",
     "normalize_write_value",
     "pull_value",
     "render_param",
+    "sql_cast",
     "transport_param",
+    "upsert_set_columns",
     "transport_params_bytes",
 ]
 
@@ -99,6 +120,29 @@ _BOOL_TYPE = "bool"
 _NUMERIC_TYPE = "numeric"
 _VECTOR_TYPE = "vector"
 _TSVECTOR_TYPE = "tsvector"
+
+#: the SQL type a column's value is cast to where a statement binds it in an array, or twice in one statement, by its
+#: type tag; ``text`` for every tag not here. Here, not in ``schema_backed`` (which re-exports it), so the statement
+#: builders below reach it without an import cycle
+_SQL_CASTS: Final[Mapping[str, str]] = {
+    _UUID_TYPE: "uuid",
+    _INT_TYPE: "bigint",
+    _BIGINT_TYPE: "bigint",
+    _BOOL_TYPE: "boolean",
+    _NUMERIC_TYPE: "numeric",
+    _DATETIMETZ_TYPE: "timestamptz",
+}
+
+
+def sql_cast(column_type: str) -> str:
+    """the SQL type a value of a column of ``column_type`` is cast to where a statement binds it in an array.
+
+    :param column_type: the column's type tag
+    :ptype column_type: str
+    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``; ``text`` for a string and every other tag)
+    :rtype: str
+    """
+    return _SQL_CASTS.get(column_type, "text")
 
 
 # ── codec (verbatim from schema_backed) ──────────────────────────────────────────
@@ -471,7 +515,7 @@ def pull_value(schema: TableSchema, data: dict[str, Any], column: Column) -> Any
 # ── SQL generation ───────────────────────────────────────────────────────────────
 
 
-def build_where_pk(schema: TableSchema, start: int = 1) -> tuple[str, tuple[str, ...]]:
+def build_where_pk(schema: TableSchema, start: int = 1) -> tuple[Annotated[str, DeclaredKey], tuple[str, ...]]:
     """build ``WHERE pk...`` fragment for fetch / delete / CAS.
 
     :param schema: table schema
@@ -512,6 +556,25 @@ def render_param(column: Column, idx: int) -> str:
     else:
         result = f"${idx}"
     return result
+
+
+def _typed_param(column: Column, rendered: str) -> str:
+    """``rendered`` (:func:`render_param`) with an explicit type, so every place a statement binds it deduces the same
+    one: its enum's type for an enum, :func:`sql_cast` for every other bare ``$N``; a placeholder already cast
+    (``::jsonb``, ``::vector``) as it is.
+
+    :param column: column descriptor
+    :ptype column: Column
+    :param rendered: the placeholder :func:`render_param` rendered for it
+    :ptype rendered: str
+    :return: the typed placeholder
+    :rtype: str
+    """
+    if "::" in rendered:
+        return rendered
+    if column.column_type == _ENUM_TYPE and column.enum_name is not None:
+        return f"{rendered}::{column.enum_name}"
+    return f"{rendered}::{sql_cast(column.column_type)}"
 
 
 def copy_writes(column: Column) -> bool:
@@ -609,13 +672,204 @@ def _update_set_clause(schema: TableSchema, mutable: Sequence[Column], named: Co
     :return: the comma-joined ``col = EXCLUDED.col`` list
     :rtype: str
     """
-    chosen = [c for c in mutable if named is None or c.name in named]
+    chosen = _named_set(mutable, named)
+    rising = _rises_epoch(schema)
     if chosen:
-        result = ", ".join(f"{c.name} = EXCLUDED.{c.name}" for c in chosen)
+        target = _conflict_target_ref(schema)
+        # a stamped table's epoch never goes back, whichever process's clock stamped the write (row_epoch)
+        terms = [
+            rising_epoch_assignment(target) if rising and c.name == EPOCH_COLUMN else f"{c.name} = EXCLUDED.{c.name}"
+            for c in chosen
+        ]
+        # a moveable column the row sets records the tenant the row leaves, in this same statement (tenant_moves); its
+        # move's epoch is the row's new one, as rising_epoch_assignment sets it
+        moveable = _moveable(schema)
+        new_epoch = f"GREATEST({target}.{EPOCH_COLUMN} + 1, EXCLUDED.{EPOCH_COLUMN})"
+        terms.extend(
+            moved_assignments(c.name, f"EXCLUDED.{c.name}", new_epoch, target=target)
+            for c in chosen
+            if c.name in moveable
+        )
+        result = ", ".join(terms)
     else:
         first = mutable[0].name
         result = f"{first} = {_conflict_target_ref(schema)}.{first}"
     return result
+
+
+def _moveable(schema: TableSchema) -> tuple[str, ...]:
+    """the columns a write may move ``schema``'s row between tenants by (``TableSchema.moveable``,
+    :mod:`~threetears.core.ddl.tenant_moves`), read duck-typed as this module reads a schema.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :return: them; none for most tables
+    :rtype: tuple[str, ...]
+    """
+    return tuple(getattr(schema, "moveable", ()) or ())
+
+
+def moving_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: bool = False) -> list[str]:
+    """the moveable columns (``TableSchema.moveable``) a single-row write of ``data`` sets in a row L3 holds: those whose
+    move the statement records (:func:`_update_set_clause`, :func:`build_cas_update_sql`) and returns
+    (:func:`moving_returning`). Empty for a table with none, or a write that sets none of them.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param data: the row as written
+    :ptype data: Mapping[str, Any]
+    :param fenced: the write is the fenced ``UPDATE`` (:func:`upsert_set_columns`' ``fenced``)
+    :ptype fenced: bool
+    :return: the columns, in declared order
+    :rtype: list[str]
+    """
+    moveable = _moveable(schema)
+    if not moveable:
+        return []
+    return [name for name in upsert_set_columns(schema, data, fenced=fenced) if name in moveable]
+
+
+def moving_returning(columns: Sequence[str]) -> str:
+    """the ``RETURNING`` clause a single-row write that sets the moveable ``columns`` ends with (:func:`moving_columns`):
+    the row's epoch and each column's ``moved_from`` and ``moved_epoch``, so the writer learns from the statement
+    itself whether, and from which tenant, the row moved (:func:`~threetears.core.ddl.tenant_moves.moves_returned`).
+
+    :param columns: the moveable columns the write sets
+    :ptype columns: Sequence[str]
+    :return: the clause, with its leading space
+    :rtype: str
+    """
+    return moved_returning(columns)
+
+
+def with_moves_returning(sql: str, record: MoveRecord, columns: Sequence[str]) -> str:
+    """a single-row write that sets the moveable ``columns`` (:func:`moving_columns`) as one statement that also
+    appends its move to the moves table (:func:`~threetears.core.ddl.tenant_moves.with_moves_appended`), answering
+    what :func:`moving_returning` answers: the row's epoch and each column's ``moved_from`` and ``moved_epoch``.
+
+    :param sql: the write, without a ``RETURNING``
+    :ptype sql: str
+    :param record: the table's moves (``TableSchema.move_record``)
+    :ptype record: MoveRecord
+    :param columns: the moveable columns the write sets
+    :ptype columns: Sequence[str]
+    :return: the statement
+    :rtype: str
+    """
+    answered = [EPOCH_COLUMN, *(name for column in columns for name in moved_columns(column))]
+    returned = tuple(dict.fromkeys((*record.returned, *answered)))
+    statement = f"{sql} RETURNING {', '.join(quote_identifier(name) for name in returned)}"
+    return with_moves_appended(statement, record, [quote_identifier(name) for name in answered])
+
+
+def _bulk_moves(schema: TableSchema, cols: Sequence[Column]) -> MoveRecord | None:
+    """the moves a bulk upsert of ``cols`` (:func:`build_bulk_insert_sql`) may make: the table's moves record when its
+    ``DO UPDATE`` sets a moveable column a record carries; None otherwise.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param cols: the columns every row supplies
+    :ptype cols: Sequence[Column]
+    :return: the record, or None
+    :rtype: MoveRecord | None
+    """
+    record: MoveRecord | None = getattr(schema, "move_record", None)
+    if record is None:
+        return None
+    updated = bulk_update_columns(schema, cols) or []
+    return record if set(updated) & set(record.moved) else None
+
+
+def _rises_epoch(schema: TableSchema) -> bool:
+    """whether ``schema`` is a stamped table (``ROW_STAMPED``: one row a key, updated in place, carrying its last write's
+    epoch), whose update sets the epoch to ``GREATEST(epoch + 1, <new>)`` rather than the new stamp alone: each
+    writing process keeps its own clock (:mod:`~threetears.core.ddl.row_epoch`), so the new stamp may be behind the
+    row's.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :return: whether its epoch rises on update
+    :rtype: bool
+    """
+    return bool(getattr(schema, "stamps_epoch", False)) and not getattr(schema, "versioned", False)
+
+
+def _named_set(mutable: Sequence[Column], named: Collection[str] | None) -> list[Column]:
+    """the columns of ``mutable`` an upsert's ``DO UPDATE`` sets: those the row names, or every one for a bulk
+    statement (``named`` None). The one rule :func:`_update_set_clause` writes the ``SET`` list by and
+    :func:`upsert_set_columns` reports it by, so the two never differ.
+
+    :param mutable: the mutable columns the INSERT emits, in declared order
+    :ptype mutable: Sequence[Column]
+    :param named: the columns the row names; None for every one of ``mutable``
+    :ptype named: Collection[str] | None
+    :return: the columns set, in declared order
+    :rtype: list[Column]
+    """
+    return [c for c in mutable if named is None or c.name in named]
+
+
+def upsert_set_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: bool = False) -> list[str]:
+    """the columns a single-row write of ``data`` sets in a row L3 already holds: every other keeps its held value.
+
+    What a delta file records for each row (:mod:`~threetears.core.collections.delta_files`), so a copy applies the
+    write as L3 merged it. Read off the statements themselves: a single-row upsert's ``DO UPDATE SET``
+    (:func:`build_insert_sql`, :func:`build_cas_upsert_sql`, :func:`build_ordered_upsert_sql`: the mutable columns
+    the row names) and the fenced ``UPDATE`` (``fenced``: :func:`cas_mutable_columns_for_data`). A bulk statement's
+    is :func:`bulk_update_columns` (every mutable column emitted, named by the row or not). A key or immutable column
+    (``date_created``) is never set; a table that ignores conflicts, or raises on them, sets none in a held row.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param data: the row as written, keyed by column
+    :ptype data: Mapping[str, Any]
+    :param fenced: the write is the fenced ``UPDATE`` of a row the caller read (a ``cas_column`` and a fence value)
+    :ptype fenced: bool
+    :return: the columns set, in declared order
+    :rtype: list[str]
+    """
+    if schema.on_conflict != "update":
+        return []
+    row = dict(data)
+    if fenced:
+        return [c.name for c in cas_mutable_columns_for_data(schema, row)]
+    mutable = _mutable_emitted(schema, insert_columns_for_data(schema, row))
+    return [c.name for c in _named_set(mutable, row)]
+
+
+def _mutable_emitted(schema: TableSchema, cols: Sequence[Column]) -> list[Column]:
+    """the mutable columns an upsert's ``DO UPDATE SET`` may reference: those the INSERT emits, in declared order. An
+    ``EXCLUDED`` reference to a column not in the column list would be an SQL error.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param cols: the columns the INSERT emits
+    :ptype cols: Sequence[Column]
+    :return: the columns
+    :rtype: list[Column]
+    """
+    emitted = {c.name for c in cols}
+    return [c for c in schema.mutable_columns() if c.name in emitted]
+
+
+def bulk_update_columns(schema: TableSchema, cols: Sequence[Column]) -> list[str] | None:
+    """the columns a bulk upsert of ``cols`` sets in its ``DO UPDATE`` (:func:`build_bulk_insert_sql`'s ``SET`` list,
+    every mutable column emitted): empty where it does nothing on a conflict (``on_conflict="ignore"``, or no mutable
+    column emitted); None where it has no conflict clause (``on_conflict="raise"``). The list an Arrow upsert names
+    (``update_columns``), so it writes what the statement with ``VALUES`` writes.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param cols: the columns every row supplies (:func:`insert_columns_for_data`)
+    :ptype cols: Sequence[Column]
+    :return: the columns' names, or None
+    :rtype: list[str] | None
+    """
+    if schema.on_conflict == "raise":
+        return None
+    if schema.on_conflict == "ignore":
+        return []
+    return [c.name for c in _mutable_emitted(schema, cols)]
 
 
 def _with_conflict_clause(
@@ -636,17 +890,16 @@ def _with_conflict_clause(
     :rtype: str
     """
     pk_cols = ", ".join(schema.pk_columns)
-    if schema.on_conflict == "raise":
+    if schema.on_conflict == "raise" or getattr(schema, "versioned", False):
+        # a versioned table is append-only (row_epoch.row_versions): a write appends the key's new version at its own
+        # epoch, which no older version holds, so it never conflicts and is never an upsert. WHY (append-only L3,
+        # chunk 2): an upsert into a table with a row trigger runs a read and a flush a row on YugabyteDB (its ON
+        # CONFLICT batching is off for such tables), 1.58 ms a row against 0.09 for a COPY
         result = sql
     elif schema.on_conflict == "ignore":
         result = f"{sql} ON CONFLICT ({pk_cols}) DO NOTHING"
     else:
-        # DO UPDATE SET references EXCLUDED.<col> for each mutable
-        # column. Intersect with the columns ACTUALLY emitted in
-        # the INSERT -- an EXCLUDED reference to a column that
-        # was not in the column list would be a SQL error.
-        emitted = {c.name for c in cols}
-        mutable_emitted = [c for c in schema.mutable_columns() if c.name in emitted]
+        mutable_emitted = _mutable_emitted(schema, cols)
         if mutable_emitted:
             set_clause = _update_set_clause(schema, mutable_emitted, named)
             result = f"{sql} ON CONFLICT ({pk_cols}) DO UPDATE SET {set_clause}"
@@ -713,9 +966,33 @@ def build_cas_update_sql(schema: TableSchema, data: dict[str, Any] | None = None
     pk_where = " AND ".join(f"{col} = ${i + 1}" for i, col in enumerate(pk_cols))
     set_parts: list[str] = []
     next_idx = len(pk_cols) + 1
+    rising = _rises_epoch(schema)
+    values: dict[str, str] = {}
+    moveable = _moveable(schema)
+    moves = bool(moveable) and EPOCH_COLUMN in {col.name for col in mutable}
     for col in mutable:
-        set_parts.append(f"{col.name} = {render_param(col, next_idx)}")
+        value = render_param(col, next_idx)
+        if moves and col.name in moveable:
+            # the move's terms bind the value a second time, in an IS DISTINCT FROM (moved_assignments). Bare, the
+            # SET deduces the parameter as the L3 column's own type and the comparison as that type's operator's, which
+            # differ for a varchar (text): Postgres refuses the statement ("inconsistent types deduced for parameter").
+            # One explicit type for both, as stamped_values' keyed update binds it
+            value = _typed_param(col, value)
+        values[col.name] = value
+        # a stamped table's epoch never goes back (row_epoch): GREATEST(epoch + 1, the new stamp)
+        set_parts.append(
+            f"{col.name} = GREATEST({col.name} + 1, {value})"
+            if rising and col.name == EPOCH_COLUMN
+            else f"{col.name} = {value}"
+        )
         next_idx += 1
+    if moves:
+        # a moveable column the row sets records the tenant the row leaves, in this same statement (tenant_moves): the
+        # right-hand sides read the row as it was. Its move's epoch is the row's new one, as the epoch's term sets it
+        new_epoch = f"GREATEST({EPOCH_COLUMN} + 1, {values[EPOCH_COLUMN]})"
+        set_parts.extend(
+            moved_assignments(col.name, values[col.name], new_epoch) for col in mutable if col.name in moveable
+        )
     # final $ is the CAS fence value
     cas_idx = next_idx
     if not set_parts:
@@ -785,7 +1062,14 @@ def _bulk_insert_sql(schema: TableSchema, cols: list[Column], values: str) -> st
     :rtype: str
     """
     col_names = ", ".join(c.name for c in cols)
-    return _with_conflict_clause(schema, cols, f"INSERT INTO {schema.name} ({col_names}) VALUES {values}")
+    sql = _with_conflict_clause(schema, cols, f"INSERT INTO {schema.name} ({col_names}) VALUES {values}")
+    record = _bulk_moves(schema, cols)
+    if record is not None:
+        # a row the upsert moves between tenants appends its move to the moves table in this same statement
+        # (tenant_moves); the statement answers how many rows it wrote
+        returned = ", ".join(quote_identifier(name) for name in record.returned)
+        sql = with_moves_appended(f"{sql} RETURNING {returned}", record, ["count(*) AS count"])
+    return sql
 
 
 #: column type tag -> the Postgres type of an array of its values, for a key-led ``= ANY($1::t[])``.
@@ -837,7 +1121,7 @@ def _required_array_type(schema: TableSchema, column: str) -> str:
     return cast
 
 
-def build_key_led_delete_sql(schema: TableSchema, *, varying: str) -> str:
+def build_key_led_delete_sql(schema: TableSchema, *, varying: KeyColumn) -> str:
     """build one DELETE of the rows whose key is ``varying`` in an array and the rest of the key as given.
 
     ``DELETE FROM t WHERE <varying> = ANY($1::<type>[]) AND <k2> = $2 ...``: ``$1`` is the varying
@@ -857,20 +1141,28 @@ def build_key_led_delete_sql(schema: TableSchema, *, varying: str) -> str:
     """
     if varying not in schema.pk_columns:
         raise ValueError(f"{schema.name}: {varying!r} is not a key column of {schema.pk_columns}")
-    conditions = [f"{as_written(varying)} = ANY($1::{_required_array_type(schema, varying)})"]
+    pk_where = [f"{as_written(varying)} = ANY($1::{_required_array_type(schema, varying)})"]
     fixed = [schema.column(name) for name in schema.pk_columns if name != varying]
-    conditions += [f"{as_written(col.name)} = {render_param(col, index)}" for index, col in enumerate(fixed, start=2)]
-    return f"DELETE FROM {schema.name} WHERE {' AND '.join(conditions)}"
+    pk_where += [f"{as_written(col.name)} = {render_param(col, index)}" for index, col in enumerate(fixed, start=2)]
+    return f"DELETE FROM {schema.name} WHERE {' AND '.join(pk_where)}"
 
 
 def build_whole_key_delete_sql(schema: TableSchema) -> str:
-    """build one DELETE of the rows named by whole keys, one array a key column, led by the leading column.
+    """build one DELETE of the rows named by whole keys, one array a key column, each key looked up.
 
-    ``DELETE FROM t WHERE <k1> = ANY($1::<t1>[]) AND (<k1>, <k2>, ...) IN (SELECT * FROM unnest($1::<t1>[],
-    $2::<t2>[], ...))``: ``$n`` is the n-th key column's values, the i-th of each array one key. For
-    keys that share no key-column value, where :func:`build_key_led_delete_sql` would need a
-    statement a key: the leading ``= ANY`` keeps the statement led by the key (a hash-sharded table
-    is looked up at each leading value) and the ``IN`` keeps exactly the keys named.
+    ``DELETE /*+ YbBatchedNL(named doomed) */ FROM t AS doomed WHERE (<k1>, <k2>, ...) IN (SELECT * FROM
+    unnest($1::<t1>[], $2::<t2>[], ...) AS named)``: ``$n`` is the n-th key column's values, the i-th of each
+    array one key. For keys that share no key-column value, where :func:`build_key_led_delete_sql` would need a
+    statement a key.
+
+    On YugabyteDB the hint asks for a batched nested loop: the keys go to the table in one request as
+    ``ROW(<k1>, <k2>, ...) = ANY(ARRAY[...])`` on its primary key, and the statement reads the rows it deletes and
+    no other (YugabyteDB's docs, "Table join methodologies in YSQL", batched nested loop join; hints through its
+    bundled pg_hint_plan). Left to itself the planner hash-joined the keys against a scan of every row their
+    leading values hold: deleting a 5,000-row table's rows in batches of 1,000 read the whole table each batch.
+    The leading ``<k1> = ANY($1)`` this statement once carried made that worse, a storage filter of every key's
+    leading value over every row (2.4 times one keyed delete of as many rows, 1.0 times without it and with the
+    hint). Postgres reads the hint as a comment.
 
     :param schema: table schema; its key has more than one column, each with an array form
     :ptype schema: TableSchema
@@ -883,12 +1175,134 @@ def build_whole_key_delete_sql(schema: TableSchema) -> str:
     arrays = [
         f"${index}::{_required_array_type(schema, name)}" for index, name in enumerate(schema.pk_columns, start=1)
     ]
-    lead = as_written(schema.pk_columns[0])
     key = ", ".join(as_written(name) for name in schema.pk_columns)
     return (
-        f"DELETE FROM {schema.name} WHERE {lead} = ANY({arrays[0]}) "
-        f"AND ({key}) IN (SELECT * FROM unnest({', '.join(arrays)}))"
+        f"DELETE /*+ YbBatchedNL(named doomed) */ FROM {schema.name} AS doomed "
+        f"WHERE ({key}) IN (SELECT * FROM unnest({', '.join(arrays)}) AS named)"
     )
+
+
+def build_prefix_delete_sql(schema: TableSchema, columns: KeyColumns, *, last_as_array: bool) -> str:
+    """build one DELETE of every row whose key leads with ``columns`` at the values given: a key-prefix range.
+
+    ``DELETE FROM t WHERE <k1> = $1 AND <k2> = $2 ...``, each column with its write cast (:func:`render_param`), and,
+    with ``last_as_array``, the last as ``<kn> = ANY($n::<type>[])``: several prefixes that differ only in their last
+    column (a state's runs) in one statement. Led by the key, so a hash-sharded table (YugabyteDB hashes the leading
+    key column) is looked up at the prefix's leading value and reads the prefix's range alone, never the table. The
+    statement's cost is the rows it deletes; nothing is returned.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param columns: the prefix's columns, the key's leading ones in key order
+    :ptype columns: KeyColumns
+    :param last_as_array: whether the last column binds an array of values
+    :ptype last_as_array: bool
+    :return: parameterized DELETE SQL
+    :rtype: str
+    :raises ValueError: when ``columns`` is empty or is not the key's leading columns, or the last column has no array
+        form and ``last_as_array`` is asked
+    """
+    if not columns or tuple(columns) != tuple(schema.pk_columns[: len(columns)]):
+        raise ValueError(f"{schema.name}: {list(columns)} is not a leading part of the key {list(schema.pk_columns)}")
+    fixed: KeyColumns = columns[:-1] if last_as_array else columns
+    pk_where = [
+        f"{as_written(name)} = {render_param(schema.column(name), index)}" for index, name in enumerate(fixed, start=1)
+    ]
+    if last_as_array:
+        last: KeyColumn = columns[-1]
+        pk_where.append(f"{as_written(last)} = ANY(${len(fixed) + 1}::{_required_array_type(schema, last)})")
+    return f"DELETE FROM {schema.name} WHERE {' AND '.join(pk_where)}"
+
+
+def returning_rows_sql(schema: TableSchema, delete_sql: str) -> str:
+    """``delete_sql`` returning each row it deletes, its columns as :func:`build_whole_key_select_sql` reads them.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param delete_sql: a DELETE of the table built here
+    :ptype delete_sql: str
+    :return: the DELETE with its ``RETURNING`` clause
+    :rtype: str
+    """
+    return f"{delete_sql} RETURNING {build_select_column_list(schema)}"
+
+
+def build_whole_key_select_sql(schema: TableSchema) -> str:
+    """build one SELECT of the rows named by whole keys, as :func:`build_fetch_sql` reads one: one array a key column.
+
+    ``SELECT <columns> FROM t WHERE <k1> = ANY($1::<t1>[])``, and for a key of more columns
+    ``AND (<k1>, <k2>, ...) IN (SELECT * FROM unnest($1::<t1>[], $2::<t2>[], ...))``, as
+    :func:`build_whole_key_delete_sql` names its rows: led by the key, so a hash-sharded table is looked up
+    at each key and never read whole.
+
+    :param schema: table schema; each key column with an array form
+    :ptype schema: TableSchema
+    :return: parameterized SELECT SQL
+    :rtype: str
+    :raises ValueError: when a key column has no array form
+    """
+    arrays = [
+        f"${index}::{_required_array_type(schema, name)}" for index, name in enumerate(schema.pk_columns, start=1)
+    ]
+    lead_key = as_written(schema.pk_columns[0])
+    pk_where = f"{lead_key} = ANY({arrays[0]})"
+    if len(arrays) > 1:
+        key = ", ".join(as_written(name) for name in schema.pk_columns)
+        pk_where += f" AND ({key}) IN (SELECT * FROM unnest({', '.join(arrays)}))"
+    # a versioned table's batch names its keys inside its newest relation: no planner pushes a join's keys into it
+    return (
+        f"SELECT {build_select_column_list(schema)} FROM {_newest_source(schema, pk_where)} "
+        f"WHERE {pk_where}{_live_condition(schema)}"
+    )
+
+
+def _versioned(schema: TableSchema) -> bool:
+    """whether ``schema`` declares a versioned table (``row_epoch=row_versions(...)``); a stand-in schema with no
+    declaration is not one."""
+    declared = getattr(schema, "row_epoch", None)
+    return declared is not None and declared.versions
+
+
+def _newest_source(schema: TableSchema, within: str | None = None) -> str:
+    """what an L3 read of ``schema``'s rows names in its ``FROM``: the table, or for a versioned table its newest live
+    versions (:func:`~threetears.interfaces.keyed.keys.newest_relation`, read under the table's own bare name), so the
+    read answers only each key's newest version, never an older one, a key whose newest version is a "gone" marker,
+    or a key under a newer run marker.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param within: the read's own condition on the key (its batch, its lead), placed inside the relation too, where the
+        planner would not push it; None for a read whose plain conditions it pushes itself
+    :ptype within: str | None
+    :return: the ``FROM`` item
+    :rtype: str
+    """
+    versioned = versioned_table(schema.name, l3=True) if _versioned(schema) else None
+    if versioned is None:
+        return schema.name
+    relation = newest_relation(versioned, schema.name, within=() if within is None else (within,))
+    return f"({relation}) AS {quote_identifier(schema.name.replace(chr(34), '').rsplit('.', 1)[-1])}"
+
+
+def _stamped(schema: TableSchema) -> bool:
+    """whether ``schema`` declares a stamped table (``row_epoch=ROW_STAMPED``: one row a key, updated in place, a
+    delete marking it gone); a stand-in schema with no declaration is not one."""
+    declared = getattr(schema, "row_epoch", None)
+    return declared is not None and not declared.versions
+
+
+def _live_condition(schema: TableSchema) -> str:
+    """the condition (`` AND ...``) an L3 read of a stamped table's rows by its key adds, so it answers only live rows,
+    never one a delete marked gone (``TableSchema``: a stamped delete is an update in place setting the flag, so a
+    restore hears it). Empty for any other table. The stamped half of an L3 read of a schema's rows: its versioned
+    half is :func:`_newest_source`, the relation the read names (a table is one or the other, never both).
+
+    :param schema: table schema, read as ``FROM <schema.name>`` with no alias
+    :ptype schema: TableSchema
+    :return: the condition with its leading `` AND ``, or the empty string
+    :rtype: str
+    """
+    return f" AND NOT {as_written(GONE_COLUMN)}" if _stamped(schema) else ""
 
 
 def build_led_by_select_sql(schema: TableSchema, columns: Sequence[str]) -> str:
@@ -905,10 +1319,11 @@ def build_led_by_select_sql(schema: TableSchema, columns: Sequence[str]) -> str:
     :rtype: str
     :raises ValueError: when the leading key column's type has no array form
     """
-    lead = schema.pk_columns[0]
+    lead_key = schema.pk_columns[0]
+    led = f"{as_written(lead_key)} = ANY($1::{_required_array_type(schema, lead_key)})"
     return (
-        f"SELECT {build_select_column_list(schema, columns)} FROM {schema.name} "
-        f"WHERE {as_written(lead)} = ANY($1::{_required_array_type(schema, lead)})"
+        f"SELECT {build_select_column_list(schema, columns)} FROM {_newest_source(schema, led)} "
+        f"WHERE {led}{_live_condition(schema)}"
     )
 
 
@@ -965,6 +1380,7 @@ def bulk_batches(
     max_params: int = MAX_STATEMENT_PARAMS,
     base_bytes: int = 0,
     position_bytes: Callable[[int], int] | None = None,
+    turns: LoopTurns | None = None,
 ) -> list[list[list[Any]]]:
     """split rows' parameters into consecutive batches, each one statement's worth.
 
@@ -989,6 +1405,8 @@ def bulk_batches(
     :ptype base_bytes: int
     :param position_bytes: what a row adds besides its parameters, by its place in its batch
     :ptype position_bytes: Callable[[int], int] | None
+    :param turns: the building thread's turns with the caller's loop, taken a row at a time; None on the loop
+    :ptype turns: LoopTurns | None
     :return: the batches, in order, covering every row once
     :rtype: list[list[list[Any]]]
     """
@@ -997,6 +1415,8 @@ def bulk_batches(
     size = base_bytes
     params = 0
     for row in rows:
+        if turns is not None:
+            turns.take()
         values = transport_params_bytes(row)
         row_bytes = values + (position_bytes(len(batch)) if position_bytes is not None else 0)
         if batch and (len(batch) >= max_rows or size + row_bytes > max_bytes or params + len(row) > max_params):
@@ -1019,6 +1439,7 @@ def bulk_insert_batches(
     max_rows: int,
     max_bytes: int,
     request_bytes: Callable[[str, list[Any]], int | None] | None = None,
+    turns: LoopTurns | None = None,
 ) -> list[list[list[Any]]]:
     """split rows into :func:`build_bulk_insert_sql` statements whose whole request fits ``max_bytes``.
 
@@ -1042,6 +1463,8 @@ def bulk_insert_batches(
     :ptype max_bytes: int
     :param request_bytes: the transport's size of the request for a statement and its parameters
     :ptype request_bytes: Callable[[str, list[Any]], int | None] | None
+    :param turns: the building thread's turns with the caller's loop (:func:`bulk_batches`); None on the loop
+    :ptype turns: LoopTurns | None
     :return: the batches, in order, covering every row once
     :rtype: list[list[list[Any]]]
     """
@@ -1063,6 +1486,7 @@ def bulk_insert_batches(
         max_params=MAX_STATEMENT_PARAMS,
         base_bytes=base,
         position_bytes=position_bytes,
+        turns=turns,
     )
 
 
@@ -1291,7 +1715,14 @@ def build_select_column_list(schema: TableSchema, columns: Sequence[str] | None 
     :rtype: str
     """
     text_cast_types = (_VECTOR_TYPE, _TSVECTOR_TYPE)
-    chosen = list(schema.columns) if columns is None else [schema.column(name) for name in columns]
+    # a versioned or stamped table's "gone" flag is no column of a row a read answers: a read sees only live rows (a
+    # versioned table's live newest versions, _newest_source; a stamped one's live rows, _live_condition), whose flag is
+    # always false; a stamped table's L3 restore bucket is no declared column at all
+    chosen = (
+        [col for col in schema.columns if not ((_versioned(schema) or _stamped(schema)) and col.name == GONE_COLUMN)]
+        if columns is None
+        else [schema.column(name) for name in columns]
+    )
     parts: list[str] = []
     for col in chosen:
         name = as_written(col.name)
@@ -1307,9 +1738,9 @@ def build_fetch_sql(schema: TableSchema) -> str:
     :return: parameterized SELECT SQL
     :rtype: str
     """
-    where, _ = build_where_pk(schema, start=1)
+    pk_where, _ = build_where_pk(schema, start=1)
     columns = build_select_column_list(schema)
-    return f"SELECT {columns} FROM {schema.name} WHERE {where}"
+    return f"SELECT {columns} FROM {_newest_source(schema)} WHERE {pk_where}{_live_condition(schema)}"
 
 
 def build_delete_sql(schema: TableSchema) -> str:
@@ -1320,8 +1751,8 @@ def build_delete_sql(schema: TableSchema) -> str:
     :return: parameterized DELETE SQL
     :rtype: str
     """
-    where, _ = build_where_pk(schema, start=1)
-    return f"DELETE FROM {schema.name} WHERE {where}"
+    pk_where, _ = build_where_pk(schema, start=1)
+    return f"DELETE FROM {schema.name} WHERE {pk_where}"
 
 
 def build_insert_params(schema: TableSchema, data: dict[str, Any]) -> list[Any]:

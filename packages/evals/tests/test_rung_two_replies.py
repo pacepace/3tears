@@ -33,6 +33,7 @@ from threetears.evals.quick.result import read_blind
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
 from packages.evals.tests.example_loader import EXAMPLES
+from packages.evals.tests.json_support import json_at
 from packages.evals.tests.report_support import page_violations
 from packages.evals.tests.rung_support import (
     program_lines,
@@ -371,12 +372,12 @@ def test_the_runner_s_recording_covers_every_reply(replies_dir: Path) -> None:
     RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord="RECORD=1")
     judged = recorded(replies_dir / "recordings" / "judge.jsonl")
     assert len(judged) == 20 * 2 * 3 + 4 * 2, "every reply on every dimension, and every example, each twice"
-    assert {line["result"]["model"] for line in judged} == {"google/gemini-2.5-flash-lite"}  # type: ignore[index]
-    assert {line["result"]["temperature"] for line in judged} == {0.0}  # type: ignore[index]
+    assert {json_at(line, "result", "model") for line in judged} == {"google/gemini-2.5-flash-lite"}
+    assert {json_at(line, "result", "temperature") for line in judged} == {0.0}
     stronger = recorded(replies_dir / "recordings" / "judge_stronger.jsonl")
     assert len(stronger) == 20 * 2 * 3 + 4 * 2
-    assert {line["result"]["served_model"] for line in stronger} == {"claude-sonnet-5-5"}  # type: ignore[index]
-    assert {line["result"]["temperature"] for line in stronger} == {None}, "no temperature is sent to Claude"  # type: ignore[index]
+    assert {json_at(line, "result", "served_model") for line in stronger} == {"claude-sonnet-5-5"}
+    assert {json_at(line, "result", "temperature") for line in stronger} == {None}, "no temperature is sent to Claude"
     assert sorted(path.name for path in (replies_dir / "recordings").iterdir()) == [
         "judge.jsonl",
         "judge_stronger.jsonl",

@@ -14,6 +14,7 @@ import hashlib
 import multiprocessing
 import os
 import pickle
+import sys
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -192,20 +193,23 @@ class TestTheHandOffGoesWhenTheWorkerIsDone:
         assert rows.value == 1, "a fresh pool"
 
     async def test_a_worker_whose_death_is_heard_before_its_lock_goes_leaves_nothing(
-        self, store: SharedArrowStore, single: SharedArrowPool
+        self, store: SharedArrowStore, single: SharedArrowPool, tmp_path: Path
     ) -> None:
-        """the pool hears a worker die when a pipe the worker holds closes, which the kernel does as the process exits,
-        in no order against the hand-off's lock: the release that follows may find the lock still held, and the
-        executor fails the job's future before it reaps its workers, so the pool sweeps again once they are reaped.
-        Here the worker closes that pipe itself and holds the lock until the pool kills it.
+        """the pool may hear a worker die while the hand-off's lock is still held: the release that follows finds it
+        held and leaves the hand-off, so it must go once the lock does, with no later sweep. Here the worker dies at
+        once and a process holding its lock lets go on the test's word, after the pool heard the death.
         """
+        signals = tmp_path / "signals"
         with pytest.raises(BrokenProcessPool):
             await single.run(
                 jobs.die_heard_before_its_lock_goes,
                 str(store.root),
+                str(signals),
                 read=False,
                 tables={"t": pa.table({"a": [1, 2, 3]})},
             )
+        assert len(store.handoffs()) == 1, "the death was heard with the hand-off's lock still held"
+        (signals / "go").touch()
         await _until(lambda: store.handoffs() == () and _hidden(store) == [], "the dead worker's hand-off removed")
         assert store.status()["handoffs_open"] == 0
         assert store.held_bytes() == 0
@@ -227,8 +231,37 @@ class TestTheHandOffGoesWhenTheWorkerIsDone:
         (signals / "go").touch()
         assert future.result() == 2
         store.sweep()
-        assert store.handoffs() == ()
+        # the release's own waiter (_sweep_when_let_go) wakes holding the hand-off's exclusive lock until it closes it,
+        # and waits for the interpreter lock in between: a sweep in that instant finds the lock refused and leaves the
+        # hand-off to the waiter's sweep just after (seen once on brooks-5950x, 2026-11-14). Gone either way, within
+        # the waiter's turn
+        deadline = time.monotonic() + 30
+        while store.handoffs():
+            assert time.monotonic() < deadline, "the hand-off outlived its last mapping"
+            time.sleep(0.01)
         assert (store.status()["handoffs_open"], store.status()["handoffs_held"]) == (0, 0)
+
+    def test_a_released_hand_off_goes_when_its_last_worker_lets_go_with_no_sweep_after(
+        self, store: SharedArrowStore, executor: ProcessPoolExecutor, tmp_path: Path
+    ) -> None:
+        """Flips if a hand-off released while a worker still maps it (a worker dying in its exit holds it so) waits for
+        some later, unrelated sweep: its release goes on its own once the worker lets go."""
+        signals = tmp_path / "signals"
+        handed = store.hand({"t": pa.table({"a": [1, 2]})})
+        future = executor.submit(jobs.hold_handed_on_signal, handed, str(signals))
+        deadline = time.monotonic() + 30
+        while not (signals / "mapped").exists():
+            assert time.monotonic() < deadline, "the worker never mapped the hand-off"
+            time.sleep(0.01)
+        store.release(handed)
+        assert store.handoffs() == (handed.handoff_id,), "the worker's mapping holds it"
+        (signals / "go").touch()
+        assert future.result() == 2
+        deadline = time.monotonic() + 30
+        while store.handoffs() or _hidden(store):
+            assert time.monotonic() < deadline, "the released hand-off stayed after its worker let go"
+            time.sleep(0.01)
+        assert store.status()["handoffs_held"] == 0
 
     def test_a_hand_off_released_before_its_worker_maps_it_is_gone_to_the_worker(
         self, store: SharedArrowStore, executor: ProcessPoolExecutor
@@ -291,6 +324,18 @@ class TestTheHandOffIsBounded:
             store.hand({"t": pa.table({"a": pa.array(range(100_000), pa.int64())})}, max_bytes=64 << 10)
         assert store.handoffs() == () and _hidden(store) == []
         assert store.status()["handoffs_open"] == 0
+
+    def test_a_small_hand_off_under_a_large_named_bound_counts_what_it_hands(self, tmp_path: Path) -> None:
+        """Flips if a hand-off of known-size tables is held at the caller's named ``max_bytes`` rather than at what
+        it hands (reports #53: a 12 MiB store refused a 1 MiB hand-off named at 64 MiB), or if one whose own bytes
+        pass the store's room is no longer refused."""
+        small = SharedArrowStore(tmp_path / "shm", max_bytes=12 << 20)
+        handed = small.hand({"t": pa.table({"a": pa.array(range(100_000), pa.int64())})}, max_bytes=64 << 20)
+        assert small.status()["refused"] == 0
+        small.release(handed)
+        with pytest.raises(SharedArrowFullError):
+            small.hand({"t": pa.table({"a": pa.array(range(2_000_000), pa.int64())})}, max_bytes=64 << 20)
+        assert small.status()["refused"] == 1
 
     def test_a_reader_of_unknown_size_needs_its_bound_named(self, store: SharedArrowStore) -> None:
         reader = pa.RecordBatchReader.from_batches(pa.schema([("a", pa.int64())]), iter(()))
@@ -387,3 +432,14 @@ class TestHandOffsSideBySide:
             list(threads.map(export, range(306)))
         assert gone == [], f"{len(gone)} of 306 hand-offs were swept before their worker mapped them: {gone[:3]}"
         assert store.handoffs() == () and _hidden(store) == []
+
+
+async def test_a_shared_arrow_pool_s_workers_carry_the_name_it_gives_them(store: SharedArrowStore) -> None:
+    """Flips if a worker of a SharedArrowPool given ``process_name`` does not name itself so as it starts (Linux, cut
+    to 15 bytes; nothing elsewhere)."""
+    pool = SharedArrowPool(store, workers=1, private_bytes=1 << 40, name="named", process_name="tt-arrow-worker-x")
+    try:
+        name = (await pool.run(jobs.process_name, read=False)).value
+    finally:
+        await pool.close()
+    assert name == ("tt-arrow-worker" if sys.platform.startswith("linux") else "")
