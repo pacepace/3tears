@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: a capability override sets prompt-cache prices
+
+**Added:** `CapabilityOverride(cost_per_cache_read_token=..., cost_per_cache_write_token=...)`, applied by
+`get_capabilities` and `list_capabilities` like the other cost fields. Before, an override had no field for either, so
+a model priced only through `register_capability_override` carried no cache prices, and a cost function falling back
+to the input rate overcounted cache reads and undercounted cache writes. (#1315)
+
+**Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
+
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
