@@ -3,9 +3,10 @@
 The evals reading's large error-rate claims under the null (a comparison continued to five reads separates at most α,
 an interval covers what it states, an engine comparison drained by its operator does not lean) are certified rather
 than simulated on every build: the certification command counts each claim and writes the certificate with the digest
-of the files that decide it: every repository file the certification imports, derived from the code. Here, in seconds,
-the certificate is held to those files: when any has changed since it was certified its claims are stale, and this
-fails naming the files, the claims and the command that certifies again. Every claim's count is
+of every repository file the certification imports, derived from the code. Here, in seconds,
+the certificate is held to the files that decide its claims: when any has changed since it was certified its claims are stale, and this
+fails naming the files, the claims and the command that certifies again. Those are the files that compute a reading or state a claim
+(``DECIDES``); the rest of what the certification imports is held at a tag (``tests/enforcement/test_a_tag_carries_a_current_statistics_certificate.py``). Every claim's count is
 read again against its target, so a certificate written with a claim that fails cannot pass either.
 """
 
@@ -15,16 +16,21 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 from packages.evals.tests.stats_certificate import (
     CERTIFICATE,
     CLAIMS,
     COMMAND,
+    DECIDES,
     ENTRY_POINTS,
     ROOT,
     closure,
+    file_digest,
     judge,
-    moved_files,
+    moved_statistics,
     read,
+    sources_digest,
     stale,
 )
 
@@ -102,13 +108,13 @@ def test_the_certificate_holds_every_claim_the_certification_states() -> None:
 
 
 def test_the_certificate_is_current() -> None:
-    """No file the certification imports has changed, joined or left the closure since the certificate was written."""
+    """No file that computes a reading or states a claim has changed since the certificate was written."""
     document = read()
     out_of_date = stale(document)
     assert not out_of_date, (
-        f"{len(out_of_date)} certified claims are stale: files the certification imports changed since "
+        f"{len(out_of_date)} certified claims are stale: files that decide them changed since "
         f"{CERTIFICATE.name} was written:\n  "
-        + "\n  ".join(moved_files(document))
+        + "\n  ".join(moved_statistics(document))
         + "\nstale claims:\n  "
         + "\n  ".join(out_of_date)
         + f"\nRe-certify from the repository's root (at most 15 minutes; docs/testing.md): {COMMAND}"
@@ -128,3 +134,47 @@ def test_every_certified_claim_clears_its_target() -> None:
                 f"{claim.test} {claim.target:.5g}: {claim.says}"
             )
     assert not failing, "certified claims that do not clear their target:\n  " + "\n  ".join(failing)
+
+
+def test_every_file_that_decides_a_claim_is_imported_by_the_certification() -> None:
+    """A path mistyped, moved or no longer imported would hold nothing while reading as a guard."""
+    assert sorted(set(DECIDES) - set(closure())) == []
+
+
+def test_every_simulation_module_is_one_that_decides() -> None:
+    """A test module the certification imports to draw or count a claim decides it, beyond the hosts and runners the
+    shards run on, which a tag holds."""
+    held_at_a_tag = {
+        "packages/evals/tests/test_certified_simulations.py",  # runs the shards
+        "packages/evals/tests/factories.py",  # builds stored documents, of no figure of its own
+        "packages/evals/tests/v15_shapes.py",  # the old shapes factories writes
+        "packages/evals/tests/off_loop.py",  # makes a store call on a worker thread
+    }
+    support = {
+        path
+        for path in closure()
+        if path.startswith("packages/evals/tests/") and "/fixtures/" not in path and path not in held_at_a_tag
+    }
+    assert sorted(support - set(DECIDES)) == []
+
+
+@pytest.mark.parametrize("path", DECIDES)
+def test_a_file_that_decides_makes_every_claim_stale(path: str) -> None:
+    document = read()
+    files = {**document["files"], path: "0" * 64}
+    moved = {**document, "files": files, "digest": sources_digest(files)}
+    assert path in moved_statistics(moved)
+    assert len(stale(moved)) == len(document["claims"])
+
+
+def test_a_file_the_engine_merely_imports_makes_none_stale() -> None:
+    document = read()
+    files = {**document["files"], "packages/evals/src/threetears/evals/actions/engine.py": "0" * 64}
+    current = {**files, **{path: file_digest(path) for path in DECIDES}}
+    assert stale({**document, "files": current, "digest": sources_digest(current)}) == []
+
+
+def test_a_record_of_files_not_the_one_it_was_written_with_is_stale() -> None:
+    document = read()
+    current = {**document["files"], **{path: file_digest(path) for path in DECIDES}}
+    assert len(stale({**document, "files": current, "digest": "0" * 64})) == len(document["claims"])

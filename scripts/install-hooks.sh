@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install this repository's git hooks: a commit-msg hook that refuses a message crediting an agent
-# (CLAUDE.md, "No agent attribution"), by running ./scripts/check-attribution.sh --message on it --
-# the same check CI's `check` job runs over a pull request's commits, applied before the commit
-# exists instead of after it is pushed.
+# Install this repository's git hooks:
+#
+# - a commit-msg hook that refuses a message crediting an agent (CLAUDE.md, "No agent attribution"),
+#   by running ./scripts/check-attribution.sh --message on it -- the same check CI's `check` job runs
+#   over a pull request's commits, applied before the commit exists instead of after it is pushed.
+# - a pre-push hook that refuses a tag on a commit whose statistics certificate is not of its own
+#   code, by running that commit's scripts/check-stats-certificate.py on it -- the check the release
+#   workflow makes, applied to every tag, since one that publishes nothing starts no workflow. A tag
+#   under archive/ keeps old work and is not checked.
 #
 # Usage:
 #   ./scripts/install-hooks.sh
@@ -15,11 +20,11 @@ set -euo pipefail
 # checkout the commit is made in, so each worktree checks with its own copy; a checkout that has no
 # check script (a branch cut before it existed) commits unchecked, with a line on stderr saying so.
 #
-# A commit-msg hook already there that this script did not write (a git template's, a tool's) is
-# kept, not replaced: it is moved to commit-msg.chained and the installed hook runs it first, then
-# the check -- so the check judges the message the other hook leaves (one that strips trailers
-# strips them before the check reads it), and a refusal from either stops the commit. If a
-# different commit-msg.chained is already there, nothing is moved and the install fails, naming both.
+# A hook already there that this script did not write (a git template's, a tool's) is kept, not
+# replaced: it is moved to <hook>.chained and the installed hook runs it first, then the check -- so,
+# for a message, the check judges the message the other hook leaves (one that strips trailers
+# strips them before the check reads it), and a refusal from either stops the commit or the push. If a
+# different <hook>.chained is already there, nothing is moved and the install fails, naming both.
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -28,23 +33,37 @@ cd "$REPO_ROOT"
 MARKER="# installed by scripts/install-hooks.sh"
 
 HOOKS_DIR="$(git rev-parse --path-format=absolute --git-path hooks)"
-HOOK="$HOOKS_DIR/commit-msg"
-
-CHAINED="$HOOKS_DIR/commit-msg.chained"
-
 mkdir -p "$HOOKS_DIR"
-if [ -e "$HOOK" ] && ! grep -qF "$MARKER" "$HOOK"; then
-    if [ -e "$CHAINED" ] && ! cmp -s "$HOOK" "$CHAINED"; then
-        echo "error: $HOOK was not installed by this script, and $CHAINED already holds a different hook;" >&2
-        echo "       refusing to move either. merge them by hand, then run this again." >&2
-        exit 1
-    fi
-    mv -f "$HOOK" "$CHAINED"
-    echo "==> kept the existing commit-msg hook; it now runs first, as $CHAINED"
-fi
 
-tmp="$(mktemp "$HOOKS_DIR/commit-msg.XXXXXX")"
-cat > "$tmp" <<HOOK_BODY
+# keep_foreign <hook>: move a hook this script did not write aside, to <hook>.chained
+keep_foreign() {
+    local hook="$HOOKS_DIR/$1" chained="$HOOKS_DIR/$1.chained"
+    if [ -e "$hook" ] && ! grep -qF "$MARKER" "$hook"; then
+        if [ -e "$chained" ] && ! cmp -s "$hook" "$chained"; then
+            echo "error: $hook was not installed by this script, and $chained already holds a different hook;" >&2
+            echo "       refusing to move either. merge them by hand, then run this again." >&2
+            exit 1
+        fi
+        mv -f "$hook" "$chained"
+        echo "==> kept the existing $1 hook; it now runs first, as $chained"
+    fi
+}
+
+# install <hook>: put stdin in place as the hook
+install() {
+    local tmp
+    tmp="$(mktemp "$HOOKS_DIR/$1.XXXXXX")"
+    cat > "$tmp"
+    chmod +x "$tmp"
+    mv -f "$tmp" "$HOOKS_DIR/$1"
+    echo "==> $1 hook installed: $HOOKS_DIR/$1"
+}
+
+# both foreign hooks are settled before either of this script's is written, so a refusal installs nothing
+keep_foreign commit-msg
+keep_foreign pre-push
+
+install commit-msg <<HOOK_BODY
 #!/bin/sh
 $MARKER
 # a commit-msg hook that was here first runs first, on the same message file
@@ -62,6 +81,36 @@ if [ ! -f "\$check" ]; then
 fi
 exec "\$check" --message "\$1"
 HOOK_BODY
-chmod +x "$tmp"
-mv -f "$tmp" "$HOOK"
-echo "==> commit-msg hook installed: $HOOK"
+
+install pre-push <<HOOK_BODY
+#!/bin/sh
+$MARKER
+pushed="\$(cat)"
+# a pre-push hook that was here first runs first, on the same refs
+chained="\$(dirname "\$0")/pre-push.chained"
+if [ -x "\$chained" ]; then
+    printf '%s\n' "\$pushed" | "\$chained" "\$@" || exit \$?
+fi
+# refuse a tag on a commit whose statistics certificate is not of its own code (docs/testing.md)
+check=scripts/check-stats-certificate.py
+refused=0
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    case "\$remote_ref" in
+        refs/tags/archive/*) continue ;;
+        refs/tags/*) ;;
+        *) continue ;;
+    esac
+    # a deleted tag has no commit: its hash is all zeros
+    case "\$local_sha" in *[!0]*) ;; *) continue ;; esac
+    commit="\$(git rev-parse --verify --quiet "\$local_sha^{commit}")" || continue
+    if ! git cat-file -e "\$commit:\$check" 2>/dev/null; then
+        echo "pre-push: \$remote_ref's commit has no \$check; its statistics certificate is not checked" >&2
+        continue
+    fi
+    # the tagged commit's own script, whichever branch this worktree has checked out
+    git show "\$commit:\$check" | python3 - "\$commit" >&2 || refused=1
+done <<PUSHED
+\$pushed
+PUSHED
+exit "\$refused"
+HOOK_BODY

@@ -17,7 +17,9 @@ newcomers to bound. Running them through ``Eval.run`` on every build took hours,
 Running the certification (:data:`COMMAND`, ``packages/evals/scripts/certify_stats.py``) writes
 :data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files that
 decide it (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
-those files has changed since; and fails on any claim whose count does not clear its target.
+those that compute a reading or state a claim (:data:`DECIDES`) has changed since; and fails on any claim whose count
+does not clear its target. The rest of the closure (the runner, the engine, what they import) is held at a tag, all of
+it, by ``scripts/check-stats-certificate.py``.
 
 Every shard, restated or through the product, runs on the testament pool as one request
 (``test_certified_simulations.py``, the ``simulation`` suite), each recording its counts as metrics named by the run's
@@ -70,6 +72,39 @@ ENTRY_POINTS = (
     "packages/evals/tests/stats_certificate.py",
     "packages/evals/tests/test_certified_simulations.py",
     "packages/evals/scripts/certify_stats.py",
+)
+
+
+_EVALS = "packages/evals/src/threetears/evals/"
+
+#: What makes the certificate stale between tags: the modules that compute a reading, and those that state the claims and
+#: draw what they are counted on. Every other file of the closure is held at a tag, so a change that could move a count
+#: only through one of those (a runner that drops a cell, say) is found there.
+DECIDES = (
+    # every reading's arithmetic, the bets and the intervals
+    _EVALS + "analysis/stats.py",
+    _EVALS + "analysis/significance.py",
+    # which readings a family is made of, over which cells and trials, in which committed order
+    _EVALS + "analysis/bundle/comparisons.py",
+    _EVALS + "analysis/bundle/measures.py",
+    _EVALS + "analysis/bundle/design.py",
+    _EVALS + "analysis/bundle/cell_reads.py",
+    _EVALS + "analysis/bundle/trials.py",
+    _EVALS + "schema/hashing.py",
+    # what a cell's figure is
+    _EVALS + "kernel/scoring.py",
+    _EVALS + "analysis/reporting.py",
+    # a claim read's draw, interval and lean test
+    _EVALS + "analysis/claim_read.py",
+    # the claims, and what they are counted on
+    "packages/evals/tests/advice_nulls.py",
+    "packages/evals/tests/claim_loss_nulls.py",
+    "packages/evals/tests/claim_read_nulls.py",
+    "packages/evals/tests/claim_read_support.py",
+    "packages/evals/tests/engine_take_up.py",
+    "packages/evals/tests/null_newcomers.py",
+    "packages/evals/tests/simulation_support.py",
+    "packages/evals/tests/stats_certificate.py",
 )
 
 
@@ -1455,26 +1490,24 @@ def read(path: Path = CERTIFICATE) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(path.read_text()))
 
 
-def moved_files(document: Mapping[str, Any]) -> list[str]:
-    """The files of the closure, now or when certified, whose digest differs from the certificate's: changed, joined
-    the closure, or left it, each said so."""
-    now = current_files()
+def moved_statistics(document: Mapping[str, Any]) -> list[str]:
+    """The files of :data:`DECIDES` whose digest is not the certificate's, each gone or never certified said so."""
     then = document.get("files", {})
     moved = []
-    for path in sorted(set(now) | set(then)):
+    for path in DECIDES:
         if path not in then:
-            moved.append(f"{path} (now imported)")
-        elif path not in now:
-            moved.append(f"{path} (no longer imported)")
-        elif now[path] != then[path]:
+            moved.append(f"{path} (not certified)")
+        elif not (ROOT / path).is_file():
+            moved.append(f"{path} (gone)")
+        elif file_digest(path) != then[path]:
             moved.append(path)
     return moved
 
 
 def stale(document: Mapping[str, Any]) -> list[str]:
-    """The certificate's claims, by id, if any file of the closure moved since it was written: every claim rests on
-    the whole closure. Empty where the certificate is current."""
-    if not moved_files(document) and document.get("digest") == sources_digest(document.get("files", {})):
+    """The certificate's claims, by id, if a file of :data:`DECIDES` moved since it was written, or if its record of the
+    files it counted is not the one it was written with. Empty where the certificate is current."""
+    if not moved_statistics(document) and document.get("digest") == sources_digest(document.get("files", {})):
         return []
     return [entry["id"] for entry in document.get("claims", [])]
 
@@ -1531,8 +1564,9 @@ __all__ = [
     "FIELDS",
     "SHARDS",
     "ENTRY_POINTS",
+    "DECIDES",
     "closure",
-    "moved_files",
+    "moved_statistics",
     "Claim",
     "Shard",
     "certificate",
