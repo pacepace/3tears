@@ -13,6 +13,8 @@ These pin:
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from threetears.evals.actions import eval_catalogue, standard_tools
@@ -20,7 +22,7 @@ from threetears.evals.schema import OutOfRunSpend
 from threetears.evals.ops import OutOfRunSpendReport, out_of_run_spend_text, scope_out_of_run_spend
 from threetears.evals.quick import run_cli
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE
-from packages.evals.tests.ops_support import CALLER, ops_fixture
+from packages.evals.tests.ops_support import CALLER, OpsFixture, ops_fixture
 from packages.evals.tests.off_loop import off_loop
 
 _GROUP = "launch-1"
@@ -41,7 +43,7 @@ def _row(**fields: object) -> OutOfRunSpend:
     return OutOfRunSpend.model_validate({**defaults, **fields})
 
 
-def _ledgered() -> tuple[object, list[OutOfRunSpend]]:
+def _ledgered() -> tuple[OpsFixture, list[OutOfRunSpend]]:
     fixture = ops_fixture()
     rows = [
         _row(created_at="2026-10-05T10:00:00+00:00"),
@@ -68,7 +70,7 @@ def _ledgered() -> tuple[object, list[OutOfRunSpend]]:
     return fixture, rows
 
 
-def test_the_lens_lists_a_scopes_calls_and_sums_them_with_the_unpriced_counted_beside():
+def test_the_lens_lists_a_scopes_calls_and_sums_them_with_the_unpriced_counted_beside() -> None:
     fixture, rows = _ledgered()
 
     report = scope_out_of_run_spend(fixture.host.eval_host, TOYHOST_SCOPE)
@@ -91,16 +93,16 @@ def test_the_lens_lists_a_scopes_calls_and_sums_them_with_the_unpriced_counted_b
     [({"purpose": "proposer"}, 1), ({"launch_group_id": _GROUP}, 3), ({"template_id": "tpl-a"}, 3)],
     ids=["purpose", "launch", "template"],
 )
-def test_the_lens_narrows_by_purpose_launch_or_template(narrowed: dict[str, str], expected: int):
+def test_the_lens_narrows_by_purpose_launch_or_template(narrowed: dict[str, Any], expected: int) -> None:
     fixture, _rows = _ledgered()
 
-    report = scope_out_of_run_spend(fixture.host.eval_host, TOYHOST_SCOPE, **narrowed)  # type: ignore[arg-type]
+    report = scope_out_of_run_spend(fixture.host.eval_host, TOYHOST_SCOPE, **narrowed)
 
     assert report.totals.n_calls == len(report.rows) == expected
     assert next(iter(narrowed.values())) in out_of_run_spend_text(report)
 
 
-def test_an_empty_ledger_says_so():
+def test_an_empty_ledger_says_so() -> None:
     fixture = ops_fixture()
 
     report = scope_out_of_run_spend(fixture.host.eval_host, TOYHOST_SCOPE)
@@ -109,7 +111,7 @@ def test_an_empty_ledger_says_so():
     assert "no out-of-run call is ledgered here" in out_of_run_spend_text(report)
 
 
-async def test_the_action_reads_the_ledger_through_the_lens():
+async def test_the_action_reads_the_ledger_through_the_lens() -> None:
     fixture, _rows = off_loop(_ledgered)
     evals = eval_catalogue().mount_all(standard_tools())[0]
 
@@ -123,7 +125,7 @@ async def test_the_action_reads_the_ledger_through_the_lens():
     assert "unpriced (so at least)" in outcome.text
 
 
-def test_the_clis_spend_prints_the_ledger(capsys: pytest.CaptureFixture[str]):
+def test_the_clis_spend_prints_the_ledger(capsys: pytest.CaptureFixture[str]) -> None:
     fixture, _rows = _ledgered()
 
     code = run_cli(

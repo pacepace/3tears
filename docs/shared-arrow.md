@@ -12,16 +12,19 @@ and that work reads, or produces, more data than you want copied per process.
 
 | Fact | Value |
 |---|---|
-| Install | `3tears[snapshot]` (pyarrow and duckdb) |
-| Import | `from threetears.core.shared_arrow import SharedArrowStore, SharedArrowPool, JobContext, Parts, HandedTables` |
+| Install | `3tears[snapshot]` (pyarrow and duckdb). The store, its slots and hand-offs, and the pool need pyarrow alone; `MappedTables.connect` and `publish_query` also need duckdb. |
+| Import | `from threetears.core.shared_arrow import SharedArrowStore, SharedArrowPool, JobContext, Parts, HandedTables, merge_parts, merged_rows` |
 | Where the files live | One directory on a memory-backed filesystem: `/dev/shm`, or a Kubernetes `emptyDir` with `medium: Memory`. Never a disk. |
 | Owner | One `SharedArrowStore` per directory, in the serving process. Workers never create or delete anything but their own result slot. |
 | File format | Arrow IPC file format, uncompressed, one file per table, or per part for a table given as `Parts`. A mapped column is the file's bytes. |
+| Layout | `versions/<name>/` holds a version's `MANIFEST` (the files it names) and its lock file; the files live in `parts/<one directory per publish>/`, never written again. Read a version's files with `version_files(root, version)`, never by listing its directory. |
 | Bound | `max_bytes` on the store covers every version, result and hand-off together. Set it below the volume's `sizeLimit`: a pod whose `emptyDir` passes its `sizeLimit` is evicted. |
 | What is charged to the pod | The files' pages, once (tmpfs pages count against the pod's memory limit), plus each process's private memory. |
-| Cleanup | By state, never by time: a version goes when it is not current and nobody holds it; a result goes when it is closed and no table taken from it lives, or its job ends without a claim. A new store clears what no live process holds. |
-| Blocking calls | `publish`, `publish_query`, `claim`, `sweep`, `reserve`, `discard`, `hand`, `release`, `handing`, a lease's `release`, a segment's `close`, a reader's `read` and `SharedSnapshot.publish` write, scan, map or remove files (most also sweep the directory): call them from a thread (`asyncio.to_thread`), never on the event loop. `SharedArrowPool.run` does this for you, and lets go of what a caller that stops waiting was handed. |
-| Shared files | A version published from a `base` hard-links the files it does not rewrite: they exist once, and the store counts them once. |
+| Eviction | An idle worker keeps the version it read last mapped for its next job, and moves that mapping onto each newer version as it is published (only the changed files mapped, the rest reused), so a superseded version goes as soon as no job reads it. A store short of room waits for a let-go still in flight, then refuses only when what it must keep alone does not fit. Every kind of entry declares its policy (`EVICTABLE` or `KEEP`, with why; no default): `threetears.core.eviction.policies_declared(Tier.SHARED)` lists them. |
+| Cleanup | By state, never by time: a version goes when it is not current and nobody holds it, and a part file when the last version naming it goes; a result goes when it is closed and no table taken from it lives, or its job ends without a claim. A new store clears what no live process holds, part files no kept version names among it. |
+| Blocking calls | `publish`, `publish_query`, `claim`, `sweep`, `settle`, `reserve`, `discard`, `hand`, `release`, `handing`, a lease's `release`, and a segment's `close` write, scan, map or remove files (most also sweep the directory): call them from a thread (`asyncio.to_thread`), never on the event loop. `SharedArrowPool.run` does this for you, and lets go of what a caller that stops waiting was handed. |
+| Shared files | A version published from a `base` names the base's files it does not rewrite: they exist once, the store counts them once, and the publish touches none of them. |
+| What a publish costs | The files it writes and one manifest, whatever the version holds besides. The sweep it leaves (superseded versions retired, their files removed) runs after it returns, on the store's own thread, one at a time; `store.settle()` waits for it. A publish short of room sweeps first itself. |
 | Platform | Linux and macOS (`flock`, `mmap`). PSS measurements need Linux. |
 
 ## Give the volume to the pod
@@ -64,11 +67,10 @@ l1 = duckdb.connect()
 l1.execute("CREATE TABLE races AS SELECT 'VA' AS state, 10 AS votes")
 store.publish_query("v2", l1.cursor(), {"races": "SELECT * FROM races"})
 
-# named by a scoped snapshot's epochs, so the same data is the same version
-async def on_change(snapshot) -> None:
+# named by the epochs of the data it holds (scope -> epoch), so the same data is the same version
+async def on_change(epochs: dict[str, int]) -> None:
     def publish() -> None:
-        with snapshot.read_versioned() as read:
-            store.publish_query(epochs_version(read.epochs), read.cursor, {"races": "SELECT * FROM races"})
+        store.publish_query(epochs_version(epochs), l1.cursor(), {"races": "SELECT * FROM races"})
     await asyncio.to_thread(publish)
 ```
 
@@ -78,14 +80,17 @@ async def on_change(snapshot) -> None:
 - A version is staged under a hidden name and renamed into place whole, so a reader never sees half of one.
 - `SharedArrowFullError` means the store would pass `max_bytes`; nothing of the refused version is kept and the
   current one keeps serving.
+- A copy that is only written and never read by the serving process can be held compressed:
+  `DuckDBBackend(compressed=True)` keeps its tables in a DuckDB catalog attached with `COMPRESS` and checkpoints after
+  each write on a thread of its own, off the write's path (the reports' real tables: a quarter of the memory).
 
 ## Publish a change a part at a time
 
 A table given as `Parts` is one file per part (a state's rows, say). Publish the next version from the current one
 with `base=`, naming only the parts that changed: every other part, and every table not named, is the base's own file,
-hard-linked, so a change costs one part's write and one part's memory. Its first read maps only those parts too: the
-serving process's reader and a worker's kept version take every file the two versions share from the mapping they
-had.
+named in the new version's manifest, so a change costs one part's write and one part's memory, at 60 parts or 6,000. Its first read maps only those parts too: a
+worker's kept version is moved onto it as it is published, taking every file the two versions share from the mapping it
+had, and the superseded version is let go.
 
 ```python
 import pyarrow as pa
@@ -110,65 +115,115 @@ store.publish("v2", {"races": Parts(schema, {
 - Every part must have exactly the table's `schema`; a table whose columns changed from the base's is refused
   (`ValueError`): publish it without `base`.
 - `base` is held for the write; a base the store no longer holds raises `LookupError`.
-
-## Publish a scoped snapshot's copy
-
-`threetears.core.collections.shared_snapshot.SharedSnapshot` publishes a scoped snapshot's L1 a scope's part at a
-time: each version is written from one read of the copy, and only the scopes whose epoch moved since the version it
-published last are written again.
+- A version's directory holds its manifest, not its files. To read a part's file yourself (to link it again, to size
+  it), hold the version and look it up:
 
 ```python
-import asyncio
-from threetears.core.collections.shared_snapshot import SharedSnapshot
+from threetears.core.shared_arrow import version_files
 
-shared = SharedSnapshot(store, snapshot_tables)          # the snapshot's SnapshotTable declarations
-
-
-async def on_change() -> None:
-    def publish() -> None:
-        with snapshot.read_versioned() as read:
-            shared.publish(read)                          # named by the read's epochs unless version_name= says
-    await asyncio.to_thread(publish)
+with store.lease("v2"):
+    files = version_files(store.root, "v2")      # {"races@GA.arrow": VersionFile(path, nbytes), ...}
+    ga = files["races@GA.arrow"].path            # map or open it read-only; never write, rename or remove it
+    held = sum(each.nbytes for each in files.values())
 ```
 
-- `extra_tables=` adds tables written whole into every version, from the read (what its epochs are, say).
-- A store whose current version this publisher did not make is written whole.
-- A copy that is only written and never read by the serving process can be held compressed:
-  `DuckDBBackend(compressed=True)` keeps its tables in a DuckDB catalog attached with `COMPRESS` and checkpoints after
-  each write on a thread of its own, off the write's path (the reports' real tables: a quarter of the memory).
+## Merge a group of parts into one
 
-## Read the current version in the serving process
-
-The process that owns the store reads the current version in place through a reader: the same pages its workers map,
-no copy of its own.
+A table kept as many small parts (one per load run, say) merges neighbouring parts into one, so readers map fewer
+files and a publish names fewer parts. `merge_parts` returns the `Parts` to publish on the version: the group's parts
+are dropped, every other part is the base's own file, and the merged part is written from the group's
+mapped files as the publish reaches it. A merge writes the group's bytes once and nothing else.
 
 ```python
-import asyncio
+from threetears.core.shared_arrow import merge_parts
 
-reader = store.reader(config={"threads": 2})
+# runs r0000 .. r0009 of v7 become one part, r0000.1; the rest of v7 is kept as it is
+store.publish("v8", {"lsf": merge_parts(store, "v7", "lsf", [f"r{i:04d}" for i in range(10)], "r0000.1")}, base="v7")
 
-
-def total(state: str) -> int:
-    with reader.read() as read:                           # the version current as the read opens
-        return read.cursor.execute("SELECT sum(votes) FROM races WHERE state = ?", [state]).fetchone()[0]
-
-
-async def handler(state: str) -> int:
-    return await asyncio.to_thread(total, state)
+# a level up: merged parts merge again the same way
+store.publish("v9", {"lsf": merge_parts(store, "v8", "lsf", ["r0000.1", "r0010.1"], "r0000.2")}, base="v8")
 ```
 
-- A read keeps its version for its block, whatever is published meanwhile; the next read takes the new one.
-- The store tells its readers after each publish: a superseded version goes as soon as its last read ends, so two
-  versions are held only while a read of the old one is open.
-- `read.cursor` is a DuckDB cursor with every table as a view over its mapped Arrow; `read.tables` the tables.
-- A reader runs as many reads at once as keep reads x DuckDB `threads` within the process's usable cores (its cgroup
-  quota within its CPU affinity); a read past that waits its turn off the loop, at most `admit_wait` seconds (30), then
-  raises `TimeoutError`. More engine threads than cores leave a read thread that holds the interpreter lock preempted,
-  and the event loop waits for it.
-- `threads` unset is 2, set on the connection explicitly (never DuckDB's default of every core), so what runs is what
-  the slots were counted from.
-- `reader.status()` gives the version held, its open reads, the reads and mappings so far, and the slots with the
-  reads running in them (`in_flight`) and waiting (`queued`). Close the reader when done.
+- Readers see the same rows in the same order before and after. That holds because a merge takes neighbours only:
+  the group must be a run in part-name order, and the merged name must sort into the run's place (`f"{first}.1"`
+  sorts after `first` and before the next part, since `.` sorts before every digit and letter). Anything else is
+  refused (`ValueError`), as is a group of fewer than two parts; a part the version does not hold raises `LookupError`.
+- Run it where the store is owned (the serving process, on a thread: the write is Arrow IPC and releases the
+  interpreter lock).
+- In a worker process, merge into a result instead. `merged_rows(root, version, table, names)` opens the group's
+  rows as one reader and holds the version's shared lock while it reads (the serving process holds a lease on the
+  version for the job, as for any read). Write it into the job's slot, then link the claimed file as the part:
+
+```python
+# worker process
+slot.write({"merged": merged_rows(root, "v7", "lsf", names)()})
+
+# serving process, on a thread
+segment = store.claim(slot)
+store.publish("v8", {"lsf": Parts(schema, {**dict.fromkeys(names), "r0000.1": segment.files["merged"]})}, base="v7")
+segment.close()  # the version holds its own link to the file
+```
+
+- The tiering policy (which groups merge, how many levels, rewriting only the merged part that holds a dropped run)
+  is the caller's. These two calls are the only primitive it needs.
+
+## Know which columns a write moved
+
+A memo over a version (reuse a query's answer while what it read did not move) needs to know which columns of a part
+a write changed. Stamp each part as the worker writes it: a column keeps the token of the base version's same part
+only when that part holds as many rows and the column is equal to it position by position (values, nulls, type);
+every other column, and every column of a part with no base, takes a fresh token. A reader then prints a read from
+the files' footers alone, no row read again.
+
+```python
+from threetears.core.shared_arrow import column_print, stamping, version_files
+
+# worker process (the job holds a lease on v1): a step's name "races.GA" is v1's file races@GA.arrow
+base = version_files(root, "v1")
+
+def base_of(name: str):
+    held = base.get(name.replace(".", "@", 1) + ".arrow")
+    return held.path if held else None
+
+with slot.writing() as write:
+    stamping(write, base_of)({"races.GA": ga_rows})    # a pa.Table is stamped; a reader or an opener is not
+
+# serving process, on a thread: link the claimed file as the part, then print what a query reads of it
+segment = store.claim(slot)
+store.publish("v2", {"races": Parts(schema, {"GA": segment.files["races.GA"]})}, base="v1")
+segment.close()
+with store.lease("v2"):
+    printed = column_print(version_files(store.root, "v2")["races@GA.arrow"].path, ["state", "votes"])
+```
+
+- A print is `"<row token>|column=token;..."`. A file holding no tokens (a cold start's publish, a merge, a file
+  written before tokens) prints as its identity: any write moves it.
+- Two reads whose parts' row tokens and tokens of the columns read are equal read the same rows of those columns, in
+  the same order.
+- `file_tokens(path)` reads a file's footer once per process (kept by path, inode, size and modified time). It
+  blocks: call it off the loop. Stamping compares in Arrow's C++ over the mapped base: run it in the worker.
+
+## Query the current version from the serving process
+
+The serving process never runs DuckDB over the store: no cursor, no engine thread. A query goes to a query worker
+through `CopyQueries` (`threetears.core.collections.copy_queries`), and its answer comes back as shared Arrow.
+
+```python
+from threetears.core.collections.copy_queries import CopyQueries
+
+queries = CopyQueries(store, workers=2)
+
+
+async def total(state: str) -> int:
+    async with await queries.run("SELECT sum(votes) AS votes FROM races WHERE state = ?", [state]) as answer:
+        return answer.table.column("votes")[0].as_py()
+```
+
+- A query reads the version current as it is submitted, leased until its answer is mapped; `answer.version` names it.
+- `queries.lookup(table, keys, key)` finds rows by key in Arrow's hash kernels, in a worker.
+- `queries.current()` leases the current version with its mark, no DuckDB: what a reader pins to run jobs over one
+  state (`queries.run_job(job, args, version=...)`).
+- Close the pool when done (`await queries.close()`).
 
 ## Run jobs in workers over the current version
 
@@ -198,12 +253,19 @@ async def main() -> None:
         await pool.close()
 ```
 
-- Workers are spawned (never forked) once and kept. One whose private memory passes `private_bytes` after a job is
-  replaced, so what it allocated goes back to the system. Pass `initializer=` to size its thread pools to its CPU
-  share.
-- `run` leases the version current at submission (or `read="v1"` for a named one, `read=False` for none) and holds it
-  until the worker is done with it, even if the caller stops waiting. A newer version published meanwhile does not
-  disturb the job.
+- Workers are forked by multiprocessing's fork server, never by the serving process, and kept. The pool starts the
+  server as it is made (`threetears.core.processes.start_worker_server`), so make the pool as the pod starts or on a
+  thread: that start is the one `fork_exec` of the serving process. Pass `preload=["my_app.jobs"]` to have the server
+  import the jobs' modules once, so a worker starts without imports; only the first server start in a process reads
+  it. One whose private memory passes `private_bytes` after a job is replaced, so what it allocated goes back to the
+  system. Pass `initializer=` to size its thread pools to its CPU share.
+- Each worker exits within a second or so of the serving process dying (a SIGKILL, an OOM kill), and the server after
+  its last worker.
+- At most `workers` jobs run at once; the rest wait their turn. `run(..., reader=True)` marks a job a client waits
+  on: it takes the next free worker ahead of every background job waiting, first come first served within each.
+- `run` leases the version current when a worker is free for the job (or `read="v1"` for a named one, `read=False`
+  for none) and holds it until the worker is done with it, even if the caller stops waiting. A newer version
+  published meanwhile does not disturb the job.
 - `context.version.tables` gives the mapped `pyarrow.Table`s; `context.version.connect(schema=...)` gives a DuckDB
   connection with each table as a view, no row copied.
 - A worker keeps its last version mapped between jobs and lets it go after a job that finds a newer one current.
@@ -345,15 +407,55 @@ Its `held_bytes`, `versions` and `handoffs_held` are what `store.held_bytes()`, 
 `store.handoffs()` find by walking the directory (a file linked into several versions counted once), except for
 what is still being written: a version or hand-off counts once it is renamed into place, and a worker's result
 once it is claimed (until then its open slot shows in `slots_open`). The three walking methods block: call them on a
-thread.
+thread. Right after a publish, the sweep it left may still be running on the store's thread: call `store.settle()`
+(on a thread) first to read the directory as that sweep leaves it.
+
+## Watch its memory: the cache metrics and autosize
+
+The store is the `shared` tier of the cache metric family (`threetears.core.eviction`, the same words and metrics as
+the L1 and the L2), one `name` per store (`SharedArrowStore(..., name=)`, the directory's name by default):
+
+| Metric | What it says |
+|---|---|
+| `threetears_cache_budget_bytes{tier="shared",name}` | the store's `max_bytes` |
+| `threetears_cache_held_bytes{tier="shared",name,policy}`, `threetears_cache_held_entries` | what it holds, in bytes and entries: `policy="keep"` must stay, `policy="evictable"` is only cached |
+| `threetears_cache_evictions_total`, `threetears_cache_evicted_bytes_total` | superseded versions a write short of room waited for idle workers to let go, and their bytes |
+| `threetears_cache_evicted_age_seconds` | how long the last of those had been superseded when it went: large means a worker was slow to move on |
+| `threetears_cache_hits_total`, `threetears_cache_misses_total` | jobs whose worker found its version kept, or mapped it |
+| `threetears_cache_refusals_total` | writes refused (`SharedArrowFullError`): what it must keep alone left no room |
+| `threetears_cache_serving_fallbacks_total{tier="shared",name=<what>}` | work a consumer ran in its serving process (`serving_fallback_counted`) |
+
+Shared-memory autosize (`threetears.core.shm_autosize`) is off by default. A product turns it on with its own settings
+and an actuator (the hub's deploy path; 3tears ships none). Enabled with no actuator, it refuses at startup:
+
+```python
+from threetears.core.shm_autosize import AutosizeSettings, ShmAutosize
+
+autosize = ShmAutosize(
+    AutosizeSettings(enabled=True, product="reports", threshold=0.75, limit_bytes=16 << 30),
+    actuator,  # anything with request(need: SizeRequest) -> None, idempotent by need.request_id
+    volume="/shared-arrow",
+    stores=[store],
+)
+autosize.start()  # a thread of its own; autosize.stop() at shutdown
+```
+
+Every 10 s it measures the volume (`statvfs`), the container's memory (cgroup) and the stores' kept bytes, and
+exports `threetears_cache_volume_used_bytes`, `volume_size_bytes`, `rss_bytes`, `memory_limit_bytes`,
+`requested_bytes` and `autosize_limit_bytes` (`tier="shared"`, `name` the product). When the volume's peak, the
+memory, or a store's kept bytes reach the threshold of its size, limit or budget, it hands the actuator one
+`SizeRequest`: the volume doubled until the peak sits under the threshold, the memory limit raised by the same
+growth, `past_limit` set when it passes the product's limit. Metrics only: page on
+`threetears_cache_requested_bytes > threetears_cache_autosize_limit_bytes` in Grafana.
 
 ## What it saves, measured
 
-`scripts/measure-shared-arrow.py` loads a spec'd set of tables into DuckDB, publishes them, and has N workers scan
+Measured 2026-10-30 by a script retired with the scoped snapshot (`scripts/measure-shared-arrow.py` in the git
+history). It loaded a spec'd set of tables into DuckDB, published them, and had N workers scan
 every column at once, reporting each process's PSS (`/proc/<pid>/smaps_rollup`): one process holding the copy
 (today), that process beside the store and workers (`shared`), each worker loading its own copy (`naive`), and the
-serving process reading the store itself with its DuckDB copy held compressed only to take changes (`store`). Run it
-on Linux with the store on `/dev/shm`.
+serving process reading the store itself with its DuckDB copy held compressed only to take changes (`store`), on Linux
+with the store on `/dev/shm`.
 
 The reports pod's dev tables (9.0M rows, its real DuckDB column types, generated values, each state's rows side by
 side), 2026-10-30:

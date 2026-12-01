@@ -10,7 +10,9 @@ pool-free form of ``areas check --strict`` over the files in this tree:
 
 - every test file is matched by some area's glob;
 - no test file is matched by two areas (the first would take it, hiding the second's glob);
-- every glob matches some test file.
+- every glob matches some test file;
+- every suite that collects the unit tree (``loop_timing`` beside ``default``) divides it by the same areas,
+  so a path's area is the same in either. The integration suite selects its own paths and keeps its own areas.
 
 Globs match as testament matches them: ``fnmatch`` against the file's repo-relative path, where
 ``*`` crosses ``/``. ``packages/scrape/sidecar`` is skipped, as the root pytest config skips it.
@@ -30,14 +32,38 @@ _MANIFEST = _REPO_ROOT / ".testament.toml"
 _IGNORED = ("packages/scrape/sidecar",)
 
 
+def _areas_of(declared: dict[str, object]) -> dict[str, list[str]]:
+    """Return one suite's areas, in declared order.
+
+    :param declared: the suite's table
+    :ptype declared: dict[str, object]
+    :return: each area's name and globs
+    :rtype: dict[str, list[str]]
+    """
+    areas = declared.get("areas", {})
+    assert isinstance(areas, dict)
+    return {str(name): [str(glob) for glob in globs] for name, globs in areas.items()}
+
+
 def _areas() -> dict[str, list[str]]:
     """Return the unit suite's areas, in declared order.
 
     :return: each area's name and globs
     :rtype: dict[str, list[str]]
     """
-    areas = tomllib.loads(_MANIFEST.read_text())["suites"]["default"]["areas"]
-    return {str(name): [str(glob) for glob in globs] for name, globs in areas.items()}
+    return _areas_of(tomllib.loads(_MANIFEST.read_text())["suites"]["default"])
+
+
+def test_every_suite_over_the_unit_tree_divides_into_the_unit_suite_s_areas() -> None:
+    """a suite collecting the unit tree with other areas (or none) would report and select its tests by another map."""
+    suites = tomllib.loads(_MANIFEST.read_text())["suites"]
+    unit_tree = suites["default"]["default_selection"]
+    over_the_unit_tree = {
+        name: _areas_of(declared) for name, declared in suites.items() if declared.get("default_selection") == unit_tree
+    }
+    assert all(list(areas.items()) == list(_areas().items()) for areas in over_the_unit_tree.values()), (
+        over_the_unit_tree
+    )
 
 
 def _test_files() -> list[str]:

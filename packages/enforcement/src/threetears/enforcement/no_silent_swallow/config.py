@@ -49,6 +49,27 @@ _DEFAULT_NOSILENT_MARKER: str = "# NOSILENT:"
 
 _DEFAULT_CONTAIN_NAMES: frozenset[str] = frozenset({"contain"})
 
+#: what a data path's slow form calls: values made Python one by one, rows written as dicts, a request as JSON
+_DEFAULT_SLOW_CALLS: frozenset[str] = frozenset(
+    {
+        "to_pylist",
+        "as_py",
+        "to_pydict",
+        "save_rows",
+        "copy_records_to_table",
+        "python_fields",
+        "arrow_python_rows",
+        "serialize_value",
+        "dumps",
+        "_converted",
+        "_json_text",
+        "_copy_payload",
+    }
+)
+
+#: what counts a slow path (:func:`threetears.observe.slow_path`, and the shared-arrow serving fallback built on it)
+_DEFAULT_SLOW_PATH_COUNTERS: frozenset[str] = frozenset({"slow_path", "serving_fallback_counted"})
+
 
 @dataclass(frozen=True)
 class NoSilentSwallowConfig:
@@ -87,6 +108,13 @@ class NoSilentSwallowConfig:
         violation, so a converted package leaves the list in the same
         change. a package not listed is checked, so a new one starts
         inside the gate.
+    :ivar data_path_modules: repo-relative globs (``*`` crosses directories) naming the data-path modules, where a
+        fallback to a slow path calls :func:`threetears.observe.slow_path` and a marker alone is refused
+        (:mod:`threetears.enforcement.no_silent_swallow.slow_paths`). empty: not checked.
+    :ivar slow_calls: the functions a slow path calls (``to_pylist``, ``save_rows``, ``dumps``, ...).
+    :ivar slow_path_counters: the functions that count a slow path.
+    :ivar slow_by_design: ``("path:qualname", reason)`` for each data path slow by design; a stale entry is
+        reported.
     """
 
     repo_root: Path
@@ -104,3 +132,7 @@ class NoSilentSwallowConfig:
         default_factory=lambda: _DEFAULT_CONTAIN_NAMES,
     )
     uncontained_pending: tuple[str, ...] = ()
+    data_path_modules: tuple[str, ...] = ()
+    slow_calls: frozenset[str] = field(default_factory=lambda: _DEFAULT_SLOW_CALLS)
+    slow_path_counters: frozenset[str] = field(default_factory=lambda: _DEFAULT_SLOW_PATH_COUNTERS)
+    slow_by_design: tuple[tuple[str, str], ...] = ()

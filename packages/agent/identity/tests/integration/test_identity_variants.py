@@ -11,8 +11,9 @@ rule is a partial unique index, and only Postgres enforces it.
 
 from __future__ import annotations
 
+import re
 import uuid
-from typing import Any
+from typing import Any, TypedDict
 
 import asyncpg
 import pytest
@@ -44,7 +45,7 @@ async def _apply_through_v002(url: str, schema: str) -> None:
         pkg.version(1)(create_identity_versions_table)
         pkg.version(2)(add_wants_needs_block_keys)
         runner.register(pkg)
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
+        await runner.apply_for_agent_schema(AsyncpgStore(conn))
     finally:
         await conn.close()
 
@@ -56,7 +57,9 @@ async def _indexes(url: str, schema: str) -> dict[str, str]:
             "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = 'identity_versions'",
             schema,
         )
-        return {r["indexname"]: r["indexdef"] for r in rows}
+        # YugabyteDB spells each key column's sharding (``agent_id HASH, customer_id ASC``); PostgreSQL spells none.
+        # Read alike, the columns and their DESC are what is compared
+        return {r["indexname"]: re.sub(r" (?:HASH|ASC)\b", "", r["indexdef"]) for r in rows}
     finally:
         await conn.close()
 
@@ -90,6 +93,10 @@ async def test_upgrade_keeps_every_row_as_the_block_itself(pg_schema: tuple[str,
     assert "(agent_id, customer_id, user_id, block_key, variant)" in after["uq_identity_active_per_variant"]
     assert "WHERE (status = 'active'" in after["uq_identity_active_per_variant"]
     assert "(agent_id, user_id, block_key, variant, date_created DESC)" in after["idx_identity_variant_history"]
+    # v004: the pending queue's index holds its order, and the one it covers is gone
+    assert "idx_identity_pending" not in after
+    assert "(agent_id, user_id, date_created)" in after["idx_identity_pending_created"]
+    assert "WHERE (status = 'proposed'" in after["idx_identity_pending_created"]
 
     pool = await make_pool(url, schema)
     try:
@@ -106,6 +113,15 @@ async def _stack(pg_schema: tuple[str, str]) -> tuple[Any, Any]:
     pool = await make_pool(url, schema)
     coll, _l1 = build_collection(pool, InMemoryNatsBus())
     return coll, pool
+
+
+class _Seed(TypedDict):
+    """the owner and block every seed in a test shares."""
+
+    agent_id: uuid.UUID
+    customer_id: uuid.UUID
+    user_id: uuid.UUID
+    block_key: str
 
 
 def _kw(**extra: Any) -> dict[str, Any]:
@@ -204,7 +220,7 @@ async def test_seed_imports_each_variant_on_its_own(pg_schema: tuple[str, str]) 
     coll, pool = await _stack(pg_schema)
     authz = owner_authorizer()
     try:
-        seed = dict(agent_id=_AGENT, customer_id=_CUST, user_id=_USER, block_key=_BLOCK)
+        seed = _Seed(agent_id=_AGENT, customer_id=_CUST, user_id=_USER, block_key=_BLOCK)
         base = await lifecycle.seed_active(coll, authz, content="base", **seed)
         alt = await lifecycle.seed_active(coll, authz, content="alt", variant="alt", **seed)
         again = await lifecycle.seed_active(coll, authz, content="ignored", variant="alt", **seed)

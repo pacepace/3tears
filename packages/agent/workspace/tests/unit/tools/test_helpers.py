@@ -20,7 +20,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from threetears.agent.workspace.tools import helpers as helpers_module
+from threetears.agent.workspace import pin as pin_module
+
 from threetears.agent.workspace.tools.helpers import (
     NoWorkspacePinned,
     Sha256Mismatch,
@@ -34,11 +35,15 @@ from packages.agent.workspace.tests.helpers.asyncpg_shims import (
     FakeAsyncpgConnection,
     FakeAsyncpgPool,
     FakeAsyncpgTransaction,
+    asks_journal_max,
 )
+from threetears.agent.workspace.entities import Workspace
 from packages.agent.workspace.tests.helpers.workspace_shims import (
     FakeWorkspaceCollection,
     FakeWorkspaceContext,
-    FakeWorkspaceEntity,
+    FakeWorkspaceFileCollection,
+    FakeWorkspaceFileVersionCollection,
+    make_workspace,
 )
 
 
@@ -47,40 +52,25 @@ from packages.agent.workspace.tests.helpers.workspace_shims import (
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class _FakeWorkspaceEntity(FakeWorkspaceEntity):
-    """minimal stand-in for :class:`Workspace` exposing id, name, delete flag."""
-
-    id: UUID
-    name: str
-    agent_id: UUID = field(default_factory=uuid4)
-    date_deleted: datetime | None = None
-
-    @property
-    def namespace_name(self) -> str:
-        """canonical workspace namespace name (WS-ACL-06)."""
-        return f"workspace.{self.id}"
-
-
 class _FakeWorkspaceCollection(FakeWorkspaceCollection):
     """records lookups and serves entities by either name or id."""
 
     def __init__(
         self,
-        entities: list[_FakeWorkspaceEntity] | None = None,
+        entities: list[Workspace] | None = None,
     ) -> None:
         self._entities = entities or []
         self.by_name_calls: list[tuple[UUID, str]] = []
         self.by_id_calls: list[tuple[UUID, UUID]] = []
 
-    async def find_by_agent_and_name(self, agent_id: UUID, name: str) -> _FakeWorkspaceEntity | None:
+    async def find_by_agent_and_name(self, agent_id: UUID, name: str) -> Workspace | None:
         self.by_name_calls.append((agent_id, name))
         for e in self._entities:
             if e.name == name:
                 return e
         return None
 
-    async def find_by_id_and_agent(self, workspace_id: UUID, agent_id: UUID) -> _FakeWorkspaceEntity | None:
+    async def find_by_id_and_agent(self, workspace_id: UUID, agent_id: UUID) -> Workspace | None:
         self.by_id_calls.append((workspace_id, agent_id))
         for e in self._entities:
             if e.id == workspace_id:
@@ -108,7 +98,7 @@ class _FakePin:
 async def test_resolve_workspace_explicit_name_hits() -> None:
     """non-empty workspace_arg drives a by-name lookup."""
     agent_id = uuid4()
-    target = _FakeWorkspaceEntity(id=uuid4(), name="alpha")
+    target = make_workspace(id=uuid4(), name="alpha")
     workspaces = _FakeWorkspaceCollection([target])
 
     result = await resolve_workspace("alpha", _FakeContext(), workspaces, agent_id)
@@ -136,7 +126,7 @@ async def test_resolve_workspace_no_arg_no_pin_raises(
     async def _stub_get_pin(context: Any) -> Any:
         return None
 
-    monkeypatch.setattr(helpers_module.pin_module, "get_pin", _stub_get_pin)
+    monkeypatch.setattr(pin_module, "get_pin", _stub_get_pin)
     workspaces = _FakeWorkspaceCollection([])
     with pytest.raises(NoWorkspacePinned):
         await resolve_workspace(None, _FakeContext(), workspaces, uuid4())
@@ -148,13 +138,13 @@ async def test_resolve_workspace_pin_fallback_hits(
 ) -> None:
     """empty workspace_arg + pin -> by-id lookup under agent."""
     agent_id = uuid4()
-    pinned = _FakeWorkspaceEntity(id=uuid4(), name="pinned")
+    pinned = make_workspace(id=uuid4(), name="pinned")
     workspaces = _FakeWorkspaceCollection([pinned])
 
     async def _stub_get_pin(context: Any) -> _FakePin:
         return _FakePin(workspace_id=pinned.id, workspace_name=pinned.name)
 
-    monkeypatch.setattr(helpers_module.pin_module, "get_pin", _stub_get_pin)
+    monkeypatch.setattr(pin_module, "get_pin", _stub_get_pin)
 
     result = await resolve_workspace(None, _FakeContext(), workspaces, agent_id)
 
@@ -173,7 +163,7 @@ async def test_resolve_workspace_pin_stale_raises(
     async def _stub_get_pin(context: Any) -> _FakePin:
         return _FakePin(workspace_id=uuid4(), workspace_name="gone")
 
-    monkeypatch.setattr(helpers_module.pin_module, "get_pin", _stub_get_pin)
+    monkeypatch.setattr(pin_module, "get_pin", _stub_get_pin)
 
     with pytest.raises(WorkspaceNotFound) as excinfo:
         await resolve_workspace(None, _FakeContext(), workspaces, uuid4())
@@ -183,7 +173,7 @@ async def test_resolve_workspace_pin_stale_raises(
 @pytest.mark.asyncio
 async def test_resolve_workspace_soft_deleted_raises() -> None:
     """soft-deleted entity resolved by name raises WorkspaceNotFound."""
-    deleted = _FakeWorkspaceEntity(id=uuid4(), name="rip", date_deleted=datetime.now(UTC))
+    deleted = make_workspace(id=uuid4(), name="rip", date_deleted=datetime.now(UTC))
     workspaces = _FakeWorkspaceCollection([deleted])
 
     with pytest.raises(WorkspaceNotFound) as excinfo:
@@ -232,6 +222,12 @@ class _FakeConnection(FakeAsyncpgConnection):
         self.executions.append((query, args, self.transaction_open))
         return "INSERT 0 1"
 
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        """the head read is a keyed point read (``threetears.core.keyed.read_row``): one statement sent through
+        ``fetch``, its first row taken. Answered here as :meth:`fetchrow` answers the same statement."""
+        row = await self.fetchrow(query, *args)
+        return [] if row is None else [row]
+
     async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
         """dispatch by SQL shape: head SELECT returns head_row; journal-max
         SELECT returns a row with ``max_version``; all other queries return
@@ -239,7 +235,7 @@ class _FakeConnection(FakeAsyncpgConnection):
         """
         self.fetchrows.append((query, args, self.transaction_open))
         result: dict[str, Any] | None
-        if "COALESCE(MAX(version)" in query:
+        if asks_journal_max(query):
             result = {"max_version": self.journal_max_version}
         else:
             result = self.head_row
@@ -265,8 +261,8 @@ class _FakePool(FakeAsyncpgPool):
         return _FakeAcquireCM(conn=self.conn)
 
 
-def _fake_workspace() -> _FakeWorkspaceEntity:
-    return _FakeWorkspaceEntity(id=uuid4(), name="ws")
+def _fake_workspace() -> Workspace:
+    return make_workspace(id=uuid4(), name="ws")
 
 
 @pytest.mark.asyncio
@@ -286,9 +282,9 @@ async def test_write_file_atomic_new_file_inserts_at_version_one() -> None:
         actor_id=actor,
         correlation_id=corr,
         expected_sha256=None,
-        workspace_file_collection=None,
-        workspace_file_version_collection=None,
-        workspace_collection=None,
+        workspace_file_collection=FakeWorkspaceFileCollection(),
+        workspace_file_version_collection=FakeWorkspaceFileVersionCollection(),
+        workspace_collection=FakeWorkspaceCollection(),
     )
 
     assert new_version == 1
@@ -306,7 +302,7 @@ async def test_write_file_atomic_new_file_inserts_at_version_one() -> None:
     order = [e[0] for e in pool.conn.executions]
     assert "INSERT INTO workspace_file_versions" in order[0]
     assert "INSERT INTO workspace_files" in order[1]
-    assert "UPDATE workspaces" in order[2]
+    assert order[2].startswith('UPDATE "workspaces"')
     # transaction entered + exited exactly once
     assert len(pool.conn.transactions) == 1
     assert pool.conn.transactions[0].entered is True
@@ -333,9 +329,9 @@ async def test_write_file_atomic_existing_file_bumps_version() -> None:
         actor_id=uuid4(),
         correlation_id=uuid4(),
         expected_sha256=None,
-        workspace_file_collection=None,
-        workspace_file_version_collection=None,
-        workspace_collection=None,
+        workspace_file_collection=FakeWorkspaceFileCollection(),
+        workspace_file_version_collection=FakeWorkspaceFileVersionCollection(),
+        workspace_collection=FakeWorkspaceCollection(),
     )
     assert new_version == 4
     # journal row insert used action="update"
@@ -367,9 +363,9 @@ async def test_write_file_atomic_occ_success_passes_sha() -> None:
         actor_id=uuid4(),
         correlation_id=uuid4(),
         expected_sha256="b" * 64,
-        workspace_file_collection=None,
-        workspace_file_version_collection=None,
-        workspace_collection=None,
+        workspace_file_collection=FakeWorkspaceFileCollection(),
+        workspace_file_version_collection=FakeWorkspaceFileVersionCollection(),
+        workspace_collection=FakeWorkspaceCollection(),
     )
     assert new_version == 8
     assert len(pool.conn.executions) == 3
@@ -395,9 +391,9 @@ async def test_write_file_atomic_occ_mismatch_raises_and_aborts_tx() -> None:
             actor_id=uuid4(),
             correlation_id=uuid4(),
             expected_sha256="d" * 64,
-            workspace_file_collection=None,
-            workspace_file_version_collection=None,
-            workspace_collection=None,
+            workspace_file_collection=FakeWorkspaceFileCollection(),
+            workspace_file_version_collection=FakeWorkspaceFileVersionCollection(),
+            workspace_collection=FakeWorkspaceCollection(),
         )
     assert excinfo.value.expected == "d" * 64
     assert excinfo.value.current == "c" * 64
@@ -425,9 +421,9 @@ async def test_write_file_atomic_occ_mismatch_absent_reports_none_current() -> N
             actor_id=uuid4(),
             correlation_id=uuid4(),
             expected_sha256="e" * 64,
-            workspace_file_collection=None,
-            workspace_file_version_collection=None,
-            workspace_collection=None,
+            workspace_file_collection=FakeWorkspaceFileCollection(),
+            workspace_file_version_collection=FakeWorkspaceFileVersionCollection(),
+            workspace_collection=FakeWorkspaceCollection(),
         )
     assert excinfo.value.current is None
     assert excinfo.value.expected == "e" * 64
@@ -447,12 +443,12 @@ async def test_write_file_atomic_workspace_update_uses_greatest_semantics() -> N
         actor_id=uuid4(),
         correlation_id=uuid4(),
         expected_sha256=None,
-        workspace_file_collection=None,
-        workspace_file_version_collection=None,
-        workspace_collection=None,
+        workspace_file_collection=FakeWorkspaceFileCollection(),
+        workspace_file_version_collection=FakeWorkspaceFileVersionCollection(),
+        workspace_collection=FakeWorkspaceCollection(),
     )
     update_sql, update_args, _ = pool.conn.executions[2]
-    assert "UPDATE workspaces" in update_sql
+    assert update_sql.startswith('UPDATE "workspaces" SET "current_version" = GREATEST(current_version, $1)')
     assert "GREATEST(current_version" in update_sql
     # args positions: new_version, now, workspace_id
     assert update_args[0] == 1
@@ -480,6 +476,12 @@ class _RefQueryConnection:
         self._row = row
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
 
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        """the head read is a keyed point read (``threetears.core.keyed.read_row``): one statement sent through
+        ``fetch``, its first row taken. Answered here as :meth:`fetchrow` answers the same statement."""
+        row = await self.fetchrow(query, *args)
+        return [] if row is None else [row]
+
     async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
         self.calls.append((query, args))
         return self._row
@@ -495,8 +497,9 @@ async def test_resolve_ref_head_selects_newest_version_row() -> None:
     assert result == row
     assert len(conn.calls) == 1
     sql, args = conn.calls[0]
-    assert "ORDER BY version DESC" in sql
-    assert "LIMIT 1" in sql
+    assert 'ORDER BY t."version" DESC' in sql
+    # a page of one: one row asked, and one more to tell whether a next page holds any
+    assert sql.endswith("LIMIT 2")
     assert args == (workspace_id, "a.txt")
 
 
@@ -509,7 +512,7 @@ async def test_resolve_ref_integer_selects_by_exact_version() -> None:
     result = await resolve_ref(conn, workspace_id, "a.txt", 3)
     assert result == row
     sql, args = conn.calls[0]
-    assert "AND version = $3" in sql
+    assert 't."version" = $3' in sql
     assert args == (workspace_id, "a.txt", 3)
 
 
@@ -522,7 +525,7 @@ async def test_resolve_ref_digit_string_treated_as_int() -> None:
     result = await resolve_ref(conn, workspace_id, "a.txt", "7")
     assert result == row
     sql, args = conn.calls[0]
-    assert "AND version = $3" in sql
+    assert 't."version" = $3' in sql
     assert args == (workspace_id, "a.txt", 7)
 
 
@@ -535,9 +538,9 @@ async def test_resolve_ref_non_numeric_string_treated_as_checkpoint_label() -> N
     result = await resolve_ref(conn, workspace_id, "a.txt", "v1-release")
     assert result == row
     sql, args = conn.calls[0]
-    assert "action = 'checkpoint'" in sql
-    assert "label = $3" in sql
-    assert args == (workspace_id, "a.txt", "v1-release")
+    assert 't."action" = $3' in sql
+    assert 't."label" = $4' in sql
+    assert args == (workspace_id, "a.txt", "checkpoint", "v1-release")
 
 
 @pytest.mark.asyncio

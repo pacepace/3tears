@@ -8,8 +8,8 @@ reaches L3 through the seam ``fetch_from_store`` / ``save_to_store`` / ``delete_
 **SQL-free** contract (``fetch_one`` / ``upsert`` / ``delete``).
 
 This is the base a deploying app subclasses to back a collection with a non-SQL durable
-tier: scriob's git content store (a ``GitL3Backend`` implementing ``DurableStore`` over a
-working tree) drops in here, and the same L1/L2 cache + cross-pod invalidation machinery
+tier: the git store (``GitDurableStore``, implementing ``DurableStore`` over a working
+tree) drops in here, and the same L1/L2 cache + cross-pod invalidation machinery
 runs unchanged. ``l3_pool`` (the raw-SQL transport) is unused and stays ``None``.
 
 Subclasses supply :attr:`table_name`, :attr:`entity_class`, :attr:`primary_key_column`,
@@ -37,10 +37,15 @@ __all__ = ["DurableStoreCollection"]
 class DurableStoreCollection(BaseCollection[EntityT], Generic[EntityT]):
     """A :class:`BaseCollection` whose L3 tier is a structured :class:`DurableStore`.
 
-    :param durable_store: the structured durable backend (e.g. a ``SqlL3Backend`` or a
-        ``GitL3Backend``). The collection's L3 CRUD routes through its
+    :param durable_store: the structured durable backend (a ``SqlL3Backend``, a
+        ``SqliteL3Backend`` or a ``GitDurableStore``). The collection's L3 CRUD routes through its
         ``fetch_one`` / ``upsert`` / ``delete``; no SQL string is ever constructed here.
     :ptype durable_store: DurableStore
+    :param store_table: the name the store knows the table by, when it is not :attr:`table_name`: the caches
+        (L1, L2, the cross-pod invalidation) key by :attr:`table_name`, the store by this. A store laid out by a
+        bare name (a git layout's ``scenes``) behind many collections each cached under a name of its own
+        (``story_1_scenes``, ``story_2_scenes``) takes this; ``None`` (the default) is :attr:`table_name`
+    :ptype store_table: str | None
     """
 
     #: Conflict policy for the L3 upsert; subclasses may override (``"update"`` / ``"ignore"`` / ``"raise"``).
@@ -53,9 +58,24 @@ class DurableStoreCollection(BaseCollection[EntityT], Generic[EntityT]):
         durable_store: DurableStore,
         nats_client: Any = NATS_CLIENT_FROM_REGISTRY,
         write_buffer: Any = None,
+        *,
+        store_table: str | None = None,
     ) -> None:
+        if store_table == "":
+            raise ValueError("store_table must name a table; leave it None for the collection's own table_name")
         self._durable_store = durable_store
+        self._store_table = store_table
         super().__init__(registry, config, nats_client, write_buffer)
+
+    @property
+    def store_table(self) -> str:
+        """the name the durable store knows this collection's table by: ``store_table`` as given, else
+        :attr:`table_name`.
+
+        :return: the store's table name
+        :rtype: str
+        """
+        return self._store_table if self._store_table is not None else self.table_name
 
     def _pk_mapping(self, entity_id: Any) -> dict[str, Any]:
         """The pk as a column→value mapping, normalised for single- or composite-pk."""
@@ -63,7 +83,7 @@ class DurableStoreCollection(BaseCollection[EntityT], Generic[EntityT]):
 
     async def fetch_from_store(self, entity_id: Any) -> dict[str, Any] | None:
         """Read the entity from L3 via the structured ``DurableStore.fetch_one`` (no SQL)."""
-        return await self._durable_store.fetch_one(self.table_name, self._pk_mapping(entity_id))
+        return await self._durable_store.fetch_one(self.store_table, self._pk_mapping(entity_id))
 
     async def save_to_store(
         self, data: dict[str, Any], original_timestamp: datetime | None = None, *, conn: Any = None
@@ -76,16 +96,16 @@ class DurableStoreCollection(BaseCollection[EntityT], Generic[EntityT]):
         implements ``transaction()`` needs the handle to know which batch a write belongs to.
 
         This used to be discarded on the reasoning that a structured ``DurableStore`` owns its
-        own atomicity and a git backend has no connection to bind to. That holds for git, which
-        does not implement ``transaction()`` and is served by the per-entity degrade. It does
-        not hold for a backend whose ``transaction()`` is a batch accumulator — dropping the
-        handle left the accumulator empty, every write executed on its own, and the batch path
-        silently produced per-entity durable writes. ``DurableStore.upsert`` declares ``conn``
+        own atomicity. It does not hold for a backend whose ``transaction()`` is a batch
+        accumulator, which the git store's is: its ``transaction()`` is a change set, and the
+        handle is how each write joins it. Dropping the handle left the accumulator empty, every
+        write executed on its own (on git, one commit per row), and the batch path silently
+        produced per-entity durable writes. ``DurableStore.upsert`` declares ``conn``
         precisely so the structured layer can participate; a backend that has no use for it
         ignores it, which is what the protocol already asks of a non-transactional store.
         """
         return await self._durable_store.upsert(
-            self.table_name,
+            self.store_table,
             data,
             pk=self.primary_key_columns,
             on_conflict=self.on_conflict,
@@ -107,7 +127,7 @@ class DurableStoreCollection(BaseCollection[EntityT], Generic[EntityT]):
         :rtype: list[EntityT]
         """
         ticket = self.scan_ticket()
-        rows = await self._durable_store.scan(self.table_name, dict(filters or {}))
+        rows = await self._durable_store.scan(self.store_table, dict(filters or {}))
         entities: builtins.list[EntityT] = []
         for row in rows:
             self.write_to_cache_sync(row, read_since=ticket)
@@ -116,7 +136,34 @@ class DurableStoreCollection(BaseCollection[EntityT], Generic[EntityT]):
 
     async def delete_from_store(self, entity_id: Any) -> None:
         """Delete the entity from L3 via the structured ``DurableStore.delete`` (no SQL)."""
-        await self._durable_store.delete(self.table_name, self._pk_mapping(entity_id))
+        await self._durable_store.delete(self.store_table, self._pk_mapping(entity_id))
+
+    async def fetch_from_store_in_transaction(self, entity_id: Any, *, conn: Any) -> dict[str, Any] | None:
+        """Read the entity's row as the caller's transaction (``conn``) sees it, via ``DurableStore.fetch_one``.
+
+        What a delete on the caller's transaction reads before the row goes, so its broadcast carries the declared
+        :attr:`invalidation_columns` of the row removed.
+
+        :param entity_id: the key
+        :ptype entity_id: Any
+        :param conn: the caller's connection or change set, with its transaction open
+        :ptype conn: Any
+        :return: the row, or ``None`` when the store holds none
+        :rtype: dict[str, Any] | None
+        """
+        return await self._durable_store.fetch_one(self.store_table, self._pk_mapping(entity_id), conn=conn)
+
+    async def delete_from_store_on(self, entity_id: Any, *, conn: Any) -> None:
+        """Delete the entity from L3 on the caller's transaction via ``DurableStore.delete(conn=...)`` (no SQL).
+
+        :param entity_id: the key
+        :ptype entity_id: Any
+        :param conn: the caller's connection or change set, with its transaction open
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        """
+        await self._durable_store.delete(self.store_table, self._pk_mapping(entity_id), conn=conn)
 
     def serialize(self, data: dict[str, Any]) -> bytes:
         """Default L2 codec: canonical JSON bytes. Override for a domain codec."""

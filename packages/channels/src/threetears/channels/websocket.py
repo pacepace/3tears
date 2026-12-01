@@ -28,7 +28,7 @@ import asyncio
 import json
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from uuid import UUID, uuid7
@@ -38,6 +38,7 @@ from pydantic import ValidationError
 from threetears.agent.acl import AccessDenied, authorize_on_entity
 from threetears.channels.frames import Frame, OpRejected, RoomAccessRequest
 from threetears.channels.protocol import ChannelMessage, ChannelResponse
+from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
 
@@ -221,7 +222,8 @@ class _RoomConnection:
     :ivar websocket: the live socket
     :ivar user_id: authenticated principal
     :ivar customer_id: the principal's customer
-    :ivar joined_rooms: rooms this connection is currently a member of
+    :ivar joined_rooms: rooms this connection is currently a member of: a frozenset replaced whole, never changed in
+        place, since evictions reach it from outside the socket's own loop (Pace, decision 45)
     :ivar lock: serializes room actions and evictions on this connection
     :ivar expires_at: unix seconds at which the connection's credential expires (the validator's
         ``exp`` claim), or ``None`` when the validator reported none
@@ -236,7 +238,7 @@ class _RoomConnection:
     websocket: Any
     user_id: str
     customer_id: str
-    joined_rooms: set[str] = field(default_factory=set)
+    joined_rooms: frozenset[str] = frozenset()
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     expires_at: float | None = None
     heard_from_peer: bool = True
@@ -431,7 +433,8 @@ class ConnectionRegistry:
 
     def __init__(self) -> None:
         """initialize the empty, lock-guarded connection map."""
-        self._connections: dict[str, list[Any]] = {}
+        # a read-only snapshot of tuples, replaced whole under the lock (threetears.core.frozen_state)
+        self._connections: Mapping[str, tuple[Any, ...]] = EMPTY
         self._lock = threading.Lock()
 
     def register(self, user_id: str, websocket: Any) -> None:
@@ -445,7 +448,8 @@ class ConnectionRegistry:
         :rtype: None
         """
         with self._lock:
-            self._connections.setdefault(user_id, []).append(websocket)
+            held = self._connections.get(user_id, ())
+            self._connections = with_entry(self._connections, user_id, (*held, websocket))
 
     def unregister(self, user_id: str, websocket: Any) -> None:
         """remove a user's live socket handle.
@@ -465,9 +469,11 @@ class ConnectionRegistry:
             connections = self._connections.get(user_id)
             if connections is None:
                 return
-            try:
-                connections.remove(websocket)
-            except ValueError:
+            if websocket in connections:
+                # the first equal handle goes, as list.remove did
+                at = connections.index(websocket)
+                connections = (*connections[:at], *connections[at + 1 :])
+            else:
                 # Not in this user's list: a double-unregister, or a socket registered under a
                 # different user_id. Falls through to the empty-list cleanup below rather than
                 # returning early, which used to strand an empty list keyed by user_id forever.
@@ -475,8 +481,10 @@ class ConnectionRegistry:
                     "unregister for a socket that was not in the user's connection list",
                     extra={"extra_data": {"user_id": user_id}},
                 )
-            if not connections:
-                del self._connections[user_id]
+            if connections:
+                self._connections = with_entry(self._connections, user_id, connections)
+            else:
+                self._connections = without_entry(self._connections, user_id)
 
     def get_connections(self, user_id: str) -> list[Any]:
         """return a snapshot of a user's live socket handles.
@@ -491,7 +499,7 @@ class ConnectionRegistry:
         :rtype: list[Any]
         """
         with self._lock:
-            return list(self._connections.get(user_id, []))
+            return list(self._connections.get(user_id, ()))
 
 
 async def _stop_both(tasks: tuple[asyncio.Task[None], ...]) -> None:
@@ -674,7 +682,8 @@ class WebSocketHandler:
         # connection_id -> the live connection's identity + joined rooms, so a
         # room's members can be evicted from outside their message loops.
         # guarded like ``ConnectionRegistry``: reads take a snapshot.
-        self._connections: dict[str, _RoomConnection] = {}
+        # a read-only snapshot replaced whole under the lock (threetears.core.frozen_state)
+        self._connections: Mapping[str, _RoomConnection] = EMPTY
         self._connections_lock = threading.Lock()
 
     async def handle_connection(self, websocket: Any) -> None:
@@ -728,7 +737,7 @@ class WebSocketHandler:
             websocket=websocket, user_id=user_id, customer_id=customer_id, expires_at=expires_at
         )
         with self._connections_lock:
-            self._connections[connection_id] = connection
+            self._connections = with_entry(self._connections, connection_id, connection)
 
         try:
             # resume-on-connect (design T3-D4): if the client carries a resume
@@ -738,13 +747,13 @@ class WebSocketHandler:
             await self._serve(websocket, user_id, customer_id, connection_id, connection)
         finally:
             with self._connections_lock:
-                self._connections.pop(connection_id, None)
+                self._connections = without_entry(self._connections, connection_id)
             self.registry.unregister(user_id, websocket)
             # under the room lock, so an eviction in flight finishes first and
             # a room it already left is not left a second time.
             async with connection.lock:
                 rooms_to_leave = sorted(connection.joined_rooms)
-                connection.joined_rooms.clear()
+                connection.joined_rooms = frozenset()
                 if self._room_fanout is not None:
                     for room_id in rooms_to_leave:
                         try:
@@ -1410,7 +1419,7 @@ class WebSocketHandler:
         if frame.type == "join":
             await self._handle_join(websocket, frame, connection_id, connection)
         elif frame.type == "leave":
-            await self._handle_leave(frame, connection_id, connection.joined_rooms)
+            await self._handle_leave(frame, connection_id, connection)
         elif frame.type == "editor.op":
             await self._handle_editor_op(websocket, frame, connection)
         elif frame.type in _TRANSIENT_FRAME_TYPES:
@@ -1527,9 +1536,9 @@ class WebSocketHandler:
         if room_id in connection.joined_rooms:
             return
         await self._room_fanout.join_room(room_id, connection_id, connection.user_id, connection.customer_id)
-        connection.joined_rooms.add(room_id)
+        connection.joined_rooms = connection.joined_rooms | {room_id}
 
-    async def _handle_leave(self, frame: Frame, connection_id: str, joined_rooms: set[str]) -> None:
+    async def _handle_leave(self, frame: Frame, connection_id: str, connection: _RoomConnection) -> None:
         """remove the connection from a room it joined (task-02).
 
         leave is not authorization-gated — a member may always drop their
@@ -1539,14 +1548,14 @@ class WebSocketHandler:
         :ptype frame: Frame
         :param connection_id: this socket's stable id
         :ptype connection_id: str
-        :param joined_rooms: connection-local joined-room set (mutated)
-        :ptype joined_rooms: set[str]
+        :param connection: the connection, whose joined rooms lose the room
+        :ptype connection: _RoomConnection
         """
         room_id = frame.room
         if room_id is None or self._room_fanout is None:
             return
         await self._room_fanout.leave_room(room_id, connection_id)
-        joined_rooms.discard(room_id)
+        connection.joined_rooms = connection.joined_rooms - {room_id}
 
     async def _handle_editor_op(self, websocket: Any, frame: Frame, connection: _RoomConnection) -> None:
         """authorize ``entry.write``, append durably, then broadcast with the seq.
@@ -1832,7 +1841,7 @@ class WebSocketHandler:
         :return: nothing
         :rtype: None
         """
-        connection.joined_rooms.discard(room_id)
+        connection.joined_rooms = connection.joined_rooms - {room_id}
         if self._room_fanout is not None:
             await self._room_fanout.leave_room(room_id, connection_id)
         await _safe_send(

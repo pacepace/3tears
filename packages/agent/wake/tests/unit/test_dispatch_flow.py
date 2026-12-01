@@ -39,6 +39,7 @@ from uuid import UUID
 import pytest
 from uuid_utils import uuid7
 
+from threetears.agent.wake.config import DEFAULT_MAX_ACTIVE_SCHEDULES_PER_AGENT
 from threetears.agent.wake.dispatch import dispatch_wake
 from threetears.agent.wake.metrics import (
     WAKE_RATE_LIMIT_REJECTIONS_TOTAL,
@@ -330,6 +331,10 @@ class _RateLimitStubPool:
             return 0
         return self._values.pop(0)
 
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, int]]:
+        """A keyed count (``aggregate_keyed``): the next queued integer as its one row's ``n``."""
+        return [{"n": await self.fetchval(query, *args)}]
+
 
 # parity-with: threetears.agent.wake.config.WakeConfig
 class _TinyCapsConfig:
@@ -356,8 +361,8 @@ class _TinyCapsConfig:
         return 60
 
     @property
-    def max_schedules_per_conversation(self) -> int:
-        return 10
+    def max_active_schedules_per_agent(self) -> int:
+        return DEFAULT_MAX_ACTIVE_SCHEDULES_PER_AGENT
 
     @property
     def http_allowed_hosts(self) -> tuple[str, ...]:
@@ -461,8 +466,8 @@ class TestRateLimitWiring:
                 target_conversation_id=trigger.conversation_id,
             ),
         )
-        # per-conv under cap (returns 0), per-user at cap (returns 1)
-        pool = _RateLimitStubPool([0, 1])
+        # per-conv under cap (returns 0), per-user at cap (its wakes' 1, its subscriptions' 0)
+        pool = _RateLimitStubPool([0, 1, 0])
         result = await dispatch_wake(
             trigger,
             _new_uuid(),
@@ -474,8 +479,8 @@ class TestRateLimitWiring:
         assert result.error is not None
         assert "user" in result.error
         assert handler.invocations == []
-        # both fetchval calls ran
-        assert len(pool.calls) == 2
+        # every count ran: the conversation's, then the user's two halves
+        assert len(pool.calls) == 3
         if available:
             after = _read_rate_limit_counter("user")
             assert after == before + 1.0

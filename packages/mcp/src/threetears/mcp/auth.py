@@ -12,8 +12,8 @@ bearer-token identity) plugs in without disturbing v1 wiring:
   interface.
 - :class:`Authorizer` Protocol -- given an identity and a permission
   string, allow or deny. :class:`LocalGrantAuthorizer` is the
-  framework default backed by :class:`McpToolGrantCollection` (with
-  task-02 epoch refresh). per-product impls can plug in a different
+  framework default backed by :class:`McpToolGrantCollection` (kept
+  current by following the table's write generation). per-product impls can plug in a different
   evaluator (e.g. one backed by ``threetears.agent.acl.
   evaluate_decision``) without changing per-tool registrations.
   :class:`LocalGrantAuthorizer` needs the ``grants`` extra; everything
@@ -32,35 +32,45 @@ auditable.
 
 from __future__ import annotations
 
+import asyncio
 import os
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
-from threetears.observe import PeriodicTask, contain, get_logger
+from threetears.observe import PeriodicTask, cancel_and_wait, contain, get_logger, spawn_background
+
+from threetears.mcp.errors import ErrorCode
 
 # LocalGrantAuthorizer's collaborators come from the ``grants`` extra. Nothing else in this module
 # needs them, and a server with its own Authorizer must import this module without them, so their
 # absence is recorded here and LocalGrantAuthorizer refuses to build, naming the extra.
 _GRANTS_IMPORT_ERROR: ImportError | None = None
 try:
-    from threetears.epoch import EpochClient, EpochListener, catchup_tick
-    from threetears.nats import Subject, Subjects
+    from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
+    from threetears.core.frozen_state import logged, with_entry, without_entry
+    from threetears.epoch import GenerationReader, TableFollower, follow_tables
 except ImportError as _exc:  # NOSILENT: the grants extra is optional; LocalGrantAuthorizer names it
     _GRANTS_IMPORT_ERROR = _exc
+
 
 __all__ = [
     "Authorizer",
     "BearerTokenIdentityProvider",
     "BearerTokenResolver",
+    "CallAuthorizer",
     "EnvVarIdentityProvider",
     "GrantCacheUnavailableError",
     "Identity",
     "IdentityProvider",
     "LocalGrantAuthorizer",
     "PrincipalType",
+    "Refusal",
+    "ResourceAuthorizer",
+    "ResourceRequest",
     "TokenSource",
+    "ToolCall",
 ]
 
 log = get_logger(__name__)
@@ -94,6 +104,11 @@ class Identity:
     :ivar is_admin: convenience flag set by the
         :class:`IdentityProvider` when the identity has admin role.
         used by the auto-grant short-circuit; never persisted
+    :ivar host: the host's own object for this caller (its user record, its session, its grants), set by the
+        host's identity provider or resolver and read by its authorizer, its ``tools_for`` and its handlers (through
+        :attr:`~threetears.mcp.context.CallContext.identity`). The package never reads it, and it takes no part in
+        equality, hashing or ``repr``: two identities for one principal compare equal whatever each carries.
+        None when the host sets none
     """
 
     principal_type: PrincipalType
@@ -101,6 +116,7 @@ class Identity:
     groups: frozenset[UUID] = frozenset()
     roles: frozenset[UUID] = frozenset()
     is_admin: bool = False
+    host: Any = field(default=None, compare=False, repr=False)
 
 
 @runtime_checkable
@@ -354,23 +370,139 @@ class Authorizer(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """one tool call as an authorizer that asks for it sees it, before the handler runs.
+
+    :ivar tool_name: the tool the call names
+    :ivar arguments: the call's arguments, already checked against the tool's input schema (unless the tool opts out with
+        ``enforce_input_schema=False``); read-only
+    :ivar required_permission: the permission the tool requires
+    """
+
+    tool_name: str
+    arguments: Mapping[str, Any]
+    required_permission: str
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """an authorizer's refusal of a call with a code of its own, in place of ``PERMISSION_DENIED``.
+
+    :ivar code: a code of the server's :class:`~threetears.mcp.errors.ErrorCodes`, or its name; a name the server
+        never registered answers ``PERMISSION_DENIED`` and is logged
+    :ivar message: why the call is refused, for the caller
+    :ivar argument: the argument the refusal is about, when one is
+    :ivar content: the refused call's result content, when the server's own failures have a shape of their own (an
+        envelope its clients read): answered as :func:`~threetears.mcp.server.tool_error` answers it, a mapping as
+        the text block's JSON and the ``structuredContent``, a string as the text block, the code under ``_meta``.
+        None answers the framework's refusal text, as before. A resource refusal is a JSON-RPC error, whose ``data``
+        is the error model's detail: there ``content`` is not used
+    """
+
+    code: ErrorCode | str
+    message: str
+    argument: str | None = None
+    content: Mapping[str, Any] | str | None = None
+
+
+@runtime_checkable
+class CallAuthorizer(Authorizer, Protocol):
+    """an :class:`Authorizer` that decides on the whole call: the tool, its arguments and its permission.
+
+    :class:`~threetears.mcp.server.McpServer` calls :meth:`authorize_call` in place of
+    :meth:`Authorizer.allows` for every ``tools/call`` when its authorizer's class defines it, after the arguments
+    are checked against the input schema and before the handler runs. a gate that depends on an argument (a
+    session the caller may not reach, a target in a state that refuses the call) is an authorizer, then, rather
+    than a check inside each tool. an authorizer without it is called as before.
+    """
+
+    async def authorize_call(self, identity: Identity, call: ToolCall) -> bool | Refusal:
+        """decide whether ``identity`` may make ``call``.
+
+        :param identity: the caller
+        :ptype identity: Identity
+        :param call: the call
+        :ptype call: ToolCall
+        :return: ``True`` to run it, ``False`` to refuse it with ``PERMISSION_DENIED``, or a :class:`Refusal` to
+            refuse it with a code of its own
+        :rtype: bool | Refusal
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceRequest:
+    """one request for a resource as an authorizer that asks for it sees it, before the resource is read or listed.
+
+    :ivar uri: the URI asked for; a listing asks once for each fixed resource it would list
+    :ivar variables: what the URI binds in its template (``{"name": "s1"}`` for ``app://sessions/{name}/status``),
+        read-only; empty for a fixed resource
+    :ivar required_permission: the permission the resource or template requires
+    :ivar action: ``"list"``, ``"read"``, ``"subscribe"`` (``resources/subscribe``) or ``"listen"`` (a 2026-07-28
+        ``subscriptions/listen`` stream naming it)
+    """
+
+    uri: str
+    variables: Mapping[str, Any]
+    required_permission: str
+    action: Literal["list", "read", "subscribe", "listen"]
+
+
+@runtime_checkable
+class ResourceAuthorizer(Authorizer, Protocol):
+    """an :class:`Authorizer` that decides on a resource request: its URI, the template's variables, its permission.
+
+    :class:`~threetears.mcp.server.McpServer` calls :meth:`authorize_resource` in place of :meth:`Authorizer.allows`
+    for a fixed resource it would list and for every read, subscription and listen stream naming a resource, when its
+    authorizer's class defines it; a gate on a session or a tenant a URI names belongs here as a tool call's belongs
+    in :meth:`CallAuthorizer.authorize_call`. A template's listing (it names no URI) asks ``allows``.
+    """
+
+    async def authorize_resource(self, identity: Identity, request: ResourceRequest) -> bool | Refusal:
+        """decide whether ``identity`` may make ``request``.
+
+        :param identity: the caller
+        :ptype identity: Identity
+        :param request: the request
+        :ptype request: ResourceRequest
+        :return: ``True`` to serve it, ``False`` to refuse it with ``PERMISSION_DENIED`` (a listing leaves it out), or
+            a :class:`Refusal` to refuse it with a code of its own
+        :rtype: bool | Refusal
+        """
+        ...
+
+
 # ---------------------------------------------------------------------
 # LocalGrantAuthorizer -- framework default impl
 # ---------------------------------------------------------------------
 
 
 GrantLoader = Callable[[], Awaitable[list[dict[str, Any]]]]
-"""signature for the function that loads all grants from L3.
+"""signature for the function that reads every grant from L3: the cold-start fill.
 
-returns a list of dict rows shaped like ``mcp_tool_grants`` table
-columns (``principal_type``, ``principal_id``, ``permission``).
-:class:`LocalGrantAuthorizer` calls this on cold start and on every
-:meth:`mcp.rbac` epoch bump to rebuild its in-memory cache.
+returns a list of dict rows shaped like ``mcp_tool_grants`` table columns (``grant_id``,
+``principal_id``, ``permission``; others are ignored). :class:`LocalGrantAuthorizer` calls it only
+to fill its empty cache at :meth:`~LocalGrantAuthorizer.start`, and when the table is dropped here
+because a write changed the whole of it (a truncate, a load, an announced migration: the operator's
+reset). a changed grant never reaches it.
 
-abstracted as a function (not a direct collection reference) so
-tests can substitute a fake without spinning up Postgres + the full
-:class:`McpToolGrantCollection` plumbing.
+abstracted as a function (not a direct collection reference) so tests can substitute a fake
+without spinning up Postgres + the full :class:`McpToolGrantCollection` plumbing.
 """
+
+
+GrantReader = Callable[[UUID], Awaitable[dict[str, Any] | None]]
+"""signature for the function that reads ONE grant from L3 by its key.
+
+returns the grant's row (shaped as a :data:`GrantLoader` row), or ``None`` when no grant has that
+key -- it was revoked. :class:`LocalGrantAuthorizer` calls it for each grant the table's row
+messages and generation walk name (:meth:`McpToolGrantCollection.read_grant`).
+"""
+
+
+#: the table the grant cache is derived from
+_GRANTS_TABLE = "mcp_tool_grants"
 
 
 def _require_grants_extra() -> None:
@@ -378,7 +510,7 @@ def _require_grants_extra() -> None:
 
     :return: nothing
     :rtype: None
-    :raises ImportError: when ``threetears.epoch`` or ``threetears.nats`` could not be imported
+    :raises ImportError: when ``threetears.core`` or ``threetears.epoch`` could not be imported
     """
     if _GRANTS_IMPORT_ERROR is not None:
         raise ImportError(
@@ -386,183 +518,216 @@ def _require_grants_extra() -> None:
         ) from _GRANTS_IMPORT_ERROR
 
 
-def _rbac_epoch_subject() -> Subject:
-    """the rbac epoch subject, resolved when it is used so the caller's namespace applies.
+def _held_by(row: dict[str, Any]) -> tuple[UUID, tuple[UUID, str]]:
+    """one grant row as the cache holds it: its key, and the ``(principal_id, permission)`` it gives.
 
-    :return: the subject
-    :rtype: Subject
+    :param row: a ``mcp_tool_grants`` row
+    :ptype row: dict[str, Any]
+    :return: ``(grant_id, (principal_id, permission))``
+    :rtype: tuple[UUID, tuple[UUID, str]]
+    :raises KeyError: when the row lacks one of the three columns
+    :raises ValueError: when a key is not a uuid
     """
-    return Subjects.mcp_rbac_epoch()
+    grant_id = row["grant_id"]
+    principal_id = row["principal_id"]
+    if not isinstance(grant_id, UUID):
+        grant_id = UUID(str(grant_id))
+    if not isinstance(principal_id, UUID):
+        principal_id = UUID(str(principal_id))
+    return grant_id, (principal_id, str(row["permission"]))
 
 
 class GrantCacheUnavailableError(RuntimeError):
     """the grant cache is not known to match ``mcp_tool_grants``, so no grant in it is trusted.
 
-    raised by :meth:`LocalGrantAuthorizer.allows` for a non-admin identity while a reload is
-    owed: the last load failed, so a grant revoked since the previous good load may still be
-    in the cache. answering ``False`` instead would read as "you lack this permission", which
-    is not what happened; answering from the cache would keep a revoked grant allowed. the MCP
-    server turns it into an ``AUTHZ_ERROR`` result and logs it.
+    raised by :meth:`LocalGrantAuthorizer.allows` for a non-admin identity while a read the cache
+    needs failed and is owed -- the fill, or a changed grant's keyed read -- so the cache may hold a
+    grant revoked since. answering ``False`` instead would read as "you lack this permission", which
+    is not what happened; answering from the cache would keep a revoked grant allowed. the owed read
+    is retried every ``retry_interval_seconds``; the MCP server turns this into an ``AUTHZ_ERROR``
+    result and logs it.
     """
 
 
 class LocalGrantAuthorizer:
     """framework default :class:`Authorizer` backed by ``mcp_tool_grants``.
 
-    holds an in-memory grant cache keyed by ``(principal_id, permission)``.
-    cold-start loads via the supplied :class:`GrantLoader`. cross-pod
-    coherence: subscribes to :func:`Subjects.mcp_rbac_epoch` via
-    task-02's :class:`EpochListener`; on bump reloads the cache from L3.
+    holds an in-memory grant cache: each grant by its key, and how many grants give each
+    ``(principal_id, permission)``. :meth:`start` fills it once from the supplied
+    :class:`GrantLoader` -- the cold start.
 
-    admin auto-grant: when an :class:`Identity` arrives with
-    ``is_admin=True``, every permission check returns True without
-    consulting the cache. the auto-grant is logged at INFO at
-    :meth:`start`-time so it's auditable; nothing is written to
-    ``mcp_tool_grants``.
+    **cross-pod coherence is the table's write generation.** ``mcp_tool_grants`` is a switched-on
+    table (:class:`McpToolGrantCollection`), so every committed grant write advances its generation and
+    records the keys it changed. the authorizer is a cache derived from the table
+    (``CollectionRegistry.register_derived_cache``) and follows it (``threetears.epoch.follow_tables``):
+    each row message -- a peer's broadcast, this process's own write, or an epoch the generation walk
+    finds this process missed (a lost broadcast, one out of order, a write that bumped nothing) --
+    names a grant, and the authorizer reads that one grant by key (:class:`GrantReader`) and inserts,
+    updates or removes it. nothing but the cold start, and a write that changed the whole table
+    (the operator's reset: a truncate, a load), reads every grant.
 
-    :param grant_loader: function that returns the current grant
-        rows from L3
+    a process the follow has fallen behind on (its change record lost with the broker) keeps serving
+    what it holds, as every follower does, said by the registry at ERROR; a restart fills it again.
+
+    admin auto-grant: when an :class:`Identity` arrives with ``is_admin=True``, every permission
+    check returns True without consulting the cache. the auto-grant is logged at INFO at
+    :meth:`start`-time so it's auditable; nothing is written to ``mcp_tool_grants``.
+
+    :param grant_loader: reads every grant row from L3; called only for the cold start and a write
+        that changed the whole table
     :ptype grant_loader: GrantLoader
-    :param epoch_client: task-02 :class:`EpochClient`; used by the
-        listener for cold-start prime via ``current(subject)``.
-        Optional: when ``None``, the cache is loaded once at
-        :meth:`start` and never reloaded -- correct for single-process
-        modes (stdio MCP servers, tests) where there is no other
-        writer to broadcast against.
-    :ptype epoch_client: EpochClient | None
-    :param epoch_listener: task-02 :class:`EpochListener`; subscribes
-        to the rbac epoch. Optional: when ``None`` (or when
-        ``epoch_client`` is None), :meth:`start` skips the broadcast
-        subscription and the periodic catch-up loop. Same single-
-        process rationale as ``epoch_client``.
-    :ptype epoch_listener: EpochListener | None
-    :param admin_principal_ids: optional set of principal UUIDs to
-        log explicitly at start-time as auto-granted. logging the
-        specific principal_id (not just "admins get everything")
-        keeps the audit trail concrete for the v1 single-identity
-        stdio mode
+    :param grant_reader: reads one grant row from L3 by key; required with a registry
+    :ptype grant_reader: GrantReader | None
+    :param registry: the registry whose invalidation listener hears the table's rows and which
+        follows its generation. Optional: when ``None``, the cache is filled once at :meth:`start` and
+        never changed -- correct for single-process modes (stdio MCP servers, tests) where there is no
+        other writer.
+    :ptype registry: CollectionRegistry | None
+    :param generation_reader: reads the table's generation for the mark start() takes, and watches it
+        for the follow; given with ``registry``
+    :ptype generation_reader: GenerationReader | None
+    :param admin_principal_ids: optional set of principal UUIDs to log explicitly at start-time as
+        auto-granted. logging the specific principal_id (not just "admins get everything") keeps the
+        audit trail concrete for the v1 single-identity stdio mode
     :ptype admin_principal_ids: set[UUID] | None
-    :param catchup_interval_seconds: how often the periodic catch-up
-        tick polls :meth:`EpochListener.catch_up` to recover from
-        missed broadcasts. default 60 matches task-02 Chunk B's
-        capabilities-epoch tick
-    :ptype catchup_interval_seconds: float
+    :param retry_interval_seconds: how often an owed read (a failed fill or keyed read) is retried
+    :ptype retry_interval_seconds: float
     """
 
     def __init__(
         self,
         *,
         grant_loader: GrantLoader,
-        epoch_client: EpochClient | None = None,
-        epoch_listener: EpochListener | None = None,
+        grant_reader: GrantReader | None = None,
+        registry: CollectionRegistry | None = None,
+        generation_reader: GenerationReader | None = None,
         admin_principal_ids: set[UUID] | None = None,
-        catchup_interval_seconds: float = 60.0,
+        retry_interval_seconds: float = 5.0,
     ) -> None:
         """capture deps; no I/O until :meth:`start`.
 
-        ``epoch_client`` and ``epoch_listener`` are jointly optional --
-        single-process modes (stdio MCP servers, tests) pass neither;
-        multi-pod modes pass both. Passing exactly one is a usage
-        error and raised here.
+        ``registry`` and ``generation_reader`` are jointly optional -- single-process modes (stdio
+        MCP servers, tests) pass neither; multi-pod modes pass both, and a ``grant_reader`` to apply
+        each changed grant with.
 
-        :param grant_loader: L3 grant loader
+        :param grant_loader: L3 read of every grant, for the cold start and a whole-table change
         :ptype grant_loader: GrantLoader
-        :param epoch_client: task-02 epoch client; optional
-        :ptype epoch_client: EpochClient | None
-        :param epoch_listener: task-02 epoch listener; optional
-        :ptype epoch_listener: EpochListener | None
+        :param grant_reader: L3 read of one grant by key; required with a registry
+        :ptype grant_reader: GrantReader | None
+        :param registry: the registry that follows the table; optional
+        :ptype registry: CollectionRegistry | None
+        :param generation_reader: the follow's epoch-bucket reader; optional, with ``registry``
+        :ptype generation_reader: GenerationReader | None
         :param admin_principal_ids: principals to log as auto-granted
         :ptype admin_principal_ids: set[UUID] | None
-        :param catchup_interval_seconds: periodic catch-up interval
-            (only consulted when ``epoch_listener`` is provided)
-        :ptype catchup_interval_seconds: float
+        :param retry_interval_seconds: how often an owed read is retried (only with a registry)
+        :ptype retry_interval_seconds: float
         :return: nothing
         :rtype: None
-        :raises ValueError: when exactly one of epoch_client /
-            epoch_listener is provided (must be both or neither)
+        :raises ValueError: when exactly one of registry / generation_reader is provided (must be both
+            or neither), when a registry comes without a grant reader, or when an interval is not
+            positive
         :raises ImportError: when the ``grants`` extra is not installed
         """
         _require_grants_extra()
-        if (epoch_client is None) != (epoch_listener is None):
+        if (registry is None) != (generation_reader is None):
             raise ValueError(
-                "epoch_client and epoch_listener must be provided together; passing exactly one is a usage error",
+                "registry and generation_reader must be provided together; passing exactly one is a usage error",
             )
-        if epoch_listener is not None and not (0 < catchup_interval_seconds < float("inf")):
-            # refused HERE, not when the loop is built: by then start() has already primed the cache
-            # and subscribed, and a failure there would leave a registration behind with no loop.
-            raise ValueError(f"catchup_interval_seconds must be positive, got {catchup_interval_seconds}")
+        if registry is not None and grant_reader is None:
+            raise ValueError(
+                "a changed grant is applied by reading it by key: pass grant_reader "
+                "(McpToolGrantCollection.read_grant) with the registry",
+            )
+        if registry is not None and not (0 < retry_interval_seconds < float("inf")):
+            # refused HERE, not when the loop is built: by then start() has already registered and
+            # filled, and a failure there would leave a registration behind with no loop.
+            raise ValueError(f"retry_interval_seconds must be positive, got {retry_interval_seconds}")
         self._grant_loader = grant_loader
-        self._epoch_client = epoch_client
-        self._epoch_listener = epoch_listener
+        self._grant_reader = grant_reader
+        self._registry = registry
+        self._generation_reader = generation_reader
         self._admin_principal_ids = admin_principal_ids or set()
-        self._catchup_interval_seconds = catchup_interval_seconds
-        # cache key shape: (principal_id, permission) -> True. presence
-        # is the grant; we don't store False entries because absence
-        # means "no grant" by default-deny semantics.
-        self._cache: set[tuple[UUID, str]] = set()
-        # set when a load fails, cleared when one lands. while set, `allows` refuses every
-        # non-admin check: the bump that triggered the failed load is already counted as seen,
-        # so the cache may hold grants revoked since the last good load.
-        self._reload_owed = False
-        # reloads overlap (a bump's, a reset's, the catch-up tick's), so each is numbered when it
-        # STARTS. a success clears the owed flag only when it started after the newest failure,
-        # and installs its cache only when nothing newer has landed: otherwise a slow load that
-        # began before a revocation could finish last and wipe out the failure that followed it.
-        self._reload_started = 0
-        self._applied_generation = 0
-        self._failed_generation = 0
+        self._retry_interval_seconds = retry_interval_seconds
+        # each grant by its key -> the (principal_id, permission) it gives, and how many grants
+        # give each pair: two grants for two tools can give one permission, and revoking one of
+        # them must not take the permission away. presence is the grant; absence is default-deny.
+        # each a read-only snapshot (decision 41), set a key at a time as a logged map (frozen_state.logged): the
+        # next snapshot shares the last one's chunks. WHY (2026-11-26): replaced whole (a dict copy a change), one
+        # walked change copied both maps -- 20,000 grants in the speed test: 1.9 ms against a bare keyed read's
+        # 0.2 ms, 12.7x (test_a_walked_change_applies_as_fast_as_a_bare_keyed_read); a logged map's set is ~3.5 us
+        self._grants: Mapping[UUID, tuple[UUID, str]] = logged()
+        self._held: Mapping[tuple[UUID, str], int] = logged()
+        # reads (a fill's, a key's) overlap, so each is numbered when it STARTS. a read lands only
+        # when nothing that started later has already landed for what it read, and clears what is
+        # owed only when it started after the failure that owed it: otherwise a slow read that
+        # began before a revocation could finish last and put the revoked grant back.
+        self._reads_started = 0
+        # the newest fill landed, and the newest whose failure is still owed; while a fill is
+        # owed every non-admin check is refused.
+        self._filled_generation = 0
+        self._fill_failed_generation = 0
+        self._fill_owed = False
+        # per grant: the newest keyed read landed, and a failed one still owed
+        self._key_landed: Mapping[UUID, int] = logged()
+        self._keys_owed: Mapping[UUID, int] = logged()
+        # the keyed reads (and a whole-table change's fill) the registry's synchronous callbacks
+        # started, held so stop() can end them
+        self._reads: frozenset[asyncio.Task[None]] = frozenset()
+        self._unregister: Callable[[], None] | None = None
+        self._follower: TableFollower | None = None
         self._started = False
-        self._catchup_task: PeriodicTask | None = None
+        self._retry_task: PeriodicTask | None = None
 
     async def start(self) -> None:
-        """prime cache, subscribe to rbac epoch, spawn catch-up tick.
+        """register as a cache derived from the table, take its mark, fill the cache once, spawn the retry.
 
-        idempotent: subsequent calls log a warning and short-circuit.
-        the catch-up tick is the safety net for the documented
-        prime/subscribe race in :meth:`EpochListener.subscribe`
-        (and for any broadcast outright dropped on the wire). v1
-        spec EPOCH-09 requires recovery within bounded time; the
-        tick provides it.
+        idempotent: subsequent calls log a warning and short-circuit. the table's generation is read
+        and taken as this registry's mark BEFORE the fill reads its rows, so every write the fill may
+        not hold is an epoch after the mark: the follow walks those and reads each grant by key. the
+        follow itself needs the registry's invalidation listener running; when it already runs it
+        starts here, otherwise the host calls :meth:`follow` once it does.
 
         :return: nothing
         :rtype: None
+        :raises RuntimeError: in single-process mode, when the fill fails: nothing would retry it
         """
         if self._started:
             log.warning("LocalGrantAuthorizer.start called twice; ignoring")
             return
-        # read the rbac epoch BEFORE loading the cache so last-seen is primed to
-        # the epoch the loaded grants reflect, never ahead of them. priming AFTER
-        # the load (the listener's default current()-at-subscribe) lets a bump
-        # landing in the load->subscribe window pin last-seen PAST the loaded
-        # cache -- the catch-up tick then sees current == last_seen and the
-        # grant cache serves permanently-stale authorization decisions. reading
-        # first keeps last-seen <= the cache's epoch, so any bump at/after the
-        # load is recovered (broadcast or catch-up); worst case one redundant
-        # reload.
-        primed_epoch: int | None = None
-        if self._epoch_client is not None:
-            primed_epoch = await self._epoch_client.current(_rbac_epoch_subject())
-        await self._reload_cache()
-        epoch_mode = self._epoch_listener is not None
-        if self._reload_owed and not epoch_mode:
-            # single-process mode has no bump and no catch-up tick, so nothing would ever retry
-            # the load: started, this authorizer would refuse every non-admin call for its life.
-            raise RuntimeError("MCP grant cache could not be loaded at start, and nothing would retry it")
-        if epoch_mode:
-            assert self._epoch_listener is not None  # narrowed by epoch_mode
-            # sender-posture: trigger-only -- a bump reloads the grant cache from L3
-            await self._epoch_listener.subscribe(
-                _rbac_epoch_subject(),
-                self._on_rbac_bump,
-                primed_epoch=primed_epoch,
-                on_reset=self._on_rbac_reset,
+        following = self._registry is not None
+        if self._registry is not None:
+            assert self._generation_reader is not None  # constructed together
+            self._unregister = self._registry.register_derived_cache(
+                _GRANTS_TABLE,
+                on_row=self._on_grant_row,
+                on_table_dropped=self._on_table_dropped,
+                on_partition=self._on_grant_slice,
+            )
+            # the generation as it stands, read before the fill: everything at or below it is in the
+            # rows the fill reads, and the follow walks every epoch after it. ``None`` (no change log
+            # yet) is a mark too: every epoch of the first incarnation minted after it is walked
+            marked = await self._generation_reader.read(_GRANTS_TABLE)
+            self._registry.follow_generation(_GRANTS_TABLE)
+            self._registry.generation_marks.adopt_generation(_GRANTS_TABLE, marked)
+        try:
+            await self._fill()
+        except Exception as exc:
+            # the grant loader is the caller's and has no error contract of its own; whatever it
+            # raised, the fill is already marked owed (in _fill) and every non-admin check refused.
+            # single-process mode has no retry to land it, so this authorizer must not start.
+            if not following:
+                raise RuntimeError("MCP grant cache could not be loaded at start, and nothing would retry it") from exc
+            contain(
+                exc,
+                log=log,
+                what="MCP grant cache could not be filled at start; refusing non-admin checks until the retry lands",
+                level="error",
             )
         log_extras: dict[str, Any] = {
-            "grant_count": len(self._cache),
-            "epoch_mode": "multi-pod" if epoch_mode else "single-process",
+            "grant_count": len(self._grants),
+            "mode": "follows mcp_tool_grants" if following else "single-process",
         }
-        if epoch_mode:
-            log_extras["catchup_interval_seconds"] = self._catchup_interval_seconds
         if self._admin_principal_ids:
             log_extras["admin_principal_ids"] = sorted(str(pid) for pid in self._admin_principal_ids)
             log.info(
@@ -575,96 +740,151 @@ class LocalGrantAuthorizer:
                 "(any Identity arriving with is_admin=True still short-circuits)",
                 extra={"extra_data": log_extras},
             )
-        if epoch_mode:
-            # sleeps first; a tick that errors is logged and retried on the next interval.
-            self._catchup_task = PeriodicTask(
-                self._catchup_once,
-                interval=self._catchup_interval_seconds,
-                name="mcp-rbac-catchup-loop",
+        if following:
+            # sleeps first; a pass that errors is logged and retried on the next interval.
+            self._retry_task = PeriodicTask(
+                self._retry_owed,
+                interval=self._retry_interval_seconds,
+                name="mcp-grant-retry-loop",
                 logger=log,
-                failure_message="MCP rbac catch-up tick errored; will retry on next interval",
+                failure_message="MCP grant read retry failed; will retry on next interval",
             )
-            self._catchup_task.start()
+            self._retry_task.start()
+            if self._registry is not None and self._registry.invalidation_listener_running:
+                self.follow()
         self._started = True
 
+    def follow(self) -> None:
+        """start following ``mcp_tool_grants``: each epoch after the mark start() took is walked and read by key.
+
+        call once the registry's invalidation listener runs (:meth:`start` calls it itself when it already
+        does). idempotent. until it runs, a grant written by another process is not seen here.
+
+        :return: nothing
+        :rtype: None
+        :raises RuntimeError: without a registry, or when its invalidation listener is not running
+        """
+        if self._registry is None or self._generation_reader is None:
+            raise RuntimeError("a single-process LocalGrantAuthorizer has no table to follow")
+        if self._follower is not None:
+            return
+        self._follower = follow_tables(self._registry, self._generation_reader, (_GRANTS_TABLE,))
+        log.info("MCP grant cache follows mcp_tool_grants")
+
     async def stop(self) -> None:
-        """cancel the periodic catch-up tick and await its exit.
+        """stop following, unregister, cancel the retry and every read in flight.
 
-        idempotent: subsequent calls are no-ops. callers (typically
-        :meth:`McpServer.stop` or a lifespan teardown) invoke once
-        on shutdown.
-
-        ``_started`` is cleared FIRST, on every path. It used to be set only
-        after the task teardown, below an early return taken whenever there was
-        no task -- so a single-process authorizer (no epoch listener, hence no
-        catch-up task) stayed marked started forever, and :meth:`start`'s
-        double-start guard then refused to bring it back up. A stop that leaves
-        the object unable to start again is not idempotent, it is one-way.
+        idempotent: subsequent calls are no-ops. ``_started`` is cleared FIRST, on every path, so a
+        stopped authorizer can be started again.
 
         :return: nothing
         :rtype: None
         """
         self._started = False
-        if self._catchup_task is None:
-            return
-        # the handle is released BEFORE the await. clearing it afterwards means
-        # a raise during teardown leaves a cancelled task attached to an object
-        # that already reads as not-started, and the next start() overwrites it.
-        task = self._catchup_task
-        self._catchup_task = None
-        await task.stop()
-        if self._epoch_listener is not None:
-            # the listener's registration outlives the task otherwise, so a
-            # later reset would call back into a stopped authorizer and ask it
-            # to reload a cache it no longer maintains.
-            #
-            # Scoped to OUR callback: the listener keeps one registration list
-            # per subject because two consumers on one subject are supported,
-            # and a bare deregister would unregister every other authorizer
-            # sharing this listener along with this one.
-            self._epoch_listener.deregister(_rbac_epoch_subject(), self._on_rbac_bump)
-        log.info("MCP authorizer catch-up loop stopped")
+        unregister, self._unregister = self._unregister, None
+        if unregister is not None:
+            # first, so nothing the registry hears from here starts another read
+            unregister()
+        follower, self._follower = self._follower, None
+        if follower is not None:
+            await follower.stop()
+        task, self._retry_task = self._retry_task, None
+        if task is not None:
+            await task.stop()
+        reads, self._reads = self._reads, frozenset()
+        for read in reads:
+            await cancel_and_wait(read)
 
-    async def _catchup_once(self) -> None:
-        """one safety-net pass: pull the current epoch, reload if stale.
+    def _on_grant_row(self, message: CacheInvalidationMessage) -> None:
+        """registry callback: one grant changed -- a broadcast, this process's write, or a walked epoch.
 
-        the listener's subscribe path covers the happy case; this pass
-        covers (a) the documented prime/subscribe race window, (b) a
-        broadcast outright dropped on the wire (subscriber blip,
-        JetStream redelivery edge), and (c) a counter REPLACED by a
-        broker restart, which every KV operation survives silently.
-        cheap when nothing has changed -- one counter read. the rbac
-        epoch is an ephemeral subject, so that read is NATS KV, not the
-        durable row the tile family keeps. cadence, failure isolation
-        and shutdown are ``PeriodicTask``'s.
+        synchronous, as the registry calls it, so the keyed read runs as its own task. until it lands
+        the cache answers from what it held, as every follower serves what it holds while it catches up.
+
+        :param message: the row message; ``ids[0]`` is the grant's key
+        :ptype message: CacheInvalidationMessage
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the message's key is not a uuid
+        """
+        grant_id = UUID(message.ids[0])
+        self._spawn(self._apply_grant(grant_id), f"mcp-grant-read-{grant_id}")
+
+    def _on_grant_slice(self, prefix: Mapping[str, str]) -> None:
+        """registry callback: a load or a clear reached a slice of the table (a key prefix). The table's key is the
+        grant's id alone, and a prefix leads the key, so a slice is one grant: read by its key, as a changed row is,
+        and nothing else is touched (decision 33: never the whole cache for a slice).
+
+        :param prefix: the key prefix, column onto its value as text
+        :ptype prefix: Mapping[str, str]
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the prefix names other than one column (a one-column key's prefix is the key)
+        """
+        if len(prefix) != 1:
+            raise ValueError(f"{_GRANTS_TABLE} is keyed by its grant id alone; a slice of it names one, got {prefix}")
+        (value,) = prefix.values()
+        grant_id = UUID(value)
+        self._spawn(self._apply_grant(grant_id), f"mcp-grant-read-{grant_id}")
+
+    def _on_table_dropped(self) -> None:
+        """registry callback: a write changed the whole table (a truncate, a load) -- fill again.
+
+        the operator's reset, and with the cold start the only time every grant is read.
 
         :return: nothing
         :rtype: None
         """
-        # only ever started under epoch_mode, so the listener is non-None here.
-        assert self._epoch_listener is not None
+        log.warning(
+            "mcp_tool_grants changed as a whole table; filling the grant cache again",
+            extra={"extra_data": {"grant_count": len(self._grants)}},
+        )
+        self._spawn(self._fill(), "mcp-grant-fill")
 
-        if self._reload_owed:
-            # the bump that asked for the failed load is already counted as seen, so the epoch
-            # pass below would find nothing stale; only this retry withdraws a revoked grant.
-            await self._reload_cache()
-            if self._reload_owed:
-                raise GrantCacheUnavailableError(
-                    "MCP grant cache reload is still failing; non-admin checks stay refused until it lands",
-                )
-        # the pass itself is the framework's: which subjects to poll, and whether one failing
-        # subject abandons the rest, are not decisions this consumer should hold its own opinion about.
-        await catchup_tick(self._epoch_listener, [(_rbac_epoch_subject(), self._on_rbac_bump)])
+    def _spawn(self, read: Coroutine[Any, Any, None], name: str) -> None:
+        """run one read as a task this authorizer holds until it ends; its failure is logged.
+
+        :param read: the read
+        :ptype read: Coroutine[Any, Any, None]
+        :param name: the task's name
+        :ptype name: str
+        :return: nothing
+        :rtype: None
+        """
+        task = spawn_background(read, name=name, logger=log)
+        self._reads = self._reads | {task}
+        task.add_done_callback(self._forget_read)
+
+    def _forget_read(self, task: asyncio.Task[None]) -> None:
+        """drop a finished read from those :meth:`stop` ends.
+
+        :param task: the finished read
+        :ptype task: asyncio.Task[None]
+        :return: nothing
+        :rtype: None
+        """
+        self._reads = self._reads - {task}
+
+    async def _retry_owed(self) -> None:
+        """one retry pass: the fill when it is owed, then every grant whose keyed read is owed, by key.
+
+        a retry that fails again raises out of the pass, so ``PeriodicTask`` logs each one.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self._fill_owed:
+            await self._fill()
+        for grant_id in tuple(self._keys_owed):
+            await self._apply_grant(grant_id)
 
     async def allows(self, identity: Identity, permission: str) -> bool:
         """return True iff ``identity`` holds ``permission``.
 
-        admin short-circuit fires before the cache lookup. otherwise
-        consults the in-memory cache populated from
-        ``mcp_tool_grants``. group/role-scoped grants are matched
-        against the pre-resolved ``groups`` / ``roles`` on the
-        :class:`Identity` (the :class:`IdentityProvider` is responsible
-        for resolving them).
+        admin short-circuit fires before the cache lookup. otherwise consults the in-memory cache
+        of ``mcp_tool_grants``. group/role-scoped grants are matched against the pre-resolved
+        ``groups`` / ``roles`` on the :class:`Identity` (the :class:`IdentityProvider` is
+        responsible for resolving them).
 
         :param identity: caller identity
         :ptype identity: Identity
@@ -672,122 +892,141 @@ class LocalGrantAuthorizer:
         :ptype permission: str
         :return: True when the grant exists; False otherwise
         :rtype: bool
-        :raises GrantCacheUnavailableError: the last grant load failed, so the cache cannot
-            be trusted to reflect revocations (admins are unaffected)
+        :raises GrantCacheUnavailableError: a read the cache needs failed and is owed (admins are
+            unaffected)
         """
         if identity.is_admin:
             return True
-        if self._reload_owed:
+        why = self._why_not_current()
+        if why is not None:
             raise GrantCacheUnavailableError(
-                f"MCP grant cache is not current (the last load failed); refusing {permission!r} "
+                f"MCP grant cache is not current ({why}); refusing {permission!r} "
                 "rather than answering from grants that may have been revoked",
             )
-        if (identity.principal_id, permission) in self._cache:
+        if (identity.principal_id, permission) in self._held:
             return True
         for group_id in identity.groups:
-            if (group_id, permission) in self._cache:
+            if (group_id, permission) in self._held:
                 return True
         for role_id in identity.roles:
-            if (role_id, permission) in self._cache:
+            if (role_id, permission) in self._held:
                 return True
         return False
 
-    async def _reload_cache(self) -> None:
-        """rebuild the in-memory grant cache from L3.
+    def _why_not_current(self) -> str | None:
+        """why the cache may hold a revoked grant, or ``None`` when every read it needs has landed.
 
-        called on cold start, on every ``mcp.rbac`` epoch bump, and by
-        the catch-up tick while a reload is owed. a failure -- the
-        loader raising, or a row that will not decode -- marks a reload
-        owed, and :meth:`allows` refuses non-admin checks until one
-        lands. serving the prior cache instead kept revoked grants
-        allowed, and the bump that asked for this load is already
-        counted as seen, so nothing else would have asked again.
+        :return: the reason, or ``None``
+        :rtype: str | None
+        """
+        if self._fill_owed:
+            return "the last load of the grants failed"
+        if self._keys_owed:
+            return f"the read of {len(self._keys_owed)} changed grant(s) failed"
+        return None
 
-        overlapping reloads are ordered by when they STARTED (see
-        ``_reload_started`` in ``__init__``): a failure is owed only if no
-        reload that started later has landed, and a success clears what is
-        owed only if it started after the newest failure.
+    def _put(self, grant_id: UUID, held: tuple[UUID, str] | None) -> None:
+        """set one grant in the cache: ``held`` is what it gives, ``None`` that it is gone.
 
+        :param grant_id: the grant
+        :ptype grant_id: UUID
+        :param held: ``(principal_id, permission)``, or ``None`` for a revoked grant
+        :ptype held: tuple[UUID, str] | None
         :return: nothing
         :rtype: None
         """
-        self._reload_started += 1
-        generation = self._reload_started
+        grants = self._grants
+        counts = self._held
+        before = grants.get(grant_id)
+        if before == held:
+            # read again as it was held: nothing changes, and nothing is rebuilt
+            return
+        if before is not None:
+            grants = without_entry(grants, grant_id)
+            remaining = counts[before] - 1
+            counts = with_entry(counts, before, remaining) if remaining else without_entry(counts, before)
+        if held is not None:
+            grants = with_entry(grants, grant_id, held)
+            counts = with_entry(counts, held, counts.get(held, 0) + 1)
+        self._grants = grants
+        self._held = counts
+
+    async def _apply_grant(self, grant_id: UUID) -> None:
+        """read one grant by key and put it in the cache: inserted, updated, or removed when gone.
+
+        a read that fails is owed -- :meth:`allows` refuses non-admin checks until a read of that
+        grant lands (the retry pass reads it again) -- unless a read that started later already
+        landed. a read that lands after one that started later is dropped: it read older rows.
+
+        :param grant_id: the grant a row message named
+        :ptype grant_id: UUID
+        :return: nothing
+        :rtype: None
+        :raises Exception: whatever the grant reader raised, after the read is marked owed
+        """
+        assert self._grant_reader is not None  # required with the registry that calls this
+        self._reads_started += 1
+        generation = self._reads_started
+        landed = False
+        try:
+            row = await self._grant_reader(grant_id)
+            held = None if row is None else _held_by(row)[1]
+            landed = True
+        finally:
+            # no except: the reader is the caller's, so its error has no type this module can
+            # name. the read is owed whatever it raised, and the error goes on to the caller's
+            # boundary (the read's task, the retry pass), which logs it.
+            if not landed and generation > max(self._key_landed.get(grant_id, 0), self._filled_generation):
+                self._keys_owed = with_entry(
+                    self._keys_owed, grant_id, max(self._keys_owed.get(grant_id, 0), generation)
+                )
+        if generation < max(self._key_landed.get(grant_id, 0), self._filled_generation):
+            return
+        self._key_landed = with_entry(self._key_landed, grant_id, generation)
+        self._put(grant_id, held)
+        if generation > self._keys_owed.get(grant_id, 0):
+            self._keys_owed = without_entry(self._keys_owed, grant_id)
+
+    async def _fill(self) -> None:
+        """read every grant into the cache: the cold start, or the fill after a whole-table change.
+
+        a fill that fails is owed and refuses non-admin checks until one lands. a grant whose keyed
+        read started after this fill and landed keeps what that read found: it read newer rows.
+
+        :return: nothing
+        :rtype: None
+        :raises Exception: whatever the loader raised, after the fill is marked owed
+        """
+        self._reads_started += 1
+        generation = self._reads_started
+        landed = False
         try:
             rows = await self._grant_loader()
-            new_cache: set[tuple[UUID, str]] = set()
-            for row in rows:
-                principal_id = row["principal_id"]
-                permission = row["permission"]
-                if not isinstance(principal_id, UUID):
-                    principal_id = UUID(str(principal_id))
-                new_cache.add((principal_id, permission))
-        except Exception as exc:
-            superseded = generation < self._applied_generation
-            if not superseded:
-                self._failed_generation = max(self._failed_generation, generation)
-                self._reload_owed = True
-            contain(
-                exc,
-                log=log,
-                what=(
-                    "MCP grant cache reload failed; a reload that started later has already landed, so nothing is owed"
-                    if superseded
-                    else "MCP grant cache reload failed; refusing non-admin permission checks "
-                    "until a reload lands (retried on the next catch-up tick)"
-                ),
-                extra={"prior_grant_count": len(self._cache), "reload_generation": generation},
-                level="error",
-            )
+            filled = dict(_held_by(row) for row in rows)
+            landed = True
+        finally:
+            # no except: see _apply_grant. a fill that a later one already superseded owes nothing
+            if not landed and generation > self._filled_generation:
+                self._fill_failed_generation = max(self._fill_failed_generation, generation)
+                self._fill_owed = True
+        if generation < self._filled_generation:
             return
-        if generation < self._applied_generation:
-            # a reload that started later already landed; this one read older rows.
-            return
-        self._cache = new_cache
-        self._applied_generation = generation
-        if generation > self._failed_generation:
-            self._reload_owed = False
-        log.info(
-            "MCP grant cache reloaded",
-            extra={"extra_data": {"grant_count": len(self._cache)}},
-        )
-
-    async def _on_rbac_reset(self) -> None:
-        """epoch-listener callback: the epoch counter was REPLACED, so reload.
-
-        Distinct from :meth:`_on_rbac_bump` because it carries no epoch, and
-        deliberately so: a reset means every number this pod compared against
-        belongs to a counter that no longer exists. The only value available is
-        below everything already acted on, which is exactly what epoch dedupe
-        discards -- so a reset dressed as a bump would be swallowed and the
-        grant cache would stay stale.
-
-        Without this the detection is inert on the one path that matters. The
-        listener would clear its last-seen and this pod would keep serving
-        authorization decisions from a cache nothing had told it to refresh.
-
-        :return: nothing
-        :rtype: None
-        """
-        log.warning(
-            "MCP rbac epoch counter was replaced; reloading grant cache",
-            extra={"extra_data": {"grant_count": len(self._cache)}},
-        )
-        await self._reload_cache()
-
-    async def _on_rbac_bump(self, epoch: int, payload: dict[str, Any] | None) -> None:
-        """epoch-listener callback: reload cache on rbac bump.
-
-        :param epoch: new epoch returned by the bump
-        :ptype epoch: int
-        :param payload: opaque hint from the publisher; framework
-            does not inspect
-        :ptype payload: dict[str, Any] | None
-        :return: nothing
-        :rtype: None
-        """
-        log.info(
-            "MCP rbac epoch bump received; reloading grant cache",
-            extra={"extra_data": {"epoch": epoch, "payload": payload}},
-        )
-        await self._reload_cache()
+        for grant_id, landed_at in self._key_landed.items():
+            if landed_at > generation:
+                newer = self._grants.get(grant_id)
+                if newer is None:
+                    filled.pop(grant_id, None)
+                else:
+                    filled[grant_id] = newer
+        # what each (principal, permission) is given by, counted once over the whole fill
+        counts: dict[tuple[UUID, str], int] = {}
+        for held in filled.values():
+            counts[held] = counts.get(held, 0) + 1
+        self._grants = logged(filled)
+        self._held = logged(counts)
+        self._key_landed = logged((key, at) for key, at in self._key_landed.items() if at > generation)
+        self._keys_owed = logged((key, at) for key, at in self._keys_owed.items() if at > generation)
+        self._filled_generation = generation
+        if generation > self._fill_failed_generation:
+            self._fill_owed = False
+        log.info("MCP grant cache filled", extra={"extra_data": {"grant_count": len(self._grants)}})

@@ -39,6 +39,7 @@ import asyncio
 import contextlib
 import math
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Literal
 
 from threetears.evals.kernel.candidate_kind import CandidateOutput
@@ -73,6 +74,7 @@ from threetears.evals.run.rejudge import (
 )
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
+from threetears.evals.kernel.usage_capture import maybe_billed_usd
 from threetears.evals.run.runner import (
     DEFAULT_JUDGE_CONCURRENCY,
     assemble_completed_cell,
@@ -453,7 +455,11 @@ async def record_witnessed_cell(
             # The host's defect is raised to it, and no cell is recorded; but the judge calls made before it was
             # found were paid for, so they count against the run's judge ceiling as a judged cell's would.
             if settled:
-                judging.count_unrecorded(fold_judge_outcomes(settled).cost_usd)
+                fold = fold_judge_outcomes(settled)
+                # Beside their cost, what their dropped sends may have billed, as a judged cell's judging counts it.
+                judging.count_unrecorded(
+                    None if fold.cost_usd is None else fold.cost_usd + maybe_billed_usd(fold.usage, {"judge"})
+                )
             raise
         result, trace = assemble(judged, judge_ms, template.goal_state_checks)
         judging.count(result)
@@ -585,7 +591,10 @@ def _judge_spend(result: EvalResult) -> float | None | Literal[False]:
     judging = [row.cost_usd for row in result.usage if row.role == "judge"]
     if not judging:
         return False
-    return None if None in judging else math.fsum(cost for cost in judging if cost is not None)
+    if None in judging:
+        return None
+    # Beside the rows' cost, what the judge's dropped sends may have billed, which no row's cost holds.
+    return math.fsum(cost for cost in judging if cost is not None) + maybe_billed_usd(result.usage, {"judge"})
 
 
 class WitnessedJudging:
@@ -615,13 +624,15 @@ class WitnessedJudging:
         self._lock = asyncio.Lock()
         # The judge spend of the LATEST judgement of every cell judged here, by result id — counted from here
         # rather than from the store, which holds that judgement only once the host saves it.
-        self._latest: dict[str, float | None] = {}
+        # A frozen map rebuilt whole per judged cell: O(the run's cells), as each cell's ceiling check (spent()) already
+        # is, and a cell's judging (model calls) dwarfs both.
+        self._latest: Mapping[str, float | None] = MappingProxyType({})
         # Every judgement that a later judgement of the same cell replaced: re-recording a cell judges it again,
         # and both judgements were paid for, though only the later one will be stored.
         self._superseded: list[float | None] = []
         # The judge spend of each cell the store held at the last ceiling check, by result id: what a cell
         # judged here for the first time replaces, once the host saves it.
-        self._stored: dict[str, float | None] = {}
+        self._stored: Mapping[str, float | None] = MappingProxyType({})
 
     def count(self, result: EvalResult) -> None:
         """Count ``result``'s judging as spent — what :func:`record_witnessed_cell` calls once it has judged a cell.
@@ -639,7 +650,7 @@ class WitnessedJudging:
             self._superseded.append(self._latest[result.id])
         elif result.id in self._stored:
             self._superseded.append(self._stored[result.id])
-        self._latest[result.id] = spend
+        self._latest = MappingProxyType({**self._latest, result.id: spend})
 
     def count_unrecorded(self, spend: float | None) -> None:
         """Count judging that was paid for and that no cell will carry — a judgement a protocol defect stopped.
@@ -664,10 +675,7 @@ class WitnessedJudging:
         :return: Each judgement's spend; ``None`` for an unpriced one.
         :rtype: list[float | None]
         """
-        self._stored = {}
-        for result_id, spend in saved:
-            if spend is not False:
-                self._stored[result_id] = spend
+        self._stored = MappingProxyType({result_id: spend for result_id, spend in saved if spend is not False})
         from_store = [spend for result_id, spend in self._stored.items() if result_id not in self._latest]
         return [*from_store, *self._latest.values(), *self._superseded]
 

@@ -29,11 +29,12 @@ from typing import Any
 from unittest import mock
 
 import pytest
+from pydantic import BaseModel
 
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.l2_order import l2_order_of
 from threetears.core.collections.registry import CollectionRegistry
-from threetears.core.coordination import WindowedCounter
+from threetears.core.coordination import WindowedCounter, WindowedCounterLike
 from threetears.core.coordination.tables import CoordinationCountersCollection, coordination_collection
 from threetears.core.exceptions import ConcurrentModificationError
 from threetears.core.testing.kv import FakeNatsClient
@@ -45,7 +46,9 @@ _SCOPE = "counter-principal"
 class _Nats(FakeNatsClient):
     """the shared collections bucket; no replica in these tests subscribes to invalidations."""
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self, *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+    ) -> None:
         return None
 
 
@@ -87,6 +90,11 @@ class _Store:
         del query, params, namespace
         return "DELETE 0"
 
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        """the expiry sweep's page (``keyed.delete_before``), which deletes nothing here: no key returned."""
+        del query, params
+        return []
+
 
 def _registry(nats: _Nats | None = None, store: _Store | None = None) -> CollectionRegistry:
     l1 = SQLiteBackend(db_name=f"counter_{uuid.uuid4().hex[:8]}")
@@ -108,7 +116,7 @@ def _counter(
 
 def _counters(registry: CollectionRegistry) -> CoordinationCountersCollection:
     """the one counters collection on this registry, typed for the assertions below."""
-    return coordination_collection(registry, CoordinationCountersCollection)  # type: ignore[return-value]
+    return coordination_collection(registry, CoordinationCountersCollection)
 
 
 class _FailingNats(FakeNatsClient):
@@ -118,7 +126,9 @@ class _FailingNats(FakeNatsClient):
         del kwargs
         raise KvError("kv down")
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self, *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+    ) -> None:
         return None
 
 
@@ -418,3 +428,9 @@ class TestWindowedCounter:
         # the window opened 10s ago, so a caller reports 50s of a 60s window left, not 60.
         assert state.window_start == pytest.approx(opened, abs=1.0)
         assert clock[0] - state.window_start == pytest.approx(10.0, abs=1.0)
+
+
+def test_the_counter_is_what_a_caller_types_its_counter_as() -> None:
+    """A parameter typed ``WindowedCounterLike`` takes the real counter, statically and at runtime."""
+    counter: WindowedCounterLike = _counter(_registry(_Nats()))
+    assert isinstance(counter, WindowedCounterLike)

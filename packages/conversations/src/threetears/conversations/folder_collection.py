@@ -34,12 +34,17 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     UUID_TYPE,
     Column,
-    Index as SchemaIndex,
     SchemaBackedCollection,
     TableSchema,
 )
+from threetears.core.collections.schema_backed import (
+    Index as SchemaIndex,
+)
 from threetears.core.config import CoreConfig
+from threetears.core.keyed import Sort, TableKey, read_by, register_table_keys
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "FolderCollection",
@@ -75,6 +80,8 @@ class FolderCollection(SchemaBackedCollection[Folder]):
     :ptype write_buffer: WriteBuffer | None
     """
 
+    tenancy = TENANT_BY_SCHEMA
+
     # composite-pk partition on ``agent_id`` (matches the conversations
     # table). ``customer_id`` / ``user_id`` / ``date_created`` are
     # immutable scope/identity columns; ``name`` / ``metadata`` /
@@ -97,6 +104,7 @@ class FolderCollection(SchemaBackedCollection[Folder]):
         ],
         cas_column="date_updated",
         indexes=(SchemaIndex("idx_folders_user", "agent_id", "user_id"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
@@ -170,10 +178,12 @@ class FolderCollection(SchemaBackedCollection[Folder]):
             ordered by name
         :rtype: list[Folder]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM folders WHERE agent_id = $1 AND user_id = $2 ORDER BY name ASC",
-            agent_id,
-            user_id,
+        rows = await read_by(
+            self.required_l3_pool,
+            "folders",
+            by={"agent_id": agent_id, "user_id": user_id},
+            records=True,
+            order=[Sort("name")],
         )
         entities: list[Folder] = []
         for row in rows:
@@ -182,3 +192,14 @@ class FolderCollection(SchemaBackedCollection[Folder]):
             entity.original_date_updated = data.get("date_updated")
             entities.append(entity)
         return entities
+
+
+#: the folders migration's UNIQUE keys (uq_folders_agent_user_name, uq_folders_folder_id): the keys a keyset read of ``folders`` may end its order with (run-time refusal,
+#: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
+register_table_keys(
+    "folders",
+    (
+        TableKey(("agent_id", "user_id", "name")),
+        TableKey(("folder_id",)),
+    ),
+)
