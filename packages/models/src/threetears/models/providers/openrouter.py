@@ -832,13 +832,32 @@ def create_openrouter_chat(
     difference is the wire-side tool-name translation that hides
     Bedrock-style provider quirks from the rest of the codebase.
 
+    **Retries.** The ``openrouter`` SDK retries, not LangChain, and only a 5XX
+    answer or a failed connection; ``max_retries`` is not a count of attempts:
+
+    - ``max_retries=0`` sends the request once. Without this factory
+      ``langchain-openrouter`` (0.2.9) passes the SDK no retry setting at ``0``,
+      and the SDK (0.10.8) reads none as its own default, a backoff bounded by an
+      hour; the factory sends ``retries=None`` with each call instead (in
+      ``model_kwargs``, unless the caller put a ``retries`` of its own there).
+    - ``max_retries=n`` (``n > 0``, default ``2``) retries with an exponential
+      backoff (0.5 s first, at most 60 s apart) until ``n * 150`` seconds have
+      passed: the default ``2`` may keep one call retrying for about 300 s.
+    - With ``client=``, that client owns its retries: ``max_retries`` is not
+      applied, and the client's own ``retry_config`` governs (the SDK's hour-long
+      default when it was built with none).
+
+    A caller that keeps a time ceiling, or owns its retry policy, passes
+    ``max_retries=0``.
+
     :param model_name: OpenRouter model identifier (e.g. ``deepseek/deepseek-chat-v3-0324``)
     :ptype model_name: str
     :param api_key: OpenRouter API key
     :ptype api_key: str
     :param timeout: request timeout in seconds (converted to ms internally)
     :ptype timeout: int
-    :param max_retries: maximum retry attempts for failed requests
+    :param max_retries: retry budget for a 5XX or a failed connection, ``0`` for
+        a single attempt (see **Retries** above); not applied with ``client=``
     :ptype max_retries: int
     :param extra_kwargs: additional keyword arguments forwarded to ``ChatOpenRouter``
     :ptype extra_kwargs: Any
@@ -865,6 +884,10 @@ def create_openrouter_chat(
         "app_url": None,
     }
     kwargs.update(extra_kwargs)
+    if max_retries <= 0 and "client" not in extra_kwargs:
+        model_kwargs = dict(kwargs.get("model_kwargs") or {})
+        model_kwargs.setdefault("retries", None)
+        kwargs["model_kwargs"] = model_kwargs
 
     model: ChatOpenRouter = _NameTranslatingChatOpenRouter(**kwargs)
     return model

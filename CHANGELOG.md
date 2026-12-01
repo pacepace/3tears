@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
+
+**Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
+(0.2.9) passes the `openrouter` SDK no retry setting at `0`, and the SDK (0.10.8) reads none as its own default, a
+backoff bounded by an hour. The factory now sends `retries=None` with each call at `max_retries=0` (in `model_kwargs`,
+unless the caller put a `retries` there), so a 5XX is sent once and raised. The docstring states the contract:
+`max_retries=n` is a backoff budget of `n * 150` seconds on a 5XX or a failed connection, not a count (the default `2`
+may retry one call for about 300 s), and a caller-passed `client=` owns its own retries, `max_retries` not applied.
+(#776, and #965 item 3)
+
+**Consumers:** a host that worked around this with `model_kwargs={"retries": None}` can drop it; it still works. A
+host passing its own `client=` sets that client's `retry_config`.
+
 ### models: an OpenRouter error mid-stream raises instead of ending the answer
 
 **Fixed:** OpenRouter reports a failure mid-stream as a chunk whose choice finishes with `"error"`, the failure in a
