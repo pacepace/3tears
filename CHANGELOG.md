@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.97.0 -- 2026-12-01
+
 ### models, langgraph: a tool call the model wrote as text runs
 
 A model sometimes writes a tool call into its reply as markup instead of making it: on the Claude

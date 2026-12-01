@@ -1,6 +1,6 @@
 {
   "name": "@3tears/web-chat",
-  "version": "0.96.0",
+  "version": "0.97.0",
   "description": "A chat's turns as ordered parts (reasoning, answer text, tool calls, the app's own) from stream events and stored history, with stable ids so nothing shown is replaced or moved; the app draws them",
   "license": "MIT",
   "type": "module",
