@@ -454,6 +454,40 @@ now records a tick before it announces, so every moment after `__enter__` return
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
 
+## v0.96.1 -- 2026-11-30
+
+### core: a copy's start from the volume's full stages and applies one table at a time
+
+**Fixed:** a replacement reports pod was OOMKilled at 16 GiB about 40 s after "full staged from the volume" (cobalt
+prod, 2026-12-01). Its start staged every table of the full beside the copy (19 tables, 11,212,963 rows,
+`lsf_projections` 6,829,491) and applied them as one change. `VolumeFulls.stage(apply_each=)` (new, optional) hands each
+table's change to the copy as soon as it is staged, before the next table is read. `CopyFollower`'s start applies it
+then, so its peak is the copy so far plus one table. The copy is still taken as current only once every table is
+applied: until then its marks are in no stamp. Hosts need do nothing but take the release.
+
+### core: a copy waiting for a load's file holds only that load's states, and a copy past its held cap gets its full
+
+**Fixed:** a `CopyFollower` under back-to-back loads stopped moving its site's version for good (cobalt prod,
+2026-12-01, reports). Every load names its file unconfirmed in an intent record before its first commit. While a copy
+waited for that file, it held every scope of its label and every change of the table, though the record names the
+states the load writes. With no gap between waits, `lsf_county_projections` held 539,090 changes at 03:54:39, past
+`HELD_WHILE_WAITING_CAP` (500,000), and then waited for the whole table's full at or past the newest change. That full
+never came: the fold folds a state only once its changes reach half its part, moves only the parts it folds, and its
+quiet pass skips a table with changes pending. While it waited, all 1,261 scopes stayed held, writes or no writes.
+
+- A load's wait holds only the states its record's prefixes name, in the label and in the table: every other state's
+  changes keep applying (`WantedFile.prefixes`, new, carries the record's prefixes to the copy).
+- Past the held cap, a copy waits for the full of only the states the changes it forgot touched. It judges a full by
+  those states' parts alone, and asks the writer to fold them now:
+  `DeltaRecreateRequester.full_of_states(table, states, at)` sends `{"want": "full", "states": [...], "at": ...}`;
+  `DeltaRecreator.full_of_states` hands it to `DeltaFolds.fold_states(table, states)`. Its next round folds those
+  states whatever their share of their parts, and marks their parts current to the newest change of the table it was
+  told, unless a file of the table is outside the round. Neither side reads L3. A writer older than 0.96.1 answers the
+  ask as a plain full request (`present`), and the copy asks again.
+
+Hosts need do nothing but take the release. The reports pod already hands its `DeltaFolds` to `DeltaRecreator` as
+`recovery`, so the ask reaches its fold with no new wiring.
+
 ## v0.96.0 -- 2026-11-30
 
 ### core: the 0.95.0 roll's legacy whole-record reads stay until 0.97.0

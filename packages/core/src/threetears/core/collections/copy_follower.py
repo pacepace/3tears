@@ -188,6 +188,7 @@ from threetears.core.collections.volume_fulls import (
     FullAbsent,
     FullManifest,
     FullPart,
+    FullTable,
     StagedFull,
     StatesNotSplitError,
     VolumeFulls,
@@ -421,9 +422,12 @@ FILE_POLL_SECONDS: Final = 5.0
 
 #: the most changes a table waiting for a delta file holds, heard while it waits (a key at an epoch each), before it
 #: stops holding them and waits for the writer's next full instead (:meth:`CopyFollower._held_past_cap`). Why: every
-#: change heard meanwhile is held until the file reads, with no end if it never does (2026-11-23 audit). Measured
-#: 2026-11-23 (Python 3.14): 310 bytes a held change (its pending key and epoch set), about 400 with the key's own
-#: tuple, so 500,000 hold about 200 MB at most a table
+#: change heard meanwhile is held until the file reads, with no end if it never does (2026-11-23 audit). Held changes
+#: are the table's batches heard (:attr:`_TableState.heard`: immutable Arrow, the key columns as text and ``__epoch``,
+#: never a Python object a change), so a change costs its key's text and epoch in Arrow; the 2026-11-23 measure of
+#: 310-400 bytes a change was of the per-key Python entries held before, and no longer holds. Since 0.96.1 a load's
+#: wait holds only its own states' changes (:meth:`CopyFollower._light_holds`), so the cap is reached only by changes
+#: truly ordered behind a file
 HELD_WHILE_WAITING_CAP: Final = 500_000
 
 #: the most rows a table's stage may carry while it keeps the keys of scopes left out of a change beside the copy
@@ -443,7 +447,7 @@ _KEPT_STAGE_SUFFIX: Final = "__kept"
 _HELD_WHILE_WAITING = gauge(
     "copy_follower_held_while_waiting_changes",
     description="changes a copy follower's table holds, heard while it waits for a delta file (a key at an epoch "
-    "each, about 400 bytes); past HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead",
+    "each, held in Arrow); past HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead",
     label_names=("table",),
 )
 
@@ -1143,6 +1147,28 @@ class FileRecreate(Protocol):
 
 
 @runtime_checkable
+class _StatesRecreate(Protocol):
+    """asks the writer to fold some states of a table now and mark their parts current (0.96.1): the copy's side of
+    :meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.full_of_states`, asked by a table
+    waiting for the full of the states it held past its cap (:meth:`CopyFollower._ask_for_states`).
+    """
+
+    async def full_of_states(self, table: str, states: frozenset[str], at: str) -> str:
+        """ask once; never raises for an answer the copy can wait out.
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states, as scopes
+        :ptype states: frozenset[str]
+        :param at: the generation the copy needs those parts current to
+        :ptype at: str
+        :return: ``recovering`` (the fold folds them), ``present``, ``no_writer`` or ``failed`` (asked again)
+        :rtype: str
+        """
+        ...
+
+
+@runtime_checkable
 class _FullRecreate(Protocol):
     """asks the writer for a table's full the volume's current full lacks: the copy's side of
     :meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.full`. A ``recreate`` that has it is
@@ -1181,6 +1207,9 @@ class _FileWait:
         (:attr:`~threetears.core.collections.registry.WantedFile.scopes`); None when the record names none, and for a
         keyed or a load's wait (their keys or prefixes say what they reach). Carried to the full the table then waits
         for (:attr:`_FullAfter.scopes`)
+    :ivar prefixes: for a load's or a clear's wait (``prefixes``), the key prefixes its record names
+        (:attr:`~threetears.core.collections.registry.WantedFile.prefixes`): the states it holds (:func:`_wait_states`);
+        empty when the record named none (then it holds every state, as before 0.96.1)
     """
 
     epoch: str
@@ -1190,6 +1219,7 @@ class _FileWait:
     watch: bool = True
     answer: str | None = None
     scopes: frozenset[str] | None = None
+    prefixes: tuple[Mapping[str, str], ...] = ()
 
     def say(self) -> str:
         """the wait, for the status.
@@ -1205,6 +1235,59 @@ class _FileWait:
 #: every scope the stamp names: a waiting table whose held changes' scopes are not known holds them all
 #: (:meth:`CopyFollower._waiting_scopes`); compared by identity
 _EVERY_SCOPE: Final = frozenset({"\x00every scope"})
+
+
+def _states_floor(table: str, entry: FullTable, states: frozenset[str]) -> str:
+    """the oldest version of some states in a full: each one's part's, or the table's for a state with no part (it
+    holds no rows at it). A reload of those states alone catches up from here (``VolumeFulls.stage`` with ``states``).
+
+    :param table: the table, for the error
+    :ptype table: str
+    :param entry: its entry in the manifest
+    :ptype entry: FullTable
+    :param states: the states, as scopes
+    :ptype states: frozenset[str]
+    :return: the generation token
+    :rtype: str
+    :raises ValueError: when a version is not a generation token, or two are of different incarnations
+    """
+    held = {part.scope: part.version for part in entry.parts if part.scope in states}
+    versions = [*held.values(), *([entry.version] if len(held) < len(states) else [])]
+    split = []
+    for version in versions:
+        parsed = split_generation_token(version)
+        if parsed is None:
+            raise ValueError(f"{table}: a full's version must be a generation token, got {version!r}")
+        split.append((parsed, version))
+    if len({incarnation for (incarnation, _), _ in split}) != 1:
+        raise ValueError(f"{table}: a full's parts are of incarnations {sorted({i for (i, _), _ in split})}, not one")
+    return min(split)[1]
+
+
+def _wait_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None:
+    """the states a file wait holds back, besides the keys the table heard (which name their own): none for a keyed
+    wait (its keys are held heard); for a load's or a clear's wait, the states its record's prefixes name; None when
+    they are not known (a commit too big to list, a prefix naming no state, a record naming no prefix): every state.
+
+    Why (0.96.1, cobalt prod 2026-12-01): a load's intent record names its file unconfirmed before the load's first
+    commit, and its wait held every scope, though the record names the states the load writes. Back-to-back LSF loads
+    left no gap between such waits, so the reports site's label held all 1,261 scopes and its version never moved.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param wait: the wait
+    :ptype wait: _FileWait
+    :return: the states, as scopes; or None
+    :rtype: frozenset[str] | None
+    """
+    if wait.reach == "keys":
+        return frozenset()
+    if wait.reach != "prefixes" or not wait.prefixes or table.scope is None:
+        return None
+    column = table.scope[0]
+    if any(column not in prefix for prefix in wait.prefixes):
+        return None
+    return frozenset(table.scope_of(prefix[column]) for prefix in wait.prefixes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1628,7 +1711,11 @@ class _FullAfter:
     :ivar scopes: for a wait for a full that covers lost or deleted delta files (``file_lost``, ``file_covered``), the
         scopes (states) those files' commits touched, as their records name them: the parts of the full the change
         reaches (decision 54 (c)). None when any one of them is not known (a record naming none, a reset, a schema
-        change, a lost log): the full is then the whole table's
+        change, a lost log): the full is then the whole table's. For ``held_past_cap`` (0.96.1), the states the changes
+        it forgot touched, once :attr:`judge` is named
+    :ivar judge: for ``held_past_cap``, the keys heard it forgot (read-only batches, never edited): the states they
+        name join :attr:`scopes` in the copy's worker process before the full is looked for
+        (:meth:`CopyFollower._judge_held_states`), then this is None. Until then the wait holds every state
     """
 
     why: _ReloadWhy
@@ -1636,14 +1723,23 @@ class _FullAfter:
     inclusive: bool
     incarnation: str | None = None
     scopes: frozenset[str] | None = None
+    judge: tuple[Any, ...] | None = None
 
-    def short_of(self, table: str, manifest: FullManifest | None) -> str | None:
+    def short_of(self, table: str, manifest: FullManifest | None, states: frozenset[str] | None = None) -> str | None:
         """why ``manifest`` cannot be reloaded from; None when it can.
+
+        A wait whose reload loads only some states (:func:`_reload_states`) is judged by those states' parts alone
+        (a state with no part by the table's version): the reload takes nothing else of the full. Why (0.96.1, cobalt
+        prod 2026-12-01): judged by the table's oldest part, a wait for the states a copy held past its cap was never
+        met: the fold moves only the parts it folds, so a state no load wrote since kept the table's oldest version
+        below the wait's bar, and lsf_county_projections waited for its full from 03:54 on, its scopes held.
 
         :param table: the table
         :ptype table: str
         :param manifest: the current manifest, None when none is published
         :ptype manifest: FullManifest | None
+        :param states: the states the reload loads; None for the whole table
+        :ptype states: frozenset[str] | None
         :return: why not, for the status
         :rtype: str | None
         :raises ValueError: when the table's versions in it are not generation tokens of one incarnation
@@ -1655,7 +1751,7 @@ class _FullAfter:
             return f"full {manifest.name} does not hold the table; the writer publishes one that does"
         if self.token is None and self.incarnation is None:
             return None
-        floor = full_table_floor(table, entry)
+        floor = full_table_floor(table, entry) if states is None else _states_floor(table, entry, states)
         held = split_generation_token(floor)
         if self.incarnation is not None and (held is None or held[0] != self.incarnation):
             return (
@@ -1713,6 +1809,9 @@ class _TableState:
         partitions queued, read once the write commits), with the rows left out of each: a partition of one is never
         dropped as covered by that read (:meth:`CopyFollower._stage_partitions`), and each step that reads or keeps
         them says so. Empty when no whole read is staged
+    :ivar parked: for a table whose load waits hold only their own states (:meth:`CopyFollower._light_holds`), the
+        batch a pass put back of those states' keys (compared by identity): a pass takes it again only beside something
+        heard since, or once the waits change, so a wait never makes every pass an empty apply. None: none parked
     """
 
     heard: tuple[Any, ...] = ()
@@ -1724,6 +1823,7 @@ class _TableState:
     file_waits: Mapping[str, _FileWait] = field(default_factory=frozen)
     held_count: int | None = None
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
+    parked: Any = None
 
     @property
     def waiting(self) -> bool:
@@ -2264,6 +2364,12 @@ class CopyFollower:
         self._stamps: Mapping[int, tuple[Any, Mapping[str, str | None]]] = frozen()
         #: each table's mark when the keys being staged were taken: what the next change applied holds
         self._staging_marks: Mapping[str, str | None] = frozen()
+        #: the tables whose loads' waits hold only their own states as this pass took its keys, onto those states
+        #: (:meth:`_light_holds`): read-only, replaced whole by the pass, the owner's
+        self._wait_held: Mapping[str, frozenset[str]] = frozen()
+        #: by table, the writer's last answer to the ask for the states a wait past the held cap reloads
+        #: (:meth:`_ask_for_states`): read-only, replaced whole, logged only when it changes
+        self._states_asked: Mapping[str, str] = frozen()
         #: each table's mark the copy holds every key of, at or below it: what a checkpoint of the copy records. A table
         #: whose keys a write in progress holds (left pending) keeps the mark it was last current at, so a start from
         #: that checkpoint walks the log from there and hears those keys again
@@ -2712,6 +2818,13 @@ class CopyFollower:
         and the files it waited for, which that full holds. Without fulls for the table there is nothing else to wait
         for: it keeps holding, said at WARNING once a cap's worth.
 
+        Only the states what it forgot touched are reloaded and held meanwhile (:attr:`_FullAfter.judge`), and the
+        writer is asked to fold them now (:meth:`_ask_for_states`). Why (0.96.1, cobalt prod 2026-12-01):
+        lsf_county_projections held 539,090 changes at 03:54:39 and waited for the whole table's full at or past
+        ``...:4111``, which never came: the fold folds a state only once its changes reach half its part, moves only
+        the parts it folds, and its quiet pass skips a table with changes pending, so the table's oldest part stayed
+        behind the bar while every scope of the site was held, writes stopped or not.
+
         :param table: the table
         :ptype table: str
         :param count: the changes it holds
@@ -2735,8 +2848,27 @@ class CopyFollower:
             extra={"extra_data": {"table": table, "held": count, "cap": HELD_WHILE_WAITING_CAP}},
         )
         # the full at or past the newest epoch heard holds every change held
-        self._wait_for_reload(table, "held_past_cap", self._registry.generation_marks.highest_heard(table))
+        self._wait_for_reload(
+            table, "held_past_cap", self._registry.generation_marks.highest_heard(table), name_states=True
+        )
         self._end_held_count(table)
+
+    def _parked(self, table: str, keys: int) -> None:
+        """a pass put back the keys of the states ``table``'s loads' waits hold (:meth:`_light_holds`), just now as its
+        newest-put-back batch: that batch is parked (taken again only beside something heard since), and the changes
+        it holds are what count toward :data:`HELD_WHILE_WAITING_CAP`, the rest having applied.
+
+        :param table: the table
+        :ptype table: str
+        :param keys: the keys put back; 0 for none
+        :ptype keys: int
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        parked = state.heard[0] if keys and state.heard else None
+        self._put(table, replace(state, parked=parked, held_count=keys))
+        _HELD_WHILE_WAITING.labels(table=table).set(keys)
 
     def _end_held_count(self, table: str) -> None:
         """``table`` holds nothing heard while waiting for a file any more: its count and gauge are zero.
@@ -2868,6 +3000,7 @@ class CopyFollower:
             file.why,
             reach="keys_unknown" if file.keys_unknown else "prefixes",
             scopes=scopes,
+            prefixes=file.prefixes,
         )
 
     def _wait_for_reload(
@@ -2879,6 +3012,7 @@ class CopyFollower:
         keep: bool = False,
         bar: str | None = None,
         scopes: frozenset[str] | None = None,
+        name_states: bool = False,
     ) -> None:
         """an opted-in table was reset or recreated: never read it from L3 (decisions 12 and 14 of the delta-files
         design: the writer rebuilds it from L3 once and publishes its full). Forget everything the copy heard or staged
@@ -2902,6 +3036,9 @@ class CopyFollower:
         :param scopes: the scopes (states) the change the full must cover touched (:attr:`_FullAfter.scopes`); None
             when not known, or for a wait that replaces the table
         :ptype scopes: frozenset[str] | None
+        :param name_states: (``held_past_cap``) reload only the states what the table forgets touched: those its waits,
+            partitions and prefixes name, and those its keys heard name (:attr:`_FullAfter.judge`)
+        :ptype name_states: bool
         :return: nothing
         :rtype: None
         """
@@ -2930,7 +3067,12 @@ class CopyFollower:
         if keep and waiting is not None:
             # the full waited for must cover every change it waits for: the scopes of each, or the whole table once
             # any one's are not known
-            reach = None if waiting.scopes is None or scopes is None else waiting.scopes | scopes
+            # a wait whose forgotten keys' states are not yet named reaches the whole table
+            reach = (
+                None
+                if waiting.scopes is None or scopes is None or waiting.judge is not None
+                else waiting.scopes | scopes
+            )
             after = replace(after, scopes=reach)
             if waiting.token is not None and after.token is not None:
                 have, new = split_generation_token(waiting.token), split_generation_token(after.token)
@@ -2938,7 +3080,7 @@ class CopyFollower:
                     # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the
                     # newest heard (a lost file the writer then answered covered waits as ``file_covered``): the status
                     # says it ahead of every look's text (:meth:`_say_short_of_full`)
-                    after = replace(waiting, why=why, scopes=reach)
+                    after = replace(waiting, why=why, scopes=reach, judge=None)
         log.warning(
             "a followed table that opts in to delta files was reset or recreated: it is reloaded from the writer's "
             "full on the volume once published, never read from L3; the copy serves it as it held it meanwhile",
@@ -2957,6 +3099,11 @@ class CopyFollower:
             self._put(table, replace(state, whole=None, full_after=after).heard_now(heard))
             self._say_full_reach(table, after)
         else:
+            named = self._named_states(table, state) if name_states else None
+            if named is not None:
+                # the states what is forgotten touched: those named now, and those its keys name, found in the worker
+                # before the full is looked for (_judge_held_states). The batches are references, never copied
+                after = replace(after, scopes=named, judge=state.heard or None)
             # what was heard of the table the reset replaced is forgotten with its whole read, partitions and prefixes
             self._put(table, replace(state.covered_by_whole(None), cleared=(), full_after=after))
             self._say_full_reach(table, after)
@@ -3076,7 +3223,7 @@ class CopyFollower:
             return
         self._status.full_reach = (
             without_entry(reach, table)
-            if after.scopes is None
+            if after.scopes is None or after.judge is not None
             else with_entry(reach, table, tuple(sorted(after.scopes)))
         )
 
@@ -3142,10 +3289,12 @@ class CopyFollower:
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
             try:
+                # a wait past the held cap first names the states its forgotten keys touch, in the worker
+                await self._judge_held_states(table)
                 manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
                 # the reload replaces the copy's table whole from the writer's full on the volume, never from L3: its
                 # apply (DuckDBBackend.apply_staged, two calls down) is declared there under the kind its stage carries
-                return await whole_read(
+                done = await whole_read(
                     self._reload_from_volume(table, fulls, manifest),
                     kind="recovery",
                     reason="a table waiting for the writer's full (a reset, a schema change, a lost epoch log or delta file) is reloaded whole from the full on the volume, never from L3",
@@ -3153,6 +3302,9 @@ class CopyFollower:
                     proof="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_its_full",
                     speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
                 )
+                if not done:
+                    await self._ask_for_states(table)
+                return done
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one failed look leaves the copy as it was; the next looks again
@@ -3204,14 +3356,16 @@ class CopyFollower:
             after = self._states[table].full_after
             if after is None:
                 return True
-            short = after.short_of(table, manifest)
+            if after.judge is not None:
+                return False  # its states are named first (_judge_held_states)
+            # the states a covered or lost file's commit wrote, named complete, or those a wait past the held cap
+            # forgot: only their parts are loaded (decision 54 (c)), and only they are judged; None: the table whole
+            states = _reload_states(self._tables[table], after.scopes)
+            short = after.short_of(table, manifest, states)
             if short is not None:
                 self._say_short_of_full(table, short)
                 return False
             await self._forget_tables([])  # the stage the reset forgot, among any others
-        # the states a covered or lost file's commit wrote, named complete: only their parts are loaded (decision 54
-        # (c)); None loads the table whole
-        states = _reload_states(self._tables[table], after.scopes)
         one = VolumeFulls(fulls.root, [fulls.tables[table]], poll_seconds=fulls.poll_seconds)
         # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
         try:
@@ -3274,6 +3428,66 @@ class CopyFollower:
                 )
         self._poked.set()
         return done
+
+    async def _judge_held_states(self, table: str) -> None:
+        """name, in the copy's worker process, the states the keys a wait past the held cap forgot touch
+        (:attr:`_FullAfter.judge`), and add them to the states it reloads: until then it holds every state. A wait
+        ended or replaced meanwhile is left as it is (a stale result is discarded, decision 37).
+
+        Why the worker: the forgotten keys number past :data:`HELD_WHILE_WAITING_CAP` (539,090 in cobalt prod,
+        2026-12-01); naming the states of 1,000,000 keys held the loop 41-91 ms (:meth:`_heard_scopes`'s measure).
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        after = self._states[table].full_after
+        if after is None or after.judge is None:
+            return
+        followed = self._tables[table]
+        assert followed.scope is not None and followed.scope_in_key is not None  # noqa: S101 -- _named_states's
+        blob = await asyncio.to_thread(_column_ipc, after.judge, followed.key[followed.scope_in_key])
+        scopes = await self._workers.run(heard_scopes_job, followed.scope[1], blob)
+        async with self._lock:
+            await self._drained()
+            if self._states[table].full_after is not after:
+                return
+            named = replace(after, scopes=(after.scopes or frozenset()) | frozenset(scopes), judge=None)
+            self._set_full_after(table, named)
+            log.warning(
+                "a copy's table past its held cap waits for the full of only the states the changes it forgot touched",
+                extra={"extra_data": {"table": table, "states": len(named.scopes or ()), "full_after": after.token}},
+            )
+
+    async def _ask_for_states(self, table: str) -> None:
+        """ask the writer to fold now the states a wait past the held cap reloads, and mark their parts current
+        (:meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.full_of_states`): the fold would
+        otherwise fold a state only once its changes reach half its part, so the full the wait needs may never come
+        (:meth:`_held_past_cap`). Asked at every look until the full is reloaded; a writer older than 0.96.1 answers as
+        for a full it holds, and the copy asks again. Never L3.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        asks = self._recreate
+        after = self._states[table].full_after
+        if not isinstance(asks, _StatesRecreate) or after is None or after.why != "held_past_cap":
+            return
+        states = None if after.judge is not None else _reload_states(self._tables[table], after.scopes)
+        if states is None or after.token is None:
+            return
+        answer = await asks.full_of_states(table, states, after.token)
+        _FULL_ASKS.labels(table=table, outcome=answer.partition(":")[0]).inc()
+        # read and replaced after the ask, with no await between: the writer's last answer, logged only when it changes
+        if answer != self._states_asked.get(table):
+            self._states_asked = with_entry(self._states_asked, table, answer)
+            log.warning(
+                "a copy waiting for the full of the states it held past its cap asked the writer to fold them",
+                extra={"extra_data": {"table": table, "states": len(states), "at": after.token, "answer": answer}},
+            )
 
     async def _past_floor(self, table: FollowedTable, batches: Sequence[Any], floor: str, after: _FullAfter) -> Any:
         """the keys heard of a table while it waited, at the epochs the full it reloaded from does not hold: applied
@@ -3528,9 +3742,11 @@ class CopyFollower:
         reach: str,
         watch: bool = True,
         scopes: frozenset[str] | None = None,
+        prefixes: tuple[Mapping[str, str], ...] = (),
     ) -> None:
         """hold ``table`` until ``file`` reads (the owner's): nothing of it is staged or applied meanwhile, and nothing
-        read from L3 (decision 29). The writer is asked once to recreate it, and it is looked for again when the writer
+        read from L3 (decision 29). A load's wait whose record names the states it writes holds only those states'
+        changes (:meth:`_light_holds`); every other state's keep applying. The writer is asked once to recreate it, and it is looked for again when the writer
         answers and every ``file_poll_seconds`` (:meth:`_await_files`); every other table is followed as before.
 
         :param table: the table
@@ -3547,6 +3763,8 @@ class CopyFollower:
         :ptype watch: bool
         :param scopes: the scopes the record names its commit touched (:attr:`_FileWait.scopes`); None when it names none
         :ptype scopes: frozenset[str] | None
+        :param prefixes: the key prefixes a load's or a clear's record names (:attr:`_FileWait.prefixes`)
+        :ptype prefixes: tuple[Mapping[str, str], ...]
         :return: nothing
         :rtype: None
         """
@@ -3557,8 +3775,9 @@ class CopyFollower:
             return
         # a later record naming the same file unconfirmed (the hub's own record of a load it answered failed, after
         # its intent record) supersedes the wait: the file is waited for, and asked after, at that record's epoch
-        wait = _FileWait(epoch=epoch, file=file, why=why, reach=reach, watch=watch, scopes=scopes)
-        self._put(table, replace(state, file_waits=with_entry(waits, file, wait)))
+        wait = _FileWait(epoch=epoch, file=file, why=why, reach=reach, watch=watch, scopes=scopes, prefixes=prefixes)
+        # what the table holds back changed: the keys parked for the waits before are judged again (_take)
+        self._put(table, replace(state, file_waits=with_entry(waits, file, wait), parked=None))
         _FILE_WAITS.labels(table=table, why=why).inc()
         log.warning(
             "a copy follower's table waits for a delta file: its changes are held, nothing is read from L3, and the "
@@ -3846,7 +4065,8 @@ class CopyFollower:
         if wait is None:
             return
         waits = without_entry(state.file_waits, name)
-        self._put(table, replace(state, file_waits=waits))
+        # what the table holds back changed: the keys parked for the waits are judged again (_take)
+        self._put(table, replace(state, file_waits=waits, parked=None))
         if not waits:
             self._end_held_count(table)
         self._say_file_waits(table)
@@ -4054,6 +4274,30 @@ class CopyFollower:
             await self._drained()
             return await self._load_full(full, staged)
 
+    async def _apply_from_full(self, change: StagedChange) -> None:
+        """apply one table of the full a start stages (:meth:`_wait_for_full`), as soon as it is staged, as the owner
+        (under the pass lock): its stage is let go before the next table is read.
+
+        Why (0.96.1, cobalt prod 2026-12-01): the start staged every table of the full beside the copy (19 tables,
+        11,212,963 rows, lsf_projections 6,829,491) and applied them as one change; a replacement reports pod was
+        OOMKilled at 16 GiB about 40 s after "full staged from the volume". A table at a time, the start's peak is the
+        copy so far plus one table's stage and apply.
+
+        No reader takes the copy as current meanwhile: its mark is in no stamp until :meth:`_load_full` applies the
+        last change and records the stamp, so a pinned state of these marks says no stamp (:meth:`current`), and the
+        follower is not started until then. A start that fails part way leaves its tables applied, each whole; the
+        next look stages and applies every table again, each replacing the one before.
+
+        :param change: the table's change, whole
+        :ptype change: StagedChange
+        :return: nothing
+        :rtype: None
+        """
+        async with self._lock:
+            await self._drained()
+            self._mark += 1
+            await self._backend.apply_staged([change], mark=self._mark)
+
     async def _load_full(self, full: StagedFull, staged: Any) -> bool:
         """:meth:`_start_from_volume`'s load of the full and the checkpoint, as the owner (under the pass lock).
 
@@ -4118,7 +4362,8 @@ class CopyFollower:
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
             try:
-                found = await fulls.stage(self._backend)
+                # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full
+                found = await fulls.stage(self._backend, apply_each=self._apply_from_full)
             except FileNotFoundError as exc:
                 found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
             if isinstance(found, StagedFull):
@@ -4386,6 +4631,10 @@ class CopyFollower:
                     break
             # taken with the keys, no await between: every key of an epoch at or below these marks is among them
             self._staging_marks = self.marks()
+            # the tables whose loads' waits hold only their own states: their other states' keys are taken
+            self._wait_held = frozen(
+                {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
+            )
             pending, whole, partitions = self._take(held, writing=writing)
             # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
             # 23-47 s staging and 20-36 s applying, and the logs could not say where)
@@ -4575,9 +4824,34 @@ class CopyFollower:
         :return: whether nothing is
         :rtype: bool
         """
-        return not any(
-            state.whole is not None or (not state.waiting and bool(state.heard or state.partitions or state.cleared))
-            for state in self._states.values()
+        return not any(self._to_read(name, state) for name, state in self._states.items())
+
+    def _to_read(self, name: str, state: _TableState) -> bool:
+        """whether a pass has something of a table to read: anything heard of a table not waiting; of one whose loads'
+        waits hold only their own states (:meth:`_light_holds`), a batch heard since its parked one, a partition, or a
+        prefix of another state cleared.
+
+        :param name: the table
+        :ptype name: str
+        :param state: its state
+        :ptype state: _TableState
+        :return: whether it has
+        :rtype: bool
+        """
+        if state.whole is not None:
+            return True
+        if not state.waiting:
+            return bool(state.heard or state.partitions or state.cleared)
+        light = self._light_holds(name)
+        if light is None:
+            return False
+        table = self._tables[name]
+        assert table.scope is not None  # noqa: S101 -- _light_holds's
+        column = table.scope[0]
+        return (
+            any(batch is not state.parked for batch in state.heard)
+            or bool(state.partitions)
+            or any(table.scope_of(p[column]) not in light for _, cleared in state.cleared for p in cleared)
         )
 
     def _touched_batches(self, touched: Mapping[str, frozenset[str] | None]) -> dict[str, tuple[Any, ...]]:
@@ -4846,12 +5120,11 @@ class CopyFollower:
         for name in sorted(self._waiting_tables()):
             table = self._tables[name]
             state = self._states[name]
-            if table.scope is None or state.full_after is not None or table.scope_in_key is None:
-                continue
-            if any(wait.reach != "keys" for wait in state.file_waits.values()):
+            if table.scope is None or table.scope_in_key is None or self._held_states(name) is None:
                 continue
             judged = known.tables.get(name, (frozenset(), frozenset()))[0]
-            batches = [batch for batch in state.heard if id(batch) not in judged]
+            # a batch parked for a load's wait names only the states the wait holds already (_take)
+            batches = [batch for batch in state.heard if id(batch) not in judged and batch is not state.parked]
             if batches:
                 due.append((table, batches))
         return due
@@ -4897,10 +5170,11 @@ class CopyFollower:
         the copy holds it at (:meth:`_label`), as a scope a write in progress holds: a reader is never told stale rows
         are current.
 
-        Which scopes: each a held key, partition or cleared prefix names, for a file wait whose change is keyed. A
-        wait whose reach is not known (a reset, a lost log, a load's or a big commit's file not yet read, a key whose
-        scope is only in its row) holds every scope (:data:`_EVERY_SCOPE`). A table of no scope is labelled by its own
-        mark, which a waiting table never moves (:meth:`_catch_up`, :meth:`_relabel`).
+        Which scopes: each a held key, partition or cleared prefix names; the states a load's wait names
+        (:func:`_wait_states`); the states a full waited for reloads (:func:`_reload_states`). A wait whose reach is
+        not known (a reset, a lost log, a big commit's file not yet read, a load naming no state, a key whose scope is
+        only in its row) holds every scope (:data:`_EVERY_SCOPE`). A table of no scope is labelled by its own mark,
+        which a waiting table never moves (:meth:`_catch_up`, :meth:`_relabel`).
 
         :param known: the scopes waiting tables' batches heard name, found ahead in the worker (:meth:`_heard_scopes`):
             each batch it judged is not judged again here
@@ -4914,13 +5188,14 @@ class CopyFollower:
             if table.scope is None:
                 continue
             state = self._states[name]
-            if state.full_after is not None:
+            waited = self._held_states(name)
+            if waited is None:
                 return _EVERY_SCOPE
-            if any(wait.reach != "keys" for wait in state.file_waits.values()):
-                return _EVERY_SCOPE
+            scopes.update(waited)
             at = table.scope_in_key
             column = table.scope[0]
-            batches = state.heard
+            # a batch parked for a load's wait names only the states the wait holds (_take)
+            batches = tuple(batch for batch in state.heard if batch is not state.parked)
             if at is None:
                 if batches:
                     return _EVERY_SCOPE
@@ -4937,6 +5212,94 @@ class CopyFollower:
                 return _EVERY_SCOPE
             scopes.update(table.scope_of(prefix[column]) for prefix in reached)
         return frozenset(scopes)
+
+    def _held_states(self, name: str) -> frozenset[str] | None:
+        """the states a waiting table's waits hold back, besides those its keys heard name: each load's wait's
+        (:func:`_wait_states`) and the full's it waits for, when that full reloads only some states
+        (:func:`_reload_states`); None when any is not known (every state).
+
+        :param name: the table
+        :ptype name: str
+        :return: the states, as scopes; or None
+        :rtype: frozenset[str] | None
+        """
+        table = self._tables[name]
+        state = self._states[name]
+        held: set[str] = set()
+        after = state.full_after
+        if after is not None:
+            states = None if after.judge is not None else _reload_states(table, after.scopes)
+            if states is None:
+                return None
+            held.update(states)
+        for wait in state.file_waits.values():
+            waited = _wait_states(table, wait)
+            if waited is None:
+                return None
+            held.update(waited)
+        return frozenset(held)
+
+    def _light_holds(self, name: str) -> frozenset[str] | None:
+        """the states a table waiting only for loads' or clears' files holds back, when each wait's record names them
+        and the table's key names its state: its other states' changes keep applying, as a write in progress's other
+        scopes do (:meth:`_take`, :meth:`_stage`); None when it holds the whole table (any other wait, a full waited
+        for, a whole read due, a prefix queued that names no state).
+
+        Why (0.96.1, cobalt prod 2026-12-01): every load names its file unconfirmed in an intent record before its first
+        commit, and each such wait held every change of its table. Back-to-back LSF loads left no gap between the waits,
+        so lsf_county_projections never applied and its held changes grew to 539,090, past the cap of 500,000 (about
+        120,000 keys a load), which sent it waiting for a full. A load writes only the states its prefixes name, so only
+        those states' changes need to wait for its file: a change of another state is never ordered against it.
+
+        :param name: the table
+        :ptype name: str
+        :return: the states held, as scopes; or None
+        :rtype: frozenset[str] | None
+        """
+        state = self._states[name]
+        table = self._tables[name]
+        if not state.file_waits or state.full_after is not None or state.whole is not None:
+            return None
+        if table.scope is None or table.scope_in_key is None:
+            return None
+        held: set[str] = set()
+        for wait in state.file_waits.values():
+            waited = _wait_states(table, wait) if wait.reach == "prefixes" else None
+            if not waited:
+                return None
+            held.update(waited)
+        column = table.scope[0]
+        if any(column not in prefix for prefix in (*state.partitions, *(p for _, c in state.cleared for p in c))):
+            return None
+        return frozenset(held)
+
+    def _named_states(self, name: str, state: _TableState) -> frozenset[str] | None:
+        """the states a table's waits, partitions and cleared prefixes name, besides its keys heard: what a wait for
+        its full past the held cap reloads with the states those keys name (:meth:`_held_past_cap`); None when one names
+        no state, or the table's key does not name its state (the whole table is reloaded, as before 0.96.1).
+
+        :param name: the table
+        :ptype name: str
+        :param state: its state as the wait begins
+        :ptype state: _TableState
+        :return: the states, as scopes; or None
+        :rtype: frozenset[str] | None
+        """
+        table = self._tables[name]
+        if table.scope is None or table.scope_in_key is None or table.scope[0] not in table.key:
+            return None
+        held: set[str] = set()
+        for wait in state.file_waits.values():
+            waited = _wait_states(table, wait)
+            if waited is None:
+                return None
+            held.update(waited)
+        column = table.scope[0]
+        reached = [*state.partitions, *(p for _, cleared in state.cleared for p in cleared)]
+        if any(column not in prefix for prefix in reached):
+            return None
+        held.update(table.scope_of(prefix[column]) for prefix in reached)
+        return frozenset(held)
 
     def _splittable(self, name: str) -> bool:
         """whether a table's stage may lose some keys and keep the rest: a keyed stage, never a whole read's or a
@@ -4993,18 +5356,27 @@ class CopyFollower:
                 # the whole read holds every file the table waited for
                 self._end_file_waits(name, f"the table is read whole ({why})")
                 continue
-            if state.file_waits:
+            light = self._wait_held.get(name)
+            if state.file_waits and light is None:
                 # waiting for a delta file: its keys and partitions stay held, in order, until it reads
                 continue
+            # a table whose loads' waits hold only their own states: those states' keys stay held, as a write in
+            # progress's scopes do (_stage), and every other state's are taken; a batch parked for those states alone
+            # is taken again only beside something heard since
             batches = state.heard
-            if batches:
+            if batches and not (light is not None and all(batch is state.parked for batch in batches)):
                 pending[name] = batches
+            else:
+                batches = ()
             parts = state.partitions
             column = table.scope[0] if table.scope is not None else None
-            if held:
+            table_held = held if light is None else held | light
+            if table_held:
                 # a partition naming its scope is judged by it; one whose scope is in its rows only is judged as it is
                 # read (:meth:`_stage_partitions`), and put back if a held scope turns up
-                go = [p for p in parts if column is None or column not in p or table.scope_of(p[column]) not in held]
+                go = [
+                    p for p in parts if column is None or column not in p or table.scope_of(p[column]) not in table_held
+                ]
             else:
                 go = list(parts)
             if go:
@@ -5620,8 +5992,10 @@ class CopyFollower:
                 # every table's: a key heard again at an epoch staged already is not read again (_taken); a table
                 # that opts in to delta files also merges each such key again from every epoch staged
                 staged_before = self._staged_heard.get(name, ())
-                take = await self._taken_now(table, batches, staged_before, held, bars.get(name))
-                staged = await self._stage_keyed(table, take, keys_stage, rows_stage, held)
+                # a table whose loads' waits hold only their own states holds them as a write's scopes (_take)
+                table_held = held | self._wait_held.get(name, frozenset())
+                take = await self._taken_now(table, batches, staged_before, table_held, bars.get(name))
+                staged = await self._stage_keyed(table, take, keys_stage, rows_stage, table_held)
             except _FileWaitError as wait:
                 # nothing of the table is applied while it waits: its keys are put back, its stage (this pass's pages
                 # and any earlier pass's) forgotten, every one of them held with its epochs until the file reads
@@ -5635,6 +6009,8 @@ class CopyFollower:
                 continue
             # the keys a write holds the scope of stay pending, as one new batch
             self._put_back(name, take.left, take.left_keys)
+            if name in self._wait_held:
+                self._parked(name, take.left_keys if take.left is not None and take.left.num_rows else 0)
             if take.later:
                 # a key past the generation read before the stamp is read by the next pass, whose stamp holds its
                 # commit: poked now, since the commit may have nothing more to tell this copy
@@ -5732,10 +6108,18 @@ class CopyFollower:
         for name in [name for name, table in self._tables.items() if table.delta_files]:
             state = self._states[name]
             queued = state.cleared
-            if not queued or name in waiting:
+            light = self._light_holds(name) if name in waiting else None
+            if not queued or (name in waiting and light is None):
                 # a table waiting for a delta file or its full keeps its prefixes queued, in order, until it reads
                 continue
-            self._put(name, replace(state, cleared=()))
+            kept: tuple[tuple[str, tuple[Mapping[str, str], ...]], ...] = ()
+            if light is not None:
+                # a load's wait holds its own states' prefixes queued, in order, until its file reads; every other
+                # state's are named now (each names its state: _light_holds)
+                queued, kept = self._split_cleared(name, queued, light)
+                if not queued:
+                    continue
+            self._put(name, replace(state, cleared=kept))
             if state.whole is not None:
                 continue  # the whole read to come covers it
             table = self._tables[name]
@@ -5747,6 +6131,40 @@ class CopyFollower:
                 known = (*self._states[name].heard, *self._staged_heard.get(name, ()))
                 # a cleared prefix reaches a whole state's keys: matched, made distinct and spelled in the worker process
                 self._hear(name, await self._cleared_reach(table, reached, known, prefixes, epoch), held=False)
+
+    def _split_cleared(
+        self,
+        name: str,
+        cleared: tuple[tuple[str, tuple[Mapping[str, str], ...]], ...],
+        held: frozenset[str],
+    ) -> tuple[
+        tuple[tuple[str, tuple[Mapping[str, str], ...]], ...], tuple[tuple[str, tuple[Mapping[str, str], ...]], ...]
+    ]:
+        """a table's cleared prefixes split by the states its loads' waits hold: those of other states, and those of
+        held states, each by epoch in order. A handful of loads' prefixes, never a key each.
+
+        :param name: the table (each prefix names its state: :meth:`_light_holds`)
+        :ptype name: str
+        :param cleared: each epoch's prefixes
+        :ptype cleared: tuple
+        :param held: the states held
+        :ptype held: frozenset[str]
+        :return: the prefixes to name now, and those kept queued
+        :rtype: tuple
+        """
+        table = self._tables[name]
+        assert table.scope is not None  # noqa: S101 -- _light_holds's
+        column = table.scope[0]
+        go: list[tuple[str, tuple[Mapping[str, str], ...]]] = []
+        kept: list[tuple[str, tuple[Mapping[str, str], ...]]] = []
+        for epoch, prefixes in cleared:
+            mine = tuple(p for p in prefixes if table.scope_of(p[column]) in held)
+            other = tuple(p for p in prefixes if table.scope_of(p[column]) not in held)
+            if other:
+                go.append((epoch, other))
+            if mine:
+                kept.append((epoch, mine))
+        return tuple(go), tuple(kept)
 
     async def _stage_keyed(
         self,
