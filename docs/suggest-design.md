@@ -1,6 +1,6 @@
 # Suggestions while typing: design
 
-**Status:** second draft for the owner, 2026-12-01 (issue #1357). Answers
+**Status:** agreed by the owner, 2026-12-01 (issue #1357). Answers
 [suggest-requirements.md](suggest-requirements.md); ids in brackets are its requirements. Nothing is built. It settles
 the shape. The exact text, every constant and every case belong to the specification, which is the first thing built.
 
@@ -113,8 +113,9 @@ Ids are unique within an answer. A row missing its `id` or `label` makes the ans
 
 `how` is `id`, `name` (strictly equal, [T15]), `loose` (equal only when folded), or `other` (the app's own rule: a unique
 id prefix, a unique part of a title). An unknown `how` reads as `other`. A client acts on `one` by `id` or `name`, and on
-the rest only where its app says so [C6], so an app with a looser rule keeps it, in the open. Resolving reads by
-equality, with visibility in the query, so its answer depends on nothing the asker may not see [P3].
+the rest only where its app says so [C6], so an app with a looser rule keeps it, in the open. Equal names are few, so a
+host reads them to the end and applies access wherever it likes; one that stops early answers `unsure`, never `one` or
+`none` [P3].
 
 ### Failure
 `{"error": {"code": "throttled", "message": "...", "retry_after_ms": 500}}`, the family's shape
@@ -181,7 +182,7 @@ there **[ours]**.
 | Rule | |
 |---|---|
 | Lockstep, bounds, minor for a new package, namespace, imports declared, underscores | conforms; both packages join the release lists and `.testament.toml`'s areas |
-| A web package joins when two apps need it, **extracted from code proven in one** (`web/README.md`) | **an exception is needed**: needed by more than two, proven in none, since the copies disagree |
+| A web package joins when two apps need it, **extracted from code proven in one** (`web/README.md`) | excepted by the owner, 2026-12-01, for this package: needed by more than two apps, and their copies disagree |
 | A wire model read across a deployment is a `TolerantWireModel` | conforms: question, answer and failure are all inventoried |
 | Sender posture on NATS receivers | conforms: the envelope and its declaration |
 | Every public name has a caller | each is recorded with the app that calls it, and one with none is not exported |
@@ -213,7 +214,7 @@ Each is its own plan and release.
 | one question | suggest and resolve | acting on a list of suggestions picked C for C#, and one of two namesakes |
 | complete or stopped | `all`, `some`, `none`; `more` apart | a source that can't say, and "nothing was asked" |
 | label only | `via`, `kind`, `detail` | aliases, mixed lists and namesakes are in most apps |
-| access checked after the range | scoped and filtered sources, told apart | after a bounded range, hidden rows show in what fits |
+| access checked after the range | still the host's, in its query or after; the answer may not claim more than it looked at | a visible thing behind hidden ones was reported as absent |
 | session in JavaScript | a reducer any language can port | timers and sockets are what don't port |
 | the word index and word list | stay in the issue | the issue's own order; what the review found goes there |
 | a chat platform and native as takers | none today | the one chat autocomplete handler found answers empty, and no native search field was found |

@@ -1,7 +1,7 @@
 # Suggestions while typing: requirements
 
-**Status:** second draft for the owner, 2026-12-01 (issue #1357), after an adversarial review and a port written from
-the first draft alone. Nothing is built. The design is
+**Status:** agreed by the owner, 2026-12-01 (issue #1357), after an adversarial review and a port written from the first
+draft alone. Nothing is built. The design is
 [suggest-design.md](suggest-design.md).
 
 Marks: **[owner]** the owner said it, **[seen]** read in an existing app, **[measured]**, **[ours]** a rule this
@@ -62,7 +62,7 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
   **[owner, 2026-12-01]**, and only in the scripts it was measured for or that are like them **[ours]**.
 - **T13** Cost grows with the text given, linearly, and every text is bounded.
 - **T14** A list in the process may match anywhere, every typed word in any order. It is what the surveyed palettes and
-  filters do, so without it none of them can adopt this without a visible loss **[seen; ours; widens the issue]**.
+  filters do, so without it none of them can adopt this without a visible loss **[seen; owner, 2026-12-01; widens the issue]**.
 - **T15** Telling two names apart uses a second, strict fold: case and canonical form only. *C#* is not *C*, *Hồng* is not
   *Hông*.
 
@@ -97,11 +97,14 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
 - **P1** Typed text is never logged, traced, measured or put in a URL by any part of this, nor by an error or a `repr`.
 - **P2** Who is asking is authenticated, never asserted: by the HTTP session, or in the family's NATS envelope by its
   identity token. The question's own fields never establish a caller or a tenant.
-- **P3** A source says which kind it is. A **scoped** source reads only rows its asker may see, and nothing in its answer
-  depends on any other. A **filtered** source drops hidden rows after reading a bounded number, so the rows it has room
-  for, and where it stopped, can depend on hidden ones. That is stated where it is chosen, with the remedy (put
-  visibility in the key). Resolving is always scoped: its equality read applies visibility in the query. Timing is out of
-  scope and said to be.
+- **P3** Access is decided on the server, and nothing about a hidden row leaves it: no row, label, id, count or total. A
+  list handed to a client to match in its own process holds only rows that viewer may see, since everything in it has
+  reached them. Where a host applies access, in its query or after it, is its own business. What the contract asks is
+  about the answer: `all`, `none` and `one` are said only when every row the asker may see was looked at, and otherwise
+  the answer says `some` or `unsure`.
+  What is left is an inference. A host that reads a bounded number of rows and then drops the hidden ones can be seen to
+  have met its bound, or to have had less room, because of rows it did not show. A host whose names are themselves
+  secret puts visibility in the key it reads by, so hidden rows are never read. Timing is out of scope, and said to be.
 - **P4** A stored index and any word list are kept per tenant.
 - **P5** Labels are text. No part of this produces or accepts markup.
 - **P6** Derived rows hold personal data: erasing a name erases them, in the same transaction, by an indexed read.
