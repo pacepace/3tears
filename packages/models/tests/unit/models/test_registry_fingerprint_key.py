@@ -7,11 +7,11 @@ nothing is drawn.
 from __future__ import annotations
 
 import hashlib
+import secrets
 from typing import Any
 
 import pytest
 
-from threetears.models import circuit_breaker as circuit_breaker_module
 from threetears.models.circuit_breaker import CircuitBreakerRegistry
 
 _KEY_A = b"a" * 32
@@ -27,7 +27,7 @@ def _blake2b_keys_seen(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
         seen.append(kwargs["key"])
         return real(data, **kwargs)
 
-    monkeypatch.setattr(circuit_breaker_module.hashlib, "blake2b", spy)
+    monkeypatch.setattr(hashlib, "blake2b", spy)
     return seen
 
 
@@ -35,7 +35,7 @@ def _draw_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(_n: int = 32) -> bytes:
         raise AssertionError("a registry given a key must draw no randomness")
 
-    monkeypatch.setattr(circuit_breaker_module.secrets, "token_bytes", refuse)
+    monkeypatch.setattr(secrets, "token_bytes", refuse)
 
 
 def test_a_given_key_is_used_as_is_and_nothing_is_drawn(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -64,7 +64,7 @@ def test_the_same_key_gives_the_same_fingerprint_and_another_key_another(monkeyp
         assert results[kwargs["key"]] == digest.hexdigest()
         return digest
 
-    monkeypatch.setattr(circuit_breaker_module.hashlib, "blake2b", spy)
+    monkeypatch.setattr(hashlib, "blake2b", spy)
     CircuitBreakerRegistry(fingerprint_key=_KEY_A).get("p", credential="sk-1")
     CircuitBreakerRegistry(fingerprint_key=_KEY_A).get("p", credential="sk-1")
     CircuitBreakerRegistry(fingerprint_key=_KEY_B).get("p", credential="sk-1")
