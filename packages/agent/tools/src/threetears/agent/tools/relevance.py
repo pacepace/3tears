@@ -659,6 +659,7 @@ def _catalog_overview(catalog: Sequence[BaseTool], group_of: Callable[[BaseTool]
     ]
     for name, members in groups:
         lines.append(f"{name}:")
+        # one line: a tool's name is an identifier, and _first_sentence joins the description's lines.
         lines += [f"- {tool.name}: {_first_sentence(tool.description or '')}" for tool in members]
     return "\n".join(lines)
 
