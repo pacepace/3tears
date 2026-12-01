@@ -29,6 +29,8 @@ private and the apply worker peaked at 476 MiB; now 1.8-2.0 s, 10 MiB and 131-13
   put in key order a part at a time; the apply's log says `parts_resorted`.
 - A whole change of a table with no scope column in its key, a locator, computed columns or a respelled key column
   reads its part files into rows in the apply worker, never the serving process, and applies as before.
+- `shared_copy.apply_job` (and the reload's job, through it) loads a `PARTS` page's files itself; its outcome counts
+  the parts it put in key order (`resorted`). A caller handing it rows pages sees no change.
 - **Hosts:** none. An older copy reads the new uncompressed parts (Arrow reads either). The `volume_fulls_part_checks_total`
   counter has a new outcome, `handed`.
 
