@@ -381,7 +381,8 @@ def test_a_resolver_that_never_finds_one_is_not_a_pass() -> None:
 
 
 def test_a_route_that_says_when_to_come_back_is_asked_once_more_then() -> None:
-    right, asked, slept = _sample("suggest"), [0], []
+    right, asked = _sample("suggest"), [0]
+    slept: list[float] = []
 
     def busy_every_other(body: bytes) -> Any:
         asked[0] += 1
@@ -708,7 +709,8 @@ def test_any_shape_anywhere_is_named_and_stops_nothing(place: str, value: Any) -
 
 
 def test_a_bound_on_a_number_says_nothing_of_what_is_none() -> None:
-    for value in (True, False, "x", None, [], {}):
+    values: list[Any] = [True, False, "x", None, [], {}]
+    for value in values:
         assert list(check.problems({"minimum": 5, "maximum": -5}, value)) == []
     assert len(list(check.problems({"minimum": 5}, 4))) == 1
     assert len(list(check.problems({"maximum": 5}, 6.5))) == 1
@@ -838,7 +840,12 @@ def test_the_command_sends_the_context_and_takes_a_text_of_256(tmp_path: Path) -
     (tmp_path / "texts").write_text("a" * 256 + "\nana\n")
     bodies: list[bytes] = []
     right = _sample("suggest")
-    with _served(lambda body: (bodies.append(body), right(body))[1], []) as url:
+
+    def route(body: bytes) -> Any:
+        bodies.append(body)
+        return right(body)
+
+    with _served(route, []) as url:
         done = _command(
             "route", "suggest", url, "--context", str(tmp_path / "context"), "--texts", str(tmp_path / "texts")
         )
