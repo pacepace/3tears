@@ -445,6 +445,15 @@ to mcp 2.x before it takes this release or any later one. None resolves fastmcp 
   The tests' 1.x shims (reading SDK models by wire name, the fastmcp 3 `initialize_result` fallback,
   the 1.x handler lookups) are gone, with every assertion kept.
 
+### testing: the host's idle-loop ticker says it is ticking only once it has ticked
+
+**Fixed:** `HostTicker` announced itself before its first tick, so on a loaded runner the first ticks a caller took
+after entering could come before any host tick, and `added_lateness` refused them ("no host baseline at that
+moment"), which `trusted()` does not catch. Seen in a port of this helper on another project's CI runners. The ticker
+now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
+`test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
+runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
 ## v0.96.0 -- 2026-11-30
 
 ### core: the 0.95.0 roll's legacy whole-record reads stay until 0.97.0
