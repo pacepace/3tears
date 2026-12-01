@@ -33,8 +33,7 @@ module records, and only for the window's own deletes.
 NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore index declaring it in the catalog
 (:func:`~threetears.core.collections.table_restore.restored_tables`), which a writer that imports no class for the
 table (the hub's broker, committing a tool pod's write) reads. Until 0.95 the change-note row trigger was the switch,
-and before it the per-row write-mark trigger; the backstop takes down any write-mark trigger an older replica puts back
-mid-roll (:meth:`WriteBackstop.drop_leftover_write_mark_triggers`, until 0.97.0).
+and before it the per-row write-mark trigger (coordination v006 took those down, v008 their table).
 """
 
 from __future__ import annotations
@@ -61,13 +60,8 @@ from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.collections.generation import GenerationSource, written_l2_first
 from threetears.core.coordination.lease import KVLease, LeaseUnavailable
-from threetears.core.ddl.ddl_lock import DdlLockPolicy, database_ddl_lock
 from threetears.core.ddl.epoch_catalog import tables_carrying_epoch
-from threetears.core.ddl.errors import DdlLockTimeoutError
-from threetears.core.ddl.session import ConnectionSession
 from threetears.core.exceptions import GenerationUnavailableError
-from threetears.core.ddl.write_marks import MARK_FUNCTION, WRITE_MARK_TRIGGER, WRITE_MARKS_CONTRACT_RELEASE
-from threetears.core.sql_fragments import quote_identifier
 from threetears.core.collections.recovery_tenants import recovery_tenants
 from threetears.core.collections.undeclared_tables import is_undeclared_table
 from threetears.core.collections.whole_reloads import LOST_WRITES, WHOLE_RELOADS
@@ -102,9 +96,6 @@ _LEASE_TTL_SECONDS: Final = 15
 #: the window as their bracket (the count the ring's whole-copy rule kept, unchanged)
 _MAX_NOTED_ROWS: Final = 10_000
 
-#: how long the leftover write-mark sweep waits for the DDL lock before trying again on its next run
-_SWEEP_LOCK_POLICY: Final = DdlLockPolicy(poll_interval=0.5, max_wait=5.0)
-
 _ANNOUNCED = counter(
     "collection_lost_write_tables_announced_total",
     description="tables advanced again from the change notes of a lost write's window, by why: recovery (a dead "
@@ -129,10 +120,6 @@ _WRITERS = gauge(
     description="writer beats the recovery holder read on its last pass, live and stale",
     label_names=("state",),
 )
-_LEFTOVER_MARKS = counter(
-    "collection_write_mark_triggers_removed_total",
-    description="write-mark triggers an older replica put back mid-roll, taken down again (until 0.97.0)",
-)
 
 
 class SqlConnection(Protocol):
@@ -153,24 +140,6 @@ class SqlPool(SqlConnection, Protocol):
     def acquire(self) -> AbstractAsyncContextManager[Any]:
         """one connection, for a statement sequence that must share a session (the DDL lock's)."""
         ...
-
-
-#: every write-mark trigger whose function lives in the given schema, with its table
-_MARK_TRIGGERS_SQL: Final[str] = """
-SELECT n.nspname::text AS table_schema, c.relname::text AS table_name
-FROM pg_trigger g
-JOIN pg_class c ON c.oid = g.tgrelid
-JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_proc p ON p.oid = g.tgfoid
-JOIN pg_namespace pn ON pn.oid = p.pronamespace
-WHERE g.tgname = $1 AND NOT g.tgisinternal AND pn.nspname::text = $2
-ORDER BY 1, 2
-"""
-
-_MARK_FUNCTION_SQL: Final[str] = """
-SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-WHERE p.proname::text = $1 AND n.nspname::text = $2
-"""
 
 
 async def tables_switched_by_epoch(pool: SqlConnection, schema: str, tables: Iterable[str]) -> frozenset[str]:
@@ -614,56 +583,6 @@ class _RecoveryPass:
     failed: tuple[str, ...] = ()
 
 
-async def _drop_leftover_write_mark_triggers(
-    pool: SqlPool, *, marks_schema: str, policy: DdlLockPolicy = _SWEEP_LOCK_POLICY
-) -> list[str]:
-    """take down every write-mark trigger calling ``marks_schema``'s function, and the function: those an older replica
-    put back mid-roll after coordination migration v006 took them down.
-
-    Reads the catalogue first and returns at once when there is none (every run once the roll is done). Otherwise takes
-    the database's DDL lock, bounded; a busy lock defers to the next run. Rolling upgrade only: gone by
-    :data:`~threetears.core.ddl.write_marks.WRITE_MARKS_CONTRACT_RELEASE`.
-
-    :param pool: the L3 pool, allowed DDL
-    :ptype pool: SqlPool
-    :param marks_schema: the schema whose mark function the triggers call (the platform schema)
-    :ptype marks_schema: str
-    :param policy: how long to wait for the DDL lock
-    :ptype policy: DdlLockPolicy
-    :return: ``schema.table`` of each trigger taken down
-    :rtype: list[str]
-    """
-    found = await pool.fetch(_MARK_TRIGGERS_SQL, WRITE_MARK_TRIGGER, marks_schema)
-    function = await pool.fetch(_MARK_FUNCTION_SQL, MARK_FUNCTION, marks_schema)
-    if not found and not function:
-        return []
-    dropped: list[str] = []
-    async with pool.acquire() as conn:
-        try:
-            async with database_ddl_lock(ConnectionSession(conn), policy):
-                for row in await conn.fetch(_MARK_TRIGGERS_SQL, WRITE_MARK_TRIGGER, marks_schema):
-                    schema, table = str(row["table_schema"]), str(row["table_name"])
-                    await conn.execute(
-                        f"DROP TRIGGER IF EXISTS {quote_identifier(WRITE_MARK_TRIGGER)} "
-                        f"ON {quote_identifier(schema)}.{quote_identifier(table)}"
-                    )
-                    dropped.append(f"{schema}.{table}")
-                await conn.execute(
-                    f"DROP FUNCTION IF EXISTS {quote_identifier(marks_schema)}.{quote_identifier(MARK_FUNCTION)}()"
-                )
-        except DdlLockTimeoutError:
-            log.info("leftover write-mark triggers not taken down yet: the database's DDL lock is busy")
-            return []
-    if dropped:
-        _LEFTOVER_MARKS.inc(len(dropped))
-        log.warning(
-            "write-mark triggers an older replica put back were taken down (rolling upgrade, until %s)",
-            WRITE_MARKS_CONTRACT_RELEASE,
-            extra={"extra_data": {"tables": dropped}},
-        )
-    return dropped
-
-
 class WriterBeats:
     """whether a writer's beat is still kept: the liveness every writer process already publishes (:meth:`WriteBackstop
     .beat`), read by its key, for a reader told which writer to ask after (a load's intent record names its loading
@@ -774,13 +693,6 @@ class WriteBackstop:
         if recover:
             self._loops += [
                 PeriodicTask(self.recover_pass, interval=beat_seconds, name="write-ledger-recovery", logger=log),
-                PeriodicTask(
-                    self.drop_leftover_write_mark_triggers,
-                    interval=60.0,
-                    first_delay=0,
-                    name="write-ledger-leftover-marks",
-                    logger=log,
-                ),
             ]
 
     @property
@@ -983,16 +895,8 @@ class WriteBackstop:
         _WRITERS.labels(state="stale").set(len(failed))
         return _RecoveryPass(live=live, recovered=tuple(recovered), failed=tuple(failed))
 
-    async def drop_leftover_write_mark_triggers(self) -> list[str]:
-        """take down write-mark triggers an older replica put back mid-roll (:func:`_drop_leftover_write_mark_triggers`).
-
-        :return: ``schema.table`` of each taken down
-        :rtype: list[str]
-        """
-        return await _drop_leftover_write_mark_triggers(self._pool, marks_schema=self._notes_schema)
-
     async def start(self) -> None:
-        """run the beat (its first at once), the repairs and (with ``recover``) recovery and the leftover sweep, each a
+        """run the beat (its first at once), the repairs and (with ``recover``) recovery, each a
         :class:`~threetears.observe.periodic.PeriodicTask`. Never waits on the leases bucket.
 
         :return: nothing

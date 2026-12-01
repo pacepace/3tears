@@ -36,6 +36,7 @@ from threetears.core.coordination.migrations.v004_index_write_marks_by_table imp
 from threetears.core.coordination.migrations.v006_drop_write_mark_triggers import drop_write_mark_triggers
 from threetears.core.coordination.migrations.v005_range_expiry_indexes import range_expiry_indexes
 from threetears.core.coordination.migrations.v007_revocations_carry_their_epoch import revocations_carry_their_epoch
+from threetears.core.coordination.migrations.v008_drop_collection_write_marks import drop_collection_write_marks
 from threetears.core.coordination.tables import (
     COORDINATION_TABLE_SCHEMAS,
     CoordinationClaimsCollection,
@@ -311,6 +312,7 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
             5: range_expiry_indexes,
             6: drop_write_mark_triggers,
             7: revocations_carry_their_epoch,
+            8: drop_collection_write_marks,
         }
 
     @pytest.mark.asyncio

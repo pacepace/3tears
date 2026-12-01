@@ -1,0 +1,952 @@
+"""
+the production tier: requests, answers and deliveries in three 3tears collections.
+
+:class:`CollectionRequestStore` implements
+:class:`~threetears.conversations.requests.store.RequestStore` over
+:class:`ConversationRequestsCollection`, :class:`RequestAnswersCollection` and
+:class:`RequestDeliveriesCollection`, each a ``SchemaBackedCollection``
+partitioned on ``customer_id``. a consumer runs it against its own database:
+the tables come from :func:`~threetears.conversations.requests.migrations.register_requests`.
+
+how the store's guarantees are met here:
+
+- **compare-and-set.** requests and deliveries are fenced on ``date_updated``
+  (``cas_column``). a change is saved through ``save_entity`` with the version it
+  was read at as the fence; a write that lost raises
+  :class:`~threetears.core.exceptions.ConcurrentModificationError`, which the
+  store turns into :class:`StaleRequestError`. the fence needs a write-through
+  collection: a deferred flush would replay the write without it.
+- **one answer per answerer per revision.** an answer's id is derived from the
+  request, the answerer and the revision it answers, and the answers table
+  inserts with a plain ``INSERT``: the primary key refuses a second answer from
+  the same answerer to the same revision, however close the two. a reopen bumps
+  the revision, so the answerer answers again without rewriting the old answer.
+- **lists** (a conversation's open requests, due requests, a dead sender's
+  claims) read L3 directly and are not cached, as every scan in the family does.
+- **fresh reads.** ``get`` reloads the row from L3: the broker decides on it, and
+  in a consumer of several processes another one's write may have left this
+  process's L1 copy stale (the CAS would still refuse a stale write, but a
+  reopen or a close could pass on a re-read that is itself stale).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import replace
+from datetime import datetime
+from typing import Any, Final
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+import asyncpg
+
+from threetears.conversations.requests.model import (
+    Address,
+    Answer,
+    AnswerShape,
+    ConversationRequest,
+    Delivery,
+    DeliveryStatus,
+    OnTimeout,
+    Recipient,
+    RequestKind,
+    RequestStatus,
+)
+from threetears.conversations.requests.store import StaleRequestError
+from threetears.core.collections.flush import WriteBuffer
+from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.collections.schema_backed import (
+    BOOL_TYPE,
+    DATETIMETZ_TYPE,
+    INT_TYPE,
+    JSONB_TYPE,
+    STRING_TYPE,
+    UUID_TYPE,
+    Column,
+    Index as SchemaIndex,
+    SchemaBackedCollection,
+    TableSchema,
+)
+from threetears.core.config import CoreConfig
+from threetears.core.eviction import Declared, Policy
+from threetears.core.entities.base import BaseEntity
+from threetears.core.exceptions import ConcurrentModificationError
+from threetears.core.keyed import AnyOf, Fragment, Sort, keyset_page, keyset_rows, read_row
+from threetears.core.tenancy import TENANT_BY_SCHEMA
+from threetears.observe import get_logger
+
+__all__ = [
+    "CollectionRequestStore",
+    "ConversationRequestsCollection",
+    "RequestAnswersCollection",
+    "RequestDeliveriesCollection",
+]
+
+log = get_logger(__name__)
+
+#: the request table.
+REQUESTS_TABLE: Final[str] = "conversation_requests"
+
+#: the answers table.
+ANSWERS_TABLE: Final[str] = "conversation_request_answers"
+
+#: the delivery ledger table.
+DELIVERIES_TABLE: Final[str] = "conversation_request_deliveries"
+
+
+class _RequestRow(BaseEntity):
+    """one ``conversation_requests`` row; read through :meth:`BaseEntity.to_dict`."""
+
+    primary_key_field: str = "request_id"
+
+
+class _AnswerRow(BaseEntity):
+    """one ``conversation_request_answers`` row."""
+
+    primary_key_field: str = "answer_id"
+
+
+class _DeliveryRow(BaseEntity):
+    """one ``conversation_request_deliveries`` row."""
+
+    primary_key_field: str = "recipient"
+
+
+class _RequestCollectionBase(SchemaBackedCollection[Any]):
+    """the shared constructor: an asyncpg pool bound to the consumer's schema, like every sibling."""
+
+    def __init__(
+        self,
+        registry: CollectionRegistry,
+        config: CoreConfig,
+        postgres_pool: Any,
+        nats_client: Any = None,
+        write_buffer: WriteBuffer | None = None,
+    ) -> None:
+        """
+        initialize the collection and register it with the registry.
+
+        :param registry: shared collection registry
+        :ptype registry: CollectionRegistry
+        :param config: core config driving flush behaviour
+        :ptype config: CoreConfig
+        :param postgres_pool: asyncpg pool bound to the schema holding the tables
+        :ptype postgres_pool: Any
+        :param nats_client: optional connected NATS client
+        :ptype nats_client: Any
+        :param write_buffer: optional shared write buffer
+        :ptype write_buffer: WriteBuffer | None
+        """
+        super().__init__(registry, config, nats_client, write_buffer)
+        self.l3_pool = postgres_pool
+
+    def coerced(self, rows: Iterable[Any]) -> list[dict[str, Any]]:
+        """
+        rows read from L3 by a keyed helper, coerced as the tiers store them; nothing is cached.
+
+        a row read by a listing can be older than a write that landed after the query, so it is not
+        put in L1 or L2; the next by-key read caches under the key's fence instead.
+
+        :param rows: the rows the helper answered
+        :ptype rows: Iterable[Any]
+        :return: the rows
+        :rtype: list[dict[str, Any]]
+        """
+        return [self._coerce_row(dict(row)) for row in rows]
+
+
+class ConversationRequestsCollection(_RequestCollectionBase):
+    """three-tier collection over ``conversation_requests``, fenced on ``date_updated``."""
+
+    tenancy = TENANT_BY_SCHEMA
+    primary_key_column: str | tuple[str, ...] = ("customer_id", "request_id")
+    schema = TableSchema(
+        name=REQUESTS_TABLE,
+        primary_key=("customer_id", "request_id"),
+        columns=[
+            Column("customer_id", UUID_TYPE, partition=True),
+            Column("request_id", UUID_TYPE),
+            Column("kind", STRING_TYPE, immutable=True),
+            Column("status", STRING_TYPE),
+            Column("conversation_id", UUID_TYPE, nullable=True, immutable=True),
+            Column("interrupt_id", STRING_TYPE, nullable=True, immutable=True),
+            Column("asker", STRING_TYPE, immutable=True),
+            Column("to_addresses", JSONB_TYPE, immutable=True),
+            Column("recipients", JSONB_TYPE, immutable=True),
+            Column("policy", STRING_TYPE, immutable=True),
+            Column("policy_args", JSONB_TYPE, immutable=True),
+            Column("allow_agent_approvers", BOOL_TYPE, immutable=True),
+            Column("never_skippable", BOOL_TYPE, immutable=True),
+            Column("answer_shape", JSONB_TYPE, immutable=True),
+            Column("payload", JSONB_TYPE, immutable=True),
+            # the app's own fields: changed after recording through RequestBroker.update_details
+            Column("details", JSONB_TYPE, nullable=True),
+            Column("held", BOOL_TYPE, immutable=True),
+            Column("made_against", JSONB_TYPE, nullable=True, immutable=True),
+            Column("outcome", JSONB_TYPE, nullable=True),
+            Column("auto_approved", BOOL_TYPE, immutable=True),
+            Column("yolo_by", STRING_TYPE, nullable=True, immutable=True),
+            Column("expires_at", DATETIMETZ_TYPE, nullable=True, immutable=True),
+            Column("on_timeout", STRING_TYPE, immutable=True),
+            Column("settled_by", STRING_TYPE, nullable=True),
+            Column("date_settled", DATETIMETZ_TYPE, nullable=True),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("date_updated", DATETIMETZ_TYPE),
+            Column("revision", INT_TYPE),  # v002
+            Column("closers", JSONB_TYPE, immutable=True),  # v002
+            Column("closed_by", STRING_TYPE, nullable=True),  # v002
+            Column("date_closed", DATETIMETZ_TYPE, nullable=True),  # v002
+            Column("close_note", STRING_TYPE, nullable=True),  # v002
+        ],
+        cas_column="date_updated",
+        indexes=(
+            SchemaIndex("idx_conv_requests_open", "customer_id", "conversation_id", "status"),
+            SchemaIndex("idx_conv_requests_due", "status", "expires_at"),
+            SchemaIndex("idx_conv_requests_addressed", "customer_id", "status", "date_created", "request_id"),  # v003
+        ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
+    )
+
+    @property
+    def table_name(self) -> str:
+        """
+        the table.
+
+        :return: ``"conversation_requests"``
+        :rtype: str
+        """
+        return REQUESTS_TABLE
+
+    @property
+    def entity_class(self) -> type[BaseEntity]:
+        """
+        the row entity.
+
+        :return: the request row class
+        :rtype: type[BaseEntity]
+        """
+        return _RequestRow
+
+
+class RequestAnswersCollection(_RequestCollectionBase):
+    """three-tier collection over ``conversation_request_answers``: append-only, one row per answerer."""
+
+    tenancy = TENANT_BY_SCHEMA
+    primary_key_column: str | tuple[str, ...] = ("customer_id", "request_id", "answer_id")
+    schema = TableSchema(
+        name=ANSWERS_TABLE,
+        primary_key=("customer_id", "request_id", "answer_id"),
+        columns=[
+            Column("customer_id", UUID_TYPE, partition=True),
+            Column("request_id", UUID_TYPE),
+            Column("answer_id", UUID_TYPE),
+            Column("answerer", STRING_TYPE, immutable=True),
+            Column("fills", STRING_TYPE, immutable=True),
+            Column("proved_by", STRING_TYPE, immutable=True),
+            Column("decisions", JSONB_TYPE, nullable=True, immutable=True),
+            Column("value", JSONB_TYPE, nullable=True, immutable=True),
+            Column("text", STRING_TYPE, nullable=True, immutable=True),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("revision", INT_TYPE, immutable=True),  # v002
+            Column("details", JSONB_TYPE, nullable=True, immutable=True),  # v002
+        ],
+        on_conflict="raise",
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
+    )
+
+    @property
+    def table_name(self) -> str:
+        """
+        the table.
+
+        :return: ``"conversation_request_answers"``
+        :rtype: str
+        """
+        return ANSWERS_TABLE
+
+    @property
+    def entity_class(self) -> type[BaseEntity]:
+        """
+        the row entity.
+
+        :return: the answer row class
+        :rtype: type[BaseEntity]
+        """
+        return _AnswerRow
+
+
+class RequestDeliveriesCollection(_RequestCollectionBase):
+    """three-tier collection over ``conversation_request_deliveries``, fenced on ``date_updated``."""
+
+    tenancy = TENANT_BY_SCHEMA
+    primary_key_column: str | tuple[str, ...] = ("customer_id", "request_id", "recipient")
+    schema = TableSchema(
+        name=DELIVERIES_TABLE,
+        primary_key=("customer_id", "request_id", "recipient"),
+        columns=[
+            Column("customer_id", UUID_TYPE, partition=True),
+            Column("request_id", UUID_TYPE),
+            Column("recipient", STRING_TYPE),
+            Column("status", STRING_TYPE),
+            Column("claimed_by", STRING_TYPE, nullable=True),
+            Column("channel", STRING_TYPE, nullable=True),
+            Column("date_claimed", DATETIMETZ_TYPE, nullable=True),
+            Column("date_sent", DATETIMETZ_TYPE, nullable=True),
+            Column("date_read", DATETIMETZ_TYPE, nullable=True),
+            Column("failure", STRING_TYPE, nullable=True),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("date_updated", DATETIMETZ_TYPE),
+        ],
+        cas_column="date_updated",
+        indexes=(
+            SchemaIndex("idx_conv_request_deliveries_claimed", "status", "claimed_by"),
+            SchemaIndex("idx_conv_request_deliveries_pending", "status", "date_updated"),  # v003
+            SchemaIndex(
+                "idx_conv_request_deliveries_unread", "customer_id", "recipient", "status", "date_sent"
+            ),  # v003
+        ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
+    )
+
+    @property
+    def table_name(self) -> str:
+        """
+        the table.
+
+        :return: ``"conversation_request_deliveries"``
+        :rtype: str
+        """
+        return DELIVERIES_TABLE
+
+    @property
+    def entity_class(self) -> type[BaseEntity]:
+        """
+        the row entity.
+
+        :return: the delivery row class
+        :rtype: type[BaseEntity]
+        """
+        return _DeliveryRow
+
+
+#: every column of each table, as its keyed reads select them
+_REQUEST_COLUMNS: Final[tuple[str, ...]] = tuple(
+    column.name for column in ConversationRequestsCollection.schema.columns
+)
+_ANSWER_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestAnswersCollection.schema.columns)
+_DELIVERY_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestDeliveriesCollection.schema.columns)
+
+
+def _request_row(request: ConversationRequest) -> dict[str, Any]:
+    """
+    a request as its table row.
+
+    :param request: the request
+    :ptype request: ConversationRequest
+    :return: the row
+    :rtype: dict[str, Any]
+    """
+    return {
+        "customer_id": request.customer_id,
+        "request_id": request.request_id,
+        "kind": request.kind.value,
+        "status": request.status.value,
+        "conversation_id": request.conversation_id,
+        "interrupt_id": request.interrupt_id,
+        "asker": str(request.asker),
+        "to_addresses": [str(address) for address in request.to],
+        "recipients": [recipient.to_json() for recipient in request.recipients],
+        "policy": request.policy,
+        "policy_args": dict(request.policy_args),
+        "allow_agent_approvers": request.allow_agent_approvers,
+        "never_skippable": request.never_skippable,
+        "answer_shape": request.answer_shape.to_json(),
+        "payload": dict(request.payload),
+        "details": dict(request.details),
+        "held": request.held,
+        "made_against": {"value": request.made_against} if request.made_against is not None else None,
+        "outcome": dict(request.outcome) if request.outcome is not None else None,
+        "auto_approved": request.auto_approved,
+        "yolo_by": str(request.yolo_by) if request.yolo_by is not None else None,
+        "expires_at": request.expires_at,
+        "on_timeout": request.on_timeout.value,
+        "settled_by": request.settled_by,
+        "date_settled": request.date_settled,
+        "date_created": request.date_created,
+        "date_updated": request.version,
+        "revision": request.revision,
+        "closers": [str(address) for address in request.closers],
+        "closed_by": str(request.closed_by) if request.closed_by is not None else None,
+        "date_closed": request.date_closed,
+        "close_note": request.close_note,
+    }
+
+
+def _request_of(row: dict[str, Any]) -> ConversationRequest:
+    """
+    a table row as a request.
+
+    :param row: the row
+    :ptype row: dict[str, Any]
+    :return: the request
+    :rtype: ConversationRequest
+    """
+    made_against = row.get("made_against")
+    yolo_by = row.get("yolo_by")
+    closed_by = row.get("closed_by")
+    return ConversationRequest(
+        customer_id=UUID(str(row["customer_id"])),
+        request_id=UUID(str(row["request_id"])),
+        kind=RequestKind(row["kind"]),
+        status=RequestStatus(row["status"]),
+        asker=Address.parse(row["asker"]),
+        to=tuple(Address.parse(str(text)) for text in row.get("to_addresses") or ()),
+        recipients=tuple(Recipient.from_json(item) for item in row.get("recipients") or ()),
+        policy=row["policy"],
+        policy_args=dict(row.get("policy_args") or {}),
+        answer_shape=AnswerShape.from_json(row["answer_shape"]),
+        payload=dict(row.get("payload") or {}),
+        conversation_id=UUID(str(row["conversation_id"])) if row.get("conversation_id") else None,
+        interrupt_id=row.get("interrupt_id"),
+        allow_agent_approvers=bool(row.get("allow_agent_approvers")),
+        never_skippable=bool(row.get("never_skippable")),
+        details=dict(row.get("details") or {}),
+        held=bool(row.get("held")),
+        made_against=made_against.get("value") if isinstance(made_against, dict) else None,
+        outcome=row.get("outcome"),
+        auto_approved=bool(row.get("auto_approved")),
+        yolo_by=Address.parse(yolo_by) if yolo_by else None,
+        expires_at=row.get("expires_at"),
+        on_timeout=OnTimeout(row["on_timeout"]),
+        settled_by=row.get("settled_by"),
+        date_settled=row.get("date_settled"),
+        date_created=row["date_created"],
+        version=row["date_updated"],
+        revision=int(row.get("revision") or 0),
+        closers=tuple(Address.parse(str(text)) for text in row.get("closers") or ()),
+        closed_by=Address.parse(closed_by) if closed_by else None,
+        date_closed=row.get("date_closed"),
+        close_note=row.get("close_note"),
+    )
+
+
+def _answer_row(answer: Answer) -> dict[str, Any]:
+    """
+    an answer as its table row.
+
+    :param answer: the answer
+    :ptype answer: Answer
+    :return: the row
+    :rtype: dict[str, Any]
+    """
+    return {
+        "customer_id": answer.customer_id,
+        "request_id": answer.request_id,
+        "answer_id": answer.answer_id,
+        "answerer": str(answer.answerer),
+        "fills": str(answer.fills),
+        "proved_by": answer.proved_by,
+        "decisions": [dict(item) for item in answer.decisions] if answer.decisions is not None else None,
+        "value": {"value": answer.value} if answer.value is not None else None,
+        "text": answer.text,
+        "date_created": answer.date_created,
+        "revision": answer.revision,
+        "details": dict(answer.details) if answer.details else None,
+    }
+
+
+def _answer_of(row: dict[str, Any]) -> Answer:
+    """
+    a table row as an answer.
+
+    :param row: the row
+    :ptype row: dict[str, Any]
+    :return: the answer
+    :rtype: Answer
+    """
+    decisions = row.get("decisions")
+    value = row.get("value")
+    return Answer(
+        customer_id=UUID(str(row["customer_id"])),
+        request_id=UUID(str(row["request_id"])),
+        answer_id=UUID(str(row["answer_id"])),
+        answerer=Address.parse(row["answerer"]),
+        fills=Address.parse(row["fills"]),
+        proved_by=row["proved_by"],
+        decisions=tuple(dict(item) for item in decisions) if decisions is not None else None,
+        value=value.get("value") if isinstance(value, dict) else None,
+        text=row.get("text"),
+        date_created=row["date_created"],
+        revision=int(row.get("revision") or 0),
+        details=dict(row.get("details") or {}),
+    )
+
+
+def _delivery_row(delivery: Delivery, date_created: datetime) -> dict[str, Any]:
+    """
+    a delivery as its table row.
+
+    :param delivery: the delivery
+    :ptype delivery: Delivery
+    :param date_created: when the row was first written
+    :ptype date_created: datetime
+    :return: the row
+    :rtype: dict[str, Any]
+    """
+    return {
+        "customer_id": delivery.customer_id,
+        "request_id": delivery.request_id,
+        "recipient": str(delivery.recipient),
+        "status": delivery.status.value,
+        "claimed_by": delivery.claimed_by,
+        "channel": delivery.channel,
+        "date_claimed": delivery.date_claimed,
+        "date_sent": delivery.date_sent,
+        "date_read": delivery.date_read,
+        "failure": delivery.failure,
+        "date_created": date_created,
+        "date_updated": delivery.version,
+    }
+
+
+def _delivery_of(row: dict[str, Any]) -> Delivery:
+    """
+    a table row as a delivery.
+
+    :param row: the row
+    :ptype row: dict[str, Any]
+    :return: the delivery
+    :rtype: Delivery
+    """
+    return Delivery(
+        customer_id=UUID(str(row["customer_id"])),
+        request_id=UUID(str(row["request_id"])),
+        recipient=Address.parse(row["recipient"]),
+        status=DeliveryStatus(row["status"]),
+        claimed_by=row.get("claimed_by"),
+        channel=row.get("channel"),
+        date_claimed=row.get("date_claimed"),
+        date_sent=row.get("date_sent"),
+        date_read=row.get("date_read"),
+        failure=row.get("failure"),
+        version=row["date_updated"],
+    )
+
+
+def answer_id_for(request_id: UUID, answerer: Address, revision: int = 0) -> UUID:
+    """
+    the one id an answerer's answer to one revision of a request can have.
+
+    revision 0 keeps the id the pair always had, so answers stored before
+    revisions existed keep theirs.
+
+    :param request_id: the request
+    :ptype request_id: UUID
+    :param answerer: who answers
+    :ptype answerer: Address
+    :param revision: the revision answered
+    :ptype revision: int
+    :return: a name-based UUID of the request, answerer and revision
+    :rtype: UUID
+    """
+    name = f"conversation-request:{request_id}:{answerer}"
+    if revision:
+        name += f":{revision}"
+    return uuid5(NAMESPACE_URL, name)
+
+
+class CollectionRequestStore:
+    """the production :class:`~threetears.conversations.requests.store.RequestStore`.
+
+    :param requests: the requests collection
+    :ptype requests: ConversationRequestsCollection
+    :param answers: the answers collection
+    :ptype answers: RequestAnswersCollection
+    :param deliveries: the deliveries collection
+    :ptype deliveries: RequestDeliveriesCollection
+    """
+
+    def __init__(
+        self,
+        *,
+        requests: ConversationRequestsCollection,
+        answers: RequestAnswersCollection,
+        deliveries: RequestDeliveriesCollection,
+    ) -> None:
+        """
+        keep the collections.
+
+        :param requests: the requests collection
+        :ptype requests: ConversationRequestsCollection
+        :param answers: the answers collection
+        :ptype answers: RequestAnswersCollection
+        :param deliveries: the deliveries collection
+        :ptype deliveries: RequestDeliveriesCollection
+        """
+        self._requests = requests
+        self._answers = answers
+        self._deliveries = deliveries
+
+    async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery]) -> None:
+        """
+        store a new request and its delivery rows.
+
+        :param request: the request
+        :ptype request: ConversationRequest
+        :param deliveries: one row per recipient
+        :ptype deliveries: Sequence[Delivery]
+        :return: nothing
+        :rtype: None
+        :raises StaleRequestError: when the key is taken
+        """
+        if await self._requests.get((request.customer_id, request.request_id)) is not None:
+            raise StaleRequestError(f"request {request.request_id} exists")
+        await self._requests.save_entity(self._requests.create(_request_row(request)))
+        for delivery in deliveries:
+            await self._deliveries.save_entity(self._deliveries.create(_delivery_row(delivery, request.date_created)))
+
+    async def get(self, customer_id: UUID, request_id: UUID) -> ConversationRequest | None:
+        """
+        read one request as L3 holds it now.
+
+        every broker decision starts from this read (is it open, closed, settled), so it is
+        never answered from a copy another process's write left stale in this one's L1: the
+        row is found through the tiers, then reloaded from L3, which refreshes L1 too.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :return: the request, or ``None``
+        :rtype: ConversationRequest | None
+        """
+        entity = await self._requests.get((customer_id, request_id))
+        if entity is None:
+            return None
+        await self._requests.reload_entity(entity)
+        return _request_of(entity.to_dict())
+
+    async def replace(self, request: ConversationRequest, *, expected: datetime) -> ConversationRequest:
+        """
+        compare-and-set one request on ``date_updated``.
+
+        :param request: the changed request
+        :ptype request: ConversationRequest
+        :param expected: the version it was read at
+        :ptype expected: datetime
+        :return: the stored request
+        :rtype: ConversationRequest
+        :raises StaleRequestError: when the stored version moved on
+        """
+        version = await self._fenced_save(self._requests, _request_row(request), expected)
+        return replace(request, version=version)
+
+    async def add_answer(self, answer: Answer) -> bool:
+        """
+        store an answer once per answerer per revision.
+
+        :param answer: the answer; its id is replaced by the answerer's one id for the request's revision
+        :ptype answer: Answer
+        :return: whether this answer was the one stored
+        :rtype: bool
+        """
+        answer_id = answer_id_for(answer.request_id, answer.answerer, answer.revision)
+        held = await read_row(
+            self._answers.required_l3_pool,
+            "conversation_request_answers",
+            by={"customer_id": answer.customer_id, "request_id": answer.request_id, "answer_id": answer_id},
+            columns=("answer_id",),
+        )
+        if held is not None:
+            return False
+        try:
+            await self._answers.save_entity(self._answers.create(_answer_row(replace(answer, answer_id=answer_id))))
+        except asyncpg.UniqueViolationError:
+            # the same answerer's other answer landed between the read and this insert
+            return False
+        return True
+
+    async def answers(self, customer_id: UUID, request_id: UUID) -> list[Answer]:
+        """
+        a request's answers, oldest first.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :return: the answers
+        :rtype: list[Answer]
+        """
+        rows = await keyset_rows(
+            self._answers.required_l3_pool,
+            "conversation_request_answers",
+            columns=_ANSWER_COLUMNS,
+            by={"customer_id": customer_id, "request_id": request_id},
+            order=[Sort("date_created", cast="timestamptz"), Sort("answer_id", cast="uuid")],
+        )
+        return [_answer_of(row) for row in self._answers.coerced(rows)]
+
+    async def deliveries(self, customer_id: UUID, request_id: UUID) -> list[Delivery]:
+        """
+        a request's delivery rows, read from L3.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param request_id: the request
+        :ptype request_id: UUID
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        rows = await keyset_rows(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"customer_id": customer_id, "request_id": request_id},
+            order=[Sort("recipient")],
+        )
+        return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
+
+    async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
+        """
+        compare-and-set one delivery row on ``date_updated``.
+
+        :param delivery: the changed row
+        :ptype delivery: Delivery
+        :param expected: the version it was read at
+        :ptype expected: datetime
+        :return: the stored row
+        :rtype: Delivery
+        :raises StaleRequestError: when the stored version moved on
+        """
+        current = await self._deliveries.get((delivery.customer_id, delivery.request_id, str(delivery.recipient)))
+        if current is None:
+            raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} is gone")
+        row = _delivery_row(delivery, current.to_dict()["date_created"])
+        version = await self._fenced_save(self._deliveries, row, expected)
+        return replace(delivery, version=version)
+
+    async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:
+        """
+        a conversation's pending requests, oldest first, read from L3.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param conversation_id: the conversation
+        :ptype conversation_id: UUID
+        :return: the pending requests
+        :rtype: list[ConversationRequest]
+        """
+        rows = await keyset_rows(
+            self._requests.required_l3_pool,
+            "conversation_requests",
+            columns=_REQUEST_COLUMNS,
+            by={"customer_id": customer_id, "conversation_id": conversation_id, "status": RequestStatus.PENDING.value},
+            order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
+        )
+        return [_request_of(row) for row in self._requests.coerced(rows)]
+
+    async def due(self, now: datetime, limit: int) -> list[ConversationRequest]:
+        """
+        pending requests past their time, earliest first, every tenant.
+
+        :param now: the instant to compare against
+        :ptype now: datetime
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the due requests
+        :rtype: list[ConversationRequest]
+        """
+        # every tenant on purpose: the expiry sweep settles whichever request is due first
+        page = await keyset_page(
+            self._requests.required_l3_pool,
+            "conversation_requests",
+            columns=_REQUEST_COLUMNS,
+            by={"status": RequestStatus.PENDING.value},
+            where=[Fragment('t."expires_at" <= $1', (now,)), Fragment('t."closed_by" IS NULL')],
+            order=[
+                Sort("expires_at", cast="timestamptz"),
+                Sort("customer_id", cast="uuid"),
+                Sort("request_id", cast="uuid"),
+            ],
+            limit=limit,
+        )
+        return [_request_of(row) for row in self._requests.coerced(page.rows)]
+
+    async def addressed_to(
+        self,
+        customer_id: UUID,
+        address: Address | None,
+        statuses: Sequence[RequestStatus],
+    ) -> list[ConversationRequest]:
+        """
+        the tenant's requests in these statuses that went to ``address``, oldest first, read from L3.
+
+        a recipient is matched by the recorded expansion, so a person reached through a
+        group finds the request; a ``right:`` address finds the requests sent to that right.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param address: the recipient, or ``None`` for every request in the tenant
+        :ptype address: Address | None
+        :param statuses: the statuses wanted
+        :ptype statuses: Sequence[RequestStatus]
+        :return: the requests
+        :rtype: list[ConversationRequest]
+        """
+        wanted = AnyOf([status.value for status in statuses])
+        order = [Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")]
+        if address is None:
+            rows = await keyset_rows(
+                self._requests.required_l3_pool,
+                "conversation_requests",
+                columns=_REQUEST_COLUMNS,
+                by={"customer_id": customer_id, "status": wanted},
+                order=order,
+            )
+        else:
+            # sent as text and cast, so the match holds whether or not the pool has a jsonb codec
+            rows = await keyset_rows(
+                self._requests.required_l3_pool,
+                "conversation_requests",
+                columns=_REQUEST_COLUMNS,
+                by={"customer_id": customer_id, "status": wanted},
+                where=[Fragment('t."recipients" @> $1::text::jsonb', (json.dumps([{"address": str(address)}]),))],
+                order=order,
+            )
+        return [_request_of(row) for row in self._requests.coerced(rows)]
+
+    async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
+        """
+        unsent rows claimed by any of ``workers``, read from L3.
+
+        :param workers: sender ids
+        :ptype workers: Iterable[str]
+        :return: the claimed rows
+        :rtype: list[Delivery]
+        """
+        names = sorted(set(workers))
+        if not names:
+            return []
+        rows = await keyset_rows(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"status": DeliveryStatus.CLAIMED.value, "claimed_by": AnyOf(names)},
+            order=[Sort("customer_id", cast="uuid"), Sort("request_id", cast="uuid"), Sort("recipient")],
+        )
+        return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
+
+    async def pending_deliveries(
+        self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
+    ) -> list[Delivery]:
+        """
+        rows no sender has taken yet, oldest first, read from L3.
+
+        :param limit: the most to return
+        :ptype limit: int
+        :param recipient: only this recipient's, or ``None`` for everyone's
+        :ptype recipient: Address | None
+        :param routed: only rows for these addresses or address kinds (an address is ``kind:value``), or ``None``
+            for any
+        :ptype routed: Collection[str] | None
+        :return: the pending rows
+        :rtype: list[Delivery]
+        """
+        # every tenant on purpose: a sender takes whichever row waits longest
+        order = [
+            Sort("date_updated", cast="timestamptz"),
+            Sort("customer_id", cast="uuid"),
+            Sort("request_id", cast="uuid"),
+            Sort("recipient"),
+        ]
+        if recipient is None and routed is not None:
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"status": DeliveryStatus.PENDING.value},
+                where=[
+                    Fragment(
+                        '(t."recipient" = ANY($1::text[]) OR split_part(t."recipient", \':\', 1) = ANY($1::text[]))',
+                        (sorted(routed),),
+                    )
+                ],
+                order=order,
+                limit=limit,
+            )
+        elif recipient is None:
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"status": DeliveryStatus.PENDING.value},
+                order=order,
+                limit=limit,
+            )
+        else:
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"status": DeliveryStatus.PENDING.value},
+                where=[Fragment('t."recipient" = $1', (str(recipient),))],
+                order=order,
+                limit=limit,
+            )
+        return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
+
+    async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
+        """
+        one recipient's sent, unread rows, oldest sent first, read from L3.
+
+        :param customer_id: the tenant
+        :ptype customer_id: UUID
+        :param recipient: whose rows
+        :ptype recipient: Address
+        :param limit: the most to return
+        :ptype limit: int
+        :return: the rows
+        :rtype: list[Delivery]
+        """
+        page = await keyset_page(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"customer_id": customer_id, "recipient": str(recipient), "status": DeliveryStatus.SENT.value},
+            order=[
+                Sort("date_sent", cast="timestamptz", nullable=True),
+                Sort("date_updated", cast="timestamptz"),
+                Sort("request_id", cast="uuid"),
+            ],
+            limit=limit,
+        )
+        return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
+
+    @staticmethod
+    async def _fenced_save(collection: _RequestCollectionBase, row: dict[str, Any], expected: datetime) -> datetime:
+        """
+        save ``row`` over the stored one only if its ``date_updated`` is still ``expected``.
+
+        the save stamps ``date_updated`` itself, so the version the row now carries is read back
+        off the saved entity rather than taken from ``row``.
+
+        :param collection: the collection
+        :ptype collection: _RequestCollectionBase
+        :param row: the whole new row
+        :ptype row: dict[str, Any]
+        :param expected: the fence
+        :ptype expected: datetime
+        :return: the row's new version
+        :rtype: datetime
+        :raises StaleRequestError: when the fence did not hold
+        """
+        entity = collection.entity_class({**row, "date_updated": expected}, is_new=False, collection=collection)
+        entity.original_date_updated = expected
+        for column in collection.schema.mutable_columns():
+            setattr(entity, column.name, row[column.name])
+        try:
+            await collection.save_entity(entity)
+        except ConcurrentModificationError as exc:
+            raise StaleRequestError(f"{collection.table_name} row changed") from exc
+        version: datetime = entity.to_dict()["date_updated"]
+        return version

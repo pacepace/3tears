@@ -41,6 +41,157 @@ to the input rate overcounted cache reads and undercounted cache writes. (#1315)
 
 **Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
 
+### nats, registry, core: a tool pod's own events reach the agents granted that pod, kept while they are away
+
+**Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`
+(`{ns}.tools.events.{pod_id}.{event}`; `pod_id` is the pod's `tool_pods.id`, canonicalised, and `event` is one token
+of letters, digits, `-` and `_`), with `Subjects.tool_pod_events_pod_wildcard(pod_id)` (`{ns}.tools.events.{pod_id}.*`)
+and `Subjects.tool_pod_events_wildcard()` (`{ns}.tools.events.>`). A tool pod's minted grant publishes its own subtree
+and no other pod's. The registry declares the `{ns}-tool-events` stream over the family at startup
+(`threetears.nats.tool_events`: `TOOL_EVENTS_STREAM_SUFFIX`, `TOOL_EVENTS_RETENTION_SECONDS`, `TOOL_EVENTS_MAX_BYTES`,
+`tool_events_stream_name()`, `tool_events_consumer_name()`), limits retention bounded by
+`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds and `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES`
+(`threetears.registry.config.get_tool_events_max_age` / `get_tool_events_max_bytes`; seven days and 128 MiB by default,
+oldest first), on memory storage: a broker restart that takes every copy takes the stored events. The pod publishes with
+`NatsClient.jetstream_publish(..., headers={"Nats-Msg-Id": <its event id>})` and counts an event published once the
+`PubAck` arrives. **Added:** `build_permissions(..., tool_pod_event_grants: Sequence[str | UUID] | None = None)`, the
+`tool_pods.id` of each pod whose events an agent pod reads, as the operator declared them on the agent's row: each
+becomes one `JsCapability.STREAM_CONSUMER` grant on the stream filtered to that pod's subtree and pinned to the one
+consumer name `tool_events_consumer_name(agent_id, pod_id)`, so the agent creates that consumer (durable if it likes)
+with that filter in its create subject, reads nothing else, and no other agent can re-create it.
+**Added:** `JsResource.stream_consumer(..., consumer_name: str | None = None)` and
+`js_api_grants_for_stream(..., consumer_name=None)`: a consumer grant pinned to one name; `None` keeps any name. Refused
+(`ValueError`) for any other principal and for an id that is not a uuid. A host's auth callout passes it to enable
+the grant; omitted, nothing changes. The registry principal's grant names the stream; the L2 sizing declares its kind
+(`tool-events`, kept).
+
+**Fixed:** an agent pod's minted grant now subscribes its own `{ns}.tools.updates.{agent_id}.*` subtree
+(`Subjects.tools_updates_caller_subtree`, named with the authenticated agent id), so an agent that calls a tool
+through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
+accepted the subscription and delivered nothing.
+
+**Fixed:** a tool's failure reaches a caller through the registry with its `content` and `metadata`, not only its
+`error_code` and `error`. **Added:** `ToolCallError(..., content: str = "", metadata: dict[str, Any] | None = None)`,
+read as `ToolCallError.content` and `ToolCallError.metadata`: the failed answer's, unchanged (`""` and `None` when it
+carried none, and on the client's own refusals and transport faults). `ToolCallError.error_code` is unchanged: a
+platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
+its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
+Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
+
+## v0.97.0 -- 2026-12-01
+
+### models, langgraph: a tool call the model wrote as text runs
+
+A model sometimes writes a tool call into its reply as markup instead of making it: on the Claude
+subscription route a reply ended in a bare, unclosed `<invoke name="...">` with `<parameter>` lines;
+other models write Hermes' `<function=...>`, `<tool_call>{...}`, GLM's or DeepSeek's tags. The reply
+carried no `tool_calls`, so the agent loop ended the turn on it, the person read the markup, and
+nothing ran.
+
+**Added (models):** `threetears.models.written_tool_calls`: `parse_written_tool_calls`,
+`strip_written_tool_calls`, `has_written_tool_call`, `promote_written_tool_calls`,
+`match_bound_tool_name` (a written name as bound, in wire form, or as the CLI's
+`mcp__<server>__<name>`), `bound_tool_names`, `resolved_written_calls`, `log_promoted` and the
+syntax table `WRITTEN_CALL_OPENERS`.
+
+**Added (models):** `create_chat_model(..., recover_written_tool_calls=True)`, and the same setting on
+every provider's chat model (Anthropic, OpenAI, OpenRouter, the Claude subscription route). A reply
+that made no call of its own and whose every written call names a bound tool with a valid name comes
+back with those calls in `tool_calls` (fresh ids, the bound names) and only its prose as text. A
+stream holds the markup from its opening tag until the reply is decided, so neither the person nor
+a token callback sees it; a reply that only shows a tag in passing is released whole at its end. On
+the subscription route a promoted call rides the last chunk as a made one does. Off by default:
+it turns text into an action. Each promotion is logged at INFO.
+
+**Added (langgraph):** `WrittenToolCallMiddleware`, in
+`threetears.langgraph.middleware_written_tool_calls` (the new `[models]` extra), for `create_agent`.
+Its `after_model` promotes a written call to a tool the step offered (replacing the reply by id),
+or, when the markup cannot run, appends a corrective `HumanMessage` and jumps back to the model, at
+most `max_corrections` (2) times in a row, the last try optionally with `last_try_tool_choice`;
+past that the reply keeps only its prose. Its `wrap_model_call` runs the model once and records the
+tools offered in a private state field; a `before_agent` node resets the count each invocation.
+`recursion_limit_for` now counts a middleware's `extra_model_calls_per_step`, which this one sets
+to its `max_corrections`.
+
+**Fixed (models):** a sync `stream()` on the OpenAI, OpenRouter and Anthropic chat models handed
+tool calls back under their wire names (`threetears_calculator` for `threetears.calculator`): only
+the async `astream` translated them back. `stream` now does too.
+
+### conversations: one request system for approvals, questions and messages
+
+**Added:** `threetears.conversations.requests`, a library that records a *request* -- an approval, a
+question or a message -- addressed to people (`user:`), agents (`agent:`), ACL groups (`group:`, expanded
+and recorded when sent) or holders of a right (`right:<action>@<namespace>`), and settles it from the
+answers through a pluggable policy. Each consumer runs it in its own process against its own database; a
+hub serves the same library over NATS. The design, with the owner's rulings and the migration paths for
+existing brokers and asks tables, is [docs/conversation-requests-design.md](docs/conversation-requests-design.md).
+
+- **The payload is LangChain's stock HITL shape.** An approval's payload is the `HITLRequest`
+  (`action_requests`, `review_configs`) unchanged, answered with the stock decisions; a question or
+  message adds a `request` block beside it. `RequestBroker.answer` returns the value the consumer passes
+  to `Command(resume=...)` on its own graph, keyed by interrupt id. The library never runs a tool,
+  touches a checkpoint or adds to a graph.
+- **Policies are pluggable.** `any` (the default), `all` and `n_of` are built in; a new one is a
+  `RequestPolicy` subclass passed to `register_policy`. Approvals are decided per action; one reject
+  vetoes under every policy; an edit needs a single approver.
+- **Who may answer.** An agent never answers its own request; agents approve only where
+  `allow_agent_approvers` is set; every answer is checked against the address it fills
+  (`AclAddressResolver` uses `evaluate_decision` for a right). The answerer is proved by a pluggable
+  `AnswererVerifier` (`SessionVerifier` for an in-process consumer).
+- **Exactly once.** Every change is a compare-and-set: an approval settles once, one sender claims each
+  recipient's copy (claim, sent, release, reopen a dead sender's claims), a held call runs at most once
+  through the consumer's own `HeldCallRunner` and, once stale, can only be declined.
+- **Yolo.** A tool's `ConfirmationRule` (new in `3tears-interfaces`) asks `always`, `never` or
+  `unless_yolo`; `interrupt_on_for` builds the stock `HumanInTheLoopMiddleware` map, using its `when`
+  predicate for yolo, and every skipped call is recorded as an approval auto-approved by yolo with who
+  turned it on. `record_pause` records one request per pending interrupt after a paused turn.
+- **Timeouts** settle through the same path as an answer, fired by scheduled-jobs (`expiry_dispatch`,
+  kind `conversation_request.expire`) or swept by `RequestBroker.expire_due`.
+- **Audit:** `security.request.created` / `.answered` / `.approved` / `.denied` / `.expired` /
+  `.withdrawn`, each with the kind and whether yolo auto-approved it. An approval also emits the old
+  `security.exploit.approval.requested` / `.approved` / `.denied` names for one release.
+- **Storage:** `CollectionRequestStore` over three collections (`conversation_requests`, its answers and
+  its per-recipient delivery ledger), from the `conversation_requests` migration package
+  (`register_requests(runner, scope=...)`, agent or platform scope). `MemoryRequestStore` is the
+  in-memory tier.
+- **conversations v016:** `conversations.yolo_by` / `yolo_since`, both or neither, and
+  `Conversation.turn_yolo_on` / `turn_yolo_off` / `yolo`.
+
+**Added, beside it:**
+
+- **agent-tools:** `TearsTool.confirmation`, an optional `ConfirmationRule`; `requires_confirmation`
+  is unchanged, and the LangChain adapter carries the rule like the flag.
+- **interfaces:** `threetears.interfaces.confirmation` (`AskMode`, `ConfirmationRule`).
+- **langgraph:** `detect_interrupts` returns every pending interrupt with its id (`PendingInterrupt`);
+  `detect_interrupt` keeps its contract. `render_interrupt_prompt` renders a question (its choices, or
+  yes/no) and a message from the `request` block.
+- **nats:** `Subjects.hub_request_withdraw` and `Subjects.hub_request_events`, granted to no principal
+  until a consumer uses them. The `hub_approval_record` / `hub_approval_resolve` docstrings name the
+  widened bodies and `tool.approve`, not the stale `exploit.approve`.
+- **agent-audit:** `request_id` is a safe key, and the `security.request` family's structural keys are
+  declared.
+
+- **A request lives on after it settles** (`conversation_requests` v002: `revision`, `closers`,
+  `closed_by`, `date_closed`, `close_note` on requests; `revision` on answers; additive and defaulted).
+  `RequestBroker.update_details` changes the app's `details` under the CAS; `reopen` puts a settled
+  question back to pending under the next revision (an addressee only; approvals and messages are
+  final) and `revise` replaces an answerer's answer, the old answers kept; `close` marks a request
+  done with a note, apart from its status (the asker, an addressee or a `closers` address; a paused
+  turn is answered or withdrawn instead). `addressed_to(customer_id, address, statuses)` on both
+  stores and the broker lists by recipient. Audit adds `security.request.reopened` / `.closed`.
+- **An answer carries app details:** `RequestBroker.answer(..., details=)` stores the app's own part of an
+  answer whole (answers v002 column `details`), and the `details` answer shape is a question answered
+  entirely in the app's own form (checked by the app; value and words optional).
+### agent-tools: `tool_search` with neither a query nor a family lists every tool
+
+**Added:** over a catalog with families (`group_of` given), `tool_search` called with no query and no family answers
+with every tool it can reach: the families in name order, each tool as its name and the first sentence of its
+description, and the tools no family claims last under `other`. It hands none of them over (`on_hit` is not called),
+so a listing never binds the whole catalog; the model searches for the one it wants after. Before, the call was a
+`[TOOL ERROR]`, and a model asked to look at its tools had no way to see them all (metallm, production, 2026-11-29).
+The tool's description and the `query` field's say so. A catalog without families still needs a query.
+
+**Consumers:** a description held verbatim elsewhere (metallm's `tool_descriptions_manifest`) moves with the pin.
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
@@ -484,10 +635,87 @@ to mcp 2.x before it takes this release or any later one. None resolves fastmcp 
 
 **Fixed:** `HostTicker` announced itself before its first tick, so on a loaded runner the first ticks a caller took
 after entering could come before any host tick, and `added_lateness` refused them ("no host baseline at that
+moment"), which `trusted()` does not catch. Seen in discodon's port of this helper on its CI runners. The ticker
+now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
+`test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. No API change.
+
+### conversations: a request reaches whoever it is for
+
+**Added:** the request broker announces each step to listeners; a delivery sender (`requests.delivery`) sends each
+recipient's row through that recipient's channel (`requests.channels`) and tells an agent asker what happened; an HTTP
+event stream (`requests.stream`) carries a recipient's rows to an agent, and `threetears-mcp`'s channel bridge carries
+that stream into a Claude Code session (following a mounted app's redirect to the slashed path, with its key, and
+saying when the stream answers with an error). `RequestBroker.unread` (`RequestStore.unread_deliveries`) is a
+recipient's inbox: the rows sent to it and not read yet, oldest first, each with its request. A sweep reads only the
+pending rows some channel here sends (`pending_deliveries(routed=)`): rows no channel sends no longer fill its limit.
+
+### conversations: the turn line
+
+**Added:** `threetears.conversations.turnline`: a conversation runs one turn at a time; messages sent meanwhile wait,
+can be taken back until taken, and go together, in the order sent, as the next turn. Its store, collections and
+migration package, and the frames a page sends and reads (`turn_line_frames`).
+
+### models: the bracketed written tool call
+
+**Added:** the form a flattened history shows (`[Tool calls: name({...})]`) is recognised, parsed (Python or JSON
+literal arguments), stripped with any stray tag closers and held back in a stream; the Claude CLI route renders past
+calls with JSON arguments.
+
+### langgraph: a stopped run's unanswered tool calls are closed
+
+**Added:** `threetears.langgraph.stopped.close_unanswered` answers the tool calls a stopped run left without results,
+so the thread's next model call is not refused for them.
+
+### models: ComfyUI's queue
+
+**Added:** `ComfyUIClient.queued()` lists the queue with who queued each graph (`client_id`), the running one first;
+`interrupt()` stops the running graph (only a named one, when given); `delete_queued()` takes waiting graphs off.
+
+### @3tears/web-chat
+
+**Added:** a chat's turns as ordered parts with stable ids (reasoning, answer text, tool calls, the app's own) from
+stream events and stored history, nothing shown replaced or moved (`useChatTurns`); the turn line as a page sees it
+(`useTurnLine`) and the frames a page sends; the chat's WebSocket (`openChatSocket`, `useChatSocket`): reopened with a
+capped growing wait, the heartbeat answered, frames handed over by type, and a page left open across a deploy
+reloaded once the app says it is safe. The app draws every part.
 moment"), which `trusted()` does not catch. Seen in a port of this helper on another project's CI runners. The ticker
 now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.1 -- 2026-11-30
+
+### core: a copy's start from the volume's full stages and applies one table at a time
+
+**Fixed:** a replacement reports pod was OOMKilled at 16 GiB about 40 s after "full staged from the volume" (cobalt
+prod, 2026-12-01). Its start staged every table of the full beside the copy (19 tables, 11,212,963 rows,
+`lsf_projections` 6,829,491) and applied them as one change. `VolumeFulls.stage(apply_each=)` (new, optional) hands each
+table's change to the copy as soon as it is staged, before the next table is read. `CopyFollower`'s start applies it
+then, so its peak is the copy so far plus one table. The copy is still taken as current only once every table is
+applied: until then its marks are in no stamp. Hosts need do nothing but take the release.
+
+### core: a copy waiting for a load's file holds only that load's states, and a copy past its held cap gets its full
+
+**Fixed:** a `CopyFollower` under back-to-back loads stopped moving its site's version for good (cobalt prod,
+2026-12-01, reports). Every load names its file unconfirmed in an intent record before its first commit. While a copy
+waited for that file, it held every scope of its label and every change of the table, though the record names the
+states the load writes. With no gap between waits, `lsf_county_projections` held 539,090 changes at 03:54:39, past
+`HELD_WHILE_WAITING_CAP` (500,000), and then waited for the whole table's full at or past the newest change. That full
+never came: the fold folds a state only once its changes reach half its part, moves only the parts it folds, and its
+quiet pass skips a table with changes pending. While it waited, all 1,261 scopes stayed held, writes or no writes.
+
+- A load's wait holds only the states its record's prefixes name, in the label and in the table: every other state's
+  changes keep applying (`WantedFile.prefixes`, new, carries the record's prefixes to the copy).
+- Past the held cap, a copy waits for the full of only the states the changes it forgot touched. It judges a full by
+  those states' parts alone, and asks the writer to fold them now:
+  `DeltaRecreateRequester.full_of_states(table, states, at)` sends `{"want": "full", "states": [...], "at": ...}`;
+  `DeltaRecreator.full_of_states` hands it to `DeltaFolds.fold_states(table, states)`. Its next round folds those
+  states whatever their share of their parts, and marks their parts current to the newest change of the table it was
+  told, unless a file of the table is outside the round. Neither side reads L3. A writer older than 0.96.1 answers the
+  ask as a plain full request (`present`), and the copy asks again.
+
+Hosts need do nothing but take the release. The reports pod already hands its `DeltaFolds` to `DeltaRecreator` as
+`recovery`, so the ask reaches its fold with no new wiring.
 
 ## v0.96.0 -- 2026-11-30
 

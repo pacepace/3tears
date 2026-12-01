@@ -246,7 +246,7 @@ async def test_the_graph_runs_the_tool_pauses_for_approval_and_the_model_reads_t
             '<prompt-turn role="tool" name="threetears.stage_a_write">\nwrite landed (notes.md)\n</prompt-turn>'
             in _FakeSDKClient.prompts[-1]
         )
-        assert "[Tool calls: threetears.stage_a_write({'path': 'notes.md'})]" in _FakeSDKClient.prompts[-1]
+        assert '[Tool calls: threetears.stage_a_write({"path": "notes.md"})]' in _FakeSDKClient.prompts[-1]
 
 
 async def test_a_rejected_approval_reaches_the_tools_own_reject_branch() -> None:

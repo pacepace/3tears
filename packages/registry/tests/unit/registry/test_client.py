@@ -272,6 +272,22 @@ class TestTheReply:
         assert excinfo.value.error_code == "UNKNOWN"
 
     @pytest.mark.asyncio
+    async def test_a_failures_content_and_metadata_ride_on_the_error(self) -> None:
+        # the tool's own detail of its failure, which ``error_code`` cannot hold, reaches the caller unchanged
+        failed = ProxyCallResponse(
+            success=False,
+            content='{"reason": "stale"}',
+            metadata={"error_code": "x", "attempts": 2},
+            error="stale write",
+            context=CallContext(agent_id=_POD_ID),
+        )
+        with pytest.raises(ToolCallError) as excinfo:
+            await _client(_RecordingNats(failed)).call("probe.echo", "1.0", {})
+        assert excinfo.value.error_code == "UNKNOWN"
+        assert excinfo.value.content == '{"reason": "stale"}'
+        assert excinfo.value.metadata == {"error_code": "x", "attempts": 2}
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "fault",
         [RequestTimeoutError("request timed out"), RequestError("no responders for subject")],
@@ -281,6 +297,9 @@ class TestTheReply:
             await _client(_RecordingNats(fault)).call("probe.echo", "1.0", {})
         assert excinfo.value.error_code == "REQUEST_FAILED"
         assert excinfo.value.__cause__ is fault
+        # no answer arrived, so there is no detail to carry
+        assert excinfo.value.content == ""
+        assert excinfo.value.metadata is None
 
 
 class TestTheDeadline:

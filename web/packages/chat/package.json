@@ -1,0 +1,48 @@
+{
+  "name": "@3tears/web-chat",
+  "version": "0.97.0",
+  "description": "A chat's turns as ordered parts (reasoning, answer text, tool calls, the app's own) from stream events and stored history, with stable ids so nothing shown is replaced or moved; the app draws them",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pacepace/3tears",
+    "directory": "web/packages/chat"
+  },
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./react": {
+      "types": "./types/react.d.ts",
+      "default": "./src/react.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "types",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "peerDependencies": {
+    "react": ">=19"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "types": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.js"
+  }
+}

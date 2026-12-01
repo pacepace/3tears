@@ -48,6 +48,8 @@ from threetears.agent.tools.platform_migrations import register as register_tool
 from threetears.agent.wake.migrations import register as register_wake
 from threetears.agent.workspace.migrations import register as register_workspace
 from threetears.conversations.migrations import register as register_conversations
+from threetears.conversations.requests import register_requests
+from threetears.conversations.turnline import register_turn_line
 from threetears.core.coordination.migrations import register as register_coordination
 from threetears.core.data.migrations import MigrationRunner
 from threetears.datasources.collections import (
@@ -162,6 +164,8 @@ async def _build(url: str, schema: str) -> bool:
         await conn.execute(f'SET search_path TO "{schema}", public')
         agent = MigrationRunner()
         register_conversations(agent, held_contract=True)
+        register_requests(agent)
+        register_turn_line(agent)
         register_memory(agent)
         register_skills(agent, held_contract=True)
         register_tools(agent, held_contract=True)

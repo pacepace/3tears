@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
+import itertools
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import jwt
 import pytest
@@ -23,10 +27,12 @@ from threetears.iam.tokens import (
     HmacVerifier,
     SessionClaims,
     TokenError,
+    TokenPair,
     TokenType,
     mint_session_token,
     mint_token_pair,
     new_session_id,
+    new_token_id,
     sole_audience,
     verify_session_token,
 )
@@ -515,3 +521,139 @@ class TestIdentityOnlyIsEnforcedAsymmetrically:
     def test_forbidden_and_known_sets_do_not_overlap(self) -> None:
         """A name in both would make a legitimate claim unverifiable -- and is a typo."""
         assert not (FORBIDDEN_CLAIMS & KNOWN_CLAIMS)
+
+
+# -- caller-supplied clock and entropy -------------------------------------------------------
+
+_FIXED = datetime(2026, 11, 29, 12, 0, 0, 123000, tzinfo=UTC)
+_FIXED_MILLIS = int(_FIXED.timestamp() * 1000)
+
+
+def _byte_stream(seed: bytes = b"sign-in") -> Callable[[int], bytes]:
+    """A repeatable byte source standing in for a host's own id source.
+
+    A hash of a seed and a counter rather than a seeded ``random.Random``: a seeded generator is
+    still a random draw to a recorder deciding whether a test's result may be reused, and the
+    point of the seam is that the caller's test makes none.
+    """
+    counter = itertools.count()
+    return lambda count: hashlib.shake_256(seed + next(counter).to_bytes(8)).digest(count)
+
+
+def _uuid7_millis(value: str) -> int:
+    """The time field of ``value``, after asserting it is an RFC 9562 uuid7."""
+    parsed = UUID(value)
+    assert parsed.version == 7
+    assert parsed.variant == "specified in RFC 4122"
+    return parsed.int >> 80
+
+
+def test_a_default_session_id_is_a_fresh_uuid7() -> None:
+    ids = {new_session_id() for _ in range(20)}
+    assert len(ids) == 20
+    for value in ids:
+        _uuid7_millis(value)
+
+
+def test_a_session_id_from_a_supplied_instant_and_source_repeats_and_is_a_uuid7() -> None:
+    first = new_session_id(now=_FIXED, entropy=_byte_stream())
+    second = new_session_id(now=_FIXED, entropy=_byte_stream())
+
+    assert first == second
+    assert _uuid7_millis(first) == _FIXED_MILLIS
+
+
+def test_successive_session_ids_from_one_source_differ() -> None:
+    source = _byte_stream()
+    assert new_session_id(now=_FIXED, entropy=source) != new_session_id(now=_FIXED, entropy=source)
+
+
+def test_a_session_id_from_a_supplied_instant_alone_carries_that_instant() -> None:
+    assert _uuid7_millis(new_session_id(now=_FIXED)) == _FIXED_MILLIS
+
+
+@pytest.mark.parametrize("returned", [b"", b"\x00" * 9, b"\x00" * 11])
+def test_a_session_id_source_returning_the_wrong_count_is_refused(returned: bytes) -> None:
+    with pytest.raises(TokenError, match="entropy source"):
+        new_session_id(now=_FIXED, entropy=lambda _count: returned)
+
+
+def test_a_session_id_before_the_epoch_is_refused() -> None:
+    with pytest.raises(TokenError, match="48-bit"):
+        new_session_id(now=datetime(1969, 12, 31, tzinfo=UTC), entropy=_byte_stream())
+
+
+def test_a_default_token_id_is_fresh_random_hex() -> None:
+    ids = {new_token_id() for _ in range(20)}
+    assert len(ids) == 20
+    assert all(len(value) == 32 and int(value, 16) >= 0 for value in ids)
+
+
+def test_a_token_id_from_a_supplied_source_is_those_bytes() -> None:
+    assert new_token_id(entropy=lambda count: bytes(range(count))) == bytes(range(16)).hex()
+
+
+def test_a_token_id_source_returning_the_wrong_count_is_refused() -> None:
+    with pytest.raises(TokenError, match="entropy source"):
+        new_token_id(entropy=lambda _count: b"\x01" * 8)
+
+
+def test_a_default_pair_carries_two_distinct_uuid7_jtis(
+    ed_signer: Ed25519Signer, ed_verifier: Ed25519JwksVerifier
+) -> None:
+    pair = mint_token_pair(
+        subject="user-1", session_id=new_session_id(), issuer=_ISSUER, audience=_AUDIENCE, signer=ed_signer
+    )
+    refresh = verify_session_token(pair.refresh_token, verifier=ed_verifier, expected_type=TokenType.REFRESH)
+    assert pair.claims.jti != refresh.jti
+    _uuid7_millis(pair.claims.jti)
+    _uuid7_millis(refresh.jti)
+
+
+def test_a_pair_from_a_supplied_instant_and_source_repeats() -> None:
+    """The whole sign-in mint is a function of its inputs: no clock read, no draw of its own.
+
+    HMAC-signed so the test itself generates no key, and so draws nothing either.
+    """
+
+    def mint() -> TokenPair:
+        source = _byte_stream()
+        return mint_token_pair(
+            subject="user-1",
+            session_id=new_session_id(now=_FIXED, entropy=source),
+            issuer=_ISSUER,
+            audience=_AUDIENCE,
+            signer=HmacSigner(_SECRET),
+            now=_FIXED,
+            entropy=source,
+        )
+
+    assert mint() == mint()
+
+
+def test_a_pair_from_a_supplied_source_stamps_its_jtis_with_the_issuing_instant() -> None:
+    pair = mint_token_pair(
+        subject="user-1",
+        session_id=new_session_id(),
+        issuer=_ISSUER,
+        audience=_AUDIENCE,
+        signer=HmacSigner(_SECRET),
+        now=_FIXED,
+        entropy=_byte_stream(),
+    )
+    refresh = jwt.decode(pair.refresh_token, options={"verify_signature": False})
+    assert pair.claims.jti != refresh["jti"]
+    assert _uuid7_millis(pair.claims.jti) == _uuid7_millis(refresh["jti"]) == _FIXED_MILLIS
+
+
+def test_a_source_repeating_itself_cannot_give_a_pair_one_jti(ed_signer: Ed25519Signer) -> None:
+    with pytest.raises(TokenError, match="same bytes twice"):
+        mint_token_pair(
+            subject="user-1",
+            session_id=new_session_id(),
+            issuer=_ISSUER,
+            audience=_AUDIENCE,
+            signer=ed_signer,
+            now=_FIXED,
+            entropy=bytes,  # all zeroes, every call
+        )
