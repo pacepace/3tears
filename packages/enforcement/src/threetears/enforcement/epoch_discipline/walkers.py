@@ -32,11 +32,12 @@ import ast
 import fnmatch
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
 from threetears.enforcement.common import dotted, iter_python_files, parse_python_path, relative_posix_path
+from threetears.enforcement.common.scan_cache import file_facts
 from threetears.enforcement.no_whole_reads.walker import (
     DECLARATION_BLOCK,
     DECLARATION_CALL,
@@ -1168,6 +1169,76 @@ def _handed_a_collection(node: ast.Call, name: str) -> bool:
     return handed is not None and not (isinstance(handed, ast.Constant) and handed.value is None)
 
 
+@dataclass(frozen=True)
+class _ModuleHits:
+    """what one module's walk found, before it is named after the module (its path is the empty string).
+
+    :ivar plain: every hit of the walk as an ordinary module
+    :ivar migration: every hit of the walk as a module the migration runner runs
+    :ivar definitions: qualified name of every function and class seen
+    """
+
+    plain: tuple[EpochHit, ...]
+    migration: tuple[EpochHit, ...]
+    definitions: tuple[str, ...]
+
+
+def _module_hits(path: Path, tree: ast.Module) -> _ModuleHits:
+    """walk one module's tree, as an ordinary module and as a migration, and record every rule's hits; kept on
+    disk by the file's bytes. whether a module is a migration depends on its path and the config, neither of which the
+    kept fact may depend on, so both walks are kept and the caller picks.
+
+    :param path: the module (unused: the caller names a hit after the module)
+    :ptype path: Path
+    :param tree: its parse
+    :ptype tree: ast.Module
+    :return: its hits and definitions
+    :rtype: _ModuleHits
+    """
+    walks: list[_ModuleWalk] = []
+    for migration in (False, True):
+        walk = _ModuleWalk("", tree, migration=migration)
+        walk.visit(tree)
+        walk.judged_at_callers()
+        walks.append(walk)
+    plain, migrating = walks
+    return _ModuleHits(
+        tuple(plain.hits), tuple(migrating.hits), tuple(sorted(each.removeprefix("::") for each in plain.definitions))
+    )
+
+
+def _named(hit: EpochHit, relative: str) -> EpochHit:
+    """*hit* of the walk made nameless, named after the module *relative*.
+
+    :param hit: the hit
+    :ptype hit: EpochHit
+    :param relative: repo-relative posix path of the module
+    :ptype relative: str
+    :return: the hit, and the declaration it carries, under that path
+    :rtype: EpochHit
+    """
+    declared = replace(hit.declared, path=relative) if hit.declared is not None else None
+    return replace(hit, path=relative, declared=declared)
+
+
+def _modules_hits(repo_root: Path, paths: list[Path]) -> list[_ModuleHits]:
+    """each module's hits, in the order given, from the scan cache where its bytes were seen before.
+
+    a module outside ``repo_root`` (named by its absolute path) is walked here, uncached, since the
+    cache names each file relative to the root.
+
+    :param repo_root: the repo root
+    :ptype repo_root: Path
+    :param paths: the modules
+    :ptype paths: list[Path]
+    :return: one fact per module, in order
+    :rtype: list[_ModuleHits]
+    """
+    inside = [path for path in paths if path.is_relative_to(repo_root)]
+    facts = file_facts(_module_hits, inside, root=repo_root)
+    return [facts[path] if path in facts else _module_hits(path, parse_python_path(path)) for path in paths]
+
+
 _SCANS: BuildOnce[tuple[Path, tuple[Path, ...], tuple[str, ...], tuple[str, ...]], EpochScan] = BuildOnce()
 
 
@@ -1190,6 +1261,7 @@ def _walk(
     scan = EpochScan()
     used: set[str] = set()
     matched: set[str] = set()
+    walked: list[tuple[Path, str, bool]] = []
     for root in src_roots:
         for path in iter_python_files(root):
             relative = relative_posix_path(path, repo_root)
@@ -1199,13 +1271,12 @@ def _walk(
                 continue
             migrations = [glob for glob in migration_modules if fnmatch.fnmatchcase(relative, glob)]
             matched.update(migrations)
-            tree = parse_python_path(path)
-            walk = _ModuleWalk(relative, tree, migration=bool(migrations))
-            walk.visit(tree)
-            walk.judged_at_callers()
-            scan.hits.extend(walk.hits)
-            scan.definitions.update(walk.definitions)
-            scan.files_scanned += 1
+            walked.append((path, relative, bool(migrations)))
+    facts = _modules_hits(repo_root, [path for path, _, _ in walked])
+    for (_, relative, migration), fact in zip(walked, facts, strict=True):
+        scan.hits.extend(_named(hit, relative) for hit in (fact.migration if migration else fact.plain))
+        scan.definitions.update(f"{relative}::{qualified}" for qualified in fact.definitions)
+        scan.files_scanned += 1
     scan.unmatched_exclusions = [prefix for prefix in excluded_prefixes if prefix not in used]
     scan.unmatched_migrations = [glob for glob in migration_modules if glob not in matched]
     return scan
