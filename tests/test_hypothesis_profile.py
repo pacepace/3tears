@@ -19,14 +19,18 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_the_workspace_profile_is_loaded() -> None:
     """the profile every test runs under sets no deadline and skips the too_slow check."""
-    assert settings.default.deadline is None
-    assert HealthCheck.too_slow in settings.default.suppress_health_check
+    profile = settings.default
+    assert profile is not None, "no Hypothesis profile is loaded"
+    assert profile.deadline is None
+    assert HealthCheck.too_slow in profile.suppress_health_check
 
 
 @given(st.lists(st.integers(), max_size=200))
 def test_a_property_test_runs_under_it(values: list[int]) -> None:
     """a ``@given`` test with no settings of its own runs under the loaded profile, with no deadline to miss."""
-    assert settings.default.deadline is None
+    profile = settings.default
+    assert profile is not None, "no Hypothesis profile is loaded"
+    assert profile.deadline is None
     assert sorted(sorted(values)) == sorted(values)
 
 
