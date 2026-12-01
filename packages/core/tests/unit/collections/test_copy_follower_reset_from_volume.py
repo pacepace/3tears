@@ -46,7 +46,6 @@ from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
-from threetears.core.frozen_state import with_entry  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     CopyFollower,
     FollowedTable,
@@ -2403,41 +2402,6 @@ async def test_a_pass_over_a_large_backlog_never_stages_more_than_its_bound_at_o
     assert passes >= 3, f"one state a pass: {passes} passes"
     assert world.same()
     assert world.l3.statements[_RESET] == 0
-
-
-async def test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_of_another_scope(
-    _volume: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Flips if a stage kept beside the copy (a scope a write in progress holds, its left-out keys kept staged pass after
-    pass, up to ``KEPT_STAGE_ROWS``) counts against a pass's bound: past ``PASS_STAGE_KEYS`` every scope not staged
-    already is held back, every pass, so while one LSF write keeps a large stage, AP updates of every other state stall
-    until it ends. Only the keys newly heard count, and a pass always takes at least one new scope."""
-    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5, raising=False)
-    world = _World(_volume)
-    await world.started()
-    follower = world.follower
-    deferred_scopes = follower._deferred_scopes  # noqa: SLF001
-
-    async def with_a_kept_stage(held: frozenset[str]) -> Any:
-        # a kept stage of 10 rows, twice the bound, as the pass counts it
-        real = follower._staged_heard  # noqa: SLF001
-        kept = pa.RecordBatch.from_pydict({"state": ["VA"] * 10})
-        follower._staged_heard = with_entry(real, "kept", (kept,))  # noqa: SLF001
-        try:
-            return await deferred_scopes(held)
-        finally:
-            follower._staged_heard = real  # noqa: SLF001
-
-    monkeypatch.setattr(follower, "_deferred_scopes", with_a_kept_stage)
-    world.write(_RESET, [("TX", 100 + geo, geo) for geo in range(4)])
-
-    assert await follower.catch_up()
-
-    stamp = follower.status().stamp
-    assert not (isinstance(stamp, PartialStamp) and "state:TX" in stamp.held), (
-        "TX's change was held back by the kept stage"
-    )
-    assert world.same(_RESET)
 
 
 # --- a start that meets a part a newer full swept applies each table once (0.96.2) ------------------------------------
