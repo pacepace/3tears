@@ -12,9 +12,9 @@ import { createState, snapshot, step } from "./session.js";
 /** @typedef {import("./contract.js").Row} Row */
 /** @typedef {import("./contract.js").Piece} Piece */
 /** @typedef {Row & {source: string, old: boolean}} Shown */
-/** @typedef {{status: number | null, body: string}} Response */
+/** @typedef {{status: number | null, body: string | Uint8Array}} Response */
 /** @typedef {(question: object, signal: AbortSignal) => Promise<Response>} Ask */
-/** @typedef {Partial<Omit<import("./session.js").Source, "name">> & {name: string, ask: Ask}} PickerSource */
+/** @typedef {Partial<Omit<import("./session.js").Source, "name" | "quiet">> & {name: string, ask: Ask, quiet?: number | null}} PickerSource */
 /** @typedef {ReturnType<typeof snapshot>} Facts */
 /**
  * @typedef {object} Options
@@ -38,6 +38,17 @@ const CLICK_MS = 500;
 /** What a source has unless it says otherwise: the first change after a quiet at once, then a short wait, old rows kept. */
 const SOURCE = { wait: 60, quiet: 600, least: 1, give_up: 10_000, keep: true };
 
+/** A source as the session takes it. @param {PickerSource} given @returns {import("./session.js").Source} */
+function sourceOf({ ask: _, ...given }) {
+  const set = Object.fromEntries(Object.entries(given).filter(([, value]) => value !== undefined));
+  const source = /** @type {any} */ ({ ...SOURCE, ...set });
+  if (source.quiet === null) delete source.quiet;
+  for (const name of ["wait", "quiet", "least", "give_up", "remember", "fresh"]) {
+    if (name in source && !(Number.isFinite(source[name]) && source[name] >= 0)) throw new RangeError(`not a source: ${name}`);
+  }
+  return source;
+}
+
 let pickers = 0;
 
 /**
@@ -59,15 +70,10 @@ export function post(url, init = {}) {
       size += part.value.length;
       if (size > MAX_BODY_BYTES) { await reader.cancel(); break; }
     }
-    const bytes = new Uint8Array(size);
+    const body = new Uint8Array(size);
     let at = 0;
-    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-    try {
-      return { status: response.status, body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
-    } catch {
-      // cut off inside a character is too large; anything else is not UTF-8, and so not JSON
-      return { status: response.status, body: size > MAX_BODY_BYTES ? "x".repeat(size) : "\u0000" };
-    }
+    for (const chunk of chunks) { body.set(chunk, at); at += chunk.length; }
+    return { status: response.status, body };
   };
 }
 
@@ -108,16 +114,20 @@ function liveRegion() {
  */
 export function attach(input, options) {
   const id = `suggest-${(pickers += 1)}`;
-  const closing = new AbortController(), { signal } = closing;
+  const closing = new AbortController(), { signal } = closing, { form } = input, { label } = options;
   const asks = new Map(options.sources.map((source) => [source.name, source.ask]));
-  let state = createState(options.sources.map(({ ask: _, ...source }) => ({ ...SOURCE, ...source })));
+  let state = createState(options.sources.map(sourceOf));
   /** @type {Map<number, AbortController>} */ const out = new Map();
   /** @type {import("./session.js").Event[]} */ const waiting = [];
+  // what is drawn and the question it answers, changed only by `put`, with the list's own children
   /** @type {Shown[]} */ let drawn = [];
-  let drawnAs = "", highlighted = -1, undrawn = false, shown = false, handing = false;
+  let drawnAs = "", drawnFor = state.question, highlighted = -1, undrawn = false, handing = false;
+  // the question the person moved back to the box from, for which nothing is highlighted unasked again
+  let boxed = state.question;
   let timer = 0, composing = false, said = "", closed = false;
-  // a press: whether one is on the list, the row it began on, and whether one is anywhere; leaving waits for its end
-  let pressed = /** @type {number | null} */ (null), onList = false, anywhere = false, leaving = false, ending = 0;
+  // the press there is, from its pointer down until `release`: the row it began on, and whether it leaves the box
+  /** @type {{row: Element | null, list: boolean, leaves: boolean} | null} */ let press = null;
+  let ending = 0;
   const region = liveRegion();
   const list = make("div", "list");
   list.id = `${id}-list`;
@@ -180,19 +190,33 @@ export function attach(input, options) {
 
   /** @returns {Shown[]} */
   const rowsNow = () => snapshot(state).sources.flatMap((source) => source.rows.map((row) => ({ ...row, source: source.name, old: source.old })));
-  const usable = (/** @type {number} */ i) => drawn[i] !== undefined && !drawn[i].old;
+  /** Whether a drawn row may be reached: it answers the question there is, and the box still holds that question's text. */
+  const usable = (/** @type {number} */ i) =>
+    drawn[i] !== undefined && !drawn[i].old && drawnFor === state.question && state.question?.text === input.value;
 
   function draw() {
-    if (onList || anywhere || highlighted >= 0) { undrawn = true; return; }
+    if (press !== null || highlighted >= 0) { undrawn = true; return; }
     undrawn = false;
-    const rows = rowsNow(), as = JSON.stringify(rows);
-    if (as === drawnAs) { announce(); return; }
-    drawnAs = as; drawn = rows; shown = rows.length > 0;
-    list.replaceChildren(...rows.map(option));
-    list.hidden = !shown;
-    input.setAttribute("aria-expanded", String(shown));
+    const rows = rowsNow();
+    const drawnAgain = JSON.stringify(rows) !== drawnAs;
+    if (drawnAgain) put(rows); else { drawnFor = state.question; mark(); }
     announce();
-    if (options.first === true && usable(0) && rows[0].match === "exact") highlight(0);
+    if (drawnAgain && options.first === true && boxed !== state.question && usable(0) && rows[0].match === "exact") highlight(0);
+  }
+
+  /** Draw `rows`. They are made before anything changes: an app's `name` may throw. @param {Shown[]} rows */
+  function put(rows) {
+    const nodes = rows.map(option);
+    list.replaceChildren(...nodes);
+    drawn = rows; drawnAs = JSON.stringify(rows); drawnFor = state.question;
+    list.hidden = rows.length === 0;
+    input.setAttribute("aria-expanded", String(rows.length > 0));
+    mark();
+  }
+
+  /** Say of each drawn row whether it can be reached. */
+  function mark() {
+    for (const [i, node] of [...list.children].entries()) if (usable(i)) node.removeAttribute("aria-disabled"); else node.setAttribute("aria-disabled", "true");
   }
 
   /** @param {Shown} row @param {number} i */
@@ -201,8 +225,6 @@ export function attach(input, options) {
     node.id = `${id}-${i}`;
     node.setAttribute("role", "option");
     node.setAttribute("aria-selected", "false");
-    node.dataset.index = String(i);
-    if (row.old) node.setAttribute("aria-disabled", "true");
     node.append(makePieces("label", row.label));
     if (row.via !== undefined) node.append(makePieces("via", row.via));
     if (row.detail !== undefined) { const detail = make("span", "detail", row.detail); detail.dir = "auto"; node.append(detail); }
@@ -223,10 +245,9 @@ export function attach(input, options) {
   }
 
   function hide() {
-    drawn = []; drawnAs = ""; undrawn = false; shown = false; said = ""; highlighted = -1; onList = false; pressed = null;
-    list.replaceChildren();
-    list.hidden = true;
-    input.setAttribute("aria-expanded", "false");
+    put([]);
+    undrawn = false; said = ""; highlighted = -1;
+    if (press !== null) { press.row = null; press.list = false; }
     input.removeAttribute("aria-activedescendant");
     if (document.activeElement === input) region.textContent = "";
   }
@@ -239,7 +260,6 @@ export function attach(input, options) {
       node.setAttribute("aria-selected", String(n === i));
       if (n === i) { input.setAttribute("aria-activedescendant", node.id); node.scrollIntoView({ block: "nearest" }); }
     }
-    if (i < 0 && undrawn) draw();
   }
 
   /** @param {number} i */
@@ -257,7 +277,7 @@ export function attach(input, options) {
 
   on(input, "input", () => {
     highlight(-1);
-    if (!composing || options.composing !== false) ask();
+    if (!composing || options.composing !== false) ask(); else { mark(); if (undrawn) draw(); }
   });
   on(input, "compositionstart", () => { composing = true; });
   on(input, "compositionend", () => { composing = false; ask(); });
@@ -273,67 +293,69 @@ export function attach(input, options) {
   /** @param {KeyboardEvent} event */
   function arrow(event) {
     event.preventDefault();
-    if (!shown) { ask(); tell({ type: "open" }); return; }
+    if (drawn.length === 0) { ask(); tell({ type: "open" }); return; }
     const choices = drawn.map((_, i) => i).filter(usable);
     if (choices.length === 0) return;
     const down = event.key === "ArrowDown", at = choices.indexOf(highlighted);
     const next = at < 0 ? (down ? 0 : choices.length - 1) : at + (down ? 1 : -1);
     if (choices[next] !== undefined) highlight(choices[next]);
-    else highlight(options.wrap === true ? choices[down ? 0 : choices.length - 1] : -1);
+    else if (options.wrap === true) highlight(choices[down ? 0 : choices.length - 1]);
+    else { boxed = state.question; highlight(-1); if (undrawn) draw(); }
   }
 
   /** @param {KeyboardEvent} event */
   function escape(event) {
     // open, it is the picker's alone; closed with a question waiting, it ends that and is the browser's too
-    if (shown) event.preventDefault();
-    if (shown || snapshot(state).sources.some((source) => source.asking)) stop();
+    if (drawn.length > 0) event.preventDefault();
+    if (drawn.length > 0 || snapshot(state).sources.some((source) => source.asking)) stop();
   }
 
   // --- presses, and leaving ---
 
   const optionAt = (/** @type {unknown} */ target) => {
     const node = target instanceof Element ? target.closest("[data-suggest=option]") : null;
-    return node !== null && list.contains(node) ? Number(/** @type {HTMLElement} */ (node).dataset.index) : null;
+    return node !== null && list.contains(node) ? node : null;
   };
   const outside = (/** @type {unknown} */ target) => target !== input && !(target instanceof Node && list.contains(target));
 
-  function leave() {
-    if (anywhere) { leaving = true; return; }
-    leaving = false;
-    stop();
+  function leave() { if (press !== null) press.leaves = true; else stop(); }
+
+  /** The press is over, unless it was already, or the picker is closed. */
+  function release() {
+    clearTimeout(ending);
+    if (press === null || closed) return;
+    const { leaves } = press;
+    press = null;
+    if (leaves) stop(); else if (undrawn) draw();
   }
 
-  function ended() {
-    clearTimeout(ending);
-    anywhere = false; onList = false; pressed = null;
-    if (leaving) leave(); else if (undrawn) draw();
-  }
+  /** The press is over in `ms`, unless something ends it first. @param {number} ms */
+  const releaseIn = (ms) => { clearTimeout(ending); ending = setTimeout(release, ms); };
 
-  on(document, "pointerdown", (event) => {
+  on(document, "pointerdown", ({ target }) => {
     clearTimeout(ending);
-    anywhere = true; leaving = false;
-    onList = list.contains(event.target);
-    pressed = onList ? optionAt(event.target) : null;
-    if (outside(event.target)) leaving = true;
+    press = { row: optionAt(target), list: list.contains(target), leaves: outside(target) };
   }, true);
   on(document, "pointerup", (event) => {
-    if (!anywhere) return;
-    const under = document.elementFromPoint(event.clientX, event.clientY);
-    if (onList && optionAt(under) !== pressed) ended();
-    else { clearTimeout(ending); ending = setTimeout(ended, CLICK_MS); }
+    if (press === null) return;
+    if (press.list && optionAt(document.elementFromPoint(event.clientX, event.clientY)) !== press.row) release(); else releaseIn(CLICK_MS);
   }, true);
   on(document, "click", (event) => {
-    const i = optionAt(event.target);
-    const chosen = onList && i !== null && i === pressed ? i : null;
-    if (chosen !== null) { clearTimeout(ending); anywhere = false; onList = false; pressed = null; choose(chosen); } else setTimeout(ended, 0);
+    if (press === null) return;
+    const row = optionAt(event.target);
+    if (row === null || row !== press.row) { releaseIn(0); return; }
+    clearTimeout(ending);
+    press = null;
+    choose([...list.children].indexOf(row));
+    if (undrawn) draw();
   }, true);
-  on(document, "pointercancel", ended, true);
-  on(window, "blur", ended);
-  on(document, "pointermove", (event) => { if (onList && event.buttons === 0 && event.pointerType === "mouse") ended(); }, true);
+  on(document, "pointercancel", release, true);
+  on(window, "blur", release);
+  on(document, "pointermove", (event) => { if (event.buttons === 0 && event.pointerType === "mouse") release(); }, true);
   // the box keeps focus through a press on the list
   on(list, "mousedown", (event) => event.preventDefault());
   on(document, "focusin", (event) => { if (outside(event.target)) leave(); });
-  if (input.form !== null) on(input.form, "submit", () => stop());
+  if (form !== null) on(form, "submit", () => stop());
   on(window, "pagehide", () => stop());
 
   // --- last, so that where anything above threw the input and its form are what they were ---
@@ -341,7 +363,7 @@ export function attach(input, options) {
   const before = new Map(["role", "aria-autocomplete", "aria-expanded", "aria-controls", "aria-activedescendant", "autocomplete", "autocapitalize", "autocorrect", "spellcheck"].map((name) => [name, input.getAttribute(name)]));
   (input.closest("label") ?? input).after(list);
   list.setAttribute("role", "listbox");
-  list.setAttribute("aria-label", options.label);
+  list.setAttribute("aria-label", label);
   for (const [name, value] of [["role", "combobox"], ["aria-autocomplete", "list"], ["aria-expanded", "false"], ["aria-controls", list.id], ["autocomplete", "off"]]) input.setAttribute(name, value);
   for (const [name, value] of [["autocapitalize", "none"], ["autocorrect", "off"], ["spellcheck", "false"]]) if (!input.hasAttribute(name)) input.setAttribute(name, value);
 
@@ -352,10 +374,11 @@ export function attach(input, options) {
     close: () => {
       closed = true;
       closing.abort();
-      clearTimeout(timer);
-      clearTimeout(ending);
       tell({ type: "close" });
       hide();
+      press = null;
+      clearTimeout(timer);
+      clearTimeout(ending);
       list.remove();
       for (const [name, value] of before) if (value === null) input.removeAttribute(name); else input.setAttribute(name, value);
     },

@@ -172,8 +172,9 @@ and no bundler, can use it.
   highlighted until the person moves to it.
 - **W10** An answer that is not JSON, or fails its schema, is read by its transport's status. One with a status that says
   it succeeded and a body that is not JSON is a failure, code `not_json` (a sign-in page after a redirect is one).
-- **W11** The file is one ES module, not minified, with its parts exported, naming the commit it is from. The cases and
-  the checker are files of that commit. How several sources' rows sit in one list is the app's, in a stated order.
+- **W11** The file is one ES module, not minified, with its parts exported, naming its package and version. A file can't
+  name its own commit, so a host that vendors it records the commit and the file's hash **[owner, 2026-12-01]**. The cases
+  and the checker are files of that commit. How several sources' rows sit in one list is the app's, in a stated order.
 - WCAG 2.2 AA by keyboard and screen reader in a real browser.
 
 ## 4. Out of scope
@@ -203,3 +204,12 @@ host has shipped its own (the issue's order, step 3).
   - `web/packages/suggest/spec/cases/questions.jsonl`, `spec/check.py`: change (new).
   - `contract.js`, `session.js`, `picker.js`, sections 1 to 11 and their cases: checked, unaffected; a reader's rules are
     as they were.
+- **LR-2** (2026-12-01 · why: constraint · surfaced: Chunk 03) — W11 asked the one file to name the commit it is from, which
+  a file can't do: its header names the package and the version, and the host records the commit and the hash
+  **[owner, 2026-12-01]**.
+  - `build.js`, `picker.bundle.js`: change (the header's link to `HEAD` is gone). W11: change.
+  - `README.md`, "Use the picker": checked, unaffected; it has the host write the commit beside the hash.
+- **LR-3** (2026-12-01 · why: owner-change · surfaced: Chunk 03) — `unsupported_version` does not say which versions an
+  answerer takes, as there is one **[owner, 2026-12-01]**.
+  - `docs/suggest-design.md`, section 3, Failure: change. `spec.txt` section 12, `failure.json`, `check.py`: checked,
+    unaffected; none of them had it.

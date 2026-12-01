@@ -24,3 +24,21 @@ test("the one file is within its budget, compressed", () => {
   const size = gzipSync(bundle(), { level: 9 }).length;
   assert.ok(size <= 12_000, `${size} bytes; docs/suggest-requirements.md N3 allows 12 KB`);
 });
+
+test("the README's words never say there is nothing but where everything was looked at", () => {
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  const say = new Function(`return ${/  say: (\(facts, rows\) => \{.*?\n  \}),\n/s.exec(readme)[1]}`)();
+  const said = (source, rows = []) => say({ sources: [{ failed: null, searched: "all", ...source }] }, rows);
+  assert.equal(said({}), "No artists found");
+  for (const other of [{ failed: "unavailable", searched: undefined }, { searched: "some" }, { searched: "skipped" }]) assert.doesNotMatch(said(other), /No artists/);
+  assert.equal(said({}, [1, 2]), "2 artists");
+});
+
+test("every name a part exports has a caller, here or recorded in docs/suggest-design.md section 6", async () => {
+  const WAITS = ["resolveQuestion", "readResolve", "decide"]; // for the resolver of the acceptance, section 5 of the requirements
+  const source = (name) => readFileSync(new URL(`../src/${name}.js`, import.meta.url), "utf8");
+  for (const name of ["contract", "session"]) for (const key of Object.keys(await import(`../src/${name}.js`))) {
+    const others = ["contract", "session", "picker"].filter((each) => each !== name);
+    assert.ok(WAITS.includes(key) || others.some((each) => new RegExp(`\\b${key}\\(|import .*\\b${key}\\b`).test(source(each))), `${name}: ${key}`);
+  }
+});

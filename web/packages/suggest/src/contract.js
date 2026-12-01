@@ -9,7 +9,7 @@
 /** @typedef {{outcome: "one" | "several" | "none" | "unsure", rows: Row[], how?: string, reason?: string}} Resolved */
 /** @typedef {{code: string, retry_after_ms?: number}} Failure */
 
-export const MAX_TEXT = 256;
+const MAX_TEXT = 256;
 const MAX_LABEL = 512, MAX_ROWS = 100, MAX_CONTEXT_BYTES = 4096, MAX_CODE = 64;
 /** How much of a body a client reads. */
 export const MAX_BODY_BYTES = 262144;
@@ -19,7 +19,7 @@ export const MAX_BODY_BYTES = 262144;
 export const codePoints = (s) => { let n = 0; for (const _ of s) n += 1; return n; };
 
 /** Whether `s` holds a surrogate on its own. @param {string} s */
-export const isBroken = (s) => /[\ud800-\udfff]/u.test(s);
+const isBroken = (s) => /[\ud800-\udfff]/u.test(s);
 
 // The specification's white space, never the runtime's.
 const SPACE = new Set([9, 10, 11, 12, 13, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
@@ -99,19 +99,32 @@ function readRows(x) {
   return rows.includes(null) ? null : /** @type {Row[]} */ (rows);
 }
 
-/** @param {string} raw @returns {{json: unknown} | null} */
-function parsed(raw) { try { return { json: JSON.parse(raw) }; } catch { return null; } }
+const TOO_LARGE = Symbol("too large");
+/**
+ * A body as section 1 reads it: its text, or that it is too large, or null where it is not UTF-8 and so not JSON. Bytes are
+ * what a response has; a string is for a caller whose transport has decoded them already, strictly.
+ * @param {string | Uint8Array} body
+ */
+function textOfBody(body) {
+  if ((typeof body === "string" ? bytes(body) : body.length) > MAX_BODY_BYTES) return TOO_LARGE;
+  if (typeof body === "string") return body;
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body); } catch { return null; }
+}
 
-/** Section 5. @param {number | null} status @param {string} raw @returns {Failure} */
-export function readFailure(status, raw) {
-  if (bytes(raw) > MAX_BODY_BYTES) return { code: "too_large" };
+/** @typedef {ReturnType<typeof textOfBody>} Raw */
+/** @param {Raw} raw @returns {{json: unknown} | null} */
+function parsed(raw) { try { return typeof raw === "string" ? { json: JSON.parse(raw) } : null; } catch { return null; } }
+
+/** Section 5. @param {number | null} status @param {Raw} raw @returns {Failure} */
+function readFailure(status, raw) {
+  if (raw === TOO_LARGE) return { code: "too_large" };
   const body = parsed(raw)?.json;
   const error = isObject(body) && isObject(body.error) ? body.error : {};
   const code = typeof error.code === "string" && codePoints(error.code) >= 1 && codePoints(error.code) <= MAX_CODE ? error.code : byStatus(status, raw);
   return isCount(error.retry_after_ms) ? { code, retry_after_ms: error.retry_after_ms } : { code };
 }
 
-/** @param {number | null} status @param {string} raw */
+/** @param {number | null} status @param {Raw} raw */
 function byStatus(status, raw) {
   if (status === null) return "unavailable";
   if (status >= 200 && status <= 299) return parsed(raw) === null ? "not_json" : "bad_answer";
@@ -121,11 +134,12 @@ function byStatus(status, raw) {
 }
 
 /**
- * What a client reads of a suggest answer: the answer, or a failure. @param {number | null} status @param {string} raw
+ * What a client reads of a suggest answer: the answer, or a failure.
+ * @param {number | null} status @param {string | Uint8Array} sent the body, as bytes
  * @returns {{answer: Suggested} | {failure: Failure}}
  */
-export function readSuggest(status, raw) {
-  const body = bytes(raw) > MAX_BODY_BYTES ? null : parsed(raw)?.json;
+export function readSuggest(status, sent) {
+  const raw = textOfBody(sent), body = parsed(raw)?.json;
   const good = status !== null && status >= 200 && status <= 299 && isObject(body) && body.v === 1;
   const rows = good ? readRows(body.rows) : null;
   if (!good || rows === null) return { failure: readFailure(status, raw) };
@@ -141,9 +155,9 @@ export function readSuggest(status, raw) {
   return { answer };
 }
 
-/** @param {number | null} status @param {string} raw @returns {{answer: Resolved} | {failure: Failure}} */
-export function readResolve(status, raw) {
-  const body = bytes(raw) > MAX_BODY_BYTES ? null : parsed(raw)?.json;
+/** @param {number | null} status @param {string | Uint8Array} sent @returns {{answer: Resolved} | {failure: Failure}} */
+export function readResolve(status, sent) {
+  const raw = textOfBody(sent), body = parsed(raw)?.json;
   const good = status !== null && status >= 200 && status <= 299 && isObject(body) && body.v === 1;
   const rows = good ? (body.rows === undefined ? [] : readRows(body.rows)) : null;
   if (!good || rows === null) return { failure: readFailure(status, raw) };

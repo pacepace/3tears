@@ -476,6 +476,9 @@ def _served(answer: Callable[[bytes], Any], seen: list[tuple[str, str, dict[str,
             if response is None:
                 self.wfile.write(b"this is not HTTP\r\n\r\n")
                 return
+            if isinstance(response, bytes):
+                self.wfile.write(response)
+                return
             self.send_response(response.status)
             for name, value in {**response.headers, "content-length": str(len(response.body))}.items():
                 self.send_header(name, value)
@@ -538,6 +541,37 @@ def test_a_response_that_is_not_http_could_not_be_checked() -> None:
         done = _command("route", "suggest", f"{url}/s")
     assert (done.returncode, done.stderr) == (2, "")
     assert "none came" in done.stdout
+
+
+@pytest.mark.parametrize("status", ["200 OK", "503 SecretReason"])
+def test_a_response_cut_off_could_not_be_checked(status: str) -> None:
+    head = f"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+    with _served(lambda _: head.encode() + b'20\r\n{"error"', []) as url:
+        done = _command("route", "suggest", f"{url}/s")
+    assert (done.returncode, done.stderr) == (2, "")
+    assert "none came" in done.stdout
+    assert "SecretReason" not in done.stdout
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("location", ["http://[", "/elsewhere", "ftp://elsewhere/"])
+def test_a_redirect_is_named_wherever_it_points(status: int, location: str) -> None:
+    seen: list[tuple[str, str, dict[str, str]]] = []
+    with _served(lambda _: check.Response(status, {**_JSON, "location": location}, b""), seen) as url:
+        got = check.route(f"{url}/s", {}, 10)(b"{}")
+    assert (got.status, [path for _, path, _ in seen]) == (status, ["/s"])
+
+
+def test_a_header_sent_twice_has_both_its_values() -> None:
+    head = b"HTTP/1.0 400 Bad\r\nSet-Cookie: a=zqmark7f3a\r\nSet-Cookie: b=1\r\n"
+    head += b"Cache-Control: no-store\r\nCache-Control: private\r\ncontent-type: application/json\r\n\r\n"
+    with _served(lambda _: head + b'{"error": {"code": "invalid"}}', []) as url:
+        got = check.route(f"{url}/s", {}, 10)(b"{}")
+    assert got.headers["cache-control"] == "no-store, private"
+    assert list(check.failure_problems(got, [_MARK])) == [("headers", "hold the text that was typed")]
+    case = next(each for each in check.questions("suggest") if each["expect"] == "invalid")
+    rules = [each.rule for each in check.check_case(case, got, check.Report())]
+    assert "must have a Cache-Control that holds no-store" not in rules
 
 
 def test_no_more_of_a_body_is_read_than_may_count() -> None:
@@ -700,7 +734,19 @@ def test_the_text_is_found_wherever_a_failure_holds_it(body: str) -> None:
     assert ("body", "holds the text that was typed") in found
 
 
-@pytest.mark.parametrize(("body", "typed"), [('<p>a\\"b c', 'a"b c'), ("<p>a%22b%20c", 'a"b c'), ('<p>a"b c', 'a"b c')])
+@pytest.mark.parametrize(
+    ("body", "typed"),
+    [
+        ('<p>a\\"b c', 'a"b c'),
+        ("<p>a%22b%20c", 'a"b c'),
+        ('<p>a"b c', 'a"b c'),
+        ("<p>a%22b+c", 'a"b c'),
+        ("<p>a%2fb%20c", "a/b c"),
+        ("<p>a%2fb+c", "a/b c"),
+        ("<p>a%2Fb+c", "a/b c"),
+        ("<p>a&quot;b c", 'a"b c'),
+    ],
+)
 def test_the_text_is_found_however_it_was_escaped(body: str, typed: str) -> None:
     found = list(check.failure_problems(check.Response(500, _JSON, body.encode()), [typed]))
     assert ("body", "holds the text that was typed") in found

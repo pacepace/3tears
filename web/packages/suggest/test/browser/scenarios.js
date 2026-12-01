@@ -158,15 +158,25 @@ it("a body that is not UTF-8 is not JSON, and one too large is said to be", asyn
   await t.page.keyboard.type("r"); await t.until(2); await t.reply(1, { status: 200, body: JSON.stringify({ v: 1, rows: [], z: "é".repeat(140000) }) }); await t.quiet(80); eq(await t.page.evaluate(() => window.p.facts().sources[0].failed), "too_large");
 });
 it("a source that throws is a failure, and the others go on", async (t) => {
-  await t.page.evaluate(() => { window.p.close(); window.p = window.take("a"); }); await t.type("ma"); await t.until(1); await t.answer(0); eq(await t.shown(), ["one", "two"]); eq(t.errors, []);
+  await t.page.evaluate(() => {
+    window.p.close();
+    const ok = async () => ({ status: 200, body: JSON.stringify({ v: 1, searched: "all", rows: [{ id: "one", label: [["one", false]] }] }) });
+    window.p = window.take("a", { sources: [{ name: "throws", ask: () => { throw new Error("no"); } }, { name: "rejects", ask: () => Promise.reject(new Error("no")) }, { name: "answers", ask: ok }] });
+  });
+  await t.type("ma"); await t.page.waitForFunction(() => window.p.facts().sources.every((x) => !x.asking) && window.p.facts().sources[2].rows.length === 1);
+  eq(await t.page.evaluate(() => window.p.facts().sources.map((x) => x.failed)), ["unavailable", "unavailable", null]); eq(await t.shown(), ["one"]);
 });
 it("a time to come back holds the next question", async (t) => {
   await t.type("ma"); await t.until(1); await t.reply(0, { status: 429, contentType: "application/json", body: '{"error":{"code":"throttled","retry_after_ms":700}}' }); await t.page.keyboard.type("r"); await t.quiet(300); eq(t.asked.length, 1); await t.until(2);
 });
-it("the first change is asked at once, and one soon after waits", async (t) => {
-  await t.page.evaluate(() => { window.at = []; const f = window.fetch; window.fetch = (...a) => { window.at.push(performance.now()); return f(...a); }; document.getElementById("a").addEventListener("input", () => window.at.push(-performance.now())); });
-  await t.type("m"); await t.until(1); const [typed, sent] = await t.page.evaluate(() => window.at); assert.ok(sent + typed < 60, `${sent + typed} ms`);
-}, { o: { quiet: 600, source: { wait: 400 } } });
+it("the first change is asked at once, one soon after waits 60 ms, and one after a quiet of 600 ms is at once", async (t) => {
+  await t.page.clock.install(); await t.page.clock.pauseAt(Date.now() + 3_600_000);
+  await t.page.evaluate(() => { window.p.close(); window.sent = []; window.p = window.take("a", { sources: [{ name: "a", ask: async (q) => { window.sent.push(q.text); return { status: 200, body: '{"v":1,"searched":"all","rows":[]}' }; } }] }); });
+  const sent = () => t.page.evaluate(() => window.sent), run = (ms) => t.page.clock.runFor(ms);
+  await t.type("m"); await run(1); eq(await sent(), ["m"]); await t.page.keyboard.type("a"); await run(59); eq(await sent(), ["m"]); await run(1); eq(await sent(), ["m", "ma"]);
+  await run(538); await t.page.keyboard.type("r"); await run(1); eq(await sent(), ["m", "ma"]); await run(700); eq(await sent(), ["m", "ma", "mar"]);
+  await t.page.keyboard.type("y"); await run(1); eq(await sent(), ["m", "ma", "mar", "mary"]);
+});
 it("what is remembered costs no question", async (t) => {
   await t.type("ma"); await t.until(1); await t.answer(0); await t.page.keyboard.type("r"); await t.until(2); await t.answer(1, ["three"]); await t.key("Backspace"); await t.quiet(); eq(await t.shown(), ["one", "two"]); eq(t.asked.length, 2);
   await t.page.evaluate(() => window.p.forget()); await t.page.keyboard.type("r"); await t.until(3);
@@ -195,3 +205,71 @@ it("a click that comes well after the release is still the press's", async (t) =
     o.dispatchEvent(new PointerEvent("pointerdown", at)); o.dispatchEvent(new PointerEvent("pointerup", at)); await new Promise((r) => setTimeout(r, 300)); o.dispatchEvent(new MouseEvent("click", at));
   }); eq(await t.picked(), "a:one");
 });
+it("where the app highlights the first row, a change of text with an answer waiting highlights nothing of the earlier text", async (t) => {
+  await t.type("ma"); await t.until(2); await t.answer("b", ["one"]); eq(await t.lit(), "one"); await t.answer("a", ["first"]); eq(await t.shown(), ["one"]);
+  await t.page.keyboard.type("r"); eq(await t.lit(), null); await t.key("Enter"); await t.submitted(); assert.match(t.page.url(), /q=mar$/);
+}, { o: { sources: ["a", "b"], options: { first: true } } });
+it("a row of an earlier text cannot be reached though a pointer is down while the text changes", async (t) => {
+  await t.type("ma"); await t.until(1); await t.answer(0); await t.down(await t.box("#a")); await t.page.keyboard.type("r");
+  await t.key("ArrowDown"); eq(await t.lit(), null); await t.key("Enter"); await t.submitted(); eq(await t.page.url().includes("q="), true);
+});
+it("rows that could not be drawn cannot be chosen, by a press or a key", async (t) => {
+  await t.page.evaluate(() => { window.p.close(); window.p = window.take("a", { name: (row) => row.detail.trim() }); });
+  await t.type("ma"); await t.until(1); await t.answer(0, [], { rows: [{ id: "good", label: [["good", false]], detail: "d" }] }); eq(await t.shown(), ["good"]);
+  await t.page.keyboard.type("r"); await t.until(2); await t.answer(1, [], { rows: [{ id: "unseen", label: [["unseen", false]] }] }); eq(await t.shown(), ["good"]);
+  await t.down(await t.box("[role=option]")); await t.up(); await t.quiet(60); eq(await t.picked(), ""); await t.key("ArrowDown"); eq(await t.lit(), null);
+  assert.equal(t.errors.length, 1, "the app's error is the page's to see"); t.errors.length = 0;
+});
+it("a first answer that could not be drawn opens nothing", async (t) => {
+  await t.page.evaluate(() => { window.p.close(); window.p = window.take("a", { name: (row) => row.detail.trim() }); });
+  await t.type("ma"); await t.until(1); await t.answer(0, ["unseen"]); eq(await t.shown(), []); await t.key("ArrowDown"); eq(await t.page.getAttribute("#a", "aria-activedescendant"), null);
+  await t.key("Enter"); await t.submitted(); t.errors.length = 0;
+});
+it("a picker closed from a button pressed outside it leaves the input as it was", async (t) => {
+  await t.page.evaluate(() => { const b = document.createElement("button"); b.id = "x"; b.type = "button"; b.textContent = "Close"; b.addEventListener("click", () => window.p.close()); document.body.append(b); });
+  await t.type("ma"); await t.until(1); await t.answer(0); await t.down(await t.box("#x")); await t.up(); await t.quiet(60);
+  eq(await t.page.$eval("#a", (i) => [...i.attributes].map((a) => `${a.name}=${a.value}`).sort()), ["id=a", "name=q"]);
+});
+it("a picker attached in place of one closed by a press is not touched by the old one", async (t) => {
+  await t.page.evaluate(() => { const b = document.createElement("button"); b.id = "x"; b.type = "button"; b.textContent = "Again"; b.addEventListener("click", () => { window.p.close(); window.p = window.take("a"); document.getElementById("a").setAttribute("aria-activedescendant", "mine"); }); document.body.append(b); });
+  await t.type("ma"); await t.until(1); await t.answer(0); await t.down(await t.box("#x")); await t.up(); await t.quiet(60);
+  eq(await t.page.getAttribute("#a", "aria-activedescendant"), "mine"); eq(await t.page.getAttribute("#a", "role"), "combobox");
+});
+it("a window that loses focus ends a press", async (t) => {
+  await t.type("ma"); await t.until(2); await t.answer("a", ["one"]); await t.down(await t.box("[role=option]")); await t.answer("b", ["two"]); eq(await t.shown(), ["one"]);
+  await t.page.evaluate(() => window.dispatchEvent(new Event("blur"))); eq(await t.shown(), ["one", "two"]);
+}, TWO);
+for (const [where, selector] of [["on the list", "[role=option]"], ["elsewhere", "#a"]]) {
+  it(`a move with no button down ends a press ${where}`, async (t) => {
+    await t.type("ma"); await t.until(2); await t.answer("a", ["one"]); await t.down(await t.box(selector)); await t.answer("b", ["two"]); eq(await t.shown(), ["one"]);
+    await t.page.evaluate(() => document.dispatchEvent(new PointerEvent("pointermove", { buttons: 0, pointerType: "mouse" }))); eq(await t.shown(), ["one", "two"]);
+  }, TWO);
+}
+it("focus opens nothing unless the app says so", async (t) => { await t.page.focus("#a"); await t.quiet(); eq(t.asked.length, 0); eq(await t.shown(), []); }, { o: { source: { empty: true } } });
+it("what was announced goes when the list does", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); eq(await t.said(), "2 names. "); await t.key("Escape"); eq(await t.said(), ""); });
+it("where the picker cannot start, the input is what it was", async (t) => {
+  eq(await t.page.evaluate(() => {
+    window.p.close(); const i = document.getElementById("a"); let threw = 0;
+    const bad = [{ sources: [{ name: "a", ask: async () => ({}), wait: NaN }] }, { sources: [{ name: "a", ask: async () => ({}), give_up: "soon" }] }];
+    for (const more of bad) try { window.take("a", more); } catch { threw += 1; }
+    Object.defineProperty(i, "form", { configurable: true, get() { throw new Error("no"); } }); try { window.take("a"); } catch { threw += 1; } delete i.form;
+    return [threw, [...i.attributes].map((a) => a.name).sort(), document.querySelectorAll("[role=listbox], [data-suggest=list]").length];
+  }), [3, ["id", "name"], 0]);
+  await t.type("ma"); await t.quiet(); eq(t.asked.length, 0);
+});
+it("an option given as undefined is the default", async (t) => {
+  await t.page.evaluate(() => { window.p.close(); window.sent = 0; window.p = window.take("a", { sources: [{ name: "a", wait: undefined, quiet: undefined, give_up: undefined, least: undefined, keep: undefined, ask: async () => { window.sent += 1; return { status: 200, body: '{"v":1,"searched":"all","rows":[{"id":"one","label":[["one",false]]}]}' }; } }] }); });
+  await t.type("ma"); await t.page.waitForFunction(() => window.p.facts().text === "ma" && !window.p.facts().sources[0].asking); eq(await t.shown(), ["one"]);
+});
+const compose = (t, text) => t.page.evaluate((value) => { const i = document.getElementById("a"); i.dispatchEvent(new CompositionEvent("compositionstart")); i.value = value; i.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true })); }, text);
+it("where composed text is not asked, rows of the text before it cannot be pressed, and can again when it is undone", async (t) => {
+  const dim = () => t.page.locator("[role=option][aria-disabled=true]").count();
+  await t.type("ma"); await t.until(1); await t.answer(0); eq(await dim(), 0); await compose(t, "maに"); eq(await dim(), 2);
+  await t.down(await t.box("[role=option]")); await t.up(); await t.quiet(40); eq(await t.picked(), "");
+  await t.page.evaluate(() => { const i = document.getElementById("a"); i.value = "ma"; i.dispatchEvent(new CompositionEvent("compositionend")); }); eq(await dim(), 0); eq(t.asked.length, 1);
+  await t.down(await t.box("[role=option]")); await t.up(); await t.quiet(40); eq(await t.picked(), "a:one");
+}, { o: { options: { composing: false } } });
+it("where the app highlights the first row, an arrow past the end still goes to the box, and stays there", async (t) => {
+  await t.type("ma"); await t.until(3); await t.answer("a", ["one"]); eq(await t.lit(), "one"); await t.answer("b", ["two"]); await t.key("ArrowDown"); eq(await t.lit(), null); eq(await t.shown(), ["one", "two"]);
+  await t.answer("c", ["six"]); eq(await t.shown(), ["one", "two", "six"]); eq(await t.lit(), null);
+}, { o: { sources: ["a", "b", "c"], options: { first: true } } });

@@ -148,7 +148,7 @@ match joins, so on their own they can't say `none`.
 | `code` | HTTP | |
 |---|---|---|
 | `invalid` | 400 | the question breaks the schema |
-| `unsupported_version` | 400 | names the versions it takes |
+| `unsupported_version` | 400 | its `v` is a number other than 1 |
 | `too_large` | 413 | |
 | `unauthenticated`, `forbidden` | 401, 403 | |
 | `throttled` | 429 | may say when |
@@ -175,7 +175,7 @@ from where it was and delays nothing but the change itself [S1, S5]. A delay nee
 
 | Event | Carries |
 |---|---|
-| `ask` | text, context, limit. The same three again do nothing, unless a `stop` came between [S6] |
+| `ask` | text, context, limit. The same three again do nothing, a `stop` since or not [S6] |
 | `wake` | |
 | `answered` | source, number, answer |
 | `failed` | source, number, code, when to come back [S7] |
@@ -216,13 +216,18 @@ A loaded list is a source that answers at once, by the text layer, near fallback
 
 ## 5. Files and packages
 
+**Step 1, as built.** Everything is in `web/packages/suggest/`: `spec/` (the specification, its schemas and cases, and the
+checker, `spec/check.py`, one script a host runs on Python 3.12 or later), `src/`, and the one file, `picker.bundle.js`.
+A Python package now would need a release of the family, which this step has none of **[owner, 2026-12-01]**. `spec/` moves
+to `packages/suggest` in step 2, and there is one copy of it before and after. The table is the shape after step 2.
+
 | | |
 |---|---|
 | `packages/suggest/src/threetears/suggest/spec/` | the single source: the normative text (`spec.txt`, so CI does not take it for documentation), the tables with the Unicode licence, JSON Schemas (2020-12), and the cases as JSON lines |
 | `3tears-suggest` | `.text`, `.contract`: standard library only. `.check` runs the recorded questions against a host's own route and says where an answer breaks the contract, so a host in any language can be checked [C2] |
 | `3tears-suggest[wire]` | `.wire`: `TolerantWireModel` for questions, answers and failures, from core. It parses bytes itself and raises its own error, built of a code and a place, since pydantic's `.errors()` and `JSONDecodeError.doc` hold what was typed [P1] |
 | `@3tears/web-suggest` | `/contract`, `/session`, `/text`: no dependency, no DOM, no bundler. The tables ship as a generated module, held to the source by a test. `/picker`: the listbox, the one module that touches the DOM |
-| `picker.js` | the contract, the session and the picker in one file that imports nothing, generated from the modules above and held to them by a test, so a page with no bundler can vendor it by its hash |
+| `picker.bundle.js` | the contract, the session and the picker in one file that imports nothing, generated from the modules above and held to them by a test, so a page with no bundler can vendor it by its hash |
 
 A C probe of the text rule, about a hundred and fifty lines, runs in CI, so a step that needs a Unicode library fails
 there **[ours]**.
@@ -235,7 +240,7 @@ there **[ours]**.
 | A web package joins when two apps need it, **extracted from code proven in one** (`web/README.md`) | excepted by the owner, 2026-12-01, for this package: needed by more than two apps, and their copies disagree |
 | A wire model read across a deployment is a `TolerantWireModel` | conforms: question, answer and failure are all inventoried |
 | Sender posture on NATS receivers | conforms: the envelope and its declaration |
-| Every public name has a caller | each is recorded with the app that calls it, and one with none is not exported |
+| Every public name has a caller | each is recorded with the app that calls it, and one with none is not exported. Waiting for theirs: `resolveQuestion`, `readResolve` and `decide`, for the resolver with no screen (requirements, section 5), and the session's `retry`, which a page with a button to try again sends |
 | A failure reaches the caller or an operator | pure code raises; the driver turns a rejected send into `failed` |
 | CI runs what changed | `spec.txt` is not `*.md`; `web.yml` gains the spec's path [F5] |
 | Typed text unrecorded | a marked text goes through every failure path and is searched for in every message, `repr`, `.errors()` and log |
@@ -265,7 +270,7 @@ Each is its own plan. A step that needs no family release says so, and may ship 
 | run from a word's start only | and, for a list in the process, anywhere | no surveyed palette or filter uses word starts |
 | near: five letters | and four after collapsing, one alphabet | `zzzzz` matched everything; two Korean syllables qualified |
 | one question | suggest and resolve | acting on a list of suggestions picked C for C#, and one of two namesakes |
-| complete or stopped | `all`, `some`, `none`; `more` apart | a source that can't say, and "nothing was asked" |
+| complete or stopped | `all`, `some`, `skipped`; `more` apart | a source that can't say, and "nothing was asked" |
 | label only | `via`, `kind`, `detail` | aliases, mixed lists and namesakes are in most apps |
 | access checked after the range | still the host's, in its query or after; the answer may not claim more than it looked at | a visible thing behind hidden ones was reported as absent |
 | session in JavaScript | a reducer any language can port | timers and sockets are what don't port |

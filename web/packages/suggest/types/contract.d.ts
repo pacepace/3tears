@@ -33,19 +33,18 @@ export function resolveQuestion(text: string, options?: {
     kinds: string[];
     context: object;
 };
-/** Section 5. @param {number | null} status @param {string} raw @returns {Failure} */
-export function readFailure(status: number | null, raw: string): Failure;
 /**
- * What a client reads of a suggest answer: the answer, or a failure. @param {number | null} status @param {string} raw
+ * What a client reads of a suggest answer: the answer, or a failure.
+ * @param {number | null} status @param {string | Uint8Array} sent the body, as bytes
  * @returns {{answer: Suggested} | {failure: Failure}}
  */
-export function readSuggest(status: number | null, raw: string): {
+export function readSuggest(status: number | null, sent: string | Uint8Array): {
     answer: Suggested;
 } | {
     failure: Failure;
 };
-/** @param {number | null} status @param {string} raw @returns {{answer: Resolved} | {failure: Failure}} */
-export function readResolve(status: number | null, raw: string): {
+/** @param {number | null} status @param {string | Uint8Array} sent @returns {{answer: Resolved} | {failure: Failure}} */
+export function readResolve(status: number | null, sent: string | Uint8Array): {
     answer: Resolved;
 } | {
     failure: Failure;
@@ -62,20 +61,10 @@ export function decide(answer: Resolved, hows?: string[]): {
     do: "offer" | "none" | "unsure";
     rows: Row[];
 };
-/**
- * Contract 1, as a client reads and writes it. `spec/spec.txt` sections 1 to 5 are what this does; the cases in
- * `spec/cases/contract.jsonl` hold it to them. It imports nothing and touches no DOM.
- */
-/** @typedef {[string, boolean]} Piece */
-/** @typedef {{id: string, label: Piece[], match: "exact" | "approximate", kind?: string, detail?: string, via?: Piece[], data?: unknown}} Row */
-/** @typedef {{rows: Row[], searched: "all" | "some" | "skipped", more: "yes" | "no" | "unknown", reason?: string, as_of?: string, total?: number, data?: unknown}} Suggested */
-/** @typedef {{outcome: "one" | "several" | "none" | "unsure", rows: Row[], how?: string, reason?: string}} Resolved */
-/** @typedef {{code: string, retry_after_ms?: number}} Failure */
-export const MAX_TEXT: 256;
 /** How much of a body a client reads. */
 export const MAX_BODY_BYTES: 262144;
 export function codePoints(s: string): number;
-export function isBroken(s: string): boolean;
+export type Raw = ReturnType<typeof textOfBody>;
 export type Piece = [string, boolean];
 export type Row = {
     id: string;
@@ -105,3 +94,11 @@ export type Failure = {
     code: string;
     retry_after_ms?: number;
 };
+/**
+ * A body as section 1 reads it: its text, or that it is too large, or null where it is not UTF-8 and so not JSON. Bytes are
+ * what a response has; a string is for a caller whose transport has decoded them already, strictly.
+ * @param {string | Uint8Array} body
+ */
+declare function textOfBody(body: string | Uint8Array): string | typeof TOO_LARGE | null;
+declare const TOO_LARGE: unique symbol;
+export {};

@@ -46,7 +46,11 @@ attach(document.querySelector("#artist"), {
   label: "Artists",
   sources: [{ name: "artists", ask: post("/suggest/artists") }],
   onChoose: (row) => { location.href = `/artists/${encodeURIComponent(row.id)}`; },
-  say: (facts, rows) => (rows.length === 0 ? "No artists found" : `${rows.length} artists`),
+  say: (facts, rows) => {
+    if (facts.sources.some((source) => source.failed !== null)) return "The search did not work";
+    if (rows.length > 0) return `${rows.length} artists`;
+    return facts.sources.every((source) => source.searched === "all") ? "No artists found" : "Not every artist was looked at";
+  },
 });
 ```
 

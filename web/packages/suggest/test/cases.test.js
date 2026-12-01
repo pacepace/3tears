@@ -29,3 +29,15 @@ for (const c of cases("session")) test(`session: ${c.case}`, () => {
     if (s.snapshot) assert.deepEqual(snapshot(state), s.snapshot, `snapshot after step ${i}`);
   }
 });
+
+// a body is read alike from its bytes, which are what a transport has; what only bytes can hold is in no case
+const utf8 = (s) => new TextEncoder().encode(s);
+for (const c of cases("contract").filter((each) => (each.read === "suggest" || each.read === "resolve") && raw(each.raw).isWellFormed())) {
+  test(`contract, from bytes: ${c.case}`, () => assert.deepEqual((c.read === "suggest" ? readSuggest : readResolve)(c.status, utf8(raw(c.raw))), c.expect));
+}
+for (const read of [readSuggest, readResolve]) test(`${read.name}: what is not UTF-8, or begins with a byte order mark, is not JSON`, () => {
+  const good = utf8('{"v":1,"searched":"all","outcome":"none","rows":[],"z":"x"}');
+  assert.ok("answer" in read(200, good));
+  assert.deepEqual(read(200, good.with(good.lastIndexOf(0x78), 0xff)), { failure: { code: "not_json" } });
+  assert.deepEqual(read(200, Uint8Array.of(0xef, 0xbb, 0xbf, ...good)), { failure: { code: "not_json" } });
+});

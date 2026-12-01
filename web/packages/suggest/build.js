@@ -13,8 +13,7 @@ export function bundle() {
     .replace(/import\("\.\/\w+\.js"\)\./g, "");
   const { name, version } = JSON.parse(readFileSync(here("package.json"), "utf8"));
   return `// ${name} ${version}: contract 1, session 1 and the picker, in one file that imports nothing. MIT.\n`
-    + `// Made from src/ by build.js; do not edit. The source, the specification and its cases are beside it at the same commit:\n`
-    + `// https://github.com/pacepace/3tears/tree/HEAD/web/packages/suggest\n`
+    + `// Made by build.js from src/ in web/packages/suggest of https://github.com/pacepace/3tears; do not edit.\n`
     + ["contract", "session", "picker"].map((each) => `\n// --- ${each} ---\n\n${part(each)}`).join("");
 }
 

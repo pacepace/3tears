@@ -17,8 +17,10 @@ broke, and something could not be checked, which is not a pass. 3: it could not 
 from __future__ import annotations
 
 import argparse
+import html
 import http.client
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -49,7 +51,10 @@ STATUS = {
 
 @dataclass(frozen=True)
 class Response:
-    """What came back: a status, the headers by lower-case name, and the bytes, no more than may count and one."""
+    """What came back: a status, the headers by lower-case name, and the bytes, no more than may count and one.
+
+    A header that was sent more than once has all of its values, with commas between them.
+    """
 
     status: int
     headers: dict[str, str]
@@ -302,10 +307,14 @@ def _strings(value: Any) -> Iterator[str]:
 
 
 def _holds(typed: Iterable[str], response: Response, value: Any) -> Iterator[Problem]:
-    # as sent, as JSON escapes it, and as an address does
+    # as sent, as JSON escapes it, as an address does and a form, and as a page does
     body = response.body.decode("utf-8", "replace")
     for text in typed:
-        forms = {text, json.dumps(text)[1:-1], urllib.request.quote(text, safe="", errors="replace")}
+        address = urllib.request.quote(text, safe="", errors="replace")
+        forms = {text, json.dumps(text)[1:-1], address, address.replace("%20", "+"), html.escape(text)}
+        forms |= {
+            re.sub("%..", lambda escape: escape[0].lower(), each) for each in (address, address.replace("%20", "+"))
+        }
         if any(form in body for form in forms) or any(text in each for each in _strings(value)):
             yield "body", "holds the text that was typed"
         if any(form in each for form in forms for each in response.headers.values()):
@@ -477,8 +486,10 @@ def check_route(
 
 class _Stay(urllib.request.HTTPRedirectHandler):
     # following one would put a question, as a GET, at an address no one named
-    def redirect_request(self, *_: Any) -> None:
+    def http_error_302(self, *_: Any) -> None:
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def route(url: str, headers: dict[str, str], timeout: float) -> Send:
@@ -492,11 +503,12 @@ def route(url: str, headers: dict[str, str], timeout: float) -> Send:
             url, data=body, headers={**headers, "Content-Type": "application/json"}, method="POST"
         )
         try:
-            with opener.open(request, timeout=timeout) as got:
+            try:
+                got = opener.open(request, timeout=timeout)
+            except urllib.error.HTTPError as error:
+                got = error
+            with got:
                 return _response(got.status, got.headers, got)
-        except urllib.error.HTTPError as error:
-            with error:
-                return _response(error.code, error.headers, error)
         except http.client.HTTPException:
             pass
         # a response that is not HTTP; raised here, outside the handler, so nothing of it is carried along
@@ -506,7 +518,10 @@ def route(url: str, headers: dict[str, str], timeout: float) -> Send:
 
 
 def _response(status: int, headers: Any, stream: Any) -> Response:
-    return Response(status, {name.lower(): value for name, value in headers.items()}, stream.read(MAX_BODY_BYTES + 1))
+    every: dict[str, str] = {}
+    for name, value in headers.items():
+        every[name.lower()] = f"{every[name.lower()]}, {value}" if name.lower() in every else value
+    return Response(status, every, stream.read(MAX_BODY_BYTES + 1))
 
 
 # --- the command ---

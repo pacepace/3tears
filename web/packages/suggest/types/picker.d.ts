@@ -22,12 +22,13 @@ export type Shown = Row & {
 };
 export type Response = {
     status: number | null;
-    body: string;
+    body: string | Uint8Array;
 };
 export type Ask = (question: object, signal: AbortSignal) => Promise<Response>;
-export type PickerSource = Partial<Omit<import("./session.js").Source, "name">> & {
+export type PickerSource = Partial<Omit<import("./session.js").Source, "name" | "quiet">> & {
     name: string;
     ask: Ask;
+    quiet?: number | null;
 };
 export type Facts = ReturnType<typeof snapshot>;
 export type Options = {
