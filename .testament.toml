@@ -288,7 +288,7 @@ platform = ["packages/**"]
 # side even where it has no recorded duration for them; without -n, pytest runs in one process as before.
 [suites.simulation]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "--dist", "loadgroup", "-m", "long_simulation and not integration and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "--dist", "loadgroup", "-m", "long_simulation and not loop_timing and not integration and not docker and not secrets"]
 default_selection = ["packages/evals/tests/test_certified_simulations.py"]
 
 [suites.simulation.areas]

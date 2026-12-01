@@ -52,7 +52,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, get_args
+from typing import Annotated, Any, Final, Literal, get_args
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -1004,7 +1004,8 @@ def _unfitting(action: Action, given: Mapping[str, Any]) -> _DoesNotFit:
         if info is None:
             continue
         try:
-            TypeAdapter(info.rebuild_annotation()).validate_python(value)
+            declared: Any = Annotated[info.annotation, *info.metadata] if info.metadata else info.annotation
+            TypeAdapter(declared).validate_python(value)
         except TypeError, ValidationError:
             given_as, takes = _json_kind(value), render.parameter_type(action, name)
             problems.append(((name,), f"Input given as {given_as} does not fit; it takes {takes}"))

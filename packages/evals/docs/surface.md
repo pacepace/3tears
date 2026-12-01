@@ -117,7 +117,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.UnpricedCall`: A call an arm's cells are bound to make that the clients they call through cannot price before launch.
 - `storage.bridge_async_store`: Present `store` as the engine's synchronous `DocumentStore`.
 - `storage.DocTypeRoute`: Which store each document type is kept in, decided by one of its facts.
-- `storage.InMemoryDocumentStore`: A `DocumentStore` over one dict.
+- `storage.InMemoryDocumentStore`: A `DocumentStore` over frozen layers of writes.
 - `storage.RoutedDocumentStore`: One `DocumentStore` over several, each `doc_type` kept where its facts say.
 - `storage.SqliteDocumentStore`: A `DocumentStore` over one SQLite file.
 - `quick.HostCommand`: A subcommand a host adds beside the engine's own, mounted by `run_cli` under the same program.

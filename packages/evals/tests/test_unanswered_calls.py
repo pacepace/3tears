@@ -714,7 +714,7 @@ def test_a_row_answers_nothing_only_where_it_counts_unanswered_calls_and_nothing
     carries its value, so a reader of readings reads a row as no answer exactly where the stored row says."""
     row = RoleUsage.model_validate(fields)
     assert row.answers_nothing is expected
-    assert UsageReading.of(row, SharedValues()).answers_nothing is expected
+    assert UsageReading.of(row, SharedValues(), {}).answers_nothing is expected
 
 
 def test_a_row_that_answered_nothing_names_no_call_whose_served_model_went_unrecorded() -> None:

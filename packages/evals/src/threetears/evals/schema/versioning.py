@@ -1029,7 +1029,7 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   read closed at this minor, by name (``p`` and ``verdict`` are required there; a validation error on
 #:   ``report.preferences.*.p``), and never misreads it. Accepted because v17.4 (the blind read) exists only on
 #:   evals/main SHAs of 2026-11-16 and 2026-11-17, no host pinned one, and the one production host runs
-#:   ``56edc697e``, which predates v17.4: no v17.4 reader can meet a document of this minor. It covers this step alone
+#:   a build that predates v17.4: no v17.4 reader can meet a document of this minor. It covers this step alone
 #:   and is no precedent: the rule stands for every other step. (This step's number is the minor after v17.4 that it
 #:   merges at; ``evals/bp-q2`` claims a durable minor too, and integration numbers whichever merges second next.)
 #:   The closing sentence is false for a v17.4 build's read of a ``blind_read`` closed at this minor, the recorded
