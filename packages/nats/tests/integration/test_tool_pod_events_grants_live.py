@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from collections.abc import Awaitable
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
@@ -302,10 +303,11 @@ async def test_a_pods_events_reach_only_the_agents_granted_that_pod() -> None:
             violations = Violations()
             with watching_client_log(violations):
                 for client, subject, body in probes:
-                    if subject == under_b.path:
-                        operation = client.raw.jetstream(timeout=5).publish(subject, body)
-                    else:
-                        operation = client.raw.request(subject, body, timeout=5)
+                    operation: Awaitable[object] = (
+                        client.raw.jetstream(timeout=5).publish(subject, body)
+                        if subject == under_b.path
+                        else client.raw.request(subject, body, timeout=5)
+                    )
                     await refused(violations, operation, naming=subject)
                 # nor may anyone subscribe the family itself
                 for client in (agent, other, tool):
