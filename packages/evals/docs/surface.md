@@ -296,7 +296,7 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.scope_history`: One measure over time for each contestant in the scope, with its regressions flagged.
 - `ops.templates_list`: The scope's templates, each with its revision: a reset template's older revisions are archived, so the active listing shows each name once, at the revision a launch by name runs.
 
-## The action catalogue: 103 actions an agent calls
+## The action catalogue: 105 actions an agent calls
 
 `actions.eval_catalogue()` holds them; `transports.fastmcp.mount_fastmcp` serves them over MCP. An agent or
 an operator invokes each by its name, with no Python, and the action does the work.
@@ -324,7 +324,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `results_list`: List one run's results, a light row each — case, repeat, condition, headline measures — paged.
 - `result_get`: Read one stored result: its record, usage rows and condition, and one part of its trace.
 
-### Analyse and report (37)
+### Analyse and report (39)
 
 - `campaign_create`: Create a campaign: one question asked of its arms, measured on one or more aspects.
 - `campaign_update`: Rename or redescribe a campaign, or declare, amend or withdraw its declaration before its first run.
@@ -335,6 +335,8 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `analysis_estimate`: State the report budget a campaign's analysis generation would be held to, without spending.
 - `judge_second`: Ask a second judge to score a seeded share of a finished run's judged results, as a job; read agreement.
 - `judge_second_estimate`: Price a second judge's pass over a run against the host's out-of-run cap, without spending.
+- `judge_repeat`: Ask a finished run's own judge to score its results again, as a job, to measure its self-agreement.
+- `judge_repeat_estimate`: Price repeating a run's judge scores against the host's out-of-run cap, without spending.
 - `judge_drift_check`: Re-score every judged result of a run under a changed judge, as a job; read how far each moved.
 - `judge_temperature`: Re-judge a run's borderline cases at temperature 0 and at the provider default, as a job; compare.
 - `judge_temperature_estimate`: Price a judge temperature comparison against the host's out-of-run cap, without spending.

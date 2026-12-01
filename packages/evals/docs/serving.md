@@ -248,7 +248,7 @@ The operations (`threetears.evals.ops`) run over an `OpsHost`: the `LaunchHost`,
 (the report budget and the time bounds a campaign report is written under). Each returns a typed model.
 
 **No transport call waits on a model.** Every operation whose work calls one is a **job**: `run_launch`,
-`sweep_launch`, `analysis_generate`, `judge_second`, `judge_drift_check` and `judge_temperature` return
+`sweep_launch`, `analysis_generate`, `judge_second`, `judge_repeat`, `judge_drift_check` and `judge_temperature` return
 `JobsStarted`, and `job_poll` / `job_cancel` take any job id they returned; `job_resume` takes up a run's, a
 sweep's or a launch's job that ended before its work did (below). The call does what it can
 refuse cheaply before money is spent — the refusals it can name from a few store reads, and the admission
@@ -271,7 +271,7 @@ Each job writes its own record, and polling reads it:
 | `analysis:<campaign>:<attempt>` | `analysis_generate` | `EvalAnalysisAttempt` | how the writing ended and the stored analysis's id; read it with `report_read` |
 | `second-judge:<id>` | `judge_second`, `judge_drift_check` | `EvalSecondJudgePass`, its id the pass id every paired score names | `result`: the pass's report, agreement and drift |
 | `judge-temperature:<id>` | `judge_temperature` | `EvalJudgeTemperatureCheck`, every answer kept | `result`: the comparison |
-| `action:<id>` | a host action ([Adopting the engine](adopting-a-host.md)) | `EvalActionJob` | `result`: the action's typed result |
+| `action:<id>` | `judge_repeat`; a host action ([Adopting the engine](adopting-a-host.md)) | `EvalActionJob` | `result`: the action's typed result (a repeat's `JudgeRepeatReport`) |
 
 A launch is one job, not one per arm: its arms are prepared inside it — where a generating launch
 (`n_variations`) calls its variation writer — and its record names its runs once they start, so an agent polls

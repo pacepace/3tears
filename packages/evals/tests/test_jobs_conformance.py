@@ -166,6 +166,7 @@ def test_every_engine_spend_action_has_a_happy_path_case() -> None:
         "job_resume",
         "analysis_generate",
         "judge_second",
+        "judge_repeat",
         "judge_drift_check",
         "judge_temperature",
         "writer_pairwise",

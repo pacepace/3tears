@@ -530,13 +530,17 @@ self_agreement = judge_self_agreement(results)
 ```
 
 A repeat runs as a job, as every model-calling operation does: `judge_repeat_work` makes the refusals and admits
-the calls, and `run_job_work` runs it in the foreground (a transport starts it with `ops.judge_repeat` and polls it;
-the job's result is the report).
+the calls, and `run_job_work` runs it in the foreground. A transport starts it with the `judge_repeat` action
+(`ops.judge_repeat`) and polls it; the job's result is the report. `judge_repeat_estimate` prices it first.
 
 Every call is priced and admitted against `out_of_run_cap_usd` before the first is sent. `None` enforces no cap.
 Under a cap, a client that cannot price its calls (`price_ceiling` returns `None`, as a lent quick-path client
 does) is refused before anything is spent. A "can't tell" on repeat counts as a disagreement. Separation counts
 distinct results, so 120 means, for example, 40 cases at `k=3`, each repeated once.
+
+A judge whose model takes no temperature is repeated as the run judged it: asked for the run's temperature, sent
+none, and both scores of each pair record the model's default. A temperature comparison has nothing to compare on
+such a judge, and a second judge cannot be the same one, so a repeat is how its self-agreement is measured.
 
 ## Step 9: a second judge, for agreement between judges and for drift
 

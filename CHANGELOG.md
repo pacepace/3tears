@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a judge repeat is an action
+
+**Added:** `judge_repeat` and `judge_repeat_estimate` in the engine's action catalogue, shaped like `judge_second`
+(`run_id`, optional `result_ids`; the scope is the caller's). `judge_repeat` starts a job whose `job_poll` result is the
+`JudgeRepeatReport`; `judge_repeat_estimate` prices it against the out-of-run cap without spending. A judge that takes
+no temperature is repeated as it was first judged, at its own default: the measurement of its self-agreement that a
+temperature comparison refuses and a second judge cannot make. A host serving the standard tools gets both actions
+with no code of its own.
+
 ### evals tooling: the statistics are certified when they change, and before every tag
 
 **Changed:** the statistics certificate goes stale when a file that computes a reading or states a claim changes

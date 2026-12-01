@@ -15,6 +15,8 @@ What is pinned:
 * what cannot be reproduced is refused (the run) or named and left out (a result), before any spend;
 * a repeat agreeing with twenty first scores puts the dimension's judge on ``separation``; two results
   repeated ten times, or a judge declining a third of its repeats, does not;
+* a judge whose model takes no temperature is repeated through the ``judge_repeat`` action as it was first judged:
+  asked for the run's temperature, sent none, both scores recording the model's default;
 * a write race keeps the other writer's change; a result that cannot be read back is reported unwritten
   and the report still returns; a call whose ledger row could not be written is still counted and costed on
   the report; an account refusal stops the repeat before any later call.
@@ -51,7 +53,7 @@ from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink, Ce
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.errors import ConflictError, StorageError, ValidationFailedError
 from threetears.evals.kernel.evidence_tiers import SEPARATION_MIN_RESULTS
-from threetears.evals.kernel.host.eval_host import EvalHost
+from threetears.evals.kernel.host.eval_host import CompletionRole, EvalHost
 from threetears.evals.kernel.identity import resolve_variant_identity
 from threetears.evals.schema.models import (
     OUTCOME_DIM_ID,
@@ -69,8 +71,15 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema.completion import ProviderFailure, StopReason
 from threetears.evals.kernel.provider import withhold_failure_detail
-from threetears.evals.ops import OpsHost, await_job, judge_repeat
-from threetears.evals.run import JudgeRepeatReport, estimate_judge_repeat, judge_repeat_work, run_job_work
+from threetears.evals.actions import Caller, eval_catalogue, standard_tools
+from threetears.evals.ops import JobsStarted, OpsHost, await_job, judge_repeat
+from threetears.evals.run import (
+    JudgeRepeatEstimate,
+    JudgeRepeatReport,
+    estimate_judge_repeat,
+    judge_repeat_work,
+    run_job_work,
+)
 from threetears.evals.run.judge import CANNOT_TELL, JUDGE_CALL_ATTEMPTS, JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService, builtin_judge_config_ids
 from threetears.evals.run.launch import build_judge_service
@@ -388,6 +397,55 @@ class TestARepeatRunsAsAJob:
         assert status.state == "completed" and status.result is not None
         report = JudgeRepeatReport.model_validate(status.result)
         assert (report.run_id, len(report.repeated), report.calls_made) == (run_id, 2, len(judge.calls))
+
+
+class TestAJudgeThatTakesNoTemperatureIsRepeatedAtItsDefault:
+    async def test_the_action_asks_it_as_the_run_did_and_both_scores_record_the_models_default(self) -> None:
+        """A model that takes no temperature (gpt-6-luna) has nothing for a temperature comparison to compare, and a
+        second judge cannot be the same judge, so a repeat is how its self-agreement is measured. Its first scores
+        record the model's default; the repeat is admitted, asks for the temperature the run asked for, and records
+        the default again on both sides of every pair."""
+        judge = _PricedJudge()  # its completions report no temperature sent, whatever it was built for
+        host, run_id = await _judged_run(judge)
+        asked: list[float | None] = []
+
+        def clients(role: CompletionRole, model: str | None, *, temperature: float | None = None) -> _PricedJudge:
+            asked.append(temperature)
+            return judge
+
+        launch, _client = toyhost_launch_host(storage=host.storage, clients=clients)
+        ops = OpsHost(launch=launch)
+        caller = Caller(scope_id=_SCOPE, identity="agent:test")
+        tools = {action.name: tool for tool in eval_catalogue().mount_all(standard_tools()) for action in tool.actions}
+        before = off_loop(_results, host, run_id)
+        assert {score.judge_temperature for result in before for score in result.rubric_scores} == {
+            MODEL_DEFAULT_TEMPERATURE
+        }
+
+        priced = await tools["judge_repeat_estimate"].call(
+            {"action": "judge_repeat_estimate", "run_id": run_id}, host=ops, caller=caller
+        )
+        assert not priced.is_error, priced.text
+        assert JudgeRepeatEstimate.model_validate(priced.structured).would_start
+        judge.calls.clear()
+        started = await tools["judge_repeat"].call(
+            {"action": "judge_repeat", "run_id": run_id}, host=ops, caller=caller
+        )
+        assert not started.is_error, started.text
+        (status,) = await await_job(ops, JobsStarted.model_validate(started.structured), _SCOPE)
+
+        assert status.state == "completed" and status.result is not None, status
+        report = JudgeRepeatReport.model_validate(status.result)
+        assert (report.scores_repeated, report.scores_unanswered, report.skipped) == (2, 0, [])
+        run = off_loop(host.storage.load_eval_run, run_id, _SCOPE)
+        assert run is not None and set(asked) == {run.judge_temperature}, asked
+        for result in off_loop(_results, host, run_id):
+            ((entry,),) = [repeat.scores for repeat in result.judge_repeats]
+            assert entry.repeat is not None
+            assert (entry.first_judge_temperature, entry.repeat.judge_temperature) == (
+                MODEL_DEFAULT_TEMPERATURE,
+                MODEL_DEFAULT_TEMPERATURE,
+            )
 
 
 class TestARepeatMeasuresTheJudgeAndChangesNothing:

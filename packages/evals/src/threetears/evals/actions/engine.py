@@ -115,6 +115,8 @@ from threetears.evals.ops import (
     job_resume,
     run_job_id,
     judge_drift_check,
+    judge_repeat,
+    judge_repeat_estimate,
     judge_second,
     judge_second_estimate,
     judge_temperature,
@@ -191,6 +193,7 @@ from threetears.evals.run.remeasure import attest_served_model
 from threetears.evals.run import (
     Attested,
     JudgeCaseFreezeReport,
+    JudgeRepeatEstimate,
     JudgeTemperatureEstimate,
     Regrade,
     Remeasure,
@@ -1075,6 +1078,13 @@ ResultIds = Annotated[
 ]
 
 
+class JudgeRepeatParams(EvalBaseModel):
+    """``judge_repeat`` and ``judge_repeat_estimate``."""
+
+    run_id: RunId
+    result_ids: ResultIds = None
+
+
 class JudgeDriftParams(EvalBaseModel):
     """``judge_drift_check``."""
 
@@ -1820,6 +1830,14 @@ async def _judge_second_estimate(host: OpsHost, caller: Caller, params: JudgeSec
     )
 
 
+async def _judge_repeat(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JobsStarted:
+    return await judge_repeat(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
+async def _judge_repeat_estimate(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatEstimate:
+    return await judge_repeat_estimate(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
 async def _judge_drift_check(host: OpsHost, caller: Caller, params: JudgeDriftParams) -> JobsStarted:
     return await judge_drift_check(
         host, params.run_id, caller.scope_id, judge=params.judge(), result_ids=params.result_ids
@@ -2068,6 +2086,10 @@ def _paired_campaign(
         created_by=created_by,
     )
     return campaign.id
+
+
+async def _judge_repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    return {"run_id": await stage.finished_run()}
 
 
 async def _judge_temperature_path(stage: ConformanceStage) -> Mapping[str, Any]:
@@ -2648,6 +2670,42 @@ def _engine_actions() -> tuple[Action, ...]:
             render=render.render_model,
             example={"run_id": run_id, "second_judge_model": "judge/other", "sample_fraction": 0.5},
             detail="The pass's own collection, sample and admission, so would_start is judge_second's answer.",
+        ),
+        Action(
+            name="judge_repeat",
+            summary="Ask a finished run's own judge to score its results again, as a job, to measure its self-agreement.",
+            workflow=ANALYSE,
+            permission="spend",
+            params=JudgeRepeatParams,
+            result=JobsStarted,
+            handler=_judge_repeat,
+            long_running=True,
+            happy_path=_judge_repeat_path,
+            example={"run_id": run_id},
+            detail=(
+                "The same judge, prompt and request the run recorded, sent the evidence each result's judge first "
+                "read: every scored dim is asked again and the answer recorded beside the first score, which is "
+                "never changed. A judge that takes no temperature is asked as it was first, at its own default. "
+                "Every call, parse retries included, is priced and admitted against the host's out-of-run cap before "
+                "the first is sent, and ledgered under purpose judge. job_poll's result, once the job completes, is "
+                "the JudgeRepeatReport: the results repeated, the scores answered and unanswered, what was left out "
+                "and why, and the spend. result_get shows each result's repeats beside its scores, and the "
+                "separation tier reads the judge's self-agreement from them. Refused in the call, with nothing spent, "
+                "when the run cannot be repeated (still running, its judging not recorded or asked differently "
+                "today) or the cap refuses. judge_repeat_estimate prices it first without spending."
+            ),
+        ),
+        Action(
+            name="judge_repeat_estimate",
+            summary="Price repeating a run's judge scores against the host's out-of-run cap, without spending.",
+            workflow=ANALYSE,
+            permission="read",
+            params=JudgeRepeatParams,
+            result=JudgeRepeatEstimate,
+            handler=_judge_repeat_estimate,
+            render=render.render_model,
+            example={"run_id": run_id},
+            detail="The repeat's own collection and admission, so would_start is judge_repeat's answer.",
         ),
         Action(
             name="judge_drift_check",
