@@ -31,6 +31,8 @@ class TestIsRetryableConnectError:
             pytest.param(asyncpg.exceptions.ConnectionDoesNotExistError("dropped"), id="dropped-mid-handshake"),
             pytest.param(asyncpg.exceptions.CannotConnectNowError("starting up"), id="server-starting"),
             pytest.param(asyncpg.exceptions.TooManyConnectionsError("full"), id="out-of-connections"),
+            pytest.param(asyncpg.exceptions.AdminShutdownError("shutting down"), id="server-shutting-down"),
+            pytest.param(asyncpg.exceptions.OutOfMemoryError("out of memory"), id="out-of-memory"),
             pytest.param(socket.gaierror(socket.EAI_AGAIN, "temporary failure"), id="dns-not-ready"),
         ],
     )

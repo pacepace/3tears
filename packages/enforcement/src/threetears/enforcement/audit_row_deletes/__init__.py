@@ -10,7 +10,11 @@ Per-repo configuration goes through :class:`AuditRowDeletesConfig`;
 :func:`run_audit_row_deletes_enforcement` is the pytest-friendly entry point.
 """
 
-from threetears.enforcement.audit_row_deletes.config import DEFAULT_DELETE_HELPERS, AuditRowDeletesConfig
+from threetears.enforcement.audit_row_deletes.config import (
+    DEFAULT_DELETE_HELPERS,
+    AuditRowDeletesConfig,
+    is_delete_shaped,
+)
 from threetears.enforcement.audit_row_deletes.runner import run_audit_row_deletes_enforcement
 from threetears.enforcement.audit_row_deletes.walkers import (
     AuditRowDelete,
@@ -26,5 +30,6 @@ __all__ = [
     "AuditRowDeletesConfig",
     "collect_audit_row_deletes",
     "find_audit_row_delete_violations",
+    "is_delete_shaped",
     "run_audit_row_deletes_enforcement",
 ]

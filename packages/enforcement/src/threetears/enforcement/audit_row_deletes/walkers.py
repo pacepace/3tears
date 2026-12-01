@@ -6,7 +6,8 @@ or a call to a keyed delete helper (:data:`~threetears.enforcement.audit_row_del
 with an argument naming the table. A table may be schema-qualified and quoted, and may be spelled
 through a name: a ``{NAME}`` in an f-string, a ``+ NAME``, or a bare ``NAME`` argument, resolved
 against every module-level string constant of that name in the scanned trees. A docstring or a
-bare string statement is not SQL, and is not read.
+bare string statement is not SQL, and is not read. A ``%`` text takes its operand, or each element
+of a tuple operand in order, in place of its ``%s`` placeholders.
 
 **Rule one: the only delete is the allowed one.** A delete of audit rows anywhere in the scanned
 trees fails unless the function holding it is one of the config's ``allowed_deleters``, and the
@@ -15,8 +16,11 @@ delete off every erasure path is still a second delete the norm does not allow.
 
 **Rule two: no erasure path runs the prune.** The erasure paths are every function (and the
 module-level code) of the config's ``erasure_modules``, its ``erasure_functions``, every function
-those refer to, transitively down, and every function that refers to one of them, transitively up
-through its callers. A reference is resolved through the module's imports, not matched by name:
+that refers to one of them, transitively up through its callers, and every function any of those
+refers to, transitively down. The walk goes down from a caller of erasure (a host's erasure flow
+that runs the prune through a helper of its own is caught at the helper) but never up again from
+what it reaches down: a scheduler that calls the same helper, and never erasure, is not an erasure
+path. A reference is resolved through the module's imports, not matched by name:
 ``f``, ``module.f`` or ``package.module.f`` for a module-level function, ``Class.method`` through
 an imported class, and ``self.method`` / ``cls.method`` within the class, re-exports from a
 package ``__init__`` followed. One of them that refers to a ``prune_names`` name -- a call, a
@@ -26,7 +30,10 @@ not hide it.
 **What it cannot see.** A table name computed at run time (a call, a parameter, a constant built
 from parts); a delete through an ORM or a collection (no collection serves an audit table); and,
 on the erasure paths, a function reached only through an object it was handed (``obj.helper()``,
-a callback parameter), or through a module of another repository.
+a callback parameter), or through a module of another repository. A text whose placeholders name
+constants with many values is read in at most :data:`_MAX_SPELLINGS` (64) spellings, the values in
+sorted order, with no signal when the cap cuts: a text with two placeholders that each name a widely
+shared constant name could leave an audit table's spelling unread.
 """
 
 from __future__ import annotations
@@ -38,10 +45,19 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from threetears.enforcement.common import Violation, dotted, iter_python_files, relative_posix_path
+from threetears.enforcement.common import (
+    Violation,
+    dotted,
+    import_bindings,
+    import_entries,
+    iter_python_files,
+    module_name,
+    module_string_constants,
+    relative_posix_path,
+)
 from threetears.enforcement.common.scan_cache import file_facts
 
-from threetears.enforcement.audit_row_deletes.config import AuditRowDeletesConfig
+from threetears.enforcement.audit_row_deletes.config import AuditRowDeletesConfig, is_delete_shaped
 
 __all__ = ["AuditRowDelete", "AuditRowDeleteScan", "collect_audit_row_deletes", "find_audit_row_delete_violations"]
 
@@ -53,8 +69,6 @@ _MAX_SPELLINGS = 64
 
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 _DELETE = re.compile(r"\bdelete\s+from\s+(?:only\s+)?([\w\".{}]+)", re.IGNORECASE)
-#: a callee whose name says it deletes or truncates: its arguments are kept, and a config's helpers filtered from them
-_DELETE_SHAPED = re.compile(r"delete|truncate|purge|prune", re.IGNORECASE)
 _TRUNCATE = re.compile(r"\btruncate\s+(?:table\s+)?(?:only\s+)?([\w\".{}]+(?:\s*,\s*[\w\".{}]+)*)", re.IGNORECASE)
 
 
@@ -237,17 +251,11 @@ class _Collector(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:  # noqa: N802 -- ast.NodeVisitor's naming
         """``from m import name``: a reference to ``name``, and a binding the resolver follows."""
         self._owner().references.update(alias.name for alias in node.names)
-        for alias in node.names:
-            self.imports.append((alias.asname or alias.name, node.level, node.module or "", alias.name))
+        self.imports.extend(import_entries(node))
 
     def visit_Import(self, node: ast.Import) -> None:  # noqa: N802 -- ast.NodeVisitor's naming
         """``import a.b`` binds ``a`` to module ``a``; ``import a.b as x`` binds ``x`` to ``a.b``."""
-        for alias in node.names:
-            if alias.asname is not None:
-                self.imports.append((alias.asname, 0, alias.name, None))
-            else:
-                root = alias.name.split(".", 1)[0]
-                self.imports.append((root, 0, root, None))
+        self.imports.extend(import_entries(node))
 
     def visit_Call(self, node: ast.Call) -> None:  # noqa: N802 -- ast.NodeVisitor's naming
         """a call: a bare-name callee is a call by name; a delete-shaped callee's arguments are kept as texts."""
@@ -257,7 +265,7 @@ class _Collector(ast.NodeVisitor):
             callee = node.func.id
         elif isinstance(node.func, ast.Attribute):
             callee = node.func.attr
-        if callee is not None and _DELETE_SHAPED.search(callee):
+        if callee is not None and is_delete_shaped(callee):
             spelled = [
                 _render(argument, bare_name=True) for argument in (*node.args, *(k.value for k in node.keywords))
             ]
@@ -311,10 +319,33 @@ def _render(node: ast.expr, *, bare_name: bool) -> str | None:
             result = left + right
     elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
         left = _render(node.left, bare_name=False)
-        right = _render(node.right, bare_name=True)
         if left is not None:
-            result = left.replace("%s", right, 1) if right is not None else left
+            result = _percent_filled(left, node.right.elts if isinstance(node.right, ast.Tuple) else [node.right])
     return result
+
+
+def _percent_filled(text: str, operands: list[ast.expr]) -> str:
+    """``text`` with its ``%s`` placeholders filled, in order, by the rendered operands.
+
+    an operand that is not a text fills its ``%s`` with a placeholder no constant matches; a ``%s``
+    with no operand left is kept as written.
+
+    :param text: the left side of the ``%``
+    :ptype text: str
+    :param operands: the right side, one element per ``%s``
+    :ptype operands: list[ast.expr]
+    :return: the filled text
+    :rtype: str
+    """
+    pieces = text.split("%s")
+    filled = [pieces[0]]
+    for index, piece in enumerate(pieces[1:]):
+        value = "%s"
+        if index < len(operands):
+            rendered = _render(operands[index], bare_name=True)
+            value = rendered if rendered is not None else "{?}"
+        filled.extend((value, piece))
+    return "".join(filled)
 
 
 def _formatted(value: ast.expr) -> str:
@@ -334,25 +365,14 @@ def _formatted(value: ast.expr) -> str:
     return result
 
 
-def _module_constants(tree: ast.Module) -> tuple[tuple[str, str], ...]:
-    found: list[tuple[str, str]] = []
-    for statement in tree.body:
-        target: ast.expr | None = None
-        value: ast.expr | None = None
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
-            target, value = statement.targets[0], statement.value
-        elif isinstance(statement, ast.AnnAssign):
-            target, value = statement.target, statement.value
-        if isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str):
-            found.append((target.id, value.value))
-    return tuple(found)
-
-
-def audit_row_delete_facts(path: Path, tree: ast.Module) -> _FileFacts:
+def _audit_row_delete_facts(path: Path, tree: ast.Module) -> _FileFacts:
     """one file's facts for the scan, kept in the scan cache by the file's bytes.
 
     every call whose callee's name says it deletes is kept here, so the cached fact does not
-    depend on a config; the config's ``delete_helpers`` are filtered from them afterwards.
+    depend on a config; the config's ``delete_helpers``, each refused unless its name says so too
+    (:func:`~threetears.enforcement.audit_row_deletes.config.is_delete_shaped`), are filtered from
+    them afterwards. every literal binding of a module-level name is kept, not only a singly bound
+    one: a name bound to two tables is read as both.
 
     :param path: the file
     :ptype path: Path
@@ -363,7 +383,11 @@ def audit_row_delete_facts(path: Path, tree: ast.Module) -> _FileFacts:
     """
     collector = _Collector()
     collector.visit(tree)
-    return _FileFacts(functions=collector.facts(), constants=_module_constants(tree), imports=tuple(collector.imports))
+    return _FileFacts(
+        functions=collector.facts(),
+        constants=module_string_constants(tree, every_binding=True),
+        imports=tuple(collector.imports),
+    )
 
 
 def _spellings(text: str, constants: dict[str, frozenset[str]]) -> Iterator[str]:
@@ -427,23 +451,18 @@ def _source_files(config: AuditRowDeletesConfig) -> list[Path]:
     return [path for root in config.src_roots for path in iter_python_files(root)]
 
 
-def _module_name(path: Path, src_roots: tuple[Path, ...]) -> str:
-    """the dotted module a file under one of ``src_roots`` is imported as (a package ``__init__`` as its package).
+def _module_of(path: Path, src_roots: tuple[Path, ...]) -> tuple[str, bool]:
+    """the dotted module a file under the first of ``src_roots`` holding it is imported as.
 
     :param path: the file
     :ptype path: Path
     :param src_roots: the scanned trees
     :ptype src_roots: tuple[Path, ...]
-    :return: the module, or the file's path when it is under no root
-    :rtype: str
+    :return: ``(module, is_package)``; the module is the file's path when it is under no root
+    :rtype: tuple[str, bool]
     """
-    for root in src_roots:
-        if path.is_relative_to(root):
-            parts = list(path.relative_to(root).with_suffix("").parts)
-            if parts and parts[-1] == "__init__":
-                parts.pop()
-            return ".".join(parts)
-    return path.as_posix()
+    root = next((root for root in src_roots if path.is_relative_to(root)), None)
+    return module_name(path, root) if root is not None else (path.as_posix(), path.name == "__init__.py")
 
 
 @dataclass(frozen=True)
@@ -462,18 +481,13 @@ class _Resolver:
     def __init__(self, modules: dict[str, _Module]) -> None:
         self._modules = modules
 
-    def _absolute(self, module: str, level: int, target: str) -> str:
-        if level == 0:
-            return target
-        package = module if self._modules[module].is_package else module.rpartition(".")[0]
-        for _ in range(level - 1):
-            package = package.rpartition(".")[0]
-        return f"{package}.{target}" if target else package
-
     def bind(
         self, module: str, imports: tuple[tuple[str, int, str, str | None], ...]
     ) -> dict[str, tuple[str, str | None]]:
         """each local name an import binds, to ``(module, name)`` -- ``name`` ``None`` for the module itself.
+
+        the imports are every one in the file, a function's own included. ``from package import
+        module`` binds a module, not a member, when the package's submodule is scanned.
 
         :param module: the importing module
         :ptype module: str
@@ -482,14 +496,13 @@ class _Resolver:
         :return: local name -> what it is bound to
         :rtype: dict[str, tuple[str, str | None]]
         """
-        bound: dict[str, tuple[str, str | None]] = {}
-        for local, level, target, name in imports:
-            source = self._absolute(module, level, target)
-            if name is not None and f"{source}.{name}" in self._modules:
-                bound[local] = (f"{source}.{name}", None)
-            else:
-                bound[local] = (source, name)
-        return bound
+        bound = import_bindings(imports, importer=module, is_package=self._modules[module].is_package)
+        return {
+            local: (f"{source}.{name}", None)
+            if name is not None and f"{source}.{name}" in self._modules
+            else (source, name)
+            for local, (source, name) in bound.items()
+        }
 
     def _definition(self, module: str, qualname: str, hops: int = 0) -> tuple[str, str] | None:
         """``qualname`` in ``module``, following a package's re-export of its first part.
@@ -548,7 +561,11 @@ class _Resolver:
 def _erasure_paths(
     config: AuditRowDeletesConfig, functions: dict[str, tuple[str, _Function]], resolver: _Resolver
 ) -> frozenset[str]:
-    """every function the config holds an erasure path: the seeds, what they refer to, and their callers.
+    """every function the config holds an erasure path: the seeds, their callers, and what all of those refer to.
+
+    up from the seeds through callers, then down from the seeds and every caller found through what
+    each refers to; never up again from a function only reached down, so an unrelated caller of a
+    shared helper is not enrolled.
 
     :param config: the config
     :ptype config: AuditRowDeletesConfig
@@ -575,31 +592,42 @@ def _erasure_paths(
     seeds = {site for site in functions if site.rsplit(":", 1)[0] in modules} | (
         set(config.erasure_functions) & set(functions)
     )
-    reached: set[str] = set()
-    for edges in (refers_to, callers_of):
-        frontier = list(seeds)
-        found = set(seeds)
-        while frontier:
-            for following in edges.get(frontier.pop(), ()):
-                if following not in found:
-                    found.add(following)
-                    frontier.append(following)
-        reached |= found
-    return frozenset(reached)
+    return frozenset(_closure(_closure(seeds, callers_of), refers_to))
+
+
+def _closure(start: set[str], edges: dict[str, set[str]]) -> set[str]:
+    """``start`` and every site reachable from it along ``edges``.
+
+    :param start: the sites to walk from
+    :ptype start: set[str]
+    :param edges: site -> the sites it leads to
+    :ptype edges: dict[str, set[str]]
+    :return: the reached sites, ``start`` included
+    :rtype: set[str]
+    """
+    found = set(start)
+    frontier = list(start)
+    while frontier:
+        for following in edges.get(frontier.pop(), ()):
+            if following not in found:
+                found.add(following)
+                frontier.append(following)
+    return found
 
 
 def _scan(config: AuditRowDeletesConfig) -> tuple[AuditRowDeleteScan, dict[str, _Function]]:
-    facts = file_facts(audit_row_delete_facts, _source_files(config), root=config.repo_root, unparsable="note")
+    facts = file_facts(_audit_row_delete_facts, _source_files(config), root=config.repo_root, unparsable="note")
     constants_lists: dict[str, set[str]] = {}
     for fact in facts.values():
         for name, value in fact.constants:
             constants_lists.setdefault(name, set()).add(value)
     constants = {name: frozenset(values) for name, values in constants_lists.items()}
-    module_of = {path: _module_name(path, config.src_roots) for path in facts}
+    located = {path: _module_of(path, config.src_roots) for path in facts}
+    module_of = {path: module for path, (module, _) in located.items()}
     modules = {
         module_of[path]: _Module(
             path=relative_posix_path(path, config.repo_root),
-            is_package=path.name == "__init__.py",
+            is_package=located[path][1],
             bindings={},
             qualnames=frozenset(function.qualname for function in fact.functions),
         )

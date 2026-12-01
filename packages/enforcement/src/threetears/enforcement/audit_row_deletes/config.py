@@ -8,10 +8,14 @@ change to this config a reviewer sees rather than a line nobody reads.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["DEFAULT_DELETE_HELPERS", "AuditRowDeletesConfig"]
+__all__ = ["DEFAULT_DELETE_HELPERS", "AuditRowDeletesConfig", "is_delete_shaped"]
+
+#: what a callee's name must hold for the walker to keep its call's arguments
+_DELETE_SHAPED = re.compile(r"delete|truncate|purge|prune", re.IGNORECASE)
 
 #: the keyed write helpers (``threetears.core.keyed``) that delete a table's rows; a call to one
 #: naming an audit table, by literal or by a module-level constant, is a delete of audit rows.
@@ -36,7 +40,9 @@ class AuditRowDeletesConfig:
     :ivar erasure_modules: repo-relative paths of the modules whose every function is an erasure
         path.
     :ivar erasure_functions: further erasure entry points, each ``<repo-relative path>:<qualname>``.
-    :ivar delete_helpers: the helper calls that delete a named table's rows.
+    :ivar delete_helpers: the helper calls that delete a named table's rows. Each name must say
+        it deletes (:func:`is_delete_shaped`): the walker keeps the arguments of such calls only,
+        so a helper named otherwise would never be read, and the config refuses it.
     :ivar mode_env_var: environment variable controlling strict vs report mode.
     """
 
@@ -49,3 +55,26 @@ class AuditRowDeletesConfig:
     erasure_functions: tuple[str, ...] = ()
     delete_helpers: frozenset[str] = DEFAULT_DELETE_HELPERS
     mode_env_var: str = "AUDIT_ROW_DELETES_ENFORCEMENT_MODE"
+
+    def __post_init__(self) -> None:
+        """refuse a delete helper the walker could never read.
+
+        :raises ValueError: when a ``delete_helpers`` name is not delete-shaped
+        """
+        unread = sorted(helper for helper in self.delete_helpers if not is_delete_shaped(helper))
+        if unread:
+            raise ValueError(
+                f"audit_row_deletes: delete_helpers {unread} do not match {_DELETE_SHAPED.pattern!r}; the walker keeps "
+                "the arguments of calls so named only, so a call to these would never be read as a delete"
+            )
+
+
+def is_delete_shaped(callee: str) -> bool:
+    """whether a callee's name says it deletes, truncates, purges or prunes: the calls whose arguments the walker reads.
+
+    :param callee: the called name (a bare name, or an attribute's last part)
+    :ptype callee: str
+    :return: ``True`` when the walker keeps the call's arguments
+    :rtype: bool
+    """
+    return _DELETE_SHAPED.search(callee) is not None

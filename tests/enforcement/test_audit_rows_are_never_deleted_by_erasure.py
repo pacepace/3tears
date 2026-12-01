@@ -8,8 +8,8 @@ of audit rows is the age-based retention prune, ``prune_audit_events``. Two rule
 - no function but ``prune_audit_events`` deletes from ``audit_events``, by SQL text (``DELETE FROM``,
   ``TRUNCATE``) or through a keyed delete helper, the table spelled literally or through a module-level constant;
 - no erasure path refers to ``prune_audit_events``: the erasure modules (``erasure.py``, ``anonymize.py``), the
-  erasure entry point ``anonymize_audit_rows`` and the stored-details rewrite it runs, the functions those call by
-  name, and every caller of them.
+  erasure entry point ``anonymize_audit_rows``, every caller of them, and every function any of those calls, resolved
+  through imports (the private helpers an entry point runs are reached that way, never named here).
 
 An exemption would read "this code deletes audit rows", which is the defect itself, so the domain takes none: a
 second allowed delete is an edit to ``_ALLOWED_DELETERS`` below, which a reviewer reads as a change to the norm.
@@ -42,7 +42,7 @@ _CONFIG = AuditRowDeletesConfig(
     allowed_deleters=_ALLOWED_DELETERS,
     prune_names=frozenset({"prune_audit_events"}),
     erasure_modules=(f"{_AUDIT}/erasure.py", f"{_AUDIT}/anonymize.py"),
-    erasure_functions=(f"{_AUDIT}/persist.py:anonymize_audit_rows", f"{_AUDIT}/persist.py:_anonymize_stored"),
+    erasure_functions=(f"{_AUDIT}/persist.py:anonymize_audit_rows",),
     delete_helpers=DEFAULT_DELETE_HELPERS,
 )
 

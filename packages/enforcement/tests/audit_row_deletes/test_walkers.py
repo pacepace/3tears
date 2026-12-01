@@ -90,6 +90,10 @@ def test_the_retention_prune_alone_passes(tmp_path: Path) -> None:
         pytest.param('await db.execute(f"DELETE FROM {AUDIT_TABLE} WHERE actor = $1", person)', id="f-string-constant"),
         pytest.param('await db.execute("DELETE FROM " + AUDIT_TABLE + " WHERE x", person)', id="concatenated"),
         pytest.param('await db.execute("DELETE FROM %s WHERE x" % AUDIT_TABLE, person)', id="percent-format"),
+        pytest.param(
+            'await db.execute("DELETE FROM %s WHERE %s = $1" % (AUDIT_TABLE, "actor"), person)',
+            id="percent-format-tuple",
+        ),
         pytest.param('await db.execute("TRUNCATE TABLE cache_rows, audit_events")', id="truncate"),
         pytest.param('await delete_keyed(db, "audit_events", by={"actor": person})', id="keyed-helper"),
         pytest.param("await keyed.delete_before(AUDIT_TABLE, before=person, conn=db)", id="helper-through-constant"),
@@ -155,6 +159,52 @@ def test_a_caller_of_erasure_that_runs_the_prune_fails(tmp_path: Path) -> None:
     assert _found(_tree(tmp_path, src__host__flows=source)) == {("erasure_reaches_prune", "handle_erasure_request")}
 
 
+def test_a_helper_a_caller_of_erasure_calls_is_an_erasure_path(tmp_path: Path) -> None:
+    """a host's erasure flow that runs the prune through a helper of its own fails at the helper.
+
+    the helper is not itself a caller of erasure: only the walk down from the caller reaches it. a scheduler that
+    runs the same helper but never erasure stays clean, since nothing walks up from the helper to its other callers.
+    """
+    source = """
+        from pkg.audit.erasure import erase_person
+        from pkg.audit import persist
+
+        async def cleanup(db):
+            await persist.prune_audit_events(db, cutoff=None)
+
+        async def handle_erasure_request(db, person):
+            await erase_person(db, person)
+            await cleanup(db)
+
+        async def nightly(db):
+            await cleanup(db)
+    """
+    config = _tree(tmp_path, src__host__flows=source)
+    assert _found(config) == {("erasure_reaches_prune", "cleanup")}
+    assert "src/host/flows.py:nightly" not in collect_audit_row_deletes(config).erasure_paths
+
+
+def test_a_private_helper_a_seed_calls_is_an_erasure_path_without_being_named(tmp_path: Path) -> None:
+    """a seed's own private helper, called by bare name, is on the erasure path: a config names only entry points."""
+    persist = """
+        from pkg.keyed import delete_before
+
+        async def prune_audit_events(db, *, cutoff):
+            swept = await delete_before("audit_events", key=("id",), column="timestamp", before=cutoff, conn=db)
+            return swept.deleted
+
+        async def anonymize_audit_rows(db, *, ids):
+            await _rewrite_stored(db, ids)
+
+        async def _rewrite_stored(db, ids):
+            await db.execute("UPDATE audit_events SET details = $1 WHERE actor = ANY($2)", "{}", ids)
+            await prune_audit_events(db, cutoff=None)
+    """
+    config = _tree(tmp_path, src__pkg__audit__persist=persist)
+    assert f"{_PERSIST}:_rewrite_stored" in collect_audit_row_deletes(config).erasure_paths
+    assert _found(config) == {("erasure_reaches_prune", "_rewrite_stored")}
+
+
 def test_a_helper_an_erasure_function_calls_by_name_is_an_erasure_path(tmp_path: Path) -> None:
     """the prune one call down from erasure code still fails."""
     erasure = """
@@ -199,6 +249,43 @@ def test_a_missing_erasure_seed_fails(tmp_path: Path) -> None:
     )
     categories = {v.category for v in find_audit_row_delete_violations(moved)}
     assert categories == {"audit_row_deletes.erasure_module_missing", "audit_row_deletes.erasure_function_missing"}
+
+
+@pytest.mark.parametrize("helper", ["remove_rows", "sweep", "drop_partition"])
+def test_a_delete_helper_the_walker_cannot_record_is_refused_when_the_config_is_built(
+    tmp_path: Path, helper: str
+) -> None:
+    """the walker keeps the arguments of delete-shaped calls only, so a helper named otherwise would never match."""
+    config = _tree(tmp_path)
+    with pytest.raises(ValueError, match=rf"delete_helpers.*{helper}.*delete\|truncate\|purge\|prune"):
+        AuditRowDeletesConfig(
+            repo_root=config.repo_root,
+            src_roots=config.src_roots,
+            audit_tables=config.audit_tables,
+            allowed_deleters=config.allowed_deleters,
+            prune_names=config.prune_names,
+            erasure_modules=config.erasure_modules,
+            delete_helpers=frozenset({"delete_keyed", helper}),
+        )
+
+
+def test_a_delete_shaped_helper_of_the_consumers_own_is_accepted_and_read(tmp_path: Path) -> None:
+    """a helper whose name the walker records is a valid entry, and a call to it naming the table fails."""
+    source = """
+        async def erase_person(db, person):
+            await purge_rows(db, "audit_events")
+    """
+    config = _tree(tmp_path, src__pkg__audit__erasure=source)
+    custom = AuditRowDeletesConfig(
+        repo_root=config.repo_root,
+        src_roots=config.src_roots,
+        audit_tables=config.audit_tables,
+        allowed_deleters=config.allowed_deleters,
+        prune_names=config.prune_names,
+        erasure_modules=config.erasure_modules,
+        delete_helpers=frozenset({"delete_before", "purge_rows"}),
+    )
+    assert _found(custom) == {("delete_outside_prune", "erase_person")}
 
 
 def test_no_src_roots_fails(tmp_path: Path) -> None:

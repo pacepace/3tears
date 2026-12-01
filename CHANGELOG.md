@@ -10,13 +10,20 @@ packages (bumped in lock-step).
 
 **Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
 `run_audit_row_deletes_enforcement`, `find_audit_row_delete_violations`, `collect_audit_row_deletes`, `AuditRowDelete`,
-`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`), run over every package by
+`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`, `is_delete_shaped`), run over every package by
 `tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`. It fails, naming the file, line and function,
 when any function but `prune_audit_events` deletes from `audit_events` (a `DELETE FROM` or `TRUNCATE` in SQL text, or
 a keyed delete helper naming the table, literally or through a module-level constant), and when a function on an
-erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, what they call and their callers, resolved through
-imports) refers to `prune_audit_events`. Erasure anonymizes audit rows and never deletes them; the norm in
-`security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a consumer.
+erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, their callers, and what any of those call,
+resolved through imports) refers to `prune_audit_events`. `AuditRowDeletesConfig` refuses a `delete_helpers` name
+`is_delete_shaped` does not accept, since the walker reads only calls so named. Erasure anonymizes audit rows and never
+deletes them; the norm in `security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a
+consumer.
+
+**Added:** `threetears.enforcement.common.module_name`, `import_entries`, `import_bindings` and
+`module_string_constants`: how a scanned file reads as a module (its dotted name, its imports made absolute, its
+module-level string constants), shared by `audit_details` and `audit_row_deletes` instead of restated in each.
+`threetears.enforcement.audit_details.event_types.module_name` is the same function, re-exported.
 
 ### core: the pool start's retry rule is public
 
