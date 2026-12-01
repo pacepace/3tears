@@ -56,7 +56,7 @@ from threetears.core.collections.copy_follower import (  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import TableDelta, read_volume_file, write_delta_file  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -431,8 +431,10 @@ def _too_big(
     return token
 
 
-def _parts_read(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
-    """the state of every full's part a reload or start reads off the volume, in order."""
+def _parts_read(monkeypatch: pytest.MonkeyPatch, world: _World) -> list[str | None]:
+    """the state of every full's part a reload or start loads off the volume, in order: read in the serving process
+    (the in-process copy), or handed by its file to the apply worker, which reads it there (the worker backend, 0.96.2:
+    ``volume_fulls.StagesPartFiles``), its state named by the part's own metadata."""
     read: list[str | None] = []
     real = volume_fulls.read_full_part
 
@@ -441,6 +443,15 @@ def _parts_read(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
         return real(root, part)
 
     monkeypatch.setattr(volume_fulls, "read_full_part", reading)
+    if hasattr(world.backend, "stage_part_file"):
+        stage_part_file = world.backend.stage_part_file
+
+        def handing(stage: str, table: str, path: Path, **kwargs: Any) -> int:
+            metadata = read_volume_file(path).schema.metadata or {}
+            read.append(metadata[b"threetears.full.scope"].decode())
+            return int(stage_part_file(stage, table, path, **kwargs))
+
+        monkeypatch.setattr(world.backend, "stage_part_file", handing)
     return read
 
 
@@ -494,7 +505,7 @@ async def test_a_gone_covered_file_reloads_only_its_commits_states_from_the_full
     the full does not leave; the VA change heard while it waited that the part holds is not applied over it, while
     the later VA change and the IL change apply from their files, ending equal to L3 with no file still waited for."""
     world = _World(_volume, recreate=_covered, shared=shared)
-    read = _parts_read(monkeypatch)
+    read = _parts_read(monkeypatch, world)
     await _held_past_a_gone_file(world, ["state:VA", EVERY_STATE_NAMED], read)
 
     await world.reloaded(_RESET)
@@ -515,7 +526,7 @@ async def test_a_lost_file_of_a_commit_too_big_to_list_reloads_only_its_named_st
     """Flips if a copy whose commit too big to list lost its file (the writer recovers it, decision 28) reloads the
     whole table from the writer's full: the record named VA complete, so VA's part alone is loaded."""
     world = _World(_volume)
-    read = _parts_read(monkeypatch)
+    read = _parts_read(monkeypatch, world)
     await _held_past_a_gone_file(world, ["state:VA", EVERY_STATE_NAMED], read)
 
     await world.reloaded(_RESET)
@@ -535,7 +546,7 @@ async def test_a_gone_files_record_whose_states_are_not_known_complete_reloads_t
     commit wrote: such a record (an older writer's, a table declaring no state scope) may name a strict subset, and
     the copy would keep the old rows of a state it missed. Every part is loaded, and the copy ends equal to L3."""
     world = _World(_volume, recreate=_covered)
-    read = _parts_read(monkeypatch)
+    read = _parts_read(monkeypatch, world)
     await _held_past_a_gone_file(world, ["state:VA"], read)
 
     await world.reloaded(_RESET)
@@ -618,7 +629,7 @@ async def test_a_table_whose_full_is_not_split_by_state_is_reloaded_whole(
             _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
         },
     )
-    read = _parts_read(monkeypatch)
+    read = _parts_read(monkeypatch, world)
 
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
@@ -1151,6 +1162,17 @@ class _SlowFull:
             return int(stage_rows(stage, table, rows, key, **kwargs))
 
         monkeypatch.setattr(world.backend, "stage_rows", staged)
+        if hasattr(world.backend, "stage_part_file"):
+            # the worker backend stages a full's part by its file (volume_fulls.StagesPartFiles, 0.96.2): held alike
+            stage_part_file = world.backend.stage_part_file
+
+            def staged_file(stage: str, table: str, path: Path, **kwargs: Any) -> int:
+                if table == _RESET and kwargs.get("rows"):
+                    self.entered.set()
+                    self.release.wait(timeout=30)
+                return int(stage_part_file(stage, table, path, **kwargs))
+
+            monkeypatch.setattr(world.backend, "stage_part_file", staged_file)
 
     async def staging(self) -> None:
         for _ in range(1000):

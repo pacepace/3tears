@@ -112,6 +112,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import json
 import os
 import re
 import time
@@ -136,8 +137,10 @@ from threetears.core.arrow_keys import (
     stored_instants,
 )
 from threetears.core.collections.copy_pieces import (
+    PARTS,
     APPLY_PIECE_BYTES,
     APPLY_PIECE_MINIMUM_BYTES,
+    paged_bytes,
     apply_piece_bytes,
     reload_piece_bytes,
 )
@@ -158,6 +161,7 @@ from threetears.core.collections.copy_parts import (
     tier_of,
     tier_part,
 )
+from threetears.core.collections.delta_files import ORDERED_METADATA, checked_volume_body, part_rows_of
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -183,6 +187,8 @@ __all__ = [
     "KEYS",
     "LEAVE",
     "MARK_TABLE",
+    "PARTS",
+    "PART_FILES",
     "ROWS",
     "RUNS_SCHEMA",
     "Applied",
@@ -208,6 +214,7 @@ __all__ = [
     "apply_job",
     "file_name",
     "held_parts",
+    "part_files_page",
 ]
 
 log = get_logger(__name__)
@@ -331,8 +338,9 @@ _NO_SCOPE: Final = "\x00none"
 class ChangePage:
     """one page of a change, in the order staged.
 
-    :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys) or :data:`LEAVE` (leave its keys as
-        held: the change's earlier pages of them are void)
+    :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys), :data:`LEAVE` (leave its keys as
+        held: the change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`PART_FILES`:
+        their rows upserted, read by the apply worker itself, :func:`part_files_page`)
     :ivar table: the table
     :ivar rows: its rows (every column of the table) or its keys (the key's columns, as text or typed)
     :ivar places: for a page joining several of its change's pages, each run of its rows, in row order: its place and
@@ -351,12 +359,45 @@ class ChangePage:
     places: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind not in (ROWS, KEYS, LEAVE):
-            raise ValueError(f"a change's page is {ROWS!r}, {KEYS!r} or {LEAVE!r}, not {self.kind!r}")
+        if self.kind not in (ROWS, KEYS, LEAVE, PARTS):
+            raise ValueError(f"a change's page is {ROWS!r}, {KEYS!r}, {LEAVE!r} or {PARTS!r}, not {self.kind!r}")
+        if self.kind == PARTS and not self.rows.schema.equals(PART_FILES):
+            raise ValueError(f"a page of part files holds {PART_FILES.names}, not {self.rows.schema.names}")
         if self.places and sum(rows for _place, rows in self.places) != self.rows.num_rows:
             raise ValueError(
                 f"a page's places name {sum(r for _p, r in self.places)} rows; it holds {self.rows.num_rows}"
             )
+
+
+#: a page of part files' rows (:data:`PARTS`): each file's path (absolute, on the delta-files volume every pod mounts),
+#: the rows its manifest says it holds, and its bytes on the volume
+PART_FILES: Final = pa.schema([("file", pa.string()), ("rows", pa.int64()), ("bytes", pa.int64())])
+
+
+def part_files_page(table: str, file: str, rows: int, nbytes: int) -> ChangePage:
+    """a page naming one of a full's part files (``volume_fulls``): the apply worker maps the file and loads its rows
+    as they are, a part at a time (:func:`_loaded_as_is`), so the serving process never reads them.
+
+    **Why** (0.96.2, cobalt prod 2026-12-01): the serving process read every zstd part of a table into its own memory
+    and held them until the table's apply (2.6-3 GB of lsf_projections; measured 1.4 GiB at 9,000,000 rows of its
+    shape, ``test_volume_full_load``), then handed them to the worker through the store, a second copy.
+
+    :param table: the table
+    :ptype table: str
+    :param file: the part's file, absolute
+    :ptype file: str
+    :param rows: the rows its manifest says it holds
+    :ptype rows: int
+    :param nbytes: its bytes on the volume
+    :ptype nbytes: int
+    :return: the page
+    :rtype: ChangePage
+    """
+    named = pa.Table.from_arrays(
+        [pa.array([file], pa.string()), pa.array([rows], pa.int64()), pa.array([nbytes], pa.int64())],
+        schema=PART_FILES,
+    )
+    return ChangePage(PARTS, table, named)
 
 
 @dataclass(frozen=True, slots=True)
@@ -803,6 +844,9 @@ class _Outcome:
     let_go: tuple[tuple[str, str], ...] = ()
     #: each table's rows the copy lost to a let-go applied in this job (a whole settle's)
     lost: tuple[tuple[str, int], ...] = ()
+    #: part files of a full this job put in key order as it loaded them (an older writer's, a delta named as the part:
+    #: :func:`_loaded_as_is`); none for a full the writer wrote in key order
+    resorted: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1769,6 +1813,8 @@ class _Result:
     sizes: dict[tuple[str, str], int] = field(default_factory=dict)
     #: the rows held that are no part (:meth:`hold`)
     held: int = 0
+    #: part files of a full put in key order as they loaded (:func:`_loaded_as_is`)
+    resorted: int = 0
 
     def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
         """write one part's rows into the result, stamped against the version's same part.
@@ -2117,7 +2163,11 @@ def _apply_pages(
     version: str | None = None,
 ) -> tuple[Mapping[str, _Settled], Mapping[str, _TableApplied]]:
     """each table's pages settled, its computed columns computed (:class:`ColumnHooks`), and applied into the result.
-    ``root`` and ``version`` name the store and the version ``files`` are, as the column hooks see them."""
+    ``root`` and ``version`` name the store and the version ``files`` are, as the column hooks see them.
+
+    A table a whole change loads from a full's part files (:data:`PARTS`) is loaded as they are, a part at a time
+    (:func:`_loaded_as_is`), never settled; one that cannot be (:func:`_loads_as_is`) has its files read into rows
+    pages here, in the worker, and is settled as any change."""
     by_table: dict[str, list[tuple[str, pa.Table]]] = {}
     for kind, table, rows in pages:
         if table not in tables.rules:
@@ -2125,18 +2175,292 @@ def _apply_pages(
         by_table.setdefault(table, []).append((kind, rows))
     for table in tables.whole:
         by_table.setdefault(table, [])
+    as_is = frozenset(table for table, table_pages in by_table.items() if _loads_as_is(tables, table, table_pages))
     settled = frozen(
-        (table, _settled_table(tables, table, table_pages, table in tables.whole))
+        (table, _settled_table(tables, table, _files_read(table_pages), table in tables.whole))
         for table, table_pages in sorted(by_table.items())
+        if table not in as_is
     )
     if tables.columns is not None:
         settled = _computing(tables, tables.columns, files, settled, locators, root, version)
-    if tables.run_times is not None and tables.times is None and _routes_whole_runs(tables, files, settled):
-        tables = replace(tables, times=_change_run_times(tables, files, settled))
+    scans = frozen((table, _scanned(tables, table, by_table[table])) for table in sorted(as_is))
+    routes = _routes_whole_runs(tables, files, settled) or any(tables.rules[table].run_column for table in as_is)
+    if tables.run_times is not None and tables.times is None and routes:
+        spec = tables.run_times
+        times = scans[spec.table].times if spec.table in scans else _change_run_times(tables, files, settled)
+        tables = replace(tables, times=times)
+    loaded = frozen((table, _loaded_as_is(tables, table, scans[table], files, result)) for table in sorted(as_is))
     after = frozen(
-        (table, _apply_table(tables, table, change, files, result, locators)) for table, change in settled.items()
+        [
+            *(
+                (table, _apply_table(tables, table, change, files, result, locators))
+                for table, change in settled.items()
+            ),
+            *((table, done) for table, (_, done) in loaded.items()),
+        ]
     )
-    return settled, after
+    return frozen([*settled.items(), *((table, change) for table, (change, _) in loaded.items())]), after
+
+
+# -- a full's part files, loaded as they are (0.96.2) --------------------------------------------------------------
+
+
+def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]]) -> bool:
+    """whether a table's change loads a full's part files as they are (:func:`_loaded_as_is`): a whole change of part
+    files alone, of a table split by a scope column its key holds, kept with no locator, no computed column and no key
+    column respelled (an instant, a canonical text: the writer ordered the rail's spelling). Any other change reads the
+    files into rows pages (:func:`_files_read`) and settles them."""
+    rule = tables.rules[table]
+    return (
+        bool(pages)
+        and all(kind == PARTS for kind, _ in pages)
+        and table in tables.whole
+        and rule.split
+        and rule.scope_column in rule.key
+        and rule.locator is None
+        and not tables.unread(table)
+        and not tables.instants.get(table)
+        and not tables.canonical.get(table)
+    )
+
+
+def _part_files(page: pa.Table) -> list[tuple[str, int]]:
+    """a page of part files' paths and their manifests' rows (one Python object a file, never a row)."""
+    return list(zip(page.column("file").to_pylist(), page.column("rows").to_pylist(), strict=True))
+
+
+def _part_read(file: str, rows: int, body: pa.Buffer | None = None) -> pa.Table:
+    """one part file's rows: its checksum verified (unless ``body``, its bytes checked already, is given), mapped in
+    place when uncompressed, decoded when zstd, its manifest's count of rows held to.
+
+    :raises FileNotFoundError: when it is not on the volume (a newer full swept it: the start looks again)
+    :raises DeltaFileUnreadableError: when it is damaged
+    :raises ValueError: when it holds other than the rows its manifest says
+    """
+    read = part_rows_of(checked_volume_body(Path(file)) if body is None else body)
+    if read.num_rows != rows:
+        raise ValueError(f"part {file} holds {read.num_rows} rows, its manifest says {rows}")
+    return read
+
+
+def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Table]]:
+    """the pages with each page of part files read into a rows page a file, in the worker: a change that is not loaded
+    as it is (a state's reload beside a keys stage, a table whose rows are computed or respelled)."""
+    if all(kind != PARTS for kind, _ in pages):
+        return list(pages)
+    read: list[tuple[str, pa.Table]] = []
+    for kind, page in pages:
+        if kind != PARTS:
+            read.append((kind, page))
+            continue
+        read.extend((ROWS, _part_read(file, rows)) for file, rows in _part_files(page))
+    return read
+
+
+@dataclass(frozen=True, slots=True)
+class _ScannedPart:
+    """one part file of a full as :func:`_scanned` found it."""
+
+    file: str
+    rows: int
+    #: its IPC bytes, checksum verified and mapped (the volume's pages, never this process's memory)
+    body: pa.Buffer
+    #: its scope values' part names, in key order
+    scopes: tuple[str, ...]
+    #: its rows' bytes in the table's columns
+    nbytes: int
+    #: whether its writer wrote it in the table's key order, each key once (``delta_files.ORDERED_METADATA``)
+    ordered: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Scanned:
+    """a table's part files, each scanned once before any is written: what the cut needs of the whole table (a row's
+    bytes over it, each scope's size and the runs' times), a part's rows at a time."""
+
+    parts: tuple[_ScannedPart, ...]
+    #: each scope's runs as the merges see them, when the table is the one :class:`RunTimes` names; else None
+    times: Mapping[str, pa.Table] | None
+
+
+def _in_columns(rows: pa.Table, schema: pa.Schema) -> pa.Table:
+    """a part's rows as the table's columns: selected, and cast only where a type differs (none for the writer's
+    rail types, so no column is copied)."""
+    rows = rows.select(schema.names)
+    return rows if rows.schema.equals(schema) else rows.cast(schema)
+
+
+def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]]) -> _Scanned:
+    """each part file of a table's whole change checked (its checksum, its rows' count) and looked at once: its scopes,
+    its bytes, whether its writer ordered it by the table's key, and, for the table :class:`RunTimes` names, its runs'
+    times. Mapped, a part's columns are the volume's pages; a zstd part (an older writer's) is decoded and let go.
+
+    :raises ValueError: when a part holds other rows than its manifest says, or a scope value is in two parts
+    """
+    rule, schema = tables.rules[table], tables.schemas[table]
+    spec = tables.run_times if tables.run_times is not None and tables.run_times.table == table else None
+    found: list[_ScannedPart] = []
+    times: dict[str, pa.Table] = {}  # function-local: each scope's runs, a part's at a time
+    for _, page in pages:
+        for file, count in _part_files(page):
+            body = checked_volume_body(Path(file))
+            read = _part_read(file, count, body)
+            said = (read.schema.metadata or {}).get(ORDERED_METADATA)
+            ordered = said is not None and tuple(json.loads(said)) == tuple(rule.key)
+            rows = _in_columns(read, schema)
+            scopes = tuple(str(name) for name in pc.unique(parts_of_keys(rule, rows)).to_pylist())
+            found.append(_ScannedPart(file, count, body, tuple(sorted(scopes)), rows.nbytes, ordered))
+            if spec is not None and rows.num_rows:
+                for scope, runs in _runs_by_scope(rows, spec).items():
+                    if scope in times:
+                        raise ValueError(f"{table}'s scope {scope} is in two of its full's parts")
+                    times[scope] = runs
+    first = {part.file: part.scopes[0] if part.scopes else "" for part in found}
+    return _Scanned(
+        parts=tuple(sorted(found, key=lambda part: first[part.file])), times=None if spec is None else frozen(times)
+    )
+
+
+def _by_scope_in_order(rule: PartRule, rows: pa.Table) -> list[tuple[str, pa.Table]]:
+    """a part's rows by scope value, each scope's rows in the part's order: the part itself for a part of one scope
+    (a full's part is a state's), slices where each scope's rows lie together, a stable take of each otherwise (one
+    part's rows, never the table's)."""
+    names = parts_of_keys(rule, rows)
+    names = names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names
+    if not len(names):
+        return []
+    encoded = pc.run_end_encode(names)
+    values = [str(value) for value in encoded.values.to_pylist()]  # one a run of scopes, never one a row
+    if len(values) == 1:
+        return [(values[0], rows)]
+    if len(set(values)) == len(values):
+        ends = encoded.run_ends.to_numpy()
+        starts = np.concatenate([[0], ends[:-1]])
+        return [
+            (value, rows.slice(int(start), int(end - start)))
+            for value, start, end in zip(values, starts, ends, strict=True)
+        ]
+    return sorted(_sliced(rows, names).items())
+
+
+def _cut_in_order(rule: PartRule, rows: pa.Table, merges: _Merges, row_bytes: float) -> list[tuple[str, pa.Table]]:
+    """a scope's rows, in key order, cut into its parts as a whole change's are (:func:`_cut`: a tier a run range for a
+    per-run table): slices where each part's rows lie together (a per-run table keyed by its run after its scope), a
+    stable take of each otherwise. Either way each part's rows keep the key order they came in."""
+    names = _row_parts(rule, rows, (), merges, None, row_bytes)[0]
+    names = names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names
+    encoded = pc.run_end_encode(names)
+    values = [str(value) for value in encoded.values.to_pylist()]  # one a part, never one a row
+    if len(set(values)) != len(values):
+        return sorted(_sliced(rows, names).items())
+    ends = encoded.run_ends.to_numpy()
+    starts = np.concatenate([[0], ends[:-1]])
+    return [
+        (value, rows.slice(int(start), int(end - start)))
+        for value, start, end in zip(values, starts, ends, strict=True)
+    ]
+
+
+def _loaded_as_is(
+    tables: _Tables, table: str, scanned: _Scanned, files: Mapping[str, Any], result: _Result
+) -> tuple[_Settled, _TableApplied]:
+    """a whole change of a full's part files loaded as they are, a part at a time: each part mapped (an older writer's
+    zstd part decoded), its key order checked, cut into its parts by slices (a tier a run range, small scopes packed as
+    a whole change packs them), each written into the result, mapped back, and let go before the next part.
+
+    **Why** (0.96.2, Pace 2026-12-01: "build it your way"): a full's part is final rows, each key once, in key order
+    (``volume_fulls.write_full_part``); settling, re-ordering and sorting them redid the writer's work, each a private
+    copy (a whole change held three copies of the table at once in 0.96.1: 3.72 GB of a 1.10 GB, 9.0M-row table). Here
+    the worker holds about a part privately (``test_volume_full_load``: 9,000,000 rows of lsf_projections' shape).
+
+    **Order is checked, never silently made.** A part its writer said is in the table's key order and is not fails the
+    load: the writer broke its word, and a copy that sorted it would hide that. A part that says nothing (an older
+    writer's, a delta named as the part, decision 16) is put in key order (one part's sort) and counted in the apply's
+    log (``resorted``).
+
+    :param tables: the job's tables, the runs' times read
+    :ptype tables: _Tables
+    :param table: the table
+    :ptype table: str
+    :param scanned: its part files, scanned
+    :ptype scanned: _Scanned
+    :param files: the version's files
+    :ptype files: Mapping[str, Any]
+    :param result: the job's result
+    :ptype result: _Result
+    :return: the change as the hooks see it (its rows the parts as written, mapped) and the table as applied
+    :rtype: tuple[_Settled, _TableApplied]
+    :raises ValueError: when a part its writer ordered is not in key order, or a part names a key twice
+    """
+    rule, schema = tables.rules[table], tables.schemas[table]
+    key = rule.key
+    total = sum(part.rows for part in scanned.parts)
+    # a row's bytes over the whole change, as a whole cut of every scope together sees them (_whole_run_parts)
+    row_bytes = sum(part.nbytes for part in scanned.parts) / max(total, 1)
+    packing = tables.packing(table)
+    after: list[tuple[str, pa.Table]] = []
+    packed_scopes: list[str] = []
+    packed_into: list[str] = []
+    filling: list[tuple[str, pa.Table]] = []
+    filled = 0
+    touched: set[str] = set()
+
+    def own(scope_rows: pa.Table) -> None:
+        for part, part_rows in _cut_in_order(rule, scope_rows, tables.merging, row_bytes):
+            after.append((part, result.write(table, part, part_rows)))
+
+    def pack(group: list[tuple[str, pa.Table]]) -> None:
+        if len(group) == 1:
+            own(group[0][1])
+            return
+        name = pack_name(group[0][0])
+        # small scopes (under pack_below each, pack_target together): put in key order as one, as a whole cut packs
+        joined = _in_key_order(pa.concat_tables([scope_rows for _, scope_rows in group]), key)
+        after.append((name, result.write(table, name, joined)))
+        packed_scopes.extend(scope for scope, _ in group)
+        packed_into.extend([name] * len(group))
+
+    for scanned_part in scanned.parts:
+        rows = _in_columns(_part_read(scanned_part.file, scanned_part.rows, scanned_part.body), schema)
+        if rows.num_rows > 1 and not _ascending(rows, key):
+            if scanned_part.ordered:
+                raise ValueError(
+                    f"{table}'s part {scanned_part.file} says it is in key order {list(key)} and is not: its writer "
+                    "broke the order a copy loads it by; the copy never re-sorts a part silently"
+                )
+            rows = _in_key_order(rows, key)
+            if not _keys_once(rows, key):
+                raise ValueError(f"{table}'s part {scanned_part.file} names a key more than once")
+            result.resorted += 1
+        for scope, scope_rows in _by_scope_in_order(rule, rows):
+            touched.add(scope)
+            size = scope_rows.nbytes
+            if not packing or size >= tables.pack_below:
+                own(scope_rows)
+                continue
+            filling.append((scope, scope_rows))
+            filled += size
+            if filled >= tables.pack_target:
+                pack(filling)
+                filling, filled = [], 0
+        del rows
+    if filling:
+        pack(filling)
+    held = _parts_of(files, table)
+    written = {part for part, _ in after}
+    for part in sorted(set(held) - written):
+        result.drop(table, part)
+    index = pa.Table.from_arrays(
+        [pa.array(packed_scopes, pa.string()), pa.array(packed_into, pa.string())], schema=_INDEX
+    )
+    _write_index(result, f"{_PACKED_PREFIX}{table}", index)
+    located = _parts_of(files, f"{_LOCATED_PREFIX}{table}")
+    _write_locator(result, table, located, Locator(), Locator(), whole=True)
+    loaded = _concat(schema, [part_rows for _, part_rows in sorted(after)])
+    change = _Settled(
+        rows=loaded, deleted=pa.schema([schema.field(c) for c in key]).empty_table(), named=loaded.select(list(key))
+    )
+    return change, _TableApplied(frozen(sorted(after)), schema.empty_table(), frozenset(touched))
 
 
 def _locator_of(files: Mapping[str, Any], table: str, locators: Mapping[str, Locator] = EMPTY) -> Locator:
@@ -2717,6 +3041,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         staged=staged,
         pack_due=due,
         let_go=let_go,
+        resorted=result.resorted,
     )
 
 
@@ -3531,7 +3856,7 @@ class SharedCopyBackend:
         if self._declared is None:
             return
         runs = self._declared.runs
-        named = {page.table for page in pages if page.kind == ROWS} | set(whole)
+        named = {page.table for page in pages if page.kind in (ROWS, PARTS)} | set(whole)
         candidates = sorted(t for t in named if t in runs and t in self._rules and self._rules[t].run_column is None)
         if not candidates:
             return
@@ -3542,8 +3867,9 @@ class SharedCopyBackend:
             held = _table_bytes(files, candidates)
             sizes = {table: 0 if table in whole else int(held[table]) for table in candidates}
         for page in pages:
-            if page.table in sizes and page.kind == ROWS:
-                sizes[page.table] += page.rows.nbytes
+            if page.table in sizes and page.kind in (ROWS, PARTS):
+                # a page of a full's part files counts the bytes its files hold (copy_pieces.paged_bytes)
+                sizes[page.table] += paged_bytes(page)
         now = self._declared.rules(sizes, held=self._rules)
         changed = {table: now[table] for table in candidates if now[table] != self._rules[table]}
         if changed:
@@ -3650,6 +3976,8 @@ class SharedCopyBackend:
                     "rows": outcome.rows,
                     "pages": len(sent),
                     "page_rows": sum(page.rows.num_rows for page in sent),
+                    # part files of a full put in key order as they loaded (an older writer's: 0.96.2)
+                    "parts_resorted": outcome.resorted,
                     "parts_written": len(outcome.parts) + len(outcome.staged),
                     "written_bytes": outcome.written_bytes,
                     "files": files,
@@ -3909,9 +4237,12 @@ class SharedCopyBackend:
         """
         named = frozenset(tables)
         self._unknown(pages, named)
-        wrong = sorted({page.table for page in pages if page.kind != ROWS or page.table not in named})
+        wrong = sorted({page.table for page in pages if page.kind not in (ROWS, PARTS) or page.table not in named})
         if wrong:
             raise ValueError(f"a reload is rows pages of the tables it reloads, not pages of {wrong}")
+        if scopes and any(page.kind == PARTS for page in pages):
+            # a reload by scope checks each row's scope value (_reload_job); a full's part files load whole
+            raise ValueError("a reload by scope is rows pages; a full's part files are reloaded whole")
         for table, scope in scopes.items():
             if table not in named:
                 raise ValueError(f"a scope for {table!r}, a table the reload does not reload")
