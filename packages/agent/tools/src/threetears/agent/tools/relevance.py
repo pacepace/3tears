@@ -55,7 +55,7 @@ from pydantic import BaseModel, Field
 
 from threetears.core.frozen_state import frozen, with_entry, without_entry
 from threetears.langgraph.embeddings import EmbeddingUnavailableError, embed_documents, embed_query
-from threetears.observe.text_block import under
+from threetears.observe.text_block import one_line, under
 from threetears.observe import contain, get_logger
 from threetears.tool_schema.self_contained import declared_type
 
@@ -659,7 +659,7 @@ def _catalog_overview(catalog: Sequence[BaseTool], group_of: Callable[[BaseTool]
     ]
     for name, members in groups:
         lines.append(f"{name}:")
-        lines += [f"- {tool.name}: {_first_sentence(tool.description or '')}" for tool in members]
+        lines += [f"- {tool.name}: {one_line(_first_sentence(tool.description or ''))}" for tool in members]
     return "\n".join(lines)
 
 

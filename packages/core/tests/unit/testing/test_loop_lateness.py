@@ -70,6 +70,7 @@ def test_a_tick_with_no_host_baseline_at_its_moment_is_refused() -> None:
         added_lateness([(1.0, 1.002)], [(0.0, 0.001), (0.001, 0.002)])
 
 
+@pytest.mark.loop_timing
 def test_the_host_has_ticked_before_it_says_it_is_ticking() -> None:
     """a caller's first moment after entering already has a host tick under it, however late the ticker's process was
     to start: on a loaded runner a ticker that announced before its first tick left the caller's first ticks with no
