@@ -170,6 +170,7 @@ from threetears.core.shared_arrow import (
     SharedArrowPool,
     SharedArrowStore,
     VersionFile,
+    WriteStep,
     merged_rows,
     stamped,
     version_files,
@@ -1025,6 +1026,11 @@ def _settled(
     if not events:
         empty = key_schema.empty_table()
         return _Settled(schema.empty_table(), empty, empty)
+    if rows and len(rows) == len(events) and _keys_distinct(events, key):
+        # rows alone, each key once: the rows as staged, never taken again (the pages' own memory, mapped from the
+        # hand-off). Why: the take held a private copy of a whole change (1.47 GB of a 1.10 GB table, 2026-12-01)
+        written = pa.concat_tables(rows)
+        return _Settled(rows=written, deleted=key_schema.empty_table(), named=written.select(list(key)))
     happened = pa.concat_tables(events).combine_chunks()
     final = happened.take(pa.array(last_rows(happened, key)))
     final = final.filter(pc.invert(final[_LEFT])).drop_columns([_LEFT])
@@ -1034,6 +1040,67 @@ def _settled(
         rows=written.take(final[_ROW].filter(upserted)),
         deleted=final.filter(pc.invert(upserted)).select(list(key)),
         named=final.select(list(key)),
+    )
+
+
+def _keys_distinct(events: Sequence[pa.Table], key: Sequence[str]) -> bool:
+    """whether the pages' keys name each key once (:func:`last_rows` keeps every row).
+
+    :param events: each page's keys (and its row and leave columns)
+    :ptype events: Sequence[pa.Table]
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :return: whether
+    :rtype: bool
+    """
+    keys = pa.concat_tables([event.select(list(key)) for event in events])
+    return len(last_rows(keys, key)) == keys.num_rows
+
+
+def _settled_by_scope(
+    schema: pa.Schema,
+    key: Sequence[str],
+    scope_column: str,
+    pages: Sequence[tuple[str, pa.Table]],
+    instants: Collection[str] = frozenset(),
+    canonical: Mapping[str, str] = EMPTY,
+    unread: Collection[str] = (),
+) -> _Settled:
+    """:func:`_settled` a scope value at a time, for a split table whose key holds its scope column (no key is of two
+    scopes, so each scope's pages settle alone): a page of one scope is that scope's as it stands (a full's part is
+    one state), a page of many is filtered by scope. Each scope's rows staged each key once are its pages' own
+    (:func:`_settled`), so a whole change's settled rows are the hand-off's pages, never a private copy; only a scope
+    whose keys repeat is taken, and only its own rows.
+
+    **Why** (0.96.2): settled whole, a whole change's keys were combined and hashed as one (scratch the size of the
+    table's key columns, several times over) and its rows taken into a private copy (1.47 GB of a 1.10 GB, 9.0M-row
+    table, measured 2026-12-01); a scope at a time the scratch is one scope's.
+
+    :return: the change settled, its rows a scope after another
+    :rtype: _Settled
+    """
+    by_scope: dict[Any, list[tuple[str, pa.Table]]] = {}  # function-local: a scope's pages, in order
+    for kind, page in pages:
+        if not page.num_rows:
+            continue
+        column = page[scope_column]
+        values = pc.unique(column).to_pylist()  # one a scope, never one a row
+        if len(values) == 1:
+            by_scope.setdefault(values[0], []).append((kind, page))
+            continue
+        for value in values:
+            matched = pc.is_null(column) if value is None else pc.equal(column, pa.scalar(value, column.type))
+            by_scope.setdefault(value, []).append((kind, page.filter(pc.fill_null(matched, False))))
+    if not by_scope:
+        return _settled(schema, key, (), instants, canonical, unread)
+    each = [
+        _settled(schema, key, scope_pages, instants, canonical, unread)
+        for _, scope_pages in sorted(by_scope.items(), key=lambda item: (item[0] is None, str(item[0])))
+    ]
+    return _Settled(
+        rows=pa.concat_tables([one.rows for one in each]),
+        deleted=pa.concat_tables([one.deleted for one in each]),
+        named=pa.concat_tables([one.named for one in each]),
     )
 
 
@@ -1360,10 +1427,12 @@ def _row_parts(
     held: Collection[str],
     merges: _Merges | None = None,
     index: pa.Table | None = None,
+    row_bytes: float | None = None,
 ) -> tuple[pa.Array, Mapping[str, str]]:
     """each row's part, by its own columns (a split table's rows hold its scope column), and each held tier the rows
     rename (:func:`_placed_run_parts`); with ``merges``, a whole change's runs in the tiers those merges leave, bounded
-    (:func:`_whole_run_parts`); a packed scope's in its pack (``index``)."""
+    (:func:`_whole_run_parts`, a row taken at ``row_bytes``, None for ``rows``' own); a packed scope's in its pack
+    (``index``)."""
     if not rule.split:
         return pa.repeat(pa.scalar(WHOLE_PART, pa.string()), rows.num_rows), EMPTY
     scopes = parts_of_keys(rule, rows)
@@ -1372,7 +1441,8 @@ def _row_parts(
     if rule.run_column is not None:
         runs = rows[rule.run_column].combine_chunks()
         if merges is not None:
-            names = _whole_run_parts(rule, merges, scopes, runs, rows.nbytes / max(rows.num_rows, 1))
+            each = rows.nbytes / max(rows.num_rows, 1) if row_bytes is None else row_bytes
+            names = _whole_run_parts(rule, merges, scopes, runs, each)
         else:
             names, renamed = _placed_run_parts(scopes, runs, held)
     return _routed(names, scopes, index), renamed
@@ -1419,13 +1489,13 @@ def _cut(
     rows: pa.Table,
     held: Collection[str],
     merges: _Merges | None = None,
-    index: pa.Table | None = None,
+    row_bytes: float | None = None,
 ) -> Mapping[str, pa.Table]:
     """a whole change's rows by part (:func:`_sliced`; a scope's part, or its tier for a per-run table): with
-    ``merges``, the tiers those merges leave, bounded; with ``index``, a packed scope's rows in its pack."""
+    ``merges``, the tiers those merges leave, bounded, a row taken at ``row_bytes`` (None: ``rows``' own)."""
     if not rows.num_rows:
         return EMPTY
-    return _sliced(rows, _row_parts(rule, rows, held, merges, index)[0])
+    return _sliced(rows, _row_parts(rule, rows, held, merges, None, row_bytes)[0])
 
 
 def _placed(
@@ -1700,7 +1770,7 @@ class _Result:
     #: the rows held that are no part (:meth:`hold`)
     held: int = 0
 
-    def write(self, table: str, part: str, rows: pa.Table) -> None:
+    def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
         """write one part's rows into the result, stamped against the version's same part.
 
         :param table: the table
@@ -1709,6 +1779,9 @@ class _Result:
         :ptype part: str
         :param rows: the part's rows
         :ptype rows: pa.Table
+        :return: the rows as written, mapped back from the result (the store's pages, never this process's memory)
+            where the step can map them, else ``rows``
+        :rtype: pa.Table
         """
         name = f"p{len(self.parts)}"
         # one record batch a file: a reader maps each batch as arrays of its own, and letting a version go frees
@@ -1718,6 +1791,11 @@ class _Result:
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
         self.parts.append((table, part, name))
+        if isinstance(self.step, WriteStep):
+            # the part as the hooks see it: mapped, so a whole change's parts are never all held privately at once
+            mapped: pa.Table = self.step.mapped(name)
+            return mapped.replace_schema_metadata(rows.schema.metadata)
+        return rows
 
     def drop(self, table: str, part: str) -> None:
         """take one part out of the version: nothing written, the part recorded as gone.
@@ -1792,6 +1870,15 @@ def _apply_table(
     after: dict[str, pa.Table] = {}
     gone: list[pa.Table] = []
     touched = _touched(rule, change.rows, named, locator)
+    if table in tables.whole and rule.split:
+        # a whole change of a split table: cut and written a scope value at a time (_whole_by_scope)
+        after, fresh_index = _whole_by_scope(tables, table, change.rows, result)
+        for part in sorted(set(held) - set(after)):
+            result.drop(table, part)
+        _write_index(result, packed, fresh_index)
+        fresh = Locator() if rule.locator is None else Locator().extended(rule, change.rows)
+        _write_locator(result, table, located, Locator(), fresh, whole=True)
+        return _TableApplied(after, _concat(schema, gone), touched)
     if table in tables.whole or _misshapen(rule, held):
         # the table in its rule's shape now: its rows (the change's alone, for a whole change) cut afresh, every part
         # held before dropped or rewritten
@@ -1870,6 +1957,91 @@ def _apply_table(
     return _TableApplied(frozen(after), _concat(schema, gone), touched)
 
 
+def _whole_by_scope(
+    tables: _Tables, table: str, rows: pa.Table, result: _Result
+) -> tuple[Mapping[str, pa.Table], pa.Table]:
+    """a split table's whole change cut and written a scope value at a time, in its part names' order: each scope's
+    rows taken out (one scope's copy), cut (by tier, the merges' tiers, for a per-run table), each part put in key
+    order, written and mapped back, then let go before the next scope. Small scopes are packed as :func:`_packed_cut`
+    packs them (a pack filled to ``pack_target``, a pack of one its scope's own part), each pack written once full.
+
+    **Why** (0.96.2, cobalt prod 2026-12-01): cut whole, a whole change held three private copies of the table at once
+    in the apply worker (``_settled``'s rows, :func:`_sliced`'s re-order by part, every part's key-order sort kept for
+    the hooks: 3.72 GB of a 1.10 GB, 9.0M-row table, measured 2026-12-01; 9.1 GiB sampled in prod for lsf_projections'
+    2.13 GB); the pod hit its 24 GiB limit. A scope at a time the worker holds one scope's rows, a few times over
+    (``test_copy_apply_peak``: 9,000,000 rows under 1 GiB of private memory).
+
+    :param tables: the job's tables
+    :ptype tables: _Tables
+    :param table: the table, split
+    :ptype table: str
+    :param rows: the change's rows (the whole table)
+    :ptype rows: pa.Table
+    :param result: the job's result
+    :ptype result: _Result
+    :return: each part as written (mapped), and the packs index
+    :rtype: tuple[Mapping[str, pa.Table], pa.Table]
+    """
+    rule = tables.rules[table]
+    if not rows.num_rows:
+        return EMPTY, _INDEX.empty_table()
+    # each row's scope's part name as codes of its few distinct values, in name order: one stable sort of the codes,
+    # never a string sort of every row, and the same rows of a scope in the order the change holds them
+    encoded = pc.dictionary_encode(parts_of_keys(rule, rows))
+    if encoded.indices.null_count:
+        raise ValueError(f"{encoded.indices.null_count} rows name no part")
+    names = encoded.dictionary.to_pylist()  # one a scope, never one a row
+    rank = np.argsort(np.asarray(names, dtype=object), kind="stable")
+    by_name = np.empty(len(rank), dtype=np.int64)
+    by_name[rank] = np.arange(len(rank))
+    codes = by_name[encoded.indices.to_numpy(zero_copy_only=False)]
+    order = np.argsort(codes, kind="stable")
+    ends = np.flatnonzero(np.diff(codes[order])) + 1
+    starts = np.concatenate([[0], ends])
+    stops = np.concatenate([ends, [len(order)]])
+    # a row's bytes over the whole change, as a whole cut of every scope together sees them (_whole_run_parts)
+    row_bytes = rows.nbytes / rows.num_rows
+    packing = tables.packing(table)
+    after: list[tuple[str, pa.Table]] = []
+    packed_scopes: list[str] = []
+    packed_into: list[str] = []
+    filling: list[tuple[str, pa.Table]] = []
+    filled = 0
+
+    def own(scope_rows: pa.Table) -> None:
+        for part, part_rows in _cut(rule, scope_rows, (), tables.merging, row_bytes).items():
+            after.append((part, result.write(table, part, _in_key_order(part_rows, rule.key))))
+
+    def pack(group: list[tuple[str, pa.Table]]) -> None:
+        if len(group) == 1:
+            own(group[0][1])
+            return
+        name = pack_name(group[0][0])
+        joined = pa.concat_tables([scope_rows for _, scope_rows in group])
+        after.append((name, result.write(table, name, _in_key_order(joined, rule.key))))
+        packed_scopes.extend(scope for scope, _ in group)
+        packed_into.extend([name] * len(group))
+
+    for start, stop in zip(starts.tolist(), stops.tolist(), strict=True):
+        scope = str(names[int(rank[codes[order[start]]])])
+        scope_rows = rows.take(pa.array(order[start:stop]))
+        size = scope_rows.nbytes
+        if not packing or size >= tables.pack_below:
+            own(scope_rows)
+            continue
+        filling.append((scope, scope_rows))
+        filled += size
+        if filled >= tables.pack_target:
+            pack(filling)
+            filling, filled = [], 0
+    if filling:
+        pack(filling)
+    index = pa.Table.from_arrays(
+        [pa.array(packed_scopes, pa.string()), pa.array(packed_into, pa.string())], schema=_INDEX
+    )
+    return frozen(sorted(after)), index
+
+
 def _concat(schema: pa.Schema, tables: Sequence[pa.Table]) -> pa.Table:
     """tables of one schema together; empty for none."""
     return pa.concat_tables(tables) if tables else schema.empty_table()
@@ -1917,6 +2089,17 @@ def _sizes_after(files: Mapping[str, Any], table: str, result: _Result) -> Mappi
     return frozen(sizes.items())
 
 
+def _settled_table(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]], whole: bool) -> _Settled:
+    """one table's pages settled: a whole change of a table split by a key column a scope at a time
+    (:func:`_settled_by_scope`), every other change at once (:func:`_settled`)."""
+    rule = tables.rules[table]
+    schema, key = tables.schemas[table], rule.key
+    instants, canonical = tables.instants.get(table, frozenset()), tables.canonical.get(table, EMPTY)
+    if whole and rule.scope_column is not None and rule.scope_column in key:
+        return _settled_by_scope(schema, key, rule.scope_column, pages, instants, canonical, tables.unread(table))
+    return _settled(schema, key, pages, instants, canonical, tables.unread(table))
+
+
 def _apply_pages(
     tables: _Tables,
     files: Mapping[str, Any],
@@ -1937,17 +2120,7 @@ def _apply_pages(
     for table in tables.whole:
         by_table.setdefault(table, [])
     settled = frozen(
-        (
-            table,
-            _settled(
-                tables.schemas[table],
-                tables.rules[table].key,
-                table_pages,
-                tables.instants.get(table, frozenset()),
-                tables.canonical.get(table, EMPTY),
-                tables.unread(table),
-            ),
-        )
+        (table, _settled_table(tables, table, table_pages, table in tables.whole))
         for table, table_pages in sorted(by_table.items())
     )
     if tables.columns is not None:
@@ -3215,6 +3388,16 @@ class SharedCopyBackend:
         self._next = 0 if found is None else int(found["n"]) + 1
 
     @property
+    def worker_private_peak(self) -> int:
+        """the apply worker's peak private memory while its last job ran (``SharedArrowPool.last_private``): what a
+        change, a merge or a settle cost the worker, a diagnostic.
+
+        :return: bytes; 0 before any job
+        :rtype: int
+        """
+        return self._pool.last_private
+
+    @property
     def let_go(self) -> Mapping[str, int]:
         """each table's rows the hooks let go since the copy started (``shared_copy_let_go_rows_total``), read-only.
 
@@ -3464,6 +3647,8 @@ class SharedCopyBackend:
                     "parts_written": len(outcome.parts) + len(outcome.staged),
                     "written_bytes": outcome.written_bytes,
                     "files": files,
+                    # the apply worker's peak private memory while the change applied (0.96.2: judged during a job)
+                    "worker_private_peak": self._pool.last_private,
                     "seconds": {
                         "waited_turn": round(turn - began, 3),
                         "tiered_before": round(tiered - turn, 3),
