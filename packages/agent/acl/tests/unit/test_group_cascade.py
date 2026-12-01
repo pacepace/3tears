@@ -43,11 +43,12 @@ class _Pool:
             # the group's own key range, a page at a time in id order: one page holds every member here
             assert 'ORDER BY t."id" ASC LIMIT' in sql, sql
             return list(self.members)
-        # the group's assignments by group, through the read the grant load shares
+        # the group's assignments by group, its grant ids a page at a time under the rail's cap: one page holds them
         assert sql.startswith('SELECT t."row_scope", t."assignment_id"') and 'FROM "role_assignments"' in sql, sql
-        assert sql.endswith('WHERE t."group_id" = ANY($1::uuid[]) AND (NOT t."gone")'), sql
-        (group_ids,) = params
-        assert len(group_ids) == 1, params
+        assert sql.endswith(
+            'WHERE t."group_id" = $1 AND (NOT t."gone") ORDER BY t."scope_type" ASC, t."assignment_id" ASC LIMIT 999'
+        ), sql
+        assert len(params) == 1, params
         return list(self.assignments)
 
     async def execute(self, sql: str, *params: Any) -> str:

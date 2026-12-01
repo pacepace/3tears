@@ -251,7 +251,10 @@ class HeartbeatCollection(BaseCollection[HeartbeatEntity]):
             row is still there for every other replica
         """
         if conn is not None:
-            raise ValueError(f"{self.table_name} is L1+L2 only: its delete joins no L3 transaction")
+            raise ValueError(
+                f"{type(self).__name__} cannot delete inside a caller's transaction: {self.table_name} is L1+L2 "
+                f"only, so its delete joins no L3 transaction"
+            )
         if self._l1 is not None:
             self._l1.delete_by_id(
                 self.table_name,

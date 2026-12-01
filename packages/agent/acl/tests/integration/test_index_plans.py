@@ -907,6 +907,54 @@ async def test_assignments_group_scope_by_group(conn: asyncpg.Connection) -> Non
         assert plan_uses_index(plan, "idx_role_assignments_group_scope"), plan.plan
 
 
+def _scans_of(node: Mapping[str, Any], table: str) -> list[Mapping[str, Any]]:
+    """every scan of ``table`` in a plan.
+
+    :param node: a plan node
+    :ptype node: Mapping[str, Any]
+    :param table: the table
+    :ptype table: str
+    :return: its scans
+    :rtype: list[Mapping[str, Any]]
+    """
+    own = [node] if node.get("Relation Name") == table else []
+    return own + [scan for child in node.get("Plans", ()) for scan in _scans_of(child, table)]
+
+
+async def test_assignments_of_groups_past_a_page(conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a page of a set of groups' assignments past the first stops finding every row by the group: each
+    statement's every scan of role_assignments takes the group as its index condition, and on YugabyteDB the legs
+    tied to the cursor's group read idx_role_assignments_group_scope by that one group (``group_id = $n``). A leg
+    stating the tie as a closed range (``group_id >= $2 AND group_id <= $2``) gave the index's HASH group column no
+    condition it takes: YugabyteDB read the grant id's own index (role_assignments_live_by_id) past the cursor's id,
+    filtering the group, 2,511 of 2,980 rows on cobalt dev (2026-11-30)."""
+    await _seed_assignments(conn)
+    groups = [row["group_id"] for row in await conn.fetch("SELECT group_id FROM groups ORDER BY group_id LIMIT 11")]
+    # pages of 7: the eleven groups' grants (each holds ten or more) take many statements
+    monkeypatch.setattr(acl, "RAIL_PAGE", 7)
+    assignments, recorder = _recorded(acl.RoleAssignmentCollection, conn)
+    found = await assignments.load_for_groups(groups)
+    held = await conn.fetchval("SELECT count(*) FROM role_assignments WHERE group_id = ANY($1::uuid[])", groups)
+    assert len(found) == held > 7 * 3, (len(found), held)
+    assert len(recorder.plans) > 3, [plan.sql for plan in recorder.plans]
+    yugabyte = await known_on_yugabyte(conn)
+    for plan in recorder.plans[1:]:
+        scans = _scans_of(plan.plan, "role_assignments")
+        unkeyed = [scan.get("Index Name") for scan in scans if "group_id" not in str(scan.get("Index Cond", ""))]
+        assert scans and not unkeyed, (unkeyed, plan.sql, _outline(plan.plan))
+        if yugabyte:
+            # the legs tied to the cursor's group (every leg but the last, past it) read the group's index by it
+            tied = [
+                scan
+                for scan in scans
+                if scan.get("Index Name") == "idx_role_assignments_group_scope"
+                and "group_id = '" in str(scan.get("Index Cond", ""))
+            ]
+            assert len(tied) >= 2, (plan.sql, _outline(plan.plan), [scan.get("Index Cond") for scan in scans])
+        # each statement reads about its own page, never the groups' every grant (nor the table)
+        assert plan.rows_scanned <= 4 * held, (plan.rows_scanned, held, _outline(plan.plan))
+
+
 async def test_namespaces_type(conn: asyncpg.Connection) -> None:
     """Flips if a type's namespaces stop reading idx_namespaces_type."""
     await _seed(

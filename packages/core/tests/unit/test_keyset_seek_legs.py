@@ -15,6 +15,7 @@ from typing import Any
 import duckdb
 import pytest
 
+from threetears.interfaces.keyed import AnyOf
 from threetears.interfaces.keyed.page import Sort, next_past, page_statement
 
 #: the page size
@@ -198,3 +199,77 @@ def test_a_pinned_sort_column_s_page_answers_the_expansion_s_rows(conn: duckdb.D
             seek_legs=True,
         )
         assert [tuple(row) for row in conn.execute(sql, params).fetchall()] == every[index + 1 : index + 2 + _LIMIT]
+
+
+#: sorts led by the column a read's ``by`` binds to a set of keys (load_for_groups' ``group_id = ANY($1)``)
+_KEYED_ORDERS: dict[str, Sequence[Sort]] = {
+    "tenant, id": (Sort("tenant", cast="integer"), Sort("id", cast="integer")),
+    "tenant, stamp desc, id desc": (
+        Sort("tenant", cast="integer"),
+        Sort("stamp", cast="timestamptz", descending=True),
+        Sort("id", cast="integer", descending=True),
+    ),
+}
+
+#: both tenants, as a set of keys
+_TENANTS = AnyOf([0, 1], cast="integer")
+
+
+@pytest.mark.parametrize("name", list(_KEYED_ORDERS))
+def test_a_tie_of_a_column_by_binds_to_keys_is_an_equality(name: str) -> None:
+    """Flips if a leg ties a sort column ``by`` binds to a set of keys by a closed range. YugabyteDB's index for a read
+    by a set of keys is led by them as its HASH column, which takes an equality as its condition and never a range:
+    ``group_id >= $2 AND group_id <= $2`` left ``(group_id HASH, scope_type)`` unusable, and load_for_groups' second
+    page scanned 2,511 of 2,980 role_assignments rows through the grant id's index (cobalt dev, 2026-11-30). A later
+    column ``by`` does not bind keeps its closed range (3tears #86)."""
+    order = _KEYED_ORDERS[name]
+    past = ["1", "7"] if len(order) == 2 else ["1", "2026-01-01 00:03:00+00", "7"]
+    sql, params = page_statement(
+        "r", ["tenant", "stamp", "id"], {"tenant": _TENANTS}, order, 9, past, False, (), (), None, seek_legs=True
+    )
+    assert 't."tenant" = $2::text::integer AND ' in sql, sql
+    assert 't."tenant" >= $2' not in sql and 't."tenant" <= $2' not in sql, sql
+    assert 't."tenant" > $2::text::integer' in sql, sql
+    if len(order) == 3:
+        assert (
+            't."tenant" = $2::text::integer AND t."stamp" >= $3::text::timestamptz AND t."stamp" <= $3::text::timestamptz'
+            ' AND t."id" < $4::text::integer'
+        ) in sql, sql
+        assert 't."tenant" = $2::text::integer AND t."stamp" < $3::text::timestamptz' in sql, sql
+    else:
+        assert 't."tenant" = $2::text::integer AND t."id" > $3::text::integer' in sql, sql
+    assert sql.count("UNION ALL") == len(order) - 1, sql
+    assert params == [[0, 1], *past], params
+
+
+@pytest.mark.parametrize("name", list(_KEYED_ORDERS))
+def test_every_resumed_page_by_keys_answers_the_expansion_s_rows(conn: duckdb.DuckDBPyConnection, name: str) -> None:
+    """Flips if tying a column ``by`` binds to keys by an equality changes the rows a page past any row answers: every
+    page, walked from the first, is the next rows of the whole read, the same as the expansion's."""
+    order = _KEYED_ORDERS[name]
+    columns = ["tenant", "stamp", "id"]
+
+    def page(past: list[Any] | None, legs: bool, rows: int = _LIMIT + 1) -> list[tuple[Any, ...]]:
+        sql, params = page_statement(
+            "r", columns, {"tenant": _TENANTS}, order, rows, past, False, (), (), None, seek_legs=legs
+        )
+        return [tuple(row) for row in conn.execute(sql, params).fetchall()]
+
+    every = page(None, False, 1000)
+    assert len(every) == 60
+    for row in every:
+        past = next_past(order, dict(zip(columns, row, strict=True)))
+        legs, expansion = page(past, True), page(past, False)
+        assert legs == expansion, (row, legs, expansion)
+        start = every.index(row) + 1
+        assert legs == every[start : start + _LIMIT + 1], row
+    # read to its end page after page, the walk answers every row once, in order
+    walked: list[tuple[Any, ...]] = []
+    place: list[Any] | None = None
+    while True:
+        answered = page(place, place is not None)
+        walked.extend(answered[:_LIMIT])
+        if len(answered) <= _LIMIT:
+            break
+        place = next_past(order, dict(zip(columns, answered[_LIMIT - 1], strict=True)))
+    assert walked == every

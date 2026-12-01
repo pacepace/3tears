@@ -5838,7 +5838,10 @@ class BaseCollection(ABC, Generic[EntityT]):
         taken, children before the parent, on ``conn``; and the row and every row those actions reach are announced
         once the transaction's COMMIT has landed, or was sent and never answered (the unknown-outcome rule), never
         after a rollback (:meth:`CallerTransaction.after_commit`). A failure to advance a write generation then is the
-        transaction's error, as for every write joined to it.
+        transaction's error, as for every write joined to it. The row leaves this process's L1 at once. A collection
+        whose direct delete does what a caller's transaction cannot keep -- it caches absences, commits L2-first or
+        defers its L3 writes, or deletes its own way (it overrides ``delete_from_store`` below the class whose
+        :meth:`delete_from_store_on` it inherits) -- refuses ``conn`` before anything is read or written.
 
         :param entity_id: pk value (single-pk) or tuple of pk values in
             declared column order (composite-pk)
@@ -5848,14 +5851,17 @@ class BaseCollection(ABC, Generic[EntityT]):
         :ptype conn: Any
         :return: always ``True`` (delete is idempotent across tiers)
         :rtype: bool
+        :raises ValueError: with ``conn``, when its transaction was not opened by ``CallerTransaction``, or the
+            collection commits L2-first, defers its L3 writes, caches absences, deletes its own way (an overridden
+            ``delete_from_store``) or cannot delete on a caller's connection
+        :raises DeltaFileRefusedError: with ``conn``, on a schema-backed table that opts in to delta files (a delete
+            of one key records no file): delete it with ``delete_rows``
         :raises KvError: when L2 is this collection's store (:attr:`l2_is_the_store`) and refused
             the delete; the row is still there for every other replica
         :raises GenerationUnavailableError: when a switched-on collection
             (:attr:`write_generation`) deleted the row and could not advance
             its write generation; the row is gone from every tier and the
             eviction was broadcast
-        :raises ValueError: with ``conn``, when no ``CallerTransaction`` is open on it, or the collection writes L2
-            first or defers its L3 writes (its delete is no L3 write a caller's transaction can hold)
         :raises RestrictedDeleteError: with ``conn``, when a live child a declared ``RESTRICT`` / ``NO ACTION``
             foreign key names still names a stamped row
         """
@@ -5912,17 +5918,29 @@ class BaseCollection(ABC, Generic[EntityT]):
         :ptype conn: Any
         :return: always ``True``
         :rtype: bool
-        :raises ValueError: when no ``CallerTransaction`` is open on ``conn``, or the collection writes L2 first or
-            defers its L3 writes
+        :raises ValueError: when no ``CallerTransaction`` is open on ``conn``, or the collection cannot delete on a
+            caller's connection, deletes its own way, writes L2 first, defers its L3 writes or caches absences
         :raises RestrictedDeleteError: when a live child a declared ``RESTRICT`` / ``NO ACTION`` foreign key names
             still names a stamped row
         """
+        # what the direct delete does that a caller's transaction cannot keep: each refused here, before anything is
+        # read or written, for every collection
+        self._refuse_joined_delete()
         transaction = CallerTransaction.join(conn, writer=f"{type(self).__name__}.delete")
         if self.writes_l2_first or self._defers_l3_writes:
             raise ValueError(
-                f"{type(self).__name__}.delete(conn=...): {self.table_name} writes L2 first or defers its L3 writes, "
+                f"{type(self).__name__}.delete(conn=...): {self.table_name} commits L2-first or defers its L3 writes, "
                 f"so its delete is no L3 write a caller's transaction can hold"
             )
+        if self._negative_cache_writes_advance:
+            # as a save joined to a caller's transaction is refused: the generation must advance after the commit,
+            # which only the collection's own write can guarantee
+            raise ValueError(
+                f"{type(self).__name__}.delete(conn=...): {self.table_name} caches absences, which a write must "
+                f"advance as it commits, so its delete cannot join a caller's transaction"
+            )
+        if self._write_buffer is not None:
+            await self._write_buffer.remove(self.table_name, entity_id)
         # read before anything is written, as a delete of its own reads them, but on conn: the row, when its message
         # carries columns of it, and the rows the foreign-key actions reach while they still name it. On the pool a
         # row or child the transaction wrote before the delete is not there yet, and would be left live
@@ -5939,6 +5957,9 @@ class BaseCollection(ABC, Generic[EntityT]):
 
         # owed before anything is sent, as an enrolled key is: a COMMIT never answered is announced too
         transaction.after_commit(announce)
+        # out of this process's L1 now, as a save joined to the transaction leaves it: the row is not final until the
+        # transaction ends, so no cache may keep it
+        self._evict_l1(entity_id)
         with self._naming_changed([self.changed_row(entity_id, row)]):
             if gone_mark:
                 # children before the parent, each statement's stamp from the transaction's rising clock
@@ -5948,6 +5969,30 @@ class BaseCollection(ABC, Generic[EntityT]):
             else:
                 await self.delete_from_store_on(entity_id, conn=conn)
         return True
+
+    def _refuse_joined_delete(self) -> None:
+        """refuse a delete on a caller's transaction that would not be the collection's own delete.
+
+        A collection with no :meth:`delete_from_store_on` of its own cannot delete on ``conn``; one that overrides
+        :meth:`delete_from_store` below the class whose :meth:`delete_from_store_on` it inherits deletes its own way,
+        which a delete on ``conn`` cannot know, so it would skip what the override does.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when either holds
+        """
+        on_owner = next(klass for klass in type(self).__mro__ if "delete_from_store_on" in vars(klass))
+        if on_owner is BaseCollection:
+            raise ValueError(
+                f"{type(self).__name__} cannot delete inside a caller's transaction (conn=): it has no "
+                f"delete_from_store_on"
+            )
+        store_owner = next(klass for klass in type(self).__mro__ if "delete_from_store" in vars(klass))
+        if store_owner is not on_owner and issubclass(store_owner, on_owner):
+            raise ValueError(
+                f"{type(self).__name__} deletes its own way (it overrides delete_from_store), so a delete cannot "
+                f"join a caller's transaction (conn=)"
+            )
 
     async def _announce_joined_delete(
         self, entity_id: Any, row: dict[str, Any] | None, cascaded: Sequence[CascadedRows]
@@ -5991,9 +6036,10 @@ class BaseCollection(ABC, Generic[EntityT]):
         :ptype conn: Any
         :return: nothing
         :rtype: None
-        :raises NotImplementedError: on a collection whose store cannot delete on a caller's transaction
+        :raises ValueError: on a collection whose store cannot delete on a caller's transaction
         """
-        raise NotImplementedError(f"{type(self).__name__}: {self.table_name} cannot delete on a caller's transaction")
+        del entity_id, conn
+        raise ValueError(f"{type(self).__name__} cannot delete inside a caller's transaction (conn=)")
 
     async def _mark_gone_after_cascades(
         self, entity_id: Any, row: dict[str, Any] | None, cascaded: Sequence[CascadedRows]
@@ -6954,6 +7000,52 @@ class BaseCollection(ABC, Generic[EntityT]):
         if len(entity_ids) < self.L1_EVICT_OFF_LOOP_KEYS:
             return entity_key_batch(entity_ids)
         return await asyncio.to_thread(entity_key_batch, entity_ids)
+
+    async def adopt_stored_row(self, row: Mapping[str, Any]) -> None:
+        """make every cache answer what the durable tier holds for a row written there outside this collection.
+
+        For a writer that owns its L3 write itself -- a coordinator that materialises a file, renames it into place
+        and stages it, for its own crash recovery -- and then must make the caches say what L3 now holds. Every cache
+        drops its copy and the next read takes the row from L3: this process's L1 (fenced, so a read in flight does
+        not cache what it read before), its absent-marker, L2, and every peer's L1 by the broadcast; a switched-on
+        collection advances its write generation. L3 is not touched.
+
+        The row is dropped, never put: a save of the same key may have committed after the caller's L3 write and
+        cached a newer row, and a put of this one after it would leave the older row in L1 or L2 with nothing left to
+        evict it. A committed save fences its L2 write by the revision it read before writing L3; this call comes
+        after that write, so it has no such revision, and a miss is always correct.
+
+        :param row: the row as L3 holds it, every key column included (its columns go out on the broadcast)
+        :ptype row: Mapping[str, Any]
+        :return: nothing
+        :rtype: None
+        :raises KeyError: when the row lacks a key column
+        :raises ValueError: when L2 is this collection's record -- its store, or an ``l2_first`` collection whose
+            reads never fall through to L3
+        :raises GenerationUnavailableError: when a switched-on collection could not advance its generation; the
+            caches still dropped the row and the peers were told
+        """
+        self._set_span_table()
+        data = dict(row)
+        columns = self.primary_key_columns
+        missing = [column for column in columns if column not in data]
+        if missing:
+            raise KeyError(f"{self.table_name}.adopt_stored_row: the row lacks the key column {missing[0]!r}")
+        if self.l2_is_the_store or self.reads_l2_first:
+            # L2 is the record (or reads treat it as complete): dropping its key would read as the row gone, and no
+            # read would fall through to the L3 row this call is about
+            raise ValueError(
+                f"{self.table_name}.adopt_stored_row: L2 is this collection's record (its store, or read first and "
+                "never past), so a row written to L3 outside it cannot be adopted by dropping caches"
+            )
+        entity_id: Any = data[columns[0]] if len(columns) == 1 else tuple(data[column] for column in columns)
+        bump = await self._bump_after_commit([self.changed_row(entity_id, data)])
+        self._clear_l1_marker(entity_id)
+        self._evict_l1(entity_id)
+        await self._delete_from_l2(entity_id)
+        await self._announce_row(entity_id, bump=bump, row=data)
+        if bump.failure is not None:
+            raise bump.failure
 
     async def announce_flushed(self, rows: Sequence[dict[str, Any]]) -> None:
         """say that a flush of the write buffer has committed ``rows`` of this table to L3.
