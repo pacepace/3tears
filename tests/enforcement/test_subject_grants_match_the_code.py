@@ -337,8 +337,10 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
                 str(Subjects.tools_progress(inprocess, uuid.uuid4())),
             ),
         },
-        # the updates of a call a tool pod makes through the registry, relayed to its own subtree
+        # the updates of a call a tool pod or an agent makes through the registry, relayed to the caller's own subtree
+        # (an agent's is named with its authenticated agent id)
         "packages/registry/src/threetears/registry/client.py::ToolCallClient._subscribe_updates": {
+            Principal.AGENT_POD: (str(Subjects.tools_updates(_AGENT, uuid.uuid4())),),
             Principal.TOOL_POD: (str(Subjects.tools_updates(_TOOL_POD_ID, uuid.uuid4())),),
         },
         "packages/registry/src/threetears/registry/registration.py::RegistrationHandler.start": {
@@ -557,6 +559,12 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
             _here(server, "jetstream_publish(", str(Subjects.tools_result(_TOOL_POD_ID, uuid.uuid4()))),
             # the pod's updates for a call that asked for them
             _here(server, "nc.publish_raw(subject=subject", str(Subjects.tools_progress(_TOOL_POD_ID, uuid.uuid4()))),
+            # the pod's own events outside any call: a JetStream publish (NatsClient.jetstream_publish) from the tool
+            # server's own code, which 3tears defines the subject and the stream for and does not write
+            _there(
+                "tool server: its own code publishes Subjects.tool_pod_events(<its tool_pods.id>, <event>)",
+                str(Subjects.tool_pod_events(_TOOL_POD_ID, "deliveries")),
+            ),
             _here("packages/nats/src/threetears/nats/client.py", "SERVER_USER_INFO_SUBJECT", SERVER_USER_INFO_SUBJECT),
             invalidate,
             _here(

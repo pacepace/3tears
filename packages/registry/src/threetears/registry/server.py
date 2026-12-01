@@ -46,6 +46,7 @@ from threetears.nats import (
     Subjects,
     kv_key_scope_for,
 )
+from threetears.nats.tool_events import TOOL_EVENTS_STREAM_SUFFIX
 from threetears.observe import (
     HealthCheck,
     HealthServer,
@@ -81,6 +82,7 @@ from threetears.registry.config import (
     get_jwks_request_timeout,
     get_delegated_token_signing_key_ref,
     get_proxy_assertion_signing_key_ref,
+    get_tool_events_max_age,
 )
 from threetears.registry.rbac_authorizer import RbacEvaluatorAuthorizer
 from threetears.registry.rbac_stack import RegistryRbacStack, build_registry_rbac_stack
@@ -407,6 +409,7 @@ class RegistryServer:
         )
         self._heartbeat_timeout = heartbeat_timeout if heartbeat_timeout is not None else get_heartbeat_timeout()
         self._call_timeout = call_timeout if call_timeout is not None else get_call_timeout()
+        self._tool_events_max_age = get_tool_events_max_age()
         self._kv_bucket = kv_bucket
         self._authorizer = authorizer
         self._limit_guard: LimitGuard = limit_guard if limit_guard is not None else AllowAllLimitGuard()
@@ -717,6 +720,10 @@ class RegistryServer:
             self._ensure_result_stream,
             "registry.result_stream_declare",
         )
+        await retry_with_backoff(
+            self._ensure_tool_events_stream,
+            "registry.tool_events_stream_declare",
+        )
 
         self._starting = asyncio.create_task(self._start_handlers(), name="registry-start-handlers")
         await asyncio.wait({self._starting})
@@ -775,6 +782,35 @@ class RegistryServer:
         _logger.info(
             "durable tool-result stream ensured",
             extra={"extra_data": {"stream": stream, "retention_seconds": RESULT_RETENTION_SECONDS}},
+        )
+
+    async def _ensure_tool_events_stream(self) -> None:
+        """declare the stream that holds every tool pod's own events (:mod:`threetears.nats.tool_events`).
+
+        Declared HERE for the reason the result stream is: the registry is the one platform process every
+        deployment runs before a tool pod can register, so a pod never publishes an event into a stream that
+        does not exist. The registry reads nothing from it; each event is for the consumers an operator granted
+        its pod.
+
+        Limits retention bounded by age alone (``THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE``, seven days by
+        default): an event stays until it is that old, read or not, so a consumer that was away catches up from
+        the stream, and its durable consumer's acknowledgements keep it from reading an event twice. On memory
+        storage like every stream the platform declares; the client re-creates it after a broker restart.
+
+        :return: nothing
+        :rtype: None
+        :raises RuntimeError: when invoked before NATS is connected
+        """
+        if self._nc is None:
+            raise RuntimeError("_ensure_tool_events_stream invoked before NATS connected")
+        stream = await self._nc.ensure_jetstream_stream(
+            name=TOOL_EVENTS_STREAM_SUFFIX,
+            subjects=[str(Subjects.tool_pod_events_wildcard())],
+            max_age_seconds=self._tool_events_max_age,
+        )
+        _logger.info(
+            "tool pod events stream ensured",
+            extra={"extra_data": {"stream": stream, "max_age_seconds": self._tool_events_max_age}},
         )
 
     async def _start_handlers(self) -> None:

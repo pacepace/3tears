@@ -3002,3 +3002,185 @@ class TestTheEpochChangeLogIsGrantedBesideTheEpochBucket:
         assert writers == {Principal.HUB, Principal.GATEWAY}
         assert Principal.AGENT_POD in readers
         assert Principal.REGISTRY in readers
+
+
+#: the stream every tool pod's own events are captured by, as the registry declares it
+_TOOL_EVENTS = f"{_NS}-tool-events"
+
+
+def _tool_event_consumers(perm: PrincipalPermissions) -> list[JsResource]:
+    """every resource a principal holds on the tool-events stream.
+
+    :param perm: the principal's permissions
+    :ptype perm: PrincipalPermissions
+    :return: its resources named for the stream
+    :rtype: list[JsResource]
+    """
+    return [resource for resource in perm.js_resources if resource.name == _TOOL_EVENTS]
+
+
+class TestToolPodOwnEvents:
+    """a tool pod publishes its own events under its own id; only an agent granted that pod reads them.
+
+    ``{ns}.tools.events.{pod}.{event}`` is captured by the ``{ns}-tool-events`` stream. The pod's grant is its own
+    subtree, so the broker is what keeps one pod from publishing as another; a consumer reads through a named
+    consumer whose filter, in the create subject, is one granted pod's subtree.
+    """
+
+    def test_the_subjects_are_the_family(self) -> None:
+        assert str(Subjects.tool_pod_events(_POD_A, "deliveries")) == f"{_NS}.tools.events.{_POD_A}.deliveries"
+        assert str(Subjects.tool_pod_events_pod_wildcard(_POD_A)) == f"{_NS}.tools.events.{_POD_A}.*"
+        assert str(Subjects.tool_pod_events_wildcard()) == f"{_NS}.tools.events.>"
+        assert str(Subjects.tool_pod_events(_POD_A, "deliveries", namespace="other")).startswith("other.tools.events.")
+
+    def test_a_pod_id_is_canonicalised(self) -> None:
+        """a pod given in upper case or as bare hex still names its one subtree."""
+        for spelling in (_POD_A.upper(), uuid.UUID(_POD_A).hex, uuid.UUID(_POD_A)):
+            assert str(Subjects.tool_pod_events(spelling, "x")) == f"{_NS}.tools.events.{_POD_A}.x"
+
+    @pytest.mark.parametrize("pod", ["not-a-uuid", "*", ">", f"{_POD_A}.{_POD_B}", ""])
+    def test_a_pod_id_that_is_not_a_uuid_is_refused(self, pod: str) -> None:
+        with pytest.raises(ValueError):
+            Subjects.tool_pod_events(pod, "deliveries")
+        with pytest.raises(ValueError):
+            Subjects.tool_pod_events_pod_wildcard(pod)
+
+    @pytest.mark.parametrize("event", ["", "a.b", "*", ">", "a b", "a\tb"])
+    def test_an_event_that_is_not_one_plain_token_is_refused(self, event: str) -> None:
+        """a consumer filters on one token after the pod; an event of any other shape would never reach it."""
+        with pytest.raises(ValueError):
+            Subjects.tool_pod_events(_POD_A, event)
+
+    def test_a_tool_pod_may_publish_its_own_events(self) -> None:
+        perm = build_permissions(Principal.TOOL_POD, pod_id=_POD_A)
+        assert str(Subjects.tool_pod_events_pod_wildcard(_POD_A)) in perm.publish
+        own = str(Subjects.tool_pod_events(_POD_A, "deliveries"))
+        assert any(_subject_matches(p, own) for p in perm.publish)
+        assert any(_subject_matches(p, own) for p in _minted_publish(perm))
+
+    def test_a_tool_pod_may_not_publish_another_pods_events(self) -> None:
+        perm = build_permissions(Principal.TOOL_POD, pod_id=_POD_A)
+        other = str(Subjects.tool_pod_events(_POD_B, "deliveries"))
+        assert not any(_subject_matches(p, other) for p in perm.publish)
+        assert not any(_subject_matches(p, other) for p in _minted_publish(perm))
+        events = [p for p in perm.publish if p.startswith(f"{_NS}.tools.events.")]
+        assert events == [str(Subjects.tool_pod_events_pod_wildcard(_POD_A))]
+
+    def test_a_tool_pod_reads_no_pods_events(self) -> None:
+        """no subscribe on the family, and no resource on the stream: a pod reads not even its own events."""
+        perm = build_permissions(Principal.TOOL_POD, pod_id=_POD_A)
+        for pod in (_POD_A, _POD_B):
+            event = str(Subjects.tool_pod_events(pod, "deliveries"))
+            assert not any(_subject_matches(p, event) for p in perm.subscribe), pod
+        assert not [p for p in perm.subscribe if p.startswith(f"{_NS}.tools.events.")]
+        assert _tool_event_consumers(perm) == []
+
+    @pytest.mark.parametrize("principal", list(Principal))
+    def test_no_principal_subscribes_the_family(self, principal: Principal) -> None:
+        """the events are read only through the stream, where a consumer's filter is pinned to its grant."""
+        perm = _build(principal)
+        event = str(Subjects.tool_pod_events(_POD_A, "deliveries"))
+        assert not any(_subject_matches(p, event) for p in perm.subscribe), principal
+
+    def test_an_ungranted_agent_gets_nothing_on_the_stream(self) -> None:
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1)
+        assert _tool_event_consumers(perm) == []
+        nothing: tuple[tuple[str, ...], list[str]] = ((), [])
+        for empty in nothing:
+            granted_none = build_permissions(
+                Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=empty
+            )
+            assert granted_none == perm
+
+    def test_a_granted_agent_consumes_exactly_its_granted_pod(self) -> None:
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[_POD_A])
+        assert _tool_event_consumers(perm) == [
+            JsResource.stream_consumer(_TOOL_EVENTS, filter_subject=f"{_NS}.tools.events.{_POD_A}.*")
+        ]
+        (consumer,) = _tool_event_consumers(perm)
+        assert consumer.capability is JsCapability.STREAM_CONSUMER
+        assert consumer.filter_subject is not None
+        assert _subject_matches(consumer.filter_subject, str(Subjects.tool_pod_events(_POD_A, "deliveries")))
+        assert not _subject_matches(consumer.filter_subject, str(Subjects.tool_pod_events(_POD_B, "deliveries")))
+
+    def test_the_minted_grant_is_the_one_named_consumer_create(self) -> None:
+        """the JWT carries exactly the named create filtered on the pod, and no other verb on the stream."""
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[_POD_A])
+        on_stream = [p for p in _minted_publish(perm) if _TOOL_EVENTS in p]
+        assert on_stream == [f"$JS.API.CONSUMER.CREATE.{_TOOL_EVENTS}.*.{_NS}.tools.events.{_POD_A}.*"]
+        assert on_stream == js_api_grants_for_stream(
+            _TOOL_EVENTS,
+            capability=JsCapability.STREAM_CONSUMER,
+            filter_subject=f"{_NS}.tools.events.{_POD_A}.*",
+        )
+
+    def test_each_granted_pod_is_one_consumer_grant(self) -> None:
+        perm = build_permissions(
+            Principal.AGENT_POD,
+            agent_id=_AGENT_A,
+            pod_id=_POD_1,
+            tool_pod_event_grants=[_POD_A, uuid.UUID(_POD_B), _POD_A.upper()],
+        )
+        assert [r.filter_subject for r in _tool_event_consumers(perm)] == [
+            f"{_NS}.tools.events.{_POD_A}.*",
+            f"{_NS}.tools.events.{_POD_B}.*",
+        ]
+
+    @pytest.mark.parametrize("pod", ["*", ">", "not-a-uuid", f"{_POD_A}.x", ""])
+    def test_a_granted_id_that_is_not_a_uuid_is_refused(self, pod: str) -> None:
+        """a ``*`` rendered into the filter would read every pod's events."""
+        with pytest.raises(ValueError, match="tool_pods.id"):
+            build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[pod])
+
+    @pytest.mark.parametrize("principal", [p for p in Principal if p is not Principal.AGENT_POD])
+    def test_another_principal_may_not_be_granted_a_pods_events(self, principal: Principal) -> None:
+        with pytest.raises(ValueError, match="only an agent pod"):
+            build_permissions(principal, **_IDS[principal], tool_pod_event_grants=[_POD_A])
+
+    @pytest.mark.parametrize("principal", [p for p in Principal if p is not Principal.REGISTRY])
+    def test_only_the_registry_declares_the_stream(self, principal: Principal) -> None:
+        """the registry declares it at startup; any other principal holds at most a consumer filtered on one pod."""
+        registry = _build(Principal.REGISTRY)
+        assert JsResource.stream(_TOOL_EVENTS) in registry.js_resources
+        for resource in _tool_event_consumers(_build(principal)):
+            assert resource.capability is JsCapability.STREAM_CONSUMER, principal
+
+    def test_a_grant_is_rederived_identically(self) -> None:
+        """the consumer grant is a function of the operator's declaration, so a credential renewal re-mints it."""
+        first = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[_POD_A])
+        second = build_permissions(
+            Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, conn_id="renewed", tool_pod_event_grants=[_POD_A]
+        )
+        assert _tool_event_consumers(first) == _tool_event_consumers(second)
+
+
+class TestAnAgentReceivesItsOwnCallUpdates:
+    """an agent calling a tool through the registry with updates asked for receives them on its own subtree.
+
+    The registry relays a call's progress and log entries to ``{ns}.tools.updates.{caller}.{call}``, named with the
+    caller's verified id. A tool pod caller held that grant; an agent caller did not, so its subscription was
+    accepted by the broker and received nothing.
+    """
+
+    def test_an_agent_subscribes_its_own_updates(self) -> None:
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_A)
+        assert str(Subjects.tools_updates_caller_subtree(_AGENT_A)) in perm.subscribe
+        own = str(Subjects.tools_updates(_AGENT_A, uuid.uuid4()))
+        assert any(_subject_matches(p, own) for p in perm.subscribe)
+
+    def test_an_agent_may_not_subscribe_another_callers_updates(self) -> None:
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_A)
+        for caller in (_AGENT_B, _POD_A, _POD_B):
+            other = str(Subjects.tools_updates(caller, "x"))
+            assert not any(_subject_matches(p, other) for p in perm.subscribe), caller
+
+    def test_the_grant_is_named_with_the_authenticated_agent_not_the_pod(self) -> None:
+        """the connect-name pod id is the caller's to choose; the agent id is the one the callout verified."""
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_A)
+        updates = [p for p in perm.subscribe if p.startswith(f"{_NS}.tools.updates.")]
+        assert updates == [str(Subjects.tools_updates_caller_subtree(_AGENT_A))]
+
+    def test_the_agent_may_dead_letter_its_updates_subscription_and_publishes_nothing_else_there(self) -> None:
+        perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_A)
+        assert not [p for p in perm.publish if p.startswith(f"{_NS}.tools.updates.")]
+        assert str(Subjects.deadletter(str(Subjects.tools_updates_caller_subtree(_AGENT_A)))) in perm.publish

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 
+from threetears.nats.tool_events import TOOL_EVENTS_RETENTION_SECONDS
 from threetears.observe import get_logger
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "get_proxy_assertion_signing_key_ref",
     "get_nats_proxy_timeout_ms",
     "get_probe_timeout",
+    "get_tool_events_max_age",
 ]
 
 log = get_logger(__name__)
@@ -168,6 +170,32 @@ def get_probe_timeout() -> float:
                 _PLATFORM_DEFAULT_PROBE_TIMEOUT,
             )
     return _PLATFORM_DEFAULT_PROBE_TIMEOUT
+
+
+def get_tool_events_max_age() -> float:
+    """read how long the tool-events stream keeps a tool pod's event, from environment or the platform default.
+
+    env var: THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE (seconds). An event older than this is discarded whether or
+    not its consumer read it, so it bounds how long a consumer may be away and still catch up. The registry
+    re-declares the stream with this value at every start, so a changed value updates the live stream in place.
+
+    :return: the stream's max age in seconds; the default (seven days) when unset, not a number, or not positive
+    :rtype: float
+    """
+    raw = os.environ.get("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE")
+    if raw is not None:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+        log.warning(
+            "invalid THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE=%r, using default %.1f",
+            raw,
+            TOOL_EVENTS_RETENTION_SECONDS,
+        )
+    return TOOL_EVENTS_RETENTION_SECONDS
 
 
 def get_mcp_timeout() -> float:

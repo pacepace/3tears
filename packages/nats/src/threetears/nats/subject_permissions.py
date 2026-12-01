@@ -46,6 +46,12 @@ scope to ``{owner_scope}.{table}.>`` -- never the agent's whole scope, which als
 conversations and memory. It may also hold one :attr:`JsCapability.KV_BUCKET_KEYS` record per
 granted coordination bucket of that agent (:class:`AgentBucketGrant`): the WHOLE named bucket
 ``{ns}-{owner_scope}-{suffix}``, through key-addressed calls only.
+
+A tool pod publishes its OWN events (``{ns}.tools.events.{pod}.{event}``, :mod:`threetears.nats.tool_events`) under
+its verified id alone, into the ``{ns}-tool-events`` stream the registry declares. No principal subscribes the
+family: an agent pod an operator granted a pod's events (``build_permissions(..., tool_pod_event_grants=...)``)
+holds one :attr:`JsCapability.STREAM_CONSUMER` record per granted pod, filtered to that pod's subtree, and reads
+nothing else from the stream.
 """
 
 from __future__ import annotations
@@ -60,6 +66,7 @@ from uuid import UUID
 
 from threetears.nats.result_delivery import result_stream_name
 from threetears.nats.subjects import Subjects, get_default_namespace, sanitize_subject_segment
+from threetears.nats.tool_events import tool_events_stream_name
 
 __all__ = [
     "AGENT_POD_PLATFORM_BUCKET_SUFFIXES",
@@ -1357,6 +1364,7 @@ def build_permissions(
     object_store: bool = False,
     delta_files: bool = False,
     epoch_change_grants: Sequence[EpochChangeGrant] | None = None,
+    tool_pod_event_grants: Sequence[str | UUID] | None = None,
 ) -> PrincipalPermissions:
     """resolve the concrete allow-list for one connecting principal.
 
@@ -1420,17 +1428,27 @@ def build_permissions(
         host that does not yet name them. Ignored for every other principal: the platform services read
         every tenant
     :ptype epoch_change_grants: Sequence[EpochChangeGrant] | None
+    :param tool_pod_event_grants: the ``tool_pods.id`` of each tool pod whose own events this agent reads -- the
+        operator's declaration on the agent's registry row, resolved by the auth callout exactly as
+        ``coordination_buckets`` is, and never derived from anything a pod sends. Each becomes one
+        :attr:`JsCapability.STREAM_CONSUMER` record on the ``{ns}-tool-events`` stream, filtered to
+        ``{ns}.tools.events.{pod}.*``; see :func:`_tool_pod_event_resources`. Only a :attr:`Principal.AGENT_POD`
+        may hold it. Omitting it grants none, which is what every pre-existing caller gets
+    :ptype tool_pod_event_grants: Sequence[str | UUID] | None
     :return: the resolved permissions
     :rtype: PrincipalPermissions
-    :raises ValueError: when ``object_store`` or ``delta_files`` is asked for another principal, when a required id for the principal is missing, when a declared
+    :raises ValueError: when ``object_store``, ``delta_files`` or ``tool_pod_event_grants`` is asked for another
+        principal, when a required id for the principal is missing, when a declared
         coordination bucket suffix is malformed or the declaration exceeds
-        :data:`MAX_COORDINATION_BUCKETS`, or when one agent table or one agent bucket is granted
-        twice
+        :data:`MAX_COORDINATION_BUCKETS`, when one agent table or one agent bucket is granted
+        twice, or when a granted tool pod id is not a uuid
     """
     if object_store and principal is not Principal.TOOL_POD:
         raise ValueError(f"only a tool pod may hold an Object Store of its own, not a {principal.value}")
     if delta_files and principal is not Principal.TOOL_POD:
         raise ValueError(f"only a tool pod may ask and serve delta-file recreates, not a {principal.value}")
+    if tool_pod_event_grants and principal is not Principal.AGENT_POD:
+        raise ValueError(f"only an agent pod may be granted a tool pod's events, not a {principal.value}")
     permissions = _RESOLVERS[principal](
         agent_id=agent_id,
         pod_id=pod_id,
@@ -1446,7 +1464,40 @@ def build_permissions(
         permissions = _with_delta_file_recreates(permissions)
     if epoch_change_grants is not None and principal in (Principal.AGENT_POD, Principal.TOOL_POD):
         permissions = _with_epoch_change_grants(permissions, epoch_change_grants)
+    if tool_pod_event_grants:
+        permissions = dataclasses.replace(
+            permissions,
+            # LAST, so a reader sees the agent's fixed grants and its declared ones before these
+            js_resources=(*permissions.js_resources, *_tool_pod_event_resources(tool_pod_event_grants)),
+        )
     return permissions
+
+
+def _tool_pod_event_resources(grants: Sequence[str | UUID]) -> tuple[JsResource, ...]:
+    """one consumer grant on the tool-events stream per tool pod whose events an agent was granted.
+
+    Each filter is the pod's own subtree, ``{ns}.tools.events.{pod}.*``, built by the same builder as the pod's
+    publish grant, so the two cannot name different subtrees. The pod id is canonicalised there; one that is not
+    a uuid is refused rather than rendered, because a token rendered from anything else -- a ``*`` above all --
+    would read every pod's events.
+
+    :param grants: the granted pods' ``tool_pods.id``
+    :ptype grants: Sequence[str | UUID]
+    :return: one :attr:`JsCapability.STREAM_CONSUMER` record per distinct pod, in declaration order
+    :rtype: tuple[JsResource, ...]
+    :raises ValueError: if a granted id is not a uuid
+    """
+    stream = tool_events_stream_name()
+    filters: dict[str, None] = {}
+    for pod in grants:
+        try:
+            filters[str(Subjects.tool_pod_events_pod_wildcard(pod))] = None
+        except ValueError as exc:
+            raise ValueError(
+                f"a tool pod's events are granted by its tool_pods.id, a uuid; got {pod!r}. a token rendered from "
+                f"anything else is not provably one pod's"
+            ) from exc
+    return tuple(JsResource.stream_consumer(stream, filter_subject=filter_subject) for filter_subject in filters)
 
 
 def _with_epoch_change_grants(
@@ -1868,6 +1919,10 @@ def _agent_pod(
         # calls. the ``{instance}`` tail keeps replicas of the same agent independently routable.
         str(Subjects.tools_internal_agent_subtree(a)),  # proxied calls to its own in-process tools
         str(Subjects.tools_probe_agent_subtree(a)),  # the registry's reachability probe for its own pods
+        # a call this agent makes through the registry with updates asked for: the registry relays the tool's
+        # progress and log entries here, on the agent's OWN subtree, named with the AUTHENTICATED agent id (never the
+        # connect-name pod id), and refuses a caller-supplied subject that names anyone else
+        str(Subjects.tools_updates_caller_subtree(a)),
         # nothing publishes the acl invalidation subjects any more (epoch-task-06 contract: the access
         # tables' row broadcasts and write generations are the only invalidation). Still granted to an
         # agent pod, and to nobody else, for one reason: an SDK pod a release back still subscribes at
@@ -2119,6 +2174,11 @@ def _tool_pod(
         # results are, so no pod can push an update into another pod's call. Core NATS and best effort; only the
         # registry subscribes, and it relays to the caller
         str(Subjects.tools_progress_pod_wildcard(p)),
+        # the pod's OWN events, outside any call, into the ``{ns}-tool-events`` stream the registry declares: a
+        # JetStream publish is a core publish acknowledged on this pod's inbox, so it needs no JetStream grant.
+        # Under its VERIFIED id alone, so no pod can publish an event under another pod's id; and no consumer
+        # grant on the stream, since a tool pod reads no pod's events, its own included
+        str(Subjects.tool_pod_events_pod_wildcard(p)),
         # a tool pod gets no hub handshake, so it learns its credential's lifetime from the server
         # that will end the connection at expiry. A pod that guessed longer than the hub minted
         # renewed after the server had already closed it, and crash-looped.
@@ -2331,6 +2391,9 @@ def _registry(
             # permits -- a live conflict with the narrowing above, and the reason capability is a
             # per-resource decision rather than a per-principal one.
             JsResource.stream(result_stream_name()),
+            # the tool pods' own events: the registry DECLARES this stream at startup, as it declares the result
+            # stream, and reads nothing from it -- each event is for the consumers an operator granted its pod
+            JsResource.stream(tool_events_stream_name()),
         ),
     )
 

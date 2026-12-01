@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats, registry, core: a tool pod's own events reach the agents granted that pod, durably
+
+**Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`
+(`{ns}.tools.events.{pod_id}.{event}`; `pod_id` is the pod's `tool_pods.id`, canonicalised, and `event` is one token
+of letters, digits, `-` and `_`), with `Subjects.tool_pod_events_pod_wildcard(pod_id)` (`{ns}.tools.events.{pod_id}.*`)
+and `Subjects.tool_pod_events_wildcard()` (`{ns}.tools.events.>`). A tool pod's minted grant publishes its own subtree
+and no other pod's. The registry declares the `{ns}-tool-events` stream over the family at startup
+(`threetears.nats.tool_events`: `TOOL_EVENTS_STREAM_SUFFIX`, `TOOL_EVENTS_RETENTION_SECONDS`,
+`tool_events_stream_name()`), limits retention with a max age of `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds
+(`threetears.registry.config.get_tool_events_max_age`, seven days by default). The pod publishes with
+`NatsClient.jetstream_publish(..., headers={"Nats-Msg-Id": <its event id>})` and counts an event published once the
+`PubAck` arrives. **Added:** `build_permissions(..., tool_pod_event_grants: Sequence[str | UUID] | None = None)`, the
+`tool_pods.id` of each pod whose events an agent pod reads, as the operator declared them on the agent's row: each
+becomes one `JsCapability.STREAM_CONSUMER` grant on the stream filtered to that pod's subtree, so the agent creates a
+named consumer (durable if it likes) with that filter in its create subject and reads nothing else. Refused
+(`ValueError`) for any other principal and for an id that is not a uuid. A host's auth callout passes it to enable
+the grant; omitted, nothing changes. The registry principal's grant names the stream; the L2 sizing declares its kind
+(`tool-events`, kept).
+
+**Fixed:** an agent pod's minted grant now subscribes its own `{ns}.tools.updates.{agent_id}.*` subtree
+(`Subjects.tools_updates_caller_subtree`, named with the authenticated agent id), so an agent that calls a tool
+through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
+accepted the subscription and delivered nothing.
+
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
