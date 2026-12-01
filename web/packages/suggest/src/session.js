@@ -75,7 +75,7 @@ export function step(state, event, time) {
   };
   switch (event.type) {
     case "ask": {
-      const context = event.context ?? {}, limit = event.limit ?? 10, q = s.question;
+      const { context = {}, limit = 10 } = event, q = s.question;
       if (q !== null && q.text === event.text && q.limit === limit && same(q.context, context)) break;
       const moved = q !== null && !same(q.context, context);
       s.question = { text: event.text, context: structuredClone(context), limit };
@@ -91,7 +91,7 @@ export function step(state, event, time) {
         if (h.due !== null && now >= h.due) {
           const q = /** @type {NonNullable<State["question"]>} */ (s.question);
           s.number += 1; h.out = s.number; h.due = null; h.ends = now + s.sources[i].give_up;
-          sends.push({ do: "send", source: s.sources[i].name, number: s.number, question: suggestQuestion(q.text, { limit: q.limit, context: q.context }) });
+          sends.push({ do: "send", source: s.sources[i].name, number: s.number, question: suggestQuestion(q.text, { limit: q.limit, context: structuredClone(q.context) }) });
         } else if (h.out !== null && h.ends !== null && now >= h.ends) { cancel(i); drop(i); h.failed = "gave_up"; }
       });
       break;
@@ -131,17 +131,17 @@ export function step(state, event, time) {
   const times = s.held.flatMap((h) => [h.due, h.ends]).filter((t) => t !== null);
   /** @type {Effect[]} */
   const effects = [...cancels, ...sends];
-  if (times.length > 0) effects.push({ do: "wake_in", ms: Math.max(0, Math.min(...times) - now) });
+  if (times.length > 0) effects.push({ do: "wake_in", ms: Math.min(2147483647, Math.max(0, Math.min(...times) - now)) });
   return [s, effects];
 }
 
 /** @param {State} state */
 export function snapshot(state) {
-  return {
+  return structuredClone({
     text: state.question === null ? null : state.question.text,
     sources: state.sources.map((source, i) => {
       const h = state.held[i];
       return { name: source.name, asking: h.due !== null || h.out !== null, rows: h.rows ?? [], old: h.old, failed: h.failed, ...(h.said ?? {}) };
     }),
-  };
+  });
 }

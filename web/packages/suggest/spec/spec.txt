@@ -17,16 +17,16 @@ TERMS
   white space the code points U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029,
               U+202F, U+205F and U+3000. No others, and never a runtime's own idea of it.
   trimmed     without the white space at its two ends.
-  word        an open vocabulary: a reader that does not know one reads it as the rule beside it says, and never fails
-              for it.
 
 PART ONE: THE CONTRACT
 
 1. Messages
 
   Messages are JSON, in UTF-8. Every question and every answer has `v`, the number 1; a failure has none. A reader ignores a
-  member it does not know. A body that is not UTF-8, begins with a byte order mark, or holds NaN or an infinity is not
-  JSON. Of a member written twice the last counts. A body of more than 262144 bytes is not read: it is a failure, code
+  member it does not know. A body that is not UTF-8, begins with a byte order mark, or holds the words NaN, Infinity or
+  -Infinity as a value is not JSON. A number too large for a double is a value that is not whole. A surrogate on its own in a
+  body is one code point. Of a member written twice the last counts. A body nested more than 64 deep may be read as not
+  JSON. A body of more than 262144 bytes is not read: it is a failure, code
   `too_large`, whatever its status and whatever it holds.
 
   Suggest question   {"v": 1, "ask": "suggest", "text": TEXT, "limit": N, "context": OBJECT}
@@ -34,10 +34,11 @@ PART ONE: THE CONTRACT
   Failure            {"error": {"code": STRING, "message": STRING, "retry_after_ms": N}}
 
   `limit` is whole, 1 to 100; absent it is 10. `kinds` is an array of strings; absent, it is left out. `context` is an
-  object; absent it is an empty one. `context`, as ECMAScript's JSON.stringify writes it and in UTF-8, is at most 4096
+  object; absent it is an empty one. A question is made of the members it has above and nothing else. `context`, as ECMAScript's JSON.stringify writes it and in UTF-8, is at most 4096
   bytes. What may not be a question is refused, and the refusal is the first of these that is so: `invalid`, a
-  broken text; `too_long`, a text of more than 256 code points; `limit`; `context`; `kinds`. A refusal holds that word
-  and never the text. Every question is POSTed; no question is ever in an address.
+  text that is broken or is not a string; `too_long`, a text of more than 256 code points; `limit`; `context`; `kinds`. A refusal holds that word
+  and never the text. A sender of an answer keeps the pieces of a label, and of a `via`, to 512 code points together, and the
+  whole body to 262144 bytes; the schemas cannot say either. Every question is POSTed; no question is ever in an address.
 
 2. What a client reads of a suggest answer
 
@@ -73,7 +74,7 @@ PART ONE: THE CONTRACT
 4. Acting
 
   An app lists the hows it acts on. Unless it says otherwise the list is `id` and `name`. A client acts only on `one`
-  whose `how` is in the list, and then on its one row. No `how` is never in the list, whatever the list holds. What it does
+  whose `how` is in the list, and then on its one row. A `how` that is absent is in no list. What it does
   is `act`, with its one `row`; or, with the answer's `rows` to show and never act on, `offer` (a `one` not acted on, and
   `several`), `none` (nothing found, its rows the close ones) or `unsure`. `none` and `unsure` are never shown as each
   other.
@@ -107,6 +108,8 @@ PART TWO: THE SESSION
 7. Sources
 
   A session is made for a list of sources, in an order that never changes. Each has a `name`, and:
+
+  All but `empty` and `keep` are given.
 
     `wait`      milliseconds after the last `ask` that changed anything, before it is asked.
     `least`     how many code points of the trimmed text it needs.
@@ -151,7 +154,7 @@ PART TWO: THE SESSION
       number is out for that source it is cleared, the rows and what was said go, and the failure code is that code.
       Otherwise nothing else happens.
   retry(source)
-      If the source has a failure code, no number out and is not due, the failure code goes and it is due at the later of
+      As for every event of a source, one that names no source of the session does nothing. If the source has a failure code, no number out and is not due, the failure code goes and it is due at the later of
       now and the time not to ask before. Otherwise nothing.
   open
       If there is a question, each source that has no number out, is not due and has no rows (an array of none is rows) goes
@@ -166,16 +169,19 @@ PART TWO: THE SESSION
 
 9. Effects
 
-  In this order: for `cancel`, in the order of the sources, and for `send`, in the order of the sources; then `wake_in`.
+  In this order: every `cancel`, in the order of the sources; then every `send`, in the order of the sources; then `wake_in`.
   `send(source, number, question)`, where the question is a suggest question of section 1 made from the three.
   `cancel(source, number)`.
   `wake_in(ms)` is sent last, after every event but `close` and one on a closed session, where any source is due or is to
-  be given up: the milliseconds, 0 or more, from now to the earliest of those times. It replaces the one before, so a
-  timer that fires early is set again. A step that has nothing waiting sends none.
+  be given up: the milliseconds from now to the earliest of those times, at least 0 and at most 2147483647 (a timer may not hold more;
+  one that fires early is set again). It replaces the one before, so a
+  timer that fires early is set again too. A step that has nothing waiting sends none.
 
   The number begins at 0, goes up by one for each `send` of any source, and never starts again, `stop` included.
 
 10. Snapshot
+
+  A snapshot, and what an effect carries, are the caller's own: changing them changes no state.
 
   `text`, the question's or null. `sources`, for each in order: `name`, `asking`, `rows` (an array, empty where it has none),
   `old`, `failed` (a code or null), and of what its answer said, `searched` and `more`, and `reason`, `as_of`, `data` and
@@ -192,7 +198,9 @@ PART TWO: THE SESSION
 
   A case of the contract has `read`: `suggest` and `resolve` read a `status` (a number, or null for none) and a `raw` body (a string, or an array of
   strings each with how often it is repeated),
-  and expect {"answer"} or {"failure"}; `decide` reads an `answer` with `hows` where the app lists them, and expects {"do"}
+  and expect {"answer"}, with `rows`, `searched` and `more` or `outcome` and `rows`, or
+  {"failure"}, with `code`, and in each the rest where there are any; `decide` reads an `answer` with `hows` where the app lists them, and expects {"do"}
   with `row` or `rows`; `suggest_question` and `resolve_question` make a question of `args` and expect {"question"} or
-  {"refused"}; `trimmed` trims. A case of the session has `sources` and `steps`, each `at` a time of the driver's, with an `event`, the
+  {"refused"}; `trimmed` trims the text of `args` and
+  expects {"text"}. A case of the session has `sources` and `steps`, each `at` a time of the driver's, with an `event`, the
   `effects` in order, and sometimes the `snapshot` after.

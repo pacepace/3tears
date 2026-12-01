@@ -39,7 +39,7 @@ const isCount = (x) => typeof x === "number" && Number.isInteger(x) && x >= 0;
 
 /** Why these may not be a question, or null: the first that is so. @param {string} text @param {unknown} limit @param {unknown} context */
 export function refusal(text, limit = 10, context = {}) {
-  if (isBroken(text)) return "invalid";
+  if (typeof text !== "string" || isBroken(text)) return "invalid";
   if (codePoints(text) > MAX_TEXT) return "too_long";
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) return "limit";
   return isObject(context) && bytes(JSON.stringify(context)) <= MAX_CONTEXT_BYTES ? null : "context";
