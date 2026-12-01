@@ -57,10 +57,13 @@ from asyncpg import PostgresError
 from sqlalchemy import MetaData
 
 from threetears.core.collections.base import CasMutation
+from threetears.core.collections.epoch_change import key_text
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
+    BOOL_TYPE,
     BYTES_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
@@ -76,8 +79,16 @@ from threetears.core.coordination.flusher import PeriodicFlusher
 from threetears.core.data.schema import ColumnDef, IndexDef as DdlIndexDef, TableDef
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import DataLayerUnavailableError, L2ScopeNotConfiguredError
+from threetears.core.backends.protocol import GoneMarkingStore
+from threetears.core.ddl.row_epoch import ROW_STAMPED, bucket_epoch_index_name
+from threetears.core.keyed.deletes import delete_before
+from threetears.core.keyed.page import keyset_page
+from threetears.interfaces.keyed.filters import Fragment
+from threetears.interfaces.keyed.page import Sort
 from threetears.nats.errors import KvError
 from threetears.observe import get_logger
+from threetears.core.tenancy import TENANT_BY_SCHEMA
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
     "COORDINATION_TABLE_SCHEMAS",
@@ -119,10 +130,10 @@ STORAGE_FAILURES: Final[tuple[type[Exception], ...]] = (
 #: absence correct, and it is event-driven: every check reads the table's current generation and drops an
 #: absence stamped under an older one, so a revocation on any replica ends it at the next check whatever this
 #: age. The age bounds only a revocation that committed and then never advanced the generation, which the
-#: write-mark reconciler (:mod:`threetears.core.collections.write_marks`) advances from the write's own mark
-#: within its pass interval. So it is sized to the checks it saves, not to that window: fifteen minutes, a
+#: writer's backstop (:mod:`threetears.core.collections.lost_writes`) announces again from the change notes: a
+#: failed advance within its retry, a dead writer's within its heartbeat's stale time. So it is sized to the checks it saves, not to that window: fifteen minutes, a
 #: session's refresh cadence, where the 60 s it was let nearly every refresh's check find its absence gone and
-#: ask L3. A consumer that runs no reconciler shortens it on a subclass (``negative_cache_max_age``).
+#: ask L3. A consumer that runs no backstop shortens it on a subclass (``negative_cache_max_age``).
 _REVOCATION_NEGATIVE_CACHE_SECONDS: Final = 15 * 60.0
 
 #: how often one process sweeps a table's expired rows, and how many it removes per statement.
@@ -165,6 +176,10 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
     live here, so a wave-2 consumer annotating the collection it got from
     :func:`coordination_collection` would otherwise have to import a private name across packages
     or fall back to ``Any`` and lose checking on exactly those calls.
+
+    Each table lives among its owner's tables, in the owner's own schema, so each schema declares
+    ``tenancy=TENANT_BY_SCHEMA``: the class reads it from there, and so does an owner that declares
+    :data:`COORDINATION_TABLE_SCHEMAS` among its tables.
     """
 
     primary_key_column: str | tuple[str, ...] = ("purpose", "key")
@@ -350,7 +365,7 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
                 f"keys would carry no principal segment. wire it with "
                 f"registry.configure(kv_key_scope=threetears.nats.kv_key_scope_for(...))"
             )
-        body = "\x1f".join(str(v) for v in self.normalize_pk(entity_id))
+        body = "\x1f".join(key_text(v) for v in self.normalize_pk(entity_id))
         return f"{scope}.{self.table_name}.{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
 
     @property
@@ -413,9 +428,13 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
         (:meth:`BaseCollection._l2_entry_lifetime`), so the broker removes the entry without
         being asked. This statement is the third tier only.
 
-        **This is the one direct L3 write a negative-caching collection may make**, and it needs
-        no write-generation advance: deleting a row that every tier already reads as absent cannot
-        change any read's answer, and an absent-marker only ever claims absence.
+        **The rows it deletes are settled in every cache, like any other write.** Each page is
+        :func:`~threetears.core.keyed.delete_before` inside this collection's
+        :meth:`~threetears.core.collections.base.BaseCollection.bypassing_write`: the keys the
+        ``DELETE`` returns are evicted from L1 and L2 and the eviction broadcast (a switched-on
+        collection's write generation advances). An expired row already reads as absent, but no
+        cache may hold a row the store deleted (the trust-epoch rule), so the sweep does not argue
+        its way out of settling them.
 
         Raises on a storage failure, so a caller sweeping deliberately sees it;
         :meth:`sweep_expired_if_due`, which this collection's write paths drive, contains it.
@@ -429,18 +448,30 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
         :raises threetears.core.exceptions.DataLayerUnavailableError: on an L3 failure, and
             whatever else the backend raises
         """
-        store = self.l3_pool
-        if store is None or self.expires_at_column is None:
+        if self.l3_pool is None or self.expires_at_column is None:
             # a table whose rows never expire has nothing for this statement to find.
             return 0
         cutoff = now or datetime.now(UTC)
         table = self.table_name
-        deleted = await store.execute(
-            f"DELETE FROM {table} WHERE (purpose, key) IN ("  # noqa: S608 - table name is a declared literal
-            f"SELECT purpose, key FROM {table} WHERE expires_at IS NOT NULL AND expires_at < $1 LIMIT {int(batch)})",
-            cutoff,
+        if self.schema.stamps_epoch:
+            rows = await self._mark_expired_gone(cutoff, int(batch))
+            log.info(
+                "coordination expiry sweep",
+                extra={"extra_data": {"table": table, "rows_deleted": rows, "cutoff": cutoff.isoformat()}},
+            )
+            return rows
+        # the expired rows, oldest first, found through the table's expiry index (each names this sweep its purpose);
+        # one page a sweep: the throttle (sweep_expired_if_due) runs it again after the interval
+        swept = await delete_before(
+            self.schema.name,
+            collection=self,
+            key=("purpose", "key"),
+            column="expires_at",
+            before=cutoff,
+            page=int(batch),
+            most_pages=1,
         )
-        rows = _rows_affected(deleted)
+        rows = swept.deleted
         # Logged even at zero: an operator looking at a growing table needs to tell "sweeping,
         # nothing expired" from "never sweeping" and from "sweeping and failing".
         log.info(
@@ -448,6 +479,49 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
             extra={"extra_data": {"table": table, "rows_deleted": rows, "cutoff": cutoff.isoformat()}},
         )
         return rows
+
+    async def _mark_expired_gone(self, cutoff: datetime, batch: int) -> int:
+        """one page of a stamped table's expired rows marked gone in place, never deleted (append-only L3, decision
+        2: a real delete leaves nothing for a restore to find): the oldest ``batch`` live rows whose expiry has passed,
+        read through the table's expiry index (a keyed page, its live rows alone), each marked gone by the store's
+        ``mark_gone`` (one keyed ``UPDATE``, its epoch risen past a fresh stamp) inside :meth:`bypassing_write`, so
+        every cache of them is settled as a deleted row's is. Quiet-time cleanup removes a gone row once it is below
+        the restore window (``stamped_cleanup.clear_stamped_gone``).
+
+        :param cutoff: the moment to compare expiries against
+        :ptype cutoff: datetime
+        :param batch: the most rows to mark in one statement
+        :ptype batch: int
+        :return: the rows marked gone
+        :rtype: int
+        :raises ValueError: when the store cannot mark a key gone
+        """
+        page = await keyset_page(
+            self.required_l3_pool,
+            self.schema.name,
+            columns=("purpose", "key", "expires_at"),
+            by={},
+            where=[Fragment('"expires_at" < $1', (cutoff,))],
+            order=[Sort("expires_at"), Sort("purpose"), Sort("key")],
+            limit=batch,
+            records=True,
+        )
+        keys = [(row["purpose"], row["key"]) for row in page.rows]
+        if not keys:
+            return 0
+        store = self._durable_store()
+        if not isinstance(store, GoneMarkingStore):
+            raise ValueError(f"{self.table_name}: a stamped table's sweep marks keys gone, and its store cannot")
+        async with self.bypassing_write(*keys):
+            await store.mark_gone(
+                self.schema.name,
+                keys,
+                epoch=CallerTransaction.stamp_for(None, self.table_name),
+                scope=None,
+                max_rows=batch,
+                conn=None,
+            )
+        return len(keys)
 
     async def sweep_expired_if_due(self) -> int:
         """run :meth:`sweep_expired` at most once per interval in this process, failures contained.
@@ -481,24 +555,6 @@ class CoordinationCollection(SchemaBackedCollection[CoordinationRow]):
             return 0
 
 
-def _rows_affected(result: Any) -> int:
-    """read a rowcount out of whatever the L3 backend returned.
-
-    asyncpg reports a command tag (``"DELETE 12"``); other backends report an int or nothing.
-
-    :param result: the backend's return value
-    :ptype result: Any
-    :return: rows affected, 0 when it cannot be read
-    :rtype: int
-    """
-    if isinstance(result, int):
-        return result
-    if isinstance(result, str):
-        tail = result.rsplit(" ", 1)[-1]
-        return int(tail) if tail.isdigit() else 0
-    return 0
-
-
 class CoordinationCountersCollection(CoordinationCollection):
     """windowed attempt counts: many increments, each cheap, none worth an L3 write on its own."""
 
@@ -506,6 +562,7 @@ class CoordinationCountersCollection(CoordinationCollection):
     expires_at_column: ClassVar[str | None] = "expires_at"
     schema = TableSchema(
         name="coordination_counters",
+        tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         columns=[
             *_common_columns(),
@@ -518,7 +575,22 @@ class CoordinationCountersCollection(CoordinationCollection):
             *l2_order_columns(),
         ],
         cas_column="date_updated",
-        indexes=(SchemaIndex("idx_coordination_counters_expiry", "expires_at"),),
+        indexes=(
+            SchemaIndex(
+                "idx_coordination_counters_expiry_range",
+                "expires_at",
+                asc=("expires_at",),
+                # the sweep's delete, and a stamped table's page of expired rows it marks gone (_mark_expired_gone,
+                # reached for whichever coordination table is ROW_STAMPED)
+                purpose=(
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection.sweep_expired",
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection._mark_expired_gone",
+                ),
+                plan_test="packages/core/tests/integration/test_coordination_expiry_plans.py"
+                "::test_each_expiry_sweep_finds_its_rows_through_its_expiry_index",
+            ),
+        ),
+        l1_eviction=Declared(Policy.KEEP, "written behind: an L1 row may hold an increment L3 has not got yet"),
     )
 
 
@@ -529,6 +601,7 @@ class CoordinationClaimsCollection(CoordinationCollection):
     expires_at_column: ClassVar[str | None] = "expires_at"
     schema = TableSchema(
         name="coordination_claims",
+        tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         columns=[
             *_common_columns(),
@@ -545,7 +618,22 @@ class CoordinationClaimsCollection(CoordinationCollection):
             *l2_order_columns(),
         ],
         cas_column="date_updated",
-        indexes=(SchemaIndex("idx_coordination_claims_expiry", "expires_at"),),
+        indexes=(
+            SchemaIndex(
+                "idx_coordination_claims_expiry_range",
+                "expires_at",
+                asc=("expires_at",),
+                # the sweep's delete, and a stamped table's page of expired rows it marks gone (_mark_expired_gone,
+                # reached for whichever coordination table is ROW_STAMPED)
+                purpose=(
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection.sweep_expired",
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection._mark_expired_gone",
+                ),
+                plan_test="packages/core/tests/integration/test_coordination_expiry_plans.py"
+                "::test_each_expiry_sweep_finds_its_rows_through_its_expiry_index",
+            ),
+        ),
+        l1_eviction=Declared(Policy.KEEP, "written behind: an L1 row may hold a claim L3 has not got yet"),
     )
 
 
@@ -558,7 +646,13 @@ class CoordinationRevocationsCollection(CoordinationCollection):
     negative_cache_max_age: ClassVar[timedelta | None] = timedelta(seconds=_REVOCATION_NEGATIVE_CACHE_SECONDS)
     schema = TableSchema(
         name="coordination_revocations",
+        tenancy=TENANT_BY_SCHEMA,
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and an expiry sweep marks a row gone in place
+        # (sweep_expired), so the restore hears it. Stamped, not versioned: a revocation is written in place (its
+        # moment moved on), a key at a time, by no writer that takes a scope's turn. Coordination v007 stamps it
+        row_epoch=ROW_STAMPED,
         primary_key=("purpose", "key"),
         columns=[
             *_common_columns(),
@@ -568,7 +662,24 @@ class CoordinationRevocationsCollection(CoordinationCollection):
             Column("revoked_at", DATETIMETZ_TYPE),
         ],
         cas_column="date_updated",
-        indexes=(SchemaIndex("idx_coordination_revocations_expiry", "expires_at"),),
+        indexes=(
+            SchemaIndex(
+                "idx_coordination_revocations_expiry_range",
+                "expires_at",
+                asc=("expires_at",),
+                # the sweep's delete, and a stamped table's page of expired rows it marks gone (_mark_expired_gone,
+                # reached for whichever coordination table is ROW_STAMPED)
+                purpose=(
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection.sweep_expired",
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection._mark_expired_gone",
+                ),
+                plan_test="packages/core/tests/integration/test_coordination_expiry_plans.py"
+                "::test_each_expiry_sweep_finds_its_rows_through_its_expiry_index",
+            ),
+        ),
+        l1_eviction=Declared(
+            Policy.EVICTABLE, "synchronous writes; rows cached on a read by key; a miss reads L2/L3 and refills"
+        ),
     )
 
 
@@ -588,11 +699,29 @@ class CoordinationRedemptionsCollection(CoordinationCollection):
     expires_at_column: ClassVar[str | None] = "expires_at"
     schema = TableSchema(
         name="coordination_redemptions",
+        tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         # mutated only through l2_cas_mutate, whose L3 persists are fenced on this order.
         columns=[*_common_columns(), *l2_order_columns()],
         cas_column="date_updated",
-        indexes=(SchemaIndex("idx_coordination_redemptions_expiry", "expires_at"),),
+        indexes=(
+            SchemaIndex(
+                "idx_coordination_redemptions_expiry_range",
+                "expires_at",
+                asc=("expires_at",),
+                # the sweep's delete, and a stamped table's page of expired rows it marks gone (_mark_expired_gone,
+                # reached for whichever coordination table is ROW_STAMPED)
+                purpose=(
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection.sweep_expired",
+                    "packages/core/src/threetears/core/coordination/tables.py::CoordinationCollection._mark_expired_gone",
+                ),
+                plan_test="packages/core/tests/integration/test_coordination_expiry_plans.py"
+                "::test_each_expiry_sweep_finds_its_rows_through_its_expiry_index",
+            ),
+        ),
+        l1_eviction=Declared(
+            Policy.EVICTABLE, "synchronous CAS writes; rows cached on a read by key; a miss reads L2/L3 and refills"
+        ),
     )
 
 
@@ -626,6 +755,7 @@ class CoordinationLedgerAccountsCollection(CoordinationCollection):
     l3_write_policy: ClassVar[Literal["synchronous", "write_behind"] | None] = "synchronous"
     schema = TableSchema(
         name="coordination_ledger_accounts",
+        tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         columns=[
             *_common_columns(),
@@ -661,6 +791,7 @@ class CoordinationDocumentsCollection(CoordinationCollection):
     l3_write_policy: ClassVar[Literal["synchronous", "write_behind"] | None] = "synchronous"
     schema = TableSchema(
         name="coordination_documents",
+        tenancy=TENANT_BY_SCHEMA,
         primary_key=("purpose", "key"),
         columns=[
             *_common_columns(),
@@ -685,7 +816,7 @@ COORDINATION_TABLE_SCHEMAS: Final[tuple[TableSchema, ...]] = (
     CoordinationRedemptionsCollection.schema,
 )
 
-#: the budget ledger's tables, which coordination migration v004 creates. A consumer that declares
+#: the budget ledger's tables, which coordination migration v008 creates. A consumer that declares
 #: the coordination tables in its data section instead of migrating declares these too.
 LEDGER_TABLE_SCHEMAS: Final[tuple[TableSchema, ...]] = (
     CoordinationLedgerAccountsCollection.schema,
@@ -696,6 +827,7 @@ LEDGER_TABLE_SCHEMAS: Final[tuple[TableSchema, ...]] = (
 #: collection column-type tag -> the DDL type the SQL builder names. Only the tags these tables
 #: use; an unmapped tag raises rather than guessing a column type into a security table.
 _DDL_TYPES: Final[dict[str, str]] = {
+    BOOL_TYPE: "boolean",
     STRING_TYPE: "text",
     INT_TYPE: "integer",
     BIGINT_TYPE: "bigint",
@@ -744,13 +876,14 @@ def table_def_for(schema: TableSchema) -> TableDef:
     :rtype: TableDef
     :raises KeyError: when a column carries a type tag this renderer does not map
     :raises ValueError: when an index declares what the DDL definition cannot carry (``desc``,
-        ``where``, ``using``, ``ops``, ``pg_with`` or ``nulls_not_distinct``), so the migration would create a different index
+        ``collate``, ``where``, ``using``, ``ops``, ``pg_with`` or ``nulls_not_distinct``), so the migration would create a different index
     """
     for index in schema.indexes:
         unrendered = [
             field
             for field, value in (
                 ("desc", index.desc),
+                ("collate", index.collate),
                 ("where", index.where),
                 ("using", index.using),
                 ("ops", index.ops),
@@ -766,6 +899,10 @@ def table_def_for(schema: TableSchema) -> TableDef:
             )
     pk = schema.primary_key
     pk_columns = {pk} if isinstance(pk, str) else set(pk)
+    # a stamped table's restore index is on its stored bucket, a generated column the DDL definition cannot carry:
+    # coordination v007 adds the bucket, the index and its declaration (stamp_tables), to a table v001 just created as
+    # to one an older run did
+    restore_index = bucket_epoch_index_name(schema.name)
     return TableDef(
         name=schema.name,
         columns=[
@@ -779,7 +916,15 @@ def table_def_for(schema: TableSchema) -> TableDef:
             for column in schema.columns
         ],
         indexes=[
-            DdlIndexDef(name=index.name, columns=list(index.columns), unique=index.unique) for index in schema.indexes
+            DdlIndexDef(
+                name=index.name,
+                columns=list(index.columns),
+                unique=index.unique,
+                include=list(index.include),
+                asc=list(index.asc),
+            )
+            for index in schema.indexes
+            if index.name != restore_index
         ],
     )
 

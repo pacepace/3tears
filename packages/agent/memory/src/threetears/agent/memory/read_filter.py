@@ -33,7 +33,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Protocol
 
-__all__ = ["ReadFilter", "ReadFiltered", "filter_clause"]
+from threetears.core.keyed import Fragment, clause_guards
+
+__all__ = ["ReadFilter", "ReadFiltered", "filter_clause", "filter_guards"]
 
 
 class ReadFilter(Protocol):
@@ -83,6 +85,20 @@ def filter_clause(read_filter: ReadFilter | None, tags: str, args: list[Any]) ->
         del args[start:]
         return ""
     return f" AND ({fragment})"
+
+
+def filter_guards(read_filter: ReadFilter | None, tags: str) -> tuple[Fragment, ...]:
+    """the host's filter for one keyed-helper read (``read_row``, ``read_by``, ``aggregate_keyed``), as its
+    ``where=`` guards: :func:`filter_clause` over the helper's row, whose ``tags`` is written ``t.tags``.
+
+    :param read_filter: the host's filter, or ``None``
+    :ptype read_filter: ReadFilter | None
+    :param tags: SQL expression for the filtered row's tags array (``t.tags``)
+    :ptype tags: str
+    :return: the guards; none when nothing restricts this read
+    :rtype: tuple[Fragment, ...]
+    """
+    return clause_guards(filter_clause, read_filter, tags)
 
 
 class ReadFiltered:

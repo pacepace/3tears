@@ -22,8 +22,8 @@ hold exactly its count. A part asked for that holds no rows is handed back empty
 tell "now empty" from "not read".
 
 **Then deleted, always**: once every part was handed back, when the caller stops early or fails, and
-when a proof refuses it -- from the moment the warehouse answered the export, no way out leaves a
-copy of warehouse rows behind (Pace's ruling: delete after load, no timer). A refused export is
+when a proof refuses it -- from the moment the export is asked, a cancel or a failed ask among
+them, no way out leaves a copy of warehouse rows behind (Pace's ruling: delete after load, no timer). A refused export is
 logged at WARNING with what was refused (the proof, the counts and fingerprints) so an operator can
 tell why without the files.
 
@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import unquote
@@ -48,6 +48,7 @@ from urllib.parse import unquote
 from threetears.observe import get_logger
 
 from threetears.core.backends.protocol import LoadFile
+from threetears.core.keyed import Selected
 
 from threetears.datasources.export_read import (
     DEFAULT_PRESIGN_SECONDS,
@@ -58,6 +59,7 @@ from threetears.datasources.export_read import (
     _counted_total,
     _delete_after_load,
     _manifest_entries,
+    _asked_export,
     _ManifestFile,
     _parquet_rows,
     _parquet_table,
@@ -69,6 +71,8 @@ from threetears.datasources.query_client import (
     DatasourceExportResult,
     DatasourceQueryClient,
     RelationFingerprintResult,
+    column_names,
+    plain_columns,
 )
 
 try:
@@ -187,13 +191,13 @@ async def export_partitions(
     datasource_name: str,
     *,
     relation: str,
-    columns: Sequence[str],
+    columns: Sequence[str | Selected],
     partition_by: str,
     destination: str,
     bucket: str,
     parts: Sequence[str] | None = None,
     file_concurrency: int = _DEFAULT_FILE_CONCURRENCY,
-) -> AsyncIterator[tuple[str | None, list[dict[str, Any]]]]:
+) -> AsyncGenerator[tuple[str | None, list[dict[str, Any]]], None]:
     """every part of a relation (or the ``parts`` asked for), through one export, proven, one part at a time.
 
     :param client: the caller's datasource client
@@ -204,8 +208,9 @@ async def export_partitions(
     :ptype datasource_name: str
     :param relation: the relation
     :ptype relation: str
-    :param columns: the columns to read; every fingerprint covers all of them
-    :ptype columns: Sequence[str]
+    :param columns: the columns to read; every fingerprint covers those read as written (a
+        :class:`~threetears.core.keyed.Selected` expression is computed from them)
+    :ptype columns: Sequence[str | Selected]
     :param partition_by: the column whose values are the parts; among ``columns``
     :ptype partition_by: str
     :param destination: a fresh relative path under the datasource's export prefix
@@ -217,8 +222,8 @@ async def export_partitions(
     :param file_concurrency: one part's files read at once
     :ptype file_concurrency: int
     :return: each part's value and rows, in the parts' sorted order (NULL first); a part asked for
-        that holds no rows comes back empty
-    :rtype: AsyncIterator[tuple[str | None, list[dict[str, Any]]]]
+        that holds no rows comes back empty; closing it early deletes the export
+    :rtype: AsyncGenerator[tuple[str | None, list[dict[str, Any]]], None]
     :raises ValueError: when ``partition_by`` is not among ``columns``
     :raises IncompleteExportError: when a part moved during the export, or the export does not hold
         exactly the parts' rows
@@ -226,18 +231,25 @@ async def export_partitions(
     :raises DatasourceQueryError: when the hub refuses a fingerprint or the export (an older hub
         refuses ``partition_by`` or ``group_by`` as ``MALFORMED_REQUEST``)
     """
-    if partition_by not in columns:
+    if partition_by not in column_names(columns):
         raise ValueError(f"the partition column {partition_by!r} must be one of the columns read")
     where_in = None if parts is None else {partition_by: list(parts)}
 
     async def grouped() -> dict[str | None, RelationFingerprintResult]:
         return await client.relation_fingerprint_groups(
-            datasource_name, relation=relation, key=columns, group_by=partition_by, where_in=where_in
+            datasource_name, relation=relation, key=plain_columns(columns), group_by=partition_by, where_in=where_in
         )
 
     before = await grouped()
     select = export_select(relation, columns, where_in=where_in)
-    result = await client.export(datasource_name, select, destination=destination, partition_by=partition_by)
+    # an ask that ends in no answer (a cancel while it was in flight among them) is deleted before it is raised
+    result = await _asked_export(
+        client,
+        datasource_name,
+        client.export(datasource_name, select, destination=destination, partition_by=partition_by),
+        destination=destination,
+        what=relation,
+    )
     # from here every way out deletes the export, refused or read, failed or stopped: no copy of
     # warehouse rows outlives the load (delete after load, Pace's ruling)
     read = 0
@@ -284,22 +296,25 @@ async def export_partitions(
         unwinding = exc
         raise
     finally:
-        if pending is not None and not pending.done():
-            pending.cancel()
-            await asyncio.wait({pending})
-        deleted = await _delete_after_load(
-            client,
-            datasource_name,
-            result,
-            destination=destination,
-            what=relation,
-            refused=refused,
-            unwinding=unwinding,
-            refusal_detail={
-                "warehouse_rows": result.row_count,
-                "parts": {str(v): [f.row_count, f.digest] for v, f in before.items()},
-            },
-        )
+        try:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.wait({pending})
+        finally:
+            # a cancel landing while the part read ahead stops still deletes the export
+            deleted = await _delete_after_load(
+                client,
+                datasource_name,
+                result,
+                destination=destination,
+                what=relation,
+                refused=refused,
+                unwinding=unwinding,
+                refusal_detail={
+                    "warehouse_rows": result.row_count,
+                    "parts": {str(v): [f.row_count, f.digest] for v, f in before.items()},
+                },
+            )
         if refused is None and unwinding is None:
             log.info(
                 "partitioned export read",
@@ -387,7 +402,8 @@ class CountedPartitionedExport:
     :ivar result: the hub's answer: the bucket, the object prefix, the manifest and the rows written
     :ivar partition_by: the column its files are divided by
     :ivar files: part value -> its files, in the manifest's order; every counted part with rows has some
-    :ivar rows: part value -> its rows, as the caller counted them (a part counted with none left out)
+    :ivar rows: part value -> its rows, as the caller counted them, or as the manifest counts them when the
+        caller gave no counts (a part with none left out)
     """
 
     destination: str
@@ -404,12 +420,12 @@ async def _counted_files(
     destination: str,
     bucket: str,
     partition_by: str,
-    counts: Mapping[str, int],
-) -> dict[str, tuple[CountedFile, ...]]:
-    """every proof a counted export must pass before a row of it is read; each part's files.
+    counts: Mapping[str, int] | None,
+) -> tuple[dict[str, tuple[CountedFile, ...]], dict[str, int]]:
+    """every proof a counted export must pass before a row of it is read; each part's files and rows.
 
-    :return: part value -> its files
-    :rtype: dict[str, tuple[CountedFile, ...]]
+    :return: part value -> its files; part value -> its rows (the caller's counts, or the manifest's)
+    :rtype: tuple[dict[str, tuple[CountedFile, ...]], dict[str, int]]
     :raises IncompleteExportError: naming the proof that failed
     """
     if not result.object_prefix.endswith(f"/{destination}/"):
@@ -417,19 +433,27 @@ async def _counted_files(
             f"the hub answered an export at {result.object_prefix!r}, not the destination {destination!r} asked for"
         )
     _check_export_location(result, bucket=bucket)
-    counted = sum(counts.values())
-    if result.row_count != counted:
-        raise IncompleteExportError(f"the warehouse exported {result.row_count} rows, the counts add up to {counted}")
+    if counts is not None:
+        counted = sum(counts.values())
+        if result.row_count != counted:
+            raise IncompleteExportError(
+                f"the warehouse exported {result.row_count} rows, the counts add up to {counted}"
+            )
     files: dict[str, tuple[CountedFile, ...]] = {}
+    manifested: dict[str, int] = {}
     if result.row_count > 0:
         manifest = json.loads(await _read_object(store, result.manifest_path))
         for value, part_files in _partition_files(manifest, result, partition_by).items():
             rows = _counted_total(part_files)
             # a warehouse char column's values come back padded; the caller's counts are not
             part = None if value is None else value.strip()
-            if part is None or part not in counts:
+            if part is None or (counts is not None and part not in counts):
                 raise IncompleteExportError(f"the export holds a {partition_by} no count named: {value!r}")
-            if rows is not None and rows != counts[part]:
+            if counts is None and rows is None:
+                raise IncompleteExportError(
+                    f"{partition_by}={part}: the manifest does not count every file, and nothing else counts the part"
+                )
+            if counts is not None and rows is not None and rows != counts[part]:
                 raise IncompleteExportError(
                     f"{partition_by}={part}: the manifest counts {rows} rows, the caller {counts[part]}"
                 )
@@ -437,10 +461,18 @@ async def _counted_files(
                 *files.get(part, ()),
                 *(CountedFile(path=file.object_name, rows=file.rows) for file in part_files),
             )
+            manifested[part] = manifested.get(part, 0) + (rows or 0)
+    if counts is None:
+        written = sum(manifested.values())
+        if result.row_count != written:
+            raise IncompleteExportError(
+                f"the warehouse exported {result.row_count} rows, its manifest counts {written}"
+            )
+        return files, {part: rows for part, rows in manifested.items() if rows}
     missing = sorted(part for part in set(counts) - set(files))
     if missing:
         raise IncompleteExportError(f"the export holds no file of {partition_by} {missing[:10]}")
-    return files
+    return files, dict(counts)
 
 
 async def export_counted_partitions(
@@ -450,22 +482,29 @@ async def export_counted_partitions(
     *,
     select: str,
     partition_by: str,
-    counts: Mapping[str, int],
+    counts: Mapping[str, int] | None,
     destination: str,
     bucket: str,
 ) -> CountedPartitionedExport:
-    """export the caller's ``SELECT`` divided by a column, proven against the caller's own count of each part.
+    """export the caller's ``SELECT`` divided by a column, proven against the caller's own count of each part, or
+    against the warehouse's own counts of what it wrote.
 
-    For rows that never change once written, which the caller counted part by part before asking
-    (the export's counterpart to :func:`~threetears.datasources.query_client.read_counted`). Every
-    check a refusal (:class:`~threetears.datasources.export_read.IncompleteExportError`) before any
-    row is read:
+    With ``counts``: for rows that never change once written, which the caller counted part by part
+    before asking (the export's counterpart to :func:`~threetears.datasources.query_client.read_counted`).
+    Every check a refusal (:class:`~threetears.datasources.export_read.IncompleteExportError`) before
+    any row is read:
 
     - the export is the one asked for: under ``destination``, in ``bucket``, its manifest its
       prefix's own;
     - the warehouse wrote as many rows as the counts add up to;
     - the manifest names no part that was not counted, and counts each part's rows as counted;
     - each counted part with rows has files.
+
+    With ``counts=None``: for rows that may move while they are exported, where the caller takes what
+    the statement wrote and catches a later move itself. Each part's count is the manifest's (every
+    file must carry its record count), and the manifest's counts must add up to the rows the warehouse
+    itself says the ``UNLOAD`` wrote (the export's ``row_count``, the engine's own count of the
+    statement, read on its session). The export must be the one asked for, as above.
 
     A part's files are held to its count again when it is read (:func:`read_counted_partition`).
     The proven export is the caller's to delete (:func:`delete_counted_export`); a refused one, or
@@ -482,8 +521,9 @@ async def export_counted_partitions(
     :ptype select: str
     :param partition_by: the column its files are divided by; among ``select``'s columns
     :ptype partition_by: str
-    :param counts: part value -> its rows, as the caller counted them; a part with none needs no file
-    :ptype counts: Mapping[str, int]
+    :param counts: part value -> its rows, as the caller counted them; a part with none needs no file. None:
+        each part as the manifest counts it, all of them the rows the warehouse says it wrote
+    :ptype counts: Mapping[str, int] | None
     :param destination: a fresh relative path under the datasource's export prefix
     :ptype destination: str
     :param bucket: the bucket the store reads
@@ -493,15 +533,28 @@ async def export_counted_partitions(
     :raises IncompleteExportError: naming the proof that refused it
     :raises DatasourceQueryError: when the hub refuses the export (an older hub refuses
         ``partition_by`` as ``MALFORMED_REQUEST``; a datasource with no export location as
-        ``EXPORT_UNSUPPORTED``): nothing was written
+        ``EXPORT_UNSUPPORTED``): nothing was written. Any other failure of the ask (a timeout, a
+        warehouse error midway) is deleted under ``destination`` before it is raised
+    :raises asyncio.CancelledError: when the caller is cancelled: once the export's delete was asked, at
+        once while the ask is in flight (the hub runs it when the ``UNLOAD`` ends)
     """
-    expected = {part: rows for part, rows in counts.items() if rows}
-    result = await client.export(datasource_name, select, destination=destination, partition_by=partition_by)
-    # from here the export exists: a refusal, or any error, deletes it before it is raised
+    expected = None if counts is None else {part: rows for part, rows in counts.items() if rows}
+    # the export's place is known before it is asked (the hub writes and deletes it under ``destination``):
+    # an ask that ends in no answer -- a cancel while it was in flight, a transport failure, a warehouse
+    # error midway -- is deleted before it is raised; under a cancel the delete is asked at once and the hub
+    # runs it when its UNLOAD ends
+    result = await _asked_export(
+        client,
+        datasource_name,
+        client.export(datasource_name, select, destination=destination, partition_by=partition_by),
+        destination=destination,
+        what=destination,
+    )
+    # from here the export exists: a refusal, or any error or cancel, deletes it before it is raised
     refused: IncompleteExportError | None = None
     try:
         try:
-            files = await _counted_files(
+            files, rows = await _counted_files(
                 store, result, destination=destination, bucket=bucket, partition_by=partition_by, counts=expected
             )
         except IncompleteExportError as exc:
@@ -516,7 +569,10 @@ async def export_counted_partitions(
             what=destination,
             refused=refused,
             unwinding=exc,
-            refusal_detail={"warehouse_rows": result.row_count, "counted": sum(expected.values())},
+            refusal_detail={
+                "warehouse_rows": result.row_count,
+                "counted": None if expected is None else sum(expected.values()),
+            },
         )
         raise
     log.info(
@@ -525,14 +581,15 @@ async def export_counted_partitions(
             "extra_data": {
                 "datasource": datasource_name,
                 "partition_by": partition_by,
-                "parts": len(expected),
+                "parts": len(rows),
                 "rows": result.row_count,
+                "counted_by": "manifest" if expected is None else "caller",
                 "object_prefix": result.object_prefix,
             }
         },
     )
     return CountedPartitionedExport(
-        destination=destination, result=result, partition_by=partition_by, files=files, rows=expected
+        destination=destination, result=result, partition_by=partition_by, files=files, rows=rows
     )
 
 
@@ -577,7 +634,7 @@ async def read_counted_partition_arrow(
     """one part's rows of a counted export as one Arrow table, held to its count as
     :func:`read_counted_partition` holds its rows.
 
-    For a caller that hands the rows on as Arrow (a scoped snapshot's stage): each file is read
+    For a caller that hands the rows on as Arrow: each file is read
     straight into Arrow, and no row is ever a Python object. Needs ``pyarrow`` (the ``export`` extra).
 
     :param store: an object store over the export bucket

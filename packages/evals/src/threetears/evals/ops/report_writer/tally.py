@@ -43,8 +43,9 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, Literal, get_args
 
 from threetears.evals.analysis.report.forms import PageForms
@@ -99,6 +100,8 @@ class TurnCost:
     :ivar sent_binding: The thinking binding's behaviour the request carried, or ``None`` when it carried none.
     :ivar input_transformations: What the provider reported doing to the request's input, as it wrote it, or ``None``
         when the response carried no report.
+    :ivar maybe_billed_sends: How many of the turn's sends broke before any response began and were sent again, which
+        the provider may have billed and ``cost_usd`` does not hold (:attr:`TurnReply.maybe_billed_sends`).
     """
 
     session: str
@@ -121,6 +124,7 @@ class TurnCost:
     admitted_on_estimate: bool = False
     sent_binding: str | None = None
     input_transformations: tuple[dict[str, Any], ...] | None = None  # Any: the provider's JSON objects
+    maybe_billed_sends: int = 0
 
     @classmethod
     def of(
@@ -177,10 +181,11 @@ class TurnCost:
             admitted_on_estimate=admitted_on_estimate,
             sent_binding=reply.sent_binding,
             input_transformations=reply.input_transformations,
+            maybe_billed_sends=reply.maybe_billed_sends,
         )
 
     def to_json(self) -> dict[str, Any]:  # Any: a JSON object
-        """The entry as JSON, every member written, ``None`` as ``null``.
+        """The entry as JSON, every member written, ``None`` as ``null``; ``maybe_billed_sends`` only when set.
 
         :return: The entry.
         :rtype: dict[str, Any]
@@ -208,6 +213,8 @@ class TurnCost:
             "input_transformations": (
                 None if self.input_transformations is None else [dict(entry) for entry in self.input_transformations]
             ),
+            # Only when a send broke, so an entry none of whose sends did is written as it was before the member.
+            **({"maybe_billed_sends": self.maybe_billed_sends} if self.maybe_billed_sends else {}),
         }
 
 
@@ -224,9 +231,10 @@ class Tally:
     def __init__(self) -> None:
         """Start an empty tally."""
         self._turns: list[TurnCost] = []
-        self._calls: Counter[tuple[WriterRole, int]] = Counter()
-        self._bounces: dict[tuple[WriterRole, int], list[BounceKind]] = {}
-        self._transcripts: dict[str, str] = {}
+        # One entry per (role, round) or session of one writing (tens), so frozen maps rebuilt whole on each record.
+        self._calls: Mapping[tuple[WriterRole, int], int] = MappingProxyType({})
+        self._bounces: Mapping[tuple[WriterRole, int], tuple[BounceKind, ...]] = MappingProxyType({})
+        self._transcripts: Mapping[str, str] = MappingProxyType({})
         self._sent = 0
 
     @property
@@ -263,7 +271,7 @@ class Tally:
         :param calls: How many calls to add.
         :ptype calls: int
         """
-        self._calls[(role, round)] += calls
+        self._calls = MappingProxyType({**self._calls, (role, round): self._calls.get((role, round), 0) + calls})
 
     def record_bounce(self, role: WriterRole, round: int, kind: BounceKind) -> None:
         """Count one bounce of a role's round: a submission sent back with what was wrong with it.
@@ -275,7 +283,9 @@ class Tally:
         :param kind: Which check sent it back.
         :ptype kind: BounceKind
         """
-        self._bounces.setdefault((role, round), []).append(kind)
+        self._bounces = MappingProxyType(
+            {**self._bounces, (role, round): (*self._bounces.get((role, round), ()), kind)}
+        )
 
     def bounces(self) -> dict[BounceKind, int]:
         """Every bounce of every round, counted by kind: each kind present, a kind no round bounced as ``0``.
@@ -294,7 +304,7 @@ class Tally:
         :param digest: The sha256 of its messages' canonical JSON.
         :ptype digest: str
         """
-        self._transcripts[session] = digest
+        self._transcripts = MappingProxyType({**self._transcripts, session: digest})
 
     def spent_usd(self) -> float | None:
         """What every turn cost together, or ``None`` when a reply was unpriced. A turn whose reply never came adds
@@ -373,8 +383,8 @@ class Tally:
         rolled["unpriced_turns"] = sum(1 for turn in turns if turn.cost_usd is None)
         rolled["unpriced_reasons"] = sorted({turn.pricing_failure for turn in turns if turn.pricing_failure})
         rolled["admitted_on_estimate"] = sum(1 for turn in turns if turn.admitted_on_estimate)
-        rolled["tool_calls"] = sum(self._calls[key] for key in keys)
-        bounces = [kind for key in keys for kind in self._bounces.get(key, [])]
+        rolled["tool_calls"] = sum(self._calls.get(key, 0) for key in keys)
+        bounces = [kind for key in keys for kind in self._bounces.get(key, ())]
         rolled["bounces"] = len(bounces)
         rolled["bounce_kinds"] = dict(sorted(Counter(bounces).items()))
         rolled["wall_s"] = sum(turn.wall_s for turn in turns)
@@ -393,12 +403,14 @@ def _sum_count(counts: Iterable[int | None]) -> int | None:
 
 def _sum_cost(turns: Iterable[TurnCost]) -> float | None:
     """What the turns cost together, or ``None`` when any of them is unpriced."""
-    total = 0.0
+    costs: list[float] = []
     for turn in turns:
         if turn.cost_usd is None:
             return None
-        total += turn.cost_usd
-    return total
+        costs.append(turn.cost_usd)
+    # The one summation the ledger and the analysis' token cost use, so a total never differs from them in the last
+    # place.
+    return math.fsum(costs)
 
 
 class ReportBudget:

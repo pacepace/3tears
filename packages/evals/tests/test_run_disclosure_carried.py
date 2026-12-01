@@ -36,7 +36,7 @@ from packages.evals.tests.run_facts_support import CASES, aspect_bundle, campaig
 from threetears.evals.actions.render import render_cited
 from threetears.evals.analysis.analyst.facts import campaign_overview
 from threetears.evals.analysis.report_input import Disclosure
-from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.report.input_build import report_input
 from threetears.evals.kernel import (
     JUDGE_KIND,
     JUDGE_KIND_CONTRACT,
@@ -186,7 +186,7 @@ def _judge_host() -> LaunchHost:
         profile=dataclasses.replace(
             profile, kinds=(*profile.kinds, dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None))
         ),
-        clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type, return-value]
+        clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type]
         settings=lambda: TOYHOST_LAUNCH_SETTINGS,
     )
     holder: list[LaunchHost] = []

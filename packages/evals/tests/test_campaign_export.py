@@ -29,18 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 import threetears.evals.ops.campaign_closure as campaign_closure_module
-from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import held_out_path
-from packages.evals.tests.off_loop import off_loop
-from packages.evals.tests.ops_support import (
-    CALLER,
-    TOYHOST_SCOPE,
-    generate,
-    judged_as_launched,
-    ops_fixture,
-    settled,
-)
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis import host_declarations_digest
 from threetears.evals.harness import ReasonedOn, WriterCaseFile
@@ -56,6 +45,19 @@ from threetears.evals.schema import (
     judge_config_of,
 )
 from threetears.evals.storage import InMemoryDocumentStore
+
+from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import held_out_path
+from packages.evals.tests.json_support import json_at, json_list
+from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.ops_support import (
+    CALLER,
+    TOYHOST_SCOPE,
+    generate,
+    judged_as_launched,
+    ops_fixture,
+    settled,
+)
+from packages.evals.tests.unchecked import unchecked
 
 SCOPE = TOYHOST_SCOPE
 
@@ -488,7 +490,7 @@ def test_the_profile_declaration_carries_the_packages_digest_and_the_factory_nam
     ).profile
     bundle = WriterCaseFile.read(held_out_path("courierhost")).snapshot.bundle
     assert bundle is not None
-    (recorded,) = {aspect["host_declarations_digest"] for aspect in bundle["aspects"]}
+    (recorded,) = {json_at(aspect, "host_declarations_digest") for aspect in json_list(bundle, "aspects")}
     assert courier.host_declarations_digest == recorded == host_declarations_digest(courier_profile())
     assert courier.built_by == "courier.evals:profile" and courier.host_id == "courier"
     assert {"built_by", "host_declarations_digest"} <= set(json.loads(courier.model_dump_json()))
@@ -605,7 +607,13 @@ async def test_the_action_pages_the_closure_and_its_pages_join_to_the_export() -
         assert not outcome.is_error, outcome.text
         pages.append(CampaignExport.model_validate(outcome.structured))
         page = pages[-1].page
-        if page is None or page.next_after_doc_type is None:
+        assert page is not None, "a closure past one page is answered a page at a time"
+        assert (
+            "Pages are not a snapshot: when a page's manifest closure_keys_digest is not the first page's "
+            f"({pages[0].manifest.closure_keys_digest[:12]}…), the campaign moved between calls; read it again from "
+            "the first page."
+        ) in outcome.text
+        if page.next_after_doc_type is None:
             assert "More:" not in outcome.text
             break
         assert (
@@ -637,6 +645,7 @@ async def test_the_mint_hint_names_every_flag_the_mint_requires() -> None:
     assert not outcome.is_error, outcome.text
     for required in ("--documents", "--profile", "--host", "--campaign", "--name <case>", "--out <file>.json.gz"):
         assert required in outcome.text, required
+    assert "Pages are not a snapshot" not in outcome.text, "a closure inside one page is answered whole, unpaged"
 
 
 async def test_the_action_reads_the_callers_scope_and_refuses_a_campaign_it_does_not_hold() -> None:
@@ -843,7 +852,7 @@ def test_a_ceilinged_export_reads_what_an_unbounded_one_reads_over_every_field_r
     }
     for run_id in campaign["aspects"][0]["run_ids"]:
         assert store.merge_fields(run_id, SCOPE, pins)
-    stored = [
+    stored: list[dict[str, Any]] = [
         {"doc_type": "eval_report_doc", "id": "report-1", "campaign_id": toy.campaign_id},
         {"doc_type": "eval_report_snapshot", "id": "snapshot-1", "campaign_id": toy.campaign_id},
         {"doc_type": "eval_report_session", "id": "session-1", "report_doc_id": "report-1"},
@@ -904,9 +913,9 @@ async def test_the_host_raises_and_lowers_the_ceiling() -> None:
             dataclasses.replace(toy.host, campaign_export_max_bytes=ceiling), toy.campaign_id
         )
         assert outcomes[-1].is_error is refused, (ceiling, outcomes[-1].text)
-    for ceiling in (0, -1, True, 1.5):
+    for bad in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="campaign_export_max_bytes must be a positive integer"):
-            dataclasses.replace(toy.host, campaign_export_max_bytes=ceiling)
+            unchecked(dataclasses.replace)(toy.host, campaign_export_max_bytes=bad)
 
 
 def test_a_reading_host_takes_the_ceiling() -> None:

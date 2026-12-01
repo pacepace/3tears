@@ -30,6 +30,7 @@ from typing import Any, ClassVar, Literal
 import pytest
 from sqlalchemy import MetaData
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
@@ -45,6 +46,7 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.testing.l1_tables import TEST_L1_KEEP
 
 _SCOPE = "server-filled-principal"
 _TABLE = "ledger_rows"
@@ -67,8 +69,10 @@ def _columns() -> list[Column]:
     ]
 
 
-_SCHEMA = TableSchema(name=_TABLE, primary_key="id", columns=_columns())
-_ORDERED_SCHEMA = TableSchema(name=_TABLE, primary_key="id", columns=[*_columns(), *l2_order_columns()])
+_SCHEMA = TableSchema(name=_TABLE, primary_key="id", columns=_columns(), l1_eviction=TEST_L1_KEEP)
+_ORDERED_SCHEMA = TableSchema(
+    name=_TABLE, primary_key="id", columns=[*_columns(), *l2_order_columns()], l1_eviction=TEST_L1_KEEP
+)
 
 
 class _Row(BaseEntity):
@@ -168,7 +172,7 @@ def _registry(nats: FakeNatsClient, store: _FakeDefaultingStore | None, schema: 
     l1 = SQLiteBackend(db_name=f"server_filled_{uuid.uuid4().hex[:8]}")
     l1.initialize(schema.to_sqlalchemy_table(MetaData()).metadata)
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l2_client=nats, l3_pool=store, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1, l2_client=nats, l3_pool=store, kv_key_scope=_SCOPE)
     return registry
 
 
@@ -182,7 +186,7 @@ def _ledger(nats: FakeNatsClient, store: _FakeDefaultingStore | None) -> _Ledger
 
 async def _l2_row(nats: FakeNatsClient) -> dict[str, Any] | None:
     raw = await (await nats.kv_bucket(name="collections")).get(key=_KEY)
-    return None if raw is None else dict(json.loads(raw))
+    return None if raw is None else dict(json.loads(without_shape_header(raw)))
 
 
 async def _settle_background() -> None:
@@ -269,7 +273,7 @@ class TestASynchronousWriteCachesTheRowL3Holds:
         """
         nats, store = FakeNatsClient(), _FakeDefaultingStore(_SCHEMA)
         registry = CollectionRegistry()
-        registry.configure(l1_backend=None, l2_client=nats, l3_pool=store, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+        registry.configure(l1_backend=None, l2_client=nats, l3_pool=store, kv_key_scope=_SCOPE)
         coll = _Ledger(registry, _config())
         entity = coll.create({"id": _ID, "label": "first", "spec": {"openapi": "3.1.0"}})
         assert entity.spec == {"openapi": "3.1.0"}, "the handle no longer carries the key before the save"

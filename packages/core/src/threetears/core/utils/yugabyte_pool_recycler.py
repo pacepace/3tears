@@ -41,8 +41,14 @@ connection, one ``bind`` and one ``init``, and a trigger added to the set reache
 usage::
 
     recycler = YugabytePoolRecycler(pool_name="hub_l3")
-    pool = await asyncpg.create_pool(dsn, init=recycler.init, **get_pg_pool_kwargs())
+    pool = await create_pool_with_startup_timeout(
+        dsn, pool_name="hub_l3", init=recycler.init, **get_pg_pool_kwargs()
+    )
     recycler.bind(pool)
+
+the pool starts through :func:`~threetears.core.utils.pg_pool_kwargs.create_pool_with_startup_timeout`, so its
+sessions carry the platform's startup settings (``_PLATFORM_SERVER_SETTINGS``: the HNSW iterative scan, which
+YugabyteDB accepts only at startup, never as a ``SET``).
 
 a consumer composing its own ``init`` calls :func:`~threetears.core.collections.init_connection` and
 then :meth:`YugabytePoolRecycler.watch`.
@@ -52,8 +58,9 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import asyncpg
@@ -241,8 +248,8 @@ class YugabytePoolRecycler:
         self._pool: asyncpg.Pool | None = None
         # the pool's last expiry, whatever caused it: every connection opened before it is retired.
         self._expired_at: float | None = None
-        # each trigger's last expiry, for its floor.
-        self._expired_at_by_trigger: dict[PoolExpiryTrigger, float] = {}
+        # each trigger's last expiry, for its floor; replaced whole.
+        self._expired_at_by_trigger: Mapping[PoolExpiryTrigger, float] = MappingProxyType({})
 
     @property
     def triggers(self) -> tuple[PoolExpiryTrigger, ...]:
@@ -381,5 +388,5 @@ class YugabytePoolRecycler:
                 error,
             )
             self._expired_at = now
-            self._expired_at_by_trigger[trigger] = now
+            self._expired_at_by_trigger = MappingProxyType({**self._expired_at_by_trigger, trigger: now})
             await self._pool.expire_connections()

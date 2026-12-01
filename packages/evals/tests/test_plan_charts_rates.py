@@ -3,7 +3,7 @@ difference heatmaps, confusion matrices and the plain table.
 
 Held over every r1–r5 anchor and current run, and the Kairo reference plan, each against its own input; kinds no
 stored plan draws are held on charts of the same inputs. The expected side is always read from the input (the
-rows a query selects, :func:`~threetears.evals.analysis.report_rows.query_rows`, the criteria, the target matrix,
+rows a query selects, :func:`~threetears.evals.analysis.report.rows.query_rows`, the criteria, the target matrix,
 the gate check), never typed in.
 
 - **The pin.** Every (kind, source) pair the chart checks accept (read through ``chart_faults``, which refuses a kind
@@ -27,47 +27,48 @@ from dataclasses import replace
 from typing import Any, Literal, get_args
 
 import pytest
-
-from packages.evals.tests.fixtures.report_inputs import dataset
-from packages.evals.tests.hostile_page_support import HOSTILE_LINE
-from packages.evals.tests.page_contract_support import what_runs
-from packages.evals.tests.plan_charts_support import (
-    StoredCharts,
-    anchor_look,
-    charts_html,
-    charts_markdown,
-    drawn_charts,
-    stored_charts,
-)
-from packages.evals.tests.static_page_support import assert_static
 from threetears.evals.analysis import ChartBlock, TableBlock
+from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnresolvableReference
+from threetears.evals.analysis.report.block_spec import block_look, chart_faults, small_multiple_faults
+from threetears.evals.analysis.report.call import control_arm
 from threetears.evals.analysis.report.charts import (
     KIT_CHARTS,
     ChartReference,
     ConfusionChart,
     DiffHeatmapChart,
     DotIntervalChart,
+    DotIntervalPanel,
     HeatmapChart,
+    HeatmapPanel,
     RangeBarsChart,
     ScatterChart,
 )
-from threetears.evals.analysis.report.figure_keys import resolve, figure_unit
+from threetears.evals.analysis.report.fact_arms import fact_arms
+from threetears.evals.analysis.report.figure_keys import figure_unit, resolve
+from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.gates import gate_check
 from threetears.evals.analysis.report.parts.charting import COMPUTED, misses_line
 from threetears.evals.analysis.report.parts.look import PageLook, quantity
 from threetears.evals.analysis.report.parts.model import PageChart
-from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.parts.words import COMPUTED_NOTE
-from threetears.evals.analysis.report_decision import control_arm
-from threetears.evals.analysis.report_gates import gate_check
+from threetears.evals.analysis.report.rows import query_rows
 from threetears.evals.analysis.report_input import Cell, ReportInput, ScoreboardRow, Stat, Stratum, Task
-from threetears.evals.analysis.report.block_spec import block_look, chart_faults, small_multiple_faults
-from threetears.evals.analysis.report_arms import fact_arms
-from threetears.evals.analysis.analyst.snapshot import frozen_input
-from packages.evals.tests.analyst_support import SHAPE_NAMES, shape_snapshots
-from threetears.evals.analysis.report_rows import query_rows
 from threetears.evals.kernel.chart_query import ChartQuery, ChartSpec
+
+from packages.evals.tests.analyst_support import SHAPE_NAMES, shape_snapshots
+from packages.evals.tests.fixtures.report_inputs import dataset
+from packages.evals.tests.hostile_page_support import HOSTILE_LINE
+from packages.evals.tests.page_contract_support import what_runs
+from packages.evals.tests.plan_charts_support import (
+    StoredCharts,
+    charts_html,
+    charts_markdown,
+    drawn_charts,
+    stored_charts,
+)
+from packages.evals.tests.static_page_support import assert_static
 
 INPUTS = ("r1", "r2", "r3", "r4", "r5")
 
@@ -155,11 +156,8 @@ _PIN_INPUTS = [
 
 @functools.cache
 def _look(name: str) -> PageLook:
-    """The look the page builder gives the input's anchor plan's page: its arms, order, survivors and names; a shape
-    campaign, which has no anchor plan, the look one block is drawn with."""
-    if name in SHAPE_NAMES:
-        return block_look(_variant(name), fact_arms(_variant(name)))
-    return anchor_look(_anchor(name.partition("+")[0].partition("-")[0]), _variant(name))
+    """The look every page draws with on the input: its arms' looks, in its order, and its reader names."""
+    return block_look(_variant(name), fact_arms(_variant(name)))
 
 
 def _draw(name: str, spec: ChartSpec) -> PageChart:
@@ -343,7 +341,7 @@ def test_a_heatmap_of_cells_draws_the_target_matrix_its_counts_and_the_cell_floo
     floor = _criterion(report_input, key, "each_cell")
     for arm, panel in zip(arms, panels, strict=True):
         if data.panels is not None:
-            assert panel.title == _look(name).arm(arm).name  # type: ignore[union-attr]
+            assert isinstance(panel, HeatmapPanel) and panel.title == _look(name).arm(arm).name
         assert [row.label for row in panel.rows or []] == [level.name or level.id for level in matrix.rows.levels]
         columns = data.columns if panel.columns is None else panel.columns
         assert [column.label for column in columns or []] == [level.name or level.id for level in matrix.columns.levels]
@@ -394,8 +392,8 @@ def test_a_dot_strip_marks_each_figure_against_its_criterions_line_hollow_where_
     strips: dict[str, tuple[dict[str, Stat], float | None]] = {}
     if spec.query.source == "tasks":
         assert spec.query.small_multiples_by != "arm", "a strip per arm is not read here: hold it before storing one"
-        for row in query_rows(spec.query, report_input):
-            task = row.item
+        for source_row in query_rows(spec.query, report_input):
+            task = source_row.item
             assert isinstance(task, Task)
             stats = {arm: task.per_arm[arm][key] for arm in spec.query.arms if key in task.per_arm.get(arm, {})}
             if stats:
@@ -626,7 +624,8 @@ def test_a_dot_strip_draws_changes_floors_and_slices(name: str, source: str) -> 
     drawn = _draw(name, _spec("dot_interval", _query(source), level="95%"))
     data = _data(drawn)
     assert isinstance(data, DotIntervalChart)
-    rows = [row for panel in (data.panels or [data]) for row in panel.rows or []]
+    panels: list[DotIntervalPanel] | list[DotIntervalChart] = data.panels or [data]
+    rows = [row for panel in panels for row in panel.rows or []]
     selected = query_rows(_query(source), report_input)
     if source == "floors":
         for row in rows:
@@ -738,7 +737,8 @@ def _assert_a_row_per_slice_and_arm(name: str, source: str, block: TableBlock, s
     """A slice table's contract: exactly one row per (slice, arm) the query selects that holds figures, each
     measure's figure in its own column, a dash where the input holds none."""
     report_input, look = _input(name), _look(name)
-    expected: dict[tuple[str, str], dict[str, Any]] = {}
+    # Keyed as the table lays its cells out, so a cell holding no name is a key no slice matches.
+    expected: dict[tuple[object, object], dict[str, Any]] = {}
     for row in selected:
         for arm, figures in row.item.per_arm.items():
             if arm in look.arms and figures:
@@ -895,7 +895,7 @@ def test_a_config_frontier_colours_each_config_by_its_first_factors_level_and_na
     [("r2", "configs", ["pass_rate", "cost_per_1k"]), ("r4", "judged", ["persona", "facts"])],
     ids=["many-points", "few-points"],
 )
-def test_a_frontier_labels_every_point_up_to_eight_else_only_the_stressed_and_recommended(
+def test_a_frontier_labels_every_point_up_to_eight_else_only_the_stressed(
     name: str, source: str, measures: list[str]
 ) -> None:
     plan = _anchor(name)
@@ -905,7 +905,7 @@ def test_a_frontier_labels_every_point_up_to_eight_else_only_the_stressed_and_re
         )
     )
     assert isinstance(data, ScatterChart) and data.points
-    stressed = {data.emphasis, plan.recommended} - {None, ""}
+    stressed = {data.emphasis} - {None, ""}
     labelled = {point.id for point in data.points if point.label}
     if len(data.points) <= 8:
         assert labelled == {point.id for point in data.points}

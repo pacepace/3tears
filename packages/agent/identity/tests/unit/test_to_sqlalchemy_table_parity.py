@@ -22,6 +22,7 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from threetears.agent.identity.collections import IdentityVersionsCollection
 from threetears.core.testing.sqla_parity import assert_tables_equivalent
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _reference_identity_versions_table(metadata: sa.MetaData) -> sa.Table:
@@ -95,11 +96,13 @@ def _reference_identity_versions_table(metadata: sa.MetaData) -> sa.Table:
             sa_text("date_created DESC"),
         ),
         sa.Index(
-            "idx_identity_pending",
+            "idx_identity_pending_created",
             "agent_id",
             "user_id",
+            "date_created",
             postgresql_where=sa_text("status = 'proposed'"),
         ),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 

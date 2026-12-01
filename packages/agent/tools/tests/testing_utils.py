@@ -4,12 +4,22 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 from unittest.mock import AsyncMock
 
 from sqlalchemy import MetaData
 
+from threetears.core.backends.protocol import RawL3Pool
+from threetears.interfaces.media import ObjectHandle
+
 from threetears.agent.tools.collections import context_items_table
+
+
+def unchecked[T](function: Callable[..., T]) -> Callable[..., T]:
+    """``function``, called with what its signature refuses, on purpose: the refusal is the test."""
+    return function
 
 
 def _naive(dt: datetime) -> datetime:
@@ -97,8 +107,15 @@ def make_nats_mock() -> AsyncMock:
 
 
 # parity-exempt: asyncpg Pool subset shim used by the agent-tools test_helpers module; the test_helpers shim returns rows from a dict the agent-tools collection tests share
-class FakePool:
+class FakePool(RawL3Pool):
     """In-memory mock of asyncpg.Pool for testing."""
+
+    def acquire(self) -> Any:
+        """refused: the collections under test send single statements, never through a held connection.
+
+        :raises AssertionError: always
+        """
+        raise AssertionError("FakePool lends no connection: the context collections send single statements")
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
@@ -126,7 +143,7 @@ class FakePool:
                     row["short_desc"] = args[4]
                     row["long_desc"] = args[5]
                     row["content"] = args[6]
-                    row["metadata"] = json.loads(args[7]) if args[7] else None
+                    row["metadata"] = json.loads(args[7]) if isinstance(args[7], str) and args[7] else None
                     row["date_accessed"] = args[8]
                     row["date_updated"] = args[10]
                     return {"context_id": row["context_id"]}
@@ -138,7 +155,7 @@ class FakePool:
                 "short_desc": args[4],
                 "long_desc": args[5],
                 "content": args[6],
-                "metadata": json.loads(args[7]) if args[7] else None,
+                "metadata": json.loads(args[7]) if isinstance(args[7], str) and args[7] else None,
                 "date_accessed": args[8],
                 "date_created": args[9],
                 "date_updated": args[10],
@@ -172,7 +189,8 @@ class FakePool:
     async def fetch(self, sql: str, *args: object) -> list[dict[str, Any]]:
         sql_lower = sql.strip().lower()
 
-        if "select * from context_items" in sql_lower and "where conversation_id" in sql_lower:
+        # find_by_conversation, through read_by: (conversation_id, agent or None)
+        if sql_lower.startswith('select t.* from "context_items"') and 'order by t."date_created"' in sql_lower:
             cid = str(args[0])
             agent_id = args[1] if len(args) > 1 else None
             rows = [
@@ -183,19 +201,33 @@ class FakePool:
             rows.sort(key=lambda r: _naive(r.get("date_created", datetime.min)))
             return rows
 
-        if "select context_id from context_items" in sql_lower and "order by date_accessed asc" in sql_lower:
-            cid = str(args[0])
-            limit = int(args[1])
+        # count_results, through aggregate_keyed: (conversation_id, context_type, agent or None)
+        if sql_lower.startswith('select count(*) as "n" from "context_items"'):
+            cid, context_type = str(args[0]), args[1]
             agent_id = args[2] if len(args) > 2 else None
+            cnt = sum(
+                1
+                for r in self.rows.values()
+                if str(r["conversation_id"]) == cid
+                and r["context_type"] == context_type
+                and (agent_id is None or r.get("agent_id") == agent_id)
+            )
+            return [{"n": cnt}]
+
+        # evict_lru's pick, through keyset_page: (conversation_id, context_type, agent or None), LIMIT written in
+        if 'from "context_items"' in sql_lower and 'order by t."date_accessed" asc' in sql_lower:
+            cid, context_type = str(args[0]), args[1]
+            agent_id = args[2] if len(args) > 2 else None
+            limit = int(sql_lower.rsplit("limit", 1)[1])
             tool_results = [
                 r
                 for r in self.rows.values()
                 if str(r["conversation_id"]) == cid
-                and r["context_type"] == "tool_result"
+                and r["context_type"] == context_type
                 and (agent_id is None or r.get("agent_id") == agent_id)
             ]
-            tool_results.sort(key=lambda r: _naive(r.get("date_accessed", datetime.min)))
-            return [{"context_id": r["context_id"]} for r in tool_results[:limit]]
+            tool_results.sort(key=lambda r: (_naive(r.get("date_accessed", datetime.min)), str(r["context_id"])))
+            return [{"context_id": r["context_id"], "date_accessed": r["date_accessed"]} for r in tool_results[:limit]]
 
         return []
 
@@ -235,12 +267,12 @@ class FakePool:
                 return "DELETE 1"
             return "DELETE 0"
 
-        if "update context_items set date_accessed" in sql_lower:
-            # composite-pk: WHERE conversation_id = $1 AND context_id = $2
-            # SET date_accessed = $3
-            cid = str(args[1])
+        if 'update "context_items" set "date_accessed"' in sql_lower:
+            # touch, through update_keyed: SET date_accessed = $1
+            # WHERE conversation_id = $2 AND context_id = $3
+            cid = str(args[2])
             if cid in self.rows:
-                self.rows[cid]["date_accessed"] = args[2]
+                self.rows[cid]["date_accessed"] = args[0]
                 return "UPDATE 1"
             return "UPDATE 0"
 
@@ -255,3 +287,21 @@ class FakePool:
             return "UPDATE 0"
 
         return "0"
+
+
+class RecordingResolutionCache:
+    """an in-memory resolution store of the ``ObjectResolutionCache`` shape, for a test's one resolver.
+
+    a test double: the pod's real store is ``ObjectResolutionCollection`` (L1 + L2).
+    """
+
+    def __init__(self) -> None:
+        self.handles: dict[tuple[UUID, UUID], ObjectHandle] = {}
+
+    async def lookup(self, customer_id: UUID, object_id: UUID) -> ObjectHandle | None:
+        """the remembered handle for the pair, or None."""
+        return self.handles.get((customer_id, object_id))
+
+    async def remember(self, customer_id: UUID, handle: ObjectHandle) -> None:
+        """remember ``handle`` for the pair."""
+        self.handles = {**self.handles, (customer_id, handle.object_id): handle}

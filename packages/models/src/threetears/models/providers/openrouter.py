@@ -59,8 +59,9 @@ SDK's reply and keeps only part of it (``cost``, ``cost_details``, and token cou
 from __future__ import annotations
 
 import copy
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 
 from langchain_core.messages import AIMessage, AIMessageChunk
@@ -69,7 +70,7 @@ from langchain_openrouter import ChatOpenRouter
 from pydantic import BaseModel, PrivateAttr, model_validator
 from pydantic.fields import FieldInfo
 
-from threetears.models.capabilities import ModelCapabilities, register_capabilities
+from threetears.models.capabilities import ModelCapabilities, register_capabilities_batch
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
@@ -228,15 +229,16 @@ class _ReplySlot:
 
     :ivar usage: the ``usage`` seen and not yet put on a message, or ``None``
     :ptype usage: dict[str, Any] | None
-    :ivar response: the response-level fields seen and not yet put on a message
-    :ptype response: dict[str, Any]
+    :ivar response: the response-level fields seen and not yet put on a message: a read-only snapshot replaced whole,
+        never changed in place, since the slot outlives the call that made it (Pace, decision 45)
+    :ptype response: Mapping[str, Any]
     """
 
     __slots__ = ("response", "usage")
 
     def __init__(self) -> None:
         self.usage: dict[str, Any] | None = None
-        self.response: dict[str, Any] = {}
+        self.response: Mapping[str, Any] = MappingProxyType({})
 
     def observe(self, reply: Any) -> None:  # noqa: ANN401 -- an SDK ChatResult or ChatStreamChunk
         """keep what ``reply`` sent: its ``usage``, and its response-level fields that carry a value.
@@ -257,9 +259,9 @@ class _ReplySlot:
         usage = sent.get("usage")
         if isinstance(usage, dict):
             self.usage = usage
-        for name in _RESPONSE_FIELDS:
-            if sent.get(name) is not None:
-                self.response[name] = sent[name]
+        seen = {name: sent[name] for name in _RESPONSE_FIELDS if sent.get(name) is not None}
+        if seen:
+            self.response = MappingProxyType({**self.response, **seen})
 
     def pending(self) -> bool:
         """whether something seen has not yet been put on a message.
@@ -279,9 +281,9 @@ class _ReplySlot:
         if self.usage is not None:
             keys["openrouter_usage"] = self.usage
         if self.response:
-            keys["openrouter_response"] = self.response
+            keys["openrouter_response"] = dict(self.response)
         self.usage = None
-        self.response = {}
+        self.response = MappingProxyType({})
         return keys
 
     def mark_chunk(self, chunk: ChatGenerationChunk) -> ChatGenerationChunk:
@@ -927,5 +929,4 @@ _OPENROUTER_CAPABILITIES: dict[str, ModelCapabilities] = {
 }
 
 
-for _model_id, _caps in _OPENROUTER_CAPABILITIES.items():
-    register_capabilities(_model_id, _caps)
+register_capabilities_batch(_OPENROUTER_CAPABILITIES)

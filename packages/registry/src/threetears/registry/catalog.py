@@ -15,13 +15,14 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from threetears.core.frozen_state import frozen, with_entry, without_entries, without_entry
 from threetears.core.serialization import json_datetime
 from threetears.nats import WRITE_FAILURE_THRESHOLD, CopyWriteHealth, Subjects
 from threetears.observe import contain, get_logger
@@ -173,7 +174,7 @@ def _replace_endpoint_status(
     :rtype: ToolEndpoint
     """
     projected_status = status if endpoint.pod_id == pod_id else endpoint.status
-    return replace(endpoint, status=projected_status, definitions=dict(endpoint.definitions))
+    return replace(endpoint, status=projected_status, definitions=frozen(endpoint.definitions))
 
 
 def _default_ttl() -> timedelta:
@@ -387,7 +388,7 @@ class ToolEndpoint:
     :param date_last_heartbeat: timestamp of last heartbeat from this pod
     :ptype date_last_heartbeat: datetime
     :param definitions: the definitions this pod announced, by digest
-    :ptype definitions: dict[str, AnnouncedDefinition]
+    :ptype definitions: Mapping[str, AnnouncedDefinition]
     :param verified_publisher: whether the registration that last wrote this copy came from a
         publisher whose identity was verified; a pod id that has registered verified may not be
         re-registered by an unverified manifest
@@ -405,7 +406,9 @@ class ToolEndpoint:
     status: str = "pending"
     in_flight: int = 0
     date_last_heartbeat: datetime = field(default_factory=lambda: datetime.now(UTC))
-    definitions: dict[str, AnnouncedDefinition] = field(default_factory=dict)
+    # a few per copy: a read-only snapshot rebuilt whole when a definition is added or dropped, never changed in
+    # place; an announcement's instants are its own slotted fields, updated in place (Pace, decision 45)
+    definitions: Mapping[str, AnnouncedDefinition] = field(default_factory=frozen)
     verified_publisher: bool = False
     holder_jkt: str | None = None
     proves_delegation: bool = False
@@ -427,8 +430,10 @@ class ToolEndpoint:
         digest = definition.digest
         held = self.definitions.get(digest)
         if held is None:
-            self.definitions[digest] = AnnouncedDefinition(
-                definition=definition, first_announced=now, last_announced=now
+            self.definitions = with_entry(
+                self.definitions,
+                digest,
+                AnnouncedDefinition(definition=definition, first_announced=now, last_announced=now),
             )
         elif now > held.last_announced:
             held.last_announced = now
@@ -444,10 +449,14 @@ class ToolEndpoint:
         for digest, announcement in incoming.items():
             held = self.definitions.get(digest)
             if held is None:
-                self.definitions[digest] = AnnouncedDefinition(
-                    definition=announcement.definition,
-                    first_announced=announcement.first_announced,
-                    last_announced=announcement.last_announced,
+                self.definitions = with_entry(
+                    self.definitions,
+                    digest,
+                    AnnouncedDefinition(
+                        definition=announcement.definition,
+                        first_announced=announcement.first_announced,
+                        last_announced=announcement.last_announced,
+                    ),
                 )
             else:
                 held.first_announced = min(held.first_announced, announcement.first_announced)
@@ -476,8 +485,8 @@ class ToolEndpoint:
         :rtype: list[str]
         """
         dropped = [digest for digest, held in self.definitions.items() if not held.is_live(now, ttl)]
-        for digest in dropped:
-            del self.definitions[digest]
+        if dropped:
+            self.definitions = without_entries(self.definitions, dropped)
         return dropped
 
     def to_dict(self) -> dict[str, Any]:
@@ -518,7 +527,7 @@ class ToolEndpoint:
             status=data.get("status", "unavailable"),
             in_flight=0,
             date_last_heartbeat=datetime.fromisoformat(data["date_last_heartbeat"]),
-            definitions={announcement.definition.digest: announcement for announcement in announcements},
+            definitions=frozen((announcement.definition.digest, announcement) for announcement in announcements),
             verified_publisher=data["verified_publisher"],
             holder_jkt=data.get("holder_jkt"),
             proves_delegation=data.get("proves_delegation", False),
@@ -596,7 +605,7 @@ class CatalogEntry:
     :param full_name: composite key as name@version
     :ptype full_name: str
     :param endpoints: list of pod endpoints serving this tool
-    :ptype endpoints: list[ToolEndpoint]
+    :ptype endpoints: Sequence[ToolEndpoint]
     :param date_registered: timestamp when tool was first registered
     :ptype date_registered: datetime
     """
@@ -604,7 +613,9 @@ class CatalogEntry:
     tool_name: str
     tool_version: str
     full_name: str
-    endpoints: list[ToolEndpoint] = field(default_factory=list)
+    # a few copies per tool: a tuple replaced whole when a copy is added, replaced or removed, never changed in place
+    # (Pace, decision 45)
+    endpoints: Sequence[ToolEndpoint] = ()
     date_registered: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
@@ -796,11 +807,12 @@ class CatalogEntry:
         :param endpoint: endpoint to add or update
         :ptype endpoint: ToolEndpoint
         """
-        for i, existing in enumerate(self.endpoints):
+        held = tuple(self.endpoints)
+        for i, existing in enumerate(held):
             if existing.pod_id == endpoint.pod_id:
-                self.endpoints[i] = endpoint
+                self.endpoints = (*held[:i], endpoint, *held[i + 1 :])
                 return
-        self.endpoints.append(endpoint)
+        self.endpoints = (*held, endpoint)
 
     def remove_endpoint(self, pod_id: str) -> bool:
         """remove endpoint for specified pod.
@@ -810,9 +822,10 @@ class CatalogEntry:
         :return: True if endpoint was found and removed, False otherwise
         :rtype: bool
         """
-        for i, endpoint in enumerate(self.endpoints):
+        held = tuple(self.endpoints)
+        for i, endpoint in enumerate(held):
             if endpoint.pod_id == pod_id:
-                self.endpoints.pop(i)
+                self.endpoints = held[:i] + held[i + 1 :]
                 return True
         return False
 
@@ -880,12 +893,14 @@ class ToolCatalog:
         :return: nothing
         :rtype: None
         """
-        self._entries: dict[str, CatalogEntry] = {}
+        # a read-only snapshot by full name (one entry per tool), replaced whole when a tool is added or
+        # dropped; a held entry's copies are folded into the entry itself
+        self._entries: Mapping[str, CatalogEntry] = frozen()
         self._kv: KvBucketLike | None = None
         # by KV key, the content digest of the value this catalog last wrote there and saw land; a
         # registration whose entry still has that content writes nothing. a key is dropped from it
         # on any failed write or delete, and on a bucket bound afresh, so the next write is made.
-        self._written: dict[str, str] = {}
+        self._written: Mapping[str, str] = frozen()
         # the copies the last warm load brought in unavailable, by (full name, pod id), and when it
         # landed: a replica routes nothing to them until their pods announce again, so it holds its
         # calls until they have (loaded_copies_settled); replaced whole by each load, never pruned
@@ -993,7 +1008,7 @@ class ToolCatalog:
         :raises KvError: when the bucket's keys could not be listed or an entry could not be read
         """
         self._kv = kv
-        self._written.clear()
+        self._written = frozen()
         awaiting: set[tuple[str, str]] = set()
         keys = await kv.list_keys()
         for key in keys:
@@ -1006,7 +1021,8 @@ class ToolCatalog:
             entry = CatalogEntry.from_dict(_translate_persisted_entry(data))
             for endpoint in entry.endpoints:
                 endpoint.status = "unavailable"
-            if self._entries.setdefault(entry.full_name, entry) is entry:
+            if entry.full_name not in self._entries:
+                self._entries = with_entry(self._entries, entry.full_name, entry)
                 awaiting.update((entry.full_name, endpoint.pod_id) for endpoint in entry.endpoints)
         self._awaiting_revival = awaiting
         self._loaded_at = time.monotonic()
@@ -1029,11 +1045,11 @@ class ToolCatalog:
         :rtype: list[str]
         """
         self._kv = kv
-        self._written.clear()
+        self._written = frozen()
         failed: list[str] = []
         # the whole write-back is one write operation, however many entries it writes
         async with self._write_health.operation():
-            for full_name in list(self._entries):
+            for full_name in self._entries:
                 # read at the moment of writing, not from a snapshot: a tool deregistered while an earlier
                 # write was awaited has had its key deleted, and writing it back would advertise a tool
                 # no replica holds to every registry that warm-loads the bucket.
@@ -1089,7 +1105,7 @@ class ToolCatalog:
         if self._written.get(key) == content and self._write_health.persisting:
             return False
         if self._kv is None:
-            self._written[key] = content
+            self._written = with_entry(self._written, key, content)
         else:
             await self._put(self._kv, key, entry)
         return True
@@ -1108,9 +1124,9 @@ class ToolCatalog:
         :raises KvError: when the write failed; counted, then raised to the caller
         """
         value = entry.to_dict()
-        self._written.pop(key, None)
+        self._written = without_entry(self._written, key)
         await self._write_health.write(kv.put(key=key, value=json.dumps(value).encode("utf-8")), key=key)
-        self._written[key] = _persisted_content(value)
+        self._written = with_entry(self._written, key, _persisted_content(value))
 
     async def _delete(self, kv: KvBucketLike, key: str) -> None:
         """delete ``key``, counting the outcome toward :attr:`persisting`.
@@ -1123,7 +1139,7 @@ class ToolCatalog:
         :rtype: None
         :raises KvError: when the delete failed; counted, then raised to the caller
         """
-        self._written.pop(key, None)
+        self._written = without_entry(self._written, key)
         await self._write_health.write(kv.delete(key=key), key=key)
 
     async def register(self, entry: CatalogEntry) -> bool:
@@ -1154,10 +1170,10 @@ class ToolCatalog:
         if existing is None:
             # an entry new to memory is always a change, whatever was recorded for its key before
             # it was dropped
-            self._written.pop(_sanitize_kv_key(entry.full_name), None)
+            self._written = without_entry(self._written, _sanitize_kv_key(entry.full_name))
             for endpoint in entry.endpoints:
                 endpoint.prune_definitions(now, ttl)
-            self._entries[entry.full_name] = entry
+            self._entries = with_entry(self._entries, entry.full_name, entry)
             target = entry
         else:
             for incoming in entry.endpoints:
@@ -1244,7 +1260,7 @@ class ToolCatalog:
             deregistered on its next restart, and every other node never stopped advertising it.
         :rtype: bool
         """
-        self._entries.pop(full_name, None)
+        self._entries = without_entry(self._entries, full_name)
         kv_deleted = True
         if self._kv is not None:
             try:

@@ -27,8 +27,9 @@ import functools
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 from unittest import mock
 
 import pytest
@@ -36,9 +37,9 @@ import pytest
 from threetears.evals.analysis import campaign_report, service
 from threetears.evals.analysis.report.campaign.page import build_campaign_report_in_aspect_forms
 from threetears.evals.analysis.analyst.snapshot import frozen_input
-from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.report.input_build import report_input
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.campaign_readings import AggregateFigure, CampaignReadings
+from threetears.evals.analysis.campaign_readings import AggregateFigure, CampaignReadings, campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, ChartReference
@@ -50,24 +51,24 @@ from threetears.evals.analysis.report.build import (
 )
 from threetears.evals.analysis.report.figure_keys import (
     Figure,
-    cost_measure,
     figure_key_grammar,
     format_figure,
     key_form,
-    pass_rate_measure,
     render,
     resolve,
 )
+from threetears.evals.analysis.report.keys.reads import cost_measure, pass_rate_measure
 from threetears.evals.analysis.report.forms import ColumnMoney, MeasureForm, PageForms, Printed
 from threetears.evals.analysis.report.model import CampaignReport, Report, ReportBlock
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.tables import arms_key, arms_table, pass_rate_cell
 from threetears.evals.analysis.errors import UnresolvableReference
-from threetears.evals.analysis.report_arms import fact_arms
+from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.report.figures import report_rulers
+from threetears.evals.analysis.quantities import PERCENT
 from threetears.evals.analysis.report.words import judged_heading, reading_heading
 from threetears.evals.analysis.report_input import Contrast, Measure, ReportInput, Unanswered
 from threetears.evals.analysis.report_margins import aspect_board
@@ -90,6 +91,7 @@ from packages.evals.tests.report_doc_support import snapshot_of
 from packages.evals.tests.campaign_support import ASSEMBLED_AT
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_bundle
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
+from packages.evals.tests.campaign_page_support import kairo_page
 from packages.evals.tests.report_shapes_support import s1_change, s2_choice, s3_measurement, s4_change
 
 
@@ -152,7 +154,8 @@ def _arms_by_measure(held: ReportInput) -> TableBlock | None:
 def test_every_measure_the_input_holds_has_one_form(name: str) -> None:
     held = _written_inputs()[name]
     forms = PageForms.of(held)
-    expected = {(key, "measure") for key in held.measures} | {(key, "judged") for key in held.judged}
+    expected: set[tuple[str, str | None]] = {(key, "measure") for key in held.measures}
+    expected |= {(key, "judged") for key in held.judged}
     expected |= {(contrast.measure, contrast.kind) for contrast in held.contrasts}
     # A scoreboard that counts passes states the pass rate, whose form is there whether or not a comparison reads it.
     boards = [aspect_board(held, None), *(aspect_board(held, aspect.id) for aspect in held.aspects)]
@@ -268,7 +271,7 @@ def _scaled() -> _CodePage:
     """The scaled campaign's code page, and the readings and aspects' pages it was laid out over."""
     corpus = hot_path_corpus(scale=1)
     with mock.patch.object(
-        service, "build_campaign_report_in_aspect_forms", wraps=service.build_campaign_report_in_aspect_forms
+        service, "build_campaign_report_in_aspect_forms", wraps=build_campaign_report_in_aspect_forms
     ) as built:
         page = campaign_report(corpus.host, corpus.campaign.id, HOT_PATH_SCOPE)
     (call,) = built.call_args_list
@@ -512,7 +515,7 @@ def test_the_code_page_s_readings_set_the_precision_of_every_aspect_page_the_eng
     rate interval, each aspect's page, built by the service in the campaign's forms, prints the pass rate at the
     tenth that interval sets, as the code page does. An aspect page built over its own bundle alone, or in forms that
     leave the readings out, would read its own whole points."""
-    real = service.campaign_readings
+    real = campaign_readings
     monkeypatch.setattr(service, "campaign_readings", lambda *args, **kwargs: _narrowed_readings(real(*args, **kwargs)))
     page = _scaled_page(two_aspects=True)
     tenth = re.compile(r"[+-]\d+\.\d pts")
@@ -561,24 +564,97 @@ def _kairo_pass_rate_places(readings: CampaignReadings) -> int | None:
     return places.change
 
 
+def _kairo_pass_rate_half_width(readings: CampaignReadings) -> float | None:
+    """The half-width Kairo's code page reads the pass rate's decimals from (:attr:`MeasureForm.half_width`), its forms
+    built over ``readings`` and every aspect page's intervals, as the aspect pages' are."""
+    reports = {fold.aspect: fold.report for fold in kairo_page().aspects}
+    return PageForms.of_campaign(readings, reports).measure(TRIAL_PASS_NAME, kind="trial").half_width
+
+
 def test_a_pooled_figure_never_sets_a_measure_s_digits() -> None:
     """Owner ruling, set digits: a measure's digits come from the narrowest interval on a figure a reader compares (an
     arm's level, a comparison's change). The code page's campaign-wide pooled pass rate and its change, cut narrower
-    than every compared interval, still leave Kairo's pass rate in whole points; a compared reading cut as narrow sets
-    a tenth (the control)."""
+    than every compared interval, leave the interval Kairo's pass rate reads its digits from where it was; a compared
+    reading cut as narrow becomes that interval (the control). Under the precision rule (owner ruling, 2026-11-14) the
+    pass rate reads a tenth from its compared intervals already, a rate's most, so the digits alone no longer tell the
+    three apart: the half-width they are read from does."""
     readings = kairo_bundle().readings
-    assert _kairo_pass_rate_places(readings) == 0
-    assert _kairo_pass_rate_places(_pooled_narrowed(readings)) == 0
-    assert _kairo_pass_rate_places(_narrowed_readings(readings)) == 1
+    compared = _kairo_pass_rate_half_width(readings)
+    assert compared is not None and compared > 1
+    assert _kairo_pass_rate_places(readings) == 1
+    assert _kairo_pass_rate_half_width(_pooled_narrowed(readings)) == compared
+    assert _kairo_pass_rate_places(_pooled_narrowed(readings)) == 1
+    assert _kairo_pass_rate_half_width(_narrowed_readings(readings)) == pytest.approx(0.4)
+
+
+def _widened(interval: tuple[float, float] | None, factor: float) -> tuple[float, float] | None:
+    """``interval`` widened ``factor`` times about its centre."""
+    if interval is None:
+        return None
+    centre, half = (interval[0] + interval[1]) / 2, (interval[1] - interval[0]) / 2 * factor
+    return (centre - half, centre + half)
+
+
+def _widened_campaign(factor: float) -> tuple[list[AnalysisContextBundle], CampaignReadings]:
+    """Kairo's aspect bundles and campaign readings with every compared interval on the pass rate widened ``factor``
+    times (each contrast's, each code-page reading's and pair's), its pooled figures as they were."""
+    bundle = kairo_bundle()
+    aspects = []
+    for aspect in bundle.aspects:
+        families = [
+            family.model_copy(
+                update={
+                    "comparisons": [
+                        comparison.model_copy(update={"interval": _widened(comparison.interval, factor)})
+                        if comparison.name == TRIAL_PASS_NAME
+                        else comparison
+                        for comparison in family.comparisons
+                    ]
+                }
+            )
+            for family in aspect.multiple_comparisons.families
+        ]
+        compared = aspect.multiple_comparisons.model_copy(update={"families": families})
+        aspects.append(aspect.model_copy(update={"multiple_comparisons": compared}))
+    rows = []
+    for row in bundle.readings.readings:
+        update: dict[str, object] = {
+            name: _widened(getattr(row, name), factor) for name in ("within_interval", "gain_interval", "drop_interval")
+        }
+        if row.precision is not None:
+            update["precision"] = row.precision.model_copy(update={"half_width": row.precision.half_width * factor})
+        rows.append(row.model_copy(update=update))
+    pairs = [pair.model_copy(update={"interval": _widened(pair.interval, factor)}) for pair in bundle.readings.pairs]
+    return aspects, bundle.readings.model_copy(update={"readings": rows, "pairs": pairs})
+
+
+def test_a_pooled_figure_never_sets_an_aspect_page_s_digits() -> None:
+    """The same contract on the aspect pages' own path (``PageForms.of_aspects``), where a rate's one-decimal cap would
+    hide it at Kairo's own widths (Critic D-6): every compared interval on the pass rate widened three times, so they
+    set whole points, the pooled figures cut to ±0.1 points leave them whole, and a compared reading cut to ±0.4 points
+    sets a tenth (the control)."""
+    aspects, readings = _widened_campaign(3.0)
+
+    def places(held: CampaignReadings) -> tuple[int | None, int | None]:
+        (aspect,) = PageForms.of_aspects(aspects, held).values()
+        found = aspect.contrast_places(TRIAL_PASS_NAME, "trial")
+        assert found is not None
+        return found.level, found.change
+
+    assert places(readings) == (0, 0)
+    assert places(_pooled_narrowed(readings)) == (0, 0)
+    assert places(_narrowed_readings(readings)) == (1, 1)
 
 
 def test_a_written_page_reads_each_measure_at_the_precision_its_campaign_s_other_pages_do() -> None:
     """One form per measure across the campaign: Kairo's written page reads the pass rate at the places its aspect's
-    page does, both from the narrowest interval a reader compares, the change 1017 reads at ±3.5 points: whole
-    points (as design.md's table reads it), never the tenth the code page's pooled change (±2.86 points) would set."""
+    page does, both from the narrowest interval a reader compares, the change 1017 reads at ±3.5 points, never the
+    code page's pooled change (±2.86 points). Under the precision rule (owner ruling, 2026-11-14) both read a tenth,
+    two significant figures of a 7-point width."""
     held = report_input(kairo_bundle())
-    assert PageForms.of(held).measure(TRIAL_PASS_NAME, kind="trial").places == 0
-    assert _kairo_pass_rate_places(kairo_bundle().readings) == 0
+    written = PageForms.of(held).measure(TRIAL_PASS_NAME, kind="trial")
+    assert written.places == _kairo_pass_rate_places(kairo_bundle().readings) == 1
+    assert written.half_width == _kairo_pass_rate_half_width(kairo_bundle().readings) == pytest.approx(3.5, abs=0.05)
 
 
 def test_a_judged_bar_reads_alike_on_the_code_page_and_its_aspect_page() -> None:
@@ -707,6 +783,21 @@ def test_an_interval_s_level_held_as_a_share_reads_to_the_hundredth_that_tells_t
     assert (printed.text, printed.held, printed.unit) == (text, held, "%")
 
 
+@pytest.mark.parametrize(("level", "text"), [(0.95, "95%"), (0.996875, "99.69%"), (0.98333, "98.3%"), (0.025, "2.5%")])
+def test_every_level_as_text_reads_by_the_one_rule(level: float, text: str) -> None:
+    """A level as text reads one way wherever a page prints it (owner ruling, 2026-11-14): an aspect page's contrast
+    family heads and guardrail interval header (``in_unit``'s ``confidence`` role), a code page's level lines
+    (``confidence_share``) and a written page's chart heads (``drawn_confidence``) alike. ``in_unit`` read a level to a
+    percent's one decimal, ``99.7%`` beside ``99.69%`` elsewhere (Critic D-1)."""
+    forms = PageForms("code", {})
+    printed = {
+        forms.in_unit(100 * level, PERCENT, role="confidence").text,
+        forms.confidence_share(level).text,
+        forms.drawn_confidence(level).text,
+    }
+    assert printed == {text}
+
+
 def test_a_pass_k_and_a_share_are_held_as_a_table_s_cell_holds_them() -> None:
     forms = PageForms("code", {})
     pass_k = forms.pass_k("passed", 0.4567, kind="trial")
@@ -783,7 +874,20 @@ def test_a_column_of_measured_figures_reads_at_its_set_s_decimals(
 _RESPELLED_ROLES = frozenset({"half_width", "pass_k", "share"})
 
 
-def _respelled(forms: PageForms, entry) -> bool:
+class _LedgerEntry(Protocol):
+    """What a check reads of one entry of a page's ledger: the figure's measure, its kind and its role."""
+
+    @property
+    def measure(self) -> str: ...
+
+    @property
+    def kind(self) -> str | None: ...
+
+    @property
+    def role(self) -> str: ...
+
+
+def _respelled(forms: PageForms, entry: _LedgerEntry) -> bool:
     """Whether a code page prints an issued figure (an entry of ``forms.ledger``) bare, under a head naming its unit,
     by its measure and role:
 
@@ -911,6 +1015,9 @@ def _printing(cell: TableCell, bare: bool) -> str | None:
 #: too (a table of an arm per row and a measure per column): what each rate or money cell states a figure of.
 _RowMeasures = Mapping[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
 
+#: Each row's measure as a check builds them: a row by its table and place, or a cell by its column too.
+_RowMeasureMap = dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]]
+
 
 def _unheld(
     tables: list[TableBlock], forms: PageForms, *, by_measure: bool = False, measures: _RowMeasures | None = None
@@ -1018,12 +1125,12 @@ def test_every_rate_and_money_cell_a_code_page_prints_is_in_its_ledger(page_of: 
 _NO_MEASURE_CODE_CELLS = frozenset({("precision", "between"), ("test_setup", "detail")})
 
 
-def _pass_rate_rows(_page: CampaignReport, tables: list[TableBlock]) -> dict[tuple[str, int], tuple[str, str]]:
+def _pass_rate_rows(_page: CampaignReport, tables: list[TableBlock]) -> _RowMeasureMap:
     """Each row's measure on a code page of pass-rate readings: every one is the pass rate's, how each trial ended."""
     return {(table.name, at): (TRIAL_PASS_NAME, "trial") for table in tables for at in range(len(table.rows))}
 
 
-def _measurement_rows(_page: CampaignReport, tables: list[TableBlock]) -> dict[tuple[str, int], tuple[str, str]]:
+def _measurement_rows(_page: CampaignReport, tables: list[TableBlock]) -> _RowMeasureMap:
     """Each row's measure on a code page of measurements, read off the readings its campaign's page is built from, in
     the order its tables lay their rows out: the measures table's a reading per row, the scorecard's an aspect's
     measure per row."""
@@ -1032,7 +1139,7 @@ def _measurement_rows(_page: CampaignReport, tables: list[TableBlock]) -> dict[t
         "measures": [reading.measure for reading in read],
         "scorecard": [measure for _aspect, measure in dict.fromkeys((one.aspect, one.measure) for one in read)],
     }
-    expected: dict[tuple[str, int], tuple[str, str]] = {}
+    expected: _RowMeasureMap = {}
     for table in tables:
         if table.name in by_table:
             assert len(by_table[table.name]) == len(table.rows), table.name
@@ -1051,7 +1158,7 @@ def _measurement_rows(_page: CampaignReport, tables: list[TableBlock]) -> dict[t
 )
 def test_every_rate_and_money_cell_a_code_page_prints_is_held_under_its_measure(
     page_of: Callable[[], CampaignReport],
-    measures_of: Callable[[CampaignReport, list[TableBlock]], dict[tuple[str, int], tuple[str, str]]],
+    measures_of: Callable[[CampaignReport, list[TableBlock]], _RowMeasureMap],
 ) -> None:
     """The code page's tables hold each rate and money cell under the measure its row states a figure of (the pass
     rate's levels, changes, pass^k and half-widths; each measure's value and interval), read off the page's readings,
@@ -1124,18 +1231,18 @@ def test_a_cell_recorded_under_another_measure_fails_the_written_and_code_pages_
         (("options", 0, "pass_rate"), "options.pass_rate"),
         (("arms_by_measure", 0, "measure:cost_usd"), "arms_by_measure.measure:cost_usd"),
     ):
-        moved = {**measures, cell: ("another_measure", "measure")}
+        moved: _RowMeasureMap = {**measures, cell: ("another_measure", "measure")}
         _, misheld = _unheld(tables, forms, by_measure=True, measures=moved)
         assert misheld and all(line.startswith(printed) and "another_measure" in line for line in misheld), misheld
 
     page, forms = _page_and_forms(lambda: s3_measurement().page())
     tables = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "scorecard"]
-    moved = {**_measurement_rows(page, tables), ("scorecard", 0): ("another_measure", "measure")}
-    _, misheld = _unheld(tables, forms, by_measure=True, measures=moved)
+    relocated: _RowMeasureMap = {**_measurement_rows(page, tables), ("scorecard", 0): ("another_measure", "measure")}
+    _, misheld = _unheld(tables, forms, by_measure=True, measures=relocated)
     assert misheld and all(line.startswith("scorecard.") and "another_measure" in line for line in misheld), misheld
 
 
-def _slice_rows(slices: list[Mapping[str, Mapping[str, object]]], arms: list[str]) -> list[str]:
+def _slice_rows(slices: Sequence[Mapping[str, Mapping[str, object]]], arms: list[str]) -> list[str]:
     """A slice table's measure per row, as it lays them out: each slice in the input's order, each measure the slices
     hold in the order they first hold it, a row wherever an arm the table shows holds the measure there."""
     measures = list(dict.fromkeys(key for per_arm in slices for figures in per_arm.values() for key in figures))
@@ -1147,8 +1254,8 @@ def _written_cell_measures(
 ) -> dict[tuple[str, int] | tuple[str, int, str], tuple[str, str]]:
     """Each rate and money cell's measure on a written page, read off its input in the order its tables lay their rows
     out: an arm's column by the measure it names (``measure:<key>``, ``judged:<key>``), its pass rate and its cost by
-    the measures the page reads them from (:func:`~threetears.evals.analysis.report.figure_keys.pass_rate_measure`,
-    :func:`~threetears.evals.analysis.report.figure_keys.cost_measure`); a comparison's row by its contrast, in the
+    the measures the page reads them from (:func:`~threetears.evals.analysis.report.keys.reads.pass_rate_measure`,
+    :func:`~threetears.evals.analysis.report.keys.reads.cost_measure`); a comparison's row by its contrast, in the
     pipeline's order; a stratum's, a task's or a cell's row by the measure it states (a judged dimension no measure
     shares as a judged one)."""
     cost = cost_measure(held)
@@ -1207,7 +1314,7 @@ def _aspect_pages(source: str) -> dict[str, tuple[Report, PageForms]]:
     return pages
 
 
-def _aspect_row_measures(page: Report, tables: list[TableBlock]) -> dict[tuple[str, int], tuple[str, str]]:
+def _aspect_row_measures(page: Report, tables: list[TableBlock]) -> _RowMeasureMap:
     """Each row's measure on an aspect's page, read off its evidence in the order its tables lay their rows out: a
     contrast's row by the contrast (one under the case floor states none and has no row), a guardrail's by its check, a
     bar's by its verdict, a reading's by the heading it is printed under, and every scoreboard row's cost by the cost
@@ -1215,7 +1322,7 @@ def _aspect_row_measures(page: Report, tables: list[TableBlock]) -> dict[tuple[s
     bundle = page.bundle
     surface = bundle_decision_surface(bundle)
     rulers = report_rulers(surface, bundle.measure_catalog)
-    contrasts = [
+    contrasts: list[tuple[str, str]] = [
         (comparison.name, comparison.reading)
         for family in bundle.multiple_comparisons.families
         for comparison in family.comparisons
@@ -1236,7 +1343,7 @@ def _aspect_row_measures(page: Report, tables: list[TableBlock]) -> dict[tuple[s
         )
         for name in bundle.measure_catalog
     } | {judged_heading(cell.dimension): (cell.dimension, "judged") for one in surface.cells for cell in one.judged}
-    expected: dict[tuple[str, int], tuple[str, str]] = {}
+    expected: _RowMeasureMap = {}
     for table in tables:
         if table.name in by_table:
             assert len(by_table[table.name]) == len(table.rows), table.name
@@ -1263,7 +1370,7 @@ def test_every_rate_and_money_cell_an_aspect_page_prints_is_in_its_ledger_under_
         assert not missing, (name, missing)
         measures = _aspect_row_measures(page, tables)
         drawn = {table.name for table in tables} & {"comparisons", "bars", "scoreboard"}
-        assert {table for table, _ in measures} >= drawn, name
+        assert {key[0] for key in measures} >= drawn, name
         _, misheld = _unheld(tables, forms, by_measure=True, measures=measures)
         assert not misheld, (name, misheld)
 
@@ -1290,7 +1397,7 @@ def test_a_cell_recorded_under_another_measure_fails_the_aspect_page_s_check() -
     page, forms = _aspect_pages("s1_change")["s1 change/billing"]
     tables = [block for block in page.blocks if isinstance(block, TableBlock)]
     measures = _aspect_row_measures(page, tables)
-    moved = {**measures, ("comparisons", 0): ("another_measure", "measure")}
+    moved: _RowMeasureMap = {**measures, ("comparisons", 0): ("another_measure", "measure")}
     _, misheld = _unheld(tables, forms, by_measure=True, measures=moved)
     assert misheld and all(line.startswith("comparisons.") and "another_measure" in line for line in misheld), misheld
 
@@ -1322,6 +1429,7 @@ def test_a_chart_of_one_measure_records_each_value_it_draws_under_that_measure()
     )
     forms = PageForms.off_page()
     drawn = forms.chart_texts(data, measure="accuracy", kind="measure")
+    assert isinstance(drawn, BarsChart) and drawn.rows is not None
     (row,) = drawn.rows
     assert [(entry.measure, entry.kind, entry.role, entry.value, entry.text) for entry in forms.ledger] == [
         ("accuracy", "measure", "level", 62.9, row.value_text),
@@ -1415,7 +1523,7 @@ _MEASURED_KEYS = [
         "$1.76 to $2.03 per 1,000 replies",
         ["$1.76", "$2.03"],
     ),
-    ("contrast.qwen3.8-flash.passed.delta", (TRIAL_PASS_NAME, "trial"), "change", "-8", ["-8"]),
+    ("contrast.qwen3.8-flash.passed.delta", (TRIAL_PASS_NAME, "trial"), "change", "-7.6", ["-7.6"]),
 ]
 
 
@@ -1551,7 +1659,7 @@ def test_the_key_walk_reaches_every_family() -> None:
     assert not unreached, sorted(unreached)
 
 
-def _tabled(held: ReportInput) -> dict[str, set[tuple[str, str, str]]]:
+def _tabled(held: ReportInput) -> dict[str, set[tuple[str, str | None, str]]]:
     """Every figure of a measure the page's tables print, by its value (to ten significant figures, which no
     rounding a table applies touches), with the measure, kind and role each is held under."""
     forms = PageForms.of(held)
@@ -1559,14 +1667,16 @@ def _tabled(held: ReportInput) -> dict[str, set[tuple[str, str, str]]]:
     every_table(held, look, forms=forms)
     arms_table(held, look, (), forms=forms)
     arms_key(held, look, forms=forms)
-    held_figures: dict[str, set[tuple[str, str, str]]] = {}
+    held_figures: dict[str, set[tuple[str, str | None, str]]] = {}
     for entry in forms.ledger:
         if entry.measure and entry.role in _FIGURE_ROLES and isinstance(entry.value, float):
             held_figures.setdefault(f"{entry.value:.10g}", set()).add((entry.measure, entry.kind, entry.role))
     return held_figures
 
 
-def _held_as(figure: Figure, tabled: Mapping[str, set[tuple[str, str, str]]], held: ReportInput) -> tuple[str, ...]:
+def _held_as(
+    figure: Figure, tabled: Mapping[str, set[tuple[str, str | None, str]]], held: ReportInput
+) -> tuple[str | None, ...]:
     """The table cell a key's figure is the figure of, by its value, never by how either prints it: its measure, kind
     and role, or nothing where no one cell's figure is the key's.
 
@@ -1632,7 +1742,7 @@ def test_a_key_records_a_figure_a_table_prints_under_the_measure_and_role_the_ta
     tabled = _tabled(held)
     forms = PageForms.of(held)
     checked: set[str] = set()
-    misheld: list[tuple[str, str, tuple[str, ...], set[tuple[str, str, str]]]] = []
+    misheld: list[tuple[str, str, tuple[str | None, ...], set[tuple[str, str | None, str]]]] = []
     for key in _every_key(name, _family_forms()):
         try:
             figure = resolve(key, held)
@@ -1644,7 +1754,7 @@ def test_a_key_records_a_figure_a_table_prints_under_the_measure_and_role_the_ta
             continue
         start = len(forms.ledger)
         written = format_figure(figure, forms=forms)
-        recorded = {
+        recorded: set[tuple[str, str | None, str]] = {
             (entry.measure, entry.kind, entry.role) for entry in forms.ledger[start:] if entry.role != "interval"
         }
         if recorded != {cell}:

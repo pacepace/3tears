@@ -4,6 +4,14 @@ Tool framework for LLM agents. Provides tool routing, execution, context managem
 
 Part of the [3tears](https://github.com/pacepace/3tears) framework.
 
+## The tool contract
+
+`TearsTool`, `ToolResult`, `MCPToolDefinition`, the result codes and the input coercion are defined in
+[3tears-tool-contract](../../tool-contract/), which installs without this package's dependencies (NATS, Postgres
+drivers, LangGraph, LangChain). `threetears.agent.tools.base_tool` and `threetears.agent.tools.coercion` re-export
+the same objects, so existing imports keep working and a tool written against either path is the same class: the
+`ToolServer` here serves it on the mesh, and `threetears.tool_contract.mcp_face` serves it over MCP.
+
 ## ToolServer baseline audit
 
 `ToolServer.handle_call` stamps every dispatch with a unified `AuditEvent` envelope (`event_type='tool.call'`) via `threetears.agent.audit.publish_audit`. The baseline emission fires in a `finally` block so success, failure (tool returned `success=False`), and error (tool raised) outcomes all produce a row. Identity axes carry from the active `ToolCallScope` (`actor_user_id`, `calling_agent_id`, `owner_agent_id`, `customer_id`, `correlation_id`); `resource_namespace_id` / `resource_namespace_type` stay `None` at the baseline layer since the tool resolves its target inside `execute`. Per-tool additive events (e.g. `workspace.fs_write`) still publish via `publish_audit` and ride alongside the baseline row under the same `correlation_id`, which ties a request's events together and is not a deduplication key: every `tool.call` in a turn shares it, and each is its own row. Each envelope's `id` is its identity, so a JetStream redelivery (which repeats the `id`) collapses to one row. Emission is fire-and-forget: NATS publish failures log WARN and never taint the tool's response.
@@ -39,6 +47,23 @@ Agent-spun ToolServers stamp `agent_id` + `customer_id` on the `RegistrationMani
 The canonical `name` shape is `tools.<sanitized-mcp>.<sanitized-version>` (per `build_namespace_name`); `metadata` carries the pre-sanitized natural-identity fields `mcp_name` / `mcp_version` / `pod_id` so downstream pattern matching (platform access materializer agent.yaml `access.tools` patterns + registry authorizer canonical-name lookup) does not need to reverse the sanitization rules. Deterministic `uuid5` derived from `(mcp_name, version, owner_agent_id_hex)` keeps concurrent emitters race-safe via `ON CONFLICT (id) DO UPDATE`.
 
 `ToolServer` holds no `NamespaceCollection` and has no constructor parameter to take one: `register_tool` / `deregister_tool` publish the manifest and nothing else. The pod-side emitter that once wrote and deleted these rows is deleted -- its write could not land (the agent's L3 proxy resolves platform-scoped writes to the per-agent `agent_<hex>` schema, which has no `namespaces` table) and its delete raised on every call (it passed a bare `UUID` to a Collection keyed on the composite `(row_scope, namespace_id)`). `packages/agent/tools/tests/enforcement/test_no_agent_side_namespace_writes.py` fails a build that brings any of it back.
+
+## Updates on the mesh
+
+A call's caller can ask for the tool's progress and log entries while it runs (`CallRequest.updates`: the pod's own
+progress subject, the caller's progress token, the least severe log level it takes). When it has, and the tool's
+`execute` declares a parameter annotated `threetears.mcp.CallContext` (the MCP face's call context), `ToolServer`
+passes it a context whose progress token is the caller's and whose `log_levels` are the caller's; what the tool
+reports is published by a `CallUpdatePublisher` to the pod's progress subject, and the registry relays it to the
+caller. A call that asked for nothing, or a tool whose `execute` declares no context, is run with its arguments alone,
+as before. The context's cancellation signal is set when the call is cut short on the pod (its hard ceiling, a
+shutdown).
+
+A report never blocks the tool: it is queued and one task per call sends what is queued, in order, at most
+`POD_UPDATES_PER_SECOND` a second (`threetears.nats`); progress coalesces to the latest value while it waits, and past
+64 pending entries the oldest is dropped. Before the pod answers the call, what is pending gets
+`UPDATE_FLUSH_SECONDS` to leave, so the last progress precedes the result. An updates subject that is not the pod's
+own is logged and not published to. Finding the context needs the `mcp` extra of 3tears-tool-contract on the pod.
 
 ## Tool pod lifecycle: shutdown and owner process
 

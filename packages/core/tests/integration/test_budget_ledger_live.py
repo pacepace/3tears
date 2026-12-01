@@ -33,7 +33,7 @@ from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.coordination import BudgetLedger
-from threetears.core.coordination.migrations.v004_create_ledger_tables import create_ledger_tables
+from threetears.core.coordination.migrations.v008_create_ledger_tables import create_ledger_tables
 from threetears.core.data.store import DataStore
 from threetears.nats import NatsClient, set_default_namespace
 
