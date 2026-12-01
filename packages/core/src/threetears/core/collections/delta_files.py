@@ -126,6 +126,7 @@ __all__ = [
     "joined_key_texts",
     "key_text_table",
     "one_batch",
+    "packed_entity_keys",
     "part_rows_of",
     "read_delta_file_keys",
     "read_delta_table",
@@ -1286,6 +1287,86 @@ def entity_key_batch(entity_ids: Sequence[Any]) -> Any:
             # (a decimal's scale, a time's zone)
             texts[f"k{at}"] = pa.array([key_text(value) for value in values], pa.string())
     return pa.table(texts)
+
+
+#: the packed key batch's characters (:mod:`threetears.core.packed_keys`): around every key's text, between a key's
+#: parts, and leading a key's escaped text. A key whose part holds any of them is packed a key at a time there
+_PACKED_SEP: Final = "\x00"
+_PACKED_PART: Final = "\x1f"
+_PACKED_ESCAPED: Final = "\x1e"
+
+#: the Python types whose values Arrow spells as ``key_text`` (``str``) does: text kept, an integer's digits. Exact
+#: types, never subclasses: a ``bool`` is an ``int`` Arrow spells ``true``, a ``str`` enum's ``str`` is its name
+_PLAIN_KEY_TYPES: Final = frozenset({str, int})
+
+
+def _packed_text_keys(columns: Sequence[Any]) -> str | None:
+    """keys given as Arrow text columns in key order (each value its ``key_text``), as the one packed batch the L1
+    fence records (:func:`threetears.core.packed_keys.packed` of each key's :func:`threetears.core.packed_keys.key_text`),
+    made in Arrow: the parts joined, then the keys joined, one Python string out, never a Python object a key.
+
+    Why: a commit's eviction of 722,000 keys made a key's fence text a key in Python, twice a write (the save's
+    eviction and the settle's): 1.44 M ``_fence_key`` calls, 11 s of the serving process's CPU in a 12-run LSF load
+    (reports evidence-2026-12-01-lsf-load).
+
+    :param columns: the key columns' texts, at least one, all of one length
+    :ptype columns: Sequence[pyarrow.Array | pyarrow.ChunkedArray]
+    :return: the batch; None without pyarrow, or when a value is null or holds a character the packed text escapes
+        (the caller packs those keys a key at a time, exactly as before)
+    :rtype: str | None
+    """
+    if not _PYARROW or not columns:
+        return None
+    texts = [column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column for column in columns]
+    if not len(texts[0]):
+        return _PACKED_SEP
+    for column in texts:
+        if column.null_count:
+            return None
+        for special in (_PACKED_SEP, _PACKED_PART, _PACKED_ESCAPED):
+            if pc.any(pc.match_substring(column, special)).as_py():
+                return None
+    joined = texts[0] if len(texts) == 1 else pc.binary_join_element_wise(*texts, _PACKED_PART)
+    whole = pa.ListArray.from_arrays(pa.array([0, len(joined)], pa.int32()), joined)
+    text = pc.binary_join(whole, _PACKED_SEP)[0].as_py()
+    return f"{_PACKED_SEP}{text}{_PACKED_SEP}"
+
+
+def packed_entity_keys(entity_ids: Sequence[Any], width: int) -> str | None:
+    """a write's keys, as the writer names them (a pk value each, or a tuple of them in key order), as the one packed
+    batch the L1 fence records (:func:`_packed_text_keys`), every key column made Arrow once.
+
+    Only a column of exact ``str`` or ``int`` values is spelled in Arrow (``key_text``'s ``str`` of them); a key of any
+    other value (a time, a decimal, a ``bool``, a subclass) is left to the caller, a key at a time as before, so the
+    batch names every key exactly as :meth:`BaseCollection._fence_key` would.
+
+    :param entity_ids: the keys, at least one
+    :ptype entity_ids: Sequence[Any]
+    :param width: how many key columns the table has
+    :ptype width: int
+    :return: the batch; None when it is not made here (no pyarrow, keys not all of the table's width, a value of
+        another type, a character the packed text escapes)
+    :rtype: str | None
+    """
+    if not _PYARROW or not entity_ids:
+        return None
+    try:
+        columns = list(zip(*entity_ids, strict=True)) if width > 1 or isinstance(entity_ids[0], tuple) else [entity_ids]
+    except TypeError, ValueError:
+        return None  # NOSILENT: keys of mixed shapes: the caller spells each through normalize_pk, which says why
+    if len(columns) != width:
+        return None
+    texts = []
+    for values in columns:
+        # the values' types in C (map, set), never a Python call a key: anything but exact str or int is left
+        if not set(map(type, values)) <= _PLAIN_KEY_TYPES:
+            return None
+        try:
+            column = pa.array(values)
+        except pa.ArrowInvalid, pa.ArrowTypeError, OverflowError, TypeError:
+            return None  # NOSILENT: an integer past 64 bits, or str and int mixed: the caller spells each by key_text
+        texts.append(column.cast(pa.string()))
+    return _packed_text_keys(texts)
 
 
 def _first_written(texts: Any, key: Sequence[str]) -> Any:

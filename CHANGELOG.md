@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a commit settles the collection cache a batch at a time, for every writer
+
+**Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
+722,000 rows (reports evidence-2026-12-01-lsf-load): 1.44M `BaseCollection._fence_key` calls (11.0 s) and 707,699
+`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: "batch at a time for everyone".
+
+- A many-key L1 eviction (a write's `save_arrow` eviction, every `CallerTransaction` settle) makes no key's fence text
+  while no read is in flight: the fence only counts the change then, so the text was never used. With a read in flight
+  the batch is made in Arrow (`delta_files.packed_entity_keys`, new) for text and integer keys, a key at a time for any
+  other, exactly as before.
+- A follower applying many keys of a table no cache here takes row messages for (an epoch's delta file, its record's
+  rows, a page of the change notes, a peer's broadcast of many rows) applies them once
+  (`CollectionRegistry._evict_collection_keys`): one scan drop, L2 deletes only where the collection has L2
+  (`BaseCollection.evicts_l2`, new), one L1 eviction only where L1 holds the table
+  (`BaseCollection.evict_many_from_cache`, new). A table no L1 or L2 holds (an LSF table on a reports pod) makes no
+  Python call a key. A cache that takes row messages is still handed one a row.
+- For 100,000 keys (`test_cache_batch_apply`): a settle's key value texts 200,000 to 0; a delta file's applied keys
+  100,001 scan drops and 100,000 L2 probes to at most 2 and 0; a broadcast's 100,000 scan drops and L1 deletes to one a
+  message (4).
+
 ## v0.96.2 -- 2026-12-01
 
 ### core: a copy's start is held to 2 minutes at election-night size
