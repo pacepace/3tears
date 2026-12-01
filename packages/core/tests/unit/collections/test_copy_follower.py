@@ -823,9 +823,9 @@ async def test_a_derived_cache_is_told_a_records_partition_and_never_dropped_who
     assert heard == [{"state": "OH"}]
 
 
-async def test_a_partition_on_a_column_the_copy_does_not_hold_filters_l3_by_it() -> None:
-    """a load's constants include a version stamp the copy does not hold: L3 filters on it, and only that load's rows
-    are read."""
+async def test_a_partition_on_columns_no_key_leads_is_refused_never_read_whole() -> None:
+    """a partition on columns no key leads (a version stamp the copy does not hold) is what only a writer older than
+    0.95.0 recorded: the copy refuses it, loudly, and reads nothing from L3 for it, the table least of all."""
     l3, log, lock = _L3(), _Log(), _Seqlock()
     l3.db.execute(f"ALTER TABLE {_TABLE} ADD COLUMN ver BIGINT DEFAULT 0")
     backend = _backend()
@@ -864,12 +864,11 @@ async def test_a_partition_on_a_column_the_copy_does_not_hold_filters_l3_by_it()
     )
     lock.version += 1
     l3.rows_read = 0
-    legacy = _whole_reads_counted(_TABLE, "legacy_whole_record")
+    whole = _whole_reads_counted(_TABLE, "schema_change")
     assert await follower.catch_up()
-    assert _copy(backend) == l3.held()
-    # 0.95.0: a partition no key leads is an older writer's whole record, read once and counted, never a scan by it
-    assert l3.rows_read == 53  # 52 rows, a page and its one-row look past
-    assert _whole_reads_counted(_TABLE, "legacy_whole_record") == legacy + 1
+    assert [row for row in _copy(backend) if row[0] == "OH"] == []
+    assert l3.rows_read == 0
+    assert _whole_reads_counted(_TABLE, "schema_change") == whole
 
 
 class _Notes:
@@ -1879,24 +1878,27 @@ async def test_drops_heard_before_the_read_are_one_whole_read_and_counted(world:
     l3.statements = 0
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
-    assert l3.statements == 1  # one page of 13 rows: the two records were one read
+    assert l3.statements == 1  # one page of 13 rows: the two were one read
 
 
-async def test_a_partition_no_key_leads_is_an_older_writers_whole_record_never_a_scan_by_it() -> None:
+async def test_a_partition_no_key_leads_is_refused_never_a_scan_by_it() -> None:
     lock = _Scopes()
     l3, log, backend, follower = _scoped_world(lock)
     l3.put(_rows("VA", 4))
     log.commit([("VA", i) for i in range(4)])
     await follower.warm()
     assert await follower.catch_up()
+    before = _copy(backend)
     l3.put([("VA", 9, 1)])
     log.count += 1
     log.records[f"inc:{log.count}"] = EpochChange(
         table=_TABLE, token=f"inc:{log.count}", whole_table=True, partition={"votes": "1"}
     )
     lock.commit("state:VA")
+    l3.rows_read = 0
     assert await follower.catch_up()
-    assert _copy(backend) == l3.held()
+    assert _copy(backend) == before
+    assert l3.rows_read == 0
 
 
 # --- a load's or a clear's key prefixes, an operator's reset, a table behind (0.95.0) -------------------------------
@@ -1919,11 +1921,11 @@ async def test_a_load_of_many_key_prefixes_reads_each_as_a_key_range_in_one_batc
     _record_whole(log, prefixes=[{"state": "OH"}, {"state": "TX"}])
     lock.version += 1
     l3.rows_read, l3.statements = 0, 0
-    before = _whole_reads_counted(_TABLE, "legacy_whole_record")
+    before = _whole_reads_counted(_TABLE, "schema_change")
     assert await follower.catch_up()
     assert [row for row in _copy(backend) if row[0] != "VA"] == [row for row in l3.held() if row[0] != "VA"]
     assert (l3.rows_read, l3.statements) == (16, 1)
-    assert _whole_reads_counted(_TABLE, "legacy_whole_record") == before
+    assert _whole_reads_counted(_TABLE, "schema_change") == before
 
 
 async def test_two_column_key_prefixes_read_only_their_rows_and_replace_them(world: Any) -> None:
@@ -1946,11 +1948,11 @@ async def test_a_reset_reads_its_table_again_as_that_tables_cold_start_counted_a
     l3.put(_rows("OH", 4))
     _record_whole(log, reason="reset")
     lock.version += 1
-    resets, legacy = _whole_reads_counted(_TABLE, "reset"), _whole_reads_counted(_TABLE, "legacy_whole_record")
+    resets, changes = _whole_reads_counted(_TABLE, "reset"), _whole_reads_counted(_TABLE, "schema_change")
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
     assert _whole_reads_counted(_TABLE, "reset") == resets + 1
-    assert _whole_reads_counted(_TABLE, "legacy_whole_record") == legacy
+    assert _whole_reads_counted(_TABLE, "schema_change") == changes
 
 
 async def test_a_reset_is_read_during_a_long_write_as_a_first_start_is() -> None:
@@ -2258,14 +2260,14 @@ def _risen(before: Mapping[str, float]) -> dict[str, float]:
     return {why: count - before[why] for why, count in _whole_reads_now().items() if count != before[why]}
 
 
-async def test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record() -> None:
-    """the proving test of the whole reads declared in CopyFollower._stage_cold_start, CopyFollower._stage_schema_change
-    and CopyFollower._stage_legacy_whole_record, and of CopyFollower._stage's declared call into each: every
-    steady-state path (keys, a load's partition, a load's key prefixes, a stamp that moves, a failed pass, a start from
-    a checkpoint and its checkpoints) reads nothing whole; only a cold start and an operator's reset
-    (_stage_cold_start), a schema change (_stage_schema_change) and a whole record with neither prefixes nor a reason
-    (a writer older than 0.95.0 mid-roll: _stage_legacy_whole_record) reach _stage_whole, each counted once by its why
-    (copy_follower_whole_reads_total, which _stage_whole alone counts, by the why each of the three passes it)."""
+async def test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_change() -> None:
+    """the proving test of the whole reads declared in CopyFollower._stage_cold_start and
+    CopyFollower._stage_schema_change, and of CopyFollower._stage's declared call into each: every steady-state path
+    (keys, a load's partition, a load's key prefixes, a stamp that moves, a failed pass, a start from a checkpoint and
+    its checkpoints) reads nothing whole; only a cold start and an operator's reset (_stage_cold_start) and a schema
+    change (_stage_schema_change) reach _stage_whole, each counted by its why (copy_follower_whole_reads_total,
+    which _stage_whole alone counts, by the why each passes it). A whole record with neither prefixes nor a reason (a
+    migration's announcement) is a schema change to the copy."""
     l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
     l3.put(_rows("VA", 120))
     log.commit([("VA", i) for i in range(120)])
@@ -2321,11 +2323,11 @@ async def test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_chan
     assert await follower.catch_up()
     follower.schema_changed(_TABLE)
     assert await follower.catch_up()
-    _record_whole(log)  # a writer older than 0.95.0: neither prefixes nor a reason
+    _record_whole(log)  # neither prefixes nor a reason: a migration's announcement, read as a schema change
     lock.version += 1
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
-    assert _risen(counted) == {"reset": 1, "schema_change": 1, "legacy_whole_record": 1}
+    assert _risen(counted) == {"reset": 1, "schema_change": 2}
 
 
 def _recording_applies(backend: Any) -> list[str | None]:
@@ -2345,10 +2347,9 @@ def _recording_applies(backend: Any) -> list[str | None]:
 
 async def test_a_whole_change_carries_the_declared_kind_that_staged_it() -> None:
     """the proving test of the whole empties declared in DuckDBBackend.apply_staged: a change is whole only with the
-    declared whole read that staged it (cold_start, schema_change, rolling_upgrade), and every path that stages one
-    carries that kind to the apply: a first start and a start from a checkpoint (cold_start), an operator's reset
-    (cold_start), a schema change (schema_change) and an older writer's whole record (rolling_upgrade); keys,
-    partitions and checkpoints apply no whole change. A whole change naming no kind, or another, is refused, and so
+    declared whole read that staged it (cold_start, schema_change), and every path that stages one carries that kind
+    to the apply: a first start and a start from a checkpoint (cold_start), an operator's reset (cold_start) and a
+    schema change (schema_change); a migration's whole record is a schema change too; keys, partitions and checkpoints apply no whole change. A whole change naming no kind, or another, is refused, and so
     is a kind on a change that is not whole."""
     with pytest.raises(ValueError, match="names the declared whole read"):
         StagedChange(table=_TABLE, key=_KEY, rows="__stage__x", whole=True)
@@ -2385,10 +2386,10 @@ async def test_a_whole_change_carries_the_declared_kind_that_staged_it() -> None
     assert await follower.catch_up()
     follower.schema_changed(_TABLE)
     assert await follower.catch_up()
-    _record_whole(log)  # a writer older than 0.95.0
+    _record_whole(log)  # neither prefixes nor a reason: a migration's announcement
     lock.version += 1
     assert await follower.catch_up()
-    assert kinds == ["cold_start", "cold_start", "schema_change", "rolling_upgrade"]
+    assert kinds == ["cold_start", "cold_start", "schema_change", "schema_change"]
     assert _copy(backend) == l3.held()
 
 

@@ -17,6 +17,8 @@ from langchain_core.tools import BaseTool
 import pytest
 from pydantic import BaseModel, Field
 
+from threetears.conversations.requests import AskMode, ConfirmationRule
+from threetears.conversations.requests.yolo import gated
 from threetears.agent.tools.base_tool import MCPToolDefinition, TearsTool, ToolResult
 from threetears.agent.tools.builtin.calculator import CalculatorTool
 from threetears.agent.tools.builtin.context_recall import ContextRecallTool
@@ -244,6 +246,15 @@ class _GatedStoryboard(_Storyboard):
     requires_confirmation = True
 
 
+_RULE = ConfirmationRule(ask=AskMode.UNLESS_YOLO, to=("group:01a20f15-0000-7000-8000-000000000001",))
+
+
+class _RuledStoryboard(_Storyboard):
+    """a storyboard gated by a rule: ask its group unless the conversation's yolo is on."""
+
+    confirmation = _RULE
+
+
 class TestTheConfirmationFlagTravels:
     """a gate reads ``requires_confirmation`` off the tool it is handed -- the aibots SDK's
     confirmation middleware by ``getattr`` -- so the wrapped tool must carry it."""
@@ -263,6 +274,18 @@ class TestTheConfirmationFlagTravels:
         :rtype: None
         """
         assert getattr(to_langchain_tool(_Storyboard()), "requires_confirmation", None) is False
+
+    def test_the_gate_rule_travels_too(self) -> None:
+        """a tool's ConfirmationRule reaches the wrapped tool, and the gate reads the same rule off it.
+
+        :return: none
+        :rtype: None
+        """
+        wrapped = to_langchain_tool(_RuledStoryboard())
+        assert wrapped.confirmation is _RULE  # type: ignore[attr-defined]
+        assert [rule for _, rule in gated([wrapped]).values()] == [_RULE]
+        assert [rule for _, rule in gated([to_langchain_tool(_GatedStoryboard())]).values()] == [ConfirmationRule()]
+        assert gated([to_langchain_tool(_Storyboard())]) == {}
 
 
 # parity-exempt: the one ToolContextManager method context_recall calls, answering a fixed item by id

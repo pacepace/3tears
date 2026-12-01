@@ -179,3 +179,34 @@ async def test_used_outside_its_block_it_says_so() -> None:
 def test_attempts_below_one_are_refused() -> None:
     with pytest.raises(ValueError):
         RetryPolicy(attempts=0)
+
+
+async def test_the_queue_says_who_queued_each_graph_running_first() -> None:
+    server = _Server(
+        {
+            "GET /queue": [
+                {
+                    "queue_running": [[7, "r1", {}, {"client_id": "app"}, []]],
+                    "queue_pending": [[9, "w2", {}, {}, []], [8, "w1", {}, {"client_id": "other"}, []]],
+                }
+            ]
+        }
+    )
+    async with _client(server) as comfy:
+        got = await comfy.queued()
+    assert [(g.prompt_id, g.client_id, g.running) for g in got] == [
+        ("r1", "app", True),
+        ("w1", "other", False),
+        ("w2", None, False),
+    ]
+
+
+async def test_interrupt_and_delete_send_what_comfyui_reads() -> None:
+    server = _Server({"POST /interrupt": [{}], "POST /queue": [{}]})
+    async with _client(server) as comfy:
+        await comfy.interrupt("r1")
+        await comfy.interrupt()
+        await comfy.delete_queued(["w1", "w2"])
+        await comfy.delete_queued([])
+    bodies = [(r.url.path, json.loads(r.content)) for r in server.seen]
+    assert bodies == [("/interrupt", {"prompt_id": "r1"}), ("/interrupt", {}), ("/queue", {"delete": ["w1", "w2"]})]

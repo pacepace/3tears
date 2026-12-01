@@ -107,3 +107,21 @@ off-loop / stage-speed / claim-cost / publish-cost tests), in code the PR does n
 PR before it merges. Any other failure goes back to the owner. The owner was explicit that this is temporary, until
 the timing tests are improved (#1374), and that an agent never decides on its own that a timing test can be skipped:
 outside this batch, ask every time.
+
+**2026-11-29.** On the four test seams Hearsay reported (sign-in values, the evals engine's clock and ids, the log
+formatter's stamp, the breaker registry's fingerprint key), asked whether to file them as issues, the owner said:
+"Don't file just fix, using subagents". Plan: `build-plan-test-seams.md`; the evals seams ride the evals line on
+`fix/evals-clock-seams`.
+
+**2026-11-29.** On iam's verify side still reading the wall clock (PyJWT takes no clock; the only route past it is a
+hand-written expiry check the alg-pinning tests forbid), the owner said: "Yeah leave as is. Optimize but not to the
+point of pain or risk". Applies to the test-seams work generally: seam what is cheap and safe, and stop where a seam
+would weaken a security check or cost more than it frees. Recorded in `build-plan-test-seams.md` Decisions.
+
+**2026-11-29 (temporary).** The owner: "We're in a bit of a reset and discodon working on evals; for now we can relax
+our release criteria and make major breaking changes with less process. No other client is using us right now. So
+optimize for velocity over stability (we will need to get stable and restore controls once this work is done)".
+Read as, until the owner restores them: breaking changes need no deprecation, shim, MIGRATIONS ceremony beyond what a
+generator refuses without, or tier caution; one boundary Critic per branch, warnings fixed only when cheap. Unchanged:
+CLAUDE.md's hard rules (no attribution, merge commits only, no force-push, lockstep versions), tests as contracts, and
+only the maintainer merges into develop/main. Restoring controls is owed when this work ends.

@@ -79,6 +79,11 @@ TOOL_POD_AUDIT_TOKEN: Final[str] = "tool_pod"
 #: renders it, so one pod has one spelling and the grant and the subject cannot disagree.
 _POD_ID_TOKEN: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
+#: what the event name of a tool pod's own event subject may be: ONE subject token, with no wildcard and no
+#: separator. A consumer's grant on a pod's events filters on ``{pod}.*``, and a consumer filter may not end in
+#: ``>`` (``threetears.nats.subject_permissions``), so an event of two tokens would be stored and never delivered.
+_EVENT_TOKEN: Final[re.Pattern[str]] = re.compile(r"[-_a-zA-Z0-9]+")
+
 
 PipeDirection = Literal["up", "down"]
 """which half of a byte-pipe stream a subject addresses.
@@ -1163,6 +1168,71 @@ class Subjects:
         return Subject(path=f"{_ns()}.tools.updates.*.*", kind="pattern")
 
     # ------------------------------------------------------------------
+    # a tool pod's own events: what it tells a consumer outside any call
+    #
+    # ``tools.events.{pod_id}.{event}`` -- named with the publishing pod's
+    # own ``tool_pods.id`` on a standing grant, so no pod can publish under
+    # another pod's id. JetStream, not core NATS: the family is captured by
+    # the ``{ns}-tool-events`` stream (``threetears.nats.tool_events``), so an
+    # event outlives a consumer that is offline. A consumer reads a pod's
+    # events only when its grant names that pod.
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def tool_pod_events(cls, pod_id: str | UUID, event: str, *, namespace: str | None = None) -> Subject:
+        """the subject one tool pod publishes one kind of its own events on.
+
+        :param pod_id: the publishing tool pod's ``tool_pods.id``
+        :ptype pod_id: str | UUID
+        :param event: the event's name: one subject token of letters, digits, ``-`` and ``_``
+        :ptype event: str
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.tools.events.{pod_id}.{event}``
+        :rtype: Subject
+        :raises ValueError: if ``pod_id`` is not a uuid, or ``event`` is not one such token
+        """
+        if not _EVENT_TOKEN.fullmatch(event):
+            raise ValueError(
+                f"a tool pod's event name is one subject token matching {_EVENT_TOKEN.pattern}, got {event!r}; "
+                f"a consumer's grant filters on one token after the pod id, so any other shape is never delivered"
+            )
+        prefix = cls.tool_pod_events_pod_wildcard(pod_id, namespace=namespace).path.removesuffix("*")
+        return Subject(path=f"{prefix}{event}", kind="point")
+
+    @classmethod
+    def tool_pod_events_pod_wildcard(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
+        """every event subject of ONE tool pod: the pod's publish grant, and a granted consumer's filter.
+
+        A single ``*`` tail, not ``>``, as :meth:`tools_reply_agent_subtree` has: a consumer grant's filter
+        may not carry ``>``, and the pod's publish grant is kept to exactly what a consumer can be granted.
+
+        :param pod_id: the tool pod's ``tool_pods.id``
+        :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.tools.events.{pod_id}.*``
+        :rtype: Subject
+        :raises ValueError: if ``pod_id`` is not a uuid -- a token rendered from anything else is not
+            provably one pod's
+        """
+        # convert at border: the pod id becomes one subject token, canonicalised first so a pod given in upper
+        # case or without hyphens still names its one granted subtree, as tool_pod_audit_wildcard does
+        pod_token = str(pod_id if isinstance(pod_id, UUID) else UUID(str(pod_id)))
+        return Subject(path=f"{_ns_or(namespace)}.tools.events.{pod_token}.*", kind="pattern")
+
+    @classmethod
+    def tool_pod_events_wildcard(cls, *, namespace: str | None = None) -> Subject:
+        """every tool pod's events: the subjects the ``{ns}-tool-events`` stream captures.
+
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.tools.events.>``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns_or(namespace)}.tools.events.>", kind="pattern")
+
+    # ------------------------------------------------------------------
     # gateway (AI model gateway)
     # ------------------------------------------------------------------
 
@@ -1445,11 +1515,14 @@ class Subjects:
     def hub_approval_record(cls) -> Subject:
         """request/reply subject for recording a pending human-approval marker.
 
-        A consuming AGENT that has PAUSED a graph on a ``requires_confirmation``
-        tool call asks the hub to record a pending-approval marker for the
-        conversation (the hub half of the exploit HITL gate). The agent forwards
-        its ``identity_token``; the hub verifies it, derives the owning customer,
-        writes the marker, and audits the request. Mirrors the auth path of
+        A consuming AGENT records a conversation request with the hub: an
+        approval of the tool calls it PAUSED on (a ``requires_confirmation``
+        gate), a question, or a message. The body is
+        :class:`threetears.conversations.requests.wire._RequestRecordBody`, which still
+        reads the approval-only body older agents send. The agent forwards its
+        ``identity_token``; the hub verifies it, derives the owning customer and
+        the asking agent, records the request through the conversation-requests
+        broker, and audits it. Mirrors the auth path of
         :meth:`hub_engagement_scope`.
 
         :return: subject ``{ns}.hub.approval.record``
@@ -1461,18 +1534,51 @@ class Subjects:
     def hub_approval_resolve(cls) -> Subject:
         """request/reply subject for resolving an operator reply against a pending approval.
 
-        The channel router (sandboxed, NATS-only) forwards an inbound operator
-        reply for a conversation that may be awaiting approval. The hub looks up
-        the pending marker, parses approve/deny, authorizes the replier
-        (``exploit.approve`` on the paused agent's namespace), audits the
-        decision, clears the marker, and returns the resume directive to inject
-        onto the agent's resume rail. Keeps DB + ACL + audit HUB-side, out of the
-        adapter sandbox.
+        The channel router (sandboxed, NATS-only) forwards an inbound reply for a
+        conversation that may hold an open request. The body is
+        :class:`threetears.conversations.requests.wire._RequestResolveBody`. The hub
+        finds the request, reads the answer (typed approve/deny words, structured
+        decisions, or a question's value), checks the replier fills one of the
+        request's addresses (for a tool gate, ``tool.approve`` on each gated
+        tool's namespace), audits it, lets the request's policy settle it, and
+        returns the resume value to inject onto the agent's resume rail. Keeps DB
+        + ACL + audit HUB-side, out of the adapter sandbox.
 
         :return: subject ``{ns}.hub.approval.resolve``
         :rtype: Subject
         """
         return Subject(path=f"{_ns()}.hub.approval.resolve", kind="point")
+
+    @classmethod
+    def hub_request_withdraw(cls) -> Subject:
+        """request/reply subject for an agent withdrawing its own conversation request.
+
+        The asking agent takes back a request it recorded on
+        :meth:`hub_approval_record` (the question is moot, the call no longer
+        wanted). The body is
+        :class:`threetears.conversations.requests.wire._RequestWithdrawBody`; the hub
+        verifies the forwarded ``identity_token`` and withdraws only a request
+        whose asker is that agent. Not granted to any principal until a
+        consumer publishes on it.
+
+        :return: subject ``{ns}.hub.request.withdraw``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns()}.hub.request.withdraw", kind="point")
+
+    @classmethod
+    def hub_request_events(cls) -> Subject:
+        """fan-out subject the hub publishes a conversation request's every state change on.
+
+        A channel showing a request (an approval card, a question) follows it
+        here to update or close the card. The body is
+        :class:`threetears.conversations.requests.wire._RequestEventBody`. Not granted
+        to any principal until a consumer subscribes to it.
+
+        :return: subject ``{ns}.hub.request.events``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns()}.hub.request.events", kind="point")
 
     @classmethod
     def hub_channel_installs(cls) -> Subject:

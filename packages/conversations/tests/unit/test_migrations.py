@@ -28,6 +28,7 @@ from threetears.conversations.migrations import (
     drop_search_vector_gin_index,
     register,
 )
+from threetears.conversations.migrations.v016_conversation_yolo import add_conversation_yolo
 from threetears.core.data.migrations import (
     DuplicateVersionError,
     MigrationRunner,
@@ -148,7 +149,7 @@ class TestRegisterConversationsMigrations:
         pkg = register(runner)
         assert pkg.depends_on == ()
 
-    async def test_register_populates_versions_one_through_thirteen(self) -> None:
+    async def test_register_populates_versions_one_through_sixteen(self) -> None:
         """register wires v001 (create), v002 (message_count), v003
         (name), v004 (datetimetz), v005 (search_vector + trigger),
         v006 (language column + trigger update), v007 (rename id
@@ -157,21 +158,21 @@ class TestRegisterConversationsMigrations:
         unique + conversation->folder FK ON DELETE SET NULL), v010
         (drop the search_vector GIN index), v011 (the conversation's
         parent: type + id, both-or-neither check, index), v012 (the
-        listing's six sort indexes), v013 (the folder and ref indexes), v015 (the ref-prefix index); v014, the held
+        listing's six sort indexes), v013 (the folder and ref indexes), v015 (the ref-prefix index), v016 (the yolo switch: who + since, both-or-neither check); v014, the held
         contract step, only when asked."""
         runner = MigrationRunner()
         pkg = register(runner)
-        assert set(pkg.versions.keys()) == {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15}
+        assert set(pkg.versions.keys()) == {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16}
 
-    async def test_apply_runs_thirteen_versions_then_idempotent(self) -> None:
-        """apply records v1..v13 and v15 and re-running is a no-op."""
+    async def test_apply_runs_fifteen_versions_then_idempotent(self) -> None:
+        """apply records v1..v13, v15 and v16 and re-running is a no-op."""
         runner = MigrationRunner()
         register(runner)
         store = _FakeDataStore()
         first_count = await runner.apply_for_agent_schema(store)
-        assert first_count == 14
+        assert first_count == 15
         assert store.migrations_table_created is True
-        assert [row["version"] for row in store.migrations_rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]
+        assert [row["version"] for row in store.migrations_rows] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16]
         second_count = await runner.apply_for_agent_schema(store)
         assert second_count == 0
 
@@ -758,6 +759,30 @@ class TestAddFolderAndRefIndexesMigration:
         store = _FakeDataStore()
         await add_folder_and_ref_indexes(store)  # type: ignore[arg-type]
         assert "DROP" not in _joined_executed_sql(store).upper()
+
+
+class TestAddConversationYoloMigration:
+    """tests for v016: the nullable yolo pair and its both-or-neither check, and nothing else."""
+
+    async def test_direct_call_issues_exactly_the_three_statements(self) -> None:
+        """two ADD COLUMN IF NOT EXISTS and one guarded CHECK."""
+        store = _FakeDataStore()
+        await add_conversation_yolo(store)  # type: ignore[arg-type]
+        statements = [" ".join(sql.split()) for sql, _params in store.executed]
+        assert statements[0] == "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS yolo_by TEXT"
+        assert statements[1] == "ALTER TABLE conversations ADD COLUMN IF NOT EXISTS yolo_since TIMESTAMPTZ"
+        assert "ADD CONSTRAINT conversations_yolo_set_together" in statements[2]
+        assert "CHECK ((yolo_by IS NULL) = (yolo_since IS NULL))" in statements[2]
+        assert "current_schema()::regnamespace" in statements[2]
+        assert len(statements) == 3
+
+    async def test_direct_call_names_no_other_column(self) -> None:
+        """it applies to a consumer's differently shaped conversations table."""
+        store = _FakeDataStore()
+        await add_conversation_yolo(store)  # type: ignore[arg-type]
+        joined = _joined_executed_sql(store)
+        for foreign in ("agent_id", "conversation_id", "user_id", "customer_id", "PRIMARY KEY", "UPDATE "):
+            assert foreign not in joined
 
 
 class TestDuplicateVersionGuard:

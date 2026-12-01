@@ -46,12 +46,12 @@ that it is applied twice.
 from __future__ import annotations
 
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, Protocol
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -90,6 +90,12 @@ DEFAULT_REFRESH_TTL: Final[timedelta] = timedelta(days=30)
 
 _EDDSA: Final[str] = "EdDSA"
 _HS256: Final[str] = "HS256"
+
+#: A ``jti`` from :func:`new_token_id` carries 128 random bits.
+_TOKEN_ID_BYTES: Final[int] = 16
+
+#: A uuid7 has 74 random bits; ten bytes cover them, and the spare six are discarded.
+_UUID7_RANDOM_BYTES: Final[int] = 10
 
 #: Claims every token carries. Enforced as an exact set on mint, and as the required floor
 #: on verify.
@@ -543,6 +549,7 @@ def mint_token_pair(
     access_ttl: timedelta = DEFAULT_ACCESS_TTL,
     refresh_ttl: timedelta = DEFAULT_REFRESH_TTL,
     now: datetime | None = None,
+    entropy: Callable[[int], bytes] | None = None,
 ) -> TokenPair:
     """Mint a fresh access/refresh pair for a session.
 
@@ -556,15 +563,31 @@ def mint_token_pair(
     perform sensitive actions without ever proving possession of a credential.
     :func:`threetears.iam.rotation.rotate_refresh_token` does this correctly.
 
+    With ``now`` and ``entropy`` both supplied the mint reads no clock and draws no randomness:
+    each ``jti`` is a uuid7 stamped ``now`` with its random bits from ``entropy``.
+
+    :param now: the issuing instant; the current time by default.
+    :ptype now: datetime | None
+    :param entropy: the random-bytes source for the two ``jti`` values, called as
+        ``secrets.token_bytes`` is. By default each ``jti`` is a stdlib uuid7. It must return
+        fresh bytes on every call: the pair's two ``jti`` values must differ, and a refresh
+        ``jti`` another session shares is one whose redemption reads as that session's reuse.
+    :ptype entropy: Callable[[int], bytes] | None
     :return: the minted pair, with the access token's claims attached.
     :rtype: TokenPair
+    :raises TokenError: ``entropy`` returned the wrong number of bytes, or the same bytes twice.
     """
     issued = now or datetime.now(UTC)
     issued_at = int(issued.timestamp())
+    access_jti, refresh_jti = (
+        (str(uuid7()), str(uuid7())) if entropy is None else (_uuid7_at(issued, entropy), _uuid7_at(issued, entropy))
+    )
+    if access_jti == refresh_jti:
+        raise TokenError("the entropy source returned the same bytes twice; a pair's two jti values must differ.")
     access_claims = SessionClaims(
         sub=subject,
         sid=session_id,
-        jti=str(uuid7()),
+        jti=access_jti,
         iss=issuer,
         aud=(audience,),
         iat=issued_at,
@@ -581,7 +604,7 @@ def mint_token_pair(
     )
     refresh_claims = replace(
         access_claims,
-        jti=str(uuid7()),
+        jti=refresh_jti,
         type=TokenType.REFRESH,
         exp=int((issued + refresh_ttl).timestamp()),
     )
@@ -612,14 +635,68 @@ def sole_audience(claims: SessionClaims) -> str:
     return claims.aud[0]
 
 
-def new_session_id() -> str:
-    """A fresh session identifier. uuid7 so sessions sort by creation time."""
-    return str(uuid7())
+def new_session_id(*, now: datetime | None = None, entropy: Callable[[int], bytes] | None = None) -> str:
+    """A fresh session identifier. uuid7 so sessions sort by creation time.
+
+    With ``now`` and ``entropy`` both supplied it reads no clock and draws no randomness, and is
+    still a valid uuid7: the time field comes from ``now`` and the random bits from ``entropy``.
+
+    :param now: the instant the id's time field records; the current time by default.
+    :ptype now: datetime | None
+    :param entropy: the random-bytes source, called as ``secrets.token_bytes`` is; the operating
+        system's by default. It must return exactly the count asked for, and be as unpredictable
+        as the default wherever a session id must not be guessable.
+    :ptype entropy: Callable[[int], bytes] | None
+    :return: the session id, a uuid7 string.
+    :rtype: str
+    :raises TokenError: ``entropy`` returned the wrong number of bytes.
+    """
+    if now is None and entropy is None:
+        return str(uuid7())
+    return _uuid7_at(now or datetime.now(UTC), entropy or secrets.token_bytes)
 
 
-def new_token_id() -> str:
-    """A fresh ``jti``. Random rather than time-ordered: it is a handle, not a sort key."""
-    return secrets.token_hex(16)
+def new_token_id(*, entropy: Callable[[int], bytes] | None = None) -> str:
+    """A fresh ``jti``. Random rather than time-ordered: it is a handle, not a sort key.
+
+    :param entropy: the random-bytes source, called as ``secrets.token_bytes`` is; the operating
+        system's by default. It must return exactly the count asked for.
+    :ptype entropy: Callable[[int], bytes] | None
+    :return: 32 hex characters.
+    :rtype: str
+    :raises TokenError: ``entropy`` returned the wrong number of bytes.
+    """
+    if entropy is None:
+        return secrets.token_hex(_TOKEN_ID_BYTES)
+    return _draw(entropy, _TOKEN_ID_BYTES).hex()
+
+
+def _draw(entropy: Callable[[int], bytes], count: int) -> bytes:
+    """``count`` bytes from a caller's source, refused when it returns any other number.
+
+    A short draw would silently shrink an id's random field; a long one would be truncated by
+    whoever lays the bytes out. Either is a source bug the caller needs to hear about.
+    """
+    drawn = entropy(count)
+    if len(drawn) != count:
+        raise TokenError(f"the entropy source returned {len(drawn)} bytes; {count} were asked for.")
+    return drawn
+
+
+def _uuid7_at(at: datetime, entropy: Callable[[int], bytes]) -> str:
+    """An RFC 9562 uuid7 whose time field is ``at`` and whose random bits come from ``entropy``.
+
+    Laid out as the RFC's section 5.7 gives it: 48 bits of Unix milliseconds, the version, 12
+    random bits, the variant, 62 random bits. Built by hand because the stdlib's ``uuid7`` takes
+    no inputs.
+    """
+    millis = int(at.timestamp() * 1000)
+    if not 0 <= millis < 1 << 48:
+        raise TokenError("a uuid7 time field must be a non-negative 48-bit millisecond count.")
+    random_bits = int.from_bytes(_draw(entropy, _UUID7_RANDOM_BYTES))
+    rand_a = (random_bits >> 62) & 0xFFF
+    rand_b = random_bits & ((1 << 62) - 1)
+    return str(UUID(int=(millis << 80) | (7 << 76) | (rand_a << 64) | (0b10 << 62) | rand_b))
 
 
 def _normalize_audience(audience: str | Sequence[str]) -> tuple[str, ...]:

@@ -250,3 +250,42 @@ async def test_consuming_a_nonce_recorded_without_a_binding_returns_empty_not_no
     await record_state_nonce(store, state, secret=_SECRET, issuer=_ISSUER, audience=_AUDIENCE)
 
     assert await consume_state_nonce(store, state, secret=_SECRET, issuer=_ISSUER, audience=_AUDIENCE) == {}
+
+
+def test_a_supplied_nonce_and_instant_make_the_mint_repeatable() -> None:
+    """A caller owning its clock and id source gets the same token for the same inputs."""
+    issued = datetime.now(UTC)
+    nonce = "0123456789abcdef" * 2
+
+    first = _mint(now=issued, nonce=nonce)
+    second = _mint(now=issued, nonce=nonce)
+
+    assert first == second
+    assert verify_oauth_state(first, secret=_SECRET, issuer=_ISSUER, audience=_AUDIENCE).nonce == nonce
+
+
+async def test_a_supplied_nonce_is_the_one_single_use_is_enforced_on() -> None:
+    store = MemoryStateStore()
+    nonce = "fedcba9876543210" * 3
+    state = _mint(nonce=nonce)
+    await record_state_nonce(store, state, secret=_SECRET, issuer=_ISSUER, audience=_AUDIENCE)
+
+    assert await store.take(nonce) == {}
+    with pytest.raises(OAuthStateError, match="replay"):
+        await consume_state_nonce(store, state, secret=_SECRET, issuer=_ISSUER, audience=_AUDIENCE)
+
+
+@pytest.mark.parametrize(
+    "nonce",
+    [
+        "",
+        "0123456789abcdef",  # half the default's entropy
+        "a" * 31,  # one under the floor
+        "0123456789ABCDEF" * 2,  # the default is lowercase
+        "0123456789abcdeg" * 2,  # not hex
+        "a" * 129,  # past the ceiling
+    ],
+)
+def test_a_supplied_nonce_without_the_defaults_shape_is_refused(nonce: str) -> None:
+    with pytest.raises(OAuthStateError, match="nonce"):
+        _mint(nonce=nonce)

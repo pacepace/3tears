@@ -6,6 +6,7 @@ only when at least two apps need it, extracted from code already proven in one o
 
 | Package | What it does |
 |---|---|
+| [`@3tears/web-chat`](packages/chat/) | A chat's turns as ordered parts (reasoning, answer text, tool calls, the app's own) from stream events and stored history, with stable ids so nothing shown is replaced or moved; a React hook; the app draws every part |
 | [`@3tears/web-pwa`](packages/pwa/) | Installable web apps: manifest and head tags, a shell-only service worker, update prompt, Web Push, notification routing, Media Session, wake lock, display mode, safe areas |
 
 **Versioning:** in lockstep with the Python family. Every `@3tears/*` package has the family's

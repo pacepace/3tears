@@ -17,6 +17,7 @@ One module per domain:
 | `threetears.interfaces.access` | The identity and authorization vocabulary `3tears-iam` and `3tears-agent-acl` both name |
 | `threetears.interfaces.media` | Media capability Protocols, the value types that cross them, and the object-key builder |
 | `threetears.interfaces.keyed` | The keyed helpers' vocabulary and pure builders: each keyed read and write's SQL text and binds, and the connection Protocol they run on |
+| `threetears.interfaces.confirmation` | A gated tool's confirmation rule, which tools declare and the request broker reads |
 
 ## access
 
@@ -72,6 +73,18 @@ statement: a point read (`read_row_statement`), a keyed batch
 its binds. `threetears.core.keyed` runs them and re-exports every name. A
 package that may not depend on core runs a builder's statement on its own
 `KeyedConnection`, or on SQLite through `sqlite_numbered`.
+## confirmation
+
+```python
+from threetears.interfaces.confirmation import AskMode, ConfirmationRule
+```
+
+A gated tool's rule: ask `always`, `never`, or `unless_yolo` (the
+conversation's yolo switch); whom to ask (addresses); under which approval
+policy; whether agents may approve; and whether yolo may ever skip it.
+`3tears-agent-tools` declares it on a tool (`TearsTool.confirmation`) and
+`3tears-conversations` reads it to build the stock
+`HumanInTheLoopMiddleware` map, so neither takes the other's dependencies.
 
 ## Install
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -154,6 +155,23 @@ def test_expired_token_is_an_expiry_failure() -> None:
     past = int(time.time()) - 7200
     with pytest.raises(OidcTokenError) as excinfo:
         verify_id_token(_id_token(iat=past, exp=past + 60), jwks=_JWKS, issuer=_ISSUER, audience=_CLIENT_ID)
+    assert excinfo.value.reason == "expiry"
+
+
+def test_a_supplied_instant_is_what_expiry_is_judged_at() -> None:
+    # A token two hours old verifies at the instant it was live, and fails just past its expiry
+    # plus the skew allowance -- the supplied instant, not the wall clock, decides both.
+    past = int(time.time()) - 7200
+    token = _id_token(iat=past, exp=past + 60)
+
+    live = verify_id_token(
+        token, jwks=_JWKS, issuer=_ISSUER, audience=_CLIENT_ID, now=datetime.fromtimestamp(past + 30, tz=UTC)
+    )
+    assert live["sub"] == "user-123"
+    with pytest.raises(OidcTokenError) as excinfo:
+        verify_id_token(
+            token, jwks=_JWKS, issuer=_ISSUER, audience=_CLIENT_ID, now=datetime.fromtimestamp(past + 121, tz=UTC)
+        )
     assert excinfo.value.reason == "expiry"
 
 
