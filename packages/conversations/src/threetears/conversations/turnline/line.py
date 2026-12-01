@@ -21,7 +21,7 @@ the messages of a turn it cut off.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +29,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid7
 
 from threetears.conversations.turnline.store import TurnLineStore, Waiting
+from threetears.core.frozen_state import frozen, with_entry, without_entry
 from threetears.observe import cancel_and_wait, contain, get_logger, spawn_background
 
 __all__ = [
@@ -157,13 +158,14 @@ class TurnLine:
         """
         self._store = store
         self._run = run
-        self._listeners: list[TurnLineListener] = list(listeners)
+        # each a snapshot replaced whole: a reader holding one (across an await) never sees it change
+        self._listeners: tuple[TurnLineListener, ...] = tuple(listeners)
         self._clock = clock or _now
-        self._locks: dict[_Key, asyncio.Lock] = {}
-        self._drains: dict[_Key, asyncio.Task[None]] = {}
+        self._locks: Mapping[_Key, asyncio.Lock] = frozen()
+        self._drains: Mapping[_Key, asyncio.Task[None]] = frozen()
         # a conversation sent a message after its drain last looked: the drain looks once more before it ends
-        self._again: set[_Key] = set()
-        self._turns: dict[_Key, _Turn] = {}
+        self._again: frozenset[_Key] = frozenset()
+        self._turns: Mapping[_Key, _Turn] = frozen()
         self._closed = False
 
     def add_listener(self, listener: TurnLineListener) -> None:
@@ -175,7 +177,7 @@ class TurnLine:
         :return: nothing
         :rtype: None
         """
-        self._listeners.append(listener)
+        self._listeners = (*self._listeners, listener)
 
     async def submit(
         self,
@@ -372,7 +374,8 @@ class TurnLine:
         """
         lock = self._locks.get(key)
         if lock is None:
-            lock = self._locks[key] = asyncio.Lock()
+            lock = asyncio.Lock()
+            self._locks = with_entry(self._locks, key, lock)
         return lock
 
     def _kick(self, customer_id: UUID, conversation_id: str) -> None:
@@ -392,18 +395,18 @@ class TurnLine:
         if self._closed:
             return
         key = (customer_id, conversation_id)
-        self._again.add(key)
+        self._again = self._again | {key}
         running = self._drains.get(key)
         if running is not None and not running.done():
             return
         task = spawn_background(
             self._drain(customer_id, conversation_id), name=f"turn line {conversation_id}", logger=log
         )
-        self._drains[key] = task
+        self._drains = with_entry(self._drains, key, task)
 
         def _forget(done: asyncio.Task[None]) -> None:
             if self._drains.get(key) is done:
-                del self._drains[key]
+                self._drains = without_entry(self._drains, key)
 
         task.add_done_callback(_forget)
 
@@ -424,7 +427,7 @@ class TurnLine:
         lock = self._lock_for(key)
         while True:
             async with lock:
-                self._again.discard(key)
+                self._again = self._again - {key}
                 batch = await self._take(customer_id, conversation_id)
                 if batch:
                     await self._turn(customer_id, conversation_id, batch)
@@ -479,7 +482,7 @@ class TurnLine:
                     self._call(customer_id, conversation_id, list(batch)), name=f"turn {conversation_id}"
                 )
             )
-            self._turns[key] = turn
+            self._turns = with_entry(self._turns, key, turn)
             await asyncio.wait([turn.task])
         except asyncio.CancelledError:
             if turn is None:
@@ -500,7 +503,7 @@ class TurnLine:
             raise
         finally:
             if turn is not None and self._turns.get(key) is turn:
-                del self._turns[key]
+                self._turns = without_entry(self._turns, key)
         task = turn.task
         if task.cancelled():
             await self._emit(TurnLineEvent("stopped", customer_id, conversation_id, messages))

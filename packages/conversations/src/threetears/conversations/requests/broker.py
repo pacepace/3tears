@@ -259,7 +259,8 @@ class RequestBroker:
         self._held_runner = held_runner
         self._legacy_events = legacy_events
         self._clock = clock
-        self._listeners: list[RequestListener] = list(listeners)
+        # replaced whole: an event fanned out to the listeners never sees one join under it
+        self._listeners: tuple[RequestListener, ...] = tuple(listeners)
 
     def add_listener(self, listener: RequestListener) -> None:
         """
@@ -270,7 +271,7 @@ class RequestBroker:
         :return: nothing
         :rtype: None
         """
-        self._listeners.append(listener)
+        self._listeners = (*self._listeners, listener)
 
     async def _announce(self, event: RequestEvent) -> None:
         """

@@ -19,7 +19,7 @@ two stores implement it:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -33,6 +33,7 @@ from threetears.conversations.requests.model import (
     DeliveryStatus,
     RequestStatus,
 )
+from threetears.core.frozen_state import frozen, with_entry
 
 __all__ = [
     "MemoryRequestStore",
@@ -265,9 +266,10 @@ class MemoryRequestStore:
     def __init__(self) -> None:
         """start empty."""
         self._lock = asyncio.Lock()
-        self._requests: dict[tuple[UUID, UUID], ConversationRequest] = {}
-        self._answers: dict[tuple[UUID, UUID], list[Answer]] = {}
-        self._deliveries: dict[tuple[UUID, UUID], dict[str, Delivery]] = {}
+        # each a snapshot replaced whole under the lock: a reader holding one never sees it change
+        self._requests: Mapping[tuple[UUID, UUID], ConversationRequest] = frozen()
+        self._answers: Mapping[tuple[UUID, UUID], tuple[Answer, ...]] = frozen()
+        self._deliveries: Mapping[tuple[UUID, UUID], Mapping[str, Delivery]] = frozen()
 
     async def insert(self, request: ConversationRequest, deliveries: Sequence[Delivery]) -> None:
         """
@@ -285,9 +287,11 @@ class MemoryRequestStore:
         async with self._lock:
             if key in self._requests:
                 raise StaleRequestError(f"request {request.request_id} exists")
-            self._requests[key] = request
-            self._answers[key] = []
-            self._deliveries[key] = {str(item.recipient): item for item in deliveries}
+            self._requests = with_entry(self._requests, key, request)
+            self._answers = with_entry(self._answers, key, ())
+            self._deliveries = with_entry(
+                self._deliveries, key, frozen((str(item.recipient), item) for item in deliveries)
+            )
 
     async def get(self, customer_id: UUID, request_id: UUID) -> ConversationRequest | None:
         """
@@ -320,7 +324,7 @@ class MemoryRequestStore:
             if current is None or current.version != expected:
                 raise StaleRequestError(f"request {request.request_id} changed")
             stored = replace(request, version=next_version(current.version, request.version))
-            self._requests[key] = stored
+            self._requests = with_entry(self._requests, key, stored)
         return stored
 
     async def add_answer(self, answer: Answer) -> bool:
@@ -334,10 +338,10 @@ class MemoryRequestStore:
         """
         key = (answer.customer_id, answer.request_id)
         async with self._lock:
-            answers = self._answers.setdefault(key, [])
+            answers = self._answers.get(key, ())
             stored = all(item.answerer != answer.answerer or item.revision != answer.revision for item in answers)
             if stored:
-                answers.append(answer)
+                self._answers = with_entry(self._answers, key, (*answers, answer))
         return stored
 
     async def answers(self, customer_id: UUID, request_id: UUID) -> list[Answer]:
@@ -380,12 +384,12 @@ class MemoryRequestStore:
         """
         key = (delivery.customer_id, delivery.request_id)
         async with self._lock:
-            rows = self._deliveries.get(key, {})
+            rows = self._deliveries.get(key, frozen())
             current = rows.get(str(delivery.recipient))
             if current is None or current.version != expected:
                 raise StaleRequestError(f"delivery {delivery.request_id}/{delivery.recipient} changed")
             stored = replace(delivery, version=next_version(current.version, delivery.version))
-            rows[str(delivery.recipient)] = stored
+            self._deliveries = with_entry(self._deliveries, key, with_entry(rows, str(delivery.recipient), stored))
         return stored
 
     async def open_requests(self, customer_id: UUID, conversation_id: UUID) -> list[ConversationRequest]:

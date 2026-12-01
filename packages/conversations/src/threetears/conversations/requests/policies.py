@@ -27,6 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
+from threetears.core.frozen_state import frozen, with_entry
 from threetears.conversations.requests.model import (
     AddressKind,
     Answer,
@@ -300,7 +301,7 @@ class NOfPolicy(RequestPolicy):
             )
 
 
-_REGISTRY: dict[str, type[RequestPolicy]] = {}
+_REGISTRY: Mapping[str, type[RequestPolicy]] = frozen()
 
 
 def register_policy(policy: type[RequestPolicy]) -> type[RequestPolicy]:
@@ -313,12 +314,13 @@ def register_policy(policy: type[RequestPolicy]) -> type[RequestPolicy]:
     :rtype: type[RequestPolicy]
     :raises ValueError: when the name is empty, or taken by another class
     """
+    global _REGISTRY
     if not policy.name:
         raise ValueError(f"{policy.__name__} has no name")
     existing = _REGISTRY.get(policy.name)
     if existing is not None and existing is not policy:
         raise ValueError(f"policy {policy.name!r} is already {existing.__name__}")
-    _REGISTRY[policy.name] = policy
+    _REGISTRY = with_entry(_REGISTRY, policy.name, policy)
     return policy
 
 

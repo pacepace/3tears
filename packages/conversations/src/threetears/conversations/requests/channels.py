@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from threetears.core.frozen_state import frozen, with_entry
 from threetears.conversations.requests.model import Address, Answer, ConversationRequest, Delivery, RequestKind
 
 __all__ = [
@@ -92,7 +93,7 @@ class DeliveryChannel(Protocol):
         ...
 
 
-_CHANNELS: dict[str, type[Any]] = {}
+_CHANNELS: Mapping[str, type[Any]] = frozen()
 
 
 def register_channel(name: str, cls: type[Any]) -> None:
@@ -107,9 +108,10 @@ def register_channel(name: str, cls: type[Any]) -> None:
     :rtype: None
     :raises ValueError: when the name is taken by another class
     """
+    global _CHANNELS
     if _CHANNELS.get(name, cls) is not cls:
         raise ValueError(f"channel {name!r} is registered already")
-    _CHANNELS[name] = cls
+    _CHANNELS = with_entry(_CHANNELS, name, cls)
 
 
 def channel_class(name: str) -> type[Any]:

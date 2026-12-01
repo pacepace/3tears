@@ -22,8 +22,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime
+from collections.abc import Mapping
 from typing import Any, Protocol
 from uuid import UUID
+
+from threetears.core.frozen_state import frozen, with_entry, without_entry
 
 __all__ = [
     "MemoryTurnLineStore",
@@ -157,7 +160,8 @@ class MemoryTurnLineStore:
     def __init__(self) -> None:
         """start empty."""
         self._lock = asyncio.Lock()
-        self._waiting: dict[tuple[UUID, str], list[Waiting]] = {}
+        # a snapshot replaced whole under the lock: a reader holding one never sees it change
+        self._waiting: Mapping[tuple[UUID, str], tuple[Waiting, ...]] = frozen()
 
     async def add(self, w: Waiting) -> None:
         """
@@ -169,8 +173,10 @@ class MemoryTurnLineStore:
         :rtype: None
         """
         async with self._lock:
-            held = self._waiting.setdefault((w.customer_id, w.conversation_id), [])
-            held[:] = sorted([item for item in held if item.message_id != w.message_id] + [w], key=sent_order)
+            key = (w.customer_id, w.conversation_id)
+            held = self._waiting.get(key, ())
+            kept = tuple(sorted([item for item in held if item.message_id != w.message_id] + [w], key=sent_order))
+            self._waiting = with_entry(self._waiting, key, kept)
 
     async def remove(self, customer_id: UUID, conversation_id: str, message_id: UUID) -> bool:
         """
@@ -187,14 +193,11 @@ class MemoryTurnLineStore:
         """
         key = (customer_id, conversation_id)
         async with self._lock:
-            held = self._waiting.get(key, [])
-            kept = [item for item in held if item.message_id != message_id]
+            held = self._waiting.get(key, ())
+            kept = tuple(item for item in held if item.message_id != message_id)
             if len(kept) == len(held):
                 return False
-            if kept:
-                self._waiting[key] = kept
-            else:
-                self._waiting.pop(key, None)
+            self._waiting = with_entry(self._waiting, key, kept) if kept else without_entry(self._waiting, key)
             return True
 
     async def waiting(self, customer_id: UUID, conversation_id: str) -> list[Waiting]:
@@ -221,8 +224,11 @@ class MemoryTurnLineStore:
         :return: the messages taken
         :rtype: list[Waiting]
         """
+        key = (customer_id, conversation_id)
         async with self._lock:
-            return self._waiting.pop((customer_id, conversation_id), [])
+            taken = list(self._waiting.get(key, ()))
+            self._waiting = without_entry(self._waiting, key)
+            return taken
 
     async def conversations_with_waiting(self) -> list[tuple[UUID, str]]:
         """

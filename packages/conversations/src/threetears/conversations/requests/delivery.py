@@ -50,6 +50,7 @@ from threetears.conversations.requests.channels import (
     notice_body,
     register_channel,
 )
+from threetears.core.frozen_state import frozen, with_entry, without_entry
 from threetears.observe import contain, get_logger
 
 if TYPE_CHECKING:
@@ -298,7 +299,8 @@ class StreamChannel:
         :ptype heartbeat: float
         """
         self._heartbeat = heartbeat
-        self._subscribers: dict[str, set[_Subscriber]] = {}
+        # a snapshot replaced whole: a push holding one never sees a reader join or leave under it
+        self._subscribers: Mapping[str, frozenset[_Subscriber]] = frozen()
 
     def connected(self, address: Address) -> bool:
         """
@@ -314,14 +316,15 @@ class StreamChannel:
     @contextmanager
     def _subscribed(self, address: Address) -> Iterator[_Subscriber]:
         sub = _Subscriber()
-        self._subscribers.setdefault(str(address), set()).add(sub)
+        key = str(address)
+        self._subscribers = with_entry(self._subscribers, key, self._subscribers.get(key, frozenset()) | {sub})
         try:
             yield sub
         finally:
-            subs = self._subscribers.get(str(address), set())
-            subs.discard(sub)
-            if not subs:
-                self._subscribers.pop(str(address), None)
+            subs = self._subscribers.get(key, frozenset()) - {sub}
+            self._subscribers = (
+                with_entry(self._subscribers, key, subs) if subs else without_entry(self._subscribers, key)
+            )
 
     def _push(self, address: Address, body: dict[str, Any]) -> bool:
         subs = list(self._subscribers.get(str(address), ()))

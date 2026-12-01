@@ -88,7 +88,8 @@ class YoloLedger:
 
     def __init__(self) -> None:
         """start empty."""
-        self._skipped: list[SkippedCall] = []
+        # replaced whole: a caller holding the ledger's notes never sees them change
+        self._skipped: tuple[SkippedCall, ...] = ()
 
     def note(self, call: SkippedCall) -> None:
         """
@@ -99,7 +100,7 @@ class YoloLedger:
         :return: nothing
         :rtype: None
         """
-        self._skipped.append(call)
+        self._skipped = (*self._skipped, call)
 
     def take(self) -> tuple[SkippedCall, ...]:
         """
@@ -108,8 +109,8 @@ class YoloLedger:
         :return: the skipped calls, in the order noted
         :rtype: tuple[SkippedCall, ...]
         """
-        taken = tuple(self._skipped)
-        self._skipped.clear()
+        taken = self._skipped
+        self._skipped = ()
         return taken
 
     def __len__(self) -> int:
