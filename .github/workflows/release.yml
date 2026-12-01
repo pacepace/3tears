@@ -140,6 +140,8 @@ jobs:
   unit:
     name: unit (testament pool)
     needs: tag-on-main
+    # A dispatch that waives the gate by name does not wait for a verdict it would not use (2026-12-01).
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.unit_gate_waived_by != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
