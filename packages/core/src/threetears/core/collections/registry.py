@@ -173,15 +173,21 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.97.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
-        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
     },
     expected={"reset", "local"},
 )
 
-# TODO(3tears 0.97.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
-WHOLE_TABLE_DROP_WHYS: Final[Mapping[str, str]] = WHOLE_TABLE_DROPS.whys
+
+def _whole_records_refused() -> Any:
+    """epoch records naming the whole table with no key prefix and no reason, refused: no writer of 0.95 or later
+    records one (only an older writer did, mid-roll), so each is a fault to find, never a reason to drop a table."""
+    return counter(
+        "collection_whole_records_refused_total",
+        description="epoch records naming a whole table with no key prefix and no reason, refused: no writer of "
+        "3tears 0.95.0 or later records one",
+        label_names=("table",),
+    )
 
 
 def _tables_behind() -> Any:
@@ -1312,8 +1318,11 @@ class CollectionRegistry:
                     change.table, change.partition, reason=f"epoch {change.token} loaded a partition"
                 )
             else:
-                self.drop_table(
-                    change.table, reason=f"epoch {change.token} changed the whole table", why="whole_record"
+                _whole_records_refused().labels(table=change.table).inc()
+                log.error(
+                    "refused an epoch record naming a whole table with no key prefix and no reason: no writer of "
+                    "3tears 0.95.0 or later records one",
+                    extra={"extra_data": {"table": change.table, "token": change.token}},
                 )
             return
         batched = self._key_batch_takers(change.table)
@@ -1830,7 +1839,7 @@ class CollectionRegistry:
         :ptype table_name: str
         :param reason: why, for the log
         :ptype reason: str
-        :param why: a :data:`WHOLE_TABLE_DROP_WHYS` key, as ``collection_whole_table_drops_total`` counts it. A reset
+        :param why: a ``WHOLE_TABLE_DROPS`` why, as ``collection_whole_table_drops_total`` counts it. A reset
             tells each derived cache that takes one (``on_table_reset``) in place of dropping it
         :ptype why: str
         :param token: a reset's generation token, when the record that told it names one: what ``on_table_reset`` is

@@ -269,7 +269,7 @@ async def test_a_copy_follower_drops_the_prefix_from_its_epoch_and_reads_no_tabl
     follower.register()
     await follower.warm()
     assert await follower.catch_up()
-    whole = {why: _whole_reads(why) for why in ("cold_start", "reset", "legacy_whole_record")}
+    whole = {why: _whole_reads(why) for why in ("cold_start", "reset", "schema_change")}
 
     collection = _collection(db, log)
     async with db.pool.acquire() as conn, CallerTransaction(conn):
