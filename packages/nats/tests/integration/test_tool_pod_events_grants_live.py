@@ -6,11 +6,12 @@ tests do. Every refusal below is the broker's own:
 
 - **a pod's events.** The registry's declaration of ``{ns}-tool-events`` is made as the registry makes it. Tool pod
   A publishes on its own subtree and the broker acknowledges it; a re-publish with the same ``Nats-Msg-Id`` is
-  stored once; A publishing under pod B's id is refused. An agent granted A creates a durable named consumer
-  filtered on A in its create subject, reads A's events, and after a restart (the consumer re-created, its
-  delivery re-subscribed) reads only what it had not acknowledged. An agent not granted A cannot create that
-  consumer; the granted agent cannot create one over B or over every pod, cannot widen the filter in the body,
-  and cannot pull, inspect or delete a consumer by name; a tool pod creates no consumer on the stream at all.
+  stored once; A publishing under pod B's id is refused. An agent granted A creates its one durable consumer
+  (the name its grant pins, filtered on A in the create subject), reads A's events, and after a restart (the
+  consumer re-created, its delivery re-subscribed) reads only what it had not acknowledged. A second agent
+  granted A cannot re-create the first agent's durable onto its own inbox, nor create one over pod B; the first
+  agent cannot use another name, B's filter or every pod's, cannot widen the filter in the body, and cannot pull,
+  inspect or delete a consumer by name; a tool pod creates no consumer on the stream at all.
 - **an agent's call updates.** The registry relays a call's progress to ``{ns}.tools.updates.{agent}.{call}``; the
   calling agent's own subscription receives it, and its subscription to another caller's updates is refused.
 
@@ -33,7 +34,11 @@ import pytest
 from threetears.nats import NatsClient
 from threetears.nats.subject_permissions import Principal, PrincipalPermissions, build_permissions
 from threetears.nats.subjects import Subjects, get_default_namespace, set_default_namespace
-from threetears.nats.tool_events import TOOL_EVENTS_RETENTION_SECONDS, TOOL_EVENTS_STREAM_SUFFIX
+from threetears.nats.tool_events import (
+    TOOL_EVENTS_RETENTION_SECONDS,
+    TOOL_EVENTS_STREAM_SUFFIX,
+    tool_events_consumer_name,
+)
 from threetears.nats.user_jwt import generate_account_seed, mint_user_jwt
 
 from .nats_support import running_nats
@@ -190,8 +195,13 @@ async def test_a_pods_events_reach_only_the_agents_granted_that_pod() -> None:
             conn_id=_AGENT_POD,
             tool_pod_event_grants=[_POD_A],
         )
+        # a rival: another agent granted the same pod, which must still not reach the first agent's consumer
         other_permissions = build_permissions(
-            Principal.AGENT_POD, agent_id=str(_OTHER_AGENT), pod_id=_OTHER_AGENT_POD, conn_id=_OTHER_AGENT_POD
+            Principal.AGENT_POD,
+            agent_id=str(_OTHER_AGENT),
+            pod_id=_OTHER_AGENT_POD,
+            conn_id=_OTHER_AGENT_POD,
+            tool_pod_event_grants=[_POD_A],
         )
         tool_permissions = build_permissions(Principal.TOOL_POD, pod_id=_POD_A, conn_id=_POD_A)
         config = _server_config(
@@ -209,7 +219,9 @@ async def test_a_pods_events_reach_only_the_agents_granted_that_pod() -> None:
         under_b = Subjects.tool_pod_events(_POD_B, "deliveries")
     finally:
         set_default_namespace(previous_ns)
-    name = "agent-events-a"
+    name = tool_events_consumer_name(_AGENT, _POD_A)
+    rival_name = tool_events_consumer_name(_OTHER_AGENT, _POD_A)
+    rival_deliver = f"{other_permissions.inbox_prefix}.tool-events.{name}"
     deliver = f"{agent_permissions.inbox_prefix}.tool-events.{name}"
     durable_body = _create_body(
         stream, name, own_filter, durable_name=name, deliver_subject=deliver, ack_policy="explicit"
@@ -273,18 +285,38 @@ async def test_a_pods_events_reach_only_the_agents_granted_that_pod() -> None:
             probes: list[tuple[NatsClient, str, bytes]] = [
                 # pod A publishing under pod B's id
                 (tool, under_b.path, b"a forged delivery"),
-                # an agent not granted A
-                (other, f"$JS.API.CONSUMER.CREATE.{stream}.o1.{own_filter}", _create_body(stream, "o1", own_filter)),
-                # the granted agent, over B, over every pod, and in the forms whose filter rides in the body
+                # a rival granted A re-creating the first agent's durable onto its own inbox: the takeover the
+                # pinned name exists to refuse
+                (
+                    other,
+                    durable_create,
+                    _create_body(
+                        stream,
+                        name,
+                        own_filter,
+                        durable_name=name,
+                        deliver_subject=rival_deliver,
+                        ack_policy="explicit",
+                    ),
+                ),
+                # an agent not granted B, at its own pinned name
+                (
+                    other,
+                    f"$JS.API.CONSUMER.CREATE.{stream}.{rival_name}.{other_filter}",
+                    _create_body(stream, rival_name, other_filter),
+                ),
+                # the granted agent, at a name not its own, over B, over every pod, and in the forms whose filter
+                # rides in the body
+                (agent, f"$JS.API.CONSUMER.CREATE.{stream}.a0.{own_filter}", _create_body(stream, "a0", own_filter)),
                 (
                     agent,
-                    f"$JS.API.CONSUMER.CREATE.{stream}.a1.{other_filter}",
-                    _create_body(stream, "a1", other_filter),
+                    f"$JS.API.CONSUMER.CREATE.{stream}.{name}.{other_filter}",
+                    _create_body(stream, name, other_filter),
                 ),
                 (
                     agent,
-                    f"$JS.API.CONSUMER.CREATE.{stream}.a2.{_NS}.tools.events.*.*",
-                    _create_body(stream, "a2", f"{_NS}.tools.events.*.*"),
+                    f"$JS.API.CONSUMER.CREATE.{stream}.{name}.{_NS}.tools.events.*.*",
+                    _create_body(stream, name, f"{_NS}.tools.events.*.*"),
                 ),
                 (agent, f"$JS.API.CONSUMER.CREATE.{stream}", _create_body(stream, "a3", family)),
                 (
@@ -315,17 +347,11 @@ async def test_a_pods_events_reach_only_the_agents_granted_that_pod() -> None:
 
             # === REFUSED by the server: a body that widens the filter its subject was granted on ====
             for body in (
-                _create_body(stream, "a5", family),
-                _create_body(stream, "a5", other_filter),
-                _create_body(stream, "a5", own_filter, filter_subjects=[other_filter]),
+                _create_body(stream, name, family),
+                _create_body(stream, name, other_filter),
+                _create_body(stream, name, own_filter, filter_subjects=[other_filter]),
             ):
-                response = json.loads(
-                    (
-                        await agent.raw.request(
-                            f"$JS.API.CONSUMER.CREATE.{stream}.a5.{own_filter}", body, timeout=_WAIT
-                        )
-                    ).data
-                )
+                response = json.loads((await agent.raw.request(durable_create, body, timeout=_WAIT)).data)
                 assert "error" in response, response
 
             # === nothing was forged, and no refused consumer exists =================================

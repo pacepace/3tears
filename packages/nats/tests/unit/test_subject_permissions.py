@@ -61,6 +61,7 @@ from threetears.nats.subject_permissions import (
 from threetears.nats.kv import build_kv_stream_config
 from threetears.nats.result_delivery import result_stream_name
 from threetears.nats.subjects import Subjects, parse_tool_pod_audit_subject, set_default_namespace
+from threetears.nats.tool_events import tool_events_consumer_name
 from threetears.nats.user_jwt import generate_account_seed, js_api_grants_for_stream, mint_user_jwt
 
 _NS = "3tears"
@@ -3095,7 +3096,11 @@ class TestToolPodOwnEvents:
     def test_a_granted_agent_consumes_exactly_its_granted_pod(self) -> None:
         perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[_POD_A])
         assert _tool_event_consumers(perm) == [
-            JsResource.stream_consumer(_TOOL_EVENTS, filter_subject=f"{_NS}.tools.events.{_POD_A}.*")
+            JsResource.stream_consumer(
+                _TOOL_EVENTS,
+                filter_subject=f"{_NS}.tools.events.{_POD_A}.*",
+                consumer_name=tool_events_consumer_name(_AGENT_A, _POD_A),
+            )
         ]
         (consumer,) = _tool_event_consumers(perm)
         assert consumer.capability is JsCapability.STREAM_CONSUMER
@@ -3106,13 +3111,60 @@ class TestToolPodOwnEvents:
     def test_the_minted_grant_is_the_one_named_consumer_create(self) -> None:
         """the JWT carries exactly the named create filtered on the pod, and no other verb on the stream."""
         perm = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[_POD_A])
+        name = tool_events_consumer_name(_AGENT_A, _POD_A)
         on_stream = [p for p in _minted_publish(perm) if _TOOL_EVENTS in p]
-        assert on_stream == [f"$JS.API.CONSUMER.CREATE.{_TOOL_EVENTS}.*.{_NS}.tools.events.{_POD_A}.*"]
+        assert on_stream == [f"$JS.API.CONSUMER.CREATE.{_TOOL_EVENTS}.{name}.{_NS}.tools.events.{_POD_A}.*"]
         assert on_stream == js_api_grants_for_stream(
             _TOOL_EVENTS,
             capability=JsCapability.STREAM_CONSUMER,
             filter_subject=f"{_NS}.tools.events.{_POD_A}.*",
+            consumer_name=name,
         )
+
+    def test_two_agents_granted_one_pod_can_create_only_their_own_consumer(self) -> None:
+        """a durable's name is predictable and a create on it updates it: the name is pinned per agent and pod."""
+        a = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_A, pod_id=_POD_1, tool_pod_event_grants=[_POD_A])
+        b = build_permissions(Principal.AGENT_POD, agent_id=_AGENT_B, pod_id=_POD_2, tool_pod_event_grants=[_POD_A])
+        filter_subject = f"{_NS}.tools.events.{_POD_A}.*"
+        a_create = (
+            f"$JS.API.CONSUMER.CREATE.{_TOOL_EVENTS}.{tool_events_consumer_name(_AGENT_A, _POD_A)}.{filter_subject}"
+        )
+        b_create = (
+            f"$JS.API.CONSUMER.CREATE.{_TOOL_EVENTS}.{tool_events_consumer_name(_AGENT_B, _POD_A)}.{filter_subject}"
+        )
+        assert a_create != b_create
+        assert any(_subject_matches(p, a_create) for p in _minted_publish(a))
+        assert not any(_subject_matches(p, b_create) for p in _minted_publish(a))
+        assert any(_subject_matches(p, b_create) for p in _minted_publish(b))
+        assert not any(_subject_matches(p, a_create) for p in _minted_publish(b))
+
+    def test_the_consumer_name_is_one_token_per_agent_and_pod(self) -> None:
+        name = tool_events_consumer_name(_AGENT_A, _POD_A)
+        assert name == f"tool-events-{uuid.UUID(_AGENT_A).hex}-{uuid.UUID(_POD_A).hex}"
+        assert tool_events_consumer_name(uuid.UUID(_AGENT_A), _POD_A.upper()) == name
+        assert (
+            len({name, tool_events_consumer_name(_AGENT_B, _POD_A), tool_events_consumer_name(_AGENT_A, _POD_B)}) == 3
+        )
+        with pytest.raises(ValueError):
+            tool_events_consumer_name("*", _POD_A)
+
+    @pytest.mark.parametrize("name", ["", "a.b", "*", ">", "a b"])
+    def test_a_pinned_consumer_name_is_one_plain_token(self, name: str) -> None:
+        with pytest.raises(ValueError, match="pins consumer name"):
+            JsResource.stream_consumer(
+                _TOOL_EVENTS, filter_subject=f"{_NS}.tools.events.{_POD_A}.*", consumer_name=name
+            )
+
+    def test_only_a_consumer_grant_pins_a_name(self) -> None:
+        with pytest.raises(ValueError, match="pins consumer name"):
+            JsResource(
+                name=_TOOL_EVENTS,
+                kind=JsResourceKind.STREAM,
+                capability=JsCapability.FULL,
+                scope=None,
+                writable=False,
+                consumer_name="x",
+            )
 
     def test_each_granted_pod_is_one_consumer_grant(self) -> None:
         perm = build_permissions(

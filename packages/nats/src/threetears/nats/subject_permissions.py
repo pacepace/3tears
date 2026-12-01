@@ -66,7 +66,7 @@ from uuid import UUID
 
 from threetears.nats.result_delivery import result_stream_name
 from threetears.nats.subjects import Subjects, get_default_namespace, sanitize_subject_segment
-from threetears.nats.tool_events import tool_events_stream_name
+from threetears.nats.tool_events import tool_events_consumer_name, tool_events_stream_name
 
 __all__ = [
     "AGENT_POD_PLATFORM_BUCKET_SUFFIXES",
@@ -413,6 +413,12 @@ class JsResource:
         consumers must filter on -- inside the holder's own subjects; ``None`` for every other
         capability
     :ptype filter_subject: str | None
+    :param consumer_name: the ONE consumer name a :attr:`JsCapability.STREAM_CONSUMER` holder may create
+        under ``filter_subject``, or ``None`` for any name. A durable consumer's name is predictable, and a
+        create on an existing name updates it -- its filter and its delivery included -- so a grant open to
+        any name lets another holder take a durable over; pinning the name makes it the holder's alone.
+        ``None`` for every other capability
+    :ptype consumer_name: str | None
     """
 
     name: str
@@ -422,6 +428,7 @@ class JsResource:
     writable: bool
     table: str | None = None
     filter_subject: str | None = None
+    consumer_name: str | None = None
 
     def __post_init__(self) -> None:
         """refuse a record whose scope, table and capability disagree.
@@ -435,6 +442,13 @@ class JsResource:
             does not narrow to one, or if a consumer filter is missing, could widen, or is given
             to a capability that is not a consumer grant
         """
+        if self.consumer_name is not None and (
+            self.capability is not JsCapability.STREAM_CONSUMER or not _CONSUMER_NAME.fullmatch(self.consumer_name)
+        ):
+            raise ValueError(
+                f"resource {self.name!r} pins consumer name {self.consumer_name!r}; a pinned name belongs to a "
+                f"{JsCapability.STREAM_CONSUMER.value} grant and is one subject token matching {_CONSUMER_NAME.pattern}"
+            )
         if self.capability is JsCapability.STREAM_CONSUMER:
             _validate_consumer_filter(self.name, self.filter_subject)
         elif self.filter_subject is not None:
@@ -700,7 +714,7 @@ class JsResource:
         return cls(name=name, kind=JsResourceKind.STREAM, capability=JsCapability.FULL, scope=None, writable=False)
 
     @classmethod
-    def stream_consumer(cls, name: str, *, filter_subject: str) -> JsResource:
+    def stream_consumer(cls, name: str, *, filter_subject: str, consumer_name: str | None = None) -> JsResource:
         """declare a pod's collection of its OWN messages from one plain stream another identity declared.
 
         ``filter_subject`` is keyword-only and has no default: a consumer grant is a read, and a
@@ -711,9 +725,13 @@ class JsResource:
         :ptype name: str
         :param filter_subject: the subject pattern the holder's consumers filter on
         :ptype filter_subject: str
+        :param consumer_name: the one consumer name the holder may create, or ``None`` for any name; pin it
+            for a durable consumer, whose name another holder could otherwise re-create
+        :ptype consumer_name: str | None
         :return: the resource record, at :attr:`JsCapability.STREAM_CONSUMER`
         :rtype: JsResource
-        :raises ValueError: if the filter could widen (see :func:`_validate_consumer_filter`)
+        :raises ValueError: if the filter could widen (see :func:`_validate_consumer_filter`), or the name is
+            not one subject token
         """
         return cls(
             name=name,
@@ -722,7 +740,12 @@ class JsResource:
             scope=None,
             writable=False,
             filter_subject=filter_subject,
+            consumer_name=consumer_name,
         )
+
+
+#: what a pinned consumer name may be: one subject token nats-server accepts as a consumer name
+_CONSUMER_NAME: Final[re.Pattern[str]] = re.compile(r"[-_a-zA-Z0-9]+")
 
 
 def _validate_consumer_filter(stream: str, filter_subject: str | None) -> None:
@@ -1468,12 +1491,17 @@ def build_permissions(
         permissions = dataclasses.replace(
             permissions,
             # LAST, so a reader sees the agent's fixed grants and its declared ones before these
-            js_resources=(*permissions.js_resources, *_tool_pod_event_resources(tool_pod_event_grants)),
+            js_resources=(
+                *permissions.js_resources,
+                *_tool_pod_event_resources(
+                    _require(agent_id, name="agent_id", principal=principal), tool_pod_event_grants
+                ),
+            ),
         )
     return permissions
 
 
-def _tool_pod_event_resources(grants: Sequence[str | UUID]) -> tuple[JsResource, ...]:
+def _tool_pod_event_resources(agent_id: str, grants: Sequence[str | UUID]) -> tuple[JsResource, ...]:
     """one consumer grant on the tool-events stream per tool pod whose events an agent was granted.
 
     Each filter is the pod's own subtree, ``{ns}.tools.events.{pod}.*``, built by the same builder as the pod's
@@ -1481,6 +1509,13 @@ def _tool_pod_event_resources(grants: Sequence[str | UUID]) -> tuple[JsResource,
     a uuid is refused rather than rendered, because a token rendered from anything else -- a ``*`` above all --
     would read every pod's events.
 
+    Each grant also pins the consumer's NAME to :func:`~threetears.nats.tool_events.tool_events_consumer_name` of
+    the AUTHENTICATED agent and the pod. A durable consumer is what lets an agent catch up, and its name is
+    predictable; a create on an existing name updates that consumer, filter and delivery subject included, so a
+    grant open to any name would let one agent re-create another's durable and take its events.
+
+    :param agent_id: the authenticated agent's id
+    :ptype agent_id: str
     :param grants: the granted pods' ``tool_pods.id``
     :ptype grants: Sequence[str | UUID]
     :return: one :attr:`JsCapability.STREAM_CONSUMER` record per distinct pod, in declaration order
@@ -1488,16 +1523,19 @@ def _tool_pod_event_resources(grants: Sequence[str | UUID]) -> tuple[JsResource,
     :raises ValueError: if a granted id is not a uuid
     """
     stream = tool_events_stream_name()
-    filters: dict[str, None] = {}
+    pinned: dict[str, str] = {}
     for pod in grants:
         try:
-            filters[str(Subjects.tool_pod_events_pod_wildcard(pod))] = None
+            pinned[str(Subjects.tool_pod_events_pod_wildcard(pod))] = tool_events_consumer_name(agent_id, pod)
         except ValueError as exc:
             raise ValueError(
                 f"a tool pod's events are granted by its tool_pods.id, a uuid; got {pod!r}. a token rendered from "
                 f"anything else is not provably one pod's"
             ) from exc
-    return tuple(JsResource.stream_consumer(stream, filter_subject=filter_subject) for filter_subject in filters)
+    return tuple(
+        JsResource.stream_consumer(stream, filter_subject=filter_subject, consumer_name=consumer_name)
+        for filter_subject, consumer_name in pinned.items()
+    )
 
 
 def _with_epoch_change_grants(

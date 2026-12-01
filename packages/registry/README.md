@@ -71,20 +71,24 @@ hub send no `updates` until they adopt it, and nothing changes for them.
 ## A tool pod's own events
 
 A tool pod can tell a consumer about something that happened outside any call (work it runs on its own finished, a
-session it serves changed state) on its own subject family, durably:
+session it serves changed state) on its own subject family, kept for a consumer that is away:
 
 | Subject | Who may publish | Who may read |
 |---|---|---|
 | `{ns}.tools.events.{pod_id}.{event}` (`Subjects.tool_pod_events`; `{event}` is one token) | the pod, on its own `tool_pods.id` only (`tool_pod_events_pod_wildcard`) | an agent pod whose operator granted it that pod (`build_permissions(..., tool_pod_event_grants=[pod_id])`), through the stream below; nobody subscribes the family |
 
 The registry declares the stream `{ns}-tool-events` over `{ns}.tools.events.>` at startup (`threetears.nats.tool_events`),
-on limits retention with a max age of `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds (seven days by default), and the
-client re-creates it after a broker restart. The pod publishes with `NatsClient.jetstream_publish` and counts an event
+on limits retention bounded by `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds (seven days by default) and
+`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES` (128 MiB by default; the oldest event goes first, so one pod publishing
+without limit cannot fill the servers' memory store). It is on memory storage like every stream the platform declares:
+a broker restart that takes every copy takes the stored events, and the client re-creates the stream empty. The pod publishes with `NatsClient.jetstream_publish` and counts an event
 published only once the `PubAck` arrives; it sets `Nats-Msg-Id` to its own id for the event, so a retry inside the
-stream's duplicate window is stored once. A granted agent holds one consumer grant per granted pod: a named consumer whose
-filter, in the create subject (`$JS.API.CONSUMER.CREATE.{stream}.{name}.{filter}`), is `{ns}.tools.events.{pod_id}.*` or
-one event of it, pushed to its own inbox. A durable one keeps its place across the agent's restarts, and an acknowledged
-event is not delivered again. The grant holds no other verb (`CONSUMER.INFO`, `MSG.NEXT`, `DURABLE.CREATE`, `STREAM.INFO`),
+stream's duplicate window is stored once. A granted agent holds one consumer grant per granted pod: the one consumer named
+`threetears.nats.tool_events.tool_events_consumer_name(agent_id, pod_id)`, whose filter, in the create subject
+(`$JS.API.CONSUMER.CREATE.{stream}.{name}.{filter}`), is `{ns}.tools.events.{pod_id}.*` or one event of it, pushed to its
+own inbox. The name is pinned because a create on an existing name updates that consumer: another agent granted the same
+pod cannot re-create it onto its own inbox. Made durable, it keeps its place across the agent's restarts, and an
+acknowledged event is not delivered again. The grant holds no other verb (`CONSUMER.INFO`, `MSG.NEXT`, `DURABLE.CREATE`, `STREAM.INFO`),
 so a consumer re-creates its consumer with the same config to resume rather than looking it up.
 
 Platform-built-in tools land with `owner_agent_id=NULL, customer_id=NULL`. There is no implicit "anyone can call" behaviour for them. Grants are managed via explicit assignments on the platform-seeded `ToolCaller` role (same pattern as shared-type workspaces).
@@ -110,6 +114,7 @@ By default the entry point wires `RbacEvaluatorAuthorizer` against a self-contai
 - `THREETEARS_REGISTRY_ALLOW_ALL_TOOLS=true` -- bypass the rbac stack entirely (dev only).
 - `THREETEARS_REGISTRY_FORCE_DENY_ALL=true` -- kill switch for misconfigured deployments.
 - `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE=<seconds>` -- how long the `{ns}-tool-events` stream keeps a tool pod's event, read or not (default seven days).
+- `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES=<bytes>` -- the most the `{ns}-tool-events` stream holds, oldest discarded first (default 128 MiB).
 
 ### The registry's identity, which is REQUIRED
 

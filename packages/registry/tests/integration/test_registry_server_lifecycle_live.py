@@ -215,7 +215,7 @@ class TestTheRegistryDeclaresTheToolEventsStream:
     async def test_the_stream_captures_the_family_for_the_operators_age(
         self, nats_container: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """declared over ``{ns}.tools.events.>`` with the max age the operator set.
+        """declared over ``{ns}.tools.events.>`` with the max age and bytes the operator set.
 
         :param nats_container: the bus
         :ptype nats_container: str
@@ -225,6 +225,7 @@ class TestTheRegistryDeclaresTheToolEventsStream:
         :rtype: None
         """
         monkeypatch.setenv("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE", "3600")
+        monkeypatch.setenv("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES", "1048576")
         namespace = f"lifecycle{uuid7().hex[-12:]}"
         async with _running_registry(nats_container, monkeypatch, version=None, namespace=namespace):
             async with await NatsClient.connect(
@@ -233,6 +234,7 @@ class TestTheRegistryDeclaresTheToolEventsStream:
                 info = await reader.raw.jetstream().stream_info(f"{namespace}-tool-events")
         assert info.config.subjects == [f"{namespace}.tools.events.>"]
         assert info.config.max_age == 3600
+        assert info.config.max_bytes == 1048576
 
 
 class TestShutdownReleasesTheCollectionRegistry:

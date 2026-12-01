@@ -83,6 +83,7 @@ from threetears.registry.config import (
     get_delegated_token_signing_key_ref,
     get_proxy_assertion_signing_key_ref,
     get_tool_events_max_age,
+    get_tool_events_max_bytes,
 )
 from threetears.registry.rbac_authorizer import RbacEvaluatorAuthorizer
 from threetears.registry.rbac_stack import RegistryRbacStack, build_registry_rbac_stack
@@ -410,6 +411,7 @@ class RegistryServer:
         self._heartbeat_timeout = heartbeat_timeout if heartbeat_timeout is not None else get_heartbeat_timeout()
         self._call_timeout = call_timeout if call_timeout is not None else get_call_timeout()
         self._tool_events_max_age = get_tool_events_max_age()
+        self._tool_events_max_bytes = get_tool_events_max_bytes()
         self._kv_bucket = kv_bucket
         self._authorizer = authorizer
         self._limit_guard: LimitGuard = limit_guard if limit_guard is not None else AllowAllLimitGuard()
@@ -792,10 +794,13 @@ class RegistryServer:
         does not exist. The registry reads nothing from it; each event is for the consumers an operator granted
         its pod.
 
-        Limits retention bounded by age alone (``THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE``, seven days by
-        default): an event stays until it is that old, read or not, so a consumer that was away catches up from
-        the stream, and its durable consumer's acknowledgements keep it from reading an event twice. On memory
-        storage like every stream the platform declares; the client re-creates it after a broker restart.
+        Limits retention bounded by age (``THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE``, seven days by default) and by
+        bytes (``THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES``, 128 MiB by default, the oldest event discarded
+        first): an event stays until one bound takes it, read or not, so a consumer that was away catches up
+        from the stream, and its durable consumer's acknowledgements keep it from reading an event twice. The
+        byte bound is what keeps one pod publishing without limit from filling the servers' memory store. On
+        memory storage like every stream the platform declares: a broker restart that takes every copy takes
+        the events, and the client re-creates the stream empty.
 
         :return: nothing
         :rtype: None
@@ -807,10 +812,17 @@ class RegistryServer:
             name=TOOL_EVENTS_STREAM_SUFFIX,
             subjects=[str(Subjects.tool_pod_events_wildcard())],
             max_age_seconds=self._tool_events_max_age,
+            max_bytes=self._tool_events_max_bytes,
         )
         _logger.info(
             "tool pod events stream ensured",
-            extra={"extra_data": {"stream": stream, "max_age_seconds": self._tool_events_max_age}},
+            extra={
+                "extra_data": {
+                    "stream": stream,
+                    "max_age_seconds": self._tool_events_max_age,
+                    "max_bytes": self._tool_events_max_bytes,
+                }
+            },
         )
 
     async def _start_handlers(self) -> None:

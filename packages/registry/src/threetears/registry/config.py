@@ -8,9 +8,10 @@ hierarchy: env var -> platform default (120s for tool calls).
 
 from __future__ import annotations
 
+import math
 import os
 
-from threetears.nats.tool_events import TOOL_EVENTS_RETENTION_SECONDS
+from threetears.nats.tool_events import TOOL_EVENTS_MAX_BYTES, TOOL_EVENTS_RETENTION_SECONDS
 from threetears.observe import get_logger
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     "get_nats_proxy_timeout_ms",
     "get_probe_timeout",
     "get_tool_events_max_age",
+    "get_tool_events_max_bytes",
 ]
 
 log = get_logger(__name__)
@@ -179,7 +181,7 @@ def get_tool_events_max_age() -> float:
     not its consumer read it, so it bounds how long a consumer may be away and still catch up. The registry
     re-declares the stream with this value at every start, so a changed value updates the live stream in place.
 
-    :return: the stream's max age in seconds; the default (seven days) when unset, not a number, or not positive
+    :return: the stream's max age in seconds; the default (seven days) when unset, or not a finite positive number
     :rtype: float
     """
     raw = os.environ.get("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE")
@@ -188,14 +190,41 @@ def get_tool_events_max_age() -> float:
             value = float(raw)
         except ValueError:
             value = 0.0
-        if value > 0:
+        if math.isfinite(value) and value > 0:
             return value
         log.warning(
-            "invalid THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE=%r, using default %.1f",
+            "invalid THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE=%r (not a finite positive number of seconds), "
+            "using default %.1f",
             raw,
             TOOL_EVENTS_RETENTION_SECONDS,
         )
     return TOOL_EVENTS_RETENTION_SECONDS
+
+
+def get_tool_events_max_bytes() -> int:
+    """read the most bytes the tool-events stream holds, from environment or the platform default.
+
+    env var: THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES. Past it the oldest event is discarded, read or not. The
+    stream is on memory storage and reserves this on every server holding it, so it is a bound on the cluster's
+    memory store as well as on the events kept.
+
+    :return: the bound in bytes; the default (128 MiB) when unset, or not a positive integer
+    :rtype: int
+    """
+    raw = os.environ.get("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES")
+    if raw is not None:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+        log.warning(
+            "invalid THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES=%r (not a positive integer), using default %d",
+            raw,
+            TOOL_EVENTS_MAX_BYTES,
+        )
+    return TOOL_EVENTS_MAX_BYTES
 
 
 def get_mcp_timeout() -> float:
