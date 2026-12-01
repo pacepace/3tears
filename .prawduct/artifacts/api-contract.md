@@ -168,6 +168,7 @@ Tier meanings here: `stable` means no breaking change inside one minor line, and
 - epoch wire (`EpochBumpMessage`) — stable
 - `<ns>.l3.*` wire — stable
 - `@3tears/web-pwa` exports (`.`, `./worker`, `./workbox`, `./react`, `./vite`, `./shell-worker.js`, `./safe-area.css`) — stable
+- `@3tears/web-suggest` exports (`./contract`, `./session`, `./picker`, `./picker.bundle.js`) and suggestion contract 1, its versions and failure codes in `web/packages/suggest/spec/spec.txt` — experimental (a pre-release)
 - sidecar `/v1/*` HTTP — stable
 
 ## Conventions
