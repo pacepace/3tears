@@ -49,6 +49,8 @@ from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, latest, ticks_while, trusted
 
+from packages.core.tests.optional_support import present
+
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
 #: the broker's reply cap in production (the hub's FOURTEENAIBOTS_DB_L3_REPLY_MAX_BYTES)
@@ -200,7 +202,7 @@ class TestARefillPutsEveryRowAsRead:
     @pytest.mark.parametrize("count", [50, 5000])
     async def test_every_row_is_put_read_coerced_in_key_order(self, count: int) -> None:
         # 50 rows are one page coerced on the loop; 5,000 at a 1 MiB cap are pages of about 800, on a thread
-        hub = _Hub(count, cap=1024 * 1024)
+        hub = await asyncio.to_thread(_Hub, count, cap=1024 * 1024)
         bus = FakeNatsClient()
         collection, written = await _refill(hub.proxy(), bus)
         assert written == count
@@ -210,8 +212,10 @@ class TestARefillPutsEveryRowAsRead:
         schema = _schema()
         for row in (0, count // 2, count - 1):
             expected = schema_sql.coerce_row(schema, deserialize_row(hub.rows[row]))
-            held = collection.deserialize(await kv.get(key=collection.l2_key(_id(row))))
-            assert held == collection.deserialize(collection.serialize(expected)), f"row {row} was not put as read"
+            held = collection.decode_l2_entry(present(await kv.get(key=collection.l2_key(_id(row)))))
+            assert held == collection.decode_l2_entry(collection.encode_l2_entry(expected)), (
+                f"row {row} was not put as read"
+            )
             assert held["date_updated"] == _AT + timedelta(seconds=row)
 
 
@@ -248,8 +252,11 @@ class _Paged:
         end = min(self.count, start + int(match.group(1)))
         self.answered.append(end - start)
         # 1,200 bytes a row of a 12 MiB cap: the next page asks for about as many rows as the cap holds
+        # the page's rows built on a thread, as a reply is read off the network: built on the loop they held it past
+        # the loop-stall guard's limit (threetears.core.testing.loop_stall)
+        rows = await asyncio.to_thread(lambda: [self._row(row) for row in range(start, end)])
         return L3Page(
-            rows=[self._row(row) for row in range(start, end)],
+            rows=rows,
             truncated=False,
             reply_bytes=1200 * (end - start),
             reply_cap=_CAP,
@@ -264,7 +271,7 @@ class TestTheLoopRunsWhileARefillReadsItsRows:
     async def test_the_loop_runs_between_stretches_of_33786_rows_coerced(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # what the timing budget below bounds by the clock, counted: the loop's other work runs while a page's rows are
         # coerced, not once they all are (the old refill coerced each page's rows in one stretch on the loop)
-        hub = _Hub()
+        hub = await asyncio.to_thread(_Hub)
         turns = 0
         seen: list[tuple[int, int]] = []
         original = schema_sql.normalize_read_value
@@ -301,8 +308,11 @@ class TestTheLoopRunsWhileARefillReadsItsRows:
         # a page's rows as read are freed where its coerce runs, and the coerced rows where the refill empties the
         # page once they are put: on a worker thread for a long page (the old refill freed both on the loop)
         l3 = _Paged(6000)
+        # the earlier tests' garbage collected on a thread, then the record cleared: a full collection walks the whole
+        # process's heap, and on the loop it held it 0.86 s in a whole collections run (the loop-stall guard,
+        # markpace-mbp, 2026-11-25). The collection after the refill stays on the loop: what it frees there counts
+        await asyncio.to_thread(gc.collect)
         _Freed.freed.clear()
-        gc.collect()
         _, written = await _refill(l3)
         gc.collect()
         assert written == 6000 and l3.answered[0] == _PAGE_SIZE + 1 and max(l3.answered) > 2000, l3.answered
@@ -353,11 +363,12 @@ async def _refill_ticks(hub: _Hub, kept: list[int]) -> tuple[list[Tick], list[Ti
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileARealSizeRefillIsRead:
     async def test_a_ticker_is_never_held_while_33786_rows_are_refilled_at_the_production_cap(self) -> None:
-        hub = _Hub()
+        hub = await asyncio.to_thread(_Hub)
         kept: list[int] = []
         # the hub's replies built once, outside any window
         await _refill(hub.proxy())
-        one_pass, statements = _coerce_steps(hub)
+        # the old steps timed off the loop: the measurement is the test's own work, not the refill's
+        one_pass, statements = await asyncio.to_thread(_coerce_steps, hub)
         # the old refill coerced each page (about 10,000 rows) in one stretch on the loop, and freed its rows there:
         # held 70-75 ms a turn (a 10-core Apple host, 2026-11-16). Whatever a page's size, the refill holds the loop no
         # longer than a GIL switch interval, 5 ms

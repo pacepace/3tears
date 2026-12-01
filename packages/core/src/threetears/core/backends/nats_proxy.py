@@ -38,6 +38,7 @@ from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, stepped
 from threetears.core.backends.arrow_copy import (
     CONFLICT_COLUMNS_FIELD,
     COPY_ARROW_FIELD,
+    APPEND_FIELD,
     DELETE_FIELD,
     JSON_COLUMNS_FIELD,
     ON_CONFLICT_FIELD,
@@ -54,19 +55,31 @@ from threetears.core.backends.arrow_copy import (
 from threetears.core.backends.arrow_reply import arrow_schema_text, read_reply, reply_rows
 from threetears.core.backends.broker_generation import (
     CHANGED_ROWS_FIELD,
+    CLEANUP_DELETE_FIELD,
+    COMMIT_S_MIN_FIELD,
     COMMIT_SCOPES_FIELD,
     DELTA_FILES_FIELD,
     GENERATION_UNAVAILABLE_ERROR_CODE,
     GENERATIONS_FAILED_REPLY_FIELD,
     GENERATIONS_REPLY_FIELD,
+    LOAD_LANE_FIELD,
+    LOAD_WRITE_VERSION_FIELD,
     HUB_CAPABILITIES_FIELD,
     forget_reply_generations,
     named_changed_rows,
+    named_commit_s_min,
     named_commit_scopes,
     named_delta_files,
     note_load_answer,
+    note_sent_request,
+    refuse_cleanup_non_delete,
+    stamp_fields,
     record_reply_generations,
 )
+from threetears.core.backends.read_bounds import read_setting_fields
+from threetears.core.backends import request_timing
+from threetears.core.backends.request_timing import built_here, note_round_trip, timed_build
+from threetears.core.ddl.row_epoch import lane_record
 from threetears.core.backends.protocol import (
     L3AnswerCutError,
     L3_RAIL_ROW_CAP,
@@ -80,7 +93,12 @@ from threetears.core.backends.protocol import (
 )
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.backends.statement_operation import is_resendable, statement_operation
-from threetears.core.collections.noted_keys import NotedKeysCursor, NotedKeysPage
+from threetears.core.collections.noted_keys import (
+    NotedKeysCursor,
+    NotedKeysPage,
+    noted_keys_cursor,
+    noted_keys_cursor_wire,
+)
 from threetears.core.exceptions import (
     DataLayerUnavailableError,
     DataVersionNotReadyError,
@@ -105,7 +123,7 @@ from threetears.core.security.door_request import (
 # object because this module has `from __future__ import annotations`.
 from threetears.nats.errors import NoRespondersError, RequestError, RequestTimeoutError
 from threetears.nats.subjects import Subject, Subjects
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 
 if TYPE_CHECKING:
     from threetears.nats import BoundedRequester
@@ -163,7 +181,8 @@ _COPY_BUILDS.submit(int).result()
 
 
 async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
-    """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it).
+    """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it), timed as
+    an encode: its wait for the thread and its run (:mod:`~threetears.core.backends.request_timing`).
 
     :param build: the build
     :ptype build: Callable[..., Any]
@@ -173,7 +192,10 @@ async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
     :rtype: Any
     """
     context = contextvars.copy_context()
-    return await asyncio.get_running_loop().run_in_executor(_COPY_BUILDS, functools.partial(context.run, build, *args))
+    loop = asyncio.get_running_loop()
+    return await timed_build(
+        lambda timed: loop.run_in_executor(_COPY_BUILDS, functools.partial(context.run, timed)), build, *args
+    )
 
 
 #: the most bytes one ``l3.tx.copy`` request carries, whatever cap the hub announces: well under the
@@ -394,6 +416,47 @@ _NOTED_KEYS_GRACE_SECONDS: Final = 1.0
 #: deadline included -- arrives while the pod still waits for it
 _TX_REPLY_GRACE_SECONDS: Final = 2.0
 
+#: the ``l3.tx.*`` doors whose every request writes (a copy, a key-prefix delete), and those carrying one statement,
+#: which writes unless it is a select: the requests a ``CallerTransaction`` is told of before they are sent
+#: (``note_sent_request``), so cleanup's delete never shares a commit with another write
+_TX_WRITE_DOORS: Final = frozenset({"copy", "delete_prefixes"})
+_TX_STATEMENT_DOORS: Final = frozenset({"execute", "fetchrow", "fetch"})
+
+
+def _statement_verbs(query: str) -> tuple[str, ...]:
+    """the row-changing verb of one statement, as its main clause's label names it (``statement_operation``); none
+    for a read.
+
+    :param query: the statement
+    :ptype query: str
+    :return: its verb, or nothing
+    :rtype: tuple[str, ...]
+    """
+    operation = statement_operation(query)
+    return () if operation == "select" else (operation,)
+
+
+def _tx_request_verbs(door: str, payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """the row-changing verbs one ``l3.tx.*`` request carries: a statement's own; a copy's ``insert``, or ``delete``
+    for an Arrow write of keys to delete (:data:`~threetears.core.backends.arrow_copy.DELETE_FIELD`), ``upsert`` for
+    one with a conflict target; a key-prefix delete's ``delete``, and ``insert`` too for a versioned table's run
+    markers (its ``epoch``).
+
+    :param door: the door, the subject's last part
+    :ptype door: str
+    :param payload: the request
+    :ptype payload: Mapping[str, Any]
+    :return: the verbs, none for a read
+    :rtype: tuple[str, ...]
+    """
+    if door == "copy":
+        if payload.get(DELETE_FIELD) is True:
+            return ("delete",)
+        return ("upsert",) if payload.get(ON_CONFLICT_FIELD) else ("insert",)
+    if door == "delete_prefixes":
+        return ("delete", "insert") if payload.get("epoch") is not None else ("delete",)
+    return _statement_verbs(str(payload.get("query", "")))
+
 
 def _noted_keys_answer(response: Mapping[str, Any], table: str) -> NotedKeysPage | str:
     """an ``l3.noted_keys`` reply as a page, or as why the notes cannot say.
@@ -422,12 +485,11 @@ def _noted_keys_answer(response: Mapping[str, Any], table: str) -> NotedKeysPage
         )
         return "not_covered"
     raw_next = response.get("next")
-    after = None if raw_next is None or raw_next.get("after") is None else datetime.fromisoformat(raw_next["after"])
     return NotedKeysPage(
         keys=tuple(tuple(str(value) for value in key) for key in response.get("keys") or ()),
         columns=tuple(None if held is None else dict(held) for held in response.get("columns") or ()),
         whole_table=bool(response.get("whole_table", False)),
-        next=None if raw_next is None else NotedKeysCursor(slot=int(raw_next["slot"]), after=after),
+        next=None if raw_next is None else noted_keys_cursor(raw_next),
     )
 
 
@@ -1381,9 +1443,7 @@ class NatsProxyL3Backend:
             "namespace": self.default_namespace,
             "table": table,
             "noted_between": [noted_between[0].isoformat(), noted_between[1].isoformat()],
-            "cursor": None
-            if cursor is None
-            else {"slot": cursor.slot, "after": None if cursor.after is None else cursor.after.isoformat()},
+            "cursor": None if cursor is None else noted_keys_cursor_wire(cursor),
             "limit": limit,
             "max_bytes": min(max_bytes, (announced or _NOTED_KEYS_ASSUMED_PAYLOAD) // 2),
             "timeout_ms": self.timeout_ms,
@@ -1414,8 +1474,17 @@ class NatsProxyL3Backend:
         timeout_ms: int,
         namespace: str | None = None,
         key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """load one of this principal's tables from files: the ``l3.load_files`` request.
+
+        under a ``ScopeEpochs`` writer lane (``lane``, with its ``write_version``) the request names both
+        (:data:`~threetears.core.backends.broker_generation.LOAD_LANE_FIELD`,
+        :data:`~threetears.core.backends.broker_generation.LOAD_WRITE_VERSION_FIELD`) and goes on
+        ``l3.load_lane_files`` instead, whose broker touches the load's scopes on the lane's marks. a hub before lanes
+        serves no such subject, so the request is refused there (no responder, or the subject not granted), never
+        loaded with its scopes stamped as the default lane's (``Subjects.l3_load_lane_files``' why).
 
         outside any transaction. the broker fetches each file's URL itself (a presigned GET of the
         pod's own warehouse export), reads its parquet, and copies the rows with ``COPY`` into ``table`` --
@@ -1462,14 +1531,25 @@ class NatsProxyL3Backend:
         :param key_prefixes: the key prefixes the load's rows fall in: the request names them (``key_prefixes``), and
             the broker's epoch record too, so a follower reads each as a key range
         :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the writer lane the load writes in; None for the default lane (``l3.load_files``, as ever)
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress; required with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
         :raises ValueError: when no column is named, ``rows_per_transaction`` or ``timeout_ms`` is
-            under one, or the load's wait would pass ``LOAD_FILES_MAX_WAIT_SECONDS``
+            under one, or the load's wait would pass ``LOAD_FILES_MAX_WAIT_SECONDS``; when ``lane`` is not a
+            lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
-        :raises DataLayerUnavailableError: if the broker refuses or does not answer, or answers a
-            count other than the files'
+        :raises DataLayerUnavailableError: if the broker refuses or does not answer (a hub before lanes, for a lane's
+            load), or answers a count other than the files'
         """
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{table}: a load under lane {lane!r} names the lane's write in progress (write_version)"
+                )
         payload = self._load_files_payload(
             table,
             files,
@@ -1488,7 +1568,12 @@ class NatsProxyL3Backend:
             # saved before this request (a table that opts in to delta files): the broker names it in the epoch record
             # it writes for the load, as for a commit's (DELTA_FILES_FIELD)
             payload[DELTA_FILES_FIELD] = named
-        subject = Subjects.l3_load_files(namespace=self.ns).path
+        if lane is None:
+            subject = Subjects.l3_load_files(namespace=self.ns).path
+        else:
+            payload[LOAD_LANE_FIELD] = lane
+            payload[LOAD_WRITE_VERSION_FIELD] = write_version
+            subject = Subjects.l3_load_lane_files(namespace=self.ns).path
         wait = load_wait_seconds(files, rows_per_transaction=rows_per_transaction, timeout_ms=timeout_ms)
         if wait > LOAD_FILES_MAX_WAIT_SECONDS:
             raise ValueError(
@@ -1503,6 +1588,7 @@ class NatsProxyL3Backend:
             "files": len(files),
             "rows": sum(file.rows for file in files),
             "wait_s": wait,
+            **({} if lane is None else {"lane": lane}),
         }
         _logger.info("l3.load_files sent; waiting for the broker's reply", extra={"extra_data": detail})
         try:
@@ -1510,7 +1596,13 @@ class NatsProxyL3Backend:
         except DataLayerUnavailableError:
             _logger.error(
                 "l3.load_files got no reply within its wait: the broker may have lost it (a restart) or may "
-                "still be loading; rows it committed stay committed",
+                "still be loading; rows it committed stay committed"
+                + (
+                    ""
+                    if lane is None
+                    else "; or, for a lane's load, the hub predates lanes and serves no l3.load_lane_files (nothing "
+                    "was loaded: upgrade the hub)"
+                ),
                 extra={"extra_data": detail},
             )
             raise
@@ -1567,6 +1659,8 @@ class NatsProxyL3Backend:
             raise ValueError(f"{table}: rows_per_transaction must be at least 1, got {rows_per_transaction}")
         if timeout_ms < 1:
             raise ValueError(f"{table}: timeout_ms must be at least 1, got {timeout_ms}")
+        # a load inserts rows: never marked cleanup's (cleanup_write_refusal)
+        refuse_cleanup_non_delete(("insert",))
         return {
             "correlation_id": str(uuid7()),
             "identity_token": self.forwarded_identity_token(),
@@ -1578,6 +1672,8 @@ class NatsProxyL3Backend:
             "format": "parquet",
             "rows_per_transaction": rows_per_transaction,
             "timeout_ms": timeout_ms,
+            # a load of a table that stamps carries its one stamp: the broker commits the load, so its records name it
+            **stamp_fields(),
         }
 
     def forwarded_identity_token(self) -> str:
@@ -1678,6 +1774,8 @@ class NatsProxyL3Backend:
         :raises DataLayerUnavailableError: if broker returns error
         """
         ns = namespace or self.default_namespace
+        # a batch marked cleanup's only deletes, every statement of it (cleanup_write_refusal), refused before it is sent
+        refuse_cleanup_non_delete([verb for q in queries for verb in _statement_verbs(q["query"])])
         payload = {
             "correlation_id": str(uuid7()),
             "identity_token": self.forwarded_identity_token(),
@@ -1691,6 +1789,9 @@ class NatsProxyL3Backend:
                 for q in queries
             ],
             "transaction": transaction,
+            # whether the batch's writes stamp row epochs: the broker commits them, so it names the stamp on their
+            # records
+            **stamp_fields(),
         }
         named = named_changed_rows()
         if named:
@@ -1716,7 +1817,8 @@ class NatsProxyL3Backend:
         *,
         customer_scope: UUID | None = None,
     ) -> dict[str, Any]:
-        """the ``l3.query`` request for one statement, as it is sent and as it is measured.
+        """the ``l3.query`` request for one statement, as it is sent and as it is measured. It says whether its write
+        stamps row epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`), a read too.
 
         :param query: SQL query string
         :ptype query: str
@@ -1731,7 +1833,10 @@ class NatsProxyL3Backend:
         :ptype customer_scope: UUID | None
         :return: the request payload
         :rtype: dict[str, Any]
+        :raises ValueError: for a request marked cleanup's that writes by anything but a delete
         """
+        # a request marked cleanup's only deletes, refused here before it is built and sent (cleanup_write_refusal)
+        refuse_cleanup_non_delete(_statement_verbs(query))
         payload: dict[str, Any] = {
             "correlation_id": str(uuid7()),
             "identity_token": self.forwarded_identity_token(),
@@ -1740,6 +1845,9 @@ class NatsProxyL3Backend:
             "query": query,
             "params": [transport_param(p) for p in params],
             "timeout_ms": self.timeout_ms,
+            **stamp_fields(),
+            # the bounds a newest read runs under (read_bounds.bounded_read): the broker sets them for the read
+            **read_setting_fields(),
         }
         if customer_scope is not None:
             # convert at border: NATS l3.query request payload field.
@@ -1960,11 +2068,16 @@ class NatsProxyL3Backend:
                 payload_bytes = await self._encoded(
                     subject, payload, offload=offload_encode, within=nats_timeout, rows_ipc=rows_ipc
                 )
-                reply: bytes = await self._nc.request_raw(
-                    subject=Subject.raw(subject),
-                    payload=payload_bytes,
-                    timeout=timedelta(seconds=nats_timeout),
-                )
+                sent = request_timing.clock()
+                try:
+                    reply: bytes = await self._nc.request_raw(
+                        subject=Subject.raw(subject),
+                        payload=payload_bytes,
+                        timeout=timedelta(seconds=nats_timeout),
+                    )
+                finally:
+                    # sent to answered or failed, for the caller's timing (request_timing); nothing else reads it
+                    note_round_trip(request_timing.clock() - sent)
             except RequestError as exc:
                 if attempt >= _UNANSWERED_ATTEMPTS or not _may_send_again(exc, idempotent=idempotent):
                     raise DataLayerUnavailableError(f"NATS request failed: subject={subject}: {exc}") from exc
@@ -2012,11 +2125,11 @@ class NatsProxyL3Backend:
         """
         encode = functools.partial(self._encoded_now, subject, payload, rows_ipc)
         if not offload:
-            return encode()
+            return built_here(encode)
         try:
             async with asyncio.timeout(within):
                 # a copy is encoded on the thread its rows were laid out on (started at import)
-                return await (_on_copy_thread(encode) if offload == "copy" else asyncio.to_thread(encode))
+                return await (_on_copy_thread(encode) if offload == "copy" else timed_build(asyncio.to_thread, encode))
         except TimeoutError as exc:
             raise RequestTimeoutError(
                 f"request not sent: encoding it on a thread took past {within:.1f}s: subject={subject}"
@@ -2308,8 +2421,32 @@ class _ProxyConnection:
         :return: the parsed reply
         :rtype: dict[str, Any]
         :raises DataLayerUnavailableError: as :meth:`NatsProxyL3Backend.nats_request` raises
+        :raises CleanupMixedWriteError: when the ``CallerTransaction`` open on this connection refuses the request,
+            before it is sent: quiet-time cleanup's delete beside another write (``cleanup_mix_refusal``)
         """
+        self._note_request(subject, payload)
         return await self._backend.nats_request(subject, payload, timeout_s=self._tx_wait_s(), **options)
+
+    def _note_request(self, subject: str, payload: Mapping[str, Any]) -> None:
+        """tell the ``CallerTransaction`` open on this connection of a statement or write about to be sent, so a cleanup
+        delete never shares a commit with another write (``note_sent_request``): a statement door's request writes
+        unless it is a select, a copy's and a key-prefix delete's always do. Nothing for begin, commit or rollback.
+
+        :param subject: the ``l3.tx.*`` subject
+        :ptype subject: str
+        :param payload: the request, its cleanup marker among it (``stamp_fields``)
+        :ptype payload: Mapping[str, Any]
+        :return: nothing
+        :rtype: None
+        :raises CleanupMixedWriteError: when the transaction refuses it (``cleanup_mix_refusal``)
+        :raises ValueError: when it is marked cleanup's and writes by anything but a delete
+            (``cleanup_write_refusal``)
+        """
+        door = subject.rpartition(".")[2]
+        if door in _TX_WRITE_DOORS or door in _TX_STATEMENT_DOORS:
+            verbs = _tx_request_verbs(door, payload)
+            refuse_cleanup_non_delete(verbs)
+            note_sent_request(self, cleanup=payload.get(CLEANUP_DELETE_FIELD) is True, writes=bool(verbs))
 
     def transaction(
         self,
@@ -2367,7 +2504,8 @@ class _ProxyConnection:
     def _tx_payload(
         self, query: str, params: Sequence[Any], loop: asyncio.AbstractEventLoop | None = None
     ) -> dict[str, Any]:
-        """the ``l3.tx.*`` request for one statement in the open transaction.
+        """the ``l3.tx.*`` request for one statement in the open transaction, saying whether its write stamps row
+        epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`).
 
         :param query: parameterized SQL
         :ptype query: str
@@ -2386,6 +2524,9 @@ class _ProxyConnection:
             "tx_id": str(self.tx_id),
             "query": query,
             "params": [transport_param(p) for p in (params if loop is None else stepped(params, LoopTurns(loop)))],
+            **stamp_fields(),
+            # the bounds a newest read in the transaction runs under: the broker sets them before the statement
+            **read_setting_fields(),
         }
 
     def statement_request_bytes(self, query: str, params: Sequence[Any]) -> int:
@@ -2456,9 +2597,9 @@ class _ProxyConnection:
         offload = _offloaded(params)
         self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params, asyncio.get_running_loop())
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
             if offload
-            else self._tx_payload(query, params)
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("execute", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload, offload_encode=offload)
@@ -2469,7 +2610,9 @@ class _ProxyConnection:
             response.get("row_count"),
         )
 
-    async def delete_prefixes(self, table: str, prefixes: Sequence[Mapping[str, Any]]) -> int:
+    async def delete_prefixes(
+        self, table: str, prefixes: Sequence[Mapping[str, Any]], *, epoch: int | None = None, scope: str | None = None
+    ) -> int:
         """delete every row of ``table`` whose key leads with one of ``prefixes``, in the open transaction: the
         ``l3.tx.delete_prefixes`` request, which names the table and the prefixes and carries no SQL.
 
@@ -2481,20 +2624,31 @@ class _ProxyConnection:
         :ptype table: str
         :param prefixes: each prefix, the key's leading columns and their values
         :ptype prefixes: Sequence[Mapping[str, Any]]
-        :return: the rows deleted
+        :param epoch: a versioned table's delete epoch: the broker writes ONE run marker a prefix at it and deletes
+            nothing (:mod:`~threetears.core.ddl.run_markers`); the one empty prefix, alone, is the table's reset marker
+            (``SchemaBackedCollection.reset_table``), its commit recorded as a reset of the whole table
+        :ptype epoch: int | None
+        :param scope: with ``epoch``, the versioned table's scope column, which every prefix names
+        :ptype scope: str | None
+        :return: the rows deleted, or for a versioned table the run markers written
         :rtype: int
         :raises ValueError: outside an open transaction
         :raises DataLayerUnavailableError: on a broker error, or a broker without the request
         """
         if self.tx_id is None:
             raise ValueError("delete_prefixes runs only inside an open transaction (l3.tx.delete_prefixes)")
-        payload = {
+        payload: dict[str, Any] = {
             "correlation_id": str(uuid7()),
             "identity_token": self._backend.forwarded_identity_token(),
             "tx_id": str(self.tx_id),  # convert at border: NATS l3.tx.delete_prefixes request payload field
             "table": table,
             "prefixes": [{column: transport_param(value) for column, value in prefix.items()} for prefix in prefixes],
+            # a versioned table's run markers carry the delete's stamp
+            **stamp_fields(),
         }
+        if epoch is not None:
+            payload["epoch"] = epoch
+            payload["scope"] = scope
         subject = Subjects.l3_tx("delete_prefixes", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload)
         if not response.get("success", False):
@@ -2539,9 +2693,9 @@ class _ProxyConnection:
         offload = _offloaded(params)
         self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params, asyncio.get_running_loop())
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
             if offload
-            else self._tx_payload(query, params)
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("fetchrow", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload, offload_encode=offload)
@@ -2634,11 +2788,12 @@ class _ProxyConnection:
         offload = _offloaded(params)
         self._note_changed_rows()
         payload = (
-            await asyncio.to_thread(self._tx_payload, query, params, asyncio.get_running_loop())
+            await timed_build(asyncio.to_thread, self._tx_payload, query, params, asyncio.get_running_loop())
             if offload
-            else self._tx_payload(query, params)
+            else built_here(self._tx_payload, query, params)
         )
         subject = Subjects.l3_tx("fetch", namespace=self._backend.ns).path
+        self._note_request(subject, payload)
         reply = await self._backend.nats_request_bytes(
             subject, payload, timeout_s=self._tx_wait_s(), offload_encode=offload
         )
@@ -2649,7 +2804,8 @@ class _ProxyConnection:
         return rows
 
     def _copy_payload(self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]]) -> dict[str, Any]:
-        """the ``l3.tx.copy`` request for rows of ``table`` in the open transaction.
+        """the ``l3.tx.copy`` request for rows of ``table`` in the open transaction, saying whether its rows stamp row
+        epochs (:func:`~threetears.core.backends.broker_generation.stamp_fields`).
 
         each row's values cross the rail as a statement's parameters do
         (:func:`~threetears.core.backends.schema_sql.transport_param`), in the order of ``columns``.
@@ -2670,6 +2826,7 @@ class _ProxyConnection:
             "table": table,
             "columns": list(columns),
             "rows": [[transport_param(value) for value in record] for record in records],
+            **stamp_fields(),
         }
 
     def _copy_envelope(self, table: str, columns: Sequence[str], rows: ArrowCopyRows) -> dict[str, Any]:
@@ -2693,6 +2850,9 @@ class _ProxyConnection:
             "columns": list(columns),
             ROWS_DIGEST_FIELD: rows.digest,
             JSON_COLUMNS_FIELD: rows.json_columns,
+            # whether the rows stamp row epochs: the broker reads it, never the table's catalog (a scope_epochs
+            # row's epoch is no row epoch)
+            **stamp_fields(),
         }
 
     def _copy_arrow_rows(
@@ -2716,7 +2876,10 @@ class _ProxyConnection:
             _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
         )
         fits = budget is None or len(rows.ipc) + _COPY_ENVELOPE_ALLOWANCE_BYTES <= budget
-        return rows if fits else None
+        if not fits:
+            slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
+            return None
+        return rows
 
     def copy_budget_bytes(self) -> int | None:
         """the bytes one ``l3.tx.copy`` request is sized to: the hub's announced request cap, or its reply cap when
@@ -2766,6 +2929,7 @@ class _ProxyConnection:
         columns: Sequence[str],
         schema_name: str | None = None,
         timeout: float | None = None,
+        append: bool = False,
     ) -> str:
         """bulk-insert ``records`` into ``table_name`` with ``COPY``, in the open transaction.
 
@@ -2784,6 +2948,9 @@ class _ProxyConnection:
         :ptype schema_name: str | None
         :param timeout: unused; the backend's timeout bounds the request
         :ptype timeout: float | None
+        :param append: the rows are a versioned table's new versions (:data:`APPEND_FIELD`): the broker notes them a row
+            each, never marking the transaction whole
+        :ptype append: bool
         :return: the asyncpg-shape status tag, ``"COPY <rows>"``
         :rtype: str
         :raises ValueError: when no transaction is open, or ``schema_name`` is given
@@ -2808,12 +2975,19 @@ class _ProxyConnection:
             else None
         )
         subject = Subjects.l3_tx("copy", namespace=self._backend.ns).path
+        appending: dict[str, bool] = {APPEND_FIELD: True} if append else {}
         if rows is None:
+            if not self.copy_arrow:
+                slow_path("nats_proxy.copy_json", len(records), "the hub reads no arrow copy")
+            elif not arrow_copy_available():
+                slow_path("nats_proxy.copy_json", len(records), "pyarrow is not installed")
             payload = await _on_copy_thread(self._copy_payload, table_name, columns, records)
-            response = await self.tx_request(subject, payload, offload_encode="copy")
+            response = await self.tx_request(subject, {**payload, **appending}, offload_encode="copy")
         else:
             envelope = self._copy_envelope(table_name, columns, rows)
-            response = await self.tx_request(subject, envelope, offload_encode="copy", rows_ipc=rows.ipc)
+            response = await self.tx_request(
+                subject, {**envelope, **appending}, offload_encode="copy", rows_ipc=rows.ipc
+            )
         if not response.get("success", False):
             self._backend.raise_for_failed_reply(response, "tx.copy")
         row_count = response.get("row_count")
@@ -2829,6 +3003,7 @@ class _ProxyConnection:
         update_columns: Sequence[str] = (),
         delete: bool = False,
         max_rows: int | None = None,
+        append: bool = False,
     ) -> int:
         """write an Arrow table's rows to ``table_name`` in the open transaction, through the hub's Arrow write door.
 
@@ -2859,6 +3034,9 @@ class _ProxyConnection:
         :ptype delete: bool
         :param max_rows: the most rows one request carries, at least one; None for the budget's bytes alone
         :ptype max_rows: int | None
+        :param append: the rows are a versioned table's new versions or "gone" markers (:data:`APPEND_FIELD`): the hub
+            inserts them with no conflict clause and notes them a row each
+        :ptype append: bool
         :return: the rows the hub's statements counted: inserted, upserted or deleted
         :rtype: int
         :raises ValueError: when no transaction is open, the hub announced no write door, one row alone is past the
@@ -2873,8 +3051,12 @@ class _ProxyConnection:
             raise ValueError(
                 "the hub holding this transaction announced no Arrow write door (write_arrow): it would insert the rows"
             )
+        if append and (delete or conflict_columns):
+            raise ValueError(f"{table_name}: an append is neither an upsert nor a delete")
         fields: dict[str, Any] = {}
-        if delete:
+        if append:
+            fields[APPEND_FIELD] = True
+        elif delete:
             fields[DELETE_FIELD] = True
         elif conflict_columns:
             fields[ON_CONFLICT_FIELD] = "update"
@@ -3138,6 +3320,11 @@ class _ProxyTransaction:
                 # the states the commit touched: a record the broker writes keys unknown names them, so a lost
                 # delta file of a commit too big to list is recovered by its states, never the table (decision 31)
                 payload[COMMIT_SCOPES_FIELD] = list(scopes)
+        s_min = named_commit_s_min() if action == "commit" else None
+        if s_min is not None:
+            # the lowest row epoch the commit stamped: the broker names it on every epoch record of the commit, so a
+            # restore's scrub proves its margin held (design-append-only-l3.md, decision 3)
+            payload[COMMIT_S_MIN_FIELD] = s_min
         subject = Subjects.l3_tx(action, namespace=self._backend.ns).path
         if action == "rollback":
             # nothing the session wrote lands, so no collection settling it may be handed a token

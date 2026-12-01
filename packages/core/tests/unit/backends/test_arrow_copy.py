@@ -29,6 +29,7 @@ from uuid import UUID
 
 import pyarrow as pa
 import pytest
+from prometheus_client import REGISTRY
 from threetears.nats import Subject
 
 from threetears.core.backends import arrow_copy, nats_proxy
@@ -40,6 +41,7 @@ from threetears.core.backends.arrow_copy import (
     rows_digest,
     split_copy_request,
 )
+from threetears.core.backends.broker_generation import STAMPS_EPOCH_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.security import (
@@ -69,6 +71,16 @@ _JWKS = build_jwks({"hub-1": _HUB_PUB})
 _AGENT, _AGENT_PUB = generate_signing_keypair()
 
 _COLUMNS = ["name", "n", "big", "ratio", "flag", "id", "share", "at", "on", "blob", "doc", "tags", "mixed", "none"]
+
+
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
+
+
+def _slow_rows(site: str) -> int:
+    """the rows ``site`` carried through its slow path in this process (``threetears_slow_path_rows_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_rows_total", {"site": site}) or 0)
 
 
 def _record(n: int) -> tuple[Any, ...]:
@@ -169,6 +181,7 @@ async def test_a_hub_that_reads_arrow_is_sent_the_rows_the_json_request_carries_
     envelope, ipc = _arrow_parts(data)
     assert set(envelope) == {
         "correlation_id", "identity_token", "tx_id", "table", "columns", ROWS_DIGEST_FIELD, JSON_COLUMNS_FIELD,
+        STAMPS_EPOCH_FIELD,
     }  # fmt: skip
     assert (envelope["tx_id"], envelope["table"], envelope["columns"]) == (_TX_ID, "rows", _COLUMNS)
     assert envelope[ROWS_DIGEST_FIELD] == rows_digest(ipc)
@@ -504,3 +517,33 @@ class TestTheCallersLoopRunsWhileACopyIsBuilt:
         the host loop, in its own process, is not late for it, so it credits none of it."""
         rounds, host = await _trusted_rounds(_wide_records(16_000), during_copy=lambda: hold_the_loop(0.03))
         assert _held_too_long(rounds, host) is not None, rounds
+
+
+# -- slow paths are counted (threetears.observe.slow_path) ------------------------------------------------------------
+
+
+def test_a_column_arrow_lays_out_counts_no_slow_path() -> None:
+    before = (_slow("arrow_copy.converted_column"), _slow("arrow_copy.json_column"))
+    copy_rows_arrow(["n", "name"], [(n, f"row {n}") for n in range(10)])
+    assert (_slow("arrow_copy.converted_column"), _slow("arrow_copy.json_column")) == before
+
+
+def test_a_column_converted_value_by_value_or_sent_as_json_text_is_counted() -> None:
+    converted, as_json = _slow("arrow_copy.converted_column"), _slow("arrow_copy.json_column")
+    copy_rows_arrow(["id"], [(UUID(int=n + 1),) for n in range(10)])
+    assert _slow("arrow_copy.converted_column") == converted + 1
+    copy_rows_arrow(["big"], [(2**64,), (1,)])
+    assert _slow("arrow_copy.json_column") == as_json + 1
+
+
+async def test_a_copy_sent_as_json_is_counted_and_one_sent_as_arrow_is_not() -> None:
+    site = "nats_proxy.copy_json"
+    records = [(None, 1) + (None,) * (len(_COLUMNS) - 2)] * 41
+    before, rows = _slow(site), _slow_rows(site)
+    await _copied({COPY_ARROW_FIELD: True}, records)
+    assert _slow(site) == before
+    await _copied({}, records)
+    assert (_slow(site), _slow_rows(site)) == (before + 1, rows + 41)
+    budget = len(copy_rows_arrow(_COLUMNS, records).ipc) + 64 * 1024 - 1
+    await _copied({COPY_ARROW_FIELD: True, "max_request_bytes": budget}, records)
+    assert _slow(site) == before + 2

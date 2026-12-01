@@ -5345,12 +5345,13 @@ _READ_COUNTED = """
 """
 
 
-def test_a_read_counted_part_is_judged_by_its_filters_against_its_relations_key(tmp_path: Path) -> None:
-    """Flips if ``read_counted`` (reports #61 R4) passes on any narrowing keyword whatever it narrows by: a part named
-    by the relation's key (an equality or a set) is keyed, one named by another column is the non-key read it is."""
-    found = _symbols(
-        _config(tmp_path, {"lsf.py": _READ_COUNTED}, relation_producers={"LsfRelations.relation": ("run_id",)})
-    )
+@pytest.mark.parametrize("helper", ["read_counted", "read_counted_arrow"])
+def test_a_read_counted_part_is_judged_by_its_filters_against_its_relations_key(tmp_path: Path, helper: str) -> None:
+    """Flips if ``read_counted`` (reports #61 R4) or ``read_counted_arrow`` passes on any narrowing keyword whatever it
+    narrows by: a part named by the relation's key (an equality or a set) is keyed, one named by another column is the
+    non-key read it is."""
+    source = _READ_COUNTED.replace("read_counted", helper)
+    found = _symbols(_config(tmp_path, {"lsf.py": source}, relation_producers={"LsfRelations.relation": ("run_id",)}))
     functions = {function for function, _ in found}
     assert "LsfWarehouse.read_part" not in functions and "LsfWarehouse.read_runs" not in functions, found
     assert ("LsfWarehouse.read_ok", "non-key-where produced.lsfrelations__relation") in found, found
@@ -8211,7 +8212,7 @@ def test_a_select_list_joined_from_a_local_list_is_read_as_its_items(tmp_path: P
     assert ("Driver.coverage", "calls-whole-read coverage_sql") in found, sorted(found)
 
 
-#: a local copy's read of one state (decision 36 of design-pod-delta-files): read_state_arrow pinned by a declared
+#: a local copy's read of one state (decision 36 of docs/design-pod-delta-files.md): read_state_arrow pinned by a declared
 #: state column, beside the same read by an undeclared column and a plain ``by=`` read of the declared column
 _DECLARED_SCOPE_READS = """
     from dataclasses import dataclass
@@ -8255,7 +8256,7 @@ def test_a_local_state_read_is_bound_only_by_a_declared_state_column(tmp_path: P
     assert "Copy.scope_by_on_l3" in functions, found
 
 
-#: L3's keyset read of the states a set names (decision 31 of design-pod-delta-files): keyset_scope_pages pinned by a
+#: L3's keyset read of the states a set names (decision 31 of docs/design-pod-delta-files.md): keyset_scope_pages pinned by a
 #: declared state column, beside the same call by an undeclared column and the read it replaces, written by hand
 _DECLARED_SCOPE_PAGES = """
     from dataclasses import dataclass

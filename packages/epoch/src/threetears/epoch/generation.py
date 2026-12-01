@@ -45,6 +45,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
+from functools import partial
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -246,6 +247,64 @@ def _token(incarnation: str, seq: int) -> str:
     return f"{incarnation}:{seq}"
 
 
+#: the most sequences apart two epochs asked together may lie and be read in one run (:meth:`changes_of`): what a
+#: run may walk past of the table's records it did not ask for. A pass's epochs of one load lie a few apart (the other
+#: tables' commits between them); one held back for a scope a write held may lie far back, read in a run of its own
+_EPOCH_RUN_GAP: Final = 256
+
+
+def _held_seq(token: str, state: ChangeLogState) -> int | None:
+    """the sequence of ``token`` when the log as ``state`` holds it: its incarnation, within its retention.
+
+    :param token: the epoch
+    :ptype token: str
+    :param state: the log's state
+    :ptype state: ChangeLogState
+    :return: the sequence, or None
+    :rtype: int | None
+    """
+    parts = split_generation_token(token)
+    if parts is None or parts[0] != state.incarnation or not state.first_seq <= parts[1] <= state.last_seq:
+        return None
+    return parts[1]
+
+
+def _epoch_runs(seqs: Sequence[int], gap: int) -> list[tuple[int, int]]:
+    """sorted sequences cut into runs, each its first and last: a new run where the next lies more than ``gap`` on.
+
+    :param seqs: the sequences, ascending, distinct
+    :ptype seqs: Sequence[int]
+    :param gap: the most two neighbours of one run lie apart
+    :ptype gap: int
+    :return: the runs, ascending
+    :rtype: list[tuple[int, int]]
+    """
+    runs: list[tuple[int, int]] = []
+    for seq in seqs:
+        if runs and seq - runs[-1][1] <= gap:
+            runs[-1] = (runs[-1][0], seq)
+        else:
+            runs.append((seq, seq))
+    return runs
+
+
+async def _records_between(log: ChangeLogLike, after: int, upto: int, key: str) -> list[ChangeLogEntry]:
+    """one key's records after ``after`` up to ``upto``: one named consumer's read.
+
+    :param log: the change log
+    :ptype log: ChangeLogLike
+    :param after: the sequence to read past
+    :ptype after: int
+    :param upto: the last sequence wanted
+    :ptype upto: int
+    :param key: the key or filter
+    :ptype key: str
+    :return: the records
+    :rtype: list[ChangeLogEntry]
+    """
+    return await log.records_after(key, after, upto)
+
+
 class _ChangeLogReading:
     """what a source and a reader share: reading the change log, never declaring it.
 
@@ -263,6 +322,7 @@ class _ChangeLogReading:
         tenants: PodTenants | None = None,
         absent_log_poll: timedelta = _ABSENT_LOG_POLL,
         database: str | None = None,
+        epoch_run_gap: int = _EPOCH_RUN_GAP,
     ) -> None:
         """capture the client and the tenants it reads; no I/O.
 
@@ -276,6 +336,9 @@ class _ChangeLogReading:
             names it on every record, and a walk skips a record naming another (module docstring). ``None`` names
             none and walks every record, as before
         :ptype database: str | None
+        :param epoch_run_gap: the most sequences apart two epochs read in one run of :meth:`changes_of` may lie;
+            :data:`_EPOCH_RUN_GAP` by default
+        :ptype epoch_run_gap: int
         :return: nothing
         :rtype: None
         :raises TypeError: when ``tenants`` is anything but a :class:`~threetears.core.tenancy.PodTenants`
@@ -292,6 +355,7 @@ class _ChangeLogReading:
         # on the broker again, for as long as the client still holds the refusal (a new credential clears it)
         self._refused: Mapping[str, tuple[ChangeLogKeyRefusedError, str | None]] = EMPTY
         self._absent_log_poll = absent_log_poll
+        self._epoch_run_gap = epoch_run_gap
 
     def _table_tenants(self, pod: PodTenants, table_name: str) -> tuple[str, ...]:
         """the tenants this pod reads ``table_name`` under, by the table's declared tenancy.
@@ -513,6 +577,40 @@ class _ChangeLogReading:
             raise GenerationUnavailableError(f"write generation for {table_name!r} could not be read: {exc}") from exc
         return _token(state.incarnation, newest.seq if newest is not None else 0)
 
+    async def read_vouched(self, table_name: str) -> str | None:
+        """the table's generation as a position the log vouches for: what a full, or a copy's cold-start mark, is
+        stamped at, its rows read AFTER this returns.
+
+        The sequence of the table's newest epoch when the log holds one; when it holds none, the log's newest sequence
+        (``last_seq``) as the state was read before the table's newest. WHY (2026-11-28): :meth:`read` answers ``:0``
+        for a table whose every epoch aged out of the log's retention, the same as one never written. A full stamped
+        ``:0`` there sits before the log's oldest record, so every copy loading it judged ``aged_out`` (the log can no
+        longer say what came after ``:0``) and waited for ever for a recovered full no rebuild made: a rebuild stamped
+        ``:0`` again (local replay, 2026-11-28: three static geography tables, 6,853 rows each, unsettled after a pod
+        start more than 24 h after their last write). ``last_seq`` is where the log can vouch from: the state is read
+        first, so an epoch of the table appended after it is seen as its newest (and is the answer), and one appended
+        after both reads lies past ``last_seq`` and is walked as usual; the rows, read after, hold every change up to
+        it. :meth:`read` keeps its compare-only ``:0``, so another table's writes never move this table's token and a
+        follower never judges an epoch missed that was not this table's.
+
+        :param table_name: the collection's table
+        :ptype table_name: str
+        :return: the token ``incarnation:sequence``, or ``None`` when the broker holds no log
+        :rtype: str | None
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        state = await self._state()
+        if state is None:
+            return None
+        try:
+            newest = await self._newest(table_name)
+        except KvBucketNotFoundError:
+            # NOSILENT: the log went between the two reads: as absent as before the first
+            return None
+        except KvError as exc:
+            raise GenerationUnavailableError(f"write generation for {table_name!r} could not be read: {exc}") from exc
+        return _token(state.incarnation, newest.seq if newest is not None else state.last_seq)
+
     async def change(self, table_name: str, token: str) -> EpochChange | None:
         """the change of the epoch ``token``, or ``None`` when the log does not hold it.
 
@@ -561,6 +659,62 @@ class _ChangeLogReading:
                 f"the epoch {token!r} is not one of {table_name!r}'s records under the keys this reader reads"
             )
         return read_epoch_change_body(entry.value, table_name, token)
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        """each epoch's record as :meth:`change` answers it, read together: one read of the log a key for each run of
+        the epochs asked (:func:`_epoch_runs`), never one an epoch.
+
+        Why (reports' replay run 20, 2026-11-29): a copy follower's pass of one load read its 560 epochs' records with
+        :meth:`change`, each the log's state and a named consumer made, read and deleted a key, and spent 23-47 s of
+        the pass staging. A run's read walks the table's own records between its first epoch and its last (the
+        consumer's filter skips every other table's on the broker) and keeps those asked; a run ends where the next
+        epoch asked lies more than the reader's run gap (:data:`_EPOCH_RUN_GAP` by default) sequences on, so a pass never walks past more than that of
+        records it did not ask for, and never makes more reads than :meth:`change` made.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param tokens: the epochs
+        :ptype tokens: Sequence[str]
+        :return: each epoch's record in the order asked; ``None`` where :meth:`change` answers ``None``
+        :rtype: tuple[EpochChange | None, ...]
+        :raises GenerationUnavailableError: when the log cannot be read, or holds another table's record at an epoch
+            asked
+        """
+        if not tokens:
+            return ()
+        state = await self._state()
+        if state is None:
+            return (None,) * len(tokens)
+        # each token's sequence when the log of this incarnation holds it; None for one it cannot (function-local)
+        seqs = [_held_seq(token, state) for token in tokens]
+        wanted = sorted({seq for seq in seqs if seq is not None})
+        found: dict[int, ChangeLogEntry] = {}
+        try:
+            log = self._log()
+            for low, high in _epoch_runs(wanted, self._epoch_run_gap):
+                walked = await self._each_key(table_name, partial(_records_between, log, low - 1, high))
+                for entries in walked:
+                    found.update((entry.seq, entry) for entry in entries)
+        except KvBucketNotFoundError:
+            # NOSILENT: the log went between the reads: as absent as before the first
+            return (None,) * len(tokens)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"the changes of {table_name!r} could not be read: {exc}") from exc
+        after = await self._state() if any(seq not in found for seq in wanted) else state
+        answers: list[EpochChange | None] = []
+        for token, seq in zip(tokens, seqs, strict=True):
+            entry = None if seq is None else found.get(seq)
+            if entry is not None:
+                answers.append(read_epoch_change_body(entry.value, table_name, token))
+            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.first_seq:
+                # never held, or retention took it (or the log went) between the reads: the follower is behind
+                answers.append(None)
+            else:
+                # the log holds ``seq`` under none of the keys this reader reads ``table_name`` by
+                raise GenerationUnavailableError(
+                    f"the epoch {token!r} is not one of {table_name!r}'s records under the keys this reader reads"
+                )
+        return tuple(answers)
 
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """every epoch of ``table_name`` after ``after`` and up to ``upto``, as the log holds them, in order.
@@ -804,11 +958,12 @@ def _restored_records(changes: Sequence[NotedChange], database: str | None) -> l
                     prefixes=prefixes,
                     reason=change.reason,
                     database=database,
+                    s_min=change.s_min,
                 )
             ]
         elif change.rows:
             bodies = [
-                epoch_change_body(change.table, run, database=database)
+                epoch_change_body(change.table, run, database=database, s_min=change.s_min)
                 for run in changed_row_runs(change.table, change.rows)
             ]
         elif change.bodies:
@@ -851,9 +1006,9 @@ async def _each(changes: Sequence[NotedChange] | AsyncIterable[NotedChange]) -> 
 class EpochGenerationSource(_ChangeLogReading):
     """advances collection write generations by appending each epoch's change to the change log.
 
-    **A lost log has one owner.** In a deployment that runs the change-note keeper
-    (:class:`~threetears.core.collections.change_note_keeper.ChangeNoteKeeper`), the keeper puts a lost log back
-    from the L3 change notes, so every process's source there is built with ``restored_from_l3=True``: it
+    **A lost log has one owner.** In a deployment that runs the log keeper
+    (:class:`~threetears.core.collections.log_keeper.LogKeeper`), the keeper puts a lost log back
+    from the tables' own epochs in L3, so every process's source there is built with ``restored_from_l3=True``: it
     never declares a log. While the log is absent a write waits up to ``restore_wait`` for the keeper, then
     fails (its rows and their notes committed, its epoch not appended, logged and counted as any refused
     append); a read of the generation fails at once, so its caller asks L3. The keeper alone starts the log
@@ -971,6 +1126,25 @@ class EpochGenerationSource(_ChangeLogReading):
         state = await self._declare_now()
         return _token(state.incarnation, 0)
 
+    async def current_vouched(self, table_name: str) -> str:
+        """the table's generation as a position the log vouches for (:meth:`read_vouched`), declaring the log when
+        there is none and this source may: what a writer stamps a full it rebuilds or recovers at, its rows read after.
+
+        :param table_name: the collection's table
+        :ptype table_name: str
+        :return: the generation token, ``incarnation:sequence``
+        :rtype: str
+        :raises GenerationUnavailableError: when the generation cannot be read or the log declared, or the log is
+            lost and the keeper owns putting it back
+        """
+        token = await self.read_vouched(table_name)
+        if token is not None:
+            return token
+        if self._restored_from_l3:
+            raise GenerationUnavailableError("the epoch change log is lost and waits for its restore from L3")
+        state = await self._declare_now()
+        return _token(state.incarnation, state.last_seq)
+
     async def advance(self, table_name: str) -> str:
         """move the table's generation on for a write whose rows nobody named: its keys are unknown.
 
@@ -997,6 +1171,8 @@ class EpochGenerationSource(_ChangeLogReading):
         scopes: Sequence[str] | None = None,
         unconfirmed_delta_file: str | None = None,
         unconfirmed_writer: str | None = None,
+        s_min: int | None = None,
+        cleanup_floor: int | None = None,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1043,6 +1219,13 @@ class EpochGenerationSource(_ChangeLogReading):
             first commit), the loading writer's beat key
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.unconfirmed_writer`)
         :ptype unconfirmed_writer: str | None
+        :param s_min: the commit's lowest row epoch, named by every record the write appends
+            (:attr:`~threetears.core.collections.epoch_change.EpochChange.s_min`)
+        :ptype s_min: int | None
+        :param cleanup_floor: for quiet-time cleanup's own delete, the floor it was worked out against, named by every
+            record the write appends (:attr:`~threetears.core.collections.epoch_change.EpochChange.cleanup_floor`), so
+            a change-log gate does not hear cleanup's own batches as a load
+        :ptype cleanup_floor: int | None
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1070,12 +1253,24 @@ class EpochGenerationSource(_ChangeLogReading):
                         scopes=scopes,
                         unconfirmed_delta_file=unconfirmed_delta_file,
                         unconfirmed_writer=unconfirmed_writer,
+                        s_min=s_min,
+                        cleanup_floor=cleanup_floor,
                     ),
                 )
             ]
         else:
             bodies = [
-                (tenant, epoch_change_body(table_name, run, database=self._database, delta_file=delta_file))
+                (
+                    tenant,
+                    epoch_change_body(
+                        table_name,
+                        run,
+                        database=self._database,
+                        delta_file=delta_file,
+                        s_min=s_min,
+                        cleanup_floor=cleanup_floor,
+                    ),
+                )
                 for tenant, group in _by_tenant(rows)
                 for run in changed_row_runs(table_name, group)
             ]
@@ -1363,6 +1558,22 @@ class EpochGenerationSource(_ChangeLogReading):
             return None
         return read_logged_epoch_change(entry.value, _token(state.incarnation, seq))
 
+    async def label_cleanup_floor(self, floor: int) -> ChangeLogState:
+        """publish the restore window's cleanup floor F in the log's state, for its current incarnation: what a pod's
+        reader, which may not read the log by sequence, learns F from (``ChangeLogState.cleanup_floor``). The log's
+        owner (its keeper) calls it when F moved.
+
+        :param floor: F
+        :ptype floor: int
+        :return: what the log holds after
+        :rtype: ChangeLogState
+        :raises GenerationUnavailableError: when the log is absent or cannot be updated
+        """
+        try:
+            return await self._log().label_cleanup_floor(floor)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"the change log's cleanup floor could not be published: {exc}") from exc
+
     async def observe_change_log_fill(self) -> float | None:
         """measure how full the change log is, set ``threetears_epoch_changes_fill_ratio``, and warn near full.
 
@@ -1403,6 +1614,7 @@ class EpochGenerationReader(_ChangeLogReading):
         tenants: PodTenants | None = None,
         absent_log_poll: timedelta = _ABSENT_LOG_POLL,
         database: str | None = None,
+        epoch_run_gap: int = _EPOCH_RUN_GAP,
     ) -> None:
         """capture the client and the tenants it reads; no I/O.
 
@@ -1421,8 +1633,17 @@ class EpochGenerationReader(_ChangeLogReading):
             skips a record another database wrote of a table of the same name (module docstring). ``None`` walks
             every record: a pod, which reads only the platform database's tables
         :ptype database: str | None
+        :param epoch_run_gap: the most sequences apart two epochs read in one run of :meth:`changes_of` may lie;
+            :data:`_EPOCH_RUN_GAP` by default, a test's smaller one to see runs split
+        :ptype epoch_run_gap: int
         :return: nothing
         :rtype: None
         """
-        super().__init__(nats_client, tenants=tenants, absent_log_poll=absent_log_poll, database=database)
+        super().__init__(
+            nats_client,
+            tenants=tenants,
+            absent_log_poll=absent_log_poll,
+            database=database,
+            epoch_run_gap=epoch_run_gap,
+        )
         self._create_if_missing = create_if_missing

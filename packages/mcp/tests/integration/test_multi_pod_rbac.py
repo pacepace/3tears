@@ -34,6 +34,7 @@ import pytest
 
 from threetears.core.collections.bucket import COLLECTIONS_BUCKET_SUFFIX, bind_collections_bucket
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
+from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
@@ -109,12 +110,13 @@ async def pg_schema(db_container: str) -> AsyncIterator[tuple[str, str]]:
         await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
         await conn.execute(f'SET search_path TO "{schema}"')
         runner = MigrationRunner()
-        register_epoch(runner)
-        register_mcp(runner)
+        registered = (register_epoch(runner), register_mcp(runner))
         store = _AsyncpgStore(conn)
         count = await runner.apply_for_platform_schema(store)
-        # epoch v001 + v002 (previous_epoch, da9e89fb) + mcp v001 = 3 migrations.
-        assert count == 3, f"expected 3 platform migrations, applied {count}"
+        # every version the two packages attach, as they attach them (mcp's held v002 is not, unasked): a fresh
+        # schema runs each once, so a new version is counted the release it lands
+        expected = sum(len(package.versions) for package in registered)
+        assert count == expected, f"expected {expected} platform migrations, applied {count}"
     finally:
         await conn.close()
 
@@ -383,12 +385,13 @@ async def _seed_grants(pool: asyncpg.Pool, count: int) -> list[UUID]:
     :rtype: list[UUID]
     """
     now = datetime.now(UTC)
-    rows = [(uuid4(), "user", uuid4(), f"tool_{i % 50}", f"mcp.speed.{i % 200}", now) for i in range(count)]
+    epoch = next_epoch()  # the table is ROW_STAMPED (mcp v003): one write statement, one epoch, as its writer stamps
+    rows = [(uuid4(), "user", uuid4(), f"tool_{i % 50}", f"mcp.speed.{i % 200}", now, epoch) for i in range(count)]
     async with pool.acquire() as conn:
         await conn.copy_records_to_table(
             "mcp_tool_grants",
             records=rows,
-            columns=["grant_id", "principal_type", "principal_id", "tool_name", "permission", "date_created"],
+            columns=["grant_id", "principal_type", "principal_id", "tool_name", "permission", "date_created", "epoch"],
         )
         await conn.execute("ANALYZE mcp_tool_grants")
     return [row[0] for row in rows]

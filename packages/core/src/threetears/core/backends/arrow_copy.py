@@ -37,6 +37,7 @@ from typing import Any, Final
 
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.loop_turns import LoopTurns as _Turns
+from threetears.observe import slow_path
 
 try:
     import pyarrow as pa
@@ -68,6 +69,7 @@ if _PYARROW:
 __all__ = [
     "CONFLICT_COLUMNS_FIELD",
     "COPY_ARROW_FIELD",
+    "APPEND_FIELD",
     "DELETE_FIELD",
     "JSON_COLUMNS_FIELD",
     "ON_CONFLICT_FIELD",
@@ -78,6 +80,9 @@ __all__ = [
     "arrow_copy_available",
     "arrow_python_columns",
     "arrow_python_rows",
+    "column_max",
+    "column_min",
+    "distinct_scopes",
     "copy_rows_arrow",
     "first_request_rows",
     "framed_copy_request",
@@ -85,6 +90,8 @@ __all__ = [
     "rows_digest",
     "split_copy_request",
     "with_constant_columns",
+    "with_time_filled",
+    "with_typed_constants",
     "write_request_rows",
     "write_type",
 ]
@@ -113,6 +120,11 @@ UPDATE_COLUMNS_FIELD: Final = "update_columns"
 
 #: the envelope's field making its rows keys to delete: the request's columns are exactly the table's primary key
 DELETE_FIELD: Final = "delete"
+
+#: the envelope's field making its rows a versioned table's appended versions (or "gone" markers): inserted with no
+#: conflict clause, as a copy is, but noted a row each as the upsert they replace was, never as a bulk copy's one
+#: whole-table note. Never with :data:`ON_CONFLICT_FIELD` or :data:`DELETE_FIELD`
+APPEND_FIELD: Final = "append"
 
 #: the envelope's field naming the rows' IPC stream's SHA-256, base64url without padding (:func:`rows_digest`)
 ROWS_DIGEST_FIELD: Final = "rows_sha256"
@@ -298,6 +310,7 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
     kinds = _kinds(values, turns)
     if not kinds <= _ARROW_KINDS.keys() or len(kinds) > 1:
         # converted as the JSON request converts them; a UUID, datetime, Decimal or bytes column is then text
+        slow_path("arrow_copy.converted_column", len(values), "a column of mixed kinds or no arrow kind")
         values = _converted(transport_param, values, turns)
         kinds = _kinds(values, turns)
     kind = next(iter(kinds)) if len(kinds) == 1 else str if not kinds else None
@@ -306,8 +319,11 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
         try:
             array = _sliced_array(values, _ARROW_KINDS[kind], turns)
         except OverflowError, UnicodeEncodeError, pa.ArrowException:
-            # NOSILENT: an integer past 64 bits, a string UTF-8 cannot hold: sent as its JSON text instead
+            # an integer past 64 bits, a string UTF-8 cannot hold: sent as its JSON text instead
+            slow_path("arrow_copy.json_column", len(values), "arrow refused the column's values")
             array = None
+    else:
+        slow_path("arrow_copy.json_column", len(values), "no arrow kind for the column after conversion")
     return (array, False) if array is not None else (_json_text(values, turns), True)
 
 
@@ -485,23 +501,136 @@ def write_type(arrow_type: Any, *, as_utc: bool = False) -> Any:
     return carried
 
 
-def with_constant_columns(table: Any, values: Mapping[str, datetime]) -> Any:
-    """``table`` with each of ``values`` as a column holding it in every row: replacing a column of that name, else
-    added after the rest. Laid out by Arrow, never a Python value a row. A write's stamps (``date_created``,
-    ``date_updated``), aware datetimes, as ``timestamp[us, UTC]``.
+def with_typed_constants(table: Any, values: Mapping[str, tuple[Any, Any]]) -> Any:
+    """``table`` with each of ``values`` as a column holding one value in every row, of the Arrow type named with it:
+    replacing a column of that name, else added after the rest. Laid out by Arrow, never a Python value a row, and
+    never a type inferred from the value. A versioned table's "gone" markers (the scope, the epoch, the flag).
 
     :param table: the rows
     :ptype table: pyarrow.Table
-    :param values: each column's one value, an aware datetime
-    :ptype values: Mapping[str, datetime]
+    :param values: each column's one value and its Arrow type
+    :ptype values: Mapping[str, tuple[Any, pyarrow.DataType]]
+    :return: the rows with them
+    :rtype: pyarrow.Table
+    """
+    for name, (value, kind) in values.items():
+        column = pa.repeat(pa.scalar(value, kind), table.num_rows, memory_pool=_POOL)
+        position = table.schema.get_field_index(name)
+        table = table.set_column(position, name, column) if position >= 0 else table.append_column(name, column)
+    return table
+
+
+def with_constant_columns(table: Any, values: Mapping[str, datetime | int | bool]) -> Any:
+    """``table`` with each of ``values`` as a column holding it in every row: replacing a column of that name, else
+    added after the rest. Laid out by Arrow, never a Python value a row. A write's stamps: its times (``date_created``,
+    ``date_updated``), aware datetimes, as ``timestamp[us, UTC]``; its epoch (``epoch``), an int, as ``int64``; a
+    stamped table's ``gone`` flag, a bool, as ``bool``.
+
+    :param table: the rows
+    :ptype table: pyarrow.Table
+    :param values: each column's one value, an aware datetime, an int or a bool
+    :ptype values: Mapping[str, datetime | int | bool]
     :return: the rows with them
     :rtype: pyarrow.Table
     """
     for name, value in values.items():
-        column = pa.repeat(pa.scalar(value, pa.timestamp("us", tz="UTC")), table.num_rows, memory_pool=_POOL)
+        # a bool before an int: Python's bool is an int
+        kind = (
+            pa.bool_()
+            if isinstance(value, bool)
+            else pa.int64()
+            if isinstance(value, int)
+            else pa.timestamp("us", tz="UTC")
+        )
+        column = pa.repeat(pa.scalar(value, kind), table.num_rows, memory_pool=_POOL)
         position = table.schema.get_field_index(name)
         table = table.set_column(position, name, column) if position >= 0 else table.append_column(name, column)
     return table
+
+
+def with_time_filled(table: Any, name: str, value: datetime) -> Any:
+    """``table`` with its column ``name`` as ``timestamp[us, UTC]``, each row's own time kept and ``value`` in every
+    row that has none. Laid out by Arrow, never a Python value a row. A versioned table's new version keeps the
+    ``date_created`` its writer carried forward from the key's first version, and a row with none (a new key) is
+    stamped with the write's time (``SchemaBackedCollection.save_arrow``).
+
+    :param table: the rows, holding the column
+    :ptype table: pyarrow.Table
+    :param name: the column
+    :ptype name: str
+    :param value: the time a row with none is given, an aware datetime
+    :ptype value: datetime
+    :return: the rows with it
+    :rtype: pyarrow.Table
+    """
+    kind = pa.timestamp("us", tz="UTC")
+    position = table.schema.get_field_index(name)
+    column = pc.fill_null(pc.cast(table.column(position), kind), pa.scalar(value, kind))
+    return table.set_column(position, name, column)
+
+
+def column_min(table: Any, name: str) -> Any:
+    """the least value of one column of an Arrow table, read by Arrow (never a Python value a row): None for a table of
+    no rows or a column all null. How a write reads its rows' lowest row epoch, the stamp its request names.
+
+    :param table: the rows
+    :ptype table: pyarrow.Table
+    :param name: the column
+    :ptype name: str
+    :return: the least value, as Python, or None
+    :rtype: Any
+    """
+    return pc.min(table.column(name), memory_pool=_POOL).as_py()
+
+
+def column_max(table: Any, name: str) -> Any:
+    """:func:`column_min`'s greatest value: a write's highest row epoch, what its transaction touches its scopes with.
+
+    :param table: the rows
+    :ptype table: pyarrow.Table
+    :param name: the column
+    :ptype name: str
+    :return: the greatest value, as Python, or None
+    :rtype: Any
+    """
+    return pc.max(table.column(name), memory_pool=_POOL).as_py()
+
+
+def distinct_scopes(values: Any, prefix: str) -> tuple[str, ...]:
+    """the scope epochs scopes a versioned write's rows name: each distinct value of their scope column, as text, after
+    ``prefix`` (``state:`` before ``VA``), sorted. Found by Arrow (``pyarrow.compute.unique``), never a Python value a
+    row: what scales with the rows stays in Arrow, and only the distinct scopes (a few dozen states) become Python. Pure,
+    for the building thread.
+
+    Sorted, so every transaction touches the scope rows it shares with another in one order and two never wait on each
+    other crosswise. Without pyarrow (the SDK's agents carry none) the values' set is taken by the interpreter's own
+    C loop and only the distinct ones are named, never a Python step a row.
+
+    :param values: the scope column: an Arrow array or chunked array, or a Python sequence of the values as bound
+    :ptype values: pyarrow.Array | pyarrow.ChunkedArray | Sequence[Any]
+    :param prefix: what the scope epochs table writes before a value
+    :ptype prefix: str
+    :return: the scopes, distinct and sorted
+    :rtype: tuple[str, ...]
+    :raises ValueError: when a row names no scope (a null)
+    """
+    if not _PYARROW:
+        held = set(values)
+        if None in held:
+            raise ValueError("a versioned table's row names no scope: its scope column is null")
+        return tuple(sorted(f"{prefix}{value}" for value in held))
+    arrow = values if isinstance(values, (pa.Array, pa.ChunkedArray)) else pa.array(values, memory_pool=_POOL)
+    if isinstance(arrow, pa.ChunkedArray):
+        arrow = arrow.combine_chunks(memory_pool=_POOL)
+    if pa.types.is_dictionary(arrow.type):
+        arrow = arrow.dictionary_decode()
+    unique = pc.unique(arrow, memory_pool=_POOL)
+    if unique.null_count:
+        raise ValueError("a versioned table's row names no scope: its scope column is null")
+    text = unique if pa.types.is_string(unique.type) else pc.cast(unique, pa.string(), memory_pool=_POOL)
+    if prefix:
+        text = pc.binary_join_element_wise(pa.scalar(prefix), text, pa.scalar(""), memory_pool=_POOL)
+    return tuple(sorted(text.to_pylist()))
 
 
 def planned_write_table(

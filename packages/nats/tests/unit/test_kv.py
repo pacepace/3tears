@@ -477,6 +477,85 @@ class TestABugIsNotATransportFailure:
             await bucket.put(key="k", value=b"v")
 
 
+# parity-exempt: the fake KV handle with nats-py 2.16's create race: a create meets the key's last message, which expires before create's own read of it
+class _ExpiringKv(_FakeKv):
+    """nats-py's ``KeyValue.create`` over a key whose last message expires inside it.
+
+    nats-py writes expecting no message (``last=0``); the server refuses, the key still having one; nats-py then reads
+    the key to tell a deleted key from a live one, and the message has expired by then, so the read raises
+    ``KeyNotFoundError`` out of ``create`` (only ``KeyDeletedError`` is caught there). ``taken_meanwhile`` has another
+    writer create the key before the retry lands.
+    """
+
+    def __init__(self, *, taken_meanwhile: bool = False) -> None:
+        super().__init__()
+        self.taken_meanwhile = taken_meanwhile
+        self.creates = 0
+        self.updates: list[tuple[str, int]] = []
+
+    async def create(self, key: str, value: bytes) -> int:
+        self.creates += 1
+        if self.taken_meanwhile:
+            self.next_revision += 1
+            self.store[key] = (b"theirs", self.next_revision)
+        raise KeyNotFoundError()
+
+    async def update(self, key: str, value: bytes, revision: int) -> int:
+        self.updates.append((key, revision))
+        if revision == 0 and key not in self.store:
+            self.next_revision += 1
+            self.store[key] = (value, self.next_revision)
+            return self.next_revision
+        return await super().update(key, value, revision)
+
+
+class TestACreateRacingAnExpiry:
+    """a create whose key's last message expires inside nats-py's create is the key absent, never a transport error.
+
+    On the local hub ``aibots-leases`` logged "KV operation failed on a transport error" 53 times in 20 minutes, each a
+    re-open of a healthy bucket: nats-py's create raised ``KeyNotFoundError`` from its read after a refused write.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_create_lands_with_no_reopen_and_no_transport_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Flips if the race re-opens the bucket, logs a transport error, or loses the create of an absent key.
+
+        :param caplog: pytest log capture
+        :ptype caplog: pytest.LogCaptureFixture
+        """
+        racing, healed_kv = _ExpiringKv(), _FakeKv()
+        bucket = _make_self_healing_bucket(racing, healed_kv)
+        with caplog.at_level(logging.DEBUG):
+            revision = await bucket.create(key="lease", value=b"mine")
+        assert revision is not None and racing.store["lease"] == (b"mine", revision)
+        # retried once, directly, expecting no message: no second create, no re-open
+        assert racing.creates == 1 and racing.updates == [("lease", 0)]
+        assert healed_kv.store == {}
+        assert not [r for r in caplog.records if "transport error" in r.getMessage()], caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_key_written_before_the_retry_is_a_lost_create(self) -> None:
+        """Flips if the retry overwrites a key another writer created meanwhile, or reads it as a failure."""
+        racing, healed_kv = _ExpiringKv(taken_meanwhile=True), _FakeKv()
+        bucket = _make_self_healing_bucket(racing, healed_kv)
+        assert await bucket.create(key="lease", value=b"mine") is None
+        assert racing.store["lease"][0] == b"theirs"
+        assert healed_kv.store == {}
+
+    @pytest.mark.asyncio
+    async def test_a_key_s_absence_is_never_self_healed_as_transport(self) -> None:
+        """Flips if a ``KeyNotFoundError`` an operation does not expect re-opens the bucket: the server answered."""
+        broken_kv, healed_kv = _FakeKv(), _FakeKv()
+        broken_kv.fail_next = KeyNotFoundError()
+        bucket = _make_self_healing_bucket(broken_kv, healed_kv)
+        with pytest.raises(KvError):
+            await bucket.put(key="k", value=b"v")
+        await bucket.put(key="after", value=b"v")
+        assert "after" in broken_kv.store and healed_kv.store == {}
+
+
 # parity-exempt: minimal JetStream stand-in exposing stream_info for the date_created read, plus the add_stream/key_value pair a self-heal re-open declares and binds through; the full JetStreamContext surface is unrelated to it
 class _StreamInfoJetStream:
     """Answers stream_info with a fixed object, or raises what it was given; records re-opens."""

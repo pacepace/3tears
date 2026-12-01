@@ -50,7 +50,7 @@ from threetears.core.cache.base import (
 )
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.utils.cpu_quota import effective_cpu_count
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 
 __all__ = [
     "STAGE_PREFIX",
@@ -65,6 +65,10 @@ __all__ = [
 
 try:
     import duckdb
+
+    from threetears.core.utils.duckdb_module import release_default_threads
+
+    release_default_threads()
 
     _HAS_DUCKDB = True
 except ImportError:
@@ -87,7 +91,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; bulk writes bin
 
 if _PYARROW:
     # 3tears' own module, outside the try: a failure to import it is a failure, never "no Arrow here"
-    from threetears.core.arrow_keys import last_rows
+    from threetears.core.arrow_keys import last_rows, zoned_instant_texts
 
 
 log = get_logger(__name__)
@@ -133,9 +137,10 @@ _STAGE_MARK_TABLE: Final = "__staged_mark__"
 
 #: the declared whole reads (:func:`threetears.core.declared.whole_read`) a whole change is staged under: a table read
 #: whole at a cold start (a first start, from L3 or a checkpoint, or an operator's reset), a schema change, or a writer
-#: older than a rolling upgrade's whole record. The change carries the kind that staged it, so its apply empties the
-#: table under the same declaration (:meth:`DuckDBBackend.apply_staged`)
-WholeKind = Literal["cold_start", "schema_change", "rolling_upgrade"]
+#: older than a rolling upgrade's whole record, or a running copy's reload of one table from the writer's full on the
+#: delta-files volume (a recovery: Pace 2026-11-26). The change carries the kind that staged it, so its apply empties
+#: the table under the same declaration (:meth:`DuckDBBackend.apply_staged`)
+WholeKind = Literal["cold_start", "schema_change", "rolling_upgrade", "recovery"]
 
 #: :data:`WholeKind`'s values, for the run-time check
 _WHOLE_KINDS: Final[frozenset[str]] = frozenset(get_args(WholeKind))
@@ -178,6 +183,10 @@ class StagedChange:
 
 #: whether this process has said pyarrow is missing (once is enough)
 _ARROW_MISSING_SAID = False
+
+#: the slow-path site (:func:`threetears.observe.slow_path`) of values bound through ``unnest(?)`` or value by value
+#: because they are not one Arrow table (:func:`_as_arrow`), counted with the rows
+_SLOW_VALUES_BOUND: Final = "duckdb.values_bound"
 
 #: the name of a compressed backend's checkpointer thread
 _CHECKPOINTER_THREAD: Final = "duckdb-l1-checkpointer"
@@ -491,10 +500,11 @@ def _canonical_instants(values: Any) -> Any:
     if not textual and not (pa.types.is_timestamp(kind) and kind.tz is not None):
         return None
     try:
-        instants = pc.cast(values, pa.timestamp("us", tz="UTC"))
+        return zoned_instant_texts(values)
     except pa.ArrowInvalid, pa.ArrowNotImplementedError:
-        return None  # NOSILENT: the caller stores the column value by value, as a dict row's values are
-    return pc.strftime(instants, format="%Y-%m-%dT%H:%M:%S+00:00")
+        # the caller stores the column value by value, as a dict row's values are
+        slow_path("duckdb.instants_by_value", len(values), "arrow could not cast the instants")
+        return None
 
 
 def _parquet_select(column: str, file_type: str, code: str) -> str:
@@ -550,7 +560,9 @@ def _as_arrow(target: str, lists: Sequence[list[Any]]) -> Any:
     """
     global _ARROW_MISSING_SAID  # noqa: PLW0603 -- said once per process, not per write
     arrow: Any = None
+    rows = len(lists[0]) if lists else 0
     if not _PYARROW:
+        slow_path(_SLOW_VALUES_BOUND, rows, "pyarrow is not installed")
         if not _ARROW_MISSING_SAID:
             _ARROW_MISSING_SAID = True
             log.warning(
@@ -561,6 +573,8 @@ def _as_arrow(target: str, lists: Sequence[list[Any]]) -> Any:
         try:
             arrow = pa.table({f"c{i}": values for i, values in enumerate(lists)})
         except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as exc:
+            # the caller binds the lists value by value
+            slow_path(_SLOW_VALUES_BOUND, rows, "the values do not type as one Arrow column")
             log.info(
                 "a bulk write's values do not type as one Arrow column; binding them one by one (slow)",
                 extra={"extra_data": {"target": target, "error": f"{type(exc).__name__}: {exc}"}},
@@ -1418,7 +1432,8 @@ class DuckDBBackend:
             try:
                 return pc.cast(values, pa.decimal128(_DUCKDB_MAX_DECIMAL_PRECISION, scale))
             except pa.ArrowInvalid, pa.ArrowNotImplementedError:
-                pass  # NOSILENT: stored value by value below, as serialize_value stores a dict row's
+                # stored value by value below, as serialize_value stores a dict row's
+                slow_path("duckdb.decimals_by_value", len(values), "arrow refused the decimal cast")
         if scale is not None:
             as_is = pa.types.is_decimal(kind) and kind.scale == scale
         elif code.endswith("_DATETIME") and ddl == "VARCHAR":
@@ -1443,8 +1458,11 @@ class DuckDBBackend:
                 or pa.types.is_large_string(kind)
                 or pa.types.is_date(kind)
             )
+        if as_is:
+            return values
         # one column made Python values, only where its Arrow type is not its stored form
-        return values if as_is else pa.array([self.serialize_value(v, code) for v in values.to_pylist()])
+        slow_path("duckdb.column_by_value", len(values), f"{kind} is not the stored form of {code}")
+        return pa.array([self.serialize_value(v, code) for v in values.to_pylist()])
 
     def export_rows(
         self,
@@ -1778,6 +1796,40 @@ class DuckDBBackend:
             self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
 
+    def _key_chunk(self, chunk: str, table: str, key: Sequence[str], keys: Any) -> None:
+        """make staging table ``chunk`` hold ``keys``, typed by ``table``'s own key columns as :meth:`stage_keys` types
+        them, for a statement to join a stage on; the caller holds the lock and drops it.
+
+        :param chunk: the staging table made, quoted
+        :ptype chunk: str
+        :param table: the table the keys are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Sequence[str]
+        :param keys: the keys, one column per key column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :return: nothing
+        :rtype: None
+        """
+        names = ", ".join(quote_identifier(column) for column in key)
+        codes = self._schema_info[table]
+        given = pa.table(
+            {
+                column: self._stored_column(keys.column(column), codes[column])
+                if codes.get(column, "").endswith("_DATETIME")
+                else keys.column(column)
+                for column in key
+            }
+        )
+        self._db.execute(
+            f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {quote_identifier(table)} WHERE FALSE"  # noqa: S608
+        )
+        self._db.register("_chunk_keys", given)
+        try:
+            self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _chunk_keys")  # noqa: S608
+        finally:
+            self._db.unregister("_chunk_keys")
+
     def unstage_keys(
         self,
         stages: Sequence[str],
@@ -1808,18 +1860,7 @@ class DuckDBBackend:
             raise ValueError(f"unknown table {table!r}")
         if keys.num_rows == 0 or not quoted:
             return 0
-        names = ", ".join(quote_identifier(column) for column in key)
-        source = quote_identifier(table)
         chunk = self._stage_name(f"{stages[0]}__unstage")
-        codes = self._schema_info[table]
-        given = pa.table(
-            {
-                column: self._stored_column(keys.column(column), codes[column])
-                if codes.get(column, "").endswith("_DATETIME")
-                else keys.column(column)
-                for column in key
-            }
-        )
         with self._db_lock:
             held = {
                 str(row[0])
@@ -1827,13 +1868,7 @@ class DuckDBBackend:
                     "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, ?)", [STAGE_PREFIX]
                 ).fetchall()
             }
-            self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
-            self._db.register("_unstaged_keys", given)
-            try:
-                # typed by the table's own key columns, as stage_keys types them
-                self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _unstaged_keys")  # noqa: S608
-            finally:
-                self._db.unregister("_unstaged_keys")
+            self._key_chunk(chunk, table, key, keys)
             try:
                 for stage, name in zip(stages, quoted, strict=True):
                     if stage not in held:
@@ -1843,6 +1878,86 @@ class DuckDBBackend:
             finally:
                 self._db.execute(f"DROP TABLE {chunk}")
         return int(keys.num_rows)
+
+    def copy_stage_keys(
+        self,
+        source: str,
+        into: str,
+        table: str,
+        key: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        others: Any,
+    ) -> int:
+        """make staging table ``into`` hold ``source``'s rows of ``keys`` alone (replacing what ``into`` held); a
+        ``source`` that does not exist leaves ``into`` dropped. A follower keeps the keys of a scope left out of a
+        change beside the copy this way, to apply them by a later change without reading them again
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._leave_out`).
+
+        **Why keyed, and why ``others`` is unused here.** The in-process copy copies rows, so it copies only the keys
+        kept: one join of ``source`` on a chunk of ``keys``, as :meth:`unstage_keys` joins, never ``source`` whole
+        (``SELECT *`` of the stage, then a delete of the keys applied, was a whole read of it: no_whole_reads). The
+        shared copy holds a stage as page references and copies no row, so it keeps the same keys by naming the
+        others (``copy_stages.SharedCopyStages.copy_stage_keys``); both take both, so the follower has one call.
+
+        :param source: the staging table copied from
+        :ptype source: str
+        :param into: the staging table made
+        :ptype into: str
+        :param table: the table the stages are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys ``into`` keeps, one column per key column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :param others: ``source``'s other keys (the shared copy's way to the same stage); unused here
+        :ptype others: pyarrow.Table
+        :return: the keys given
+        :rtype: int
+        :raises ValueError: when ``table`` is unknown or a name is not a staging table's
+        """
+        self._stage_name(source)
+        made = self._stage_name(into)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        chunk = self._stage_name(f"{source}__kept_keys")
+        with self._db_lock:
+            held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
+            self._db.execute(f"DROP TABLE IF EXISTS {made}")
+            if held is None or not int(held[0]):
+                return 0
+            self._key_chunk(chunk, table, key, keys)
+            try:
+                # each relation spelled as the stage it is (its text names a stage, never a table: _stage_rest)
+                rest, given = self._stage_rest(source), self._stage_rest(f"{source}__kept_keys")
+                pk_join = " AND ".join(f"kept.{quote_identifier(c)} = given.{quote_identifier(c)}" for c in key)
+                self._db.execute(
+                    f'CREATE TABLE {made} AS SELECT kept.* FROM "{STAGE_PREFIX}{rest}" AS kept WHERE EXISTS '  # noqa: S608
+                    f'(SELECT 1 FROM "{STAGE_PREFIX}{given}" AS given WHERE {pk_join})'
+                )
+            finally:
+                self._db.execute(f"DROP TABLE {chunk}")
+        return int(keys.num_rows)
+
+    def move_stage(self, source: str, into: str) -> None:
+        """make staging table ``source`` the staging table ``into`` (replacing what ``into`` held), by its name alone:
+        no row is read or copied. A ``source`` that does not exist leaves ``into`` dropped. The follower's kept stage
+        becomes its table's stage again this way once the change applied
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._keep_left_out`).
+
+        :param source: the staging table moved
+        :ptype source: str
+        :param into: its new name
+        :ptype into: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when a name is not a staging table's
+        """
+        quoted, made = self._stage_name(source), self._stage_name(into)
+        with self._db_lock:
+            held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
+            self._db.execute(f"DROP TABLE IF EXISTS {made}")
+            if held is not None and int(held[0]):
+                self._db.execute(f"ALTER TABLE {quoted} RENAME TO {made}")
 
     def drop_stage(self, *stages: str) -> None:
         """drop staging tables; one that does not exist is no error.
@@ -1920,7 +2035,8 @@ class DuckDBBackend:
             try:
                 for whole_kind, statement in statements:
                     # a whole change's table is emptied before its complete rows go in: the in-process L1 copy is
-                    # replaced by what a cold start, a schema change or an older writer's whole record read (no keyed
+                    # replaced by what a cold start, a schema change, an older writer's whole record or a recovery's
+                    # reload from the volume's full read (no keyed
                     # form of "replace everything" exists). It is declared under the kind that staged the change,
                     # which a StagedChange must carry to be whole (__post_init__); each kind is set only where the
                     # follower or the checkpoint declares that whole read (the proof below)
@@ -1949,10 +2065,20 @@ class DuckDBBackend:
                             self._db.execute(f"DELETE FROM {statement}"),  # noqa: S608
                             kind="rolling_upgrade",
                             reason="an older writer's whole record read mid-roll replaces the in-process copy, so the table is emptied first",
-                            until="0.96.0",
-                            ruling="Pace 2026-11-12: rolling_upgrade until 0.96.0; coordinator 2026-11-14: its apply empties the L1 table under the same kind",
+                            until="0.97.0",
+                            ruling="Pace 2026-11-12: rolling_upgrade until 0.97.0 (moved from 0.96.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API); coordinator 2026-11-14: its apply empties the L1 table under the same kind",
                             proof="packages/core/tests/unit/collections/test_copy_follower.py::test_a_whole_change_carries_the_declared_kind_that_staged_it",
                             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
+                        )
+                        continue
+                    if whole_kind == "recovery":
+                        whole_read(
+                            self._db.execute(f"DELETE FROM {statement}"),  # noqa: S608
+                            kind="recovery",
+                            reason="a running copy's reload of one table from the writer's full on the volume replaces the in-process copy, so the table is emptied first",
+                            ruling="Pace 2026-11-26: recovery reloads stay, but are never silent; the reload's apply empties the L1 table under the same kind",
+                            proof="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_its_full",
+                            speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
                         )
                         continue
                     result = self._db.execute(statement)

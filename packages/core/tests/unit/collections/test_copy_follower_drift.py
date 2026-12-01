@@ -1,6 +1,6 @@
 """a copy that starts from the volume checks its own rows of each state against the full's fingerprint, never L3.
 
-Decision 32 of ``design-pod-delta-files.md``, check A: each full part's manifest entry carries a fingerprint of its rows
+Decision 32 of ``docs/design-pod-delta-files.md``, check A: each full part's manifest entry carries a fingerprint of its rows
 (``volume_fulls.rows_fingerprint``, one definition both sides use); every pod copy periodically fingerprints its own
 rows of each (table, state) it holds at exactly the part's version and compares. The registry, the follower, the delta
 files and the fulls are the real ones; L3 is a DuckDB that counts the statements it answers for each table. The
@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,6 +38,7 @@ from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable  # noqa: E402
+from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
@@ -124,10 +125,33 @@ def _dict_rows(result: Any) -> list[dict[str, Any]]:
     return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
 
 
+def _upsert(db: Any, table: str, rows: Sequence[tuple[str, int, int]], key: Sequence[str]) -> None:
+    """``rows`` (state, geo_id, votes) upserted into ``table`` in one statement, the last row of a key winning."""
+    if not rows:
+        return
+    put = pa.table(
+        {
+            "state": pa.array([r[0] for r in rows], pa.string()),
+            "geo_id": pa.array([r[1] for r in rows], pa.int64()),
+            "votes": pa.array([r[2] for r in rows], pa.int64()),
+            "at__": pa.array(range(len(rows)), pa.int64()),
+        }
+    )
+    db.register("_put", put)
+    try:
+        db.execute(
+            f"INSERT OR REPLACE INTO {table} (state, geo_id, votes) SELECT state, geo_id, votes FROM _put "  # noqa: S608
+            f"QUALIFY row_number() OVER (PARTITION BY {', '.join(key)} ORDER BY at__ DESC) = 1"
+        )
+    finally:
+        db.unregister("_put")
+
+
 class _L3:
     """L3 as a DuckDB answering ``fetch``; counts every statement it answers."""
 
     def __init__(self, key: tuple[str, ...]) -> None:
+        self.key = key
         self.db = duckdb.connect(":memory:")
         _OPENED.append(self.db.close)
         for name in _OPTED:
@@ -137,8 +161,10 @@ class _L3:
         self.statements = 0
 
     def put(self, table: str, rows: list[tuple[str, int, int]]) -> None:
-        for row in rows:
-            self.db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?)", list(row))  # noqa: S608
+        # one statement over the rows as an Arrow table, the last of a key winning as row-by-row upserts left it: a
+        # statement a row binds each value from Python (a failed ``import pandas`` a value, under testament a stat of
+        # every path), which held the loop past the loop-stall guard's limit (threetears.core.testing.loop_stall)
+        _upsert(self.db, table, rows, self.key)
 
     def held(self, table: str) -> list[tuple[Any, ...]]:
         return sorted(self.db.execute(f"SELECT {', '.join(_NAMES)} FROM {table}").fetchall())  # noqa: S608
@@ -233,10 +259,11 @@ class _World:
         self.registry = CollectionRegistry()
         for name in _OPTED:
             self.registry.follow_generation(name)
+        self.published = published = PublishedCopy(self.backend)
         self.follower = CopyFollower(
             self.registry,
             [_followed(name, key) for name in _OPTED],
-            self.backend,
+            published,
             self.l3,
             settled=self.lock.settled,
             generation=self.log.current,
@@ -246,6 +273,7 @@ class _World:
             fulls=VolumeFulls(volume, [_followed(name, key) for name in _OPTED], poll_seconds=0.01),
             drift_check_seconds=0,
             drift_workers=workers,
+            queries=published.queries,
         )
         self.writes = 0
 
@@ -310,6 +338,8 @@ async def test_a_corrupted_copy_row_flips_the_gauge_for_exactly_that_table_and_s
     drift_before = _checks(_RESULTS, "drift")
     timed_before = _check_seconds("drift")
     world.backend.execute_query("UPDATE results SET votes = 999 WHERE state = 'VA' AND geo_id = 1 RETURNING geo_id")
+    # a corruption of the copy itself, outside any change: published as a pod's copy would hold it
+    world.published.publish()
     outcomes = await world.follower.check_drift()
     assert outcomes[(_RESULTS, "state:VA")] == "drift"
     assert {key: outcome for key, outcome in outcomes.items() if outcome != "equal"} == {
@@ -323,6 +353,8 @@ async def test_a_corrupted_copy_row_flips_the_gauge_for_exactly_that_table_and_s
     assert _check_seconds("drift") == timed_before + 1
     # the row put back: the next check finds the state equal and the gauge drops to 0
     world.backend.execute_query("UPDATE results SET votes = 11 WHERE state = 'VA' AND geo_id = 1 RETURNING geo_id")
+    # a corruption of the copy itself, outside any change: published as a pod's copy would hold it
+    world.published.publish()
     assert (await world.follower.check_drift())[(_RESULTS, "state:VA")] == "equal"
     assert _parts(_RESULTS, "VA") == 0
     assert world.l3.statements == 0
@@ -360,6 +392,8 @@ async def test_an_extra_copy_row_of_a_state_flips_the_gauge(_volume: Path, worke
     world = _World(_volume, workers, _KEYS[shape])
     await world.started()
     world.backend.execute_query("INSERT INTO results (state, geo_id, votes) VALUES ('VA', 99, 5) RETURNING geo_id")
+    # a corruption of the copy itself, outside any change: published as a pod's copy would hold it
+    world.published.publish()
     outcomes = await world.follower.check_drift()
     assert {key: outcome for key, outcome in outcomes.items() if outcome != "equal"} == {
         (_RESULTS, "state:VA"): "drift"
@@ -395,6 +429,8 @@ async def test_a_part_fingerprinted_in_an_older_format_reads_no_fingerprint_neve
         },
     )
     world.backend.execute_query("UPDATE results SET votes = 999 WHERE state = 'VA' AND geo_id = 1 RETURNING geo_id")
+    # a corruption of the copy itself, outside any change: published as a pod's copy would hold it
+    world.published.publish()
     drift_before = _checks(_RESULTS, "drift")
     outcomes = await world.follower.check_drift()
     assert outcomes == {(name, f"state:{state}"): "no_fingerprint" for name in _OPTED for state in ("IL", "VA")}

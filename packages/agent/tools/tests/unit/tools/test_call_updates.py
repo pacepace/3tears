@@ -185,7 +185,7 @@ class _Refused(_WithContext):
 
 
 class _Without(_WithContext):
-    async def execute(self, **kwargs: Any) -> ToolResult:  # type: ignore[override]
+    async def execute(self, **kwargs: Any) -> ToolResult:
         del kwargs
         return ToolResult(success=True, content="")
 

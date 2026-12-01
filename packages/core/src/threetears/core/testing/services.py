@@ -68,6 +68,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import TracebackType
 from typing import TYPE_CHECKING, Final, NoReturn
 
 import asyncpg
@@ -539,6 +540,47 @@ def _teardown(directory: Path, what: str) -> Iterator[None]:
             contain(exc, log=log, what=f"removing the {what} test service's directory {directory}")
 
 
+class _OffTheLoop[T](contextlib.AbstractContextManager[T]):
+    """a service's context manager whose start and stop run on a thread of its own, never the caller's.
+
+    An async fixture enters a service's block on its event loop's thread, and a start is work that thread would
+    otherwise do on the loop: forking the test process for ``initdb`` and each server (a copy of a large heap's page
+    tables), reading their output, copying the template cluster, polling the log. One Postgres start held a pool
+    test's loop 0.31 s of CPU in one turn (``_run_checked``, ``_postgres_process``; past
+    :mod:`threetears.core.testing.loop_stall`'s limit, 2026-11-26). On the thread the loop's thread only waits. A sync
+    caller (a session fixture) waits the same way, with nothing else to run.
+
+    One thread for the whole block, alive from the start to the end of the stop: the servers are forked on it, and
+    a server may end with the thread that forked it (Linux's parent-death signal names the forking thread, not the
+    process). A YugabyteDB cluster started on a thread that ended once the start returned was gone by the first
+    statement, every test's connection closed by an administrator command (pool, 2026-11-26).
+    """
+
+    def __init__(self, inner: contextlib.AbstractContextManager[T]) -> None:
+        self._inner = inner
+        self._thread: concurrent.futures.ThreadPoolExecutor | None = None
+
+    def __enter__(self) -> T:
+        self._thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-service")
+        try:
+            return self._thread.submit(self._inner.__enter__).result()
+        except BaseException:
+            self._thread.shutdown(wait=True)
+            self._thread = None
+            raise
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> bool | None:
+        thread = self._thread
+        assert thread is not None, "a service's block ends only after it began"
+        self._thread = None
+        try:
+            return thread.submit(self._inner.__exit__, exc_type, exc, tb).result()
+        finally:
+            thread.shutdown(wait=True)
+
+
 def _free_port() -> int:
     """a TCP port on 127.0.0.1 that nothing listens on at this moment.
 
@@ -783,8 +825,8 @@ def running_postgres(image: str) -> contextlib.AbstractContextManager[str]:
     :rtype: contextlib.AbstractContextManager[str]
     """
     if _services_mode() == _PROCESS:
-        return _postgres_process(image)
-    return _postgres_container(image)
+        return _OffTheLoop(_postgres_process(image))
+    return _OffTheLoop(_postgres_container(image))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -816,6 +858,15 @@ _YB_YCQL_PORT = 9042
 #: single-node cluster measured about 0.7 GB resident (2026-11-16, 2026.1.0.0-b118): these are its ceilings.
 _YB_MASTER_MEMORY = 1 << 30
 _YB_TSERVER_MEMORY = 2 << 30
+#: the share of the tablet server's memory held for tablets' own overheads, which sets how many tablets the cluster
+#: takes (1462 a GiB of it, the pinned release's ``tablet_replicas_per_gib_limit``). Its recommended share at this
+#: memory is 10%, a ceiling of 292 tablet replicas, which the root integration suite's one migrated schema (every
+#: package's tables, a tablet each and a tablet an index) passed (2026-11-26: "the total running tablet replica count
+#: (293) [would] exceed the safe system maximum (292)" at ``datasource_columns``, every YugabyteDB rewrite proof
+#: erroring at its setup). Measured once built (yb_local_tablets, the same day): 299 replicas, 286 of the schema's and
+#: 13 of the system's. 20% is a ceiling of 584 within the same memory limit; YugabyteDB's own estimate a tablet (about
+#: 0.7 MB) still holds for each.
+_YB_TABLET_OVERHEAD_PERCENT = 20
 #: a fresh cluster's start, master to first YSQL statement, took about 7 s alone; a runner's other batches slow it
 _YB_START_TIMEOUT_S = 180.0
 #: the settings ``yugabyted start`` gave the local YugabyteDB every earlier proof ran on (the integ095-yb container,
@@ -885,6 +936,7 @@ def yugabyte_tserver_argv(address: str, data: Path) -> list[str]:
         "--ysql_pg_conf_csv=yb_enable_cbo=on",
         "--ysql_enable_auth=true",
         f"--memory_limit_hard_bytes={_YB_TSERVER_MEMORY}",
+        f"--tablet_overhead_size_percentage={_YB_TABLET_OVERHEAD_PERCENT}",
         *_YB_COMMON_FLAGS,
     ]
 
@@ -1069,6 +1121,7 @@ def _yugabyte_process() -> Iterator[str]:
                 (directory / name).mkdir()
                 child = _spawn(argv, log_path=directory / f"{name}.out")
                 servers[name] = (child, directory / name / "yb-data" / name / "logs" / f"yb-{name}.INFO")
+            # prawduct:allow prawduct/credential-shape -- YugabyteDB's stock superuser password, on a throwaway loopback test cluster this helper starts
             url = f"postgresql://{_YB_USER}:{_YB_PASSWORD}@{address}:{_YB_YSQL_PORT}/{_YB_DATABASE}"
             _await_yugabyte(servers, url)
             yield url
@@ -1095,7 +1148,7 @@ def running_yugabyte() -> contextlib.AbstractContextManager[str]:
             f"{_SERVICES_ENV}={_PROCESS} starts one (the pool's integration_yugabyte suite)",
             returncode=2,
         )
-    return _yugabyte_process()
+    return _OffTheLoop(_yugabyte_process())
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1237,8 +1290,8 @@ def running_nats(config: str | None, *, image: str) -> contextlib.AbstractContex
     :rtype: contextlib.AbstractContextManager[RunningNats]
     """
     if _services_mode() == _PROCESS:
-        return _nats_process(config, image)
-    return _nats_container(config, image)
+        return _OffTheLoop(_nats_process(config, image))
+    return _OffTheLoop(_nats_container(config, image))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1411,5 +1464,5 @@ def running_s3(credentials: tuple[str, str]) -> contextlib.AbstractContextManage
     :rtype: contextlib.AbstractContextManager[tuple[str, str]]
     """
     if _services_mode() == _PROCESS:
-        return _s3_process(credentials)
-    return _s3_container(credentials)
+        return _OffTheLoop(_s3_process(credentials))
+    return _OffTheLoop(_s3_container(credentials))

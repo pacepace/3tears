@@ -16,21 +16,25 @@ What the pod sends is the contract the hub's broker implements (``WIRE.md``; the
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from collections.abc import Mapping, Sequence
 from typing import Any
 from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import MetaData
 from threetears.nats import Subject
 
 from threetears.core.backends import arrow_copy, nats_proxy, sql
 from threetears.core.backends.arrow_copy import (
+    APPEND_FIELD,
     CONFLICT_COLUMNS_FIELD,
     DELETE_FIELD,
     JSON_COLUMNS_FIELD,
@@ -41,11 +45,14 @@ from threetears.core.backends.arrow_copy import (
     rows_digest,
     split_copy_request,
 )
+from threetears.core.backends.broker_generation import COMMIT_S_MIN_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import build_bulk_insert_sql
+from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
+from threetears.core.collections import WRITE_GENERATION, schema_backed
 from threetears.core.collections.caller_transaction import CallerTransaction
-from threetears.core.collections import schema_backed
+from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
@@ -58,6 +65,16 @@ from threetears.core.collections.schema_backed import (
     collection_for_schema,
 )
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.ddl.row_epoch import (
+    EPOCH_COLUMN,
+    GONE_COLUMN,
+    ROW_STAMPED,
+    UnstampedWriteError,
+    epoch_wall_ms,
+    next_epoch,
+    row_versions,
+    wall_clock_ms,
+)
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
@@ -80,6 +97,16 @@ SCHEMA = TableSchema(
 
 #: the columns every request sends for SCHEMA, in the order the bulk upsert binds them
 _SENT = ["office_key", "geo_id", "votes", "share", "called_at", "date_created", "date_updated"]
+
+
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
+
+
+def _slow_rows(site: str) -> int:
+    """the rows ``site`` carried through its slow path in this process (``threetears_slow_path_rows_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_rows_total", {"site": site}) or 0)
 
 
 class _ResultRow(BaseEntity):
@@ -579,3 +606,395 @@ async def test_the_arrow_work_runs_off_the_event_loop(monkeypatch: pytest.Monkey
     await _saved(_Hub(write_arrow=True), _table(3))
     assert set(ran) == {"slices", "plan", "stamps", "keys"}
     assert loop_thread not in ran.values()
+
+
+# -- the row epoch: every row of an Arrow write carries its write's epoch ---------------------------------------------
+
+_VERSIONED = TableSchema(
+    name="versioned_results",
+    primary_key=("office_key", "geo_id"),
+    columns=[
+        Column("office_key", STRING_TYPE),
+        Column("geo_id", STRING_TYPE),
+        Column("votes", INT_TYPE, nullable=True),
+        Column("share", NUMERIC_TYPE, nullable=True, precision=12, scale=4),
+        Column("called_at", DATETIMETZ_TYPE, nullable=True),
+        Column("date_created", DATETIMETZ_TYPE, immutable=True),
+        Column("date_updated", DATETIMETZ_TYPE),
+    ],
+    row_epoch=row_versions("office_key"),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+async def test_an_arrow_write_of_a_versioned_table_stamps_every_row_with_its_writes_epoch(copy: bool) -> None:
+    hub = _Hub(write_arrow=True)
+    collection = _collection(_VERSIONED)
+    proxy = hub.proxy()
+    collection.l3_pool = proxy
+    async with proxy.acquire() as conn, CallerTransaction(conn) as transaction:
+        transaction.note_write_version(17)
+        await collection.save_arrow(_table(3), conn=conn, copy=copy)
+        await collection.save_arrow(_table(3), conn=conn, copy=copy)
+    first, second = hub.arrow_requests()
+    epochs = []
+    for envelope, rows, _size in (first, second):
+        assert rows.schema.field(EPOCH_COLUMN).type == pa.int64()
+        [epoch] = set(rows.column(EPOCH_COLUMN).to_pylist())
+        assert _fresh(epoch)
+        epochs.append(epoch)
+        if not copy:
+            # append-only L3, chunk 2: a rewrite appends the key's new version, never an upsert
+            assert envelope[APPEND_FIELD] is True
+            assert ON_CONFLICT_FIELD not in envelope and CONFLICT_COLUMNS_FIELD not in envelope
+    # the same keys written twice in one version: the later write sorts newer
+    assert epochs[1] > epochs[0]
+
+
+async def test_an_arrow_write_of_a_versioned_table_on_a_transaction_that_took_no_turn_is_refused() -> None:
+    hub = _Hub(write_arrow=True)
+    collection = _collection(_VERSIONED)
+    proxy = hub.proxy()
+    collection.l3_pool = proxy
+    with pytest.raises(UnstampedWriteError, match="took no write's turn"):
+        async with proxy.acquire() as conn, CallerTransaction(conn):
+            await collection.save_arrow(_table(3), conn=conn)
+    assert hub.arrow_requests() == []
+
+
+# -- append-only: a versioned table's writes append, its deletes are gone markers, a whole run one run marker ----------
+
+
+def _writes(hub: _Hub) -> list[dict[str, Any]]:
+    """each statement but the scope epochs touch the transaction sends before its COMMIT (every versioned write's rows
+    have their scopes touched, ``stamped_send``): the versioned table's own statements."""
+    return [statement for statement in hub.statements() if "SET last_epoch" not in statement["query"]]
+
+
+def _touched(hub: _Hub) -> list[list[Any]]:
+    """the scopes of each scope epochs touch the transaction sent before its COMMIT."""
+    return [statement["params"][1] for statement in hub.statements() if "SET last_epoch" in statement["query"]]
+
+
+async def _on_rail(hub: _Hub, step: Any, *, version: int = 17, collection: Any = None) -> Any:
+    collection = collection or _collection(_VERSIONED)
+    proxy = hub.proxy()
+    collection.l3_pool = proxy
+    async with proxy.acquire() as conn, CallerTransaction(conn) as transaction:
+        transaction.note_write_version(version)
+        return await step(collection, conn)
+
+
+async def test_a_rewrite_of_a_versioned_table_as_python_rows_is_a_copy_that_appends() -> None:
+    hub = _Hub(write_arrow=True)
+    rows = [{"office_key": "sn_NC1", "geo_id": f"{n:05d}", "votes": n} for n in range(40)]
+    await _on_rail(hub, lambda collection, conn: collection.save_rows(rows, conn=conn))
+    # no statement of the table at all, so no ON CONFLICT: one copy request saying it appends; its one scope touched
+    assert _writes(hub) == []
+    assert _touched(hub) == [["sn_NC1"]]
+    [(envelope, sent, _size)] = hub.arrow_requests()
+    assert envelope[APPEND_FIELD] is True
+    assert ON_CONFLICT_FIELD not in envelope and DELETE_FIELD not in envelope
+    assert sent.num_rows == 40
+    assert _fresh(sent.column(EPOCH_COLUMN)[0].as_py())
+
+
+#: the key's first version's creation, which a writer of its new version carries forward
+_FIRST_CREATED = datetime(2026, 11, 3, 12, 0, tzinfo=UTC)
+
+
+async def test_a_versioned_tables_new_version_keeps_the_date_created_its_row_carries_as_python_rows() -> None:
+    """Flips if an append stamps every row's ``date_created`` anew: a versioned table's write has no conflict clause to
+    keep the immutable column, so the key's creation would move with each version. A row carrying none is new: the
+    write's time."""
+    hub = _Hub(write_arrow=True)
+    rows = [
+        {"office_key": "sn_NC1", "geo_id": "00001", "votes": 1, "date_created": _FIRST_CREATED},
+        {"office_key": "sn_NC1", "geo_id": "00002", "votes": 2, "date_created": None},
+    ]
+    await _on_rail(hub, lambda collection, conn: collection.save_rows(rows, conn=conn))
+    [(_envelope, sent, _size)] = hub.arrow_requests()
+    by_key = dict(zip(sent.column("geo_id").to_pylist(), sent.column("date_created").to_pylist(), strict=True))
+    [updated] = set(sent.column("date_updated").to_pylist())
+    # a row's times go to the copy as their text
+    assert by_key == {"00001": _FIRST_CREATED.isoformat(), "00002": updated}
+
+
+async def test_a_versioned_tables_new_version_keeps_the_date_created_its_row_carries_as_arrow() -> None:
+    """:func:`test_a_versioned_tables_new_version_keeps_the_date_created_its_row_carries_as_python_rows` through the
+    Arrow write door: the carried times kept, a null stamped with the write's time, no Python value a row."""
+    hub = _Hub(write_arrow=True)
+    rows = _table(2).append_column("date_created", pa.array([_FIRST_CREATED, None], pa.timestamp("ms", tz="UTC")))
+    await _on_rail(hub, lambda collection, conn: collection.save_arrow(rows, conn=conn))
+    [(_envelope, sent, _size)] = hub.arrow_requests()
+    assert sent.schema.field("date_created").type == pa.timestamp("us", tz="UTC")
+    by_key = dict(zip(sent.column("geo_id").to_pylist(), sent.column("date_created").to_pylist(), strict=True))
+    [updated] = set(sent.column("date_updated").to_pylist())
+    assert by_key == {"00001": _FIRST_CREATED, "00000": updated}
+
+
+async def test_an_upsert_of_a_table_keeping_no_versions_still_stamps_date_created_with_the_writes_time() -> None:
+    """the carried creation is a versioned append's alone: an upsert's conflict clause keeps a held row's, and a new
+    row is the write's time whatever it carries."""
+    hub = _Hub(write_arrow=True)
+    rows = _table(1).append_column("date_created", pa.array([_FIRST_CREATED], pa.timestamp("ms", tz="UTC")))
+    await _saved(hub, rows)
+    [(_envelope, sent, _size)] = hub.arrow_requests()
+    assert sent.column("date_created").to_pylist() == sent.column("date_updated").to_pylist()
+
+
+async def test_an_arrow_delete_of_a_versioned_table_appends_a_gone_marker_a_key_at_a_newer_epoch() -> None:
+    hub = _Hub(write_arrow=True)
+    keys = pa.table({"office_key": ["sn_NC1", "sn_NC1"], "geo_id": ["00001", "00002"]})
+
+    async def step(collection: Any, conn: Any) -> None:
+        await collection.save_arrow(_table(2), conn=conn)
+        assert await collection.delete_arrow(keys, conn=conn) == 2
+
+    await _on_rail(hub, step)
+    (_, written, _), (envelope, markers, _) = hub.arrow_requests()
+    assert _writes(hub) == []
+    assert _touched(hub) == [["sn_NC1"]]
+    assert envelope[APPEND_FIELD] is True and DELETE_FIELD not in envelope
+    assert markers.column_names == ["office_key", "geo_id", EPOCH_COLUMN, GONE_COLUMN]
+    assert markers.column(GONE_COLUMN).to_pylist() == [True, True]
+    [epoch] = set(markers.column(EPOCH_COLUMN).to_pylist())
+    assert epoch > written.column(EPOCH_COLUMN)[0].as_py()
+
+
+async def test_a_delete_of_a_versioned_tables_keys_appends_gone_markers_and_deletes_nothing() -> None:
+    hub = _Hub(write_arrow=True)
+    await _on_rail(
+        hub, lambda collection, conn: collection.delete_rows([("sn_NC1", "00001"), ("sn_NC1", "00002")], conn=conn)
+    )
+    [statement] = _writes(hub)
+    assert _touched(hub) == [["sn_NC1"]]
+    assert statement["query"].startswith("INSERT INTO versioned_results (office_key, geo_id, epoch, gone) VALUES")
+    assert "DELETE" not in statement["query"] and "ON CONFLICT" not in statement["query"]
+
+
+async def test_a_whole_run_of_a_versioned_table_deleted_names_its_epoch_and_scope_to_the_broker() -> None:
+    hub = _Hub(write_arrow=True)
+    await _on_rail(
+        hub, lambda collection, conn: collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn), version=23
+    )
+    [body] = [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.delete_prefixes")]
+    assert body["scope"] == "office_key"
+    assert _fresh(body["epoch"])
+    assert body["prefixes"] == [{"office_key": "sn_NC1"}]
+
+
+class _Changes:
+    """a generation source that records each advance's change record."""
+
+    def __init__(self) -> None:
+        self.changes: list[EpochChange] = []
+
+    async def current(self, table_name: str) -> str:
+        return f"inc:{len(self.changes)}"
+
+    async def advance(self, table_name: str) -> str:
+        return f"inc:{len(self.changes) + 1}"
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        partition: Mapping[str, str] | None = None,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        reason: str | None = None,
+    ) -> str:
+        token = f"inc:{len(self.changes) + 1}"
+        self.changes.append(
+            EpochChange(
+                table=table_name,
+                token=token,
+                whole_table=rows is None and not keys_unknown,
+                keys_unknown=keys_unknown,
+                rows=list(rows) if rows is not None else [],
+                partition=dict(partition) if partition else None,
+                prefixes=[dict(prefix) for prefix in prefixes] if prefixes else None,
+                reason=reason,
+            )
+        )
+        return token
+
+
+def _run(office_key: str, count: int) -> pa.Table:
+    """``count`` rows of one run, the prefix ``office_key``."""
+    rows = _table(count)
+    return rows.set_column(0, "office_key", pa.array([office_key] * count, pa.large_string()))
+
+
+async def test_a_run_replaced_in_one_transaction_is_its_marker_then_its_new_rows_stamped_newer() -> None:
+    """Flips if a versioned table refuses its appends after its run marker in one transaction, if a row is stamped no
+    newer than the marker (the marker would hide it), or if the commit's touched scopes or its one change record leave
+    out the marker's scope or the rows'."""
+    hub = _Hub(write_arrow=True)
+    source = _Changes()
+    collection = _collection(_VERSIONED, write_generation=WRITE_GENERATION)
+    collection.registry.set_generation_source(source)
+
+    async def step(collection: Any, conn: Any) -> None:
+        assert await collection.delete_prefixes([{"office_key": "sn_NC1"}], conn=conn) == 1
+        await collection.save_arrow(_run("sn_NC2", 3), conn=conn)
+        await collection.save_rows([{"office_key": "sn_NC3", "geo_id": "00001", "votes": 1}], conn=conn)
+
+    await _on_rail(hub, step, collection=collection)
+    [marker] = [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.delete_prefixes")]
+    (_, arrow_rows, _), (_, python_rows, _) = hub.arrow_requests()
+    [arrow_epoch] = set(arrow_rows.column(EPOCH_COLUMN).to_pylist())
+    [python_epoch] = set(python_rows.column(EPOCH_COLUMN).to_pylist())
+    assert marker["epoch"] < arrow_epoch < python_epoch
+    # the marker's scope and the rows' touched in one statement before the COMMIT
+    assert _touched(hub) == [["sn_NC1", "sn_NC2", "sn_NC3"]]
+    # ONE epoch of the table: the marker's prefix, then each prefix the rows fall in, read again as key ranges
+    [change] = source.changes
+    assert change.whole_table and change.rows == []
+    assert change.prefixes == [{"office_key": "sn_NC1"}, {"office_key": "sn_NC2"}, {"office_key": "sn_NC3"}]
+
+
+async def test_a_run_marker_after_the_transaction_s_own_rows_of_the_table_is_refused() -> None:
+    """Flips if a run marker is written after the transaction appended rows of its table: it would hide them."""
+    hub = _Hub(write_arrow=True)
+
+    async def step(collection: Any, conn: Any) -> None:
+        await collection.save_arrow(_run("sn_NC2", 2), conn=conn)
+        await collection.delete_prefixes([{"office_key": "sn_NC2"}], conn=conn)
+
+    with pytest.raises(ValueError, match="would hide\\s+them"):
+        await _on_rail(hub, step)
+    assert not [subject for subject, _ in hub.raw if subject.endswith("tx.delete_prefixes")]
+
+
+def _fresh(epoch: int) -> bool:
+    """whether an epoch is a fresh stamp of this process's clock (``wall_ms << 15 | logical``): its wall part no more
+    than a minute behind the wall clock (the clock never goes back, so it may be ahead), and below the clock's next
+    stamp."""
+    return epoch_wall_ms(epoch) > wall_clock_ms() - 60_000 and epoch < next_epoch()
+
+
+async def test_a_commit_on_the_rail_names_the_lowest_epoch_its_transaction_stamped() -> None:
+    hub = _Hub(write_arrow=True)
+    keys = pa.table({"office_key": ["sn_NC1"], "geo_id": ["00001"]})
+
+    async def step(collection: Any, conn: Any) -> None:
+        await collection.save_arrow(_table(2), conn=conn)
+        await collection.delete_arrow(keys, conn=conn)
+
+    await _on_rail(hub, step)
+    (_, written, _), (_, markers, _) = hub.arrow_requests()
+    [commit] = [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.commit")]
+    assert commit[COMMIT_S_MIN_FIELD] == written.column(EPOCH_COLUMN)[0].as_py()
+    assert commit[COMMIT_S_MIN_FIELD] < markers.column(EPOCH_COLUMN)[0].as_py()
+
+
+async def test_a_commit_that_stamped_nothing_names_no_s_min() -> None:
+    hub = _Hub(write_arrow=True)
+    await _on_rail(hub, lambda collection, conn: asyncio.sleep(0))
+    [commit] = [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.commit")]
+    assert COMMIT_S_MIN_FIELD not in commit
+
+
+# -- a stamped table: every write stamps its rows live, a delete marks them gone in place, never a DELETE --------------
+
+_STAMPED = TableSchema(
+    name="stamped_results",
+    primary_key=("office_key", "geo_id"),
+    columns=[
+        Column("office_key", STRING_TYPE),
+        Column("geo_id", STRING_TYPE),
+        Column("votes", INT_TYPE, nullable=True),
+        Column("share", NUMERIC_TYPE, nullable=True, precision=12, scale=4),
+        Column("called_at", DATETIMETZ_TYPE, nullable=True),
+        Column("date_created", DATETIMETZ_TYPE, immutable=True),
+        Column("date_updated", DATETIMETZ_TYPE),
+    ],
+    row_epoch=ROW_STAMPED,
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+async def _stamped_on_rail(hub: _Hub, step: Any) -> Any:
+    collection = _collection(_STAMPED)
+    proxy = hub.proxy()
+    collection.l3_pool = proxy
+    async with proxy.acquire() as conn, CallerTransaction(conn) as transaction:
+        transaction.note_write_version(17)
+        return await step(collection, conn)
+
+
+async def test_a_write_of_a_stamped_table_stamps_its_rows_live_so_a_gone_key_comes_back() -> None:
+    """Flips if a stamped table's write leaves a key its delete marked gone still gone: the rows carry the flag false
+    and the upsert sets it."""
+    hub = _Hub(write_arrow=True)
+    await _stamped_on_rail(hub, lambda collection, conn: collection.save_arrow(_table(2), conn=conn))
+    [(envelope, rows, _size)] = hub.arrow_requests()
+    assert rows.column(GONE_COLUMN).to_pylist() == [False, False]
+    assert GONE_COLUMN in envelope[UPDATE_COLUMNS_FIELD] and EPOCH_COLUMN in envelope[UPDATE_COLUMNS_FIELD]
+
+
+@pytest.mark.parametrize("arrow", [False, True])
+async def test_a_delete_of_a_stamped_tables_keys_marks_their_rows_gone_in_place_and_deletes_nothing(
+    arrow: bool,
+) -> None:
+    """Flips if a stamped table's delete (by rows or by Arrow keys) sends a DELETE, or is not one keyed UPDATE setting
+    the flag and raising the epoch past the delete's stamp."""
+    hub = _Hub(write_arrow=True)
+    keys = [("sn_NC1", "00001"), ("sn_NC1", "00002")]
+
+    async def step(collection: Any, conn: Any) -> int:
+        if arrow:
+            table = pa.table({"office_key": [k[0] for k in keys], "geo_id": [k[1] for k in keys]})
+            return int(await collection.delete_arrow(table, conn=conn))
+        return int(await collection.delete_rows(keys, conn=conn))
+
+    assert await _stamped_on_rail(hub, step) == 2
+    assert hub.arrow_requests() == []
+    [statement] = hub.statements()
+    query = statement["query"]
+    assert query.startswith(
+        f'UPDATE "stamped_results" SET "{GONE_COLUMN}" = $1, "{EPOCH_COLUMN}" = GREATEST("{EPOCH_COLUMN}" + 1, '
+    ), query
+    assert "DELETE" not in query and f'NOT "{GONE_COLUMN}"' in query
+    params = statement["params"]
+    assert params[0] is True and _fresh(int(params[1]))
+
+
+async def test_an_arrow_delete_of_a_stamped_table_sends_its_keys_as_arrow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if delete_arrow of a stamped table falls back to delete_rows' Python tuples (a tuple a key bound, the store's
+    mark_gone of a list of keys) instead of handing the store its Arrow key columns, or marks them otherwise than one
+    keyed UPDATE setting the flag and raising the epoch."""
+    hub = _Hub(write_arrow=True)
+
+    async def refused(*args: Any, **kwargs: Any) -> int:
+        raise AssertionError("delete_arrow of a stamped table went through the tuple path")
+
+    monkeypatch.setattr(schema_backed.SchemaBackedCollection, "delete_rows", refused)
+    monkeypatch.setattr(SqlL3Backend, "mark_gone", refused)
+    table = pa.table({"office_key": ["sn_NC1", "sn_NC1"], "geo_id": ["00001", "00002"]})
+
+    async def step(collection: Any, conn: Any) -> int:
+        return int(await collection.delete_arrow(table, conn=conn))
+
+    assert await _stamped_on_rail(hub, step) == 2
+    assert hub.arrow_requests() == []
+    [statement] = hub.statements()
+    query = statement["query"]
+    assert query.startswith(
+        f'UPDATE "stamped_results" SET "{GONE_COLUMN}" = $1, "{EPOCH_COLUMN}" = GREATEST("{EPOCH_COLUMN}" + 1, '
+    ), query
+    assert "DELETE" not in query and f'NOT "{GONE_COLUMN}"' in query
+    assert statement["params"][0] is True and _fresh(int(statement["params"][1]))
+
+
+async def test_rows_written_through_save_rows_are_counted_as_a_slow_path_and_the_door_is_not() -> None:
+    site = "schema_backed.save_arrow"
+    before, rows = _slow(site), _slow_rows(site)
+    await _saved(_Hub(write_arrow=True), _table(3))
+    assert _slow(site) == before
+    await _saved(_Hub(), _table(3))
+    assert (_slow(site), _slow_rows(site)) == (before + 1, rows + 3)

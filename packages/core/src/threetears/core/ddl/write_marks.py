@@ -30,7 +30,7 @@ __all__ = [
 ]
 
 #: the release whose contract migration drops :data:`WRITE_MARKS_TABLE`, and by which the leftover-trigger sweep is gone
-WRITE_MARKS_CONTRACT_RELEASE: Final[str] = "0.96.0"
+WRITE_MARKS_CONTRACT_RELEASE: Final[str] = "0.97.0"
 
 #: the queue older replicas still read mid-roll, empty from 0.95 on
 WRITE_MARKS_TABLE: Final[str] = "collection_write_marks"

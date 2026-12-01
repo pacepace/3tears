@@ -308,6 +308,10 @@ ignore = ["N818", "N811"]
 # shutdown_telemetry without clearing it. nothing else in the workspace's src touches these
 # names. paired entries live in tests/enforcement/_underscore_exemptions.txt.
 "packages/observe/src/threetears/observe/_otel_internals.py" = ["SLF001"]
+# the ONE module that reads CPython's private sys._current_frames: the loop watchdog reads the held loop thread's
+# stack (and every other thread's) from its own thread, and CPython has no public way to read another thread's
+# frames. paired entry in tests/enforcement/_underscore_exemptions.txt.
+"packages/observe/src/threetears/observe/_cpython_internals.py" = ["SLF001"]
 # the ONE module that touches nats-py's private members (Client._pending, _pending_data_size,
 # _transport, _pongs, _flush_queue, _send_unsubscribe, _process_op_err; Subscription._id,
 # _pending_queue, _pending_size; PullSubscription._sub). nats-py has no public way to write the
@@ -329,6 +333,11 @@ ignore = ["N818", "N811"]
 # (``asyncpg.connect_utils._parse_connect_dsn_and_args``) and keeps every other error's. this
 # module is the one owner of that name. paired entry in tests/enforcement/_underscore_exemptions.txt.
 "packages/core/src/threetears/core/utils/_asyncpg_internals.py" = ["SLF001"]
+
+# Python has no public way to read another thread's current frame; the loop-stall guard's watcher samples the loop
+# thread's stack through ``sys._current_frames``. this module is the one owner of that name. paired entry in
+# tests/enforcement/_underscore_exemptions.txt.
+"packages/core/src/threetears/core/testing/_interpreter_internals.py" = ["SLF001"]
 # asyncio has no public hook around a callback's run: the loop timing's turn_holds wraps Handle._run, the method
 # BaseEventLoop._run_once runs every ready callback through. this module is the one owner of that name. paired
 # entries in tests/enforcement/_underscore_exemptions.txt.
@@ -644,18 +653,40 @@ module = [
     "threetears.core.collections.complete_copy",
     # and a copy follower's keyed reads and its checkpoint's parts (Arrow IPC)
     "threetears.core.collections.copy_follower",
+    # and its key work in its worker process (Arrow IPC across)
+    "threetears.core.collections.copy_key_work",
+    # and its held rows typed as the L3 rail answers them, in Arrow's kernels
+    "threetears.core.collections.copy_rail",
+    # and a copied table's parts, split by its scope column in Arrow, and its locator (an Arrow table)
+    "threetears.core.collections.copy_parts",
+    # and the copy's apply in its worker process: a change's parts rewritten in Arrow, published as shared Arrow
+    "threetears.core.collections.shared_copy",
+    # and queries over the copy in worker processes, answered in shared Arrow
+    "threetears.core.collections.copy_queries",
+    # and the copy follower's own reads over its copy (lookups and jobs answered in shared Arrow)
+    "threetears.core.collections.copy_reads",
     "threetears.core.collections.copy_checkpoint",
+    # and a copy follower's stages held as a change's Arrow pages, joined (zero-copy) for the apply worker
+    "threetears.core.collections.copy_stages",
+    # and a test's copy that publishes each applied state as shared Arrow (testing.published_copy)
+    "threetears.core.testing.published_copy",
+    # and the loop-stall guard's host probe, whose Arrow half is two of Arrow's kernels (testing.host_factor)
+    "threetears.core.testing.host_factor",
     # and a full's parts on the delta-files volume (Arrow IPC)
     "threetears.core.collections.volume_fulls",
     # and the writer's fold of a table's delta files into the full's parts (Arrow IPC)
     "threetears.core.collections.delta_fold",
     # and a table's delta files (Arrow IPC) and the rail's Arrow types its columns are typed by
     "threetears.core.collections.delta_files",
+    # and a batched invalidation's keys, packed and read as Arrow text columns
+    "threetears.core.collections.invalidation_rows",
     # and a recreate's check of a file's keys against its record's, matched in Arrow
     "threetears.core.collections.delta_recreate",
     # and a write's delta files built and saved in a worker process (Arrow IPC across)
     "threetears.core.collections.delta_save",
     "threetears.core.collections.schema_backed",
+    # and quiet-time cleanup of a stamped table's gone rows, a page of their keys read and deleted as Arrow
+    "threetears.core.collections.stamped_cleanup",
     "threetears.core.backends.arrow_reply",
     # and a copy's rows sent as Arrow
     "threetears.core.backends.arrow_copy",
@@ -671,6 +702,8 @@ module = [
     "threetears.datasources.partitioned_export",
     # and a datasource read's rows as Arrow (its catalogue types, its pages joined)
     "threetears.datasources.arrow_rows",
+    # and a datasource read's rows built into its reply's Arrow table from the driver's values
+    "threetears.datasources.reply_arrow",
     # and Arrow's memory pool in a serving process (the system allocator, release_unused)
     "threetears.core.arrow_pool",
     # and the CPU-quota helper, which sizes pyarrow's thread pools
@@ -684,6 +717,8 @@ module = [
     "threetears.core.change_note_fold_job",
     # and Arrow rows matched by a key in Arrow's hash kernels (never Acero)
     "threetears.core.arrow_keys",
+    # and quiet-time cleanup's work-out of what a page of versions supersedes (Arrow's group-by and join)
+    "threetears.core.collections.quiet_cleanup",
     "threetears.agent.tools.document",
     "threetears.agent.tools.builtin.calculator",
     # redshift_connector ships no py.typed/stubs; suppress its import-untyped
@@ -695,10 +730,35 @@ module = [
     # as the sources (one rule for the tree), named here as typecheck.sh addresses a test module (its path
     # from the repository root).
     "packages.core.tests.integration.test_load_files_live",
+    "packages.core.tests.integration.test_row_epoch_live",
+    "packages.core.tests.unit.ddl.test_row_epoch",
+    "packages.core.tests.unit.ddl.test_append_only_writes",
+    "packages.core.tests.unit.test_keyed_newest_versions",
+    "packages.core.tests.unit.test_keyed_newest_resets",
+    "packages.core.tests.unit.test_keyed_newest_scope_inside",
+    "packages.core.tests.integration.test_reset_marker_reads_live",
+    "packages.core.tests.unit.test_keyed_stamped_gone",
     "packages.core.tests.integration.test_reload_analyzed_live",
     "packages.core.tests.unit.backends.test_arrow_copy",
+    "packages.core.tests.unit.backends.test_stamp_wire",
     "packages.core.tests.unit.backends.test_load_files",
     "packages.core.tests.unit.collections.test_bulk_write_off_loop",
+    "packages.core.tests.unit.collections.copy_hooks",
+    "packages.core.tests.unit.collections.test_copy_parts",
+    "packages.core.tests.unit.collections.test_shared_copy",
+    "packages.core.tests.unit.collections.test_copy_tier_bound",
+    "packages.core.tests.unit.collections.test_copy_column_tokens",
+    "packages.core.tests.unit.collections.test_copy_lane",
+    "packages.core.tests.unit.collections.test_copy_reload",
+    "packages.core.tests.unit.collections.copy_query_jobs",
+    "packages.core.tests.unit.collections.test_copy_queries",
+    "packages.core.tests.unit.collections.test_copy_let_go_loop",
+    "packages.core.tests.unit.collections.test_copy_lookup_key_types",
+    "packages.core.tests.unit.collections.test_copy_bounded_files",
+    "packages.core.tests.unit.collections.test_copy_follower_reads",
+    "packages.core.tests.unit.collections.test_copy_settle_hooks",
+    "packages.core.tests.unit.collections.copy_computed",
+    "packages.core.tests.unit.collections.test_copy_computed_columns",
     "packages.core.tests.unit.collections.test_delta_files",
     "packages.core.tests.unit.collections.test_delta_fold",
     "packages.core.tests.unit.collections.test_save_arrow",
@@ -726,12 +786,15 @@ module = [
     "packages.core.tests.unit.test_keyed_null_safe",
     "packages.core.tests.integration.test_keyed_null_safe_live",
     "packages.datasources.tests.integration.test_warehouse_arrow_types_live",
+    "packages.datasources.tests.unit.test_asyncpg_driver",
     "packages.datasources.tests.unit.test_counted_partitioned_export",
     "packages.datasources.tests.unit.test_export_read",
     "packages.datasources.tests.unit.test_pagers_under_a_byte_cap",
     "packages.datasources.tests.unit.test_partitioned_export",
     "packages.datasources.tests.unit.test_query_arrow",
     "packages.datasources.tests.unit.test_query_client",
+    "packages.datasources.tests.unit.test_read_all_sets_and_counts",
+    "packages.datasources.tests.unit.test_reply_arrow",
     "packages.epoch.tests.integration.test_change_notes_live",
     # geo: a tile build's rows, its feature cache's chunks and its bounds are Arrow tables
     "threetears.geo.features",

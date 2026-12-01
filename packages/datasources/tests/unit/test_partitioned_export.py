@@ -8,6 +8,7 @@ knows when neither is asked for.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from uuid import UUID
@@ -320,3 +321,54 @@ async def test_a_failure_after_the_export_before_any_proof_still_deletes_it() ->
 def test_an_interpolated_identifier_that_is_not_one_is_refused(build: Any) -> None:
     with pytest.raises(ValueError):
         build()
+
+
+@pytest.mark.asyncio
+async def test_a_read_cancelled_while_the_export_is_asked_deletes_it_at_once_without_waiting_for_the_hub() -> None:
+    """Flips if a cancel landing while the hub still writes leaves the export, or waits for the hub's UNLOAD.
+
+    As on the bus, the cancel stops only the caller's wait: the hub goes on and answers. The delete is asked at
+    once and the hub runs it when its UNLOAD ends, so the cancel is raised while the hub is still held.
+    """
+    groups: dict[str | None, RelationFingerprintResult] = {"TX": _fp(3)}
+    asking, answer = asyncio.Event(), asyncio.Event()
+
+    class _HeldHub(_Client):
+        async def export(
+            self, datasource_name: str, select: str, *, destination: str, partition_by: str | None = None
+        ) -> Any:
+            async def hub() -> Any:
+                asking.set()
+                await answer.wait()
+                self.asked.append(("answered", destination))
+                return await _Client.export(
+                    self, datasource_name, select, destination=destination, partition_by=partition_by
+                )
+
+            self.running = asyncio.ensure_future(hub())
+            return await asyncio.shield(self.running)
+
+        async def delete_export(self, datasource_name: str, *, destination: str) -> int:
+            self.asked.append(("delete", destination))
+            return await super().delete_export(datasource_name, destination=destination)
+
+    client = _HeldHub([groups, dict(groups)], row_count=3)
+    task = asyncio.create_task(_read(client, _Store(_export({"TX": [_rows("TX", 3)]}))))
+    await asking.wait()
+    task.cancel()
+    for _ in range(100):  # passes of the loop with the hub held, never a timer
+        if task.done():
+            break
+        await asyncio.sleep(0)
+    settled = task.done()
+    answer.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait({client.running})
+
+    kinds = [kind for kind, _ in client.asked]
+    assert settled, "the cancel waited for the hub's answer"
+    assert "delete" in kinds and kinds.index("delete") < kinds.index("answered"), (
+        "the export was left, or its delete waited for the hub's answer"
+    )
+    assert client.deleted == [_DESTINATION]

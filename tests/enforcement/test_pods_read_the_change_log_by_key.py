@@ -26,11 +26,17 @@ _OWNER_ONLY: Final = {
     (
         "epoch/src/threetears/epoch/generation.py",
         "EpochGenerationSource.epoch_at",
-    ): "the owner's scrub read, called only from ChangeNoteKeeper._epochs_between",
+    ): "the owner's scrub read, called only from LogKeeper._epochs_between",
     (
-        "core/src/threetears/core/collections/change_note_keeper.py",
-        "ChangeNoteKeeper._epochs_between",
-    ): "runs only under keeps_log=True, the hub's ring; a ring beside the log scrubs by changes_after",
+        "core/src/threetears/core/collections/log_keeper.py",
+        "LogKeeper._epochs_between",
+    ): "runs only under keeps_log=True, the hub's keeper; a keeper beside the log scrubs by changes_after",
+    (
+        "core/src/threetears/core/collections/quiet_cleanup.py",
+        "held_window_floor",
+    ): "the window's floor read by sequence, only over a ChangeLogWindow (the hub's EpochGenerationSource): the hub's "
+    "broker's bound and its own cleanup (log_window_floor), and its keeper publishing F (LogKeeper._publish_floor, "
+    "keeps_log=True only); a pod's reader is no ChangeLogWindow and takes the published F from the log's state",
 }
 
 #: methods that read the log by sequence whatever their receiver

@@ -18,9 +18,10 @@ The contract this pins (:mod:`threetears.core.collections.copy_checkpoint`):
 
 from __future__ import annotations
 
+import asyncio
 import random
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from typing import Any
 
 import pytest
@@ -34,6 +35,7 @@ ipc = pytest.importorskip("pyarrow.ipc")
 from prometheus_client import REGISTRY  # noqa: E402
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange  # noqa: E402
+from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import copy_checkpoint  # noqa: E402
 from threetears.core.collections.copy_checkpoint import (  # noqa: E402
     COLD_START,
@@ -42,6 +44,7 @@ from threetears.core.collections.copy_checkpoint import (  # noqa: E402
     StagedCheckpoint,
 )
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
+from threetears.core.collections.copy_reads import PinnedCopy  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.sql_fragments import quote_identifier, unnest_key_join  # noqa: E402
 from threetears.nats import ObjectStoreFullError  # noqa: E402
@@ -55,6 +58,11 @@ _RACES_KEY = ("race_id",)
 #: a whole read because the follower read the table whole (copy_checkpoint_whole_writes_total's why)
 _WHOLE_TOUCH = "whole_touch"
 _KEYS = {_VOTES: _VOTES_KEY, _RACES: _RACES_KEY, _NEEDLES: _VOTES_KEY, _TOTALS: _RACES_KEY}
+
+
+def _slow(site: str) -> int:
+    """the times ``site`` took its slow path in this process (``threetears_slow_path_total``)."""
+    return int(REGISTRY.get_sample_value("threetears_slow_path_total", {"site": site}) or 0)
 
 
 def _metadata(*, share: bool = False) -> MetaData:
@@ -251,12 +259,17 @@ class _Copy:
         self.marks.update(staged.marks)
         self.stamps[self.mark] = (staged.stamp, dict(staged.marks))
 
-    @contextmanager
-    def read(self) -> Iterator[tuple[Any, Any, Mapping[str, str | None]]]:
-        with self.backend.read_snapshot() as cursor:
-            mark = self.backend.staged_mark(cursor)
+    @asynccontextmanager
+    async def read(self) -> AsyncIterator[tuple[PinnedCopy, Any, Mapping[str, str | None]]]:
+        """the state the copy holds, pinned as a follower pins it, its jobs run here on a snapshot cursor that records
+        every statement a write runs on it (a follower's run in a query worker: the same jobs, unrecorded)."""
+        state = await asyncio.to_thread(_RecordingPin.opened, self.backend, self.statements)
+        try:
+            mark = state.mark
             stamp, marks = self.stamps.get(mark, (None, {})) if mark is not None else (None, {})
-            yield _Recording(cursor, self.statements), stamp, marks
+            yield state, stamp, marks
+        finally:
+            await state.close()
 
     def held(self, table: str) -> list[tuple[Any, ...]]:
         columns = "state, geo_id, votes" if _KEYS[table] == _VOTES_KEY else "race_id, name"
@@ -264,19 +277,70 @@ class _Copy:
             return sorted(cursor.execute(f"SELECT {columns} FROM {table}").fetchall())  # noqa: S608
 
 
+class _RecordingPin:
+    """one applied state of the copy, as a checkpoint write pins it (``copy_reads.PinnedCopy``): its jobs run on a
+    snapshot cursor of the test's DuckDB, on a thread, each statement recorded; its mark read on the cursor itself,
+    unrecorded. A test fixture: a follower's pin is a leased version whose jobs run in a query worker."""
+
+    def __init__(self, stack: ExitStack, cursor: Any, mark: int | None, statements: list[tuple[str, Any]]) -> None:
+        self._stack = stack
+        self._cursor = cursor
+        self._mark = mark
+        self._statements = statements
+
+    @classmethod
+    def opened(cls, backend: DuckDBBackend, statements: list[tuple[str, Any]]) -> _RecordingPin:
+        stack = ExitStack()
+        cursor = stack.enter_context(backend.read_snapshot())
+        return cls(stack, cursor, backend.staged_mark(cursor), statements)
+
+    @property
+    def mark(self) -> int | None:
+        return self._mark
+
+    def _run(self, job: Any, args: Sequence[Any], tables: Mapping[str, Any] | None) -> Any:
+        named = tuple(() if tables is None else tables.items())
+        for name, table in named:
+            self._cursor.register(name, table)
+        try:
+            answer = job(_Recording(self._cursor, self._statements), args)
+            if isinstance(answer, pa.Table):
+                return answer
+            return answer.read_all() if isinstance(answer, pa.RecordBatchReader) else answer.fetch_arrow_table()
+        finally:
+            for name, _ in named:
+                self._cursor.unregister(name)
+
+    async def run_job(self, job: Any, args: Sequence[Any] = (), *, tables: Mapping[str, Any] | None = None) -> Any:
+        return await asyncio.to_thread(self._run, job, args, tables)
+
+    async def fingerprint(
+        self,
+        job: Any,
+        args: Sequence[Any],
+        kinds: tuple[tuple[str, str], ...],
+        *,
+        tables: Mapping[str, Any] | None = None,
+    ) -> str:
+        raise AssertionError("a checkpoint write takes no fingerprint")
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._stack.close)
+
+
 class _Recording:
     """a read's cursor that records each statement run on it."""
 
     def __init__(self, cursor: Any, statements: list[tuple[str, Any]]) -> None:
-        self._cursor = cursor
+        self.cursor = cursor
         self._statements = statements
 
     def execute(self, sql: str, params: Any = None) -> Any:
         self._statements.append((sql, params))
-        return self._cursor.execute(sql) if params is None else self._cursor.execute(sql, params)
+        return self.cursor.execute(sql) if params is None else self.cursor.execute(sql, params)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._cursor, name)
+        return getattr(self.cursor, name)
 
 
 def _whole_reads(copy: _Copy, table: str) -> list[str]:
@@ -363,6 +427,18 @@ async def test_a_table_whose_parts_do_not_read_back_is_left_out_and_every_other_
     assert loaded.held(_RACES) == copy.held(_RACES)
     assert loaded.held(_VOTES) == []
     assert loaded.backend.staged_stages() == []
+
+
+async def test_a_table_whose_parts_do_not_read_back_is_counted_as_a_slow_path_and_a_clean_load_is_not() -> None:
+    site = "copy_checkpoint.stage_failed"
+    _, _, store, pointers = await _written_world()
+    before = _slow(site)
+    await _stage_fresh(store, pointers)
+    assert _slow(site) == before
+    for name in _part_names(store, _VOTES):
+        store.objects[name] = b"broken"
+    await _stage_fresh(store, pointers)
+    assert _slow(site) == before + 1
 
 
 async def test_a_part_holding_a_key_twice_is_refused_by_the_copys_key_when_it_is_applied() -> None:
@@ -786,6 +862,29 @@ async def test_a_derived_table_is_rewritten_only_in_the_scopes_the_followed_tabl
     assert not [sql for sql, _ in copy.statements if '"needles"' in sql]
 
 
+async def test_a_derived_table_named_by_its_own_prefix_is_rewritten_in_the_followed_tables_scopes() -> None:
+    # a followed table and a derived table may name the same scope value with different prefixes (an LSF table's
+    # ``lsf:state:IL`` beside a panel's ``state:IL``): a touch of the followed table's scope rewrites the derived
+    # table's part of that value, or a replica starting from the checkpoint serves the derived table stale
+    votes = _tables()[0]
+    panel = FollowedTable(name=_NEEDLES, key=_VOTES_KEY, columns=votes.columns, scope=("state", "panel:"))
+    copy, checkpoints, _, _ = await _derived_world(panel)
+    first = (await checkpoints.newest())[0]
+    copy.put(_VOTES, _votes(_state("VA", 50) + _state("IL", 10, votes=7)), "v2", 2)
+    _derive(copy, _state("VA", 50) + _state("IL", 10, votes=7))
+    checkpoints.applied(10, {_VOTES: frozenset({"state:IL"})})
+    copy.statements.clear()
+    second = await checkpoints.write(copy.read)
+    assert second is not None
+    assert [params for sql, params in copy.statements if '"needles"' in sql] == [[["IL"]]]
+    assert [p for p in second.tables[_NEEDLES].parts if p[1] == "panel:VA"] == [
+        p for p in first.tables[_NEEDLES].parts if p[1] == "panel:VA"
+    ]
+    il = [p for p in second.tables[_NEEDLES].parts if p[1] == "panel:IL"]
+    assert il and il != [p for p in first.tables[_NEEDLES].parts if p[1] == "panel:IL"]
+    assert not _whole_reads(copy, _NEEDLES)
+
+
 async def test_a_derived_table_is_read_whole_when_a_followed_table_was() -> None:
     copy, checkpoints, _, _ = await _derived_world(_needles())
     copy.put(_VOTES, _votes(_state("VA", 5)), "v2", 2)
@@ -926,21 +1025,41 @@ async def test_a_table_read_whole_names_why_and_is_written_by_that_situations_re
 
 def _reference_patch(cursor: Any, table: FollowedTable, old: Any, keys: Sequence[Sequence[str]]) -> Any:
     """a table with no scope's part patched as it was written before keyed.anti (15b4ee732's parent): the copy's rows
-    of the touched keys, and the old part's rows by an ANTI JOIN to the keys unnested from parameters."""
+    of the touched keys, and the old part's rows by an ANTI JOIN to the keys unnested from parameters. The key lists
+    are bound through run_bound (one Arrow variable, the same rows as binding them), never a Python value at a time."""
     pk_unnest, pk_join = unnest_key_join(table.key, [table.key_cast(column) for column in table.key])
-    fresh = cursor.execute(
+    fresh = run_bound(
+        cursor,
         f"SELECT t.* FROM {quote_identifier(table.name)} AS t JOIN (SELECT {pk_unnest}) AS k ON {pk_join}",  # noqa: S608
         list(keys),
-    ).fetch_arrow_table()
+        lambda result: result.fetch_arrow_table(),
+    )
     cursor.register("reference_part__", old)
     try:
-        kept = cursor.execute(
+        kept = run_bound(
+            cursor,
             f"SELECT t.* FROM reference_part__ AS t ANTI JOIN (SELECT {pk_unnest}) AS k ON {pk_join}",  # noqa: S608
             list(keys),
-        ).fetch_arrow_table()
+            lambda result: result.fetch_arrow_table(),
+        )
     finally:
         cursor.unregister("reference_part__")
     return pa.concat_tables([kept, fresh.cast(kept.schema)])
+
+
+def _patched_and_reference(
+    copy: _Copy, store: _Store, table: FollowedTable, old_name: str, new_name: str, keys: Sequence[Sequence[str]]
+) -> tuple[Any, Any]:
+    """the part the checkpoint wrote and the hand-written ANTI JOIN's over the same old part and keys. Run on a thread,
+    the loop only awaits it: the parts' reads, the copy's snapshot (a shared-Arrow copy's read maps its version's files
+    as it opens) and the reference's DuckDB work, its keys bound as one Arrow variable (run_bound in _reference_patch).
+    On the loop, binding the keys' lists value by value held it past the loop-stall guard's limit
+    (threetears.core.testing.loop_stall)."""
+    old = ipc.open_stream(store.objects[old_name]).read_all()
+    got = ipc.open_stream(store.objects[new_name]).read_all()
+    with copy.backend.read_snapshot() as cursor:
+        want = _reference_patch(cursor, table, old, [[key[i] for key in keys] for i in range(len(table.key))])
+    return got, want
 
 
 def _changed_world(seed: int) -> tuple[dict[str, Any], dict[str, Any], dict[str, set[tuple[str, ...]]]]:
@@ -989,7 +1108,7 @@ async def test_a_patched_part_holds_what_the_hand_written_anti_join_held(seed: i
     keyed.semi for keyed.anti, or a key column left out of the match, turns every seed red. (The keys left as text
     stay green: DuckDB casts a text to the bigint it is compared with, so that cast is the statement's type, not its
     rows.)"""
-    before, after, touched = _changed_world(seed)
+    before, after, touched = await asyncio.to_thread(_changed_world, seed)
     votes = FollowedTable(name=_VOTES, key=_VOTES_KEY, columns=_tables()[0].columns)
     tables = [votes, _tables()[1]]
     store, pointers = _Store(), _Pointers()
@@ -1019,11 +1138,9 @@ async def test_a_patched_part_holds_what_the_hand_written_anti_join_held(seed: i
     assert second is not None
     for table in tables:
         [(old_name, _, _)], [(new_name, _, _)] = first.tables[table.name].parts, second.tables[table.name].parts
-        old = ipc.open_stream(store.objects[old_name]).read_all()
-        got = ipc.open_stream(store.objects[new_name]).read_all()
-        keys = sorted(touched[table.name])
-        with copy.backend.read_snapshot() as cursor:
-            want = _reference_patch(cursor, table, old, [[key[i] for key in keys] for i in range(len(table.key))])
+        got, want = await asyncio.to_thread(
+            _patched_and_reference, copy, store, table, old_name, new_name, sorted(touched[table.name])
+        )
         assert got.schema == want.schema, (table.name, got.schema, want.schema)
         assert sorted(zip(*got.to_pydict().values(), strict=True), key=repr) == sorted(
             zip(*want.to_pydict().values(), strict=True), key=repr

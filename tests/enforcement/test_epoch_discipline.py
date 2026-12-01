@@ -104,12 +104,22 @@ _PRIMITIVES: dict[str, frozenset[str]] = {
             f"{_CORE}/collections/base.py::BaseCollection._advance_l2_generation_key",
             # the L2 write generation: the epoch machinery itself
             f"{_CORE}/collections/base.py::BaseCollection.l2_write_generation",
+            # a stamped row's gone mark in place (one keyed UPDATE): the store half of a stamped collection's delete, as
+            # delete_from_store is. Reached only from the write path (delete_from_store, and
+            # BaseCollection._mark_gone_after_cascades inside delete), whose delete announces the row once it lands
+            f"{_CORE}/collections/declared_table.py::DeclaredTableCollection.mark_gone_in_store",
+            # the foreign-key actions a stamped parent's gone mark takes itself, on its delete's transaction (reached only
+            # from BaseCollection._mark_gone_after_cascades); delete announces every child row it reached
+            # (announce_delete_cascade) once that transaction commits
+            f"{_CORE}/collections/delete_cascade.py::apply_delete_cascade",
             # the schema-backed collection's keyed bulk writes, which name every row they change
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.save_rows",
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.delete_rows",
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection._copy_rows",
             # its delete of whole key prefixes, enrolled with the caller's transaction and settled by those prefixes
             f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.delete_prefixes",
+            # its reset of a versioned table (the reset marker), enrolled with the caller's transaction, settled whole
+            f"{_CORE}/collections/schema_backed.py::SchemaBackedCollection.reset_table",
             # the backends: the SQL they run IS the write a collection asked for
             f"{_CORE}/backends/sql.py::SqlL3Backend",
             f"{_CORE}/backends/git/repos.py::RoutedGitStore",
@@ -119,12 +129,18 @@ _PRIMITIVES: dict[str, frozenset[str]] = {
             # the writer ledger's connection class: it passes each statement (a COPY included) to asyncpg as it was
             # sent, noting only when it began; the write is its caller's, judged where that caller sends it
             f"{_CORE}/utils/write_ledger.py::write_ledger_connection_class",
-            # the epoch machinery's own ledgers: the scope epochs and the source fence
+            # the epoch machinery's own ledger: the scope epochs
             f"{_CORE}/collections/scope_epochs.py::ScopeEpochs",
+            # a stamped table's keyed delete, its gone mark: the update it sends IS the delete its caller asked for,
+            # judged at each call site by the table it hands it (walkers._KEYED_WRITES)
+            f"{_CORE}/collections/gone_marks.py::mark_gone_keyed",
+            # the source fence, a stamped table (ROW_STAMPED) no collection serves and no cache holds: its advance rises
+            # the row's epoch and its clear marks rows gone, each stamped from the caller's CallerTransaction and sent
+            # stamped (stamping_write), so the broker committing it advances the table as for every stamped write
             f"{_CORE}/coordination/source_token.py::SourceTokenFence",
             f"{_CORE}/coordination/source_token.py::clear_signals",
-            # the change-note ring in L3: its ring row, its note tables and its triggers (installed, emptied)
-            f"{_CORE}/collections/change_note_keeper.py::ChangeNoteKeeper",
+            # the log keeper's own marks of the change log in L3 (installed, marked, swept by the log's window)
+            f"{_CORE}/collections/log_keeper.py::LogKeeper",
             # the migration runner's own version ledger, _schema_migrations
             f"{_CORE}/data/migrations/runner.py::MigrationRunner",
             # the epoch client's own counter table, config_epochs: it IS the epoch
@@ -163,6 +179,10 @@ _CONFIG = EpochDisciplineConfig(
         f"{_CORE}/testing/",
     ),
     minimum_files_scanned=900,
+    # the modules the migration runner runs: every package's versioned migrations. A keyed update in one that stamps
+    # every row it writes from the shared stamp is heard by the runner's announce of its run's window
+    # (MigrationRunner(announcer=...)), not a bypass (walkers._stamped_migration_write)
+    migration_modules=("packages/*/migrations/v*.py",),
 )
 
 

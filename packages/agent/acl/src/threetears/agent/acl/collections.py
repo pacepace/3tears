@@ -64,9 +64,12 @@ from threetears.agent.acl.types import (
     ScopeType,
     decode_role_permissions,
 )
+from threetears.agent.acl.rail_paging import GRANTS_OF_GROUP_ORDER, RAIL_PAGE
 from threetears.agent.acl.types import Namespace as AclNamespace
 from threetears.core import keyed as k
-from threetears.core.collections import DeleteCascade
+from threetears.core.collections import DeleteCascade, DeleteRestrict
+from threetears.core.collections.delete_cascade import CascadedRows
+from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.generation import WRITE_GENERATION
 from threetears.core.collections.scan_cache import ScanCacheKey
 from threetears.core.collections.schema_backed import (
@@ -78,9 +81,12 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     UUID_TYPE,
     Column,
+    Index,
     SchemaBackedCollection,
     TableSchema,
+    UniqueConstraint,
 )
+from threetears.core.ddl.row_epoch import ROW_STAMPED
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.keyed import (
     AnyOf,
@@ -100,7 +106,7 @@ from threetears.core.keyed import (
 from threetears.core.namespaces import NAMESPACE_NAME_SEPARATOR, namespace_contains
 from threetears.core.tenancy import no_tenant, tenant_column
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
-from threetears.interfaces.keyed.keys import TableKey, register_table_keys
+from threetears.interfaces.keyed.keys import TableKey, declared_columns, register_table_keys
 from threetears.observe import get_logger
 from threetears.core.eviction import Declared, Policy
 
@@ -124,7 +130,11 @@ _GRANT_WINNER_ORDER: Final[tuple[k.Sort, ...]] = (k.Sort("date_granted"), k.Sort
 #: can meet the winner's commit with SerializationError ("query layer retry isn't possible, READ COMMITTED transaction
 #: was aborted and some data was already sent to the user", kConflict on the natural-key index), which YugabyteDB asks
 #: the client to retry: about one race in three of twelve ensures on the integration YugabyteDB
-#: (test_role_assignment_ensure_race, 2026-11-21). The winner has committed, so the insert tried again is absorbed and
+#: (test_role_assignment_ensure_race, 2026-11-21). A namespace's racing inserts also DEADLOCK: one statement writes the
+#: row and each of its index entries to their own tablets at once, every entry the same for both racers (the row's
+#: key is its ybctid), so each racer can take some first and wait on the other for the rest; YugabyteDB aborts one
+#: ("aborted to break a deadlock cycle", 40P01): 113 deadlocks and 6 conflicts in 23,280 rounds of eight racing
+#: ensures, six rounds at once (2026-11-26). The winner has committed, so the insert tried again is absorbed and
 #: answers it: one more is almost always enough; the waits (5 ms .. 40 ms) only space them. PostgreSQL never raises it
 #: here: one run.
 _ENSURE_ATTEMPTS: Final[int] = 5
@@ -134,8 +144,25 @@ _ENSURE_FIRST_WAIT: Final[float] = 0.005
 #: rows a listing's page keeps unless its caller asks for fewer
 LISTING_PAGE: Final[int] = 200
 
-#: rows a group delete's cascade read takes a statement, its members a page at a time
-_CASCADE_PAGE: Final[int] = 1000
+#: rows a group delete's cascade read takes a statement, its members a page at a time: under the rail's cap (it was
+#: 1,000, so each statement asked 1,001 and the proxy cut it)
+_CASCADE_PAGE: Final[int] = RAIL_PAGE
+
+
+def _every_column(table: str) -> tuple[str, ...]:
+    """the columns a read of every column of the stamped access table ``table`` names, as :func:`read_by` reads them
+    when given none: its declared ones, never its gone flag or restore bucket (``keys.declared_columns``).
+
+    :param table: the table
+    :ptype table: str
+    :return: the columns
+    :rtype: tuple[str, ...]
+    :raises RuntimeError: when ``table`` is not a registered stamped table
+    """
+    columns = declared_columns(table)
+    if columns is None:
+        raise RuntimeError(f"{table} is not a registered stamped table: its columns are not declared")
+    return columns
 
 
 #: the character just past the separator: the exclusive end of the range of names beneath a node
@@ -229,7 +256,8 @@ class GroupCascade:
 
 #: the keys the migrations give ``groups`` beyond its primary key (v001_create_acl_tables: ``UNIQUE (group_id)``,
 #: ``uq_groups_customer_name`` (customer_id, name) WHERE customer_id IS NOT NULL, ``uq_groups_platform_name`` (name)
-#: WHERE customer_id IS NULL): a keyset read by name within one customer, or across platform groups, reads every row
+#: WHERE customer_id IS NULL; both among live rows only since v008, AND NOT gone, which every keyset read of a stamped
+#: table adds): a keyset read by name within one customer, or across platform groups, reads every row
 register_table_keys(
     "groups",
     (
@@ -302,6 +330,8 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
             # assignments; the group is the key, and the rows are read only to be announced
             "read_cascade",
             "announce_cascade",
+            # rationale: the same cascade's rows, read by the group across both partitions for the delete to mark gone
+            "delete_cascaded",
             # rationale: deletes by its full primary key, which carries the partition
             "delete",
         }
@@ -323,6 +353,10 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
     schema = TableSchema(
         name="groups",
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
+        # hears it. Stamped, not versioned: a group is renamed and described in place, a key at a time. agent_acl v006 stamps it
+        row_epoch=ROW_STAMPED,
         primary_key=("row_scope", "group_id"),
         columns=[
             Column("row_scope", STRING_TYPE, partition=True, server_default="'customer'"),
@@ -342,6 +376,17 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
             Column("date_updated", DATETIMETZ_TYPE, server_default="now()"),
         ],
         cas_column="date_updated",
+        # agent_acl v010: every live group by id, a page at a time, never through the gone ones until cleanup
+        indexes=(
+            Index(
+                "groups_live_by_id",
+                "group_id",
+                where="NOT gone",
+                asc="group_id",
+                purpose="packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.page_all",
+                plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_groups_live_page",
+            ),
+        ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
@@ -388,83 +433,100 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
             }
         return super().create(data)
 
-    async def delete(self, entity_id: Any, *, conn: Any = None) -> bool:
-        """delete one group, then announce every membership and assignment its cascade removed.
+    async def delete_cascaded(self, entity_ids: Sequence[Any], *, conn: Any = None) -> list[CascadedRows]:
+        """the memberships and grants a group delete reaches (:meth:`read_cascade`), for the framework's delete to take.
 
-        :param entity_id: the group's primary key, ``(row_scope, group_id)``
-        :ptype entity_id: Any
-        :param conn: a caller's transaction; refused, this collection cannot join one
+        A group is stamped (``ROW_STAMPED``): its delete marks it gone in place, an ``UPDATE`` the database's ``ON
+        DELETE CASCADE`` from ``group_members`` and ``role_assignments`` never fires on. So the framework's delete marks
+        these rows gone itself, children before the group in one transaction (``_mark_gone_after_cascades``: every
+        child's stamp at most its parent's, and never a group gone with its grants still granting, nor grants gone under
+        a live group), refuses first when a child table has no collection here to announce it through, and announces
+        each row once the transaction commits, naming what it reaches (a membership its member, a grant its group).
+
+        :param entity_ids: the groups about to be deleted, each ``(row_scope, group_id)``
+        :ptype entity_ids: Sequence[Any]
+        :param conn: the caller's connection when the delete joins its transaction: read on it; None for L3
         :ptype conn: Any
-        :return: what the framework's own ``delete`` returns
-        :rtype: bool
-        :raises GenerationUnavailableError: when a cascaded table's write generation could not be
-            advanced; every row was still evicted and broadcast
-        :raises ValueError: when ``conn`` is given
+        :return: the memberships and the grants, an entry each when any
+        :rtype: list[CascadedRows]
         """
-        if conn is not None:
-            raise ValueError(
-                f"{type(self).__name__} cannot delete inside a caller's transaction: a group's delete announces its cascade after its own commit, which a caller's transaction would defer"
-            )
-        group_id = UUID(f"{self.normalize_pk(entity_id)[self.primary_key_columns.index('group_id')]}")
-        cascade = await self.read_cascade(group_id)
-        deletion_failure: GenerationUnavailableError | None = None
-        deleted = True
-        try:
-            deleted = await super().delete(entity_id)
-        except GenerationUnavailableError as exc:
-            # the group is gone; only the groups table's advance failed. Its cascade is announced
-            # all the same, and the failure raised once it has been.
-            deletion_failure = exc
-        try:
-            await self.announce_cascade(cascade)
-        except GenerationUnavailableError:
-            # the first failure is the one raised; this one was logged where it happened
-            if deletion_failure is None:
-                raise
-        if deletion_failure is not None:
-            raise deletion_failure
-        return deleted
+        found: list[CascadedRows] = []
+        place = self.primary_key_columns.index("group_id")
+        for entity_id in entity_ids:
+            cascade = await self.read_cascade(UUID(f"{self.normalize_pk(entity_id)[place]}"), conn=conn)
+            if cascade.members:
+                found.append(
+                    CascadedRows(
+                        GroupMemberCollection.schema.name,
+                        tuple((cascade.group_id, row["id"]) for row in cascade.members),
+                        rows=tuple(
+                            {
+                                "group_id": cascade.group_id,
+                                "id": row["id"],
+                                "member_type": row["member_type"],
+                                "member_id": row["member_id"],
+                            }
+                            for row in cascade.members
+                        ),
+                        action="CASCADE",
+                        column="group_id",
+                    )
+                )
+            if cascade.assignments:
+                found.append(
+                    CascadedRows(
+                        RoleAssignmentCollection.schema.name,
+                        tuple((row["row_scope"], row["assignment_id"]) for row in cascade.assignments),
+                        rows=tuple(
+                            {
+                                "row_scope": row["row_scope"],
+                                "assignment_id": row["assignment_id"],
+                                "group_id": cascade.group_id,
+                            }
+                            for row in cascade.assignments
+                        ),
+                        action="CASCADE",
+                        column="group_id",
+                    )
+                )
+        return found
 
-    async def read_cascade(self, group_id: UUID) -> GroupCascade:
+    async def read_cascade(self, group_id: UUID, *, conn: Any = None) -> GroupCascade:
         """the memberships and assignments deleting ``group_id`` will cascade away, read before the delete.
 
         :param group_id: the group about to be deleted
         :ptype group_id: UUID
+        :param conn: the caller's connection when the delete joins its transaction, so rows it wrote before the
+            delete are found; None for the collection's L3
+        :ptype conn: Any
         :return: the rows, by key; empty without an L3 pool
         :rtype: GroupCascade
         """
         members: list[Any] = []
         assignments: list[Any] = []
-        if self.l3_pool is not None:
+        pool = self.l3_pool if conn is None else conn
+        if pool is not None:
             # cache-bypass: the rows a cascade is about to remove, the group's own key range a page at a time
             # (group_members' key is (group_id, id)): every one is announced, so every one is read
             members = await keyset_rows(
-                self.l3_pool,
+                pool,
                 "group_members",
                 columns=("member_type", "member_id", "id"),
                 by={"group_id": group_id},
                 order=[Sort("id", "uuid")],
                 page=_CASCADE_PAGE,
             )
-            # cache-bypass: the same cascade's assignments, by group across both partitions
+            # cache-bypass: the same cascade's assignments, by group across both partitions, a page at a time through
+            # idx_role_assignments_group_scope (group_id, scope_type), the grant id the tiebreak
             assignments = [
                 {"row_scope": row["row_scope"], "assignment_id": row["assignment_id"]}
-                for row in await read_by(
-                    self.l3_pool,
+                for row in await keyset_rows(
+                    pool,
                     "role_assignments",
-                    by={"group_id": AnyOf([group_id], cast="uuid")},
-                    columns=(
-                        "row_scope",
-                        "assignment_id",
-                        "role_id",
-                        "group_id",
-                        "scope_type",
-                        "scope_namespace_id",
-                        "scope_namespace_type",
-                        "scope_customer_id",
-                        "scope_namespace_name",
-                    ),
-                    records=True,
+                    columns=("row_scope", "assignment_id", "scope_type"),
+                    by={"group_id": group_id},
+                    order=(Sort("scope_type"), Sort("assignment_id", "uuid")),
+                    page=_CASCADE_PAGE,
                 )
             ]
         return GroupCascade(
@@ -478,8 +540,9 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
 
         Through the registry's ``group_members`` and ``role_assignments`` collections: a membership
         row names its member, an assignment row its group, so a cache derived from those tables
-        evicts exactly what they reached, and a pod following them hears the change. A subclass
-        that announces the cascade on another channel too extends this and calls it.
+        evicts exactly what they reached, and a pod following them hears the change. :meth:`delete` no longer calls
+        it: the framework's delete marks the cascade gone and announces it (:meth:`delete_cascaded`); this announces a
+        cascade again, for a caller that must.
 
         :param cascade: what :meth:`read_cascade` read before the delete
         :ptype cascade: GroupCascade
@@ -696,15 +759,17 @@ class GroupCollection(SchemaBackedCollection[GroupEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[GroupEntity] = []
         if self.l3_pool is not None and len(group_ids) > 0:
-            # both row scopes and the ids: whole primary keys
-            rows = await read_by(
+            # both row scopes and the ids: whole primary keys, a page at a time under the rail's cap
+            rows = await keyset_rows(
                 self.l3_pool,
                 "groups",
+                columns=_every_column("groups"),
                 by={
                     "row_scope": AnyOf(("platform", "customer"), cast=None),
                     "group_id": AnyOf(list(group_ids), cast="uuid"),
                 },
-                records=True,
+                order=(Sort("group_id", "uuid"), Sort("row_scope")),
+                page=RAIL_PAGE,
             )
             for row in rows:
                 data = self._coerce_row(dict(row))
@@ -743,9 +808,6 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
     # generation, so a pod following it notices a missed row broadcast, and the caches derived from
     # it (``AclCache``) are evicted row by row.
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
-    # a row's key names the group and the row, not the member whose cached group set it changes, so
-    # its broadcast carries the member too
-    invalidation_columns: ClassVar[tuple[str, ...]] = ("member_type", "member_id")
     primary_key_column: tuple[str, ...] = ("group_id", "id")
     partition_exempt_methods = frozenset(
         {
@@ -768,7 +830,15 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
     schema = TableSchema(
         name="group_members",
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
+        # hears it. Stamped, not versioned: a membership is added and removed, never rewritten: one version a key either way, and versioning
+        # needs a scope its writer takes a turn at (ScopeEpochs), which no access write has. agent_acl v006 stamps it
+        row_epoch=ROW_STAMPED,
         primary_key=("group_id", "id"),
+        # a row's key names the group and the row, not the member whose cached group set it changes, so its record
+        # carries the member too, live and restored (a table carrying an epoch names them here, not on its class)
+        invalidation_columns=("member_type", "member_id"),
         columns=[
             Column("id", UUID_TYPE),
             Column("group_id", UUID_TYPE, partition=True),
@@ -782,6 +852,21 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
                 server_default="now()",
             ),
         ],
+        # agent_acl v010: a group's live members a page at a time, never through the gone ones until cleanup
+        indexes=(
+            Index(
+                "group_members_live_by_group",
+                "group_id",
+                "id",
+                where="NOT gone",
+                asc="id",
+                purpose=(
+                    "packages/agent/acl/src/threetears/agent/acl/collections.py::GroupMemberCollection.page_by_group",
+                    "packages/agent/acl/src/threetears/agent/acl/collections.py::GroupCollection.read_cascade",
+                ),
+                plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_group_members_live_page",
+            ),
+        ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
@@ -816,12 +901,15 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
         """
         result: list[GroupMembership] = []
         if self.l3_pool is not None and len(member_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, through idx_group_members_reverse (member_type, member_id), the
+            # row's key the tiebreak: a level of the parent walk can name more memberships than one answer holds
+            rows = await keyset_rows(
                 self.l3_pool,
                 "group_members",
+                columns=("group_id", "member_type", "member_id", "customer_id", "id"),
                 by={"member_type": member_type, "member_id": AnyOf(list(member_ids), cast="uuid")},
-                columns=("group_id", "member_type", "member_id", "customer_id"),
-                records=True,
+                order=(Sort("member_id", "uuid"), Sort("group_id", "uuid"), Sort("id", "uuid")),
+                page=RAIL_PAGE,
             )
             result = [
                 GroupMembership(
@@ -924,11 +1012,14 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
         """
         result: list[GroupMembership] = []
         if self.l3_pool is not None and len(group_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, in the key's order (group_members_live_by_group)
+            rows = await keyset_rows(
                 self.l3_pool,
                 "group_members",
+                columns=("group_id", "member_type", "member_id", "customer_id", "id"),
                 by={"group_id": AnyOf(list(group_ids), cast="uuid")},
-                columns=("group_id", "member_type", "member_id", "customer_id"),
+                order=(Sort("group_id", "uuid"), Sort("id", "uuid")),
+                page=RAIL_PAGE,
             )
             result = [
                 GroupMembership(
@@ -1081,9 +1172,10 @@ class GroupMemberCollection(SchemaBackedCollection[GroupMemberEntity]):
 class RoleCollection(SchemaBackedCollection[RoleEntity]):
     """three-tier collection for ``roles`` rows.
 
-    roles use hard-delete; admin endpoints typically guard against
-    deleting builtins or any role that is referenced by an assignment
-    (the ``role_assignments.role_id`` FK is ``ON DELETE RESTRICT``).
+    a role's delete marks it gone (``ROW_STAMPED``), an ``UPDATE`` the
+    ``role_assignments.role_id`` FK's ``ON DELETE RESTRICT`` never sees, so
+    the guard is declared (:attr:`delete_restricts`) and 3tears refuses the
+    delete of a role any live grant still names.
     CRUD comes from the declarative :class:`TableSchema`;
     evaluator-loader queries (``find_platform_by_name`` /
     ``get_many``) stay on the canonical class.
@@ -1105,9 +1197,17 @@ class RoleCollection(SchemaBackedCollection[RoleEntity]):
     # it (``AclCache``) are evicted row by row.
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
     primary_key_column: str = "role_id"
+    # role_assignments.role_id is ON DELETE RESTRICT (v001): a role a live grant names is never marked gone
+    delete_restricts: ClassVar[tuple[DeleteRestrict, ...]] = (
+        DeleteRestrict("role_assignments", "role_id", "RESTRICT", parent_column="role_id"),
+    )
     schema = TableSchema(
         name="roles",
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
+        # hears it. Stamped, not versioned: a role is edited in place (its permissions), a key at a time. agent_acl v006 stamps it
+        row_epoch=ROW_STAMPED,
         primary_key="role_id",
         columns=[
             Column("role_id", UUID_TYPE),
@@ -1199,12 +1299,14 @@ class RoleCollection(SchemaBackedCollection[RoleEntity]):
         """
         result: list[Role] = []
         if self.l3_pool is not None and len(role_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, in the key's order
+            rows = await keyset_rows(
                 self.l3_pool,
                 "roles",
-                by={"role_id": AnyOf(list(role_ids), cast="uuid")},
                 columns=("role_id", "name", "permissions", "is_builtin", "customer_id"),
-                records=True,
+                by={"role_id": AnyOf(list(role_ids), cast="uuid")},
+                order=(Sort("role_id", "uuid"),),
+                page=RAIL_PAGE,
             )
             result = [
                 Role(
@@ -1376,9 +1478,6 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
     # generation, so a pod following it notices a missed row broadcast, and the caches derived from
     # it (``AclCache``) are evicted row by row.
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
-    # a row's key names the assignment, not the group whose cached contribution it changes, so its
-    # broadcast carries the group too
-    invalidation_columns: ClassVar[tuple[str, ...]] = ("group_id",)
     primary_key_column: tuple[str, ...] = ("row_scope", "assignment_id")
     partition_exempt_methods = frozenset(
         {
@@ -1415,7 +1514,15 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
     schema = TableSchema(
         name="role_assignments",
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
+        # hears it. Stamped, not versioned: a grant is made and revoked, never rewritten (its customer backfilled once): one version a key
+        # either way, and versioning needs a scope its writer takes a turn at (ScopeEpochs), which no access write has. agent_acl v006 stamps it
+        row_epoch=ROW_STAMPED,
         primary_key=("row_scope", "assignment_id"),
+        # a row's key names the assignment, not the group whose cached contribution it changes, so its record carries
+        # the group too, live and restored (a table carrying an epoch names them here, not on its class)
+        invalidation_columns=("group_id",),
         columns=[
             Column("row_scope", STRING_TYPE, partition=True, server_default="'customer'"),
             Column("assignment_id", UUID_TYPE),
@@ -1447,6 +1554,67 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             # automation passes ``'auto:agent-yaml'``.
             Column("managed_by", STRING_TYPE, server_default="'manual'"),
         ],
+        # every index the acl migrations create on the table (v001 its keys, v002, v004 and v009 its readers; v008 left
+        # each whole; v009 replaced v004's role and scope-type indexes with the hub's v163 ones, names and all), declared as the DDL creates it, so a keyed read on YugabyteDB names the one that serves it
+        # (keys.serving_index) among all of them. WHY all, never some: an index left out is one the hint can never
+        # name, so a read it serves best is sent to a worse one that is declared -- a grant's natural-key read (ensure,
+        # grant_winner) hinted to (group_id, scope_type), every grant of the group's scope read and filtered, rather
+        # than its unique index, one row. test_role_assignment_indexes_match_the_migrations holds each declaration to
+        # the migrations' DDL; the purposes, plan tests and reasons stay beside that DDL (and _index_declarations.txt),
+        # each read added here only where the frozen DDL cannot name it
+        indexes=(
+            Index(
+                "idx_role_assignments_group_scope",
+                "group_id",
+                "scope_type",
+                purpose="packages/agent/acl/src/threetears/agent/acl/collections.py::"
+                "RoleAssignmentCollection._revive_gone_grant",
+                plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_revive_gone_grant",
+            ),
+            Index("idx_role_assignments_scope_namespace", "scope_namespace_id", where="scope_namespace_id IS NOT NULL"),
+            Index(
+                "idx_role_assignments_scope_type_customer",
+                "scope_customer_id",
+                "scope_namespace_type",
+                where="scope_type = 'type_customer'",
+            ),
+            Index(
+                "role_assignments_page_by_role_scope_type",
+                "role_id",
+                "scope_type",
+                "assignment_id",
+                purpose="packages/core/src/threetears/core/collections/delete_cascade.py::_live_children",
+                plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_restricted_delete_count",
+            ),
+            Index("role_assignments_page_by_scope_type", "scope_type", "assignment_id"),
+            # agent_acl v010: every live grant by id, the customer backfill's pages, never through revoked grants
+            Index(
+                "role_assignments_live_by_id",
+                "assignment_id",
+                where="NOT gone",
+                asc="assignment_id",
+                purpose="packages/agent/acl/src/threetears/agent/acl/collections.py::_customer_backfill_plan",
+                plan_test="packages/agent/acl/tests/integration/test_index_plans.py::test_role_assignments_live_page",
+            ),
+            Index(
+                "uq_role_assignments_namespace_grant",
+                "group_id",
+                "role_id",
+                "scope_namespace_id",
+                "managed_by",
+                unique=True,
+                where="scope_type = 'namespace'",
+            ),
+            Index(
+                "uq_role_assignments_all_grant",
+                "group_id",
+                "role_id",
+                "managed_by",
+                unique=True,
+                where="scope_type = 'all'",
+            ),
+        ),
+        unique_constraints=(UniqueConstraint("uq_role_assignments_assignment_id", "assignment_id"),),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
@@ -1579,11 +1747,12 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             # row_scope spans both 'platform' (scope_type='all' / NULL
             # scope_customer_id) and 'customer' grants; the unified
             # evaluator's hot path needs every assignment regardless
-            # of scope.
-            rows = await read_by(
+            # of scope. Read a page at a time under the L3 rail's cap
+            # (RAIL_PAGE: the why) through idx_role_assignments_group_scope
+            # (group_id, scope_type), the grant id the tiebreak.
+            rows = await keyset_rows(
                 self.l3_pool,
                 "role_assignments",
-                by={"group_id": AnyOf(list(group_ids), cast="uuid")},
                 columns=(
                     "row_scope",
                     "assignment_id",
@@ -1595,7 +1764,9 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                     "scope_customer_id",
                     "scope_namespace_name",
                 ),
-                records=True,
+                by={"group_id": AnyOf(list(group_ids), cast="uuid")},
+                order=GRANTS_OF_GROUP_ORDER,
+                page=RAIL_PAGE,
             )
             result = [
                 RoleAssignment(
@@ -1669,8 +1840,8 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         return result
 
     async def list_by_role(self, role_id: UUID) -> list[RoleAssignmentEntity]:
-        """every assignment of ``role_id``, both partitions, through ``idx_role_assignments_role`` (role_id,
-        assignment_id): who a role's change reaches.
+        """every assignment of ``role_id``, both partitions, through ``role_assignments_page_by_role_scope_type``
+        (role_id, scope_type, assignment_id): who a role's change reaches.
 
         :param role_id: the role
         :ptype role_id: UUID
@@ -1680,16 +1851,20 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[RoleAssignmentEntity] = []
         if self.l3_pool is not None:
-            rows = await read_by(
+            # a page at a time in role_assignments_page_by_role_scope_type's order (role_id, scope_type, assignment_id)
+            rows = await keyset_rows(
                 self.l3_pool,
                 "role_assignments",
+                columns=_every_column("role_assignments"),
                 by={"role_id": role_id},
+                order=(Sort("scope_type"), Sort("assignment_id", "uuid")),
+                page=RAIL_PAGE,
             )
             result = self._promoted(rows, read_ticket)
         return result
 
     async def count_by_role(self, role_id: UUID) -> int:
-        """how many assignments name ``role_id``, counted through ``idx_role_assignments_role``.
+        """how many assignments name ``role_id``, counted through ``role_assignments_page_by_role_scope_type``.
 
         :param role_id: the role
         :ptype role_id: UUID
@@ -1716,10 +1891,14 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[RoleAssignmentEntity] = []
         if self.l3_pool is not None:
+            # the namespace index's predicate stated as its guard: only a read stating it is served by that partial
+            # index (keys.serving_index); unstated, it was hinted on YugabyteDB to (scope_type, assignment_id), every
+            # namespace grant of every namespace read and filtered
             rows = await read_by(
                 self.l3_pool,
                 "role_assignments",
                 by={"scope_namespace_id": namespace_id, "scope_type": ScopeType.NAMESPACE.value},
+                where=[Fragment('t."scope_namespace_id" IS NOT NULL')],
             )
             result = self._promoted(rows, read_ticket)
         return result
@@ -1752,7 +1931,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         return result
 
     async def list_by_scope_type(self, scope_type: ScopeType) -> list[RoleAssignmentEntity]:
-        """every assignment of one scope type, through ``idx_role_assignments_scope_type`` (scope_type,
+        """every assignment of one scope type, through ``role_assignments_page_by_scope_type`` (scope_type,
         assignment_id): the ``subtree`` and ``all`` grants a reverse access query weighs against any namespace.
 
         :param scope_type: the scope type
@@ -1763,10 +1942,14 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: list[RoleAssignmentEntity] = []
         if self.l3_pool is not None:
-            rows = await read_by(
+            # a page at a time in role_assignments_page_by_scope_type's order (scope_type, assignment_id)
+            rows = await keyset_rows(
                 self.l3_pool,
                 "role_assignments",
+                columns=_every_column("role_assignments"),
                 by={"scope_type": scope_type.value},
+                order=(Sort("assignment_id", "uuid"),),
+                page=RAIL_PAGE,
             )
             result = self._promoted(rows, read_ticket)
         return result
@@ -1870,30 +2053,25 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             )
 
         row_scope = "platform" if scope_type == "all" else "customer"
-        existing_row = next(
-            iter(
-                (
-                    await keyset_page(
-                        self.l3_pool,
-                        "role_assignments",
-                        columns=("assignment_id",),
-                        by={
-                            "row_scope": row_scope,
-                            "group_id": group_id,
-                            "role_id": role_id,
-                            "scope_type": scope_type,
-                            "scope_namespace_id": scope_id,
-                        },
-                        order=[Sort("assignment_id")],
-                        limit=1,
-                        records=True,
-                    )
-                ).rows
-            ),
-            None,
+        # the grant's rows by its natural key but its provenance (a row of any managed_by holds it): one a managed_by
+        # (uq_role_assignments_namespace_grant / _all_grant), so a handful, read unordered through that index and the
+        # lowest id taken here. WHY unordered: ordered by assignment_id, no declared index holds the order after these
+        # pins, so the primary key's (row_scope, assignment_id) served it and YugabyteDB walked the partition's every
+        # grant in id order, filtering, to its first match (keys.serving_index)
+        existing = await read_by(
+            self.l3_pool,
+            "role_assignments",
+            by={
+                "row_scope": row_scope,
+                "group_id": group_id,
+                "role_id": role_id,
+                "scope_type": scope_type,
+                "scope_namespace_id": scope_id,
+            },
+            columns=("assignment_id",),
         )
-        if existing_row is not None:
-            found: UUID = existing_row["assignment_id"]
+        if existing:
+            found: UUID = min(row["assignment_id"] for row in existing)
             return found, False
         # the grant's customer (acl v005): a namespace grant's is its namespace's (None for a platform one), read
         # by the namespace's key; an 'all' grant has none
@@ -1959,15 +2137,17 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         :raises RuntimeError: when the insert was absorbed by a unique index while no row holds the natural key
         """
         pool = self.required_l3_pool
+        granted = datetime.now(UTC)
+        # stamped (ROW_STAMPED): the row carries its write's epoch, a fresh stamp of its own statement
         inserted = await pool.fetchval(
             """
             INSERT INTO role_assignments (
                 row_scope, assignment_id, role_id, group_id, scope_type,
                 scope_namespace_id, scope_namespace_type,
                 scope_customer_id, granted_by, date_granted,
-                managed_by, customer_id
+                managed_by, epoch, customer_id
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, NULL, NULL, NULL, $7, $8, $9
+                $1, $2, $3, $4, $5, $6, NULL, NULL, NULL, $7, $8, $9, $10
             )
             ON CONFLICT DO NOTHING
             RETURNING assignment_id
@@ -1978,8 +2158,9 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
             group_id,
             scope_type,
             scope_id,
-            datetime.now(UTC),
+            granted,
             managed_by,
+            CallerTransaction.stamp_for(None, "role_assignments"),
             customer_id,
         )
         if inserted is not None:
@@ -1987,6 +2168,14 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
         # a concurrent ensure inserted the same grant between the lookup and this insert, and the deploying app's
         # natural-key index absorbed ours
         winner_row = await self.grant_winner(group_id, role_id, scope_type, scope_id, managed_by)
+        if winner_row is None:
+            # or a revoke marked the same grant gone (ROW_STAMPED), and its row, still holding the natural key,
+            # absorbed ours: it is made live again as this grant
+            revived = await self._revive_gone_grant(
+                group_id, role_id, scope_type, scope_id, managed_by, customer_id, granted
+            )
+            if revived is not None:
+                return revived[0], revived[1], True
         if winner_row is None:
             raise RuntimeError(
                 f"role assignment ({group_id}, {role_id}, {scope_type}, {scope_id}, {managed_by}) was "
@@ -2026,7 +2215,7 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                 await k.update_keyed(
                     pool,
                     "role_assignments",
-                    values={"customer_id": customer},
+                    values=self.stamped_values({"customer_id": customer}),
                     keys=k.KeyBatch(
                         ("row_scope", "assignment_id"),
                         [[row_scope for row_scope, _, _ in rows], [assignment for _, assignment, _ in rows]],
@@ -2035,6 +2224,66 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                 )
             written.extend(rows)
         return CustomerBackfillPage(read=plan.read, written=tuple(written), next_cursor=plan.next_cursor)
+
+    async def _revive_gone_grant(
+        self,
+        group_id: UUID,
+        role_id: UUID,
+        scope_type: str,
+        scope_id: UUID | None,
+        managed_by: str,
+        customer_id: UUID | None,
+        granted: datetime,
+    ) -> tuple[UUID, str] | None:
+        """the grant a revoke marked gone that absorbed this insert, made live again in place: its row keeps the
+        grant's natural key (``ROW_STAMPED``: a revoke marks the row gone, never deletes it), so the deploying
+        application's natural-key index absorbs a new insert of the same grant until quiet-time cleanup removes the
+        gone row. One keyed ``UPDATE`` by the natural key, only of a gone row, its epoch risen past a fresh stamp
+        (``stamped_values``) and its grant moment and customer the new grant's.
+
+        :param group_id: the grant's group
+        :ptype group_id: UUID
+        :param role_id: its role
+        :ptype role_id: UUID
+        :param scope_type: its scope
+        :ptype scope_type: str
+        :param scope_id: its namespace, None for none
+        :ptype scope_id: UUID | None
+        :param managed_by: its provenance
+        :ptype managed_by: str
+        :param customer_id: its customer
+        :ptype customer_id: UUID | None
+        :param granted: the new grant's moment
+        :ptype granted: datetime
+        :return: the revived row's ``assignment_id`` and ``row_scope``; None when no gone row holds the grant
+        :rtype: tuple[UUID, str] | None
+        """
+        # the revived row, named once the statement says which it is, evicted and announced with its group
+        async with self.bypassing_write() as write:
+            row = (
+                await update_keyed(
+                    self.required_l3_pool,
+                    "role_assignments",
+                    values=self.stamped_values({"gone": False, "date_granted": granted, "customer_id": customer_id}),
+                    by={
+                        "row_scope": k.AnyOf(("platform", "customer"), cast=None),
+                        "group_id": group_id,
+                        "role_id": role_id,
+                        "scope_type": scope_type,
+                        "scope_namespace_id": scope_id,
+                        "managed_by": managed_by,
+                    },
+                    where=[Fragment('"gone"')],
+                    returning=("assignment_id", "row_scope"),
+                    # a revive: the gone row is the one written (keyed.update_keyed writes live rows alone otherwise)
+                    with_gone=True,
+                )
+            ).row
+            if row is None:
+                write.unchanged()
+                return None
+            write.touches((row["row_scope"], row["assignment_id"]), rows=[{"group_id": group_id}])
+        return row["assignment_id"], row["row_scope"]
 
     async def grant_winner(
         self, group_id: UUID, role_id: UUID, scope_type: str, scope_id: UUID | None, managed_by: str
@@ -2159,27 +2408,33 @@ class RoleAssignmentCollection(SchemaBackedCollection[RoleAssignmentEntity]):
                 columns=("assignment_id",),
             )
             if matching:
-                deleted = (
-                    await k.delete_keyed(
-                        self.l3_pool,
-                        "role_assignments",
-                        by={
-                            "row_scope": row_scope,
-                            "group_id": group_id,
-                            "scope_type": scope_type,
-                            "scope_namespace_id": scope_id,
-                            **({} if managed_by is None else {"managed_by": managed_by}),
-                        },
-                        returning=("assignment_id",),
-                    )
-                ).rows
-                result = len(deleted)
-                keys = dict.fromkeys(
-                    [(row_scope, row["assignment_id"]) for row in matching]
-                    + [(row_scope, row["assignment_id"]) for row in deleted]
-                )
-                # every row the DELETE may have removed, carrying the group, in one advance
-                await self._announce_rows(tuple(keys), group_id)
+                named = [(row_scope, row["assignment_id"]) for row in matching]
+                # every row the revoke may change, carrying the group, evicted and announced in one advance however
+                # the statement ends (a statement that raised may still have reached L3)
+                async with self.bypassing_write(*named, rows=[{"group_id": group_id} for _ in named]) as write:
+                    # marked gone in place, never deleted (ROW_STAMPED): a restore of a lost change log hears the revoke
+                    deleted = (
+                        await k.update_keyed(
+                            self.l3_pool,
+                            "role_assignments",
+                            values=self.stamped_values({"gone": True}),
+                            by={
+                                "row_scope": row_scope,
+                                "group_id": group_id,
+                                "scope_type": scope_type,
+                                "scope_namespace_id": scope_id,
+                                **({} if managed_by is None else {"managed_by": managed_by}),
+                            },
+                            where=[Fragment('NOT "gone"')],
+                            returning=("assignment_id",),
+                        )
+                    ).rows
+                    result = len(deleted)
+                    # a row a concurrent grant added between the read and the statement, named once it is known
+                    known = set(named)
+                    added = [key for key in dict.fromkeys((row_scope, row["assignment_id"]) for row in deleted)]
+                    added = [key for key in added if key not in known]
+                    write.touches(*added, rows=[{"group_id": group_id} for _ in added])
         return result
 
 
@@ -2270,63 +2525,22 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
     # table carries a write generation like the four access tables, and ``AclCache`` is evicted
     # by its rows (epoch-task-06)
     # so its schema declares ``write_generation=WRITE_GENERATION``, which this class reads (one declaration)
-    primary_key_column: tuple[str, ...] = ("row_scope", "namespace_id")
+    # keyed by ``namespace_id`` alone (agent_acl v007): ``row_scope`` is a column a rescope changes in place, declared
+    # moveable, so the move is recorded on the row and heard live and by a restore (tenant_moves). WHY not the old
+    # composite ``(row_scope, namespace_id)``: a rescope changed half the key in place, and with the change-note ring
+    # retired a restore never heard the old key go away; and gone-plus-new is not possible, as ``namespace_id`` and
+    # ``name`` are unique and foreign-key targets (Pace, 2026-11-25)
+    primary_key_column: str = "namespace_id"
     # role_assignments.scope_namespace_id cascades (v001): a namespace's grants go with it, and
     # every cached decision about them must go too
     delete_cascades: ClassVar[tuple[DeleteCascade, ...]] = (
         DeleteCascade("role_assignments", "scope_namespace_id", "CASCADE", parent_column="namespace_id"),
     )
-    partition_exempt_methods = frozenset(
-        {
-            "delete_from_store",
-            "save_entity",
-            "create",
-            "find_by_type_and_customer",
-            "list_ids_by_customer_and_type",
-            "list_ids_under_name",
-            # a type's rows may sit in both partitions ('tool' rows are platform and customer alike), so the
-            # by-type read names both; idx_namespaces_type keys it
-            "type_rows",
-            "list_by_type",
-            # the ids of both partitions a page at a time, each page bound to one partition (the cursor names it)
-            "page_ids",
-            # a tool provider's nodes are written in the platform partition alone (each read pins it)
-            "tool_provider_nodes",
-            "tool_provider_ownership",
-            "tool_provider_names",
-            # an owner's rows sit in both partitions (a customer-scoped channel
-            # beside a platform-scoped tool), so the by-owner walk names both.
-            "list_owned_by",
-            # a schema is named from either partition, so "is anyone left" asks both.
-            "schema_in_use",
-            "get_by_name",
-            "get_by_agent_id",
-            "get_by_owner_and_customer",
-            "find_by_id",
-            # ``get_many`` is ``find_by_id`` for many ids: ``namespace_id`` is unique platform-wide,
-            # so the partition adds nothing to the lookup.
-            "get_many",
-            # ``ensure_namespace`` DERIVES the partition from ``customer_id`` (``create`` does) and
-            # addresses the existing row by ``namespace_id``, unique platform-wide; a ``row_scope``
-            # argument would let a caller name a partition that contradicts the customer.
-            "ensure_namespace",
-            "list_tool_namespaces_for_actor",
-            "list_skill_eligible_tool_namespaces",
-            # ``rescope`` is cross-partition BY CONSTRUCTION rather than by
-            # accident: it reads a row in one partition and writes it into the
-            # other. It is addressed by ``namespace_id`` -- the column the
-            # separate ``UNIQUE (namespace_id)`` index makes unambiguous
-            # platform-wide -- so there is no ``row_scope`` argument for the
-            # guard to find, and adding one would let a caller name a partition
-            # the row is not in.
-            "rescope",
-        }
-    )
     # v0.8.0 hygiene enrichment: ``metadata`` carries the test
     # fixture's ``DEFAULT '{}'::jsonb`` server default (line 144).
     # Most columns on this table are platform-managed (the deploying
-    # app owns the canonical DDL); the ``row_scope`` partition column
-    # is 3tears-side only.
+    # app owns the canonical DDL); the ``row_scope`` column is
+    # 3tears-side only.
     # v0.8.0 shard 04.6: bare-``id`` PK renamed to ``namespace_id``
     # to standardize on ``<entity>_id`` across all entity tables. The
     # rename happens at the platform DDL side (outside 3tears); the
@@ -2345,9 +2559,19 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
     schema = TableSchema(
         name="namespaces",
         write_generation=WRITE_GENERATION,
-        primary_key=("row_scope", "namespace_id"),
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore
+        # hears it. Stamped, not versioned: a namespace is edited and rescoped in place, a key at a time. agent_acl v006 stamps it
+        row_epoch=ROW_STAMPED,
+        primary_key="namespace_id",
+        # a rescope moves a row between the platform and customer scopes in place (:meth:`NamespaceCollection.rescope`):
+        # the write records the scope it left on the row (row_scope_moved_from, _moved_epoch, agent_acl v007), and every
+        # record of a change names the row's scope, so a write that moved it names both, live and restored
+        moveable=("row_scope",),
+        invalidation_columns=("row_scope",),
         columns=[
-            Column("row_scope", STRING_TYPE, partition=True, server_default="'customer'"),
+            # derived from ``customer_id`` (``platform`` <-> ``customer_id IS NULL``), a plain column since v007
+            Column("row_scope", STRING_TYPE, server_default="'customer'"),
             Column("namespace_id", UUID_TYPE),
             Column("name", STRING_TYPE),
             Column("namespace_type", STRING_TYPE, immutable=True),
@@ -2365,6 +2589,13 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
             # caller is known to be an agent; declaring it immutable
             # here would break the operator path instead.
             Column("owner_namespace", STRING_TYPE, nullable=True),
+            # the namespace row that OWNS this one, BY ID: the stored owner (Pace 2026-11-26). A deployment holding its
+            # owners' rows (the hub) keys its foreign key onto ``namespace_id`` through it, so the name index holds
+            # live rows only and a deleted namespace's name frees up; what a namespace owns is read by it
+            # (:meth:`NamespaceCollection.list_owned_by`). ``owner_namespace`` above stays the owner's NAME, the
+            # evaluator's in-process ownership key: an agent pod derives its own name and reads no namespace row.
+            # NULL where no owner row exists to name (a hub-less deployment's agents have none).
+            Column("owner_namespace_id", UUID_TYPE, nullable=True),
             Column("customer_id", UUID_TYPE, nullable=True, immutable=True),
             Column("schema_name", STRING_TYPE, nullable=True, immutable=True),
             Column(
@@ -2474,19 +2705,20 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         *,
         customer_id: UUID | None,
     ) -> NamespaceRescope:
-        """move one namespace row between the ``platform`` and ``customer`` partitions.
+        """move one namespace row between the ``platform`` and ``customer`` scopes, in place.
 
-        **Why this cannot be the ordinary upsert.** ``row_scope`` is DERIVED
-        from ``customer_id`` (``platform`` <-> ``customer_id IS NULL``) and it
-        is half the PRIMARY KEY, so a row that gains a customer changes its own
-        key. :meth:`save_entity`'s generated statement nominates
-        ``(row_scope, namespace_id)`` as its ``ON CONFLICT`` arbiter, which no
-        longer matches the stored row -- while the separate
-        ``UNIQUE (namespace_id)`` index the deploying app declares DOES. The
-        write is therefore not a conflict the upsert resolves; it is an
-        unretryable ``UniqueViolationError``, and re-issuing it never converges.
-        ``customer_id`` is additionally declared ``immutable=True``, so even a
-        matching arbiter would leave the column where it was.
+        **Why this is not the ordinary upsert.** ``row_scope`` is DERIVED from
+        ``customer_id`` (``platform`` <-> ``customer_id IS NULL``), and
+        ``customer_id`` is declared ``immutable=True``: :meth:`save_entity`
+        leaves it where it was. This is the one write that changes it.
+
+        **The move is recorded and heard.** The row is keyed by
+        ``namespace_id`` alone (agent_acl v007) and ``row_scope`` is declared
+        moveable (:mod:`~threetears.core.ddl.tenant_moves`): the keyed UPDATE
+        sets ``row_scope_moved_from`` / ``row_scope_moved_epoch`` from the row
+        as it was, in the same statement (``stamped_values``), so a restore of
+        a lost change log reads the row back under the scope it left as well
+        as its own; and the write's record names the key under both scopes.
 
         **It is an UPDATE, never a delete-and-reinsert, and that is the whole
         safety argument.** Grants reach a namespace by reference:
@@ -2505,7 +2737,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         every grant, schema name and audit record already written against the
         row names the customer it would be moved away from.
 
-        **Concurrency.** The UPDATE fences on the partition this call read, so
+        **Concurrency.** The UPDATE fences on the scope this call read, so
         two replicas converging on the same destination produce one write and
         one no-op rather than two. The loser reports ``moved=False``, which is
         the same answer it gets for "already in place" -- deliberately, because
@@ -2513,12 +2745,12 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         be". Nothing here retries: the caller re-attempts its own write, and
         the row is already correct.
 
-        The pre-move composite key is evicted from L1 and L2 and announced to
-        other pods; leaving it would let a read addressed at the OLD partition
-        keep answering with the pre-move row for the life of the process.
+        The key is evicted from L1 and L2 and announced to other pods, once
+        under the scope the row joined and once under the scope it left, in
+        one advance: a cache derived from the row (its customer decides
+        access) hears the move whichever scope it held the row under.
 
-        :param namespace_id: the row to move, addressed by the column the
-            secondary unique index makes unique platform-wide
+        :param namespace_id: the row to move, by its key
         :ptype namespace_id: UUID
         :param customer_id: the customer the row should belong to, or ``None``
             to return it to the platform partition
@@ -2543,7 +2775,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
             row = await read_row(
                 self.l3_pool,
                 "namespaces",
-                by={"row_scope": AnyOf(("platform", "customer"), cast=None), "namespace_id": namespace_id},
+                by={"namespace_id": namespace_id},
                 columns=("row_scope", "customer_id"),
                 records=True,
             )
@@ -2598,12 +2830,16 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
             # reaches this method having READ a row through the pool, so a
             # ``None`` here would be a wiring change that broke the read too,
             # and it names that rather than raising an attribute error.
+            # by its key, fenced on the scope read; ``stamped_values`` records the move (``row_scope`` is moveable)
             written = (
                 await update_keyed(
                     self.required_l3_pool,
                     "namespaces",
-                    values={"row_scope": target_scope, "customer_id": customer_id, "date_updated": datetime.now(UTC)},
-                    by={"namespace_id": namespace_id, "row_scope": previous_scope},
+                    values=self.stamped_values(
+                        {"row_scope": target_scope, "customer_id": customer_id, "date_updated": datetime.now(UTC)}
+                    ),
+                    by={"namespace_id": namespace_id},
+                    where=[Fragment('"row_scope" = $1', (previous_scope,))],
                     returning=("namespace_id",),
                 )
             ).row
@@ -2618,11 +2854,13 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         )
         if moved:
             try:
-                # the row's key changed with its partition: both keys go, in the one advance the
-                # UPDATE owes, so a cache derived from the row (its customer decides access) hears it
-                await self.invalidate_cache_many([(previous_scope, namespace_id), (target_scope, namespace_id)])
+                # the key under the scope it joined and the scope it left, in the one advance the UPDATE owes, as a
+                # save that moves a row names it (tenant_moves): a follower evicting by either scope hears it
+                await self.invalidate_cache_many(
+                    [namespace_id, namespace_id], rows=[{"row_scope": target_scope}, {"row_scope": previous_scope}]
+                )
             except GenerationUnavailableError as exc:
-                # the move committed and both keys were evicted and announced; only the advance
+                # the move committed and the key was evicted and announced under both scopes; only the advance
                 # failed. The caller still owes the moved row its own tail, so it gets the outcome
                 raise NamespaceRescopeNotAdvanced(str(exc), outcome=outcome) from exc
         return outcome
@@ -2633,12 +2871,8 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
     ) -> NamespaceEntity | None:
         """resolve namespace by ``namespace_id`` alone (v0.8.0 shard 04.6).
 
-        callers know the namespace's id (often computed
-        deterministically from the owning agent_id / customer_id) but
-        not the partition column ``row_scope``. uniqueness is
-        preserved by the ``UNIQUE (namespace_id)`` constraint
-        (renamed from bare ``id`` in v0.8.0 shard 04.6) so a single-
-        column fetch is unambiguous.
+        the row's key (agent_acl v007): one point read straight from L3,
+        promoted into L1/L2.
 
         :param namespace_id: namespace UUID
         :ptype namespace_id: UUID
@@ -2648,13 +2882,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: NamespaceEntity | None = None
         if self.l3_pool is not None:
-            # both row scopes and the id: the whole primary key, two point reads
-            row = await read_row(
-                self.l3_pool,
-                "namespaces",
-                by={"row_scope": AnyOf(("platform", "customer"), cast=None), "namespace_id": namespace_id},
-                records=True,
-            )
+            row = await read_row(self.l3_pool, "namespaces", by={"namespace_id": namespace_id}, records=True)
             if row is not None:
                 data = self._coerce_row(dict(row))
                 self.write_to_cache_sync(data, read_since=read_ticket)
@@ -2676,14 +2904,14 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         read_ticket = self.scan_ticket()  # before the first await
         result: dict[UUID, NamespaceEntity] = {}
         if self.l3_pool is not None and len(namespace_ids) > 0:
-            rows = await read_by(
+            # a page at a time under the rail's cap, in the key's order
+            rows = await keyset_rows(
                 self.l3_pool,
                 "namespaces",
-                by={
-                    "row_scope": AnyOf(("platform", "customer"), cast=None),
-                    "namespace_id": AnyOf(list(namespace_ids), cast="uuid"),
-                },
-                records=True,
+                columns=_every_column("namespaces"),
+                by={"namespace_id": AnyOf(list(namespace_ids), cast="uuid")},
+                order=(Sort("namespace_id", "uuid"),),
+                page=RAIL_PAGE,
             )
             for row in rows:
                 data = self._coerce_row(dict(row))
@@ -2692,6 +2920,66 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 if key is not None:
                     result[key] = self.entity_class(data, is_new=False, collection=self)
         return result
+
+    async def _revive_gone_namespace(
+        self,
+        namespace_id: UUID,
+        *,
+        name: str,
+        namespace_type: str,
+        owner_agent_id: UUID | None,
+        owner_namespace: str | None,
+        owner_namespace_id: UUID | None,
+        customer_id: UUID | None,
+        schema_name: str | None,
+        metadata: dict[str, Any] | None,
+        now: datetime,
+    ) -> bool:
+        """the namespace a delete marked gone that absorbed :meth:`ensure_namespace`'s insert, made live again in place
+        as the new row: a delete marks the row gone (``ROW_STAMPED``), never deletes it, so its key absorbs an insert
+        of the same id until quiet-time cleanup removes it. One keyed ``UPDATE`` by the key, only of a gone row, its
+        epoch risen past a fresh stamp (``stamped_values``). The gone row may have been of the other scope: its scope is
+        set from the new customer like every other column, and a scope it changes is recorded as a move (``row_scope``
+        is moveable), so a restore hears the scope it left.
+
+        Evicted and announced with its scope however the statement ends (one that raised may still have reached L3);
+        nothing when no gone row held the id.
+
+        :return: whether a gone row was made live
+        :rtype: bool
+        """
+        row_scope = row_scope_for_customer(customer_id)
+        async with self.bypassing_write(namespace_id, rows=[{"row_scope": row_scope}]) as write:
+            row = (
+                await update_keyed(
+                    self.required_l3_pool,
+                    "namespaces",
+                    values=self.stamped_values(
+                        {
+                            "gone": False,
+                            "row_scope": row_scope,
+                            "name": name,
+                            "namespace_type": namespace_type,
+                            "owner_agent_id": owner_agent_id,
+                            "owner_namespace": owner_namespace,
+                            "owner_namespace_id": owner_namespace_id,
+                            "customer_id": customer_id,
+                            "schema_name": schema_name,
+                            "metadata": Fragment("$1::text::jsonb", (_json.dumps(dict(metadata or {})),)),
+                            "date_created": now,
+                            "date_updated": now,
+                        }
+                    ),
+                    by={"namespace_id": namespace_id},
+                    where=[Fragment('"gone"')],
+                    returning=("namespace_id",),
+                    # a revive: the gone row is the one written (keyed.update_keyed writes live rows alone otherwise)
+                    with_gone=True,
+                )
+            ).row
+            if row is None:
+                write.unchanged()
+        return row is not None
 
     async def ensure_namespace(
         self,
@@ -2702,6 +2990,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         owner_agent_id: UUID | None,
         customer_id: UUID | None,
         owner_namespace: str | None = None,
+        owner_namespace_id: UUID | None = None,
         schema_name: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> NamespaceEntity:
@@ -2716,10 +3005,10 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         the primary key, ``UNIQUE (namespace_id)`` or ``UNIQUE (name)`` -- instead of raising, and an
         existing row is never overwritten. the row is then READ BACK by id, and every field asked for
         is compared: a row that exists but means something else (type, owner, customer, name, owner
-        namespace, schema) is refused, never silently returned or clobbered.
+        namespace, its id, schema) is refused, never silently returned or clobbered.
 
-        where the table carries the ``owner_namespace`` foreign key onto ``name`` (the hub's shape),
-        the owner's own namespace row must already exist; this does not create owners.
+        where the table carries the ``owner_namespace_id`` foreign key onto ``namespace_id`` (the hub's
+        shape), the owner's own namespace row must already exist; this does not create owners.
 
         :param namespace_id: the row's id, typically derived from its owner (e.g. ``memory_namespace_id``)
         :ptype namespace_id: UUID
@@ -2734,6 +3023,9 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         :param owner_namespace: the owning agent's own namespace name -- the key the evaluator's
             ownership short-circuit reads; a row without one is owned by no agent
         :ptype owner_namespace: str | None
+        :param owner_namespace_id: that owner's row, by id -- the stored owner, where the deployment holds
+            its owners' rows; ``None`` where it holds none (a hub-less deployment's agents)
+        :ptype owner_namespace_id: UUID | None
         :param schema_name: backing schema name, where the type has one
         :ptype schema_name: str | None
         :param metadata: row metadata for a NEW row (default ``{}``); an existing row's is not compared
@@ -2745,33 +3037,70 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         :raises RuntimeError: the collection has no L3 pool to write through
         :raises Exception: the backend's own error for what the table refuses outright -- a
             ``CHECK`` (e.g. a platform-scoped row of a customer-only type) or a missing owner under
-            the ``owner_namespace`` foreign key
+            the ``owner_namespace_id`` foreign key
         """
         if self.l3_pool is None:
             raise RuntimeError("ensure_namespace needs an L3 pool to write through")
         existing = await self.find_by_id(namespace_id)
         if existing is None:
             now = datetime.now(UTC)
-            await self.l3_pool.execute(
-                "INSERT INTO namespaces (row_scope, namespace_id, name, namespace_type, owner_agent_id, "
-                "owner_namespace, customer_id, schema_name, metadata, date_created, date_updated) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10, $10) ON CONFLICT DO NOTHING",
-                "platform" if customer_id is None else "customer",
-                namespace_id,
-                name,
-                namespace_type,
-                owner_agent_id,
-                owner_namespace,
-                customer_id,
-                schema_name,
-                _json.dumps(dict(metadata or {})),
-                now,
+            row_scope = "platform" if customer_id is None else "customer"
+            pool = self.l3_pool
+
+            async def insert_if_absent() -> None:
+                # stamped (ROW_STAMPED): the row carries its write's epoch, a fresh stamp of its own statement
+                await pool.execute(
+                    "INSERT INTO namespaces (row_scope, namespace_id, name, namespace_type, owner_agent_id, "
+                    "owner_namespace, owner_namespace_id, customer_id, schema_name, metadata, date_created, "
+                    "date_updated, epoch) VALUES ($1, $2, $3, $4, $5, $6, $12, $7, $8, $9::text::jsonb, $10, $10, $11) "
+                    "ON CONFLICT DO NOTHING",
+                    row_scope,
+                    namespace_id,
+                    name,
+                    namespace_type,
+                    owner_agent_id,
+                    owner_namespace,
+                    customer_id,
+                    schema_name,
+                    _json.dumps(dict(metadata or {})),
+                    now,
+                    CallerTransaction.stamp_for(None, "namespaces"),
+                    owner_namespace_id,
+                )
+
+            # every replica ensures the same namespace at once; on YugabyteDB the racing inserts of one row deadlock
+            # or conflict, which YugabyteDB asks the client to retry (_ENSURE_ATTEMPTS). The aborted attempt wrote
+            # nothing and the winner has committed, so the next is absorbed by the row's key
+            await retry_serialization_conflicts(
+                insert_if_absent, attempts=_ENSURE_ATTEMPTS, first_wait=_ENSURE_FIRST_WAIT
             )
             # announced whether or not a conflict absorbed it: through the L3 broker the INSERT
             # advanced the table's write generation either way, and an advance no row is heard for
             # drops the table on every follower
-            await self.invalidate_cache(("platform" if customer_id is None else "customer", namespace_id))
+            await self.invalidate_cache_many([namespace_id], rows=[{"row_scope": row_scope}])
             existing = await self.find_by_id(namespace_id)
+            # the revive races as the insert does (racing writes of one row, _ENSURE_ATTEMPTS). A racing replica's revive
+            # may make the row live first; this one's then writes nothing (its UPDATE is of a gone row only), so the
+            # row is read back whatever the revive returned, and refused below only if it is still missing
+            if existing is None:
+                await retry_serialization_conflicts(
+                    lambda: self._revive_gone_namespace(
+                        namespace_id,
+                        name=name,
+                        namespace_type=namespace_type,
+                        owner_agent_id=owner_agent_id,
+                        owner_namespace=owner_namespace,
+                        owner_namespace_id=owner_namespace_id,
+                        customer_id=customer_id,
+                        schema_name=schema_name,
+                        metadata=metadata,
+                        now=now,
+                    ),
+                    attempts=_ENSURE_ATTEMPTS,
+                    first_wait=_ENSURE_FIRST_WAIT,
+                )
+                # a revive that wrote announced its row (_revive_gone_namespace); the winner's announced its own
+                existing = await self.find_by_id(namespace_id)
             if existing is None:
                 # absorbed by a unique index other than the id's -- the name, or any unique column the
                 # deploying app added (a schema name, say)
@@ -2783,13 +3112,14 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 "namespace ensured",
                 extra={"extra_data": {"namespace_id": str(namespace_id), "namespace_type": namespace_type}},
             )
-        wanted = (namespace_type, owner_agent_id, customer_id, name, owner_namespace, schema_name)
+        wanted = (namespace_type, owner_agent_id, customer_id, name, owner_namespace, owner_namespace_id, schema_name)
         actual = (
             existing.namespace_type,
             existing.owner_agent_id,
             existing.customer_id,
             existing.name,
             existing.owner_namespace,
+            existing.owner_namespace_id,
             existing.schema_name,
         )
         if actual != wanted:
@@ -2816,7 +3146,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         key = ScanCacheKey("namespaces", "by_name", name)
         held = None if cache is None else cache.get(key)
         if held:
-            found = await self.get((held[0]["row_scope"], UUID(held[0]["namespace_id"])))
+            found = await self.get(UUID(held[0]["namespace_id"]))
             if found is not None and found.name == name:
                 result = found
         if result is None and self.l3_pool is not None:
@@ -2830,7 +3160,7 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 if cache is not None and token is not None:
                     cache.put(
                         key,
-                        [{"row_scope": data["row_scope"], "namespace_id": str(data["namespace_id"])}],
+                        [{"namespace_id": str(data["namespace_id"])}],
                         token=token,
                     )
         return result
@@ -3156,12 +3486,16 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         return result
 
     async def page_ids(self, *, limit: int, cursor: str | None = None) -> KeyPage:
-        """one page of every namespace id, a partition at a time (``platform``, then ``customer``), each by its
-        primary key (row_scope, namespace_id): the bounded form of :meth:`list_all_ids`.
+        """one page of every namespace id, a scope at a time (``platform``, then ``customer``), each through
+        ``idx_namespaces_scope_id`` (row_scope, namespace_id): the bounded form of :meth:`list_all_ids`.
 
-        The cursor names the partition it stopped in (``<row_scope>:<the page's own cursor>``); a page that ends
-        a partition answers the next partition's start, so a walk reads every id once. A page holds at most
-        ``limit`` rows, fewer where a partition ends.
+        WHY by scope, not by the key alone: the key ``namespace_id`` is hashed on YugabyteDB, so a page past a cursor
+        over it would read and sort the whole table (``threetears.core.keyset``, "A hashed lead"); the scope index
+        (row_scope hashed, namespace_id in order) is the old primary key's shape, one range a page (agent_acl v007).
+
+        The cursor names the scope it stopped in (``<row_scope>:<the page's own cursor>``); a page that ends
+        a scope answers the next scope's start, so a walk reads every id once. A page holds at most
+        ``limit`` rows, fewer where a scope ends.
 
         :param limit: the most ids a page holds, at least one
         :ptype limit: int
@@ -3243,12 +3577,12 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
             ]
         return result
 
-    async def list_owned_by(self, owner_name: str) -> list[NamespaceEntity]:
-        """return every namespace whose ``owner_namespace`` is ``owner_name``, except the owner itself.
+    async def list_owned_by(self, owner_namespace_id: UUID) -> list[NamespaceEntity]:
+        """return every live namespace whose ``owner_namespace_id`` is ``owner_namespace_id``, except the owner itself.
 
-        the finding half of tearing a namespace down. ``owner_namespace`` names its
-        owner through a foreign key onto the unique name index, and that key refuses
-        to delete an owner while any row still names it -- so a caller removing a
+        the finding half of tearing a namespace down. ``owner_namespace_id`` names its
+        owner by id (the hub's foreign key onto ``namespace_id``), and a delete of an
+        owner is refused while any live row still names it -- so a caller removing a
         namespace removes what this returns first, walking it again for each child
         that owns rows of its own.
 
@@ -3264,9 +3598,8 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
         tells a teardown walker the owner is a leaf, and that is a guess when nothing was
         asked.
 
-        :param owner_name: the owning namespace's name; an empty name owns nothing,
-            never every ownerless row
-        :ptype owner_name: str
+        :param owner_namespace_id: the owning namespace's id
+        :ptype owner_namespace_id: UUID
         :return: the owned namespace entities, ordered by ``namespace_id``
         :rtype: list[NamespaceEntity]
         :raises RuntimeError: if the collection has no L3 pool to ask
@@ -3276,18 +3609,15 @@ class NamespaceCollection(SchemaBackedCollection[NamespaceEntity]):
                 "NamespaceCollection.list_owned_by requires an L3 pool: without one it cannot tell "
                 "an owner with no children from one it never checked",
             )
-        result: list[NamespaceEntity] = []
-        if owner_name:
-            rows = await read_by(
-                self.l3_pool,
-                "namespaces",
-                by={"row_scope": AnyOf(("platform", "customer"), cast=None), "owner_namespace": owner_name},
-                where=[Fragment("name <> $1", (owner_name,))],
-                records=True,
-                order=[Sort("namespace_id")],
-            )
-            result = [self.entity_class(self._coerce_row(dict(row)), is_new=False, collection=self) for row in rows]
-        return result
+        rows = await read_by(
+            self.l3_pool,
+            "namespaces",
+            by={"row_scope": AnyOf(("platform", "customer"), cast=None), "owner_namespace_id": owner_namespace_id},
+            where=[Fragment("namespace_id <> $1", (owner_namespace_id,))],
+            records=True,
+            order=[Sort("namespace_id")],
+        )
+        return [self.entity_class(self._coerce_row(dict(row)), is_new=False, collection=self) for row in rows]
 
     async def schema_in_use(self, schema_name: str) -> bool:
         """return whether any namespace row still names ``schema_name``.
@@ -3825,7 +4155,7 @@ register_table_keys(
 )
 
 
-#: the acl migrations' uq_roles_platform_name (name) WHERE customer_id IS NULL and uq_roles_customer_name (customer_id, name) WHERE customer_id IS NOT NULL: the keys a keyset read of ``roles`` may end its order with (run-time refusal,
+#: the acl migrations' uq_roles_platform_name (name) WHERE customer_id IS NULL and uq_roles_customer_name (customer_id, name) WHERE customer_id IS NOT NULL (both among live rows only since v008, which every keyset read of a stamped table reads): the keys a keyset read of ``roles`` may end its order with (run-time refusal,
 #: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
 register_table_keys(
     "roles",

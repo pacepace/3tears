@@ -45,7 +45,12 @@ from __future__ import annotations
 
 import array
 import asyncio
+import bisect
+import ctypes
+import ctypes.util
+import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -69,6 +74,7 @@ __all__ = [
     "CouldNotMeasure",
     "HostTicker",
     "Tick",
+    "TimesApart",
     "added_lateness",
     "hold_the_loop",
     "host_lateness",
@@ -141,6 +147,38 @@ async def main():
 
 asyncio.run(main())
 """
+
+
+class TimesApart:
+    """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`, and
+    :func:`~threetears.core.testing.calibrate.best_seconds` and
+    :func:`~threetears.core.testing.calibrate.best_cpu_seconds` on a real clock.
+
+    Open by default, so a suite that does not run its timing tests apart times as it always has. A suite that does
+    (3tears' ``tests/timing_suite.py``, which also refuses a :class:`HostTicker`) sets :attr:`refusal` for every test
+    not marked to run apart: :meth:`check` then calls it with what was about to time, and it fails the test.
+
+    Why CPU time needs it too. A CPU clock does not count the time a process waits for a core, but an oversubscribed
+    host still stretches the CPU the same work spends (caches and cores shared with other batches, a slower core):
+    the same work took 1.4-3x the CPU seconds on the pool's busiest runners as on its quiet ones (brooks-5950x,
+    brooks-nas, 2026-11-26), so a 10 ms turn bound passed or failed by runner.
+    """
+
+    #: what a measurement started outside the timing suite calls, given what it is; None while the gate is open
+    refusal: Callable[[str], None] | None = None
+
+    @classmethod
+    def check(cls, what: str) -> None:
+        """pass the gate, or be refused by :attr:`refusal`.
+
+        :param what: the measurement about to start, as a refusal names it (``turn_holds()``)
+        :ptype what: str
+        :return: nothing
+        :rtype: None
+        """
+        refusal = cls.refusal
+        if refusal is not None:
+            refusal(what)
 
 
 class HostTicker:
@@ -230,7 +268,13 @@ def added_lateness(ticks: list[Tick], host: list[Tick], *, every: float = _HOST_
     :rtype: float
     :raises AssertionError: when a tick falls outside the host loop's ticking (no baseline at that moment)
     """
+    # the host's late spans, in order and apart (each inside its own tick, the ticks one after another): a tick's shared
+    # lateness is the spans it overlaps, found by bisection and summed by prefix, never a walk of every span a tick (a
+    # walk each held the loop 0.8 s over a let-go's ticks: the loop-stall guard)
     late_spans = [(asked + _HOST_TICK_SECONDS, woke) for asked, woke in host if woke - asked > _HOST_TICK_SECONDS]
+    begins = [begin for begin, _ in late_spans]
+    ends = [end for _, end in late_spans]
+    summed = list(itertools.accumulate((end - begin for begin, end in late_spans), initial=0.0))
     worst = 0.0
     for asked, woke in ticks:
         assert host and host[0][0] <= asked and woke <= host[-1][1], (
@@ -240,7 +284,11 @@ def added_lateness(ticks: list[Tick], host: list[Tick], *, every: float = _HOST_
         start = asked + every
         if woke <= start:
             continue
-        shared = sum(max(0.0, min(woke, end) - max(start, begin)) for begin, end in late_spans)
+        # the spans ending after the tick's lateness starts and beginning before it ends
+        first, last = bisect.bisect_right(ends, start), bisect.bisect_left(begins, woke)
+        shared = 0.0
+        if first < last:
+            shared = summed[last] - summed[first] - max(0.0, start - begins[first]) - max(0.0, ends[last - 1] - woke)
         worst = max(worst, woke - start - shared)
     return worst
 
@@ -332,13 +380,38 @@ def _performance_cores() -> int:
     return _usable_cores()
 
 
+@functools.cache
 def _sysctl(name: str) -> str:
-    """a macOS sysctl value, or "" when there is none."""
+    """a macOS sysctl value as text, or "" when there is none; read once a process (a host's cores and model do not
+    change under it).
+
+    Read through the C library, never by running ``sysctl``: the quiet check runs on the event loop of the test it
+    guards, and starting a process from a large one held that loop 0.3-1.2 s (2026-11-29: the reports speed
+    scoreboard's own stall check failed on this call, at its 0.25 s limit, so the stage it guarded was never timed).
+
+    :param name: the value's name, e.g. ``hw.perflevel0.logicalcpu``
+    :ptype name: str
+    :return: the value: a string value as it is, an integer one in decimal; "" when the host has none
+    :rtype: str
+    """
+    answer = ""
     try:
-        done = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, timeout=5, check=False)
-    except OSError:
-        return ""
-    return done.stdout.strip() if done.returncode == 0 else ""
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        size = ctypes.c_size_t(0)
+        key = name.encode()
+        if libc.sysctlbyname(key, None, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0 and size.value > 0:
+            held = ctypes.create_string_buffer(size.value)
+            if libc.sysctlbyname(key, held, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+                raw = held.raw[: size.value]
+                # an integer value is 4 or 8 bytes of the host's byte order; a string ends in a NUL
+                if name.endswith("_string") or len(raw) not in (4, 8):
+                    answer = raw.split(b"\0", 1)[0].decode(errors="replace").strip()
+                else:
+                    answer = f"{int.from_bytes(raw, sys.byteorder)}"
+    # NOSILENT: no C library to ask, or no such call in it (not macOS): the host has no such value, which is ""
+    except OSError, AttributeError, TypeError:
+        answer = ""
+    return answer
 
 
 def _cpu_model() -> str:
@@ -647,9 +720,12 @@ def turn_holds() -> Iterator[list[tuple[float, str]]]:
     its build's stretches). Asyncio's own loop runs every callback through ``Handle._run``, wrapped for the block
     (:mod:`threetears.core.testing._asyncio_internals`); a loop that runs callbacks elsewhere (uvloop) is not timed.
 
+    A bound on these turns is a bound on the host as well, so it passes :class:`TimesApart` as it starts.
+
     :return: the turns, as they ran: ``(CPU seconds, the callback's repr)``
     :rtype: Iterator[list[tuple[float, str]]]
     """
+    TimesApart.check("turn_holds()")
     held: list[tuple[float, str]] = []
-    with timed_handles(lambda seconds, what: held.append((seconds, what))):
+    with timed_handles(lambda seconds, handle: held.append((seconds, repr(handle)[:120]))):
         yield held

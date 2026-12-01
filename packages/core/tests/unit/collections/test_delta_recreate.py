@@ -1,7 +1,7 @@
 """a missing or unreadable delta file: copies wait and read nothing from L3; the writer recreates it once, by key.
 
 Election night failed with every pod copy reading L3; a lost delta file used to send every copy back to L3 for its
-change. Decision 29 (``design-pod-delta-files.md``, amending decision 3) makes the copy hold that table and ask the
+change. Decision 29 (``docs/design-pod-delta-files.md``, amending decision 3) makes the copy hold that table and ask the
 writer, which reads that one change's keys from L3 and writes the file again under its name. The registry, the
 follower, the delta files, the writer's recreation and the owner-routed forward are the real ones; L3 is a DuckDB that
 counts the statements each side sends, the copy's and the writer's apart; NATS is an in-memory bus carrying a request
@@ -54,6 +54,7 @@ from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
+from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
     DeltaFileUnreadableError,
@@ -149,11 +150,18 @@ class _Db:
             )
 
     def insert(self, table: str, rows: Sequence[dict[str, Any]]) -> None:
-        for row in rows:
+        """the rows written in one statement over them as one Arrow table of the file's declared types (a key named
+        twice: its last row, as row-by-row upserts left it), where a statement a row bound each value through DuckDB's
+        Python layer (a failed ``import pandas`` a value, under testament a stat of every path): seconds of the loop
+        for a large file's, past the loop-stall guard's limit (threetears.core.testing.loop_stall)."""
+        last = list({(row["state"], row["geo_id"]): row for row in rows}.values())
+        self.db.register("_inserted_rows", pa.Table.from_pylist(last, schema=pa.schema(list(_TYPES.items()))))
+        try:
             self.db.execute(
-                f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?, ?, ?)",  # noqa: S608
-                [row[name] for name in _NAMES],
+                f"INSERT OR REPLACE INTO {table} ({', '.join(_NAMES)}) SELECT {', '.join(_NAMES)} FROM _inserted_rows"  # noqa: S608
             )
+        finally:
+            self.db.unregister("_inserted_rows")
 
     def delete(self, table: str, key: tuple[str, int]) -> None:
         self.db.execute(f"DELETE FROM {table} WHERE state = ? AND geo_id = ?", list(key))  # noqa: S608
@@ -335,10 +343,11 @@ def _world() -> _World:
         registry.follow_generation(name)
     registry.set_noted_keys_reader(notes)
     bus, recovery = _Bus(), _Recovery()
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         _tables(),
-        backend,
+        published,
         copy_l3,
         settled=lock.settled,
         generation=log.current,
@@ -346,6 +355,7 @@ def _world() -> _World:
         page_size=50,
         stamp_table="scope_epochs",
         recreate=DeltaRecreateRequester(bus, _KEY_OF),
+        queries=published.queries,
     )
     follower.register()
     recreator = DeltaRecreator(_tables(), writer_l3, log, recovery=recovery, page_size=50)
@@ -935,10 +945,11 @@ async def test_a_copy_starting_on_a_volume_with_no_full_asks_the_writer_for_it_a
     for name in (_RESULTS, _TALLIES):
         registry.follow_generation(name)
     bus = _Bus()
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         _tables(),
-        backend,
+        published,
         copy_l3,
         settled=lock.settled,
         generation=log.current,
@@ -947,6 +958,7 @@ async def test_a_copy_starting_on_a_volume_with_no_full_asks_the_writer_for_it_a
         stamp_table="scope_epochs",
         recreate=DeltaRecreateRequester(bus, _KEY_OF),
         fulls=volume_fulls.VolumeFulls(_volume, _tables(), poll_seconds=0.01),
+        queries=published.queries,
     )
     fulls = _Fulls(db, _volume)
     recreator = DeltaRecreator(_tables(), _L3(db), log, fulls=fulls)

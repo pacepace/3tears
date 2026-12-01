@@ -20,9 +20,12 @@ does); L3 is a DuckDB answering the follower's own statements. The contract this
 
 from __future__ import annotations
 
+import bisect
 import asyncio
+import gc
 import json
 import time
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,8 +47,14 @@ from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 from threetears.core.collections.registry import BEHIND_REASONS, CacheInvalidationMessage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
-from threetears.core.backends.broker_generation import GENERATION_BY_TRIGGER  # noqa: E402
+from threetears.core.backends.broker_generation import GENERATION_BY_EPOCH  # noqa: E402
 from threetears.core.collections.scope_epochs import ScopeEpochs  # noqa: E402
+import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
+from threetears.core.collections.copy_queries import CopyQueries, CopyVersion  # noqa: E402
+from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
+from packages.core.tests.unit.collections import copy_query_jobs  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     FAILING_AFTER,
     WHOLE_READ_WHYS,
@@ -54,8 +63,10 @@ from threetears.core.collections.copy_follower import (  # noqa: E402
     FollowerPhase,
     HubCapabilityMissingError,
     PartialStamp,
-    require_generation_by_trigger,
+    require_generation_by_epoch,
 )
+from threetears.core.collections.copy_stages import SharedCopyStages  # noqa: E402
+from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, walk_by_count  # noqa: E402
@@ -63,9 +74,11 @@ from threetears.nats import Subject  # noqa: E402
 from threetears.nats.errors import NoRespondersError, RequestTimeoutError  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
+from threetears.core.collections.invalidation_rows import invalidation_batches  # noqa: E402
 from prometheus_client import REGISTRY  # noqa: E402
 from threetears.core.testing.keyed_statements import as_lists  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
+from threetears.core.shared_arrow import MappedTables, SharedArrowStore  # noqa: E402
 
 _TABLE = "votes"
 _KEY = ("state", "geo_id")
@@ -107,6 +120,27 @@ def _backend() -> DuckDBBackend:
     backend = DuckDBBackend()
     _OPENED.append(backend.reset)
     return backend
+
+
+#: a test's copy: the copy's worker backend (``copy_stages.SharedCopyStages``), or the in-process DuckDB a test that
+#: drives the DuckDB itself (patches its apply, reads its stages' tables) still runs over
+Copy = SharedCopyStages | DuckDBBackend
+
+
+def _copy_of(tables: Sequence[FollowedTable], *, duckdb: bool = False) -> tuple[Copy, Any, CopyQueries]:
+    """a test's copy of ``tables``: what the test inspects, the follower's backend, and its query pool.
+
+    The worker backend by default, as a pod keeps its copy: each change applied in its apply worker, a reload staged in
+    its reload worker. ``duckdb``: the in-process DuckDB, each applied state published (``PublishedCopy``), for a test
+    that drives the DuckDB itself.
+    """
+    if not duckdb:
+        shared = SharedCopy(tables)
+        return shared.copy, shared.copy, shared.queries
+    backend = _backend()
+    backend.initialize(_metadata())
+    published = PublishedCopy(backend)
+    return backend, published, published.queries
 
 
 @pytest.fixture(autouse=True)
@@ -156,7 +190,18 @@ class _L3:
             self.db.unregister("_put")
 
     def delete(self, keys: Sequence[tuple[str, int]]) -> None:
-        self.db.executemany(f"DELETE FROM {_TABLE} WHERE state = ? AND geo_id = ?", [list(k) for k in keys])
+        # one statement over the keys as a table, as ``put``: a statement a key binds each value from Python (a failed
+        # ``import pandas`` a value), which held the loop past the loop-stall guard's limit
+        gone = pa.table(
+            {"state": pa.array([k[0] for k in keys], pa.string()), "geo_id": pa.array([k[1] for k in keys], pa.int64())}
+        )
+        self.db.register("_gone", gone)
+        try:
+            self.db.execute(
+                f"DELETE FROM {_TABLE} AS t USING _gone AS g WHERE t.state = g.state AND t.geo_id = g.geo_id"  # noqa: S608
+            )
+        finally:
+            self.db.unregister("_gone")
 
     def held(self) -> list[tuple[Any, ...]]:
         return sorted(self.db.execute(f"SELECT state, geo_id, votes FROM {_TABLE}").fetchall())
@@ -235,28 +280,37 @@ def noted_world() -> tuple[tuple[_L3, _Log, _Seqlock, DuckDBBackend, CopyFollowe
 
 def _world(
     retry_waits: tuple[float, float] = (1.0, 60.0),
-) -> tuple[tuple[_L3, _Log, _Seqlock, DuckDBBackend, CopyFollower], CollectionRegistry]:
+    page_size: int = 50,
+    workers: ProcessWorkers | None = None,
+    *,
+    duckdb: bool = False,
+) -> tuple[tuple[_L3, _Log, _Seqlock, Any, CopyFollower], CollectionRegistry]:
     l3, log, lock = _L3(), _Log(), _Seqlock()
-    backend = _backend()
-    backend.initialize(_metadata())
+    tables = [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS)]
+    backend, followed, queries = _copy_of(tables, duckdb=duckdb)
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
     follower = CopyFollower(
         registry,
-        [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS)],
-        backend,
+        tables,
+        followed,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
-        page_size=50,
+        page_size=page_size,
         retry_waits=retry_waits,
+        drift_workers=_WORKERS if workers is None else workers,
+        queries=queries,
     )
     follower.register()
     return (l3, log, lock, backend, follower), registry
 
 
-def _copy(backend: DuckDBBackend) -> list[tuple[Any, ...]]:
+def _copy(backend: Copy) -> list[tuple[Any, ...]]:
+    """what the copy holds now: the worker backend's current version, read in this process (Arrow), or the DuckDB's."""
+    if isinstance(backend, SharedCopyStages):
+        return copy_rows(backend.backend.store, _TABLE, ("state", "geo_id", "votes"))
     with backend.read_snapshot() as cursor:
         return sorted(cursor.execute(f"SELECT state, geo_id, votes FROM {_TABLE}").fetchall())
 
@@ -395,19 +449,25 @@ async def test_a_pass_that_fails_part_way_leaves_the_copy_and_the_next_applies_t
     assert _copy(backend) == l3.held()
 
 
-async def test_a_readers_stamp_is_the_change_its_snapshot_holds(world: Any) -> None:
+async def _votes_of_geo_1(state: Any) -> list[Any]:
+    """geo 1's votes in a pinned state of the copy, read in a query worker."""
+    rows = await state.run_job(copy_query_jobs.sql, (f"SELECT votes FROM {_TABLE} WHERE geo_id = 1",))
+    return list(rows.column("votes").to_pylist())
+
+
+async def test_a_readers_stamp_is_the_change_its_pinned_state_holds(world: Any) -> None:
     l3, log, lock, backend, follower = world
     await _warmed(world, 10)
-    with follower.reading() as (cursor, stamp):
+    async with follower.current() as (state, stamp, _marks):
         l3.put([("VA", 1, 5)])
         log.commit([("VA", 1)])
         lock.version += 1
         assert await follower.catch_up()
-        # the old snapshot still reads the old rows under the old stamp
-        assert cursor.execute(f"SELECT votes FROM {_TABLE} WHERE geo_id = 1").fetchone() == (1,)
+        # the old pin still reads the old rows under the old stamp
+        assert await _votes_of_geo_1(state) == [1]
         assert stamp == lock.version - 1
-    with follower.reading() as (cursor, stamp):
-        assert cursor.execute(f"SELECT votes FROM {_TABLE} WHERE geo_id = 1").fetchone() == (5,)
+    async with follower.current() as (state, stamp, _marks):
+        assert await _votes_of_geo_1(state) == [5]
         assert stamp == lock.version
 
 
@@ -514,17 +574,17 @@ def _replica(
     part_rows: int = 40,
     notes: Any = None,
     delta_files: bool = False,
+    duckdb: bool = False,
     **stamps: Any,
-) -> tuple[DuckDBBackend, CopyFollower, Any]:
-    backend = _backend()
-    backend.initialize(_metadata())
+) -> tuple[Copy, CopyFollower, Any]:
     tables = [
         FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"), delta_files=delta_files)
     ]
+    backend, followed, queries = _copy_of(tables, duckdb=duckdb)
     checkpoints = CopyCheckpoints(
         name="votes",
         tables=tables,
-        backend=backend,
+        backend=followed,
         store=store,
         pointers=pointers,
         retire=store.retire,
@@ -538,7 +598,7 @@ def _replica(
     follower = CopyFollower(
         registry,
         tables,
-        backend,
+        followed,
         l3,
         settled=lock.settled,
         generation=log.current,
@@ -546,6 +606,8 @@ def _replica(
         page_size=50,
         checkpoints=checkpoints,
         stamp_table="scope_epochs",
+        drift_workers=_WORKERS,
+        queries=queries,
     )
     return backend, follower, checkpoints
 
@@ -587,7 +649,7 @@ async def test_a_checkpoint_written_part_way_moves_no_pointer_and_leaves_nothing
     # in full
     checkpoints.applied(1, {_TABLE: None}, whys={_TABLE: "reset"})
     with pytest.raises(ConnectionError):
-        await checkpoints.write(writer.reading_marked)
+        await checkpoints.write(writer.current)
     # the pointer still names the old checkpoint, every part of it is there, and no claim or lock is left
     assert pointers.entries == before
     assert set(store.objects) == kept
@@ -615,7 +677,7 @@ async def test_a_checkpoint_beaten_to_the_pointer_retires_its_own_parts() -> Non
         return await real_update(key=key, value=value, revision=revision, ttl=ttl)
 
     pointers.update = beaten  # type: ignore[method-assign]
-    assert await checkpoints.write(writer.reading_marked) is None
+    assert await checkpoints.write(writer.current) is None
     assert set(store.objects) == named
 
 
@@ -628,7 +690,7 @@ async def test_a_lock_another_replica_holds_skips_the_write() -> None:
     assert await writer.catch_up()
     await writer.checkpointed()
     await pointers.create(key=f"{checkpoints.base}-lock", value=b"b")
-    assert await checkpoints.write(writer.reading_marked) is None
+    assert await checkpoints.write(writer.current) is None
 
 
 async def test_a_checkpoint_is_due_by_the_rows_applied_since_never_by_time() -> None:
@@ -677,16 +739,16 @@ class _Hub:
 
 
 async def test_a_hub_that_does_not_advance_trigger_switched_tables_is_refused_by_name() -> None:
-    with pytest.raises(HubCapabilityMissingError, match=GENERATION_BY_TRIGGER):
-        await require_generation_by_trigger(_Hub(frozenset()))
+    with pytest.raises(HubCapabilityMissingError, match=GENERATION_BY_EPOCH):
+        await require_generation_by_epoch(_Hub(frozenset()))
 
 
 async def test_a_hub_that_announces_it_is_accepted() -> None:
-    await require_generation_by_trigger(_Hub(frozenset({GENERATION_BY_TRIGGER, "other"})))
+    await require_generation_by_epoch(_Hub(frozenset({GENERATION_BY_EPOCH, "other"})))
 
 
 async def test_an_l3_with_no_broker_between_is_not_asked() -> None:
-    await require_generation_by_trigger(_L3())
+    await require_generation_by_epoch(_L3())
 
 
 # --- a load's partition ----------------------------------------------------------------------------
@@ -776,21 +838,26 @@ async def test_a_partition_on_a_column_the_copy_does_not_hold_filters_l3_by_it()
         columns=_COLUMNS,
         l3_kinds=(("state", STRING_TYPE), ("geo_id", BIGINT_TYPE), ("votes", BIGINT_TYPE), ("ver", BIGINT_TYPE)),
     )
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         [table],
-        backend,
+        published,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
         page_size=50,
+        drift_workers=_WORKERS,
+        queries=published.queries,
     )
     follower.register()
     l3.put(_rows("VA", 40))
     await follower.warm()
     assert await follower.catch_up()
-    l3.db.executemany(f"INSERT INTO {_TABLE} VALUES (?, ?, ?, 5)", [["OH", i, 2] for i in range(12)])
+    # one statement with no parameters: a statement a row binds each value from Python (a failed ``import pandas`` a
+    # value), which held the loop past the loop-stall guard's limit
+    l3.db.execute(f"INSERT INTO {_TABLE} SELECT 'OH', i, 2, 5 FROM range(12) AS r(i)")  # noqa: S608
     log.count += 1
     log.records[f"inc:{log.count}"] = EpochChange(
         table=_TABLE, token=f"inc:{log.count}", whole_table=True, partition={"ver": "5"}
@@ -810,6 +877,9 @@ class _Notes:
 
     def __init__(self, notes: Sequence[tuple[datetime, tuple[str, ...]]]) -> None:
         self.notes = sorted(notes)
+        #: each note's time, in the notes' order: a page found by bisection, as the broker's index seeks it, not a walk
+        #: of every note a page (tens of thousands of them, which held the loop past the loop-stall guard's limit)
+        self.times = [at for at, _ in self.notes]
         self.pages = 0
 
     async def noted_keys(
@@ -823,15 +893,19 @@ class _Notes:
     ) -> NotedKeysPage | str:
         self.pages += 1
         since, until = noted_between
-        after = cursor.after if cursor is not None and cursor.after is not None else since - timedelta(microseconds=1)
-        found = [note for note in self.notes if after < note[0] <= until]
-        taken, more = found[:limit], len(found) > limit
+        after = (
+            datetime.fromisoformat(cursor.after)
+            if cursor is not None and cursor.after is not None
+            else since - timedelta(microseconds=1)
+        )
+        start, end = bisect.bisect_right(self.times, after), bisect.bisect_right(self.times, until)
+        taken, more = self.notes[start : min(end, start + limit)], end - start > limit
         if more:
-            taken = [note for note in taken if note[0] < found[limit][0]]
+            taken = [note for note in taken if note[0] < self.notes[start + limit][0]]
         return NotedKeysPage(
             keys=tuple(keys for _, keys in taken),
             whole_table=False,
-            next=NotedKeysCursor(slot=0, after=taken[-1][0]) if more else None,
+            next=NotedKeysCursor(slot=0, after=taken[-1][0].isoformat()) if more else None,
         )
 
 
@@ -850,29 +924,50 @@ def _too_large(log: _Log, *, keep: bool = True, since: datetime | None = None) -
 _PAST_SIXTEEN_RECORDS = 70_000
 
 
-async def test_a_commit_too_large_to_record_reaches_the_copy_exactly_from_its_notes(noted_world: Any) -> None:
-    world, registry = noted_world
-    l3, log, lock, backend, follower = world
-    await _warmed(world, 120)
-    # updates of rows held, inserts past them, and deletes, all in one commit
+def _committed_past_sixteen_records(l3: _L3) -> tuple[list[tuple[str, int, int]], list[tuple[str, int]]]:
+    """one commit's rows put in L3: updates of the 120 rows held, inserts past them, and ten deletes."""
     changed = [("VA", i, 7) for i in range(60, _PAST_SIXTEEN_RECORDS)]
     deleted = [("VA", i) for i in range(10, 20)]
     l3.put(changed)
     l3.delete(deleted)
-    since, _ = _too_large(log)
+    return changed, deleted
+
+
+def _notes_of(since: datetime, changed: Sequence[tuple[str, int, int]], deleted: Sequence[tuple[str, int]]) -> _Notes:
+    """the commit's change notes from ``since``, four keys a microsecond."""
     keys = [(s, str(g)) for s, g, _ in changed] + [(s, str(g)) for s, g in deleted]
-    notes = _Notes([(since + timedelta(microseconds=index // 4), key) for index, key in enumerate(keys)])
+    return _Notes([(since + timedelta(microseconds=index // 4), key) for index, key in enumerate(keys)])
+
+
+async def test_a_commit_too_large_to_record_reaches_the_copy_exactly_from_its_notes(noted_world: Any) -> None:
+    world, registry = noted_world
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 120)
+    # updates of rows held, inserts past them, and deletes, all in one commit: its 70,000 rows and their notes built on
+    # a thread, as setup; on the loop they held it past the loop-stall guard's limit (threetears.core.testing.loop_stall)
+    changed, deleted = await asyncio.to_thread(_committed_past_sixteen_records, l3)
+    since, _ = _too_large(log)
+    notes = await asyncio.to_thread(_notes_of, since, changed, deleted)
     registry.set_noted_keys_reader(notes)
     lock.version += 1
     l3.rows_read = 0
 
     assert await follower.catch_up()
 
-    assert _copy(backend) == l3.held(), "the copy equals L3, row for row"
+    copied, held = await asyncio.to_thread(lambda: (_copy(backend), l3.held()))
+    assert copied == held, "the copy equals L3, row for row"
     assert l3.rows_read == len(changed), "the keys' rows that exist, never the table"
     assert notes.pages > 1
     assert follower.status().behind == {}
     assert follower.stamp == lock.version
+
+
+def _put_and_noted_one_a_microsecond(l3: _L3, since: datetime) -> tuple[list[tuple[str, str]], _Notes]:
+    """a commit of 25,000 rows put in L3, its keys, and its change notes from ``since``, one key a microsecond."""
+    changed = [("VA", i, 3) for i in range(10, 25_010)]
+    l3.put(changed)
+    keys = [(s, str(g)) for s, g, _ in changed]
+    return keys, _Notes([(since + timedelta(microseconds=index), key) for index, key in enumerate(keys)])
 
 
 async def test_a_large_commits_noted_keys_reach_a_copy_as_one_arrow_batch_a_page(noted_world: Any) -> None:
@@ -882,11 +977,10 @@ async def test_a_large_commits_noted_keys_reach_a_copy_as_one_arrow_batch_a_page
     world, registry = noted_world
     l3, log, lock, _backend, follower = world
     await _warmed(world, 10)
-    changed = [("VA", i, 3) for i in range(10, 25_010)]
-    l3.put(changed)
     since, _ = _too_large(log)
-    keys = [(s, str(g)) for s, g, _ in changed]
-    notes = _Notes([(since + timedelta(microseconds=index), key) for index, key in enumerate(keys)])
+    # the commit's 25,000 rows put in L3 and its notes built on a thread, as setup: on the loop they held it past the
+    # loop-stall guard's limit (0.30 s on the pool host brooks-nas, 2026-11-25, most of it in l3.put)
+    keys, notes = await asyncio.to_thread(_put_and_noted_one_a_microsecond, l3, since)
     registry.set_noted_keys_reader(notes)
     batches: list[Any] = []
     rows: list[Any] = []
@@ -934,6 +1028,47 @@ async def test_notes_that_cannot_name_a_large_commit_leave_the_copy_behind_until
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
     assert follower.status().behind == {}
+
+
+@pytest.mark.parametrize("cleanup", [True, False], ids=["cleanup-commit", "keys-unknown-commit"])
+async def test_a_cleanup_commit_costs_the_copy_nothing_while_a_keys_unknown_one_walks_its_notes(
+    noted_world: Any, cleanup: bool
+) -> None:
+    """Flips if a copy walks the change notes of quiet-time cleanup's own commit (its record names its floor F,
+    ``cleanup_floor``): one l3.noted_keys read a cleanup batch on every pod, and every key a load overlapping the batch
+    wrote re-read from L3 (the notes bracket names them with no epoch). Every row cleanup removed is below F, so the
+    record is marked applied and nothing is read; any other keys-unknown record still walks its notes."""
+    world, registry = noted_world
+    l3, log, lock, backend, follower = world
+    await _warmed(world, 10)
+    before = _copy(backend)
+    since = datetime.now(UTC)
+    # a load's rows written while cleanup's batch committed: the batch's notes bracket names their keys
+    l3.put([("VA", 1, 9), ("VA", 2, 9)])
+    notes = _Notes([(since, ("VA", "1")), (since + timedelta(microseconds=1), ("VA", "2"))])
+    registry.set_noted_keys_reader(notes)
+    log.count += 1
+    token = f"inc:{log.count}"
+    log.records[token] = EpochChange(
+        table=_TABLE,
+        token=token,
+        keys_unknown=True,
+        noted_between=(since, since + timedelta(seconds=1)),
+        cleanup_floor=1_000 if cleanup else None,
+    )
+    lock.version += 1
+    l3.rows_read = 0
+
+    assert await follower.catch_up()
+
+    assert follower.status().behind == {}
+    if cleanup:
+        assert (notes.pages, l3.rows_read) == (0, 0), "cleanup's commit is marked applied, reading nothing"
+        assert _copy(backend) == before
+    else:
+        assert notes.pages >= 1, "a keys-unknown commit's keys are in its notes"
+        assert l3.rows_read == 2
+        assert _copy(backend) == l3.held()
 
 
 def _silent_hub(error: Exception | None) -> NatsProxyL3Backend:
@@ -986,7 +1121,7 @@ async def test_the_door_answers_a_page_the_client_reads_back_whole() -> None:
         "keys": [["VA", "1"], ["VA", "2"]],
         "columns": [None, {"state": "VA"}],
         "whole_table": False,
-        "next": {"slot": 3, "after": at.isoformat()},
+        "next": {"slot": 3, "schema": "tools_reports", "scope": "VA", "after": "c3"},
     }
     sent: list[dict[str, Any]] = []
 
@@ -1001,22 +1136,26 @@ async def test_the_door_answers_a_page_the_client_reads_back_whole() -> None:
         nats_client=nats, namespace_prefix="test", default_namespace="tools.reports", identity_token=lambda: "token"
     )
     page = await proxy.noted_keys(
-        "votes", noted_between=(at, at), cursor=NotedKeysCursor(slot=2, after=at), limit=10, max_bytes=1 << 20
+        "votes",
+        noted_between=(at, at),
+        cursor=NotedKeysCursor(slot=2, schema="tools_reports", scope="TX", after="c2"),
+        limit=10,
+        max_bytes=1 << 20,
     )
     assert page == NotedKeysPage(
         keys=(("VA", "1"), ("VA", "2")),
         columns=(None, {"state": "VA"}),
         whole_table=False,
-        next=NotedKeysCursor(slot=3, after=at),
+        next=NotedKeysCursor(slot=3, schema="tools_reports", scope="VA", after="c3"),
     )
     (asked,) = sent
     assert asked["subject"] == "test.l3.noted_keys"
     assert asked["max_bytes"] == 500, "held under half the payload the bus announces"
-    assert asked["cursor"] == {"slot": 2, "after": at.isoformat()}
+    assert asked["cursor"] == {"slot": 2, "schema": "tools_reports", "scope": "TX", "after": "c2"}
     assert "tenant" not in asked, "the broker names the tenant from the caller's verified schema, never the request"
 
 
-# --- a checkpoint before the notes it needs can no longer be read ---------------------------------------------------
+# --- a keys-unknown bracket is paged again after a restart: no checkpoint is due for it -----------------------------
 
 
 class _Covered(_Notes):
@@ -1036,21 +1175,16 @@ def _pointer_seq(pointers: _Pointers) -> int:
     return Checkpoint.decode(pointers.entries["votes-ckpt"][0]).seq
 
 
-def _notes_age(base: str = "votes-ckpt") -> float | None:
-    return REGISTRY.get_sample_value("copy_checkpoint_notes_unsaved_age_seconds", {"base": base})
-
-
-async def test_an_epoch_taken_from_the_notes_makes_a_checkpoint_due_before_they_go_so_a_restart_is_never_stuck() -> (
-    None
-):
-    """a large commit's few rows never reach the rows ratio, so before the fix no checkpoint followed it: a restart
-    loaded the checkpoint from before it, met its epoch again, found its notes emptied and stayed behind for good. Now
-    an epoch applied from the notes a quarter fence old makes the checkpoint due at once, and the restart is current.
-    """
+async def test_an_epoch_from_a_keys_unknown_bracket_makes_no_checkpoint_due_and_a_restart_pages_it_again() -> None:
+    """Flips if an epoch applied from a keys-unknown bracket still makes a checkpoint due by its age (the change-note
+    ring's quarter-fence rule, until 0.95, when the notes answered a bracket for half a fence): the bracket is paged
+    from the table's own versions, which cleanup keeps while the change log holds a record from then, so a restart
+    from the checkpoint before it meets the epoch again, pages its bracket again and is current (append-only L3
+    chunk 7)."""
     l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
     l3.put(_rows("VA", 200))
     log.commit([("VA", i) for i in range(200)])
-    since = datetime.now(UTC) - timedelta(minutes=3)  # past a quarter of the 10-minute fence
+    since = datetime.now(UTC) - timedelta(minutes=3)  # past a quarter of the old 10-minute fence
     notes = _Covered([(since, ("VA", "7")), (since, ("VA", "8"))])
     _, writer, _ = _replica(l3, log, lock, store, pointers, "a", notes=notes)
     assert not await writer.start()
@@ -1064,13 +1198,13 @@ async def test_an_epoch_taken_from_the_notes_makes_a_checkpoint_due_before_they_
     assert await writer.catch_up()
     await writer.checkpointed()
 
-    assert _pointer_seq(pointers) == 2, "two rows of 200 held: due by the notes' age alone"
-    notes.emptied = True
+    assert _pointer_seq(pointers) == 1, "two rows of 200 held: nothing makes a checkpoint due"
     second, follower, _ = _replica(l3, log, lock, store, pointers, "b", notes=notes)
     assert await follower.start()
     assert await follower.catch_up()
     assert follower.status().behind == {}
     assert _copy(second) == l3.held()
+    writer.stop()
 
 
 async def test_a_restart_from_a_checkpoint_older_than_the_notes_catches_up_from_the_commits_delta_file(
@@ -1079,7 +1213,7 @@ async def test_a_restart_from_a_checkpoint_older_than_the_notes_catches_up_from_
     """Flips if a keys-unknown commit whose record names its delta file is still named from the change notes: on
     2026-11-23 a follower restarted from a checkpoint older than the notes' coverage met such an epoch, found its
     notes gone (``notes_not_covered``) and stayed behind. The file never expires, so the restart applies the whole
-    commit from it, rows and deletes, reading neither the notes nor L3 (``design-pod-delta-files.md``, decision 21).
+    commit from it, rows and deletes, reading neither the notes nor L3 (``docs/design-pod-delta-files.md``, decision 21).
     """
     monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
     l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
@@ -1116,62 +1250,6 @@ async def test_a_restart_from_a_checkpoint_older_than_the_notes_catches_up_from_
     assert _copy(second) == l3.held()
     assert (l3.statements, notes.pages) == (0, 0), "neither L3 nor the notes read"
     assert follower.stamp == lock.version
-
-
-async def test_a_quiet_copy_still_checkpoints_an_epoch_taken_from_the_notes_before_they_go() -> None:
-    """after a large commit nothing else may be applied: before the fix a checkpoint was asked only after an apply,
-    so none came and the epoch's notes went unsaved. Now the follower asks again when the epoch makes one due."""
-    l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
-    l3.put(_rows("VA", 200))
-    log.commit([("VA", i) for i in range(200)])
-    notes = _Covered([])
-    _, writer, _ = _replica(l3, log, lock, store, pointers, "a", notes=notes)
-    assert not await writer.start()
-    assert await writer.catch_up()
-    await writer.checkpointed()
-    # due a quarter of the 10-minute fence after the bracket begins: 2 s from now
-    due = datetime.now(UTC) + timedelta(seconds=2)
-    since = due - timedelta(minutes=10) / 4
-    notes.notes = [(since, ("VA", "7"))]
-    l3.put([("VA", 7, 70)])
-    _too_large(log, since=since)
-    lock.version += 1
-    assert await writer.catch_up()
-    await writer.checkpointed()
-    assert _pointer_seq(pointers) == 1, "not due yet"
-
-    async with asyncio.timeout(10):
-        while _pointer_seq(pointers) == 1:
-            await asyncio.sleep(0.05)
-    await writer.checkpointed()
-    assert datetime.now(UTC) >= due
-    writer.stop()
-
-
-async def test_how_long_an_epoch_from_the_notes_waits_for_a_checkpoint_is_a_gauge() -> None:
-    """the risk is seen before a restart: ``copy_checkpoint_notes_unsaved_age_seconds`` is the age of the oldest epoch
-    applied from the notes that no checkpoint holds, and 0 once one does. Before the fix there was no such gauge."""
-    l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
-    l3.put(_rows("VA", 200))
-    log.commit([("VA", i) for i in range(200)])
-    since = datetime.now(UTC) - timedelta(seconds=60)
-    notes = _Covered([(since, ("VA", "7"))])
-    _, writer, checkpoints = _replica(l3, log, lock, store, pointers, "a", notes=notes)
-    assert not await writer.start()
-    assert await writer.catch_up()
-    await writer.checkpointed()
-    assert _notes_age() == 0.0
-    l3.put([("VA", 7, 70)])
-    _too_large(log, since=since)
-    lock.version += 1
-    assert await writer.catch_up()
-    await writer.checkpointed()
-
-    age = _notes_age()
-    assert age is not None and 60 <= age < 120, "a minute old, not yet due"
-    assert await checkpoints.write(writer.reading_marked) is not None
-    assert _notes_age() == 0.0
-    writer.stop()
 
 
 def test_the_notes_not_covered_reason_names_what_ends_it_for_a_follower_started_from_a_checkpoint() -> None:
@@ -1213,23 +1291,31 @@ class _Scopes:
 
 
 def _scoped_world(
-    lock: _Scopes, *, checkpoint_from: DuckDBBackend | None = None
-) -> tuple[_L3, _Log, DuckDBBackend, CopyFollower]:
+    lock: _Scopes,
+    *,
+    checkpoint_from: DuckDBBackend | None = None,
+    page_size: int = 50,
+    workers: ProcessWorkers | None = None,
+    registry: CollectionRegistry | None = None,
+    duckdb: bool = False,
+) -> tuple[_L3, _Log, Any, CopyFollower]:
     l3, log = _L3(), _Log()
-    backend = _backend()
-    backend.initialize(_metadata())
-    registry = CollectionRegistry()
+    tables = [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"))]
+    backend, followed, queries = _copy_of(tables, duckdb=duckdb)
+    registry = CollectionRegistry() if registry is None else registry
     registry.follow_generation(_TABLE)
     follower = CopyFollower(
         registry,
-        [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"))],
-        backend,
+        tables,
+        followed,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
-        page_size=50,
+        page_size=page_size,
         stamp_table="scope_epochs",
+        drift_workers=_WORKERS if workers is None else workers,
+        queries=queries,
     )
     follower.register()
     return l3, log, backend, follower
@@ -1389,16 +1475,19 @@ async def test_another_replicas_commit_of_a_held_write_wakes_the_follower_by_the
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"))],
-        backend,
+        published,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
         page_size=50,
         stamp_table="scope_epochs",
+        drift_workers=_WORKERS,
+        queries=published.queries,
     )
     follower.register()
     bus = FakeNatsClient()
@@ -1442,7 +1531,19 @@ def _stamped(tables: list[FollowedTable], settled: Any, **stamp: Any) -> CopyFol
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
     log = _Log()
-    return CopyFollower(registry, tables, backend, _L3(), settled=settled, generation=log.current, changes=log, **stamp)
+    published = PublishedCopy(backend)
+    return CopyFollower(
+        registry,
+        tables,
+        published,
+        _L3(),
+        settled=settled,
+        generation=log.current,
+        changes=log,
+        **stamp,
+        drift_workers=_WORKERS,
+        queries=published.queries,
+    )
 
 
 def test_a_follower_of_scoped_tables_names_the_stamp_table_it_hears_or_construction_raises() -> None:
@@ -1459,8 +1560,17 @@ def test_a_follower_of_scoped_tables_names_the_stamp_table_it_hears_or_construct
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
     log = _Log()
+    published = PublishedCopy(backend)
     derived = CopyFollower(
-        registry, scoped, backend, _L3(), settled=epochs.settled, generation=log.current, changes=log
+        registry,
+        scoped,
+        published,
+        _L3(),
+        settled=epochs.settled,
+        generation=log.current,
+        changes=log,
+        drift_workers=_WORKERS,
+        queries=published.queries,
     )
     derived.register()
     assert registry.has_derived_caches("enr_scope_epochs"), "a ScopeEpochs.settled names its own table"
@@ -1475,7 +1585,8 @@ def test_a_follower_none_of_whose_tables_has_a_scope_builds_hearing_no_stamp_tab
 
 async def test_a_scope_the_write_takes_while_a_pass_reads_is_never_applied_from_that_pass() -> None:
     lock = _Scopes()
-    l3, log, backend, follower = _scoped_world(lock)
+    registry = CollectionRegistry()
+    l3, log, backend, follower = _scoped_world(lock, registry=registry)
     l3.put(_rows("VA", 5))
     log.commit([("VA", i) for i in range(5)])
     await follower.warm()
@@ -1498,8 +1609,10 @@ async def test_a_scope_the_write_takes_while_a_pass_reads_is_never_applied_from_
 async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_the_rest_applies(how: str) -> None:
     """Flips if one moved scope keeps a whole change from applying: a pass that read for minutes while an LSF load
     committed a state every ~13 s found some staged scope moved on every pass, kept every stage, and the pages froze
-    for the night (reports' burst replay, 2026-11-23). Only the moved scope's keys leave the change, read again by the
-    next pass; the label keeps that scope at the epoch the copy holds it at."""
+    for the night (reports' burst replay, 2026-11-23). Only the moved scope's keys leave the change; the label keeps
+    that scope at the epoch the copy holds it at. A scope a commit moved keeps its keys staged for the next pass (which
+    reads only the keys heard since: here the one the commit named again); one a write took has its keys put back
+    pending, read again once the write commits."""
     lock = _Scopes()
     l3, log, backend, follower = _scoped_world(lock)
     l3.put(_rows("VA", 3) + _rows("IL", 3))
@@ -1530,8 +1643,14 @@ async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_
     assert stamp.epoch("state:IL") == il_epoch
     assert stamp.epoch("state:VA") == copy_va_epoch
     assert "state:VA" in stamp.held
-    assert follower.status().pending == {_TABLE: 1}
-    assert backend.staged_stages() == []
+    assert follower.status().detail != "current" and "current to every scope but" in follower.status().detail
+    if how == "takes":
+        assert follower.status().pending == {_TABLE: 1}
+        assert backend.staged_stages() == []
+    else:
+        # kept staged beside the copy, nothing pending: the next pass tops the stage up (replay run 20, 2026-11-28)
+        assert follower.status().pending == {}
+        assert backend.staged_stages() == [f"{STAGE_PREFIX}{_TABLE}__keys", f"{STAGE_PREFIX}{_TABLE}__rows"]
     lock.on_read = None
     if how == "takes":
         lock.commit("state:VA")
@@ -1541,6 +1660,112 @@ async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_
     assert _copy(backend) == l3.held()
     assert l3.rows_read == 1  # the key left out, alone
     assert follower.stamp.epochs == lock.epochs
+
+
+@pytest.mark.parametrize("bound", [None, 25])
+async def test_a_scope_one_lane_moves_under_every_pass_keeps_its_stage_and_each_pass_stages_only_the_keys_since(
+    bound: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a scope left out of a change is unstaged and staged again by every pass: replay run 20 (2026-11-28) had
+    the LSF lane write back to back, each load committing mid pass, and the keys left out grew pass after pass (97k and
+    76k keys of two tables) with passes of 50-70 s, so AP's commits reached the copy 67-86 s late. Lane B loads new keys
+    of VA back to back, each load committing while a pass stages; lane A commits IL once. IL reaches the copy within
+    two passes, each pass stages only the keys heard since (flat, not growing with the passes), VA reaches lane B's
+    epoch within two passes of a commit that lands between passes, and every label holds each scope's rows exactly as
+    L3 held them at the epoch it names (no epoch skipped, none labelled past its rows).
+
+    Past ``KEPT_STAGE_ROWS`` (``bound``) a stage's left-out keys go back pending and are staged again by key, as before:
+    slower, never a whole read, every label still exact."""
+    if bound is not None:
+        monkeypatch.setattr(copy_follower, "KEPT_STAGE_ROWS", bound)
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 10) + _rows("IL", 10))
+    log.commit([("VA", i) for i in range(10)] + [("IL", i) for i in range(10)])
+    await follower.warm()
+    assert await follower.catch_up()
+    whole_before = {why: _whole_reads_counted(_TABLE, why) for why in WHOLE_READ_WHYS}
+    # each scope's rows as L3 held them at each epoch it committed
+    at: dict[tuple[str, int], list[tuple[Any, ...]]] = {
+        (scope, lock.epochs[scope]): _l3_of(l3, scope.removeprefix("state:")) for scope in lock.epochs
+    }
+    load_keys = 20
+    loads = {"n": 0}
+
+    def lane_b_loads() -> None:
+        # lane B's next load: new keys of VA, committed at once
+        loads["n"] += 1
+        first = 100 * loads["n"]
+        l3.put([("VA", first + i, loads["n"]) for i in range(load_keys)])
+        log.commit([("VA", first + i) for i in range(load_keys)])
+        lock.commit("state:VA")
+        at[("state:VA", lock.epochs["state:VA"])] = _l3_of(l3, "VA")
+
+    staged_now = {"rows": 0}
+    moving = {"on": True, "fired": False}
+    stage_rows = backend.stage_rows
+
+    def staging(stage: str, table: str, rows: Any, key: Sequence[str]) -> int:
+        staged_now["rows"] += rows.num_rows
+        if moving["on"] and not moving["fired"]:
+            # mid pass, between its two reads of the record: lane B's load commits
+            moving["fired"] = True
+            lane_b_loads()
+        return int(stage_rows(stage, table, rows, key))
+
+    backend.stage_rows = staging
+    labels: list[Any] = []
+    follower.on_change(labels.append)
+
+    def epoch_of(stamp: Any, scope: str) -> int:
+        return int(stamp.epoch(scope) if isinstance(stamp, PartialStamp) else stamp.epochs[scope])
+
+    def exact() -> None:
+        for scope in lock.epochs:
+            epoch = epoch_of(follower.stamp, scope)
+            assert _of(backend, scope.removeprefix("state:")) == at[(scope, epoch)], f"{scope} at {epoch}"
+
+    lane_b_loads()
+    # lane A's one commit
+    l3.put([("IL", 3, 70)])
+    log.commit([("IL", 3)])
+    lock.commit("state:IL")
+    at[("state:IL", lock.epochs["state:IL"])] = _l3_of(l3, "IL")
+    il_epoch = lock.epochs["state:IL"]
+    per_pass: list[int] = []
+    il_reached: int | None = None
+    for number in range(1, 7):
+        staged_now["rows"], moving["fired"] = 0, False
+        await follower.catch_up()
+        per_pass.append(staged_now["rows"])
+        exact()
+        if il_reached is None and epoch_of(follower.stamp, "state:IL") == il_epoch:
+            il_reached = number
+    assert il_reached is not None and il_reached <= 2, f"IL reached the copy at pass {il_reached}"
+    # the first pass stages lane B's first load and lane A's key; every later one only the load committed during the
+    # pass before it: flat, never the keys left out before staged again
+    if bound is None:
+        assert per_pass == [load_keys + 1] + [load_keys] * (len(per_pass) - 1), f"rows staged per pass: {per_pass}"
+    else:
+        # pass 1 keeps 20 keys (21 carried); pass 2's 41 is past 25: they go back, and each pass after stages them all
+        assert per_pass == [21, 20, 60, 80, 100, 120], f"rows staged per pass: {per_pass}"
+    # lane B's last load commits between passes: VA reaches its epoch within two passes
+    moving["on"] = False
+    lane_b_loads()
+    va_reached: int | None = None
+    for number in range(1, 3):
+        await follower.catch_up()
+        exact()
+        if epoch_of(follower.stamp, "state:VA") == lock.epochs["state:VA"]:
+            va_reached = number
+            break
+    assert va_reached is not None, "VA never reached lane B's epoch"
+    assert _copy(backend) == l3.held()
+    # every epoch heard: each scope's epoch never goes back, label to label
+    for scope in lock.epochs:
+        seen = [epoch_of(label, scope) for label in labels]
+        assert seen == sorted(seen), f"{scope}: {seen}"
+    assert {why: _whole_reads_counted(_TABLE, why) for why in WHOLE_READ_WHYS} == whole_before
 
 
 async def test_unstaging_keys_takes_their_rows_and_keys_out_of_each_stage_and_keeps_the_rest() -> None:
@@ -1562,6 +1787,61 @@ async def test_unstaging_keys_takes_their_rows_and_keys_out_of_each_stage_and_ke
     assert backend.unstage_keys([keys_stage, rows_stage, f"{STAGE_PREFIX}absent"], _TABLE, _KEY, leaving) == 1
     backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, keys=keys_stage, rows=rows_stage)])
     assert _copy(backend) == [("IL", 3, 7), ("VA", 1, 5)]
+
+
+async def test_a_duckdb_stage_copied_aside_holds_its_keys_rows_and_a_stage_not_held_copies_to_none() -> None:
+    """Flips if the in-process copy's ``copy_stage_keys`` loses or adds a row of the keys it keeps, shares its rows
+    with the stage it copied (a key taken out of one would leave the other), or leaves a stage behind for a source not
+    held."""
+    backend = _backend()
+    backend.initialize(_metadata())
+    rows_stage, aside = f"{STAGE_PREFIX}t__rows", f"{STAGE_PREFIX}t__rows__kept"
+    staged = pa.table(
+        {"state": ["VA", "IL"], "geo_id": pa.array([1, 3], pa.int64()), "votes": pa.array([5, 7], pa.int64())}
+    )
+    backend.stage_rows(rows_stage, _TABLE, staged, _KEY)
+    va, il = pa.table({"state": ["VA"], "geo_id": ["1"]}), pa.table({"state": ["IL"], "geo_id": ["3"]})
+    backend.copy_stage_keys(rows_stage, aside, _TABLE, _KEY, va, il)
+    backend.unstage_keys([rows_stage], _TABLE, _KEY, va)
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows_stage)])
+    assert _copy(backend) == [("IL", 3, 7)]
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=aside)])
+    assert _copy(backend) == [("IL", 3, 7), ("VA", 1, 5)]
+    backend.copy_stage_keys(f"{STAGE_PREFIX}absent", aside, _TABLE, _KEY, va, il)
+    assert backend.staged_stages() == []
+
+
+async def test_a_duckdb_kept_copy_holds_exactly_the_left_out_keys_and_moves_back_by_name() -> None:
+    """Flips if the in-process copy's ``copy_stage_keys`` keeps any row of a key it was not given or loses one it was
+    (it copies by key, never the stage whole), or if ``move_stage`` leaves the copy aside behind or does not replace
+    what the stage held."""
+    backend = _backend()
+    backend.initialize(_metadata())
+    rows_stage, aside = f"{STAGE_PREFIX}t__rows", f"{STAGE_PREFIX}t__rows__kept"
+    staged = pa.table(
+        {
+            "state": ["VA", "VA", "IL"],
+            "geo_id": pa.array([1, 2, 3], pa.int64()),
+            "votes": pa.array([5, 6, 7], pa.int64()),
+        }
+    )
+    va1, va2, il3 = (
+        pa.table({"state": [state], "geo_id": [geo]}) for state, geo in (("VA", "1"), ("VA", "2"), ("IL", "3"))
+    )
+    backend.stage_rows(rows_stage, _TABLE, staged, _KEY)
+    assert backend.copy_stage_keys(rows_stage, aside, _TABLE, _KEY, va1, pa.concat_tables([va2, il3])) == 1
+    assert sorted(backend.staged_stages()) == [rows_stage, aside]
+    # the copy aside alone, applied: the left-out key's row and nothing else
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=aside)])
+    assert _copy(backend) == [("VA", 1, 5)]
+    assert backend.staged_stages() == [rows_stage]
+    # kept again, then moved back over the stage it was copied from: the stage holds the kept key alone
+    backend.copy_stage_keys(rows_stage, aside, _TABLE, _KEY, va2, pa.concat_tables([va1, il3]))
+    backend.move_stage(aside, rows_stage)
+    assert backend.staged_stages() == [rows_stage]
+    backend.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=rows_stage)])
+    assert _copy(backend) == [("VA", 1, 5), ("VA", 2, 6)]
+    assert backend.staged_stages() == []
 
 
 async def test_an_apply_that_fails_keeps_its_stages_and_the_next_pass_reads_nothing(world: Any) -> None:
@@ -1721,23 +2001,25 @@ async def test_a_whole_read_kept_across_a_moved_stamp_still_reads_the_scopes_it_
     assert _copy(backend) == l3.held()
 
 
-def _office_world(lock: _Scopes) -> tuple[_L3, _Log, DuckDBBackend, CopyFollower]:
+def _office_world(lock: _Scopes) -> tuple[_L3, _Log, Any, CopyFollower]:
     """a table keyed by a column that leads without the scope (an office's key), its scope in the row only."""
     l3, log = _L3(), _Log()
-    backend = _backend()
-    backend.initialize(_metadata())
+    tables = [FollowedTable(name=_TABLE, key=("geo_id", "state"), columns=_COLUMNS, scope=("state", "state:"))]
+    backend, followed, queries = _copy_of(tables)
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
     follower = CopyFollower(
         registry,
-        [FollowedTable(name=_TABLE, key=("geo_id", "state"), columns=_COLUMNS, scope=("state", "state:"))],
-        backend,
+        tables,
+        followed,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
         page_size=50,
         stamp_table="scope_epochs",
+        drift_workers=_WORKERS,
+        queries=queries,
     )
     follower.register()
     return l3, log, backend, follower
@@ -1849,10 +2131,11 @@ def _derived_replica(
     )
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)  # the derived table is never followed: its owner derives it
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         followed,
-        backend,
+        published,
         l3,
         settled=lock.settled,
         generation=log.current,
@@ -1860,6 +2143,8 @@ def _derived_replica(
         page_size=50,
         checkpoints=checkpoints,
         stamp_table="scope_epochs",
+        drift_workers=_WORKERS,
+        queries=published.queries,
     )
     return backend, follower
 
@@ -1922,16 +2207,19 @@ async def test_a_key_whose_row_is_of_a_held_scope_is_read_once_across_the_write(
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"))],
-        backend,
+        published,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
         page_size=50,
         stamp_table="scope_epochs",
+        drift_workers=_WORKERS,
+        queries=published.queries,
     )
     follower.register()
     l3.put([("VA", 1, 1), ("VA", 2, 1), ("IL", 11, 1), ("IL", 12, 1)])
@@ -2040,16 +2328,18 @@ async def test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_chan
     assert _risen(counted) == {"reset": 1, "schema_change": 1, "legacy_whole_record": 1}
 
 
-def _recording_applies(backend: DuckDBBackend) -> list[str | None]:
+def _recording_applies(backend: Any) -> list[str | None]:
     """the whole kind of every whole change ``backend.apply_staged`` is handed, in order (None for one with none)."""
     kinds: list[str | None] = []
     real = backend.apply_staged
 
-    def apply_staged(changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
+    def apply_staged(changes: Sequence[StagedChange], *, mark: int | None = None) -> Any:
+        # the real apply's answer as it is: the rows (the DuckDB's), or the coroutine the follower awaits (the worker
+        # backend's)
         kinds.extend(change.whole_kind for change in changes if change.whole)
         return real(changes, mark=mark)
 
-    backend.apply_staged = apply_staged  # type: ignore[method-assign]
+    backend.apply_staged = apply_staged
     return kinds
 
 
@@ -2106,14 +2396,15 @@ def _version_tuple(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.split(".")[:3])
 
 
-def test_the_older_writers_whole_record_read_is_gone_by_0_96_0() -> None:
-    """legacy_whole_record lives only for the 0.95.0 roll (Pace, 2026-11-09): from 3tears 0.96.0 it fails until the
+def test_the_older_writers_whole_record_read_is_gone_by_0_97_0() -> None:
+    """legacy_whole_record lives only for the 0.95.0 roll (Pace, 2026-11-09; deadline moved from 0.96.0 to 0.97.0 by Pace
+    2026-11-30, 0.96.0 being an emergency minor for public API): from 3tears 0.97.0 it fails until the
     code is deleted: CopyFollower._on_dropped's re-read and the non-key branch of CopyFollower._on_partition (a whole
     record then is the registry's to refuse), WHOLE_READ_WHYS["legacy_whole_record"], this test's twin assertions in
-    test_stage_whole_is_reached_only_at_..., and the rolling_upgrade declaration (until="0.96.0") in
+    test_stage_whole_is_reached_only_at_..., and the rolling_upgrade declaration (until="0.97.0") in
     CopyFollower._stage and CopyFollower._stage_legacy_whole_record."""
     assert core.__version__ != "unknown", "3tears is not installed: its version cannot be judged"
-    if _version_tuple(core.__version__) >= (0, 96, 0):
+    if _version_tuple(core.__version__) >= (0, 97, 0):
         assert "legacy_whole_record" not in WHOLE_READ_WHYS, (
             f"3tears {core.__version__} still re-reads a table whole for a writer older than 0.95.0: delete "
             "CopyFollower._on_dropped's legacy re-read, the non-key branch of CopyFollower._on_partition and "
@@ -2176,15 +2467,18 @@ async def test_a_warm_paged_by_its_order_over_one_shared_lead_value_reads_every_
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
+    published = PublishedCopy(backend)
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, order=("state", "geo_id"))],
-        backend,
+        published,
         l3,
         settled=lock.settled,
         generation=log.current,
         changes=log,
         page_size=50,
+        drift_workers=_WORKERS,
+        queries=published.queries,
     )
     follower.register()
     await _warmed((l3, log, lock, backend, follower), 120)
@@ -2292,7 +2586,7 @@ async def test_repeated_deaths_reach_the_failing_state_serving_the_last_change_a
         assert status.phase is (FollowerPhase.FAILING if failed >= FAILING_AFTER else FollowerPhase.WAITING)
         # stale is fine: every reader still reads the last change applied, labelled with its stamp
         assert _copy(backend) == before
-        with follower.reading() as (_cursor, read_stamp):
+        async with follower.current() as (_state, read_stamp, _marks):
             assert read_stamp == stamp
     assert _behind_since() > 0
     l3.put([("VA", 5, 9)])
@@ -2359,7 +2653,7 @@ async def test_a_pass_that_only_relabels_the_copy_asks_the_backend_for_no_apply(
     assert await follower.catch_up()
     assert applies == []
     assert follower.stamp == lock.version
-    with follower.reading_marked() as (_cursor, stamp, marks):
+    async with follower.current() as (_state, stamp, marks):
         # a reader of the copy as it is reads it at the new label, with the marks it holds now
         assert stamp == lock.version
         assert marks == follower.marks()
@@ -2373,7 +2667,7 @@ async def test_a_pass_that_only_relabels_the_copy_asks_the_backend_for_no_apply(
     assert await follower.catch_up()
     assert len(applies) == 1
     assert _copy(backend) == l3.held()
-    with follower.reading() as (_cursor, stamp):
+    async with follower.current() as (_state, stamp, _marks):
         assert stamp == lock.version
 
 
@@ -2391,12 +2685,12 @@ async def test_a_relabel_beside_a_write_that_holds_nothing_asks_for_no_apply_eit
     lock.held = frozenset()
     assert await follower.catch_up()
     assert isinstance(follower.stamp, PartialStamp)
-    with follower.reading() as (_cursor, stamp):
+    async with follower.current() as (_state, stamp, _marks):
         assert stamp == follower.stamp
     lock.held = None
     assert await follower.catch_up()
     assert not isinstance(follower.stamp, PartialStamp)
-    with follower.reading() as (_cursor, stamp):
+    async with follower.current() as (_state, stamp, _marks):
         assert stamp == follower.stamp
     assert applies == []
     assert _copy(backend) == before
@@ -2426,7 +2720,7 @@ async def test_a_relabel_never_hides_a_failed_apply_the_next_pass_tries_the_appl
     assert await follower.catch_up()
     assert len(applies) == 1
     assert _copy(backend) == l3.held()
-    with follower.reading() as (_cursor, stamp):
+    async with follower.current() as (_state, stamp, _marks):
         assert stamp == lock.version
     assert follower.status().relabelled == 0
 
@@ -2484,3 +2778,493 @@ async def test_a_key_heard_again_at_the_epoch_its_kept_stage_holds_is_not_read_f
     assert await follower.catch_up()
     assert l3.rows_read > read, "a key heard at a newer epoch was not read again"
     assert _copy(backend) == l3.held()
+
+
+async def _hear_a_peers_page(
+    batched: bool, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[tuple[Any, ...]], int, int, list[Any]]:
+    """a follower hears a peer's write of a page of 5,000 keys on the bus, as one batched message or as one message a
+    key, and catches up from what it heard: its copy, the rows it read from L3, the messages sent, and the messages the
+    follower was told, through the callbacks it registers with the registry (a key batch, or a row message)."""
+    posted: list[Any] = []
+    real_register = CollectionRegistry.register_derived_cache
+
+    def register(self: CollectionRegistry, table_name: str, **callbacks: Any) -> Any:
+        if table_name == _TABLE:
+            on_row, on_keys = callbacks["on_row"], callbacks.get("on_keys")
+
+            def row(message: CacheInvalidationMessage) -> None:
+                posted.append(message)
+                on_row(message)
+
+            callbacks["on_row"] = row
+            if on_keys is not None:
+
+                def keys(batch: Any, epoch: str | None) -> None:
+                    posted.append(batch)
+                    on_keys(batch, epoch)
+
+                callbacks["on_keys"] = keys
+        return real_register(self, table_name, **callbacks)
+
+    monkeypatch.setattr(CollectionRegistry, "register_derived_cache", register)
+    (l3, log, lock, backend, follower), registry = _world(page_size=1_000)
+    await _warmed((l3, log, lock, backend, follower), 2)
+    bus = FakeNatsClient()
+    writer = CollectionRegistry()
+    await registry.start_invalidation_listener(bus)
+    try:
+        page = [(f"S{n % 50:02d}", n) for n in range(_PAGE)]
+        await asyncio.to_thread(l3.put, [(state, geo, 9) for state, geo in page])
+        # the page's epoch is heard in full from its broadcast: its record is not kept, so the copy has the keys from
+        # the broadcast alone
+        token = log.commit(page, keep=False)
+        keys = [(state, str(geo)) for state, geo in page]
+        posted.clear()
+        if batched:
+            await writer.publish_invalidations(
+                bus, _TABLE, invalidation_batches(keys), generation=token, bump_rows=len(keys)
+            )
+        else:
+            # the fake bus delivers a message inside its publish and never yields, so 5,000 of them back to back were
+            # one turn of the loop (0.26 s on the pool, 2026-11-25, past the stall guard's 0.25 s); a real bus hands
+            # each message to its own callback turn, so the peer's messages here let the loop go between them too
+            for key in keys:
+                await writer.publish_invalidation(bus, _TABLE, key, generation=token, bump_rows=len(keys))
+                await asyncio.sleep(0)
+        inbox = list(posted)
+        l3.rows_read = 0
+        assert await follower.catch_up()
+        return await asyncio.to_thread(_copy, backend), l3.rows_read, len(bus.published), inbox
+    finally:
+        await registry.stop_invalidation_listener()
+
+
+#: a page of a report's rows, as a writer settles it
+_PAGE = 5_000
+
+
+async def test_a_peers_page_heard_as_one_batched_message_is_one_arrow_batch_and_the_same_keys_as_one_a_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a peer's page of keys broadcast as one batched message reaches the follower's owner as anything but
+    one Arrow batch of the page's keys (a message a key was a pydantic message decoded on the loop and turned into
+    Arrow by ``_flush_rows`` a run at a time: ~80 ms of the loop per 200,000 keys, 2026-11-25), or if the copy it
+    catches up to, or the rows it reads from L3 for it, differ from hearing the same page one message a key."""
+    singles = await _hear_a_peers_page(batched=False, monkeypatch=monkeypatch)
+    monkeypatch.undo()
+    batched = await _hear_a_peers_page(batched=True, monkeypatch=monkeypatch)
+    copy, read, sent, inbox = batched
+    assert (singles[2], sent) == (_PAGE, 1)
+    assert len(inbox) == 1 and isinstance(inbox[0], pa.Table), "the page did not reach the copy as one Arrow batch"
+    assert inbox[0].num_rows == _PAGE
+    assert len(singles[3]) == _PAGE and all(isinstance(m, CacheInvalidationMessage) for m in singles[3])
+    assert copy == singles[0], "the batched page left another copy than the page heard a key at a time"
+    assert read == singles[1] == _PAGE, "the batched page read other rows from L3 than the page a key at a time"
+    assert len(copy) == _PAGE + 2
+
+
+# --- a pass's CPU leaves the serving process (copy_key_work) -------------------------------------------------------
+
+
+#: the most keys a pass takes in this process, and the most row messages a turn of the loop drains: the follower's own
+#: measured bounds (copy_follower: the take's on the loop, a drain's run), restated so a test says what it holds them to
+_TAKEN_HERE = 500
+_A_TURN = 2_000
+
+
+@pytest.fixture
+def jobs() -> Iterator[list[str]]:
+    """the jobs the tests' worker process was sent, from the test's start."""
+    _WORKERS.jobs.clear()
+    yield _WORKERS.jobs
+    _WORKERS.jobs.clear()
+
+
+def _here(monkeypatch: pytest.MonkeyPatch, name: str, rows: Callable[..., int]) -> list[int]:
+    """each call of one of ``copy_key_work``'s cores the follower makes in this process (any thread): the rows it was
+    given. A call in the worker process is not seen. Set as the follower names it, so a follower that has no such core
+    (an older one) is seen to make none."""
+    seen: list[int] = []
+    real = getattr(copy_follower, name, None)
+
+    def watched(*args: Any) -> Any:
+        seen.append(rows(*args))
+        assert real is not None
+        return real(*args)
+
+    monkeypatch.setattr(copy_follower, name, watched, raising=False)
+    return seen
+
+
+async def test_a_large_pass_takes_its_keys_in_the_worker_process(
+    monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    """Flips if a pass's take of its keys heard (each key at each epoch once, those of a held scope left, the keys
+    sorted and placed) runs in the serving process past its bound: on a thread it took 84 ms of CPU at 100,000 keys and
+    1.06 s at 1,000,000 (2026-11-25), cores the pod's page serving needs. A small pass takes its keys here."""
+    (l3, log, lock, backend, follower), _registry = _world(workers=_WORKERS)
+    await _warmed((l3, log, lock, backend, follower), 2)
+    taken = _here(monkeypatch, "taken_of", lambda key, scope, files, heard, *rest: heard.num_rows)
+    count = _TAKEN_HERE * 6
+    await asyncio.to_thread(l3.put, _rows("IL", count, votes=3))
+    await asyncio.to_thread(log.commit, [("IL", i) for i in range(count)])
+    lock.version += 1
+    assert await follower.catch_up()
+    assert "taken_job" in jobs, f"the pass's {count} keys were not taken in the worker process: {jobs}"
+    assert not [rows for rows in taken if rows > _TAKEN_HERE], f"taken here: {taken}"
+    assert await asyncio.to_thread(lambda: _copy(backend) == l3.held())
+    jobs.clear()
+    l3.put([("IL", 0, 9)])
+    log.commit([("IL", 0)])
+    lock.version += 1
+    assert await follower.catch_up()
+    assert "taken_job" not in jobs, "a pass of one key went to the worker process: its round trip costs more"
+    assert await asyncio.to_thread(lambda: _copy(backend) == l3.held())
+
+
+async def test_a_whole_read_and_a_partition_past_the_bound_are_judged_in_the_worker_process(
+    monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    """Flips if a page of a whole read, or of a partition, past the bound has its scopes found and judged in the
+    serving process: on the loop a 200,000-row page took 6.5 ms, 19.7 ms with a scope held (2026-11-25). A first start
+    beside a write holding IL leaves IL's rows out (their flags the worker's), then reads IL once the write commits."""
+    lock = _Scopes()
+    page = INLINE_KEYS * 2
+    l3, log, backend, follower = _scoped_world(lock, page_size=page * 2, workers=_WORKERS)
+    await asyncio.to_thread(l3.put, _rows("VA", page) + _rows("IL", page))
+    await asyncio.to_thread(log.commit, [("VA", i) for i in range(page)] + [("IL", i) for i in range(page)])
+    whole = _here(monkeypatch, "whole_page_of", lambda scope, rows, held: rows.num_rows)
+    parts = _here(monkeypatch, "partition_page_of", lambda key, instants, scope, rows, held: rows.num_rows)
+    lock.held = frozenset({"state:IL"})
+    await follower.warm()
+    assert await follower.catch_up()
+    # the copy and L3 compared on a thread, as setup: 8,000 rows read and sorted on the loop held it 1.07 s on the pool host
+    # monad-1 (2026-11-25, _L3.held under _l3_of)
+    assert await asyncio.to_thread(lambda: _of(backend, "VA") == _l3_of(l3, "VA") and _of(backend, "IL") == [])
+    lock.held = None
+    lock.commit("state:IL")
+    assert await follower.catch_up()
+    assert await asyncio.to_thread(lambda: _copy(backend) == l3.held())
+    assert {"whole_page_job", "partition_page_job"} <= set(jobs), f"judged in the serving process: {jobs}"
+    assert not [rows for rows in (*whole, *parts) if rows >= INLINE_KEYS], f"here: {whole}, {parts}"
+
+
+async def test_a_partition_the_copy_holds_many_rows_of_is_judged_in_the_worker_process(
+    monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    """Flips if the copy's own rows of a load's partition, past the bound, have their scopes and keys found in the
+    serving process (the same work as a whole read's page, over a state's rows the copy holds)."""
+    count = INLINE_KEYS * 2
+    (l3, log, lock, backend, follower), _registry = _world(page_size=count, workers=_WORKERS)
+    await asyncio.to_thread(l3.put, _rows("OH", count))
+    await asyncio.to_thread(log.commit, [("OH", i) for i in range(count)])
+    await follower.warm()
+    assert await follower.catch_up()
+    jobs.clear()
+    mine = _here(monkeypatch, "partition_mine_of", lambda key, instants, scope, last, rows, held: rows.num_rows)
+    await asyncio.to_thread(l3.delete, [("OH", i) for i in range(0, count, 2)])
+    await asyncio.to_thread(l3.put, _rows("OH", count // 2, votes=4))
+    log.count += 1
+    token = f"inc:{log.count}"
+    log.records[token] = EpochChange(table=_TABLE, token=token, whole_table=True, partition={"state": "OH"})
+    lock.version += 1
+    assert await follower.catch_up()
+    assert await asyncio.to_thread(_copy, backend) == await asyncio.to_thread(l3.held)
+    assert {"partition_mine_job", "partition_page_job"} <= set(jobs), f"judged in the serving process: {jobs}"
+    assert not [rows for rows in mine if rows >= INLINE_KEYS], f"the copy's rows judged here: {mine}"
+
+
+async def test_the_keys_an_apply_replaced_are_made_distinct_for_the_checkpoint_in_the_worker_process(
+    monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    """Flips if the keys a table of no scope replaced (what a checkpoint patches its one part by) are made distinct in
+    the serving process past the bound: on the loop they held it 20 ms at 100,000 keys and 286 ms at 1,000,000
+    (2026-11-25). They are made beside the apply, and the checkpoint still gets them."""
+    l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
+    l3.put(_rows("VA", 10))
+    log.commit([("VA", i) for i in range(10)])
+    backend = _backend()
+    backend.initialize(_metadata())
+    tables = [FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS)]
+    checkpoints = CopyCheckpoints(
+        name="votes",
+        tables=tables,
+        backend=backend,
+        store=store,
+        pointers=pointers,
+        retire=store.retire,
+        owner="a",
+        part_rows=40,
+    )
+    registry = CollectionRegistry()
+    registry.follow_generation(_TABLE)
+    published = PublishedCopy(backend)
+    follower = CopyFollower(
+        registry,
+        tables,
+        published,
+        l3,
+        settled=lock.settled,
+        generation=log.current,
+        changes=log,
+        page_size=INLINE_KEYS * 4,
+        checkpoints=checkpoints,
+        drift_workers=_WORKERS,
+        queries=published.queries,
+    )
+    assert not await follower.start()
+    assert await follower.catch_up()
+    jobs.clear()
+    touched = _here(monkeypatch, "touched_of", lambda key, keys: keys.num_rows)
+    patched: list[int] = []
+    applied = checkpoints.applied
+
+    def counted(rows: int, touched_scopes: Any, keys: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if keys:
+            patched.append(keys[_TABLE].num_rows)
+        return applied(rows, touched_scopes, keys, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoints, "applied", counted)
+    count = INLINE_KEYS * 2
+    await asyncio.to_thread(l3.put, _rows("IL", count, votes=5))
+    await asyncio.to_thread(log.commit, [("IL", i) for i in range(count)])
+    lock.version += 1
+    assert await follower.catch_up()
+    assert "touched_job" in jobs, f"the keys replaced were made distinct in the serving process: {jobs}"
+    assert not [rows for rows in touched if rows >= INLINE_KEYS], f"made distinct here: {touched}"
+    assert patched == [count], "the checkpoint was not told each key the apply replaced, once"
+    # the checkpoint the apply made due is written beside the follower, its read of the copy on a thread: the test's
+    # end closes the copy's DuckDB, so it waits for the write first (left running, its thread's unregister met a
+    # closed connection: SIGSEGV in DuckDB's ClientContext::LockContext, brooks-14th-mbp, 2026-11-25)
+    await follower.checkpointed()
+    assert await asyncio.to_thread(_copy, backend) == await asyncio.to_thread(l3.held)
+
+
+class _ReadMessage(CacheInvalidationMessage):
+    """a row message that says when its table is read: the owner reads each message's once as it drains it."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "table" and _READS:
+            _READS[-1] += 1
+        return super().__getattribute__(name)
+
+
+#: while a test watches: the table reads of row messages in each turn of the loop, the newest last; empty otherwise
+_READS: list[int] = []
+
+
+async def test_messages_heard_while_a_pass_reads_are_drained_a_bounded_run_a_turn() -> None:
+    """Flips if the messages heard while a pass read are drained in one turn of the loop, however many: a run of row
+    messages read into Arrow took the loop 1.24 ms for 2,000, 78 ms for 200,000 (2026-11-25). Every drain of a pass
+    takes them :data:`~threetears.core.collections._A_TURN` at a time, and the next pass reads
+    their keys."""
+    lock = _Scopes()
+    registry = CollectionRegistry()
+    l3, log, backend, follower = _scoped_world(lock, registry=registry)
+    l3.put(_rows("VA", 5))
+    log.commit([("VA", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    count = _A_TURN * 4
+    await asyncio.to_thread(l3.put, _rows("IL", count, votes=6))
+    heard = await asyncio.to_thread(lambda: [_ReadMessage(table=_TABLE, ids=["IL", str(i)]) for i in range(count)])
+    l3.put([("VA", 1, 70)])
+    log.commit([("VA", 1)])
+    lock.commit("state:VA")
+    loop = asyncio.get_running_loop()
+
+    def turned() -> None:
+        # once a turn of the loop: the reads after it are the next turn's
+        if _READS:
+            _READS.append(0)
+            loop.call_soon(turned)
+
+    def tell_all() -> None:
+        # heard while the pass reads the stamp after its stage, before its last drains; its own reads not counted
+        for message in heard:
+            registry.tell_derived_caches(message)
+        _READS.append(0)
+        loop.call_soon(turned)
+
+    lock.on_read = (lock.reads + 2, tell_all)
+    try:
+        assert await follower.catch_up()
+        turns = list(_READS)
+    finally:
+        _READS.clear()
+    assert max(turns) <= _A_TURN, f"a turn drained {max(turns)} messages"
+    assert sum(turns) >= count, f"the messages were not all drained: {sum(turns)} of {count}"
+    lock.commit("state:IL")
+    assert await follower.catch_up()
+    assert await asyncio.to_thread(_copy, backend) == await asyncio.to_thread(l3.held)
+
+
+async def test_a_large_stage_is_cut_and_a_moved_scope_left_out_of_it_in_the_worker_process(
+    monkeypatch: pytest.MonkeyPatch, jobs: list[str]
+) -> None:
+    """Flips if a pass's stage past the bound has its keys' scopes found (``staged_of``), or a scope the stamp moved under is
+    found among its keys (``leaving_keys_of``) and taken out of its bookkeeping (``without_keys_of``), in the serving
+    process: on a thread they took 6.3 ms, 14.7 ms and 12.6 ms of its CPU at 100,000 keys and 64 ms, 163 ms and 156 ms
+    at 1,000,000 (2026-11-25). The moved scope's keys still leave the change and the rest applies."""
+    lock = _Scopes()
+    count = INLINE_KEYS
+    l3, log, backend, follower = _scoped_world(lock, page_size=count * 2)
+    await asyncio.to_thread(l3.put, _rows("VA", count) + _rows("IL", count))
+    await asyncio.to_thread(log.commit, [("VA", i) for i in range(count)] + [("IL", i) for i in range(count)])
+    await follower.warm()
+    assert await follower.catch_up()
+    settled_va = await asyncio.to_thread(_of, backend, "VA")
+    jobs.clear()
+    seen = {
+        name: _here(monkeypatch, name, lambda key, *rest: sum(getattr(t, "num_rows", 0) for t in rest))
+        for name in ("staged_of", "leaving_keys_of", "without_keys_of")
+    }
+    await asyncio.to_thread(l3.put, _rows("VA", count, votes=4) + _rows("IL", count, votes=5))
+    await asyncio.to_thread(log.commit, [("VA", i) for i in range(count)] + [("IL", i) for i in range(count)])
+    lock.commit("state:VA", "state:IL")
+
+    def moves() -> None:
+        # between the pass's two reads of the record: another load commits VA
+        l3.put([("VA", 1, 41)])
+        log.commit([("VA", 1)])
+        lock.commit("state:VA")
+
+    lock.on_read = (lock.reads + 2, moves)
+    assert await follower.catch_up()
+    assert await asyncio.to_thread(_of, backend, "IL") == await asyncio.to_thread(_l3_of, l3, "IL")
+    assert await asyncio.to_thread(_of, backend, "VA") == settled_va
+    assert {"staged_scopes_job", "leaving_keys_job", "without_keys_job"} <= set(jobs), f"cut here: {jobs}"
+    assert not [name for name, calls in seen.items() if calls], f"cut here: {seen}"
+    lock.on_read = None
+    assert await follower.catch_up()
+    assert await asyncio.to_thread(_copy, backend) == await asyncio.to_thread(l3.held)
+
+
+async def test_a_checkpoint_pinned_behind_the_last_change_pins_again_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a checkpoint whose pinned state missed the last change (an apply landed while it pinned) is written
+    from it, claiming a change it does not hold, or holds the event loop while it pins again. The stale pin is let go
+    and the state pinned again (a lease and its mark file, read on a thread): the loop is never late, and the checkpoint
+    is written from the fresh state."""
+    l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
+    l3.put(_rows("VA", 200))
+    log.commit([("VA", i) for i in range(200)])
+    _backend_of, writer, _ = _replica(l3, log, lock, store, pointers, "a", ratio=0.0)
+    assert not await writer.start()
+    assert await writer.catch_up()
+    await writer.checkpointed()
+    pinned = CopyQueries.current
+    pins: list[int | None] = []
+
+    async def behind(self: CopyQueries) -> CopyVersion:
+        # the first pin holds a change before the last applied (its mark read none): the checkpoint pins again
+        version = await pinned(self)
+        pins.append(version.mark)
+        if len(pins) == 1:
+            version.mark = None
+        return version
+
+    monkeypatch.setattr(CopyQueries, "current", behind)
+    late = 0.0
+
+    async def tick() -> None:
+        nonlocal late
+        while True:
+            began = time.monotonic()
+            await asyncio.sleep(0.01)
+            late = max(late, time.monotonic() - began - 0.01)
+
+    ticker = asyncio.create_task(tick())
+    l3.put([("VA", 7, 70)])
+    log.commit([("VA", 7)])
+    lock.version += 1
+    assert await writer.catch_up()
+    await writer.checkpointed()
+    ticker.cancel()
+    await asyncio.gather(ticker, return_exceptions=True)
+
+    assert late < 0.5, f"the event loop was {late:.2f} s late: a pin waited for a slot on it"
+    assert _pointer_seq(pointers) == 2, "the checkpoint was not written"
+    assert len(pins) == 2, f"the checkpoint pinned {len(pins)} times, not once again after the stale pin"
+    writer.stop()
+
+
+class _HeldStore(_Store):
+    """:class:`_Store` whose puts wait until let go: a checkpoint's write held part way."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.holding = False
+        self.entered = asyncio.Event()
+        self.go = asyncio.Event()
+
+    async def put(self, name: str, data: bytes) -> None:
+        if self.holding:
+            self.entered.set()
+            await self.go.wait()
+        await super().put(name, data)
+
+
+class _LendingPointers(_Pointers):
+    """:class:`_Pointers` holding a table lent to it: what the follower holds, through its checkpoints, and nothing
+    else does."""
+
+    def __init__(self, lent: Any) -> None:
+        super().__init__()
+        self.lent = lent
+
+
+@pytest.fixture
+def _collector_off() -> Iterator[None]:
+    """the cycle collector off for the test: only reference counting frees anything."""
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was:
+            gc.enable()
+
+
+@pytest.mark.usefixtures("_collector_off")
+async def test_a_follower_stopped_while_it_writes_a_checkpoint_is_freed_by_reference_counting(tmp_path: Path) -> None:
+    """Flips if a follower stopped while it writes a checkpoint is left in a reference cycle: the cancelled write's
+    task keeps the CancelledError that left its coroutine, whose traceback holds the write's frame, which holds the
+    follower (follower -> task -> error -> traceback -> frame -> follower). Only a full collection freed it, and with
+    it the version it held mapped: a pod that runs none (reports' ``pod.interpreter``, 2026-11-25) kept both for good.
+    With the collector off, the stopped follower goes when let go, and its mapped version with it."""
+    shared = SharedArrowStore(tmp_path / "shm", max_bytes=8 << 20)
+    shared.publish("v1", {"t": pa.table({"a": list(range(100))})})
+    # the version the follower holds mapped, as a copy published as shared Arrow does: a table lent past its
+    # mapping's close keeps its files mapped, and the version's lock held, until the last buffer over them is freed.
+    # Lent to what the follower alone holds: its checkpoints' pointer bucket
+    with MappedTables("v1", shared.root / "versions" / "v1", lock=False, pin=True) as mapped:
+        pointers = _LendingPointers(mapped.tables["t"])
+    del mapped
+    l3, log, lock, store = _L3(), _Log(), _Seqlock(), _HeldStore()
+    l3.put(_rows("VA", 200))
+    log.commit([("VA", i) for i in range(200)])
+    _, writer, checkpoints = _replica(l3, log, lock, store, pointers, "a", ratio=0.0)
+    del pointers
+    assert not await writer.start()
+    assert await writer.catch_up()
+    await writer.checkpointed()
+    store.holding = True
+    l3.put([("VA", 7, 70)])
+    log.commit([("VA", 7)])
+    lock.version += 1
+    assert await writer.catch_up()
+    await asyncio.wait_for(store.entered.wait(), timeout=10)
+    writer.stop()
+    await writer.checkpointed()
+    for _ in range(3):
+        await asyncio.sleep(0)  # the write's end runs its callbacks
+
+    gone = weakref.ref(writer)
+    del writer, checkpoints
+    assert gone() is None, "the stopped follower was left in a reference cycle"
+    shared.publish("v2", {"t": pa.table({"a": [1]})})
+    shared.settle()
+    assert "v1" not in shared.versions(), "the stopped follower's mapped version is still mapped"

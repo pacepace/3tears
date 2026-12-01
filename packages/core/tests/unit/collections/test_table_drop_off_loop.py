@@ -88,10 +88,12 @@ class TestNoRowIsServedOnceTheDropIsAnnounced:
         assert collection.exists_in_cache_sync("fresh")
 
 
+# bounds its own time on the host (turn_holds): run apart, never beside other work (tests/timing_suite.py)
+@pytest.mark.loop_timing
 class TestTheDropHoldsNoTurnOfTheLoop:
     async def test_dropping_100k_rows_holds_no_turn_long(self) -> None:
         collection, l1 = _cached_collection()
-        _cache(l1, 100_000)
+        await asyncio.to_thread(_cache, l1, 100_000)
         with turn_holds() as holds:
             assert collection.drop_cached_table() is None
             assert await collection.table_drops_settled() == 100_000
@@ -101,7 +103,7 @@ class TestTheDropHoldsNoTurnOfTheLoop:
 
     async def test_with_a_listener_every_key_is_heard_and_no_turn_is_long(self) -> None:
         collection, l1 = _cached_collection()
-        keys = _cache(l1, 100_000)
+        keys = await asyncio.to_thread(_cache, l1, 100_000)
         heard: list[Any] = []
         collection.add_l1_change_listener(heard.append)
         with turn_holds() as holds:
@@ -236,11 +238,13 @@ def _cache_states(l1: SQLiteBackend, per_state: int) -> None:
 
 
 class TestAPrefixDropHoldsNoTurnOfTheLoop:
+    # bounds its own time on the host (turn_holds): run apart, never beside other work (tests/timing_suite.py)
+    @pytest.mark.loop_timing
     async def test_dropping_a_100k_row_prefix_holds_no_turn_long_and_leaves_the_other_state(self) -> None:
         """Flips if a prefix drop reads L1's keys under it, or evicts them, on the event loop (the loop answered
         nothing else for that long), or drops a row outside the prefix."""
         collection, l1 = _prefixed_collection()
-        _cache_states(l1, 100_000)
+        await asyncio.to_thread(_cache_states, l1, 100_000)
         heard: list[Any] = []
         collection.add_l1_change_listener(heard.append)
         with turn_holds() as holds:

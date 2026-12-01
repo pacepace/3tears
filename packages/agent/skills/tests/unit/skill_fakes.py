@@ -63,7 +63,6 @@ class FakeSkillsCollection(AgentSkillCollection):
         return AgentSkillEntity(dict(row), is_new=False, collection=None)
 
     async def delete(self, entity_id: Any, *, conn: Any = None) -> bool:
-        del conn
         agent_id, skill_id = entity_id
         self.rows.pop((agent_id, skill_id), None)
         return True

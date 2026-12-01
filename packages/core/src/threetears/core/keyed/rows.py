@@ -34,14 +34,21 @@ dicts (:func:`read_keyed`) or the Arrow table (:func:`read_keyed_arrow`, parsed 
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from operator import itemgetter
 from typing import Any, Literal, overload
 
-from threetears.core.backends.arrow_reply import l3_fetch_arrow
+from threetears.core.backends.arrow_reply import (
+    counted_type,
+    flag_type,
+    l3_fetch_arrow,
+    without_counted,
+    without_full_groups,
+)
 from threetears.core.backends.protocol import L3AnswerCutError
-from threetears.core.keyed.binding import binder_for
+from threetears.core.keyed.binding import binder_for, key_chunks_off_loop
+from threetears.core.keyed.page import newest_listing
 from threetears.core.keyed._filters import (
     Derived,
     Fragment,
@@ -49,9 +56,14 @@ from threetears.core.keyed._filters import (
     Selected,
     binds_native_arrays,
     by_conditions,
+    live_only,
+    live_read,
     narrowing,
+    newest_of,
+    newest_sent,
     reads_yugabyte,
     relation,
+    renumbered,
     sent_by,
 )
 from threetears.core.sql_fragments import quote_identifier
@@ -68,9 +80,16 @@ from threetears.interfaces.keyed.rows import (
     KeyValues,
     KeyTooWide,
     declared_key,
-    key_chunks,
     keyed_read_statement,
 )
+from threetears.interfaces.keyed.keys import (
+    NEWEST_KEPT,
+    NEWEST_LIVE,
+    NEWEST_VERSIONS,
+    newest_page_statement,
+    next_newest_keys,
+)
+from threetears.interfaces.keyed.page import Sort, next_past
 
 __all__ = [
     "ANY_ROWS_CAP",
@@ -114,6 +133,290 @@ class _Fit:
 def _sliced(keys: KeyChunk, start: int, stop: int | None = None) -> KeyChunk:
     """keys ``start`` to ``stop`` of a chunk, each column sliced (an Arrow column's slice copies nothing)."""
     return tuple(column[start:stop] for column in keys)
+
+
+#: the SQL types whose key values a prefix batch pins as they are (a prefix read a range at a time,
+#: :func:`_prefix_scope`): a text array's value is the column's own; any other column's value is its type's (an Arrow
+#: column of the type), never text cast back
+_TEXT_CASTS = frozenset({"text", "varchar", "character varying"})
+
+
+def _reads_prefix_scopes(newest: Any, keys: KeyBatch, yugabyte: bool) -> bool:
+    """whether a keyed read is a batch of a versioned table's key prefixes on YugabyteDB, bound as arrays: each of
+    its keys a scope of many keys (a state's geographies), whose batched ``DISTINCT ON`` sorts every version of the
+    scopes it names. WHY bounded apart (2026-11-25): sized by keys like a batch of whole keys, its first statement
+    named :data:`~threetears.interfaces.keyed.keys._NEWEST_FIRST_KEYS` prefixes and sorted all their scopes' versions
+    in one statement, past any ``work_mem`` (pods have no scratch volume: no disk spill, by design)."""
+    width = len(keys.columns)
+    return (
+        newest is not None
+        and yugabyte
+        and not keys.as_list
+        and not keys.null_safe
+        and width < len(newest.key)
+        and tuple(newest.key[:width]) == tuple(keys.columns)
+    )
+
+
+def _prefix_pins(keys: KeyBatch, chunk: KeyChunk, at: int = 0) -> dict[str, Any] | None:
+    """the prefix a chunk names at ``at`` as pins (column -> value), or None for a value bound as text for a column
+    of another type (a read that names it so is read as a batch)."""
+    pins: dict[str, Any] = {}
+    for index, column in enumerate(keys.columns):
+        value = chunk[index][at]
+        value = value.as_py() if hasattr(value, "as_py") else value
+        if isinstance(value, str) and keys.cast(index).lower() not in _TEXT_CASTS:
+            return None
+        pins[column] = value
+    return pins
+
+
+def _chunk_prefixes(keys: KeyBatch, chunk: KeyChunk) -> list[dict[str, Any]] | None:
+    """every prefix a chunk names, each as pins (:func:`_prefix_pins`), in order; None when one is bound as text for
+    a column of another type. Function-local, one a prefix of a chunk already sized (:class:`_NewestSizing`): a
+    statement's branches are written from them, one a prefix (:func:`_scopes_statement`)."""
+    prefixes: list[dict[str, Any]] = []
+    for at in range(len(chunk[0])):
+        pins = _prefix_pins(keys, chunk, at)
+        if pins is None:
+            return None
+        prefixes.append(pins)
+    return prefixes
+
+
+def _scopes_statement(
+    newest: Any,
+    table: str,
+    columns: Sequence[str | Selected],
+    by: Mapping[str, Any],
+    prefixes: Sequence[Mapping[str, Any]],
+    where: Sequence[Fragment],
+    keys: int,
+) -> tuple[str, list[Any]]:
+    """several prefixes' first listing statements in one, each under its own ``LIMIT``: ``(<prefix 1's>) UNION ALL
+    (<prefix 2's>) ...``, each :func:`~threetears.interfaces.keyed.keys.newest_page_statement` with its prefix pinned
+    inside the ``DISTINCT ON`` and ``keys`` its keys at most, so the statement reads at most ``keys`` keys of any
+    prefix, however big, never one prefix's whole scope sorted beside the rest.
+
+    :return: the statement and its parameters
+    :rtype: tuple[str, list[Any]]
+    """
+    order = [Sort(column, cast=None) for column in newest.key]
+    branches: list[str] = []
+    params: list[Any] = []
+    for pins in prefixes:
+        built = newest_page_statement(
+            newest,
+            table,
+            columns=columns,
+            by={**by, **pins},
+            order=order,
+            keys=keys,
+            past=None,
+            by_row=False,
+            where=where,
+        )
+        assert built is not None  # noqa: S101 -- a key's own order is always the listing's
+        sql, values = built
+        branches.append(f"({renumbered(Fragment(sql, tuple(values)), len(params))})")
+        params += values
+    return " UNION ALL ".join(branches), params
+
+
+async def _prefix_scopes(
+    conn: Any,
+    newest: Any,
+    table: str,
+    columns: Sequence[str | Selected],
+    by: Mapping[str, Any],
+    prefixes: Sequence[Mapping[str, Any]],
+    where: Sequence[Fragment],
+    page: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """several prefixes' rows, a prefix's keys at most ``page`` in one statement (:func:`_scopes_statement`), each
+    prefix that filled its ``page`` then read alone a range at a time (:func:`_prefix_scope`): so a batch of prefixes
+    is sized per prefix, and one big prefix among small ones is paged, never sorted whole beside them. WHY
+    (2026-11-25): a batch of prefixes sized by the versions its first prefix read named as many as that held; one
+    big prefix among them was read whole in the batch's one ``DISTINCT ON``, past any ``work_mem``. And the versions
+    read, which size the next batch."""
+    prefix = list(prefixes[0])
+    named = {column if isinstance(column, str) else column.alias for column in columns}
+    hidden = frozenset(column for column in newest.key if column not in named)
+    read = [*columns, *sorted(hidden)]
+    sql, params = _scopes_statement(newest, table, read, by, prefixes, where, page)
+    answered = await newest_sent(conn, newest, True, batch=False).fetch(sql, *params)
+    held: dict[tuple[Any, ...], int] = {}
+    for row in answered:
+        named_by = tuple(row[column] for column in prefix)
+        held[named_by] = held.get(named_by, 0) + 1
+    full = {named_by for named_by, keys in held.items() if keys >= page}
+    dropped = _NEWEST_ROWS | hidden
+    rows: list[dict[str, Any]] = []
+    versions = 0
+    for row in answered:
+        if tuple(row[column] for column in prefix) in full:
+            continue
+        versions += int(row[NEWEST_VERSIONS])
+        if row[NEWEST_KEPT]:
+            rows.append({name: value for name, value in dict(row).items() if name not in dropped})
+    for pins in prefixes:
+        if tuple(pins[column] for column in prefix) in full:
+            listed = await _prefix_scope(conn, newest, table, columns, by, pins, where, page)
+            assert listed is not None  # noqa: S101 -- a key's own order is always the listing's
+            rows.extend(listed[0])
+            versions += listed[1]
+    return rows, versions
+
+
+async def _prefix_scopes_arrow(
+    conn: Any,
+    newest: Any,
+    table: str,
+    columns: Sequence[str | Selected],
+    types: Mapping[str, Any],
+    by: Mapping[str, Any],
+    prefixes: Sequence[Mapping[str, Any]],
+    where: Sequence[Fragment],
+    page: int,
+) -> tuple[list[Any], int] | None:
+    """:func:`_prefix_scopes`, the statement's rows one Arrow table (each full prefix told apart by Arrow's own group
+    count and anti-join, :func:`~threetears.core.backends.arrow_reply.without_full_groups`; no row a Python object);
+    None when the read's columns leave out a key column, which tells a row's prefix apart and seeks past its last key
+    (such a read is read as a batch)."""
+    named = [column if isinstance(column, str) else column.alias for column in columns]
+    if any(column not in named or column not in types for column in newest.key):
+        return None
+    prefix = list(prefixes[0])
+    fetched = {**types, NEWEST_KEPT: flag_type(), NEWEST_VERSIONS: counted_type()}
+    sql, params = _scopes_statement(newest, table, columns, by, prefixes, where, page)
+    answered = await l3_fetch_arrow(newest_sent(conn, newest, True, batch=False), sql, *params, types=fetched)
+    rest, full = without_full_groups(answered, prefix, page)
+    counted, versions = without_counted(rest, NEWEST_VERSIONS)
+    tables = [counted.filter(counted.column(NEWEST_KEPT)).drop_columns([NEWEST_KEPT])]
+    # the full prefixes alone made pins: one a prefix that filled its page, each read again on its own
+    for pins in full.to_pylist():
+        listed = await _prefix_scope_arrow(conn, newest, table, columns, types, by, pins, where, page)
+        if listed is None:
+            return None
+        tables.extend(listed[0])
+        versions += listed[1]
+    return tables, versions
+
+
+async def _prefix_scope(
+    conn: Any,
+    newest: Any,
+    table: str,
+    columns: Sequence[str | Selected],
+    by: Mapping[str, Any],
+    pins: Mapping[str, Any],
+    where: Sequence[Fragment],
+    page: int,
+) -> tuple[list[dict[str, Any]], int] | None:
+    """one prefix's rows read a range of its keys at a time, in the key's order
+    (:func:`~threetears.core.keyed.page.newest_listing`: the prefix pinned and the cursor inside the ``DISTINCT ON``,
+    each statement's ``LIMIT`` the keys that hold :data:`~threetears.interfaces.keyed.keys._NEWEST_ROWS_A_READ`
+    versions at the versions a key the one before read), so a scope of any size is read in bounded statements, each
+    seeking past the pinned lead; and the versions read, which size the next batch."""
+    rest = [column for column in newest.key if column not in pins]
+    named = {column if isinstance(column, str) else column.alias for column in columns}
+    hidden = frozenset(column for column in rest if column not in named)
+    order = [Sort(column, cast=None) for column in newest.key]
+    read = [*columns, *sorted(hidden)]
+    return await newest_listing(conn, newest, table, read, {**by, **pins}, order, None, None, (), where, page, hidden)
+
+
+async def _prefix_scope_arrow(
+    conn: Any,
+    newest: Any,
+    table: str,
+    columns: Sequence[str | Selected],
+    types: Mapping[str, Any],
+    by: Mapping[str, Any],
+    pins: Mapping[str, Any],
+    where: Sequence[Fragment],
+    page: int,
+) -> tuple[list[Any], int] | None:
+    """:func:`_prefix_scope`, each statement's rows one Arrow table (kept by Arrow's own filter, its versions by
+    Arrow's sum, no row a Python object); None when the read's columns leave out a key column past the prefix, whose
+    Arrow type it cannot name for its cursor (such a read is read as a batch)."""
+    rest = [column for column in newest.key if column not in pins]
+    if any(column not in types for column in rest):
+        return None
+    order = [Sort(column, cast=None) for column in newest.key]
+    fetched = {**types, NEWEST_KEPT: flag_type(), NEWEST_VERSIONS: counted_type()}
+    sender = newest_sent(conn, newest, True, batch=False)
+    tables: list[Any] = []
+    total = 0
+    past: list[Any] | None = None
+    asked = next_newest_keys(0, 0, page)
+    while True:
+        built = newest_page_statement(
+            newest,
+            table,
+            columns=columns,
+            by={**by, **pins},
+            order=order,
+            keys=asked,
+            past=past,
+            by_row=False,
+            where=where,
+        )
+        assert built is not None  # noqa: S101 -- a key's own order is always the listing's
+        sql, params = built
+        answered = await l3_fetch_arrow(sender, sql, *params, types=fetched)
+        counted, versions = without_counted(answered, NEWEST_VERSIONS)
+        total += versions
+        tables.append(counted.filter(counted.column(NEWEST_KEPT)).drop_columns([NEWEST_KEPT]))
+        if answered.num_rows < asked:
+            return tables, total
+        # past the last key read, kept or not: one row's key, read off the table
+        last = answered.slice(answered.num_rows - 1, 1).select(rest).to_pylist()[0]
+        past = next_past(order, {**pins, **last})
+        asked = next_newest_keys(answered.num_rows, versions, page)
+
+
+#: the columns a newest listing statement answers beside each row, never handed to the caller
+_NEWEST_ROWS = frozenset({NEWEST_KEPT, NEWEST_LIVE, NEWEST_VERSIONS})
+
+
+class _NewestSizing:
+    """how many keys a versioned batch on YugabyteDB asks for: its first
+    :data:`~threetears.interfaces.keyed.keys._NEWEST_FIRST_KEYS` (the budget at the measured worst, 50 versions a key),
+    each later one as many as hold
+    :data:`~threetears.interfaces.keyed.keys._NEWEST_ROWS_A_READ` versions at the versions a key the one before read
+    (:func:`~threetears.interfaces.keyed.keys.next_newest_keys`), so the batch's sort of every version of its keys
+    never outgrows its ``work_mem``. Local to one read."""
+
+    def __init__(self, asked: int, *, first: int | None = None) -> None:
+        self._asked = asked
+        # a batch of key prefixes knows nothing yet of how many keys a prefix holds: its first statement names one
+        self.keys = next_newest_keys(0, 0, asked) if first is None else first
+
+    def read(self, keys: int, versions: int) -> None:
+        """learn from a batch: ``keys`` named, ``versions`` read of the keys it answered."""
+        self.keys = next_newest_keys(keys, versions, self._asked)
+
+
+async def _chunks(keys: KeyBatch, batch: int, binder: Any, sizing: _NewestSizing | None) -> Iterable[KeyChunk]:
+    """the read's chunks of distinct keys: ``batch`` a chunk (:func:`key_chunks_off_loop`), or, for a versioned batch
+    sized by its versions, as many as ``sizing`` asks for each in turn. Either way a large Arrow batch's distinct keys
+    are found in a worker process, never on the loop (``key_chunks_off_loop``)."""
+    if sizing is None:
+        return await key_chunks_off_loop(keys, batch, binder)
+    # every distinct key as one chunk, off the loop as any other read's; the sized chunks are zero-copy slices of it
+    whole = await key_chunks_off_loop(keys, max(1, len(keys.keys[0]) if keys.keys else 1), binder)
+    return _sized(whole[0], sizing) if whole else ()
+
+
+def _sized(unique: KeyChunk, sizing: _NewestSizing) -> Iterator[KeyChunk]:
+    """``unique``'s keys, as many a chunk as ``sizing`` asks for when each chunk is taken."""
+    total = len(unique[0])
+    start = 0
+    while start < total:
+        size = sizing.keys
+        yield tuple(column[start : start + size] for column in unique)
+        start += size
 
 
 async def _read_split(
@@ -237,24 +540,56 @@ async def read_keyed(
     :raises KeyTooWide: when one key alone reaches ``row_cap``
     """
     binder = binder_for(conn, keys)
-    statement = keyed_read_statement(table, columns, keys, by or {}, lock, where, binder)
+    newest = newest_of(conn, table)
+    # a versioned table's newest live versions (the statement's newest form), a stamped one's live rows alone
+    statement = keyed_read_statement(
+        table, columns, keys, by or {}, lock, live_only(conn, table, where), binder, newest
+    )
     natively = binds_native_arrays(conn)
-    # asked only where it changes the statement: a batch of several key columns (its bounds, PostgreSQL's alone)
-    yugabyte = len(keys.columns) > 1 and not keys.as_list and await reads_yugabyte(conn)
+    # asked only where it changes the statement: a batch of several key columns (its bounds, PostgreSQL's alone), or
+    # any batch of a versioned table (a batched DISTINCT ON on YugabyteDB, a LATERAL seek a key on PostgreSQL)
+    yugabyte = (newest is not None or len(keys.columns) > 1) and not keys.as_list and await reads_yugabyte(conn)
+    counted = statement.counted(yugabyte)
 
     async def fetch(chunk: KeyChunk) -> list[Any]:
         sql, params = statement.render(chunk, natively, yugabyte)
-        return list(await sent_by(conn).fetch(sql, *params))
+        return list(await newest_sent(conn, newest, yugabyte).fetch(sql, *params))
 
     rows: list[Any] = []
     fit = _Fit()
-    for chunk in key_chunks(keys, key_batch_for(conn) if batch is None else batch, binder):
+    asked = key_batch_for(conn) if batch is None else batch
+    scopes = _reads_prefix_scopes(newest, keys, yugabyte) and isinstance(table, str)
+    sizing = _NewestSizing(asked, first=1 if scopes else None) if counted else None
+    for chunk in await _chunks(keys, asked, binder, sizing):
+        prefixes = _chunk_prefixes(keys, chunk) if scopes else None
+        if prefixes and sizing is not None and isinstance(table, str):
+            page = max(1, (row_cap - 1) if row_cap is not None else asked)
+            if len(prefixes) == 1:
+                # one prefix alone: read a range of its keys at a time, never its whole scope in one sort
+                listed = await _prefix_scope(conn, newest, table, columns, by or {}, prefixes[0], where, page)
+                assert listed is not None  # noqa: S101 -- a key's own order is always the listing's
+            else:
+                # several: each under its own LIMIT, a prefix that fills it read alone a range at a time
+                listed = await _prefix_scopes(conn, newest, table, columns, by or {}, prefixes, where, page)
+            rows.extend(listed[0])
+            sizing.read(len(prefixes), listed[1])
+            continue
+        versions = 0
         for answered in await _read_split(fetch, len, chunk, row_cap, table, fit):
-            if records:
+            if counted:
+                # the versions each key read sizes the next batch; the count is the read's own, never a column of
+                # the rows answered
+                versions += sum(row[NEWEST_VERSIONS] for row in answered)
+                rows.extend(
+                    {name: value for name, value in dict(row).items() if name != NEWEST_VERSIONS} for row in answered
+                )
+            elif records:
                 rows.extend(answered)
             else:
                 # mapped, not a generator: a row a call less, at a page's 6,000 rows a millisecond
                 rows.extend(map(dict, answered))
+        if sizing is not None:
+            sizing.read(len(chunk[0]), versions)
     return rows
 
 
@@ -269,6 +604,7 @@ async def read_keyed_arrow(
     row_cap: int | None = None,
     columns: Sequence[str | Selected] | None = None,
     where: Sequence[Fragment] = (),
+    with_gone: bool = False,
 ) -> list[Any]:
     """:func:`read_keyed`, each statement's answer one Arrow table: the same statements, the rows never Python
     objects (the rail's proxy parses its reply off the interpreter lock).
@@ -292,27 +628,68 @@ async def read_keyed_arrow(
     :ptype columns: Sequence[str | Selected] | None
     :param where: filters beside the key, as :func:`read_keyed` takes them
     :ptype where: Sequence[Fragment]
+    :param with_gone: read the table as stored, as ``copy_keyed(with_gone=True)`` does: a versioned table's every
+        version and gone marker, a stamped one's gone rows too. Quiet-time cleanup alone, which reads the versions it
+        removes (:mod:`~threetears.core.collections.quiet_cleanup`); every other read sees live rows alone
+    :ptype with_gone: bool
     :return: one ``pyarrow.Table`` a statement, in the order read
     :rtype: list[pyarrow.Table]
     :raises ValueError: as :func:`read_keyed`
     :raises KeyTooWide: when one key alone reaches ``row_cap``
     """
     binder = binder_for(conn, keys)
+    # a versioned table's newest live versions (the statement's newest form), a stamped one's live rows alone; as
+    # stored for a read of the versions themselves
+    newest = None if with_gone else newest_of(conn, table)
     statement = keyed_read_statement(
-        table, list(types) if columns is None else columns, keys, by or {}, None, where, binder
+        table,
+        list(types) if columns is None else columns,
+        keys,
+        by or {},
+        None,
+        tuple(where) if with_gone else live_only(conn, table, where),
+        binder,
+        newest,
     )
     natively = binds_native_arrays(conn)
     # asked only where it changes the statement, as read_keyed asks it
-    yugabyte = len(keys.columns) > 1 and not keys.as_list and await reads_yugabyte(conn)
+    yugabyte = (newest is not None or len(keys.columns) > 1) and not keys.as_list and await reads_yugabyte(conn)
+    counted = statement.counted(yugabyte)
+    fetched = {**types, NEWEST_VERSIONS: counted_type()} if counted else types
 
     async def fetch(chunk: KeyChunk) -> Any:
         sql, params = statement.render(chunk, natively, yugabyte)
-        return await l3_fetch_arrow(conn, sql, *params, types=types)
+        return await l3_fetch_arrow(newest_sent(conn, newest, yugabyte), sql, *params, types=fetched)
 
     tables: list[Any] = []
     fit = _Fit()
-    for chunk in key_chunks(keys, key_batch_for(conn) if batch is None else batch, binder):
-        tables += await _read_split(fetch, lambda answered: int(answered.num_rows), chunk, row_cap, table, fit)
+    asked = key_batch_for(conn) if batch is None else batch
+    scopes = _reads_prefix_scopes(newest, keys, yugabyte) and isinstance(table, str)
+    sizing = _NewestSizing(asked, first=1 if scopes else None) if counted else None
+    for chunk in await _chunks(keys, asked, binder, sizing):
+        prefixes = _chunk_prefixes(keys, chunk) if scopes else None
+        if prefixes and sizing is not None and isinstance(table, str):
+            page = max(1, (row_cap - 1) if row_cap is not None else asked)
+            selected = list(types) if columns is None else columns
+            # one prefix alone read a range of its keys at a time; several each under its own LIMIT, a prefix that
+            # fills it read alone (_prefix_scopes)
+            listed = (
+                await _prefix_scope_arrow(conn, newest, table, selected, types, by or {}, prefixes[0], where, page)
+                if len(prefixes) == 1
+                else await _prefix_scopes_arrow(conn, newest, table, selected, types, by or {}, prefixes, where, page)
+            )
+            if listed is not None:
+                tables.extend(listed[0])
+                sizing.read(len(prefixes), listed[1])
+                continue
+        versions = 0
+        for answered in await _read_split(fetch, lambda answered: int(answered.num_rows), chunk, row_cap, table, fit):
+            if counted:
+                answered, read = without_counted(answered, NEWEST_VERSIONS)
+                versions += read
+            tables.append(answered)
+        if sizing is not None:
+            sizing.read(len(chunk[0]), versions)
     return tables
 
 
@@ -424,12 +801,13 @@ async def any_rows(
     if not columns:
         raise ValueError(f"a bounded look of {table} reads at least one column")
     conditions, params = by_conditions(by or {}, alias="t")
-    for fragment in where:
+    read_from, guarded = live_read(conn, table, where)
+    for fragment in guarded:
         conditions.append(narrowing(fragment, len(params)))
         params += list(fragment.params)
     clause = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     selected = ", ".join(f"t.{quote_identifier(column)}" for column in columns)
     rows = await sent_by(conn).fetch(
-        f"SELECT {selected} FROM {relation(table, 't', params)}{clause} LIMIT {limit}", *params
+        f"SELECT {selected} FROM {relation(read_from, 't', params)}{clause} LIMIT {limit}", *params
     )
     return [dict(row) for row in rows]

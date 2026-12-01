@@ -23,10 +23,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
+from packages.core.tests.unit.collections.epoch_range_db import RESULTS, RUNS, STAMPED, VERSIONED, RangeDb
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.lost_writes import WriteBackstop, WriterBeats
 from threetears.core.coordination.lease import KVLease
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.utils.write_ledger import CLOCK_SKEW, WRITE_GRACE, WriteLedger
@@ -50,44 +53,22 @@ def _at(seconds: float) -> datetime:
     return datetime.fromtimestamp(seconds, tz=UTC)
 
 
-class _Record(tuple[Any, ...]):
-    """a row of ``noted_rows_since``'s statement, read by position or by name."""
-
-    _FIELDS = (
-        "current_ring",
-        "switch_no",
-        "previous_switched_at",
-        "wait_seconds",
-        "writes_previous_until",
-        "noted",
-        "ring_row",
-        "key_text",
-        "keys",
-        "columns",
-        "tenant",
-    )
-
-    def __getitem__(self, item: Any) -> Any:
-        return super().__getitem__(self._FIELDS.index(item) if isinstance(item, str) else item)
-
-
-class _Pool:
-    """the catalogue (one switched table, in the platform schema) and the ring, answering one keyed note of ``x``."""
+class _Pool(RangeDb):
+    """the database: one stamped table in the platform schema, holding one row ``(CA, x)`` written as the dead
+    writer's window began; each window read is the epoch range its bucket reads bind."""
 
     def __init__(self) -> None:
-        self.windows: list[tuple[Any, ...]] = []
+        super().__init__()
+        self.declared = {STAMPED: RUNS}
+        self.stamped("CA", "x", 3, int(_START * 1000) << 15)
 
-    async def fetch(self, query: str, *args: Any) -> list[Any]:
-        if "pg_trigger" in query:
-            return [{"table_schema": "platform", "table_name": _TABLE}]
-        if "current_ring" in query:
-            self.windows.append(args)
-            epoch = _at(0)
-            return [_Record((0, 0, epoch, 60.0, epoch, True, True, "x", ["x"], None, None))]
-        return []
-
-    async def execute(self, query: str, *args: Any) -> str:
-        raise AssertionError(f"recovery writes nothing to L3: {query}")
+    @property
+    def windows(self) -> list[tuple[int, int]]:
+        """each window read, as its floor and ceiling: one a pass, however many buckets it reads."""
+        bounds = {
+            tuple(arg for arg in args if isinstance(arg, int) and arg > 1 << 40) for _, args in self.data_reads(STAMPED)
+        }
+        return sorted(bounds)  # type: ignore[arg-type]
 
 
 class _Source:
@@ -144,7 +125,7 @@ def _backstop(
     )
 
 
-async def test_a_dead_writer_s_window_is_announced_from_its_notes_and_its_key_deleted() -> None:
+async def test_a_dead_writer_s_window_is_announced_from_its_rows_and_its_key_deleted() -> None:
     """Flips if a writer that died after committing, before its advance, is never announced, or is announced from
     another window than the one its beat names, or its key outlives the recovery (announced again every pass)."""
     nats, pool, source = FakeNatsClient(), _Pool(), _Source()
@@ -166,10 +147,10 @@ async def test_a_dead_writer_s_window_is_announced_from_its_notes_and_its_key_de
     holder_clock.at = writer_clock.at + _STALE + 5
     done = await holder.recover_pass()
     assert done.recovered == ("writer",) and done.live == 1
-    assert source.records == [(_TABLE, [["x"]], False)]
-    (args,) = pool.windows
+    assert source.records == [(STAMPED, [["CA", "x"]], False)]
+    (window,) = pool.windows
     since, until = _at(_START) - CLOCK_SKEW, _at(holder_clock.at) + CLOCK_SKEW
-    assert since in args and until in args
+    assert window == (int(since.timestamp() * 1000) << 15, ((int(until.timestamp() * 1000) + 1) << 15) - 1)
     assert until < beat.beat_at + WRITE_GRACE + CLOCK_SKEW + timedelta(seconds=1)
     bucket = await KVLease(nats, pod_id="reader").bucket()
     assert await bucket.get(key=writer.key) is None
@@ -287,3 +268,95 @@ async def test_writer_beats_tell_a_writer_gone_only_once_its_key_is_deleted_neve
     assert await beats.gone(backstop.key) is True
     with pytest.raises(ValueError, match="beat"):
         await beats.gone("leases.someone-else")
+
+
+def _lost_writes_reloads(table: str) -> float:
+    """``collection_whole_reloads_total{why="lost_writes"}`` of ``table``."""
+    return REGISTRY.get_sample_value("collection_whole_reloads_total", {"table": table, "why": "lost_writes"}) or 0.0
+
+
+class _RunDeletedPool(_Pool):
+    """the database: the versioned table alone declared, one of its runs deleted (its run marker) as the dead
+    writer's window began: a whole change of the window, recorded again by its prefixes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {VERSIONED: RESULTS}
+        self.run_marker("CA", "run9", int(_START * 1000) << 15)
+
+
+class _WholeSource(_Source):
+    """a recording source that records a whole change's tenant and prefixes too."""
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+    ) -> str:
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+
+
+async def test_a_dead_writer_s_whole_change_recorded_again_is_counted_as_a_lost_writes_reload_and_said_at_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if the backstop records a dead writer's whole change again (every copy then reloads the table whole)
+    without counting it under ``collection_whole_reloads_total{why="lost_writes"}`` with its table, or without saying
+    so at WARNING (Pace, 2026-11-26: a recovery reload is never silent, and a replay fails on one); or if a migration
+    run's own whole change, announced from its window, is counted as one."""
+    nats, pool, source = FakeNatsClient(), _RunDeletedPool(), _WholeSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+
+    # the counter is the process's: another test of this worker may have counted this table's lost writes before this
+    # one runs (1 failure in about 61,000 on the pool, 2026-11-30, and four since 11-26), so the migration's window is
+    # held to counting nothing more, never to the counter reading zero
+    at_start = _lost_writes_reloads(VERSIONED)
+    migrated = await holder.announce_window(_at(_START - 1), _at(_START + 1))
+    assert migrated.advanced == (VERSIONED,)
+    before = _lost_writes_reloads(VERSIONED)
+    assert before == at_start, "a migration's own window is no lost write"
+
+    await writer.beat()
+    clock.at += _STALE + 1
+    with caplog.at_level("WARNING"):
+        assert (await holder.recover_pass()).recovered == ("writer",)
+
+    assert _lost_writes_reloads(VERSIONED) == before + 1
+    said = [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING" and getattr(record, "extra_data", {}).get("why") == "lost_writes"
+    ]
+    assert said and said[0].extra_data["table"] == VERSIONED  # type: ignore[attr-defined]
+
+
+async def test_only_a_lost_writes_window_reaches_the_whole_changes_and_a_live_writer_never_does() -> None:
+    """the proving test of the whole changes declared in lost_writes._changes_of (kind recovery, Pace 2026-11-26): only
+    a lost write's window reaches it, a dead writer's (the recovery pass) or a migration run's (its announcement);
+    a recovery pass that finds every writer live reads no window and records nothing whole. Seen at the database: a
+    window is _changes_of's read of the table's rows in it, and its whole changes its read of the run markers. Flips if
+    a pass with no dead writer reaches it, or a dead writer's window holding a run deleted does not record that change
+    whole."""
+    nats, pool, source = FakeNatsClient(), _RunDeletedPool(), _WholeSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await holder.beat()
+    assert (await holder.recover_pass()).live == 1
+    assert pool.data_reads(VERSIONED) == [], "a pass with every writer live reads no window"
+    assert pool.data_reads(RUN_MARKERS_TABLE) == [], "a pass with every writer live reads no whole change"
+
+    await writer.beat()
+    clock.at += _STALE + 1
+    await holder.beat()  # the holder lives on; the writer died
+    before = _lost_writes_reloads(VERSIONED)
+    assert (await holder.recover_pass()).recovered == ("writer",)
+    assert pool.data_reads(VERSIONED), "the dead writer's window is read"
+    assert pool.data_reads(RUN_MARKERS_TABLE), "the dead writer's window's whole changes are read"
+    assert _lost_writes_reloads(VERSIONED) == before + 1, "the run deleted in the window is recorded whole again"

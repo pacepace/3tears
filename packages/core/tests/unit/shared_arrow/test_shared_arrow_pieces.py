@@ -4,18 +4,26 @@ The contracts (reports #53, ``SPEC-from-reports53-slot.md``): (a) a store with l
 the change, applies the change; (b) a result several pieces big is written in pieces and published as one version, a
 lease on the old version still seeing the old rows, no piece left open once it is claimed; (c) a store with no room
 for the next piece fails the whole result loudly -- refused counted, every piece discarded, nothing published -- and
-a later result that fits applies. A part bigger than one piece is the only hard failure, named with its bytes.
+a later result that fits applies. A part bigger than one piece is the only hard failure, named with its bytes;
+(d) a slot that may grow (``grow_to``) is reserved at what its job expects, and a part bigger than its piece grows the
+piece in place, the store's room checked again, failing only past ``grow_to`` or the room.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
+import multiprocessing.connection
+import os
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pytest
@@ -29,6 +37,7 @@ from threetears.core.shared_arrow import (
     SharedArrowStore,
     read_version,
 )
+from threetears.core.testing.loop_lateness import turn_holds
 
 TABLE = "t"
 
@@ -176,6 +185,54 @@ class TestABigResult:
         assert store.status()["slots_open"] == 0
 
 
+class TestAPieceThatGrows:
+    def test_a_part_bigger_than_its_piece_grows_it(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
+        slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=8 << 20)
+        huge = _part(1, rows=4 * PART_ROWS)
+        assert huge.nbytes > 1 << 20
+        with slot.writing() as write:
+            write({TABLE: Parts(schema=_part(0).schema, parts={"small": _part(0, rows=10), "huge": huge})})
+        segment = store.claim(slot)
+        assert segment is not None
+        try:
+            assert segment.tables[TABLE].num_rows == 10 + 4 * PART_ROWS
+        finally:
+            segment.close()
+        assert store.status()["pieces_grown"] >= 1
+        assert store.refused == 0
+        assert store.status()["slots_open"] == 0
+
+    def test_a_part_past_grow_to_fails_naming_it(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
+        slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=2 << 20)
+        with pytest.raises(SharedArrowFullError, match=r"part 'huge'.* bytes"):
+            with slot.writing() as write:
+                write({TABLE: Parts(schema=_part(0).schema, parts={"huge": _part(1, rows=4 * PART_ROWS)})})
+        store.discard(slot)
+        assert store.segments() == ()
+        assert store.status()["pieces_grown"] == 0
+
+    def test_no_room_to_grow_fails_counted(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=12 << 20)
+        store.publish("v1", {TABLE: Parts(schema=_part(0).schema, parts={"p0": _part(0, rows=400_000)})})
+        refused = store.refused
+        # ~5.6 MB held of 12 MiB: a part of ~9 MB passes the room there is, however far the piece may grow
+        slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=64 << 20)
+        with pytest.raises(SharedArrowFullError, match="no room to grow"):
+            with slot.writing() as write:
+                write({TABLE: Parts(schema=_part(0).schema, parts={"huge": _part(1, rows=12 * PART_ROWS)})})
+        store.discard(slot)
+        assert store.refused == refused + 1
+        assert store.segments() == ()
+        assert store.status()["slots_open"] == 0
+
+    def test_grow_to_under_the_piece_is_refused(self, tmp_path: Path) -> None:
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
+        with pytest.raises(ValueError, match="grow_to"):
+            store.reserve_pieces(2 << 20, minimum=1 << 20, grow_to=1 << 20)
+
+
 class TestAFullStore:
     async def test_no_room_for_the_next_piece_fails_the_whole_result_and_a_later_one_applies(
         self, pool: tuple[SharedArrowStore, SharedArrowPool]
@@ -246,3 +303,172 @@ class TestAStoreFreedOnItsServersThread:
         )
         assert child.returncode == 0, child.stderr
         assert child.stdout.splitlines() == ["{'piece': 1}", "stopped"], child.stdout + child.stderr
+
+
+class TestAStoreFreedOnALoop:
+    async def test_its_finalizer_wakes_its_server_off_the_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the store's finalizer wakes its piece server on the thread that freed the store: freed by a
+        collection on a serving loop, the wake's connect and handshake ran there and held the loop 0.268 s
+        (2026-11-29). Freed here on a running loop, the wake's connect comes from another thread, and the server
+        still stops."""
+        loop_thread = threading.current_thread()
+        real = multiprocessing.connection.Client
+        connected_on: list[threading.Thread] = []
+        woke = threading.Event()
+
+        def client(*args: Any, **kwargs: Any) -> Any:
+            connected_on.append(threading.current_thread())
+            if threading.current_thread() is loop_thread:
+                # never the socket on the loop: say so, and do no IO here
+                woke.set()
+                raise OSError("a socket opened on the event loop's thread")
+            try:
+                return real(*args, **kwargs)
+            finally:
+                woke.set()
+
+        monkeypatch.setattr(multiprocessing.connection, "Client", client)
+        before = set(_piece_servers())
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=64 << 20)
+        # a slot in pieces starts the store's piece server
+        store.reserve_pieces(2 << 20, minimum=1 << 20)
+        (server,) = set(_piece_servers()) - before
+        freed = weakref.ref(store)
+        del store
+        gc.collect()
+        assert freed() is None
+        assert await asyncio.to_thread(woke.wait, 10)
+        assert connected_on and all(thread is not loop_thread for thread in connected_on), connected_on
+        await asyncio.to_thread(server.join, 10)
+        assert not server.is_alive()
+
+
+def _served_store(root: Path) -> tuple[SharedArrowStore, threading.Thread, str]:
+    """a store with its piece server started (a slot in pieces starts it), the server's thread and its socket. The
+    store is held in no cycle, so ``del`` of the last reference frees it (and runs its server's finalizer) at once on
+    the thread that drops it.
+
+    :return: the store, its piece server's thread and the server's socket
+    :rtype: tuple[SharedArrowStore, threading.Thread, str]
+    """
+    before = set(_piece_servers())
+    store = SharedArrowStore(root, max_bytes=64 << 20)
+    slot = store.reserve_pieces(2 << 20, minimum=1 << 20)
+    (server,) = set(_piece_servers()) - before
+    return store, server, slot.address
+
+
+#: how long a gone store's server may take to stop once its finalizer ran: the stopper's connect and the server's
+#: next accept, milliseconds on any host
+_STOPS_WITHIN_SECONDS = 10.0
+
+
+def _stops(server: threading.Thread, address: str) -> bool:
+    """whether the piece server on thread ``server`` stopped within the bound and its socket ``address`` is gone."""
+    deadline = time.monotonic() + _STOPS_WITHIN_SECONDS
+    while server.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not server.is_alive() and not os.path.exists(address)
+
+
+class TestAStoresFinalizerNeverBlocks:
+    def test_it_starts_no_thread_and_the_server_still_stops(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if the finalizer starts a thread: ``Thread.start`` waits for the new thread to run, and on a
+        serving loop that wait held a turn 0.15-0.72 s (reports' change-cost test, 2026-11-29). Started here, a
+        thread start would be counted (and refused); none is, and the stopper started with the server stops it."""
+        store, server, address = _served_store(tmp_path / "shm")
+        started: list[str] = []
+
+        def start(thread: threading.Thread) -> None:
+            started.append(thread.name)
+            raise RuntimeError("a thread started by a store's finalizer")
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+        del store
+        monkeypatch.undo()
+        assert started == []
+        assert _stops(server, address)
+
+    def test_many_stores_gone_at_once_all_stop_on_one_stopper(self, tmp_path: Path) -> None:
+        served = [_served_store(tmp_path / f"shm{at}") for at in range(32)]
+        stores = [store for store, _, _ in served]
+        servers = [(server, address) for _, server, address in served]
+        del served, stores
+        assert all(_stops(server, address) for server, address in servers)
+        stoppers = [thread for thread in threading.enumerate() if thread.name == "shared-arrow-pieces-stop"]
+        assert len(stoppers) == 1, stoppers
+
+
+#: the longest one turn may hold the loop while a store is dropped on it: the finalizer's put, microseconds; a thread
+#: started there waited 0.15-0.72 s for it to run (2026-11-29)
+_DROP_TURN_MAX_SECONDS = 0.05
+
+
+# bounds its own time on the host (turn_holds): run apart, never beside other work (tests/timing_suite.py)
+@pytest.mark.loop_timing
+class TestAStoreDroppedOnALoopHoldsNoTurn:
+    async def test_the_drop_holds_no_turn_long_and_the_server_stops(self, tmp_path: Path) -> None:
+        store, server, address = await asyncio.to_thread(_served_store, tmp_path / "shm")
+        dropped = asyncio.Event()
+
+        def drop() -> None:
+            nonlocal store
+            del store
+            dropped.set()
+
+        with turn_holds() as holds:
+            asyncio.get_running_loop().call_soon(drop)
+            await dropped.wait()
+        longest = max(seconds for seconds, _ in holds)
+        assert longest < _DROP_TURN_MAX_SECONDS, f"a turn held the loop {longest * 1000:.1f} ms as a store was dropped"
+        assert await asyncio.to_thread(_stops, server, address)
+
+
+#: a forked child's first piece server: the stopper it inherited has no thread there, so the child starts its own
+_FORKED_CHILD_STOPS_ITS_SERVER = textwrap.dedent(
+    """
+    import os, sys
+    from threetears.core.shared_arrow import _PieceServer
+
+    class Store:
+        def answer(self, request):
+            return {"piece": 1}
+
+    parent_store = Store()
+    parent_server = _PieceServer(parent_store, parent_store.answer)
+    pid = os.fork()
+    if pid == 0:
+        store = Store()
+        server = _PieceServer(store, store.answer)
+        del store
+        server._thread.join(10)
+        os._exit(0 if not server.serving and not os.path.exists(server.address) else 3)
+    _, status = os.waitpid(pid, 0)
+    print("child stopped" if os.waitstatus_to_exitcode(status) == 0 else "child hung", flush=True)
+    del parent_store
+    parent_server._thread.join(10)
+    print("stopped" if not parent_server.serving else "hung", flush=True)
+    """
+)
+
+
+class TestAForkedChild:
+    def test_its_store_gone_stops_its_server(self) -> None:
+        child = subprocess.run(
+            [sys.executable, "-c", _FORKED_CHILD_STOPS_ITS_SERVER],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert child.returncode == 0, child.stderr
+        assert child.stdout.splitlines() == ["child stopped", "stopped"], child.stdout + child.stderr
+
+
+def _piece_servers() -> list[threading.Thread]:
+    """the piece servers' threads running in this process."""
+    return [thread for thread in threading.enumerate() if thread.name == "shared-arrow-pieces"]

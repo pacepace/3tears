@@ -34,6 +34,8 @@ from threetears.agent.tools.platform_migrations import register as register_tool
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
+from threetears.core.data.migrations.stamp_tables import StampingTable, stamp_existing_tables
+from threetears.core.ddl.row_epoch import next_epoch
 from threetears.core.testing.same_results import Seeded, assert_same_results
 
 pytestmark = pytest.mark.integration
@@ -69,6 +71,10 @@ _ANCHORS = (_LINKED, _PLATFORM, _UNLINKED, _named("ds-elsewhere"))
 #: a bound table that exists, and one that does not (a concept bound to it reads no name)
 _TABLE, _GONE_TABLE = _named("table"), _named("gone-table")
 
+#: the hub's two tables the listing reads, each keyed as threetears.datasources.stamp_tables.STAMPED_TABLES freezes it
+#: (hub v190 stamps them by that list); named here, the knowledge package not depending on the datasources one
+_HUB_STAMPED = (StampingTable("datasources", (("id", "uuid"),)), StampingTable("datasource_tables", (("id", "uuid"),)))
+
 
 class _Store:
     """the migration runner's store over one connection."""
@@ -87,29 +93,34 @@ async def _grant(conn: asyncpg.Connection, scope: str, **values: Any) -> None:
     """one group holding the caller, with one grant of ``scope`` (its other columns from ``values``)."""
     group, role = uuid.uuid4(), uuid.uuid4()
     await conn.execute(
-        "INSERT INTO groups (row_scope, group_id, customer_id, name) VALUES ('platform', $1, NULL, $2)",
+        "INSERT INTO groups (row_scope, group_id, customer_id, name, epoch) VALUES ('platform', $1, NULL, $2, $3)",
         group,
         f"g{group}",
+        next_epoch(),
     )
     await conn.execute(
-        "INSERT INTO roles (role_id, customer_id, name, description, permissions) VALUES ($1, NULL, $2, 'r', '{\"*\": [\"read\"]}'::jsonb)",
+        "INSERT INTO roles (role_id, customer_id, name, description, permissions, epoch)"
+        " VALUES ($1, NULL, $2, 'r', '{\"*\": [\"read\"]}'::jsonb, $3)",
         role,
         f"r{role}",
+        next_epoch(),
     )
     await conn.execute(
-        "INSERT INTO group_members (id, group_id, member_type, member_id) VALUES ($1, $2, 'user', $3)",
+        "INSERT INTO group_members (id, group_id, member_type, member_id, epoch) VALUES ($1, $2, 'user', $3, $4)",
         uuid.uuid4(),
         group,
         _CALLER,
+        next_epoch(),
     )
     if scope == "type_customer":
         # acl v005: a type grant records its scope's customer
         values = {**values, "customer_id": values.get("scope_customer_id")}
+    values = {**values, "epoch": next_epoch()}
     columns = ", ".join(values)
     marks = ", ".join(f"${index}" for index in range(5, 5 + len(values)))
     await conn.execute(
-        "INSERT INTO role_assignments (row_scope, assignment_id, role_id, group_id, scope_type"
-        f"{', ' + columns if values else ''}) VALUES ('platform', $1, $2, $3, $4{', ' + marks if values else ''})",
+        f"INSERT INTO role_assignments (row_scope, assignment_id, role_id, group_id, scope_type, {columns})"
+        f" VALUES ('platform', $1, $2, $3, $4, {marks})",
         uuid.uuid4(),
         role,
         group,
@@ -144,16 +155,21 @@ async def conn(db_container: str) -> AsyncIterator[asyncpg.Connection]:
             "CREATE TABLE datasource_tables (id uuid PRIMARY KEY, schema_name text NOT NULL, table_name text NOT NULL)"
         )
         await connection.execute("INSERT INTO datasource_tables VALUES ($1, 'public', 'users')", _TABLE)
+        # stamped as hub v190 leaves them (ROW_STAMPED: their epoch, gone flag, bucket and index): a process that
+        # imported threetears.datasources.collections reads them through the live guard (``NOT t.gone``), and the
+        # origin's ``NOT gone`` names datasources' own flag, never the outer concept's
+        await stamp_existing_tables(_Store(connection), _HUB_STAMPED)
         await _grant(connection, "type_customer", scope_customer_id=_TYPE_GRANTED, scope_namespace_type="knowledge")
         await _grant(connection, "type_customer", scope_customer_id=_OTHER_TYPE, scope_namespace_type="datasource")
         namespace = uuid.uuid4()
         await connection.execute(
             "INSERT INTO namespaces (row_scope, namespace_id, customer_id, namespace_type, name, schema_name,"
-            " date_created, date_updated) VALUES ('customer', $1, $2, 'datasource', $3, $4, now(), now())",
+            " date_created, date_updated, epoch) VALUES ('customer', $1, $2, 'datasource', $3, $4, now(), now(), $5)",
             namespace,
             _NAMESPACE_GRANTED,
             f"n{namespace.hex}",
             f"s{namespace.hex[-16:]}",
+            next_epoch(),
         )
         await _grant(connection, "namespace", scope_namespace_id=namespace)
         yield connection

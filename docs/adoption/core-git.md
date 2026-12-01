@@ -52,9 +52,9 @@ writing one working tree race each other and every cache goes stale.
   (`NewerLayoutFormatError`) wherever this process meets it: on opening, on a takeover (the lease is let go), and
   on a clone that follows origin onto it, which then refuses every read until a release that reads it runs.
 - `collection.delete(key, conn=change_set)` deletes inside a change set, as a save joins one. A collection whose
-  direct delete does what a caller's transaction cannot (announce delete cascades after its commit, cache
-  absences, commit L2 first or defer its L3 write, delete its own way through an overridden `delete_from_store`)
-  refuses `conn` with `ValueError`.
+  direct delete does what a caller's transaction cannot (cache absences, commit L2 first or defer its L3 write,
+  delete its own way through an overridden `delete_from_store`) refuses `conn` with `ValueError`; the delete is
+  announced once the change set commits.
 - `bind_collections` drops every row any commit changed -- hand commits and pulled commits
   included -- from the collections' caches. `GitRepos` / `RoutedGitStore` keep many repositories. A table maps to
   one collection and a changed row does not name its repository, so `store_table` collections (one per story over

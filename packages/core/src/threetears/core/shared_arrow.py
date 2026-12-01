@@ -44,8 +44,8 @@ whatever the directory held that no live process holds (a container restarted in
 ``emptyDir``), part files no version it kept names among it, and a version written before manifests (a directory
 holding its files itself) is read, kept while held and removed as any other. There is no timer and no TTL.
 
-**A publish does what it changes.** The sweep a publish leaves -- readers told, superseded versions retired, their
-files removed -- runs after it returns, on the store's own thread: one at a time, a publish meanwhile asking for one
+**A publish does what it changes.** The sweep a publish leaves -- superseded versions retired, their files removed --
+runs after it returns, on the store's own thread: one at a time, a publish meanwhile asking for one
 more, never a pile (:meth:`SharedArrowStore.settle` waits for it). A publish that finds no room sweeps first itself.
 
 **Bounded.** A store is given the bytes it may hold, every version, result and hand-off together (``max_bytes``, set
@@ -85,6 +85,7 @@ import multiprocessing
 import multiprocessing.connection
 import os
 import pickle
+import queue
 import resource
 import threading
 import time
@@ -115,13 +116,11 @@ from threetears.core.eviction import (
     Policy,
     Tier,
     policy_declare,
-    policy_lookup,
 )
 from threetears.core.loop_turns import LoopTurns
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
-from threetears.core.utils.cpu_quota import effective_cpu_count
-from threetears.observe import FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree
-from threetears.observe.metrics import counter, gauge
+from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
+from threetears.observe.metrics import counter
 
 
 # pyarrow alone carries the store, its slots and hand-offs, and the pool: a process that never opens DuckDB (the hub,
@@ -138,8 +137,12 @@ except ImportError as exc:  # NOSILENT: the snapshot extra is optional; using sh
 try:
     import duckdb
 
+    from threetears.core.utils.duckdb_module import release_default_threads
+
+    release_default_threads()
+
     # DuckDB scans a registered Arrow table through pyarrow.dataset's Scanner, importing the module (and what it
-    # imports) at the first scan in the process, 25-70 ms inside a serving thread's read; imported here, at boot
+    # imports) at the first scan in the process, 25-70 ms inside a worker's first query; imported here, at boot
     import pyarrow.dataset  # noqa: F401
 
     _DUCKDB_EXTRA: ImportError | None = None
@@ -160,10 +163,8 @@ __all__ = [
     "SegmentSlot",
     "SharedArrowFullError",
     "SharedArrowPool",
-    "SharedArrowReader",
     "SharedArrowStore",
     "SharedLease",
-    "SharedRead",
     "SharedVersion",
     "VersionFile",
     "column_print",
@@ -182,15 +183,6 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
-
-#: the longest a shared Arrow read waits for an engine slot before it fails, naming the reads ahead of it: a wait that
-#: long is a starved reader, not a busy one
-_ADMIT_WAIT_SECONDS: Final = 30.0
-
-#: the DuckDB threads a shared Arrow reader's connection runs a query on when its caller names none. Always set, never
-#: DuckDB's own default (every core): the reader's slots are counted from it, so what runs is what was counted, and no
-#: caller silently runs all-core engines or, counted as all-core, silently runs one read at a time
-_READER_THREADS: Final = 2
 
 #: the store's four parts: published versions (each a manifest), the files they name, workers' results, and the tables
 #: handed to one job each
@@ -216,13 +208,13 @@ _LOCK_FILE: Final = ".lock"
 
 #: the file in each version's directory a reader that keeps the version mapped only for its next read (an idle
 #: worker, :class:`_KeptVersions`) holds a shared ``flock`` on in place of :data:`_LOCK_FILE`: what tells a sweep the
-#: version is held only as a cache, which the store may let go when it is short of room. Its modification time is the
-#: version's last use (each lease and each kept mapping stamps it), the order eviction takes them in
+#: version is held only as a cache, which the store revokes as soon as the version is superseded
+#: (:meth:`SharedArrowStore.sweep`). Its modification time is when it stopped being current (:func:`_stamp_superseded`)
 _CACHED_FILE: Final = ".cached"
 
-#: the file in each version's directory the store holds an exclusive ``flock`` on while the version may stay cached;
-#: each reader keeping it mapped runs a thread waiting for a shared lock on it, and lets the mapping go when it gets
-#: one: the store's eviction is closing its lock (:meth:`SharedArrowStore._evict_one`)
+#: the file in each version's directory the store holds an exclusive ``flock`` on while the version is current; each
+#: reader keeping it mapped runs a thread waiting for a shared lock on it, and moves its mapping onto the current
+#: version when it gets one: the store closes its lock once a sweep finds the version superseded and held only cached
 _REVOKE_FILE: Final = ".revoke"
 
 #: the file in the versions directory naming the current version
@@ -259,7 +251,7 @@ _EVICTION: Final[Mapping[_Entry, Declared]] = MappingProxyType(
         _Entry.VERSION_BEING_PUBLISHED: Declared(Policy.KEEP, "its writer is mid-publish; it becomes current next"),
         _Entry.VERSION_IN_USE: Declared(Policy.KEEP, "a lease or a read holds it, and reads it as complete"),
         _Entry.VERSION_CACHED: Declared(
-            Policy.EVICTABLE, "superseded, held only by idle workers to save remapping their next read: a miss refills"
+            Policy.EVICTABLE, "superseded, held only by idle workers until they move onto the current version"
         ),
         _Entry.VERSION_UNHELD: Declared(
             Policy.EVICTABLE, "superseded and nobody holds it: retired at once by the sweep"
@@ -297,6 +289,11 @@ _PIECE_SEPARATOR: Final = ".p"
 #: the least room a piece is reserved at when the caller names none: about one part's bound
 _PIECE_MINIMUM_BYTES: Final = 64 << 20
 
+#: a piece grown for a file that passed it (:meth:`SharedArrowStore.reserve_pieces`' ``grow_to``) is grown to the
+#: bytes the file then needs and this share more, so a file written in many batches asks again only as it passes that
+#: too. A copy's part is one batch (``shared_copy._Result.write``): it asks once
+_PIECE_GROWTH_DIVISOR: Final = 8
+
 #: what a version's and a table's name may hold: one path segment, never hidden
 _NAME_CHARS: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
 _NAME_MAX: Final = 128
@@ -321,8 +318,7 @@ def _require_arrow() -> None:
 
 def _require_duckdb() -> None:
     """raise, naming the extra, when duckdb or pyarrow could not be imported: the calls that open DuckDB over the
-    mapped tables (:meth:`MappedTables.connect`, :meth:`SharedArrowStore.reader`,
-    :meth:`SharedArrowStore.publish_query`) need both.
+    mapped tables (:meth:`MappedTables.connect`, :meth:`SharedArrowStore.publish_query`) need both.
 
     :return: nothing
     :rtype: None
@@ -999,19 +995,29 @@ def stamped(table: Any, base: Path | None) -> Any:
     ``{"rows": token, "columns": {column: token}}``): a column takes the token of ``base``'s same-named column only
     when ``base`` holds tokens, as many rows, and that column equal to it (``ChunkedArray.equals``: values and nulls
     position by position, the same type); the row token is kept when the row count is. Every other token is fresh, and
-    every token is fresh when ``base`` is None, holds no tokens, or cannot be read. Other metadata is kept.
+    every token is fresh when ``base`` is None, holds no tokens, or cannot be read. Other metadata is kept. A
+    ``RecordBatchReader`` (a merge's rows, streamed once into its file: :func:`merged_rows`) is stamped fresh whatever
+    ``base`` is, its rows never held to compare: a file written from it holds tokens, so a later write of the same
+    part keeps those of the columns it leaves.
 
     The compare is Arrow's own over the memory-mapped base: no Python per value. Run it where the file is written (a
     worker, :func:`stamping`), never on a serving process's loop.
 
     :param table: the rows as they are written
-    :ptype table: pa.Table
+    :ptype table: pa.Table | pa.RecordBatchReader
     :param base: the file holding the same rows in the version this one is made from; None when there is none
     :ptype base: Path | None
     :return: the rows, stamped
-    :rtype: pa.Table
+    :rtype: pa.Table | pa.RecordBatchReader
     """
     _require_arrow()
+    if isinstance(table, pa.RecordBatchReader):
+        fresh = {name: _fresh_token() for name in table.schema.names}
+        held_metadata = dict(table.schema.metadata or {})
+        held_metadata[COLUMN_TOKENS_KEY] = json.dumps(
+            {"rows": _fresh_token(), "columns": fresh}, sort_keys=True
+        ).encode()
+        return pa.RecordBatchReader.from_batches(table.schema.with_metadata(held_metadata), table)
     rows = _fresh_token()
     columns = {name: _fresh_token() for name in table.column_names}
     if base is not None:
@@ -1394,7 +1400,7 @@ def _map_pinned(path: str, pin: _Pin | None) -> Any:
 
 
 def _serving_loop() -> asyncio.AbstractEventLoop | None:
-    """the event loop running on the calling thread, which a reader made there serves; None off any loop.
+    """the event loop running on the calling thread; None off any loop.
 
     :return: the loop, or None
     :rtype: asyncio.AbstractEventLoop | None
@@ -1402,7 +1408,7 @@ def _serving_loop() -> asyncio.AbstractEventLoop | None:
     try:
         return asyncio.get_running_loop()
     except RuntimeError:
-        # NOSILENT: a reader made off any loop (a script, a worker) has no loop to hand its turns to; it sleeps them
+        # NOSILENT: a let-go off any loop (a script, a worker) has no loop to hand its turns to; it sleeps them
         return None
 
 
@@ -1441,16 +1447,16 @@ def _free_in_turns(held: list[Any], loop: asyncio.AbstractEventLoop | None = Non
     20 ms). Handed over every half millisecond, no stretch of the let-go held it past 8 ms there.
 
     WHY the loop (2026-11-26): with no loop to hand to, a turn is a 0.2 ms sleep that only offers the lock, which a
-    loaded host often does not schedule the loop's thread within (:class:`~threetears.core.loop_turns.LoopTurns`). The
-    let-go runs on the store's settling thread or a read's, never the serving loop's own, so the reader passes the loop
-    it serves and each turn is handed: the let-go waits for the loop to have run.
+    loaded host often does not schedule the loop's thread within (:class:`~threetears.core.loop_turns.LoopTurns`). A
+    let-go run on another thread than the loop it serves passes that loop (``MappedTables.close(loop=)``) and each
+    turn is handed: the let-go waits for the loop to have run.
 
     WHY the allocator's relief (2026-11-26): the frees' small blocks wait in glibc's fast bins, and a later free that
     needs them merged merges all of them at once, inside the free, the interpreter lock held: one table of an idle
     reader's 2237 lent ones took 25-117 ms to free (one near the end, whichever it is), so the let-go held the loop
     19-33 ms past the host's on every runner the pool scheduled it on (Linux containers on arm64 and x86 hosts), and
-    109 ms on a 24-core x86 host, against the 20 ms bound (test_shared_arrow_let_go_loop.py; already failing on the
-    0.95.0 line before this). ``malloc_trim`` every :data:`_TABLES_A_RELIEF` tables merges them a few at a time, the lock let go:
+    109 ms on a 24-core x86 host, against the 20 ms bound of the in-process reader's let-go test (a reader since
+    removed; the frees are every let-go's). ``malloc_trim`` every :data:`_TABLES_A_RELIEF` tables merges them a few at a time, the lock let go:
     measured 1.0-3.3 ms past the host, the let-go's whole time a third longer.
 
     :param held: the tables, the one to free first last; emptied
@@ -1648,8 +1654,8 @@ class MappedVersion(MappedTables):
 
     def park(self) -> bool:
         """hold the version as a cache between reads: its cached lock taken, then its read lock let go. A sweep then
-        sees a version held only for a next read, which the store may evict. Its last use is not stamped here: a
-        version is parked only while current, and the store stamps it as it stops being current (:func:`_stamp_used`).
+        sees a version held only for a next read, which the store revokes once it is superseded
+        (:class:`_KeptVersions`).
 
         :return: whether it was parked; False when it holds no read lock, or the version has no cached lock file (one
             written before eviction), and then it keeps its read lock as it is
@@ -1683,35 +1689,66 @@ class MappedVersion(MappedTables):
         return True
 
 
-def _stamp_used(path: Path) -> None:
-    """stamp a version's last use, the order eviction takes cached versions in (least recently used first): its
-    cached lock file's modification time, one ``utime`` (no lock, no write of the version), read only when the store
-    is short of room. Stamped as the version stops being current (every job reads the current version, so that is its
-    last use as such) and at each lease of it after, never per read: no lock and no syscall on a job's hot path.
+def _stamp_superseded(path: Path) -> None:
+    """stamp the moment a version stops being current: its cached lock file's modification time, one ``utime`` (no
+    lock, no write of the version), read only when a write short of room waits for the version's let-go, for the age
+    it reports (``threetears_cache_evicted_age_seconds``).
 
     :param path: the version's directory
     :ptype path: Path
     :return: nothing
     :rtype: None
     """
-    with contextlib.suppress(FileNotFoundError):  # NOSILENT: a version written before eviction, or retired: no order
+    with contextlib.suppress(FileNotFoundError):  # NOSILENT: a version written before eviction, or retired: no age
         os.utime(path / _CACHED_FILE)
 
 
+def _current_name(root: str) -> str | None:
+    """the version a store's directory names current (:meth:`SharedArrowStore._write_current`), read by a worker.
+
+    :param root: the store's directory
+    :ptype root: str
+    :return: the version; None when nothing is current (the store restarted, or is gone)
+    :rtype: str | None
+    """
+    try:
+        return (Path(root) / _VERSIONS_DIR / _CURRENT_FILE).read_text().strip() or None
+    except FileNotFoundError:
+        # NOSILENT: nothing current (the store restarted): the caller keeps nothing
+        return None
+
+
+#: how often a switch onto the current version tries again when the version it read as current was retired before it
+#: was mapped (superseded twice meanwhile): each try reads the newer name
+_SWITCH_TRIES: Final = 3
+
+
 class _KeptVersions:
-    """a worker process's mapped version per store directory: the one it read last, kept between reads as a cache the
-    store may take back.
+    """a worker process's mapped version per store directory: the one it read last, kept between reads, and moved
+    onto each newer version as soon as the store publishes it.
 
     Kept, a mapping holds its version's cached lock, not its read lock (:meth:`MappedVersion.park`), and a thread of
-    this process waits for the store to revoke it (:data:`_REVOKE_FILE`): when the store is short of room it lets the
-    least recently used cached version go, and each process keeping it closes its mapping as its thread wakes. A
-    mapping taken back for a read holds its read lock again first, so a version a job reads is never evicted.
+    this process waits for the store to revoke it (:data:`_REVOKE_FILE`). The store revokes a version as soon as a
+    sweep finds it superseded and held only cached (:meth:`SharedArrowStore.sweep`); the thread then maps the current
+    version, taking every file the two share from the kept mapping (``reuse``), so it maps only the files that changed,
+    and lets the superseded one go. A mapping taken back for a read holds its read lock again first, so a version a
+    job reads is never revoked from under it; a mapping a job held while it was superseded is moved on as the job
+    ends (:meth:`give_back`), before its lease goes.
 
-    What it costs, measured on macOS 2026-11-15 (``scratchpad/au1/bench.py``, a 50-table version, best of 7 x 2000):
-    a lease and a kept read 80 us before, 106 us now -- the six syscalls of moving between the two locks (5 us each on
-    macOS, about 1 on Linux) -- against a pool job's 325 us round trip; a lease alone 62 us before and now. The
-    alternative, telling idle from busy holders by the serving process's own leases, costs nothing per job but blocks
-    an eviction behind any reader that holds no lease, for as long as it reads.
+    Why move at once (Pace, 2026-11-26), not only when the store is short of room as before (2026-11-15): an idle
+    worker kept the version it read last until its next job or an eviction, so every pod held one superseded version
+    more than it reads -- the files of every change since that worker's last job, bounded by nothing but the store's
+    budget. Moved at once, a pod holds only what is current and what a job is reading. The move costs the worker what
+    its next job's map would have cost anyway (the changed files; the rest reused), paid on its own thread while it is
+    idle: measured on macOS 2026-11-26 (``scratchpad/letgo/bench.py``, a version of 2240 files of 20 columns, one
+    part changed, median of 7), the move maps in 8.7 ms and the superseded mapping closes in 1.2 ms, against 502 ms to
+    map the version afresh -- what the next job paid before whenever a busy worker's superseded mapping was let go.
+
+    What a kept read costs, measured on macOS 2026-11-15 (``scratchpad/au1/bench.py``, a 50-table version, best of
+    7 x 2000): a lease and a kept read 80 us before, 106 us now -- the six syscalls of moving between the two locks (5
+    us each on macOS, about 1 on Linux) -- against a pool job's 325 us round trip; a lease alone 62 us before and now.
+    The alternative, telling idle from busy holders by the serving process's own leases, costs nothing per job but
+    blocks a let-go behind any reader that holds no lease, for as long as it reads.
 
     :ivar hits: reads that found their version kept
     :ivar misses: reads that mapped it (another version, or none, was kept)
@@ -1721,6 +1758,10 @@ class _KeptVersions:
         #: a read-only snapshot replaced whole under ``_lock`` (decision 41); one entry per store
         self._kept: Mapping[str, MappedVersion] = EMPTY
         self._lock = threading.Lock()
+        #: held by a read taking its mapping and by a thread moving a kept mapping onto the current version, so a job
+        #: arriving mid-move waits for the moved mapping instead of mapping the version a second time. Taken before
+        #: ``_lock``, never while holding it
+        self._switching = threading.Lock()
         #: the kept mappings a thread waits to revoke, each once however often it is kept again; held weakly, replaced
         #: whole under ``_lock``
         self._watched: FrozenWeakSet[MappedVersion] = FrozenWeakSet()
@@ -1738,26 +1779,33 @@ class _KeptVersions:
         :rtype: MappedVersion
         :raises LookupError: when the version is gone
         """
-        with self._lock:
-            kept = self._kept.get(root)
-            self._kept = without_entries(self._kept, (root,))
-            if kept is not None and kept.name == version and kept.unpark():
-                self.hits += 1
-                return kept
-            self.misses += 1
-        if kept is not None and kept.name != version:
-            # the new version's files that are the kept one's are taken from it, never mapped again
-            try:
-                return MappedVersion(root, version, reuse=kept.by_inode)
-            finally:
+        with self._switching:
+            with self._lock:
+                kept = self._kept.get(root)
+                self._kept = without_entries(self._kept, (root,))
+                if kept is not None and kept.name == version and kept.unpark():
+                    self.hits += 1
+                    return kept
+                self.misses += 1
+            if kept is not None and kept.name != version:
+                # the new version's files that are the kept one's are taken from it, never mapped again
+                try:
+                    return MappedVersion(root, version, reuse=kept.by_inode)
+                finally:
+                    kept.close()
+            if kept is not None:
+                # the same version, but its read lock could not be taken again (it is being retired)
                 kept.close()
-        if kept is not None:
-            # the same version, but its read lock could not be taken again (it is being retired)
-            kept.close()
-        return MappedVersion(root, version)
+            return MappedVersion(root, version)
 
     def give_back(self, root: str, mapped: MappedVersion) -> None:
-        """keep ``mapped`` for the next read while it is the current version; let it go otherwise.
+        """keep ``mapped`` for the next read while it is the current version. One a job read as it was superseded is
+        moved onto the current version here, as the job ends (:meth:`_switch`): before the job's lease goes, so the
+        sweep its release runs retires the superseded version at once. Let go when nothing is current.
+
+        The move is paid on the job's way out, not by the next job: it maps only the changed files where the next job
+        would have mapped the whole version afresh (nothing was kept), and frees what the let-go of the superseded
+        mapping freed here before.
 
         :param root: the store's directory
         :ptype root: str
@@ -1766,17 +1814,35 @@ class _KeptVersions:
         :return: nothing
         :rtype: None
         """
-        try:
-            current: str | None = (Path(root) / _VERSIONS_DIR / _CURRENT_FILE).read_text().strip()
-        except FileNotFoundError:
-            # NOSILENT: nothing current (the store restarted): nothing kept is worth holding
-            current = None
+        current = _current_name(root)
+        if current is not None and current != mapped.name:
+            with self._switching:
+                self._switch(root, mapped)
+            return
+        self._keep(root, mapped, current)
+
+    def _keep(self, root: str, mapped: MappedVersion, current: str | None) -> None:
+        """park ``mapped`` and watch it for its revoke, kept for the next read; let it go when nothing is current, or
+        another mapping is kept already.
+
+        :param root: the store's directory
+        :ptype root: str
+        :param mapped: the mapping, holding its read lock
+        :ptype mapped: MappedVersion
+        :param current: the version the store names current, as read by the caller
+        :ptype current: str | None
+        :return: nothing
+        :rtype: None
+        """
         with self._lock:
-            keep = current == mapped.name and root not in self._kept
+            keep = current is not None and root not in self._kept
             # parked and watched under the lock the revoking thread takes, so it never sees a mapping half kept;
-            # a version with no cached lock file (written before eviction) is kept holding its read lock, as before
-            if keep and mapped.park() and not self._watch(root, mapped):
-                keep = False
+            # the current version with no cached lock file (written before eviction) is kept holding its read lock,
+            # as before, and a superseded one is let go (nothing would move it on)
+            if keep:
+                parked = mapped.park()
+                if (parked and not self._watch(root, mapped)) or (not parked and current != mapped.name):
+                    keep = False
             if keep:
                 self._kept = with_entries(self._kept, {root: mapped})
         if not keep:
@@ -1792,8 +1858,8 @@ class _KeptVersions:
             return self.hits, self.misses
 
     def _watch(self, root: str, mapped: MappedVersion) -> bool:
-        """start the thread that lets ``mapped`` go when the store revokes its version, once per mapping. Called under
-        ``_lock``.
+        """start the thread that moves ``mapped`` on when the store revokes its version, once per mapping. Called
+        under ``_lock``.
 
         :param root: the store's directory
         :ptype root: str
@@ -1827,8 +1893,9 @@ class _KeptVersions:
         return True
 
     def _revoked(self, descriptor: int, root: str, ref: weakref.ref[MappedVersion]) -> None:
-        """wait until the store revokes a kept version (lets go of its exclusive lock on the revoke file: an eviction,
-        or the version's retirement), then let its mapping go if it is still kept. The kept mapping's thread.
+        """wait until the store revokes a kept version (lets go of its exclusive lock on the revoke file: the version
+        superseded, or the store gone), then, if the mapping is still kept, move it onto the current version
+        (:meth:`_switch`). The kept mapping's thread, in the worker's process: the mapping is never the event loop's.
 
         :param descriptor: the open revoke file
         :ptype descriptor: int
@@ -1849,13 +1916,51 @@ class _KeptVersions:
         mapped = ref()
         if mapped is None:
             return
-        with self._lock:
-            kept = self._kept.get(root) is mapped
+        with self._switching:
+            with self._lock:
+                kept = self._kept.get(root) is mapped
+                if kept:
+                    self._kept = without_entries(self._kept, (root,))
+                self._watched = self._watched.without_item(mapped)
             if kept:
-                self._kept = without_entries(self._kept, (root,))
-            self._watched = self._watched.without_item(mapped)
-        if kept:
-            mapped.close()
+                try:
+                    self._switch(root, mapped)
+                except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; contained, so it is counted
+                    contain(exc, log=log, what="a kept shared Arrow version could not move onto the current one")
+
+    def _switch(self, root: str, old: MappedVersion) -> None:
+        """move a kept mapping onto the version the store names current: the current version mapped, every file the
+        two share taken from ``old`` as it is (``reuse``), the new mapping kept in its place (:meth:`_keep`), and only
+        then ``old`` let go. ``old`` is only let go when nothing else is current (the store gone or restarted).
+        Called under ``_switching``, with ``old`` no longer kept.
+
+        The new mapping is parked before ``old``'s cached lock goes, so the store's sweep after the let-go
+        (:meth:`SharedArrowStore._await_let_go`) sees it held only cached: were it published over meanwhile, that sweep
+        revokes it in turn, where one that found it read-held mid-map would have left it kept.
+
+        :param root: the store's directory
+        :ptype root: str
+        :param old: the superseded mapping, parked
+        :ptype old: MappedVersion
+        :return: nothing
+        :rtype: None
+        """
+        moved: MappedVersion | None = None
+        try:
+            for _ in range(_SWITCH_TRIES):
+                current = _current_name(root)
+                if current is None or current == old.name:
+                    break
+                try:
+                    moved = MappedVersion(root, current, reuse=old.by_inode)
+                    break
+                except LookupError:
+                    # NOSILENT: superseded again and retired between the name's read and its map: read the newer one
+                    continue
+            if moved is not None:
+                self._keep(root, moved, moved.name)
+        finally:
+            old.close()
 
 
 #: the versions this worker process keeps mapped between reads
@@ -1865,8 +1970,9 @@ _KEPT_VERSIONS = _KeptVersions()
 @contextlib.contextmanager
 def read_version(root: Path | str, version: str) -> Iterator[MappedVersion]:
     """a worker's read of a version: the mapping it kept from its last read when that is the version, else a fresh
-    one (the kept one let go). After the block the mapping is kept for the next read unless another version is
-    current, so an idle worker never holds a superseded version past its next read.
+    one (the kept one's files reused, and it let go). After the block the mapping is kept for the next read, and
+    moved onto each newer version the store publishes as it is published (:class:`_KeptVersions`), so an idle worker
+    holds only the current version.
 
     The serving process must hold a lease on the version (:meth:`SharedArrowStore.lease`) until the read is done, so
     it is not retired between the hand-off and the mapping. One read at a time per process and store.
@@ -2179,15 +2285,18 @@ class PiecedSlot:
     every piece as one result when it is claimed, so a publish of it is one version, never part of one.
 
     A file that would pass its piece moves, open, to the next piece, which the worker asks the serving process for
-    (``address``): no row is written twice. A file bigger than one piece fails the result; so does a store with no
-    room for the next piece (counted in ``refused``).
+    (``address``): no row is written twice. A file that would pass a piece it is the only file of grows the piece in
+    place, the store's room checked again, up to ``grow_to``. A file bigger than that fails the result; so does a
+    store with no room for the next piece or the growth (counted in ``refused``).
 
     :ivar root: the store's directory
     :ivar slot_id: the slot
-    :ivar piece_bytes: the most one piece may take
+    :ivar piece_bytes: the bytes each piece is reserved at
     :ivar first_bytes: the first piece's bytes (the room there was for it, at most ``piece_bytes``)
     :ivar address: the serving process's piece server
     :ivar authkey: the key it takes
+    :ivar grow_to: the most one piece may grow to for a file of its own: the bound on one file; ``piece_bytes`` (or
+        less) for none
     """
 
     root: str
@@ -2196,6 +2305,7 @@ class PiecedSlot:
     first_bytes: int
     address: str
     authkey: bytes = field(repr=False)
+    grow_to: int = 0
 
     def write(self, tables: Mapping[str, Any]) -> int:
         """write the result's tables (in the worker), as :meth:`SegmentSlot.write` does, a piece at a time.
@@ -2281,14 +2391,15 @@ class _Pieces(_Place):
         :ptype what: str
         :return: its path in the next piece
         :rtype: Path
-        :raises SharedArrowFullError: when it is the piece's only file (bigger than a piece, or than the room the
-            store had for this one), or the store has no room for another piece
+        :raises SharedArrowFullError: when it is the piece's only file and bigger than a piece may grow to (or than
+            the room the store had for this one), or the store has no room for another piece
         """
         if self._begun <= 1:
-            if self._bytes >= self._slot.piece_bytes:
-                raise SharedArrowFullError(
-                    f"{what} needs {needs} bytes, more than one piece of {self._slot.piece_bytes} bytes"
-                )
+            most = max(self._slot.piece_bytes, self._slot.grow_to)
+            if needs <= most and self._slot.grow_to > self._slot.piece_bytes:
+                return self._grown(path, needs, what)
+            if self._bytes >= most:
+                raise SharedArrowFullError(f"{what} needs {needs} bytes, more than one piece of {most} bytes")
             raise SharedArrowFullError(
                 f"{what} needs {needs} bytes, more than the {self._bytes} bytes the store had room for"
             )
@@ -2314,6 +2425,30 @@ class _Pieces(_Place):
         self._index, self._bytes, self._begun = index, int(answer["piece"]), 1
         self.written = 0
         return moved
+
+    def _grown(self, path: Path, needs: int, what: str) -> Path:
+        """the piece's only file would pass it: the store is asked to grow the piece, in place, to what the file
+        needs (and :data:`_PIECE_GROWTH_DIVISOR`'s share more, up to ``grow_to``); the file stays where it is.
+
+        :param path: the file
+        :ptype path: Path
+        :param needs: the bytes it would then hold
+        :ptype needs: int
+        :param what: what it holds
+        :ptype what: str
+        :return: its path, the same
+        :rtype: Path
+        :raises SharedArrowFullError: when the store has no room for the growth
+        """
+        answer = _ask_store(
+            self._slot.address,
+            self._slot.authkey,
+            {"slot": self._slot.slot_id, "piece": self._index, "grow": needs},
+        )
+        if "piece" not in answer:
+            raise SharedArrowFullError(f"{what} needs {needs} bytes: {answer.get('refused', 'the slot is gone')}")
+        self._bytes = int(answer["piece"])
+        return path
 
     def finish(self, *, written: bool) -> None:
         """the block ended: the piece being written takes its name (or, nothing written at all, goes).
@@ -2540,14 +2675,16 @@ def query_batches(
 class _OpenPieces:
     """an open slot in pieces, as its store keeps it.
 
-    :ivar piece_bytes: the most one piece may take
+    :ivar piece_bytes: the bytes each piece is reserved at
     :ivar minimum: the least room a piece is reserved at
     :ivar names: its pieces so far, in order; replaced whole (under the store's lock) as a piece is added
+    :ivar grow_to: the most one piece may grow to for a file of its own; ``piece_bytes`` or less for none
     """
 
     piece_bytes: int
     minimum: int
     names: tuple[str, ...]
+    grow_to: int = 0
 
 
 def _serve_pieces(answer: weakref.WeakMethod[Callable[[Mapping[str, Any]], dict[str, Any]]], listener: Any) -> None:
@@ -2591,13 +2728,91 @@ def _serve_pieces(answer: weakref.WeakMethod[Callable[[Mapping[str, Any]], dict[
         listener.close()
 
 
-def _stop_serving(address: str, authkey: bytes, listener: Any, server: threading.Thread) -> None:
+def _wake_server(address: str, authkey: bytes) -> None:
+    """connect to a piece server and hang up, so its accept returns and it finds its store gone: a connect and the
+    server's handshake, blocking IO, run on the process's stopper thread (:class:`_Stopper`).
+
+    :param address: the server's socket
+    :ptype address: str
+    :param authkey: its key
+    :ptype authkey: bytes
+    :return: nothing
+    :rtype: None
+    """
+    # NOSILENT: a server already stopped is what this asks for
+    with contextlib.suppress(OSError, EOFError, multiprocessing.AuthenticationError):
+        multiprocessing.connection.Client(address, family="AF_UNIX", authkey=authkey).close()
+
+
+def _wake_servers(wakes: queue.SimpleQueue[tuple[str, bytes]]) -> None:
+    """the stopper thread: wake each gone store's piece server as its finalizer asks, one after another, for ever (a
+    daemon, it goes with the process).
+
+    :param wakes: each server to wake, its socket and key
+    :ptype wakes: queue.SimpleQueue[tuple[str, bytes]]
+    :return: nothing
+    :rtype: None
+    """
+    while True:
+        address, authkey = wakes.get()
+        _wake_server(address, authkey)
+
+
+class _Stopper:
+    """one process's stopper: a daemon thread that wakes gone stores' piece servers, and the queue their finalizers
+    hand it each server on.
+
+    **Why a thread of its own, started ahead.** A store's finalizer runs on whichever thread frees the store, a
+    serving event loop's among them, so it may do nothing that blocks: no wake there (a connect and the server's
+    handshake held a loop 0.268 s, 2026-11-29), and no thread started there either, since ``Thread.start`` waits for
+    the new thread to run (0.15-0.72 s of a loop turn under load, reports' change-cost test, 2026-11-29). So the
+    stopper is started with a piece server (:func:`_stopper_wakes`), a moment that starts a thread already, and the
+    finalizer only puts on its queue: ``SimpleQueue.put`` never blocks and is safe from a finalizer or a collection.
+
+    :ivar pid: the process the thread runs in
+    :ivar wakes: the servers to wake
+    """
+
+    __slots__ = ("pid", "wakes")
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.wakes: queue.SimpleQueue[tuple[str, bytes]] = queue.SimpleQueue()
+        threading.Thread(target=_wake_servers, args=(self.wakes,), name="shared-arrow-pieces-stop", daemon=True).start()
+
+
+#: this process's stopper, built once a process: a forked child inherits its parent's, whose thread it does not have,
+#: so one started in another pid is no longer current and the child's first piece server starts its own
+_stopper: BuildOnce[None, _Stopper] = BuildOnce(is_current=lambda stopper: stopper.pid == os.getpid())
+
+
+def _stopper_wakes() -> queue.SimpleQueue[tuple[str, bytes]]:
+    """this process's stopper's queue, starting the stopper when the process has none (its first piece server, or
+    the first after a fork).
+
+    Checked by pid on use rather than reset by an ``os.register_at_fork`` hook: a fork (the pools' forkserver and
+    fork both) is seen by the next piece server however the child was made, and nothing runs in the child at fork
+    time.
+
+    :return: the queue a finalizer puts a server's socket and key on
+    :rtype: queue.SimpleQueue[tuple[str, bytes]]
+    """
+    return _stopper.get(None, _Stopper).wakes
+
+
+def _stop_serving(
+    wakes: queue.SimpleQueue[tuple[str, bytes]], address: str, authkey: bytes, listener: Any, server: threading.Thread
+) -> None:
     """wake a gone store's piece server so it stops (it finds the store gone).
 
-    A finalizer, run on whichever thread freed the store: on the server's own thread (its answer held the store last,
-    or a collection there freed it) a wake would wait for the server's own handshake for ever, so there the listener
-    is closed instead, and the server's next accept stops it.
+    A finalizer, run on whichever thread freed the store, so it does nothing there that can block: it hands the wake
+    (a connect and the server's handshake, :func:`_wake_server`) to the process's stopper thread (:class:`_Stopper`)
+    with a put that never blocks. On the server's own thread (its answer held the store last, or a collection there
+    freed it) the listener is closed instead, and the server's next accept stops it. At interpreter shutdown a put
+    whose reader is gone is harmless, and the daemon server goes with the process.
 
+    :param wakes: the stopper's queue, from the process that started the server
+    :ptype wakes: queue.SimpleQueue[tuple[str, bytes]]
     :param address: the server's socket
     :ptype address: str
     :param authkey: its key
@@ -2612,9 +2827,7 @@ def _stop_serving(address: str, authkey: bytes, listener: Any, server: threading
     if threading.current_thread() is server:
         listener.close()
         return
-    # NOSILENT: a server already stopped is what this asks for
-    with contextlib.suppress(OSError, EOFError, multiprocessing.AuthenticationError):
-        multiprocessing.connection.Client(address, family="AF_UNIX", authkey=authkey).close()
+    wakes.put((address, authkey))
 
 
 class _PieceServer:
@@ -2631,6 +2844,8 @@ class _PieceServer:
     """
 
     def __init__(self, store: SharedArrowStore, answer: Callable[[Mapping[str, Any]], dict[str, Any]]) -> None:
+        # the stopper starts here, with the server's own thread, never in the finalizer (:class:`_Stopper`)
+        wakes = _stopper_wakes()
         self.authkey = os.urandom(32)
         listener = multiprocessing.connection.Listener(family="AF_UNIX", authkey=self.authkey)
         self.address: str = listener.address
@@ -2638,7 +2853,7 @@ class _PieceServer:
             target=_serve_pieces, args=(weakref.WeakMethod(answer), listener), name="shared-arrow-pieces", daemon=True
         )
         self._thread.start()
-        stopping = weakref.finalize(store, _stop_serving, self.address, self.authkey, listener, self._thread)
+        stopping = weakref.finalize(store, _stop_serving, wakes, self.address, self.authkey, listener, self._thread)
         # at exit the daemon thread goes with the process; waking it there would only wait on it
         stopping.atexit = False
 
@@ -2666,16 +2881,41 @@ _SERVING_FALLBACKS = counter(
 )
 
 
-def serving_fallback_counted(what: str) -> None:
+def serving_fallback_counted(what: str, rows: int = 0) -> None:
     """count work run in the serving process because its shared Arrow workers could not take it (no room, a dead
     worker, the version gone): the consumer's side of the shared-memory metrics, beside the store's own refusals.
 
+    It is a slow path like any other, so it is also :func:`~threetears.observe.slow_path` at site
+    ``shared_arrow.serving.<what>``: one mechanism counts and logs every fallback, this family keeps its own metric.
+
     :param what: the work, a short fixed name (``"report_compute"``); never a value per request
     :ptype what: str
+    :param rows: the rows the work carried, when the caller knows them
+    :ptype rows: int
     :return: nothing
     :rtype: None
     """
     _SERVING_FALLBACKS.labels(tier=_TIER, name=what).inc()
+    slow_path(f"shared_arrow.serving.{what}", rows, "the shared arrow workers could not take it")
+
+
+def _weakly(method: Callable[[int], object]) -> Callable[[int], object]:
+    """a call of ``method`` through a weak reference to its object: what an object it owns calls back on, so the two
+    make no reference cycle (which reference counting never frees; only a full collection does). Once the object is
+    gone the call does nothing.
+
+    :param method: a bound method
+    :ptype method: Callable[[int], object]
+    :return: the call
+    :rtype: Callable[[int], object]
+    """
+    ref = weakref.WeakMethod(method)
+
+    def call(value: int) -> object:
+        bound = ref()
+        return None if bound is None else bound(value)
+
+    return call
 
 
 class _RevokeFiles:
@@ -2703,6 +2943,33 @@ def _close_all(revoke_files: _RevokeFiles) -> None:
     for descriptor in descriptors.values():
         with contextlib.suppress(OSError):  # NOSILENT: closed already
             os.close(descriptor)
+
+
+def _await_cached(descriptor: int, name: str, awaited: weakref.WeakMethod[Callable[[str, bool], None]]) -> None:
+    """a revoked version's let-go awaited: block until no idle worker holds its cached lock (each has moved its
+    mapping onto the current version, :class:`_KeptVersions`), then have the store sweep it away. The store's thread
+    for the version (:meth:`SharedArrowStore._await_let_go`); it holds the store weakly, so a store let go meanwhile is
+    collected.
+
+    :param descriptor: the version's open cached lock file
+    :ptype descriptor: int
+    :param name: the version
+    :ptype name: str
+    :param awaited: the store's :meth:`SharedArrowStore._awaited`, held weakly
+    :ptype awaited: weakref.WeakMethod[Callable[[str, bool], None]]
+    :return: nothing
+    :rtype: None
+    """
+    try:
+        # blocks until the last idle worker keeping it lets go; a worker that dies lets go too
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    except OSError as exc:
+        contain(exc, log=log, what="a superseded shared Arrow version's let-go wait failed; the next sweep retires it")
+    finally:
+        os.close(descriptor)
+    told = awaited()
+    if told is not None:
+        told(name, True)
 
 
 class SharedArrowStore:
@@ -2749,9 +3016,6 @@ class SharedArrowStore:
         #: the version staging directory being written now, and the version being published, which a sweep leaves alone
         self._staging: str | None = None
         self._pending: str | None = None
-        #: the serving process's readers of this store (:meth:`reader`), told after each publish; held weakly, replaced
-        #: whole under ``_state``
-        self._readers: FrozenWeakSet[SharedArrowReader] = FrozenWeakSet()
         #: slots reserved and not yet claimed or discarded, with the bytes each may take; a slot in pieces
         #: (:meth:`reserve_pieces`) is here a piece at a time, each written piece at the bytes it holds
         self._slots: Mapping[str, int] = EMPTY
@@ -2759,6 +3023,8 @@ class SharedArrowStore:
         self._pieces: Mapping[str, _OpenPieces] = EMPTY
         #: pieces claimed, every result's together
         self._pieces_used = 0
+        #: pieces grown for a file of their own (:meth:`reserve_pieces`' ``grow_to``)
+        self._pieces_grown = 0
         #: what serves a worker the next piece of its slot, started with the first slot in pieces
         self._piece_server: _PieceServer | None = None
         self._serving = threading.Lock()
@@ -2777,9 +3043,11 @@ class SharedArrowStore:
         self._refused = 0
         #: what the directories' files hold, kept by every write and removal so :meth:`status` never walks them
         self._held = HeldFiles(self._versions, self._handoffs)
-        self._held.on_view = self._held_changed
-        #: each version's revoke lock, held exclusive while it may stay cached (:data:`_REVOKE_FILE`): closed to evict
-        #: it, and as it is retired
+        # weakly: the tally is the store's, so a bound method there made the two a reference cycle, which only a full
+        # collection frees once the store is let go
+        self._held.on_view = _weakly(self._held_changed)
+        #: each version's revoke lock, held exclusive while it is current (:data:`_REVOKE_FILE`): closed once a sweep
+        #: finds it superseded and held only cached, and as it is retired
         self._revokers = _RevokeFiles()
         weakref.finalize(self, _close_all, self._revokers)
         #: the versions held only cached (EVICTABLE: :data:`_Entry.VERSION_CACHED`) as of the last sweep, with the bytes
@@ -2800,6 +3068,15 @@ class SharedArrowStore:
         self._settling = threading.Condition()
         self._settle_due = False
         self._settler: threading.Thread | None = None
+        #: superseded versions revoked whose idle workers are letting them go, each awaited by a thread of its own
+        #: (:meth:`_await_let_go`), and those threads still running (their sweep included): replaced whole, and
+        #: counted, under ``_settling``, which :meth:`settle` and a write short of room wait on
+        self._letting_go: frozenset[str] = frozenset()
+        self._awaiting = 0
+        #: the let-go threads ended so far (their sweeps included), under ``_settling``: what a write short of room
+        #: read before its room check, so one that ended between the check and the look at what is in flight is seen
+        #: (:meth:`_let_go_for_room`)
+        self._let_gos_ended = 0
         with contextlib.suppress(FileNotFoundError):  # NOSILENT: nothing current is the start's state either way
             (self._versions / _CURRENT_FILE).unlink()
         self._load_manifests()
@@ -2909,6 +3186,27 @@ class SharedArrowStore:
         """
         return tuple(sorted(entry.name for entry in self._handoffs.iterdir() if not entry.name.startswith(".")))
 
+    def largest_file_bytes(self, version: str, tables: Collection[str]) -> int:
+        """the bytes of the largest file any of ``tables`` holds in ``version``, read from the manifest the store
+        holds for it (no file read): what a job rewriting those tables' files may write as one file, before what it
+        adds. 0 for a version the store holds no manifest of (one written before manifests, or gone) or tables it
+        does not hold.
+
+        :param version: the version
+        :ptype version: str
+        :param tables: its tables
+        :ptype tables: Collection[str]
+        :return: bytes
+        :rtype: int
+        """
+        manifest = self._manifests.get(version)
+        if manifest is None:
+            return 0
+        return max(
+            (_line_fields(line)[2] for table in tables for line in manifest.lines.get(table, EMPTY).values()),
+            default=0,
+        )
+
     def held_bytes(self) -> int:
         """the bytes the directory's files hold now, staged ones included, a file shared by versions once.
 
@@ -2945,7 +3243,10 @@ class SharedArrowStore:
             "versions": list(versions),
             "slots_open": len(self._slots),
             "pieces_open": sum(len(each.names) for each in self._pieces.values()),
+            # the bytes open slots, their pieces and hand-offs being written are counted at (each map is replaced whole)
+            "reserved_bytes": sum(self._slots.values()) + sum(self._handing.values()),
             "pieces_used": self._pieces_used,
+            "pieces_grown": self._pieces_grown,
             "segments_claimed": len(self._claimed),
             "handoffs_open": len(self._handing) + len(self._handed),
             # in the directory: the open ones, and those released that a worker still maps
@@ -3013,8 +3314,8 @@ class SharedArrowStore:
                     published = self._described(target)
                     self._write_current(name)
                     if self._current is not None and self._current.name != name:
-                        # its last use as current is now: the recency an idle worker keeping it is evicted by
-                        _stamp_used(self._current.path)
+                        # superseded now: the age a write short of room reports, should it wait for its let-go
+                        _stamp_superseded(self._current.path)
                     self._current = published
                     self._published += 1
             finally:
@@ -3088,61 +3389,9 @@ class SharedArrowStore:
                     raise LookupError(f"shared Arrow version {version!r} is not held")
             # under the state lock, which every retirement takes: the version cannot go between the check and this
             descriptor = _locked(held.path, fcntl.LOCK_SH, verify=False)
-            superseded = held is not self._current
         if descriptor is None:
             raise LookupError(f"shared Arrow version {held.name!r} is being retired")
-        if superseded:
-            # a lease of a superseded version is a use: one leased since another cached one's last use is evicted
-            # after it. The current version is stamped as it stops being current, never per lease (one utime each)
-            _stamp_used(held.path)
         return SharedLease(held, descriptor, on_release)
-
-    def reader(
-        self,
-        *,
-        schema: str | None = None,
-        config: Mapping[str, Any] | None = None,
-        prepare: Callable[[Any], Any] | None = None,
-        admit_wait: float = _ADMIT_WAIT_SECONDS,
-        cores: int | None = None,
-    ) -> SharedArrowReader:
-        """a reader of the current version for this process (the serving process reading what its workers read), told
-        after every publish so it lets a superseded version go as soon as its last read ends.
-
-        :param schema: the schema each read's views are made in; None for the connection's default
-        :ptype schema: str | None
-        :param config: DuckDB settings for the reader's connection (``threads``, ``memory_limit``); ``threads`` unset
-            is 2, never DuckDB's every core
-        :ptype config: Mapping[str, Any] | None
-        :param prepare: called once with each version's connection as it is mapped (to make views over its tables,
-            say); what it returns is each read's ``prepared``
-        :ptype prepare: Callable[[duckdb.DuckDBPyConnection], Any] | None
-        :param admit_wait: the longest a read waits for an engine slot (:class:`SharedArrowReader`)
-        :ptype admit_wait: float
-        :param cores: the cores its reads may share (:class:`SharedArrowReader`); None for the process's usable cores
-        :ptype cores: int | None
-        :return: the reader; close it when done
-        :rtype: SharedArrowReader
-        :raises ImportError: when duckdb is not installed
-        """
-        _require_duckdb()
-        made = SharedArrowReader(
-            self, schema=schema, config=config, prepare=prepare, admit_wait=admit_wait, cores=cores
-        )
-        with self._state:
-            self._readers = self._readers.with_item(made)
-        return made
-
-    def _tell_readers(self) -> None:
-        """tell every reader a version was published, so each lets go of a superseded one nobody reads.
-
-        :return: nothing
-        :rtype: None
-        """
-        with self._state:
-            readers = list(self._readers)
-        for each in readers:
-            each.refresh()
 
     def reserve(self, max_bytes: int) -> SegmentSlot:
         """reserve a slot for one worker's result, counted at ``max_bytes`` until it is claimed or discarded.
@@ -3174,28 +3423,40 @@ class SharedArrowStore:
             raise SharedArrowFullError(f"no room for a {max_bytes}-byte result in {self._max_bytes} bytes")
         return SegmentSlot(root=str(self._root), slot_id=slot_id, max_bytes=max_bytes)
 
-    def reserve_pieces(self, piece_bytes: int, *, minimum: int | None = None) -> PiecedSlot:
+    def reserve_pieces(self, piece_bytes: int, *, minimum: int | None = None, grow_to: int | None = None) -> PiecedSlot:
         """reserve a slot for one worker's result that grows a piece at a time: one piece of ``piece_bytes`` (or the
         room there is, when less) now, each next one as the one before it fills, checked against the store's room
         then. However big the result, the store is never asked for more than one piece's room at once, and a small
         result in a store with less room than a piece still lands. Claimed (:meth:`claim`) as one result; discarded
         (:meth:`discard`) whole.
 
-        :param piece_bytes: the most one piece may take: the bound on one file (a table given whole, or one part)
+        With ``grow_to``, a piece is reserved at what the caller expects one file to take, not its bound: a file that
+        would pass a piece it is the only file of grows that piece in place, the room checked again, up to
+        ``grow_to``. So a slot holds the room its result needs, never its worst case, and a large file still fits.
+
+        :param piece_bytes: the bytes each piece is reserved at; without ``grow_to``, the bound on one file (a table
+            given whole, or one part)
         :ptype piece_bytes: int
         :param minimum: the least room a piece is reserved at; less refuses it (counted in ``refused``). None for
             64 MiB, or ``piece_bytes`` when that is less
         :ptype minimum: int | None
+        :param grow_to: the most one piece may grow to for a file of its own (the bound on one file); None for no
+            growth
+        :ptype grow_to: int | None
         :return: the slot, to hand to the worker
         :rtype: PiecedSlot
         :raises SharedArrowFullError: when the store has less room than ``minimum``, after a sweep
-        :raises ValueError: when ``piece_bytes`` is not positive, or ``minimum`` is not within 1..``piece_bytes``
+        :raises ValueError: when ``piece_bytes`` is not positive, ``minimum`` is not within 1..``piece_bytes``, or
+            ``grow_to`` is under ``piece_bytes``
         """
         if piece_bytes <= 0:
             raise ValueError("a slot's piece_bytes must be positive")
         least = min(piece_bytes, _PIECE_MINIMUM_BYTES) if minimum is None else minimum
         if not 0 < least <= piece_bytes:
             raise ValueError(f"a slot's minimum must be within 1..{piece_bytes} bytes, not {least}")
+        if grow_to is not None and grow_to < piece_bytes:
+            raise ValueError(f"a slot's grow_to must be at least its piece_bytes ({piece_bytes}), not {grow_to}")
+        most = piece_bytes if grow_to is None else grow_to
         server = self._served()
         self.sweep()
         slot_id = f"s-{uuid.uuid7().hex}"
@@ -3205,7 +3466,7 @@ class SharedArrowStore:
             if room is not None:
                 piece = _piece_name(slot_id, 0)
                 self._slots = with_entries(self._slots, {piece: room})
-                opened = _OpenPieces(piece_bytes=piece_bytes, minimum=least, names=(piece,))
+                opened = _OpenPieces(piece_bytes=piece_bytes, minimum=least, names=(piece,), grow_to=most)
                 self._pieces = with_entries(self._pieces, {slot_id: opened})
             return room
 
@@ -3224,6 +3485,7 @@ class SharedArrowStore:
             first_bytes=first,
             address=server.address,
             authkey=server.authkey,
+            grow_to=most,
         )
 
     def _piece_room(self, piece_bytes: int, least: int) -> int | None:
@@ -3259,11 +3521,13 @@ class SharedArrowStore:
         server's thread.
 
         :param request: ``slot``, ``piece`` (the full one's number), ``staging`` (its staging directory's name) and
-            ``carried`` (the file moving on)
+            ``carried`` (the file moving on); or ``slot``, ``piece`` and ``grow`` (:meth:`_grown_piece`)
         :ptype request: Mapping[str, Any]
         :return: ``{"piece": bytes}``, or ``{"refused": why}``
         :rtype: dict[str, Any]
         """
+        if "grow" in request:
+            return self._grown_piece(str(request["slot"]), int(request["piece"]), int(request["grow"]))
         slot_id = str(request["slot"])
         index = int(request["piece"])
         staging = str(request["staging"])
@@ -3305,6 +3569,49 @@ class SharedArrowStore:
                 extra={"extra_data": {"minimum_bytes": least, "max_bytes": self._max_bytes, "pieces": index + 1}},
             )
         return answer
+
+    def _grown_piece(self, slot_id: str, index: int, needs: int) -> dict[str, Any]:
+        """a worker's piece is too small for the one file it holds (:class:`PiecedSlot`'s ``grow_to``): the piece is
+        reserved again at what the file needs and :data:`_PIECE_GROWTH_DIVISOR`'s share more (at most ``grow_to``,
+        at most the room there is), the room checked again -- cached versions evicted for it as for any reservation
+        -- or refused. On the piece server's thread.
+
+        :param slot_id: the slot
+        :ptype slot_id: str
+        :param index: the piece's number
+        :ptype index: int
+        :param needs: the bytes its file would then hold
+        :ptype needs: int
+        :return: ``{"piece": bytes}``, or ``{"refused": why}``
+        :rtype: dict[str, Any]
+        """
+        self.sweep()
+        name = _piece_name(slot_id, index)
+
+        def reserved() -> int | None:
+            pieces = self._pieces.get(slot_id)
+            if pieces is None or pieces.names[-1] != name or needs > pieces.grow_to:
+                return -1
+            held = self._slots.get(name, 0)
+            room = self._max_bytes - self._committed_bytes() + held
+            if room < needs:
+                return None
+            grown = min(pieces.grow_to, needs + needs // _PIECE_GROWTH_DIVISOR, room)
+            self._slots = with_entries(self._slots, {name: grown})
+            self._pieces_grown += 1
+            return grown
+
+        room = self._with_room(reserved)
+        if room == -1:
+            return {"refused": f"slot {slot_id} piece {index} is not open, or may not grow to {needs} bytes"}
+        if room is None:
+            self._refuse()
+            log.warning(
+                "shared Arrow result piece refused: no room to grow it for its file",
+                extra={"extra_data": {"needs_bytes": needs, "max_bytes": self._max_bytes}},
+            )
+            return {"refused": f"no room to grow a piece to {needs} bytes in {self._max_bytes} bytes"}
+        return {"piece": room}
 
     def claim(self, slot: SegmentSlot | PiecedSlot) -> MappedSegment | None:
         """map a slot's result here, the serving process's from now until it is closed. A slot in pieces is mapped as
@@ -3462,8 +3769,9 @@ class SharedArrowStore:
         """the worker is done with a hand-off (its job returned or raised, or its worker died): it goes now, or as soon
         as no worker maps it. Harmless twice.
 
-        A worker that still maps it holds its shared lock: a reader finishing, or a worker that died and whose exit
-        has not yet closed its descriptors (the pool hears of a death as its pipe closes, which can come first). Then
+        A worker that still maps it holds its shared lock: a reader finishing, or a worker that died while another
+        process still holds its lock (a child that inherited its descriptors; or, in a spawned executor, which hears
+        a death as the worker's pipe closes, an exit that has not yet closed the lock). Then
         a thread of the store's waits on the lock and sweeps once it is free, so the hand-off never waits for some
         later, unrelated sweep to go.
 
@@ -3535,8 +3843,10 @@ class SharedArrowStore:
         with self._state:
             retired, cached = self._sweep_versions(gone)
             revokers = self._revokers.held
-            self._revokers.held = without_entries(revokers, retired)
-            for name in retired:
+            # a superseded version held only cached is revoked now, its idle workers moving onto the current one
+            # (:class:`_KeptVersions`): closed with the retired versions' locks
+            self._revokers.held = without_entries(revokers, [*retired, *cached])
+            for name in (*retired, *cached):
                 revoker = revokers.get(name)
                 if revoker is not None:
                     os.close(revoker)
@@ -3577,21 +3887,87 @@ class SharedArrowStore:
                 if each not in self._claimed and not (self._segments / each).exists()
             ]
             self._claimed_bytes = without_entries(self._claimed_bytes, gone_claims)
+        if cached:
+            self._await_let_go(cached)
         if retired:
             log.info("shared Arrow versions retired", extra={"extra_data": {"versions": retired}})
         return retired
 
     def settle(self) -> None:
-        """wait until the sweep a publish left to the store's thread has run: its readers told, superseded versions
-        retired and their files removed (:meth:`publish`). What the directory holds is then what the store's state
-        says it may: a caller that asks right after a publish (a test, a measure) reads that, not the step before.
+        """wait until the sweep a publish left to the store's thread has run, and every superseded version it revoked
+        has been let go by its idle workers and swept: its readers told, superseded versions retired and their files
+        removed (:meth:`publish`). What the directory holds is then what the store's state says it may: a caller that
+        asks right after a publish (a test, a measure) reads that, not the step before.
 
         :return: nothing
         :rtype: None
         """
         with self._settling:
-            while self._settler is not None:
+            while self._settler is not None or self._awaiting:
                 self._settling.wait()
+
+    def _await_let_go(self, names: Sequence[str]) -> None:
+        """for each superseded version just revoked (:meth:`sweep`), a thread that waits until its idle workers have
+        let it go -- the version's cached lock free, each worker's mapping moved onto the current version
+        (:class:`_KeptVersions`) -- and then sweeps, retiring it. One thread a version, however many sweeps find it.
+
+        :param names: the versions held only cached
+        :ptype names: Sequence[str]
+        :return: nothing
+        :rtype: None
+        """
+        with self._settling:
+            new = [name for name in names if name not in self._letting_go]
+            self._letting_go = self._letting_go | frozenset(new)
+            self._awaiting += len(new)
+        for name in new:
+            try:
+                descriptor = os.open(self._versions / name / _CACHED_FILE, os.O_RDONLY)
+            except FileNotFoundError:
+                # NOSILENT: retired since the sweep, which is what was awaited
+                self._awaited(name, False)
+                continue
+            waiter = threading.Thread(
+                target=_await_cached,
+                args=(descriptor, name, weakref.WeakMethod(self._awaited)),
+                name="shared-arrow-let-go",
+                daemon=True,
+            )
+            try:
+                waiter.start()
+            except RuntimeError as exc:
+                # NOSILENT: no thread to be had (the interpreter shutting down): the next sweep retires it
+                os.close(descriptor)
+                contain(exc, log=log, what="a superseded shared Arrow version's let-go could not be awaited")
+                self._awaited(name, False)
+
+    def _awaited(self, name: str, sweep: bool) -> None:
+        """a superseded version's let-go awaited (:func:`_await_cached`): it is no longer being awaited, ``sweep``
+        retires it, and then :meth:`settle` and a write short of room are told.
+
+        :param name: the version
+        :ptype name: str
+        :param sweep: whether to sweep (it was awaited; not when its wait could not start)
+        :ptype sweep: bool
+        :return: nothing
+        :rtype: None
+        """
+        with self._settling:
+            # out of the set before the sweep, so a sweep that finds it cached again (a worker took it meanwhile)
+            # awaits it again
+            self._letting_go = self._letting_go - {name}
+        try:
+            if sweep:
+                self.sweep()
+        except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; contained, so it is counted
+            contain(
+                exc, log=log, what="a shared Arrow sweep after a version's let-go failed; the next sweep retries it"
+            )
+        finally:
+            with self._settling:
+                self._awaiting -= 1
+                self._let_gos_ended += 1
+                self._settling.notify_all()
 
     def _settle_soon(self) -> None:
         """have the store's thread tell the readers and sweep, after the caller returns: one thread at a time, a
@@ -3629,7 +4005,6 @@ class SharedArrowStore:
                     return
                 self._settle_due = False
             try:
-                self._tell_readers()
                 self.sweep()
             except Exception as exc:  # noqa: BLE001 -- a thread has no caller to raise to; contained, so it is counted
                 contain(exc, log=log, what="a shared Arrow sweep after a publish failed; the next sweep retries it")
@@ -3708,7 +4083,11 @@ class SharedArrowStore:
             return
         removed: list[str] = []
         failed: list[str] = []
+        # the thread hands the interpreter lock over whenever it has held it its share (LoopTurns), as a let-go's frees
+        # do (_free_in_turns): an unlink lets the lock go only for its system call, and the thread takes it straight back
+        turns = LoopTurns()
         for rel in files:
+            turns.take()
             try:
                 os.unlink(self._parts / rel)
             except FileNotFoundError:
@@ -3724,25 +4103,33 @@ class SharedArrowStore:
         rels = pc.split_pattern(pa.array(removed, pa.string()), "/", max_splits=1)
         dir_names = pc.list_element(rels, 0)
         file_names = pc.list_element(rels, 1)
+        # function-local: the directories' tallies as changed, replaced in the store's map once. Why: replaced a
+        # directory at a time, the map was copied once a directory, and a version's 2,236 part directories held the
+        # loop 36-73 ms in one stretch (its late span matched this call's, pool hosts 2026-11-25)
+        kept_by_dir: dict[str, Any] = {}
+        cleared: list[str] = []
         with self._state:
             self._unremoved = (*self._unremoved, *failed)
+            part_keys = self._part_keys
             for dir_name in pc.unique(dir_names).to_pylist():
-                recorded = self._part_keys.get(dir_name)
+                turns.take()
+                recorded = part_keys.get(dir_name)
                 if recorded is None:
                     continue
                 gone = pc.is_in(recorded["name"], value_set=file_names.filter(pc.equal(dir_names, dir_name)))
                 if not pc.any(gone).as_py():
                     continue
                 kept = recorded.filter(pc.invert(gone))
-                self._part_keys = (
-                    with_entries(self._part_keys, {dir_name: kept})
-                    if kept.num_rows
-                    else without_entries(self._part_keys, (dir_name,))
-                )
+                if kept.num_rows:
+                    kept_by_dir[dir_name] = kept
+                else:
+                    cleared.append(dir_name)
                 directory = self._parts / dir_name
                 if self._held.drop(directory, recorded.filter(gone)["inode"]) == 0:
                     emptied.append(directory)
+            self._part_keys = without_entries(with_entries(part_keys, kept_by_dir), cleared)
         for directory in emptied:
+            turns.take()
             try:
                 os.rmdir(directory)
             except FileNotFoundError:
@@ -3924,95 +4311,98 @@ class SharedArrowStore:
 
     def _with_room[T](self, reserved: Callable[[], T | None]) -> T | None:
         """``reserved()`` under ``_state`` -- a room check and what it reserves, in one hold -- and while it finds no
-        room, the least recently used cached version evicted and it asked again: a write is refused only when what is
-        in use alone does not fit.
+        room and a superseded version is being let go, that let-go waited for and it asked again: a write is refused
+        only when what is in use alone does not fit.
 
         :param reserved: checks the room and reserves; None when there is none
         :ptype reserved: Callable[[], T | None]
-        :return: what it reserved; None when there was no room with nothing cached left to evict
+        :return: what it reserved; None when there was no room with nothing superseded left to let go
         :rtype: T | None
         """
         while True:
+            seen = self._let_gos_seen()
             with self._state:
                 made = reserved()
-            if made is not None or not self._evict_one():
+            if made is not None or not self._let_go_for_room(seen):
                 return made
 
-    def _evict_one(self) -> bool:
-        """let go of the cached version used longest ago: its revoke lock closed, so each idle worker keeping it maps
-        lets it go (:class:`_KeptVersions`), then, once none holds it, swept away like any version nobody holds.
+    def _let_gos_seen(self) -> int:
+        """the let-go threads ended so far: read before a room check, for :meth:`_let_go_for_room`.
 
-        Safe across processes by the locks alone: a version a lease or a read holds is never a candidate, and one a
-        lease takes after it was picked is not retired by the sweep (its read lock refuses the sweep's), so a job is
-        given a version whole; a reader of another process that races it gets it whole or a clean miss
-        (:func:`_locked`). Blocking: it waits for the keeping workers' threads to let go, each a few syscalls.
+        :return: the count
+        :rtype: int
+        """
+        with self._settling:
+            return self._let_gos_ended
 
-        Why evict this way: a superseded version an idle worker keeps saves that worker mapping the next version's
-        files afresh (most are the kept one's, :class:`MappedVersion`'s ``reuse``) -- worth keeping while there is
-        room, worth nothing against a change refused for room (cobalt prod, 2026-11-04: every change refused from
-        14:16Z). The alternative, letting every superseded version go at once, would remap each worker's version after
-        every publish whether room was short or not.
+    def _let_go_for_room(self, seen: int) -> bool:
+        """wait for every superseded version held only cached to be let go (:meth:`_await_let_go`) and retired, for a
+        write short of room: a sweep first revokes any the store's thread has not swept yet. What is left is what a
+        lease or a read holds, or the current version, none of which is let go.
 
-        :return: whether a cached version was let go (or tried); False when nothing is cached
+        Safe across processes by the locks alone: a version a lease or a read holds is never retired (its read lock
+        refuses the sweep's), so a job is given a version whole; a reader of another process that races the
+        retirement gets it whole or a clean miss (:func:`_locked`). Blocking: it waits for the idle workers' threads
+        to move their mappings on, each the changed files' maps (:class:`_KeptVersions`).
+
+        Why evict this way: every superseded version is revoked as a sweep finds it held only cached
+        (:meth:`sweep`), so there is no choice of which to let go and nothing kept for later to let go first: what
+        the 2026-11-15 eviction let go here, least recently used first, is now let go at every publish (Pace,
+        2026-11-26). What is left of eviction is this wait: a write that arrives while idle workers are still moving
+        onto the version published just before it (cobalt prod, 2026-11-04: every change refused from 14:16Z for room
+        superseded versions held) waits for the let-go in flight instead of being refused.
+
+        WHY it asks again after any wait, and after any let-go that ended since the room check, not only when a
+        version it named is gone: a let-go thread takes its version out of ``_letting_go`` and retires it (its
+        manifest dropped) under ``_state``, then removes its files and forgets their bytes after the lock. A write
+        whose room check landed in that window counted the files still; looking next, it found nothing named to
+        await -- only the thread's count, or, the thread done by then, nothing at all -- and was refused with the
+        room free: the leased-version eviction test, 12 of 60 runs on monad-1 (2026-11-26). The loop still ends: a
+        call with nothing in flight and nothing ended since ``seen`` returns False before any wait.
+
+        :param seen: the let-go threads ended before the caller's room check (:meth:`_let_gos_seen`)
+        :ptype seen: int
+        :return: whether a let-go was in flight or ended since ``seen``, so the room is worth asking again; False
+            when none was
         :rtype: bool
         """
+        self.sweep()
         with self._state:
-            picked = self._least_recent()
-            if picked is None:
-                return False
-            name, used_ns, nbytes = picked
-            revoker = self._revokers.held[name]
-            self._revokers.held = without_entries(self._revokers.held, (name,))
-        os.close(revoker)
-        path = self._versions / name
-        try:
-            waiting = os.open(path / _CACHED_FILE, os.O_RDONLY)
-        except FileNotFoundError:
-            # NOSILENT: retired meanwhile, which is what was wanted
-            waiting = None
-        if waiting is not None:
-            try:
-                # every keeping worker's thread closes its mapping as the revoke lock goes; this waits for the last
-                fcntl.flock(waiting, fcntl.LOCK_EX)
-            finally:
-                os.close(waiting)
-        if name in self.sweep():
-            age = max(0.0, (time.time_ns() - used_ns) / 1e9)
+            nbytes = self._evictable
+        with self._settling:
+            # a version whose let-go just ended is out of _letting_go before its thread's sweep retires it: awaited
+            # by what the sweep found cached, and waited for by the threads' count, which drops after their sweeps
+            awaited = self._letting_go | frozenset(nbytes)
+            if not awaited and not self._awaiting:
+                return self._let_gos_ended != seen
+        with self._state:
+            awaited = frozenset(name for name in awaited if name in self._manifests)
+        superseded_ns: dict[str, int] = {}
+        for name in awaited:
+            with contextlib.suppress(FileNotFoundError):  # NOSILENT: retired meanwhile: no age to report
+                superseded_ns[name] = os.stat(self._versions / name / _CACHED_FILE).st_mtime_ns
+        with self._settling:
+            while self._awaiting:
+                self._settling.wait()
+        # the awaiting threads sweep as each let-go ends; swept here too, so what they retired is gone on return
+        self.sweep()
+        with self._state:
+            gone = [name for name in awaited if name not in self._manifests]
+        now_ns = time.time_ns()
+        for name in gone:
+            freed = nbytes.get(name, 0)
+            age = max(0.0, (now_ns - superseded_ns.get(name, now_ns)) / 1e9)
             with self._state:
                 self._evictions += 1
-                self._evicted_bytes += nbytes
+                self._evicted_bytes += freed
             EVICTIONS.labels(tier=_TIER, name=self._name).inc()
-            EVICTED_BYTES.labels(tier=_TIER, name=self._name).inc(nbytes)
+            EVICTED_BYTES.labels(tier=_TIER, name=self._name).inc(freed)
             EVICTED_AGE_SECONDS.labels(tier=_TIER, name=self._name).set(age)
             log.info(
-                "shared Arrow cached version evicted for room",
-                extra={"extra_data": {"version": name, "bytes": nbytes, "unused_seconds": round(age, 3)}},
+                "shared Arrow superseded version let go for room",
+                extra={"extra_data": {"version": name, "bytes": freed, "superseded_seconds": round(age, 3)}},
             )
         return True
-
-    def _least_recent(self) -> tuple[str, int, int] | None:
-        """the cached version used longest ago that the store may revoke: held only by idle workers as of the last
-        sweep, neither current nor being published. Its last use is its cached lock file's time
-        (:func:`_stamp_used`), read here only, when room is short. Called under ``_state``.
-
-        :return: (its name, its last use in ns, the bytes it alone holds), or None
-        :rtype: tuple[str, int, int] | None
-        """
-        if not policy_lookup(Tier.SHARED, _Entry.VERSION_CACHED.value).evictable:
-            return None
-        current = None if self._current is None else self._current.name
-        best: tuple[str, int, int] | None = None
-        for name, nbytes in self._evictable.items():
-            if name in (current, self._pending) or name not in self._revokers.held:
-                continue
-            try:
-                used = os.stat(self._versions / name / _CACHED_FILE).st_mtime_ns
-            except FileNotFoundError:
-                # NOSILENT: retired since the sweep: not a candidate
-                continue
-            if best is None or used < best[1]:
-                best = (name, used, nbytes)
-        return best
 
     def _only_named(self, name: str) -> int:
         """the bytes a version's eviction would free: its own directory's and the part files no other version names.
@@ -4178,12 +4568,14 @@ class SharedArrowStore:
 
         def reclaim(fits: Callable[[], bool]) -> None:
             # what a publish left to the store's thread may not have gone yet: swept now, then counted again; then
-            # what is only cached, least recently used first, until the write fits or nothing cached is left
-            self._tell_readers()
+            # the superseded versions idle workers are still letting go, waited for until the write fits or none is
             self.sweep()
-            counted()
-            while not fits() and self._evict_one():
+            while True:
+                # read before the count, so a let-go that ends after it is seen (:meth:`_let_go_for_room`)
+                seen = self._let_gos_seen()
                 counted()
+                if fits() or not self._let_go_for_room(seen):
+                    break
 
         counted()
         done = False
@@ -4272,469 +4664,11 @@ class SharedArrowStore:
         return kept
 
 
-@dataclass(frozen=True)
-class SharedRead:
-    """one read of a version through a :class:`SharedArrowReader`, valid for its block.
-
-    :ivar version: the version read
-    :ivar tables: table name -> the mapped table
-    :ivar cursor: a DuckDB cursor with every table as a view over its mapped Arrow, no row copied; once the read ends
-        it is handed to a later read of the version (one read at a time), so leave nothing on it and change no setting:
-        a cursor holding a temporary view or table it was not made with, or whose read raised, is closed instead
-    :ivar prepared: what the reader's ``prepare`` returned for this version's connection; None without one
-    """
-
-    version: str
-    tables: Mapping[str, Any]
-    cursor: Any
-    prepared: Any = None
-
-
-class _HeldVersion:
-    """a version a reader holds: its lease, its mapping, a DuckDB connection with a view per table, and its reads."""
-
-    def __init__(
-        self,
-        lease: SharedLease,
-        schema: str | None,
-        config: Mapping[str, Any] | None,
-        prepare: Callable[[Any], Any] | None,
-        reuse: Mapping[Any, Any] | None = None,
-    ) -> None:
-        self.lease = lease
-        self.name = lease.version.name
-        try:
-            self.mapped = MappedTables(self.name, lease.version.path, lock=False, reuse=reuse)
-            try:
-                self.connection = self.mapped.connect(schema=schema, config=config)
-                try:
-                    self.prepared = None if prepare is None else prepare(self.connection)
-                except BaseException:
-                    self.connection.close()
-                    raise
-            except BaseException:
-                self.mapped.close()
-                raise
-        except BaseException:
-            lease.release()
-            raise
-        self.reads = 0
-        self.superseded = False
-        #: cursors finished reads handed back, each with its count of temporary objects when it was made: the next read
-        #: borrows one instead of registering every table again on a new cursor; closed as the version is let go
-        #: replaced whole, under the reader's lock
-        self.free: tuple[tuple[Any, int], ...] = ()
-
-    def borrow(self) -> tuple[Any, int]:
-        """a cursor of the connection with this version's tables registered on it (a registration is the cursor's
-        own, and the views made by :meth:`MappedTables.connect` name them): one a finished read handed back, else a new
-        one. Called under the reader's lock; the cursor is the borrower's alone until it is handed back.
-
-        :return: the cursor, and its count of temporary objects as made (:func:`_temporary_objects`)
-        :rtype: tuple[duckdb.DuckDBPyConnection, int]
-        """
-        if self.free:
-            borrowed, self.free = self.free[-1], self.free[:-1]
-            return borrowed
-        cursor = self.connection.cursor()
-        try:
-            for name, table in self.mapped.tables.items():
-                cursor.register(f"{_REGISTERED_PREFIX}{name}", table)
-            cursor.execute(_PREPARE_TEMPORARY_OBJECTS)
-            made = _temporary_objects(cursor)
-        except BaseException:
-            cursor.close()
-            raise
-        return cursor, made
-
-    def close(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """close the free cursors and the connection, unmap the files and release the lease (whose release retires the
-        version when it is not current and nobody else holds it).
-
-        :param loop: the serving loop the mapping's let-go hands its turns to; None for none
-        :ptype loop: asyncio.AbstractEventLoop | None
-        :return: nothing
-        :rtype: None
-        """
-        try:
-            free, self.free = self.free, ()
-            for cursor, _ in free:
-                cursor.close()
-            self.connection.close()
-            self.mapped.close(loop=loop)
-        finally:
-            self.lease.release()
-
-
-#: the statement counting a cursor's temporary views and tables (a read's leftovers, which would shadow a mapped table
-#: for the next read), prepared once on each cursor as it is made and executed after every read. Every read pays it,
-#: so it is one prepared statement, not two plain ones: on DuckDB 1.5.6 (2026-11-14, 20 registered tables) the
-#: two plain counts took 175-188 us a read, one plain UNION ALL 129-131 us, the prepared UNION ALL 66-76 us (a bare
-#: round trip is 53 us), beside a 350-420 us point query. With the two plain counts the check was ~90% of a serving
-#: read's cost past its query (the real-size read test at 1.43x on an idle laptop, 2.0-2.5x on loaded pool hosts
-#: against its 2x budget). A read that deallocates or replaces it makes the check fail, and its cursor is closed
-_TEMPORARY_OBJECTS_STATEMENT: Final = "threetears_shared_arrow_temporary_objects"
-_PREPARE_TEMPORARY_OBJECTS: Final = (
-    f"PREPARE {_TEMPORARY_OBJECTS_STATEMENT} AS SELECT count(*) FROM ("
-    "SELECT 1 FROM duckdb_views() WHERE temporary UNION ALL SELECT 1 FROM duckdb_tables() WHERE temporary)"
-)
-_TEMPORARY_OBJECTS: Final = f"EXECUTE {_TEMPORARY_OBJECTS_STATEMENT}"
-
-
-def _temporary_objects(cursor: Any) -> int:
-    """how many temporary views and tables a cursor sees (its registrations among them), by the statement
-    :data:`_PREPARE_TEMPORARY_OBJECTS` prepared on it as it was made.
-
-    :param cursor: the cursor
-    :ptype cursor: duckdb.DuckDBPyConnection
-    :return: the count
-    :rtype: int
-    """
-    (count,) = cursor.execute(_TEMPORARY_OBJECTS).fetchone()
-    return int(count)
-
-
-def _clean_cursor(cursor: Any, made: int) -> bool:
-    """whether a read left its cursor as it was made (no temporary view or table added or dropped), so the next read
-    may borrow it.
-
-    :param cursor: the cursor
-    :ptype cursor: duckdb.DuckDBPyConnection
-    :param made: its count of temporary objects as made
-    :ptype made: int
-    :return: whether it is clean; False when it cannot be read
-    :rtype: bool
-    """
-    try:
-        return _temporary_objects(cursor) == made
-    except duckdb.Error:
-        return False
-
-
-#: reads a serving process's shared Arrow readers have running now, and waiting for a slot (:class:`_Admission`): a
-#: starved reader shows as a queue that does not drain
-_READS_IN_FLIGHT = gauge(
-    "threetears_shared_arrow_reads_in_flight",
-    description="shared Arrow reads running now, across this process's readers",
-)
 #: the pieces each result in pieces took, counted as it is claimed (:meth:`SharedArrowStore.reserve_pieces`)
 _SLOT_PIECES = counter(
     "threetears_shared_arrow_slot_pieces",
     description="pieces the shared Arrow results claimed took, every result's together",
 )
-_READS_QUEUED = gauge(
-    "threetears_shared_arrow_reads_queued",
-    description="shared Arrow reads waiting for an engine slot, across this process's readers",
-)
-
-
-def _usable_cores() -> int:
-    """the cores this process may run on: its cgroup's quota, within its CPU affinity (never the machine's count)."""
-    return effective_cpu_count(cpu_count=getattr(os, "process_cpu_count", os.cpu_count))
-
-
-class _Admission:
-    """the reads one reader runs at once: as many as keep (reads x engine threads) within the process's usable cores.
-
-    Past that, the OS shares the cores among more runnable threads than there are, and a read thread holding the
-    interpreter lock (building a result's Python rows) is preempted with it: the event loop then waits until that
-    thread runs again (2 CPUs, 4 reads of 2 engine threads each: the loop 12.6-15.8 ms late with the host idle on
-    time; prod 2026-10-31, engines sized past the pod's CPU quota froze the loop each throttled period). A read past
-    the slots waits, off the loop, first come first served, at most ``wait`` seconds.
-    """
-
-    def __init__(self, slots: int, wait: float) -> None:
-        self.slots = max(1, slots)
-        self._wait = wait
-        self._turn = threading.Condition()
-        self._running = 0
-        #: the reads waiting, first come first; replaced whole under ``_turn``
-        self._waiting: tuple[object, ...] = ()
-        #: the slots each thread holds: a thread already in a read runs no second query at once, so a read it opens
-        #: inside one takes no other slot (and would wait forever on its own if it did)
-        self._held = threading.local()
-
-    @property
-    def counts(self) -> tuple[int, int]:
-        """the reads running and waiting now."""
-        with self._turn:
-            return self._running, len(self._waiting)
-
-    def enter(self) -> None:
-        """take a slot, waiting in turn for one.
-
-        :raises TimeoutError: when no slot came within the wait
-        """
-        depth = getattr(self._held, "depth", 0)
-        if depth:
-            self._held.depth = depth + 1
-            return
-        me = object()
-        with self._turn:
-            self._waiting = (*self._waiting, me)
-            _READS_QUEUED.inc()
-            try:
-                admitted = self._turn.wait_for(
-                    lambda: self._running < self.slots and self._waiting[0] is me, timeout=self._wait
-                )
-            finally:
-                self._waiting = tuple(each for each in self._waiting if each is not me)
-                _READS_QUEUED.dec()
-            if not admitted:
-                self._turn.notify_all()
-                raise TimeoutError(
-                    f"a shared Arrow read waited {self._wait:.0f} s for one of {self.slots} engine slots "
-                    f"({self._running} running, {len(self._waiting)} waiting)"
-                )
-            self._running += 1
-            _READS_IN_FLIGHT.inc()
-            self._held.depth = 1
-            # the next in line may be admitted too, when slots remain
-            self._turn.notify_all()
-
-    def leave(self) -> None:
-        """give the slot back (when the thread's outermost read ends)."""
-        self._held.depth -= 1
-        if self._held.depth:
-            return
-        with self._turn:
-            self._running -= 1
-            _READS_IN_FLIGHT.dec()
-            self._turn.notify_all()
-
-
-class SharedArrowReader:
-    """the current version read in place by the process that owns the store: a serving process answering from the
-    same pages its workers map, with no copy of its own. Each read takes the version current as it opens and keeps it
-    for its block, whatever is published meanwhile; a superseded version is let go when its last read ends (the
-    store tells this reader after each publish), so the store holds two versions only while a read of the old one
-    is open. Made by :meth:`SharedArrowStore.reader`.
-
-    Blocking: a read that finds a new version maps it (one file per table or part); call :meth:`read` from a worker
-    thread, never the event loop.
-
-    :param store: the store
-    :ptype store: SharedArrowStore
-    :param schema: the schema each read's views are made in; None for the connection's default
-    :ptype schema: str | None
-    :param config: DuckDB settings for the reader's connection; ``threads`` unset is 2 (always set explicitly: the
-        slots are counted from it)
-    :ptype config: Mapping[str, Any] | None
-    :param prepare: called once with each version's connection as it is mapped; its answer is each read's
-        ``prepared``
-    :ptype prepare: Callable[[duckdb.DuckDBPyConnection], Any] | None
-    :param admit_wait: the longest a read waits for an engine slot (:class:`_Admission`: reads run at once only as
-        many as keep reads x the connection's ``threads`` within the process's usable cores)
-    :ptype admit_wait: float
-    :param cores: the cores its reads may share; None for the process's usable cores (its cgroup quota within its CPU
-        affinity)
-    :ptype cores: int | None
-    """
-
-    def __init__(
-        self,
-        store: SharedArrowStore,
-        *,
-        schema: str | None = None,
-        config: Mapping[str, Any] | None = None,
-        prepare: Callable[[Any], Any] | None = None,
-        admit_wait: float = _ADMIT_WAIT_SECONDS,
-        cores: int | None = None,
-    ) -> None:
-        self._store = store
-        self._schema = schema
-        self._config = dict(config or {})
-        # set on the connection explicitly, so the engine runs on the threads the slots are counted from
-        if self._config.get("threads") is None:
-            self._config["threads"] = _READER_THREADS
-        engine_threads = int(self._config["threads"])
-        if engine_threads < 1:
-            raise ValueError(f"a shared Arrow reader's DuckDB threads must be at least 1, got {engine_threads}")
-        self._admission = _Admission((_usable_cores() if cores is None else cores) // engine_threads, admit_wait)
-        self._prepare = prepare
-        self._lock = threading.Lock()
-        self._held: _HeldVersion | None = None
-        #: the files of the version let go that the current one shares, by identity, for its first read to take
-        #: (:class:`MappedTables`): mapped already, so keeping them keeps no page the current version does not hold
-        #: read-only, replaced whole; what it lets go goes to :func:`_free_in_turns` as a list of its tables, so they
-        #: are freed one at a time there, never with the mapping that held them
-        self._lend: Mapping[Any, Any] = EMPTY
-        self._closed = False
-        self._reads = 0
-        self._mapped = 0
-        #: the loop the reader serves (the one running where it was made): what it lets go, on the store's settling
-        #: thread or a read's, hands that loop its turns (:func:`_free_in_turns`)
-        self._loop = _serving_loop()
-
-    @property
-    def reads(self) -> int:
-        """reads served: a diagnostic, also in :meth:`status`, written only by this object.
-
-        :return: the count
-        :rtype: int
-        """
-        return self._reads
-
-    @property
-    def mapped(self) -> int:
-        """versions mapped: a diagnostic, also in :meth:`status`, written only by this object.
-
-        :return: the count
-        :rtype: int
-        """
-        return self._mapped
-
-    @contextlib.contextmanager
-    def read(self) -> Iterator[SharedRead]:
-        """read the current version for the block.
-
-        :return: the read
-        :rtype: Iterator[SharedRead]
-        :raises LookupError: when nothing is published yet
-        :raises RuntimeError: after :meth:`close`
-        :raises TimeoutError: when no engine slot came within the reader's ``admit_wait``
-        """
-        self._admission.enter()
-        try:
-            with self._read() as read:
-                yield read
-        finally:
-            self._admission.leave()
-
-    @contextlib.contextmanager
-    def _read(self) -> Iterator[SharedRead]:
-        """:meth:`read`, its slot taken."""
-        let_go: _HeldVersion | None = None
-        lent: list[Any] = []
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("the shared Arrow reader is closed")
-            current = self._store.current
-            if current is None:
-                raise LookupError("no shared Arrow version is published yet")
-            held = self._held
-            if held is None or held.name != current.name:
-                # the version it replaces (or what it left to lend) gives it every file the two share: only what
-                # changed is mapped
-                # no local keeps the lent mapping: its tables must go one at a time below, not with the mapping
-                held = _HeldVersion(
-                    self._store.lease(),
-                    self._schema,
-                    self._config,
-                    self._prepare,
-                    self._lend if held is None else held.mapped.by_inode,
-                )
-                lent = list(self._lend.values())
-                self._lend = EMPTY
-                self._mapped += 1
-                let_go = self._supersede()
-                self._held = held
-            held.reads += 1
-            self._reads += 1
-            try:
-                cursor, made = held.borrow()
-            except BaseException:
-                held.reads -= 1
-                raise
-        # what the new version did not take is freed in turns, out of the lock (:func:`_free_in_turns`)
-        _free_in_turns(lent, self._loop)
-        if let_go is not None:
-            let_go.close(self._loop)
-        clean = False
-        try:
-            yield SharedRead(version=held.name, tables=held.mapped.tables, cursor=cursor, prepared=held.prepared)
-            clean = True
-        finally:
-            # handed back only as it was made: a temporary view or table left on it would shadow a mapped table for
-            # the next read, and a read that raised may have left anything
-            clean = clean and _clean_cursor(cursor, made)
-            with self._lock:
-                held.reads -= 1
-                if clean:
-                    held.free = (*held.free, (cursor, made))
-                done = held.superseded and held.reads == 0
-            if not clean:
-                cursor.close()
-            if done:
-                held.close(self._loop)
-
-    def refresh(self) -> None:
-        """let go of the version held when another is current now; a read still open keeps it until it ends.
-
-        :return: nothing
-        :rtype: None
-        """
-        lent: list[Any] = []
-        with self._lock:
-            current = self._store.current
-            let_go = None
-            if self._held is not None and (current is None or self._held.name != current.name):
-                if current is not None:
-                    lent = list(self._lend.values())
-                    self._lend = _shared_files(current.path, {**self._lend, **self._held.mapped.by_inode})
-                let_go = self._supersede()
-            elif self._held is None and self._lend and current is not None:
-                lent = list(self._lend.values())
-                self._lend = _shared_files(current.path, self._lend)
-        # what the current version no longer holds is freed in turns, out of the lock (:func:`_free_in_turns`)
-        _free_in_turns(lent, self._loop)
-        if let_go is not None:
-            let_go.close(self._loop)
-
-    def close(self) -> None:
-        """let the version go (when its open reads end) and read no more. Harmless twice.
-
-        :return: nothing
-        :rtype: None
-        """
-        with self._lock:
-            self._closed = True
-            lent = list(self._lend.values())
-            self._lend = EMPTY
-            let_go = self._supersede()
-        _free_in_turns(lent, self._loop)
-        if let_go is not None:
-            let_go.close(self._loop)
-
-    def status(self) -> dict[str, Any]:
-        """what the reader holds, as plain JSON values.
-
-        :return: the version held, its open reads, the reads and mappings so far, and the engine slots with the reads
-            running in them and waiting for one
-        :rtype: dict[str, Any]
-        """
-        with self._lock:
-            held = self._held
-            return {
-                "version": None if held is None else held.name,
-                "open_reads": 0 if held is None else held.reads,
-                "reads": self._reads,
-                "mapped": self._mapped,
-                "slots": self._admission.slots,
-                "in_flight": self._admission.counts[0],
-                "queued": self._admission.counts[1],
-            }
-
-    def _supersede(self) -> _HeldVersion | None:
-        """stop handing out the held version; the caller closes what this returns (nothing while a read is open, its
-        last read closes it then). Called under ``_lock``.
-
-        :return: the version to close now, or None
-        :rtype: _HeldVersion | None
-        """
-        held, self._held = self._held, None
-        if held is None:
-            return None
-        held.superseded = True
-        return held if held.reads == 0 else None
-
-    def __enter__(self) -> SharedArrowReader:
-        return self
-
-    def __exit__(
-        self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
-    ) -> None:
-        self.close()
 
 
 def _slot_of(name: str) -> str:
@@ -5073,6 +5007,38 @@ def _abandon_submitted(submitting: asyncio.Future[Any]) -> None:
         _off_loop(run.abandon, future, what="an abandoned shared Arrow result could not be discarded")
 
 
+async def _abandoned(run: _Run, future: Future[Any]) -> None:
+    """a run nobody claims (its job raised, its worker died, or its caller stopped waiting): its slot discarded.
+
+    A job already done -- it raised, or its worker died -- has its slot discarded before :meth:`SharedArrowPool.run`
+    raises, on a thread (a discard sweeps the directory). Left to a thread nobody waited on, the caller's next job
+    raced it: a copy's apply lane gives a change whose worker died to a fresh one at once, and that job's hand-off
+    found the dead job's piece still reserved -- the whole 1 GiB store, before pieces were sized to their change -- and
+    was refused ("no room for a 71707-byte hand-off in 1073741824 bytes", 4 of 25 runs of the lane's second-death
+    test, 2026-11-25). A job still running (its caller cancelled) has its slot discarded once its worker is done, and a
+    caller cancelled while the discard runs leaves it to finish on its thread.
+
+    :param run: the run
+    :ptype run: _Run
+    :param future: the job's future
+    :ptype future: Future[Any]
+    :return: nothing
+    :rtype: None
+    """
+    what = "a failed shared Arrow job's result could not be discarded"
+    if not future.done():
+        _off_loop(run.abandon, future, what=what)
+        return
+    discarding = asyncio.ensure_future(asyncio.to_thread(run.abandon, future))
+    try:
+        await asyncio.shield(discarding)
+    except asyncio.CancelledError:
+        discarding.add_done_callback(functools.partial(_said_if_failed, what=what))
+        raise
+    except Exception as exc:  # noqa: BLE001 -- the job's own error is what its caller hears; contained, so it is counted
+        contain(exc, log=log, what=what)
+
+
 def _close_claimed(claiming: asyncio.Future[Any]) -> None:
     """a claim whose caller stopped waiting: once it is done, the result it mapped is closed (its files go).
 
@@ -5201,6 +5167,7 @@ class SharedArrowPool:
         result_pieces: int | None = None,
         result_minimum: int | None = None,
         reader: bool = False,
+        result_grow_to: int | None = None,
     ) -> JobResult:
         """run ``job(context, *args)`` in a worker, once one is free for it: a reader's job ahead of every background
         job waiting, first come first served within each.
@@ -5225,6 +5192,9 @@ class SharedArrowPool:
         :ptype result_pieces: int | None
         :param result_minimum: the least room a piece is reserved at (``reserve_pieces``' ``minimum``)
         :ptype result_minimum: int | None
+        :param result_grow_to: the most a piece may grow to for a file of its own (``reserve_pieces``' ``grow_to``);
+            None for no growth
+        :ptype result_grow_to: int | None
         :param reader: a reader's job (a page a client waits on), given the next free worker ahead of every background
             job (a pass, a build) waiting
         :ptype reader: bool
@@ -5239,7 +5209,7 @@ class SharedArrowPool:
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
-        pieces = None if result_pieces is None else (result_pieces, result_minimum)
+        pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
         # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
         # back once given
         turn = self._turns.ask(reader)
@@ -5260,6 +5230,10 @@ class SharedArrowPool:
         except asyncio.CancelledError:
             submitting.add_done_callback(_abandon_submitted)
             raise
+        # handed over (in the store's shared memory now): the caller's rows are not held here while the job runs, so
+        # a caller that lets its own go holds none of them (a copy's reload stages its whole table so,
+        # ``copy_reload.ReloadLane``)
+        del tables
         claimed = False
         try:
             # a dead worker's BrokenProcessPool is said, and its pool marked for replacing, by the future's own
@@ -5291,8 +5265,7 @@ class SharedArrowPool:
             return JobResult(value=value, segment=segment)
         finally:
             if not claimed:
-                # a discard sweeps the directory, and runs at once on a job already done: on a thread, never the loop
-                _off_loop(run.abandon, future, what="a failed shared Arrow job's result could not be discarded")
+                await _abandoned(run, future)
 
     def _submit(
         self,
@@ -5302,7 +5275,7 @@ class SharedArrowPool:
         args: tuple[Any, ...],
         tables: Mapping[str, Any] | None = None,
         tables_bytes: int | None = None,
-        pieces: tuple[int, int | None] | None = None,
+        pieces: tuple[int, int | None, int | None] | None = None,
     ) -> tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]:
         """lease the version, hand the tables over, reserve the slot and submit the job to the current pool, or a
         fresh one; on a thread, the job's turn taken (:class:`_Turns`) and given back once the job is done, or now
@@ -5320,8 +5293,9 @@ class SharedArrowPool:
         :ptype tables: Mapping[str, Any] | None
         :param tables_bytes: as :meth:`run`
         :ptype tables_bytes: int | None
-        :param pieces: ``result_pieces`` and ``result_minimum`` as :meth:`run`; None for no result in pieces
-        :ptype pieces: tuple[int, int | None] | None
+        :param pieces: ``result_pieces``, ``result_minimum`` and ``result_grow_to`` as :meth:`run`; None for no
+            result in pieces
+        :ptype pieces: tuple[int, int | None, int | None] | None
         :return: the run (its lease, hand-off and slot) and the job's future (the lease and the handed tables are released when it is
             done)
         :rtype: tuple[_Run, Future[tuple[Any, BaseException | None, int, int, tuple[int, int]]]]
@@ -5335,7 +5309,7 @@ class SharedArrowPool:
                 if result_bytes is not None:
                     run.slot = self._store.reserve(result_bytes)
                 elif pieces is not None:
-                    run.slot = self._store.reserve_pieces(pieces[0], minimum=pieces[1])
+                    run.slot = self._store.reserve_pieces(pieces[0], minimum=pieces[1], grow_to=pieces[2])
                 given = functools.partial(
                     _run_job,
                     str(self._store.root),
@@ -5426,13 +5400,15 @@ class SharedArrowPool:
         """a job's (or a retiring pool's probe's) future's callback: when its worker died, say so, and sweep once
         the broken pool's processes are reaped.
 
-        The executor hears a worker die when a pipe the worker holds closes, which the kernel does as the process
-        exits, in no order against the other files it closes then, the hand-off's lock among them; and it fails the
-        job's future before it terminates and joins its processes. So the release that follows the death
+        The executor fails the job's future as it hears the worker die, before it terminates and joins its
+        processes; the dead worker's lock may still be held then (a forked worker's death is heard from the fork
+        server once it is reaped, but a process that inherited its descriptors still holds it; a spawned one's as a
+        pipe it holds closes, in no order against its other files). So the release that follows the death
         (:meth:`_Run.worker_done`) may find the dead worker's lock still held and leave its hand-off, its version
         or its result in place, and nothing else would sweep until an unrelated hand, publish or claim. Once the
-        pool's processes are reaped, none of their locks is held: a sweep then
-        removes what they left. On a thread of its own: this runs on the executor's thread, which the reaping joins.
+        pool's processes are reaped, they hold none of their locks: a sweep then removes what they left, and what a
+        process that inherited a lock still holds stays until that process lets it go (the store's release waiter
+        sweeps it then). On a thread of its own: this runs on the executor's thread, which the reaping joins.
 
         :param pool: the pool the job was submitted to
         :ptype pool: ProcessPoolExecutor

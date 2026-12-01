@@ -24,6 +24,7 @@ from threetears.core.collections.delta_files import (
     text_key_batch,
 )
 from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entry
+from threetears.core.collections.invalidation_rows import InvalidatedRows, key_batch, row_ids
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.epoch_change import (
     RESET_REASON,
@@ -31,6 +32,7 @@ from threetears.core.collections.epoch_change import (
     EpochChangeReader,
     EpochLogExtent,
     EpochWalk,
+    complete_scopes,
     key_text,
     walk_by_count,
 )
@@ -135,7 +137,15 @@ BEHIND_REASONS: Final[dict[str, str]] = {
         "the mark is older than the restored log's covered_from, so an epoch it missed may be one no change note "
         "names; ends at a restart"
     ),
-    "aged_out": "the log's retention passed the mark; ends at a restart",
+    "aged_out": (
+        "the log's retention passed the mark, so nobody can say whether the table was written since. A copy that "
+        "starts from the delta-files volume waits for the writer's full past the mark and reloads the table from it: "
+        "the writer recovers a table whose full's floor the log aged past (found by its quiet pass: after its start, "
+        "each burst of fold rounds and each quiet pass interval) and publishes it at a position the log vouches for; "
+        "the same pass keeps a quiet table's full at the log's head, so it ages out only past a writer away longer "
+        "than the retention. Any other follower: a restart ends it only where the start takes the mark at "
+        "the head (a first sight); one restarted from a checkpoint whose mark the log aged past meets it again"
+    ),
     "notes_whole": (
         "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
         "copy) whose reach they cannot say; ends when the change-note keeper's restore of the log is labelled, "
@@ -163,14 +173,14 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.96.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
+        # TODO(3tears 0.97.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
         "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
     },
     expected={"reset", "local"},
 )
 
-# TODO(3tears 0.96.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
+# TODO(3tears 0.97.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
 WHOLE_TABLE_DROP_WHYS: Final[Mapping[str, str]] = WHOLE_TABLE_DROPS.whys
 
 
@@ -234,23 +244,6 @@ async def _noted_pages(
             yield page if isinstance(page, NotedKeysPage) else _NOTES_BEHIND.get(page, "notes_unavailable")
 
 
-#: the most rows one batched invalidation message names: a few hundred bytes each, far under a NATS payload
-_ROWS_A_MESSAGE: Final = 500
-
-
-class InvalidatedRow(BaseModel):
-    """one more row a :class:`CacheInvalidationMessage` names, beside the one its own fields name.
-
-    :ivar ids: stringified pk values in declared column order
-    :ivar l2_current_scope: as :attr:`CacheInvalidationMessage.l2_current_scope`, for this row
-    :ivar columns: as :attr:`CacheInvalidationMessage.columns`, for this row
-    """
-
-    ids: list[str]
-    l2_current_scope: str | None = None
-    columns: dict[str, str | None] | None = None
-
-
 class CacheInvalidationMessage(BaseModel):
     """typed wire envelope for cross-pod cache invalidation broadcasts.
 
@@ -305,16 +298,16 @@ class CacheInvalidationMessage(BaseModel):
         ``None`` when the collection declares none, or the write saw no row
         (an eviction that names only a key).
 
-    :ivar more_rows: further rows of the same table, the same origin and the same advance, each handled
-        exactly as a message of its own would be (and each counted toward ``bump_rows``): one message for a
-        write of many rows, not one a row. ``None`` for a message naming one row.
+    :ivar rows: a write of many rows: every row it names, each handled exactly as a message of its own would be
+        (and each counted toward ``bump_rows``), its keys packed as Arrow lays out text (:class:`InvalidatedRows`), so
+        a receiver hands a copy one Arrow batch with no Python object a key. ``ids`` is then empty and ``columns``
+        ``None``; ``table``, ``origin``, ``l2_current_scope``, ``generation`` and ``bump_rows`` are every row's.
+        ``None`` for a message naming one row, which names it in ``ids``. Every write of many rows a
+        :class:`BaseCollection` makes goes so (decided 2026-11-25, one cutover: a receiver from before the field
+        evicted only a message's first row).
 
-    Every field after ``ids`` is optional and was added after the envelope first
-    shipped; a receiver that predates one ignores it, and a message without it is
-    handled as it was before the field existed. ``more_rows`` is the exception: a
-    receiver that predates it would evict the first row and not the rest, so a
-    registry sends it only when switched on (:attr:`CollectionRegistry.batch_invalidations`),
-    once every process on the bus reads it (expand, then migrate, then contract).
+    Every field after ``ids`` but ``rows`` is optional and was added after the envelope first shipped; a message
+    without it is handled as it was before the field existed.
     """
 
     table: str
@@ -324,14 +317,12 @@ class CacheInvalidationMessage(BaseModel):
     generation: str | None = None
     bump_rows: int | None = None
     columns: dict[str, str | None] | None = None
-    more_rows: list[InvalidatedRow] | None = None
+    rows: InvalidatedRows | None = None
 
     @model_serializer(mode="wrap")
-    def _leave_out_more_rows_when_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """the message as serialized, without ``more_rows`` when it names no further row.
-
-        A message of one row is then the message every receiver read before the field existed, byte for byte:
-        the expand step adds nothing to what an older process is sent.
+    def _leave_out_rows_when_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """the message as serialized, without ``rows`` when it names one row in ``ids``: a one-row message is the
+        message it always was, byte for byte.
 
         :param handler: pydantic's serializer
         :ptype handler: SerializerFunctionWrapHandler
@@ -339,30 +330,48 @@ class CacheInvalidationMessage(BaseModel):
         :rtype: dict[str, Any]
         """
         fields: dict[str, Any] = handler(self)
-        if fields.get("more_rows") is None:
-            fields.pop("more_rows", None)
+        if fields.get("rows") is None:
+            fields.pop("rows", None)
         return fields
 
-    def each_row(self) -> list[CacheInvalidationMessage]:
-        """this message as one message a row: itself, then one for each of :attr:`more_rows`.
+    @property
+    def row_count(self) -> int:
+        """how many rows this message names: one, or :attr:`rows`' count.
 
+        :return: the count
+        :rtype: int
+        """
+        return 1 if self.rows is None else self.rows.count
+
+    def each_row(self, start: int = 0, stop: int | None = None) -> list[CacheInvalidationMessage]:
+        """this message as one message a row, in order, from row ``start`` to ``stop``: itself when it names one row.
+        A Python object a row: built only where a row is applied one at a time (a collection's L1 and L2, a cache that
+        takes rows), a run at a time there (``CollectionRegistry._hear_broadcast``), never for a cache that takes key
+        batches (:func:`~threetears.core.collections.invalidation_rows.key_batch`).
+
+        :param start: the first row
+        :ptype start: int
+        :param stop: the row after the last; ``None`` is every row to the end
+        :ptype stop: int | None
         :return: the messages, in order
         :rtype: list[CacheInvalidationMessage]
         """
-        rows = [self.model_copy(update={"more_rows": None})]
-        for row in self.more_rows or ():
-            rows.append(
-                CacheInvalidationMessage(
-                    table=self.table,
-                    ids=row.ids,
-                    origin=self.origin,
-                    l2_current_scope=row.l2_current_scope,
-                    generation=self.generation,
-                    bump_rows=self.bump_rows,
-                    columns=row.columns,
-                )
+        rows = self.rows
+        if rows is None:
+            return [self] if start == 0 and (stop is None or stop > 0) else []
+        columns = rows.columns
+        return [
+            CacheInvalidationMessage(
+                table=self.table,
+                ids=ids,
+                origin=self.origin,
+                l2_current_scope=self.l2_current_scope,
+                generation=self.generation,
+                bump_rows=self.bump_rows,
+                columns=None if columns is None else columns[at],
             )
-        return rows
+            for at, ids in enumerate(row_ids(rows, start, stop), start=start)
+        ]
 
     @classmethod
     def of_slice(cls, table: str, prefix: Mapping[str, str]) -> CacheInvalidationMessage:
@@ -481,6 +490,12 @@ class WantedFile:
     :ivar keys_unknown: the record lists no rows (a commit too big to list, decision 21): its keys are only in the file,
         so the writer cannot recreate it by key and recovers the table instead (decision 28); otherwise the record
         names its key prefixes (a load's or a clear's) and the file is recreated under its name
+    :ivar scopes: for a commit too big to list, the scopes (states, ``state:CA``) its record names it wrote, when the
+        record marks them complete (:func:`~threetears.core.collections.epoch_change.complete_scopes`, read off its
+        delta file's rows), sorted and each once: a copy whose file the current full covers loads only these states'
+        parts of it (decision 54 (c)). ``None`` when the record names none or does not mark them complete (too many
+        scopes, an older writer, a table declaring no state scope) or names its rows or prefixes instead (a keyed
+        record's keys are heard at the epoch; a load's or a clear's prefixes are told beside this)
     """
 
     table: str
@@ -488,6 +503,7 @@ class WantedFile:
     file: str
     why: str
     keys_unknown: bool
+    scopes: tuple[str, ...] | None = None
 
 
 def _write_generation_kind(collection: Any) -> str:
@@ -561,11 +577,6 @@ class CollectionRegistry:
         # names the keys of an epoch whose writer named too many rows to record, from the change notes: the bus's
         # l3.noted_keys door, taken from an L3 transport that has one (:meth:`configure`), or set
         self._noted_keys: NotedKeysReader | None = None
-        # table -> the database-clock time from which the change notes held the keys of the oldest epoch this
-        # registry named from them (an epoch recorded keys unknown, or a table resolved from its notes) and a copy
-        # follower has not taken yet (:meth:`take_notes_resolved`): a start from a checkpoint older than that epoch
-        # needs those notes again, so the follower's checkpoint is due before they can be emptied
-        self._notes_resolved: Mapping[str, datetime] = frozen()
         # table_name -> the caches derived from it, in registration order.
         self._derived_caches: Mapping[str, tuple[DerivedCacheRegistration, ...]] = frozen()
         #: when the last catch_up_l2_generations pass ran, by time.monotonic(); None while none has
@@ -575,10 +586,6 @@ class CollectionRegistry:
         # skip self-published messages and avoid evicting rows it just
         # wrote. An opaque token, never used as a UUID.
         self._origin_id: str = str(uuid7())  # convert at border: invalidation wire-envelope origin token
-        #: whether a write of many rows is broadcast as one message naming them all
-        #: (:attr:`CacheInvalidationMessage.more_rows`) rather than one a row. Off until every process on
-        #: the bus reads that field: a reader from before it would evict a message's first row only
-        self.batch_invalidations = False
         self._scan_cache: ScanCache | None = None
         # The invalidation listener's lifecycle state, set together by
         # :meth:`start_invalidation_listener` and cleared together by
@@ -1205,7 +1212,25 @@ class CollectionRegistry:
         hole: tuple[str, str] | None = None if walk.complete else (walk.first_missing or token, walk.reason)
         reached: str | None = None
         applied_any = False
-        for change in walk.changes:
+        for index, change in enumerate(walk.changes):
+            if index:
+                # a walk of many records yields between them, so the loop answers everything else between: each
+                # record is bounded (256 KiB, about 4,000 keys), a walk of them is not (150 records of a 600,000-key
+                # commit held the loop seconds in one turn, the loop-stall guard, 2026-11-25)
+                await asyncio.sleep(0)
+            if change.cleanup_floor is not None and not marks.heard_in_full(table_name, change.token):
+                # quiet-time cleanup's own commit costs a copy nothing: every row it removed is stamped below its floor
+                # F, so no reader of this registry loses anything, and its notes are never walked (one l3.noted_keys
+                # read a batch on every pod, and a load overlapping the batch would name its keys in the bracket with
+                # no epoch, each re-read from L3). Safe only because a cleanup commit is ONLY cleanup: a transaction
+                # mixing a cleanup delete with any other write is refused on both sides (CallerTransaction, the hub's
+                # broker; broker_generation.cleanup_mix_refusal)
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
+                continue
             if change.keys_unknown and not marks.heard_in_full(table_name, change.token):
                 # a commit too large to record names its keys in its delta file when its record names one, which
                 # never expires; else in the change notes, read a page at a time
@@ -1214,8 +1239,6 @@ class CollectionRegistry:
                     if why is not None:
                         hole = hole or (change.token, why)
                         continue
-                    assert change.noted_between is not None  # noqa: S101 -- named from notes only within a bracket
-                    self._noted(table_name, change.noted_between[0])
                 if hole is None:
                     reached = change.token
                 marks.applied(table_name, change.token)
@@ -1236,6 +1259,8 @@ class CollectionRegistry:
                 marks.applied(table_name, change.token)
             applied_any = True
             _epochs_applied().labels(table=table_name).inc()
+            # a turn a record: a walk of a large commit's records (150 of 4,000 keys each) was one turn of the loop
+            await asyncio.sleep(0)
         if hole is not None:
             if reached is not None:
                 marks.advance_to(table_name, reached)
@@ -1297,7 +1322,20 @@ class CollectionRegistry:
             keys = text_key_batch([row.ids for row in change.rows])
             for registration in batched:
                 registration.on_keys(keys, change.token)  # type: ignore[misc]  # narrowed by _key_batch_takers
-        for row in change.rows:
+        others = len(self._derived_caches.get(change.table, ())) > len(batched)
+        if change.rows and not others and change.table not in self._collections:
+            # no cache here needs a row message (the copy, told the batch, is the table's only one, or none is): the
+            # scans the table's rows feed drop, as a row's message would drop them, and none is built. Why: a row
+            # message a key on the loop held it 2.3 s for a commit of 150 records of 4,000 keys, and a pydantic message
+            # a row for nobody held it 1.38 s over a 600,000-key commit's records (test_copy_follower_loop_stall; the
+            # loop-stall guard, 2026-11-25), as :meth:`_tell_keys` and :meth:`_tell_noted_page` already avoid for a
+            # file's or the notes' keys
+            self.drop_local_scans(change.table)
+            return
+        for index, row in enumerate(change.rows):
+            if index and not index % _NOTED_ROWS_PER_YIELD:
+                # a record of many rows yields between runs of them, so the loop answers everything else between
+                await asyncio.sleep(0)
             # stamped with the epoch, as its broadcast was: a derived cache counts it toward the advance
             await self._apply_row_message(
                 CacheInvalidationMessage(
@@ -1349,7 +1387,7 @@ class CollectionRegistry:
 
         Why: a copy of a table that opts in applies the change from the file, clearing its own rows under each prefix
         the file names and applying the file's rows, so no pod reads the load's rows back from L3
-        (``design-pod-delta-files.md``, decisions 17 and 23).
+        (``docs/design-pod-delta-files.md``, decisions 17 and 23).
 
         :param change: a whole-table record naming its key prefixes and its delta file
         :ptype change: EpochChange
@@ -1406,7 +1444,7 @@ class CollectionRegistry:
 
         Why the file and not the change notes: the notes are short-lived, so a follower restarted from a checkpoint
         older than their coverage could never name the commit's keys and stayed behind; the file is kept as long as
-        any copy may need it, and names exactly the commit's keys (``design-pod-delta-files.md``, decision 21).
+        any copy may need it, and names exactly the commit's keys (``docs/design-pod-delta-files.md``, decision 21).
 
         :param change: a keys-unknown record
         :ptype change: EpochChange
@@ -1550,7 +1588,16 @@ class CollectionRegistry:
             return False
         assert change.delta_file is not None  # noqa: S101 -- the callers' condition
         wanted = WantedFile(
-            table=change.table, epoch=change.token, file=change.delta_file, why=why, keys_unknown=keys_unknown
+            table=change.table,
+            epoch=change.token,
+            file=change.delta_file,
+            why=why,
+            keys_unknown=keys_unknown,
+            # the states a commit too big to list wrote, only when its record says they are every one
+            # (complete_scopes): what a copy loads from the full covering the file, never the whole table (decision 54
+            # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
+            # the table whole. A tuple, so every copy told it holds it as is
+            scopes=complete_scopes(change.scopes),
         )
         log.warning(
             "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, reading "
@@ -1659,7 +1706,6 @@ class CollectionRegistry:
                     return "notes_whole"
                 await self._tell_noted_page(table_name, page)
                 keys += len(page.keys)
-        self._noted(table_name, bracket[0])
         self._generation_marks.adopt_generation(table_name, token)
         self._caught_up(table_name)
         self._tell_caught_up(table_name)
@@ -1668,33 +1714,6 @@ class CollectionRegistry:
             extra={"extra_data": {"table": table_name, "since": since.isoformat(), "keys": keys, "token": token}},
         )
         return None
-
-    def _noted(self, table_name: str, since: datetime) -> None:
-        """keep the oldest time the change notes held keys this registry named from them for ``table_name``.
-
-        :param table_name: the table
-        :ptype table_name: str
-        :param since: where the notes bracket the keys were named from begins (database clock)
-        :ptype since: datetime
-        :return: nothing
-        :rtype: None
-        """
-        held = self._notes_resolved.get(table_name)
-        self._notes_resolved = with_entry(self._notes_resolved, table_name, since if held is None else min(held, since))
-
-    def take_notes_resolved(self, table_name: str) -> datetime | None:
-        """the oldest time from which the change notes held the keys of an epoch this registry named from them since
-        the last call, and forget it: what a copy follower hands its checkpoint once it applies those keys, so a
-        checkpoint past that epoch is written before the notes can be emptied.
-
-        :param table_name: the table
-        :ptype table_name: str
-        :return: the start of the oldest such notes bracket (database clock); None when none was named since
-        :rtype: datetime | None
-        """
-        held = self._notes_resolved.get(table_name)
-        self._notes_resolved = without_entry(self._notes_resolved, table_name)
-        return held
 
     def behind_on(self, table_name: str) -> bool:
         """whether this registry is behind on ``table_name``: an epoch it has not been able to apply.
@@ -2257,29 +2276,7 @@ class CollectionRegistry:
             # evict OTHER pods, which carry a different origin.
             if message.origin is not None and message.origin == self._origin_id:
                 return
-            # a message naming many rows is heard as one message a row, in order; a cache that takes key batches (a
-            # copy, ``on_keys``) is told them once, as Arrow, at the advance they share (decision 35: no Python object
-            # a key in the copy). A one-row message is the row message the copy coalesces with its neighbours
-            rows = message.each_row() if message.more_rows else (message,)
-            # an advance this registry already applied from its epoch's record (the catch-up ran before the broadcast
-            # landed) was told to the caches that take key batches then: told again, the copy read its keys from L3
-            # twice for one change (the live refresh test, 2026-11-24). Every other cache still hears each row
-            told = message.generation is not None and self._generation_marks.heard_in_full(
-                message.table, message.generation
-            )
-            batched = self._key_batch_takers(message.table) if message.more_rows and not told else []
-            if batched:
-                keys = text_key_batch([row.ids for row in rows])
-                for registration in batched:
-                    registration.on_keys(keys, message.generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
-            for row in rows:
-                await self._apply_row_message(row, batched=bool(batched) or told)
-                # Counted as heard only once everything above has run to the end: a row whose
-                # eviction raised part-way is one this registry cannot vouch for, and leaving it
-                # uncounted is what makes the next catch-up apply its epoch's change record. A message naming no
-                # generation -- a table not switched on, an older publisher -- counts nothing.
-                if row.generation is not None and row.bump_rows is not None:
-                    self._generation_marks.hear(row.table, row.generation, row.bump_rows)
+            await self._hear_broadcast(message)
 
         # SubscribeError propagates deliberately: cache coherence is not
         # optional, so a process that cannot subscribe must fail its startup
@@ -2294,6 +2291,66 @@ class CollectionRegistry:
         )
         self._nats_client = nats_client
         self._invalidation_subscription = subscription
+
+    async def _hear_broadcast(self, message: CacheInvalidationMessage) -> None:
+        """apply a peer's broadcast: each row it names, in order, then count them toward their advance.
+
+        A message naming many rows (:attr:`CacheInvalidationMessage.rows`) is told to a cache that takes key batches
+        (a copy, ``on_keys``) once, as one Arrow batch made from the wire's buffers (decision 35: no Python object a
+        key in the copy); a row message a row is built only when something here applies rows one at a time (this
+        process holds the table as a collection, or a cache of it takes rows). A one-row message is the row message
+        the copy coalesces with its neighbours (``CopyFollower._flush_rows``).
+
+        :param message: the broadcast
+        :ptype message: CacheInvalidationMessage
+        :return: nothing
+        :rtype: None
+        """
+        table, generation, bump_rows, rows = message.table, message.generation, message.bump_rows, message.rows
+        # an advance this registry already applied from its epoch's record (the catch-up ran before the broadcast
+        # landed) was told to the caches that take key batches then: told again, the copy read its keys from L3
+        # twice for one change (the live refresh test, 2026-11-24). Every other cache still hears each row
+        told = generation is not None and self._generation_marks.heard_in_full(table, generation)
+        if rows is None:
+            await self._apply_row_message(message, batched=told)
+            # Counted as heard only once everything above has run to the end: a row whose
+            # eviction raised part-way is one this registry cannot vouch for, and leaving it
+            # uncounted is what makes the next catch-up apply its epoch's change record. A message naming no
+            # generation -- a table not switched on, an older publisher -- counts nothing.
+            if generation is not None and bump_rows is not None:
+                self._generation_marks.hear(table, generation, bump_rows)
+            return
+        batched = [] if told else self._key_batch_takers(table)
+        if batched:
+            keys = key_batch(rows)
+            for registration in batched:
+                registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+        takes_rows = any(registration.on_keys is None for registration in self._derived_caches.get(table, ()))
+        if not takes_rows and table not in self._collections:
+            # nothing here applies a row one at a time (the copy, told the batch, is the table's only cache, or none
+            # is): the scans the table feeds drop, as each row's message would drop them, and no message a row is built
+            self.drop_local_scans(table)
+            if generation is not None and bump_rows is not None:
+                self._generation_marks.hear(table, generation, bump_rows, rows=rows.count)
+            return
+        # A run of rows a turn, each run's row messages built as it comes (``each_row(start, stop)``), and the rows
+        # applied to the end counted toward their advance once for the message, as the path above counts them; a row
+        # whose eviction raised part-way, and every row after it, stays uncounted, as a row message a row left it.
+        # Why: every row message built up front was one turn of the loop a row (0.10 s for a message of 25,000 keys),
+        # and a count a row rebuilt the table's mark a row, copying every advance it holds heard and waiting: 194 us a
+        # row with 4,000 waiting, 9.7 s of the loop over a message of 50,000 keys (3.5 us with none; 2026-11-25)
+        applied = 0
+        try:
+            for start in range(0, rows.count, _NOTED_ROWS_PER_YIELD):
+                if start:
+                    # a message of many rows yields between runs of them, so the loop answers everything else between
+                    await asyncio.sleep(0)
+                for row in message.each_row(start, start + _NOTED_ROWS_PER_YIELD):
+                    await self._apply_row_message(row, batched=bool(batched) or told)
+                    applied += 1
+        finally:
+            if applied and generation is not None and bump_rows is not None:
+                self._generation_marks.hear(table, generation, bump_rows, rows=applied)
 
     async def _apply_row_message(self, message: CacheInvalidationMessage, *, batched: bool = False) -> None:
         """evict one changed row from everything this process holds of it: scans, derived caches, L2, L1.
@@ -2632,57 +2689,55 @@ class CollectionRegistry:
             )
 
     async def publish_invalidations(
-        self, nats_client: Publisher | None, table_name: str, messages: Sequence[CacheInvalidationMessage]
+        self,
+        nats_client: Publisher,
+        table_name: str,
+        batches: Sequence[InvalidatedRows],
+        *,
+        l2_key_current: bool = False,
+        generation: str | None = None,
+        bump_rows: int | None = None,
     ) -> None:
-        """publish the row messages of one write of many rows: one message for them all when
-        :attr:`batch_invalidations` is on (up to :data:`_ROWS_A_MESSAGE` rows each), else one a row.
+        """broadcast a write of many rows: one message a batch (:attr:`CacheInvalidationMessage.rows`), every row of
+        it of one advance. The bus half only: the writer has already dropped this process's scans of the table and
+        told its derived caches (``BaseCollection._publish_rows``). A failed publish is logged, as
+        :meth:`publish_invalidation` logs one.
 
-        Locally exactly as :meth:`publish_invalidation` a row at a time: this process's scans of the table are
-        dropped, and each row reaches its derived caches. A failed publish is logged as one is there.
-
-        :param nats_client: connected typed NATS wrapper client; ``None`` publishes nothing
-        :ptype nats_client: Publisher | None
-        :param table_name: the table every message names
+        :param nats_client: connected typed NATS wrapper client
+        :ptype nats_client: Publisher
+        :param table_name: the table every row is of
         :ptype table_name: str
-        :param messages: the row messages, each built by :meth:`row_message`
-        :ptype messages: Sequence[CacheInvalidationMessage]
+        :param batches: the rows (:func:`~threetears.core.collections.invalidation_rows.invalidation_batches`)
+        :ptype batches: Sequence[InvalidatedRows]
+        :param l2_key_current: whether the write left this registry's scoped L2 key of every row holding the newest
+            value
+        :ptype l2_key_current: bool
+        :param generation: the write generation the rows' commit advanced to, or ``None``
+        :ptype generation: str | None
+        :param bump_rows: how many row messages that advance covers, or ``None``
+        :ptype bump_rows: int | None
         :return: nothing
         :rtype: None
         """
-        self.drop_local_scans(table_name)
-        for message in messages:
-            self.tell_derived_caches(message)
-        if nats_client is None or not messages:
-            return
-        envelopes: list[CacheInvalidationMessage] = list(messages)
-        if self.batch_invalidations:
-            envelopes = [
-                chunk[0].model_copy(
-                    update={
-                        "more_rows": [
-                            InvalidatedRow(ids=row.ids, l2_current_scope=row.l2_current_scope, columns=row.columns)
-                            for row in chunk[1:]
-                        ]
-                        or None
-                    }
-                )
-                for chunk in (
-                    messages[start : start + _ROWS_A_MESSAGE] for start in range(0, len(messages), _ROWS_A_MESSAGE)
-                )
-            ]
-        for envelope in envelopes:
+        for rows in batches:
+            # a batch of one row goes as the one-row message it is: the copy coalesces those (_flush_rows)
+            single = rows.count == 1
+            envelope = CacheInvalidationMessage(
+                table=table_name,
+                ids=row_ids(rows)[0] if single else [],
+                origin=self._origin_id,
+                l2_current_scope=self._kv_key_scope if l2_key_current else None,
+                generation=generation,
+                bump_rows=bump_rows if generation is not None else None,
+                columns=rows.columns[0] if single and rows.columns is not None else None,
+                rows=None if single else rows,
+            )
             try:
                 await nats_client.publish(subject=Subjects.cache_invalidate(), message=envelope)
             except PublishError as exc:
                 log.warning(
                     "Failed to publish invalidation signal",
-                    extra={
-                        "extra_data": {
-                            "table": table_name,
-                            "rows": 1 + len(envelope.more_rows or ()),
-                            "error": str(exc),
-                        }
-                    },
+                    extra={"extra_data": {"table": table_name, "rows": rows.count, "error": str(exc)}},
                 )
 
     def drop_local_scans(self, table_name: str) -> None:
@@ -2716,4 +2771,3 @@ class CollectionRegistry:
         self._derived_caches = frozen()
         self._generation_marks = GenerationMarks()
         self._watching = frozen()
-        self._notes_resolved = frozen()

@@ -77,6 +77,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
+from threetears.core.ddl.row_epoch import BUCKET_COLUMN, EPOCH_COLUMN, GONE_COLUMN
 from threetears.core.frozen_state import EMPTY, frozen, with_entry
 from threetears.enforcement.common import (
     dotted,
@@ -115,6 +116,7 @@ from threetears.enforcement.no_whole_reads.helpers import (
     PagerOrder,
     UNSEEN,
     helper_statements,
+    live_guarded,
     narrows,
     pager_order,
     templated,
@@ -149,12 +151,13 @@ from threetears.enforcement.no_whole_reads.sql import (
 
 __all__ = [
     "DECLARED_KINDS",
+    "DECLARED_L1_DELETE_KINDS",
     "DECLARED_L1_KINDS",
     "DECLARED_OUTSIDE_KINDS",
-    "DECLARED_RING_KINDS",
     "DECLARED_SPEED_KINDS",
     "DEFAULT_NARROWING_KEYWORDS",
     "DEFAULT_PAGER_CALLS",
+    "DECLARATION_BLOCK",
     "DECLARATION_CALL",
     "DeclaredWhole",
     "OperatorMark",
@@ -163,7 +166,6 @@ __all__ = [
     "WrittenStatement",
     "declared_whole_read",
     "scan_whole_reads",
-    "RING_NOTE_TABLE",
 ]
 
 #: 3tears' helpers that read every row they are not narrowed to: a keyset pager over a head, a whole-table copy, a
@@ -186,6 +188,8 @@ DEFAULT_PAGER_CALLS: Final[frozenset[str]] = frozenset(
         "l3_pages",
         "_l3_pages",
         "read_all",
+        # a stamped table's live rows in one statement (threetears.core.keyed.read_live_rows): a cold start's fill
+        "read_live_rows",
     }
 )
 
@@ -273,9 +277,74 @@ _QUOTING_CALLS: Final = frozenset({"quoted_table", "quote_identifier"})
 #: helper there may declare its own parameter a change relation
 _KEYED_PACKAGES: Final = ("threetears/core/keyed/", "threetears/interfaces/keyed/")
 
+#: the keyed helpers that live beside the collections rather than in :data:`_KEYED_PACKAGES`, because they draw their
+#: write's stamp from the caller's transaction (``CallerTransaction``, which imports the keyed package):
+#: ``mark_gone_keyed``, a stamped table's keyed delete sent as its gone mark. Each one's body is judged at its callers,
+#: as a keyed helper's is (:meth:`_ModuleWalk._inside_keyed_helper`)
+_STAMPING_HELPER_MODULES: Final = ("threetears/core/collections/gone_marks.py",)
+
+#: the reads in a table's place every shared keyed read asks (``threetears.core.keyed._filters``), each answering a
+#: relation over the table it is handed (``table``, second) with that table's key and indexes: a versioned table's
+#: newest live versions, a stamped one's live rows (``versions_read``, ``newest_read``); ``live_read`` answers that
+#: relation first of a pair, its filters with the live guard beside them second
+_LIVE_READS: Final = frozenset({"versions_read", "newest_read"})
+_LIVE_READ_PAIR: Final = "live_read"
+
+#: the builders of such a relation's text (``threetears.interfaces.keyed.keys``), onto the parameter naming the table
+#: it reads: each writes a relation over that table, judged where a read names it, as a keyed helper's relation is
+_RELATION_BUILDERS: Final[Mapping[str, str]] = {
+    "newest_relation": "read_as",
+    "newest_lateral": "read_as",
+    "live_relation": "table",
+}
+
+#: the module whose records name a row-epoch table as its restore declaration does (``VersionedTable``,
+#: ``StampedTable``, and ``RestoredTable`` either one), read from the declared index's comment, so every one names a
+#: table that carries the declaration's index
+_RESTORE_MODULE: Final = "threetears.core.collections.table_restore"
+
+#: each restore record onto the attributes naming its row-epoch index's leading column: a versioned table's scope
+#: (``row_versions``: its ``(scope, epoch, key...)`` index), a stamped table's bucket (``ROW_STAMPED``: its
+#: ``(epoch_bucket, epoch)`` index)
+_RESTORE_LEADS: Final[Mapping[str, frozenset[str]]] = {
+    "VersionedTable": frozenset({"scope"}),
+    "StampedTable": frozenset({"bucket"}),
+    "RestoredTable": frozenset({"scope", "bucket"}),
+}
+
+#: a filter bounding the epoch (``EPOCH_COLUMN``, the second column of both indexes) from below (``t."epoch" >= $1``):
+#: with the leading column pinned, the read starts at one place of the index and walks its range
+_EPOCH_LOWER_BOUND: Final = re.compile(rf'^\s*(?:t\.)?"?{EPOCH_COLUMN}"?\s*>=?\s*\$\d+\s*$')
+
+#: the reads of one range of an index, onto where each takes its relation, pins, order, filters, visibility clauses and
+#: columns: a position, or None where only its keyword names it (``page_statement`` is written positionally)
+_INDEX_RANGE_READS: Final[Mapping[str, tuple[int | None, ...]]] = {
+    **dict.fromkeys(("keyset_page", "keyset_rows", "copy_keyed"), (1, None, None, None, None, None)),
+    "page_statement": (0, 2, 3, 8, 7, 1),
+}
+
+#: the keywords of :data:`_INDEX_RANGE_READS`' arguments, in its order
+_INDEX_RANGE_ARGUMENTS: Final = ("table", "by", "order", "where", "visible", "columns")
+
 #: the modules 3tears' keyed helpers are imported from: core's (the runners, every builder re-exported) and the
 #: interfaces package's (the builders, for a package that may not depend on core)
 _KEYED_MODULES: Final = ("threetears.core.keyed", "threetears.interfaces.keyed")
+
+#: the foreign-key actions a collection declares to 3tears, as a module imports them, onto the read 3tears runs for
+#: each (:meth:`_ModuleWalk._judge_declared_action`): a cascade's child rows, a restrict's live children counted
+_DECLARED_ACTIONS: Final[Mapping[str, str]] = {
+    **dict.fromkeys(
+        ("threetears.core.collections.DeleteCascade", "threetears.core.collections.delete_cascade.DeleteCascade"),
+        "cascade",
+    ),
+    **dict.fromkeys(
+        ("threetears.core.collections.DeleteRestrict", "threetears.core.collections.delete_cascade.DeleteRestrict"),
+        "restrict",
+    ),
+}
+
+#: 3tears' module running those reads: a walk holding it judges them there, once per construction
+_DECLARED_ACTIONS_MODULE: Final = "threetears/core/collections/delete_cascade.py"
 
 #: a local copy's read of one state, bounded only by a declared state column (:meth:`_ModuleWalk._judge_state_read`)
 _STATE_READ: Final = "read_state_arrow"
@@ -289,6 +358,7 @@ _SCOPE_PAGES: Final = "keyset_scope_pages"
 #: helper's relation parameter there is judged at the helper's call sites (:func:`_helper_relations`)
 _KEYED_HELPER_MODULES: Final = (
     *_KEYED_PACKAGES,
+    *_STAMPING_HELPER_MODULES,
     "threetears/agent/acl/visible_customers.py",
     # a relation's count and key digest (fingerprint_sql), over the relation its caller names: judged at the callers
     # (coordinator ruling 2026-11-14)
@@ -541,6 +611,9 @@ _ENTRY_ONLY_MARKS: Final[frozenset[str]] = frozenset({"operator_reset", "operato
 #: the call declaring a read whole by nature (:func:`threetears.core.declared.whole_read`)
 DECLARATION_CALL: Final[str] = "whole_read"
 
+#: its statement form, a ``with`` whose body is the declared read (:func:`threetears.core.declared.whole_read_block`)
+DECLARATION_BLOCK: Final[str] = "whole_read_block"
+
 #: each kind a read may be declared whole in (Pace, 2026-11-12) onto the hit kinds it lets through inside the wrapped
 #: expression; anything else there is still reported. A new kind is a rule change Pace approves.
 DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
@@ -560,6 +633,9 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
             "whole-read",
             "whole-call",
             "calls-whole-read",
+            # (coordinator 2026-11-26) the shared copy's apply marking a table its whole change replaces, as the
+            # in-process copy's apply empties it (DuckDBBackend.apply_staged): under the kind that staged the change
+            "marks-whole",
         }
     ),
     # an answer for every state (a national panel): its rows are every state's, filtered or summed
@@ -615,48 +691,20 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
             "unknown-schema",
             "whole-call",
             "calls-whole-read",
+            "marks-whole",
         }
     ),
     # the drain of a process-local buffer (never an L3 table), and a call into a function declared the same
     "drain": frozenset({"whole-select", "whole-delete", "calls-whole-read"}),
     # an operator's reset
     "operator_reset": frozenset({"truncate", "truncate-call", "whole-delete"}),
-    # the change-note ring's own upkeep (Pace 2026-11-14, as the 11-11 TRUNCATE ruling): emptying an idle ring slot
-    # whole, a DELETE of that slot's notes and nothing else (RING_NOTE_TABLE guards the table). It only declares the
-    # keeper's batched deletes; why they are batched and never TRUNCATE is measured and written above
-    # threetears.core.collections.change_note_keeper.ChangeNoteKeeper.empty_slot. And (Pace 2026-11-15) on Postgres the
-    # plain VACUUM of the slot just emptied, before the ring may switch back into it: a VACUUM of a ring slot alone,
-    # never an ANALYZE, never another table (_over_the_ring)
-    "ring_empty": frozenset(
-        {
-            "non-key-where",
-            "whole-delete",
-            "whole-maintenance",
-            "unknown-schema",
-            "unknown-predicate",
-            "calls-whole-read",
-        }
-    ),
-    # putting a lost change log back reads every note of the ring's coverage (its current and previous slots, named
-    # at run time) and nothing else (RING_NOTE_TABLE guards the table)
-    "restore": frozenset(
-        {
-            "whole-select",
-            "whole-aggregate",
-            "non-key-where",
-            "unknown-schema",
-            "unknown-predicate",
-            "may-read-whole",
-            "calls-whole-read",
-        }
-    ),
     # (Pace 2026-11-15) emptying a process's own L1 copy of a table whole when the table is dropped: one DELETE with no
     # WHERE on the drop's thread (SQLiteBackend.delete_all, reached only from drop_cached_table), never a declared L3
     # table and never a read (DECLARED_L1_KINDS guards both). Why one DELETE and not the keyed walk: measured at the
     # declaration (14-17 ms against 645-916 ms at 100k rows)
     "l1_table_drop": frozenset({"whole-delete"}),
     # a read serving writers older than a rolling upgrade, until the release it names (``until=``): the gate refuses it
-    # once the package reaches that release (Pace 2026-11-12: rolling_upgrade until 0.96.0)
+    # once the package reaches that release (Pace 2026-11-12: rolling_upgrade until 0.96.0, moved to 0.97.0 by Pace 2026-11-30)
     "rolling_upgrade": frozenset(
         {
             "whole-delete",
@@ -667,8 +715,18 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
             "whole-read",
             "whole-call",
             "calls-whole-read",
+            "marks-whole",
         }
     ),
+    # (Pace 2026-11-26: recovery reloads stay, but are never silent) a copy reloading a table from the writer's full on
+    # the delta-files volume, reading nothing from L3, after a lost epoch log or a lost delta file; and the lost-write
+    # backstop recording a lost window's whole change (a reset, a run deleted) again. Each is counted
+    # (collection_whole_reloads_total{why}), said at WARNING, and fails a replay. Never a read of L3 whole: its call
+    # into the reload, or the change it marks whole; and (Pace 2026-11-26) the reload's apply emptying the in-process
+    # copy's table its full then replaces (DuckDBBackend.apply_staged under the kind that staged the change, as
+    # cold_start, schema_change and rolling_upgrade): one bare DELETE of a relation no declared L3 table is
+    # (DECLARED_L1_DELETE_KINDS guards it)
+    "recovery": frozenset({"whole-call", "calls-whole-read", "marks-whole", "whole-delete"}),
 }
 
 #: the kinds whose declaration names a speed test: they read our own tables at size. A ``backup_verification`` whose
@@ -681,8 +739,6 @@ DECLARED_SPEED_KINDS: Final[frozenset[str]] = frozenset(
         "backup_verification",
         "schema_change",
         "rolling_upgrade",
-        "ring_empty",
-        "restore",
         "l1_table_drop",
     }
 )
@@ -691,12 +747,10 @@ DECLARED_SPEED_KINDS: Final[frozenset[str]] = frozenset(
 #: process's own L1 copy of a table, emptied whole when the table is dropped (Pace 2026-11-15)
 DECLARED_L1_KINDS: Final[frozenset[str]] = frozenset({"l1_table_drop"})
 
-#: the kinds whose every statement is over the change-note ring's slots (``threetears_change_notes_<n>``, its template
-#: ``threetears_change_notes_{}``), and nothing else
-DECLARED_RING_KINDS: Final[frozenset[str]] = frozenset({"ring_empty", "restore"})
-
-#: a change-note ring slot as the walk spells it, quoted or not (its place, and any schema, read at run time)
-RING_NOTE_TABLE: Final[re.Pattern[str]] = re.compile(r'(?:^|\.)"?threetears_change_notes_(?:\{\}|\d+)?"?$')
+#: the kinds whose ``whole-delete`` is only a bare ``DELETE FROM`` (no ``WHERE``) of a relation no declared L3 table is:
+#: a process's own L1 copy of a table, emptied before the rows that replace it go in. Their other hits are judged as
+#: any kind's
+DECLARED_L1_DELETE_KINDS: Final[frozenset[str]] = frozenset({"recovery"})
 
 #: the kinds whose relation is never a declared L3 table: a process-local buffer, a warehouse relation
 DECLARED_OUTSIDE_KINDS: Final[frozenset[str]] = frozenset({"drain", "unbounded_by_warehouse"})
@@ -781,6 +835,9 @@ class WholeReadHit:
     :ivar statement: the statement or the call, one line, for the reader
     :ivar reaches: for a ``whole-call``, the functions (path, qualified name) its call reaches when the walk found
         them; empty otherwise. Not part of the hit's identity
+    :ivar reached: for a ``whole-call``, every function (path, qualified name) the call graph reaches from
+        :attr:`reaches`, at any depth, through each call any of whose targets reaches a hit: the functions whose whole
+        reads the call runs. Empty otherwise. Not part of the hit's identity
     """
 
     path: str
@@ -789,6 +846,7 @@ class WholeReadHit:
     symbol: str
     statement: str
     reaches: tuple[tuple[str, str], ...] = field(default=(), compare=False)
+    reached: tuple[tuple[str, str], ...] = field(default=(), compare=False)
 
     @property
     def kind(self) -> str:
@@ -1009,22 +1067,32 @@ class DeclaredWhole:
         return function == "<module>" and any(first <= line <= last for _, first, last in self.constants)
 
 
-def declared_whole_read(path: str, function: str, node: ast.Call) -> DeclaredWhole:
+def declared_whole_read(
+    path: str, function: str, node: ast.Call, body: Sequence[ast.stmt] | None = None
+) -> DeclaredWhole:
     """a ``whole_read(<read>, kind=..., ...)`` declaration as written: the wrapped expression's lines and the literal
-    arguments (one not a literal reads empty, and the gate refuses it). The one reading every gate judging a declared
-    read uses (no_whole_reads; epoch_discipline's whole-reread). Spans of a module constant or a local the wrapped
-    expression names are the caller's to add.
+    arguments (one not a literal reads empty, and the gate refuses it); or, given ``body``, a ``with
+    whole_read_block(kind=..., ...):`` declaration, its body's lines the declared read. The one reading every gate
+    judging a declared read uses (no_whole_reads; epoch_discipline's whole-reread). Spans of a module constant or a
+    local the declared read names are the caller's to add.
 
     :param path: repo-relative posix path of the module
     :ptype path: str
     :param function: qualified name of the enclosing function
     :ptype function: str
-    :param node: the ``whole_read`` call
+    :param node: the ``whole_read`` or ``whole_read_block`` call
     :ptype node: ast.Call
+    :param body: the ``with`` body a ``whole_read_block`` declares; None for ``whole_read``
+    :ptype body: Sequence[ast.stmt] | None
     :return: the declaration
     :rtype: DeclaredWhole
     """
-    wrapped = node.args[0] if node.args else None
+    wrapped: ast.expr | None = node.args[0] if node.args and body is None else None
+    first, last = node.lineno, node.lineno
+    if body:
+        first, last = body[0].lineno, max(statement.end_lineno or statement.lineno for statement in body)
+    elif wrapped is not None:
+        first, last = wrapped.lineno, wrapped.end_lineno or wrapped.lineno
     literal = {
         k.arg: k.value.value
         for k in node.keywords
@@ -1034,8 +1102,8 @@ def declared_whole_read(path: str, function: str, node: ast.Call) -> DeclaredWho
         path,
         function,
         node.lineno,
-        wrapped.lineno if wrapped is not None else node.lineno,
-        (wrapped.end_lineno or wrapped.lineno) if wrapped is not None else node.lineno,
+        first,
+        last,
         literal.get("kind", ""),
         literal.get("reason", ""),
         literal.get("ruling", ""),
@@ -1845,6 +1913,150 @@ def _relation_wrappers(tree: ast.Module) -> frozenset[str]:
     return frozenset(found)
 
 
+def _bound_once_in(function: ast.AST, name: str) -> ast.Assign | None:
+    """the one statement of ``function``'s own scope binding the local ``name``: an assignment with one target, the name
+    or a tuple holding it; None when the function binds it otherwise or more than once (a loop, a ``with``, an augmented
+    or annotated assignment, a walrus), or it is a parameter.
+
+    :param function: the function
+    :ptype function: ast.AST
+    :param name: the local
+    :ptype name: str
+    :return: the assignment, or None
+    :rtype: ast.Assign | None
+    """
+    if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+        return None
+    arguments = function.args
+    given = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+    if any(argument is not None and argument.arg == name for argument in given):
+        return None
+    found: list[ast.Assign] = []
+    for node in _own_nodes(function.body):
+        if isinstance(node, ast.Assign) and any(_target_binds(target, name) for target in node.targets):
+            if len(node.targets) != 1:
+                return None
+            found.append(node)
+        elif (isinstance(node, ast.AnnAssign | ast.AugAssign | ast.NamedExpr) and _target_binds(node.target, name)) or (
+            isinstance(node, ast.For | ast.AsyncFor | ast.With | ast.AsyncWith) and _binds_in(node, name)
+        ):
+            return None
+        elif isinstance(node, ast.comprehension) and _target_binds(node.target, name):
+            return None
+    return found[0] if len(found) == 1 else None
+
+
+def _wrapped_relation(node: ast.expr, function: ast.AST | None) -> ast.expr | None:
+    """the relation an expression reads in another's place, as the relation it is over: a read in a table's place
+    (:data:`_LIVE_READS`: ``versions_read(conn, table)``) is ``table``, with its key and indexes; and so is a local the
+    function binds once to one, or to the first of ``live_read``'s pair (``read_from, guarded = live_read(conn, table,
+    where)``), or to a keyed step of one relation over it (``heads = latest_per_key(rel, ...)``: the step reads it
+    whole, as every step reads its relation, judged at the step's own callers). None for anything else.
+
+    :param node: the expression
+    :ptype node: ast.expr
+    :param function: the function it is in
+    :ptype function: ast.AST | None
+    :return: the relation it is over, or None
+    :rtype: ast.expr | None
+    """
+    if isinstance(node, ast.Call) and _final(node) in _LIVE_READS:
+        return _bound_argument(node, "table", 1)
+    if not isinstance(node, ast.Name) or function is None:
+        return None
+    bound = _bound_once_in(function, node.id)
+    if bound is None or not isinstance(bound.value, ast.Call):
+        return None
+    target, value = bound.targets[0], bound.value
+    called = _final(value)
+    if isinstance(target, ast.Name):
+        if called in _LIVE_READS:
+            return _bound_argument(value, "table", 1)
+        relations = STEP_RELATIONS.get(called or "", ())
+        if called in STEP_CALLS and len(relations) == 1:
+            position, keyword = relations[0]
+            return _bound_argument(value, keyword, position)
+        return None
+    if (
+        called == _LIVE_READ_PAIR
+        and isinstance(target, ast.Tuple)
+        and len(target.elts) == 2
+        and isinstance(target.elts[0], ast.Name)
+        and target.elts[0].id == node.id
+    ):
+        return _bound_argument(value, "table", 1)
+    return None
+
+
+def _derived_over(node: ast.expr, function: ast.AST | None) -> ast.expr | None:
+    """the relation a derived relation's text reads, when ``node`` is a local the function binds once to an f-string
+    naming it through a :data:`_RELATION_CALLS` call right after ``FROM`` / ``JOIN`` (``chosen = f"(SELECT ... FROM
+    {quoted_table(read_as)} AS t ...) AS n"``): a relation over it, whose own text is judged where it is written.
+    None for anything else.
+
+    :param node: the expression
+    :ptype node: ast.expr
+    :param function: the function it is in
+    :ptype function: ast.AST | None
+    :return: the relation it reads, or None
+    :rtype: ast.expr | None
+    """
+    if not isinstance(node, ast.Name) or function is None:
+        return None
+    bound = _bound_once_in(function, node.id)
+    if bound is None or not isinstance(bound.targets[0], ast.Name) or not isinstance(bound.value, ast.JoinedStr):
+        return None
+    parts = bound.value.values
+    for place, part in enumerate(parts):
+        before = parts[place - 1] if place else None
+        if (
+            isinstance(part, ast.FormattedValue)
+            and isinstance(part.value, ast.Call)
+            and _final(part.value) in _RELATION_CALLS
+            and len(part.value.args) == 1
+            and isinstance(before, ast.Constant)
+            and isinstance(before.value, str)
+            and _RELATION_POSITION.search(before.value) is not None
+        ):
+            return part.value.args[0]
+    return None
+
+
+def _union_parts(annotation: ast.expr) -> list[ast.expr]:
+    """each type a union annotation names (``A | B``), in order; the annotation itself for any other.
+
+    :param annotation: the annotation
+    :ptype annotation: ast.expr
+    :return: its parts
+    :rtype: list[ast.expr]
+    """
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        return [*_union_parts(annotation.left), *_union_parts(annotation.right)]
+    return [annotation]
+
+
+def _restore_records(tree: ast.Module, path: str) -> dict[str, str]:
+    """the names a module calls the restore records by (:data:`_RESTORE_LEADS`), each onto the record: those it imports
+    from :data:`_RESTORE_MODULE` (by the name it imports them as), or, in that module, its own.
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :param path: its repo-relative posix path
+    :ptype path: str
+    :return: each name onto the record it names
+    :rtype: dict[str, str]
+    """
+    if path.endswith(_RESTORE_MODULE.replace(".", "/") + ".py"):
+        return {name: name for name in _RESTORE_LEADS}
+    return {
+        alias.asname or alias.name: alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == _RESTORE_MODULE and not node.level
+        for alias in node.names
+        if alias.name in _RESTORE_LEADS
+    }
+
+
 def _bound_argument(call: ast.Call, name: str, position: int | None) -> ast.expr | None:
     """the argument a call binds a parameter to: by its keyword, else at its position (none past a ``*args``).
 
@@ -1887,6 +2099,10 @@ def _helper_relations(tree: ast.Module) -> tuple[dict[int, frozenset[str]], dict
             parameters[id(function)] = frozenset(
                 argument.arg for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
             )
+        elif owner is None and function.name in _RELATION_BUILDERS:
+            # a builder of a relation over the table it is handed (``newest_relation(table, read_as)``): its text over
+            # that table is judged where a read names the relation it builds
+            parameters[id(function)] = frozenset({_RELATION_BUILDERS[function.name]})
     calls = [
         (function, owner, node)
         for function, owner in definitions
@@ -1896,7 +2112,13 @@ def _helper_relations(tree: ast.Module) -> tuple[dict[int, frozenset[str]], dict
 
     def holds(argument: ast.expr | None, function: ast.AST, owner: ast.ClassDef | None) -> bool:
         if isinstance(argument, ast.Name):
-            return argument.id in parameters.get(id(function), frozenset())
+            if argument.id in parameters.get(id(function), frozenset()):
+                return True
+            # a local reading a held relation in its place, or a derived relation's text over one: the relation it
+            # is over (:func:`_wrapped_relation`, :func:`_derived_over`)
+            over = _wrapped_relation(argument, function)
+            over = _derived_over(argument, function) if over is None else over
+            return over is not None and holds(over, function, owner)
         return (
             isinstance(argument, ast.Attribute)
             and isinstance(argument.value, ast.Name)
@@ -2142,6 +2364,7 @@ class _ModuleWalk(ast.NodeVisitor):
         sentinels: SentinelTemplates | None = None,
         key_sources: KeySources | None = None,
         scope_sources: ScopeSources | None = None,
+        declared_actions: bool = False,
     ) -> None:
         """prepare a walk of one module.
 
@@ -2202,6 +2425,10 @@ class _ModuleWalk(ast.NodeVisitor):
         :ptype never_none: frozenset[tuple[str, str]]
         :param bounded: what a copy accessor's relation reads as under a checked bounded producer
         :ptype bounded: Bounded | None
+        :param declared_actions: whether each ``DeleteCascade`` / ``DeleteRestrict`` the module constructs from 3tears
+            is judged as the keyed read of its child 3tears runs for it (:meth:`_judge_declared_action`): when the
+            walked repo does not hold 3tears' ``delete_cascade`` module, whose reads are judged per construction there
+        :ptype declared_actions: bool
         :return: nothing
         :rtype: None
         """
@@ -2281,6 +2508,7 @@ class _ModuleWalk(ast.NodeVisitor):
         self._key_sources = key_sources if key_sources is not None else KeySources()
         #: the repo's declared state-column sources (:mod:`.keys`): a column from one bounds read_state_arrow alone
         self._scope_sources = scope_sources if scope_sources is not None else ScopeSources()
+        self._declared_actions = declared_actions
         #: (function, local) -> whether the local flows from a declared key source, each found once
         self._key_locals: Mapping[tuple[int, str], bool] = EMPTY
         self._verify = verify
@@ -2369,6 +2597,8 @@ class _ModuleWalk(ast.NodeVisitor):
         )
         #: the module's functions that hand a step their one parameter as its relation (:func:`_relation_wrappers`)
         self._relation_wrappers = _relation_wrappers(tree)
+        #: the names the module calls the restore records by (:data:`_RESTORE_LEADS`), each onto the record
+        self._restore_records = _restore_records(tree, path)
         #: where each relation a step names comes from (:mod:`~threetears.enforcement.no_whole_reads.flow`): a change
         #: relation through a name, an attribute or a container; a forwarder's parameter, judged at its call sites
         self._flow = RelationFlow(
@@ -3256,29 +3486,180 @@ class _ModuleWalk(ast.NodeVisitor):
         """
         name = _final(node)
         if name == DECLARATION_CALL:
-            self._declare(node)
+            self._declare(node, node.args[:1])
         if name is not None:
             self._judge_call(node, name)
             self._judge_helper(node)
             self._judge_change_relation(node)
             self._judge_handed(node)
+            self._judge_declared_action(node)
         self.generic_visit(node)
 
-    def _declare(self, node: ast.Call) -> None:
-        """record a read declared whole by nature: ``whole_read(<read>, kind=..., reason=..., ruling=..., proof=...,
-        speed=...)``. Its arguments are read as written (literals); the gate judges them.
+    def _judge_declared_action(self, node: ast.Call) -> None:
+        """judge a foreign-key action a collection declares to 3tears (``DeleteCascade(child_table, child_column,
+        ...)``, ``DeleteRestrict(...)``, imported from 3tears, :data:`_DECLARED_ACTIONS`) as the keyed read of its child
+        3tears runs for it when a stamped parent is deleted, under the name of the class attribute holding it
+        (``<path>::<Class>.delete_cascades``), which an index's purpose names:
 
-        :param node: the declaration
+        - a cascade's child rows, a page at a time by the child's key
+          (``threetears.core.collections.delete_cascade._children``: ``keyset_rows(pool, child, by={column:
+          AnyOf(parents)}, order=<child key>)``);
+        - a restrict's live children, counted (``_live_children``: ``counts_by(pool, child, column=column,
+          values=AnyOf(parents))``).
+
+        Each read is judged as the walk judges that helper call written here: a stamped child with its live guard, a
+        child with no index leading with the column a finding. A construction whose child or column the walk cannot
+        read as a string is ``unknown-predicate``. Only when the repo does not hold 3tears' own module, whose two
+        reads the walk judges there once per construction.
+
+        :param node: the call
         :ptype node: ast.Call
         :return: nothing
         :rtype: None
         """
-        wrapped = node.args[0] if node.args else None
+        if not self._declared_actions or not isinstance(node.func, ast.Name):
+            return
+        action = _DECLARED_ACTIONS.get(self.imports.get(node.func.id, ""))
+        if action is None:
+            return
+        given = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
+        child, column = (
+            None if value is None else _constant_text(value, self._envs[-1])
+            for value in (
+                given.get("child_table", node.args[0] if node.args else None),
+                given.get("child_column", node.args[1] if len(node.args) > 1 else None),
+            )
+        )
+        if child is None or column is None:
+            self._hit(
+                node,
+                f"unknown-predicate {node.func.id}({'child_table' if child is None else 'child_column'})",
+                self._spelled(node),
+            )
+            return
+        parents = ast.Call(func=ast.Name("AnyOf", ast.Load()), args=[ast.Name("parents", ast.Load())], keywords=[])
+        pool = ast.Name("pool", ast.Load())
+        sent: ast.Call
+        if action == "cascade":
+            declared = self._schema.table(child)
+            key = declared.primary_keys[0] if declared is not None and declared.primary_keys else ()
+            if not key:
+                self._hit(node, f"unknown-schema {child}", self._spelled(node))
+                return
+            order = ast.List(
+                elts=[
+                    ast.Call(func=ast.Name("Sort", ast.Load()), args=[ast.Constant(each)], keywords=[]) for each in key
+                ],
+                ctx=ast.Load(),
+            )
+            sent = ast.Call(
+                func=ast.Name("keyset_rows", ast.Load()),
+                args=[pool, ast.Constant(child)],
+                keywords=[
+                    ast.keyword("by", ast.Dict(keys=[ast.Constant(column)], values=[parents])),
+                    ast.keyword("order", order),
+                ],
+            )
+        else:
+            sent = ast.Call(
+                func=ast.Name("counts_by", ast.Load()),
+                args=[pool, ast.Constant(child)],
+                keywords=[ast.keyword("column", ast.Constant(column)), ast.keyword("values", parents)],
+            )
+        sent = live_guarded(ast.copy_location(sent, node), self._schema.stamped, GONE_COLUMN)
+        reader = replace(self._reader(node), names=frozenset({self._declared_action_name(node)}))
+        for statement in helper_statements(sent):
+            if statement.sql is None:
+                self._hit(node, f"unknown-predicate {node.func.id}({statement.unseen})", self._spelled(node))
+                continue
+            for finding in judge_sql(statement.sql, reader):
+                if finding.kind in {HEAD, KEYED_COUNT} or self._transient_table(finding.table):
+                    continue
+                self._hit(node, f"{finding.kind} {finding.table}", statement.sql)
+
+    def _declared_action_name(self, node: ast.Call) -> str:
+        """the name a declared foreign-key action's read is judged under: the class attribute (or module constant)
+        whose value holds the construction (``<path>::<Class>.delete_cascades``), recorded among the constants an
+        index's purpose may name; the enclosing scope's name when no assignment outside a function holds it.
+
+        :param node: the construction
+        :ptype node: ast.Call
+        :return: ``<path>::<qualified name>``
+        :rtype: str
+        """
+        held: ast.AST | None = self._parents.get(node)
+        while held is not None and not isinstance(held, ast.stmt):
+            held = self._parents.get(held)
+        target: ast.expr | None = None
+        if isinstance(held, ast.Assign) and len(held.targets) == 1:
+            target = held.targets[0]
+        elif isinstance(held, ast.AnnAssign):
+            target = held.target
+        if not isinstance(target, ast.Name) or self._function_nodes:
+            return f"{self.path}::{self._function}"
+        scope = "" if self._function == "<module>" else f"{self._function}."
+        name = f"{self.path}::{scope}{target.id}"
+        self.constants.add(name)
+        return name
+
+    def visit_With(self, node: ast.With) -> None:
+        """record each ``whole_read_block`` declaration the ``with`` opens, then walk it.
+
+        :param node: the statement
+        :ptype node: ast.With
+        :return: nothing
+        :rtype: None
+        """
+        self._declare_blocks(node)
+        self.generic_visit(node)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        """record each ``whole_read_block`` declaration the ``async with`` opens, then walk it.
+
+        :param node: the statement
+        :ptype node: ast.AsyncWith
+        :return: nothing
+        :rtype: None
+        """
+        self._declare_blocks(node)
+        self.generic_visit(node)
+
+    def _declare_blocks(self, node: ast.With | ast.AsyncWith) -> None:
+        """record the statement form of a declaration: ``with whole_read_block(kind=..., ...):``, its body the read.
+
+        :param node: the statement
+        :ptype node: ast.With | ast.AsyncWith
+        :return: nothing
+        :rtype: None
+        """
+        for item in node.items:
+            if isinstance(item.context_expr, ast.Call) and _final(item.context_expr) == DECLARATION_BLOCK:
+                self._declare(item.context_expr, node.body, block=True)
+
+    def _declare(self, node: ast.Call, region: Sequence[ast.AST], *, block: bool = False) -> None:
+        """record a read declared whole by nature: ``whole_read(<read>, kind=..., reason=..., ruling=..., proof=...,
+        speed=...)``, or its statement form ``with whole_read_block(kind=..., ...):``. Its arguments are read as
+        written (literals); the gate judges them.
+
+        :param node: the declaration
+        :ptype node: ast.Call
+        :param region: the declared read: the wrapped expression (none when the call wraps nothing), or the body
+        :ptype region: Sequence[ast.AST]
+        :param block: whether it is the statement form, ``region`` its ``with`` body
+        :ptype block: bool
+        :return: nothing
+        :rtype: None
+        """
         if self._string_constants is None:
             self._string_constants = module_constant_spans(self._tree)
         constants: list[tuple[str, int, int]] = []
-        if wrapped is not None:
-            inside = [n.id for n in walk_tree(wrapped) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)]
+        if region:
+            inside = [
+                n.id
+                for part in region
+                for n in walk_tree(part)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+            ]
             everywhere = [
                 n.id for n in walk_tree(self._tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
             ]
@@ -3287,19 +3668,20 @@ class _ModuleWalk(ast.NodeVisitor):
                 # a constant named anywhere else in the module is not this declaration's alone
                 if span is not None and everywhere.count(name) == inside.count(name):
                     constants.append((name, *span))
-        own = self._declared_locals(node, wrapped) if wrapped is not None else ()
+        own = self._declared_locals(node, region) if region else ()
+        body = [part for part in region if isinstance(part, ast.stmt)] if block else None
         self.declarations.append(
-            replace(declared_whole_read(self.path, self._function, node), constants=tuple(constants), locals=own)
+            replace(declared_whole_read(self.path, self._function, node, body), constants=tuple(constants), locals=own)
         )
 
-    def _declared_locals(self, node: ast.Call, wrapped: ast.expr) -> tuple[tuple[str, int, int], ...]:
-        """the locals of the declaration's enclosing function the wrapped expression names: each bound once there and
+    def _declared_locals(self, node: ast.Call, region: Sequence[ast.AST]) -> tuple[tuple[str, int, int], ...]:
+        """the locals of the declaration's enclosing function the declared read names: each bound once there and
         named nowhere else in it, with its value's lines.
 
         :param node: the declaration
         :ptype node: ast.Call
-        :param wrapped: the wrapped read
-        :ptype wrapped: ast.expr
+        :param region: the declared read (the wrapped expression, or a ``with`` body)
+        :ptype region: Sequence[ast.AST]
         :return: ``(name, first, last)`` each
         :rtype: tuple[tuple[str, int, int], ...]
         """
@@ -3312,7 +3694,9 @@ class _ModuleWalk(ast.NodeVisitor):
         if not enclosing:
             return ()
         function = max(enclosing, key=lambda found: found.lineno)
-        inside = [n.id for n in walk_tree(wrapped) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)]
+        inside = [
+            n.id for part in region for n in walk_tree(part) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        ]
         loads = [n.id for n in walk_tree(function) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)]
         bound: dict[str, list[ast.stmt]] = {}
         for statement in walk_tree(function):
@@ -3844,7 +4228,7 @@ class _ModuleWalk(ast.NodeVisitor):
         """judge a read of the states a declared state column names: a local copy's read of one state
         (:func:`threetears.core.keyed.read_state_arrow`) or L3's keyset read of a set of them
         (:func:`threetears.core.keyset.keyset_scope_pages`). Bounded when its ``scope_column`` flows from a declared
-        state-column source (``DeclaredScope``: the table's own declaration, decision 36 of design-pod-delta-files);
+        state-column source (``DeclaredScope``: the table's own declaration, decision 36 of docs/design-pod-delta-files.md);
         any other column is judged as the ``read_by_statement`` it sends, ``WHERE t.<column> = $1``, a predicate the
         rule cannot see, exactly as a hand-written read would be.
 
@@ -4290,6 +4674,9 @@ class _ModuleWalk(ast.NodeVisitor):
         :rtype: None
         """
         statement: HelperStatement
+        if self._schema_prefix_sweep(node):
+            # a sweep of a TableSchema parameter's table by its own key prefix: keyed whatever table it is
+            return
         hits: dict[str, str] = {}
         # a judged finding of a call one site's values make is that site's: recorded where the caller passes them
         passed: dict[tuple[str, int, str, str], str] = {}
@@ -4311,6 +4698,14 @@ class _ModuleWalk(ast.NodeVisitor):
             if self._schema_key_prefix(located):
                 # a read of a TableSchema parameter's table by its own key prefix: keyed whatever table it is
                 continue
+            if self._epoch_index_range(located):
+                # one range of the row-epoch index the table's declaration gives it: keyed whatever table it is
+                continue
+            local = _on_a_local_database(call) or self._bound_to_a_local_database(call)
+            if not local:
+                # a shared keyed read of a stamped L3 table answers its live rows alone: judged with the live guard
+                # 3tears adds at run time (live_read), never on a local copy, which holds no gone flag
+                located = live_guarded(located, self._schema.stamped, GONE_COLUMN)
             for statement in self._helper_statements(located):
                 if statement.sql is UNSEEN or statement.sql is None:
                     if self._inside_keyed_helper():
@@ -4323,7 +4718,7 @@ class _ModuleWalk(ast.NodeVisitor):
                         )
                     continue
                 reader = self._reader(site)
-                if _on_a_local_database(call) or self._bound_to_a_local_database(call):
+                if local:
                     reader = replace(reader, local=True)
                 for finding in judge_sql(statement.sql, reader):
                     if finding.kind in {HEAD, KEYED_COUNT} or self._transient_table(finding.table):
@@ -4430,6 +4825,216 @@ class _ModuleWalk(ast.NodeVisitor):
             and pinned.slice.upper is not None
             and ast.dump(pinned.slice.upper) == place
             and key_columns(pinned.value)
+        )
+
+    def _schema_prefix_sweep(self, call: ast.Call) -> bool:
+        """whether a sweep (``delete_before``) deletes from a :class:`TableSchema` parameter's table by that schema's
+        own key prefix, so it is keyed whatever table the caller hands it, as :meth:`_schema_key_prefix` reads a count
+        of one: its table ``p.name``, the rows named by its own key (``key=p.pk_columns`` or ``p.stored_key``), and
+        ``by=dict(zip(p.pk_columns[:n], values, strict=True))`` with ``n`` at least one as written (a positive integer,
+        or ``max(<a positive integer>, ...)``): ``strict``, exactly ``n`` columns pinned, the first at least, or the
+        call raises. Written as the call is, every argument a keyword but the table, never a name bound elsewhere.
+
+        :param call: the call, as written
+        :ptype call: ast.Call
+        :return: whether it is
+        :rtype: bool
+        """
+        if _final(call) != "delete_before" or any(given.arg is None for given in call.keywords):
+            return False
+        table = _bound_argument(call, "table", 0)
+        found = None if table is None else self._row_epoch_parameter(table)
+        if found is None or found[1] or not isinstance(table, ast.Attribute) or table.attr != "name":
+            return False
+        schema = found[0]
+
+        def own(node: ast.expr | None, *attributes: str) -> bool:
+            return (
+                isinstance(node, ast.Attribute)
+                and node.attr in attributes
+                and isinstance(node.value, ast.Name)
+                and node.value.id == schema
+            )
+
+        def at_least_one(node: ast.expr | None) -> bool:
+            if isinstance(node, ast.Constant):
+                return type(node.value) is int and node.value >= 1
+            return (
+                isinstance(node, ast.Call)
+                and _final(node) == "max"
+                and not node.keywords
+                and any(at_least_one(argument) for argument in node.args)
+            )
+
+        keywords = {given.arg: given.value for given in call.keywords}
+        if not own(keywords.get("key"), "pk_columns", "stored_key"):
+            return False
+        by = keywords.get("by")
+        if not (isinstance(by, ast.Call) and _final(by) == "dict" and len(by.args) == 1 and not by.keywords):
+            return False
+        zipped = by.args[0]
+        if not (isinstance(zipped, ast.Call) and _final(zipped) == "zip" and len(zipped.args) == 2):
+            return False
+        strict = [given.value for given in zipped.keywords if given.arg == "strict"]
+        if len(zipped.keywords) != 1 or not (isinstance(strict[0], ast.Constant) and strict[0].value is True):
+            return False
+        pinned = zipped.args[0]
+        return (
+            isinstance(pinned, ast.Subscript)
+            and own(pinned.value, "pk_columns")
+            and isinstance(pinned.slice, ast.Slice)
+            and pinned.slice.lower is None
+            and pinned.slice.step is None
+            and at_least_one(pinned.slice.upper)
+        )
+
+    def _row_epoch_parameter(self, node: ast.expr) -> tuple[str, frozenset[str]] | None:
+        """the parameter a relation's record names, and the attributes naming its row-epoch index's leading column,
+        when ``node`` is ``p.relation`` for a parameter ``p`` the enclosing function never rebinds, annotated a restore
+        record (:data:`_RESTORE_LEADS`, or a union of them); ``p.name`` for one annotated ``TableSchema`` answers no
+        attribute (its lead is named through its declaration: :meth:`_epoch_lead`).
+
+        :param node: the relation a read names
+        :ptype node: ast.expr
+        :return: the parameter and its record's lead attributes, or None
+        :rtype: tuple[str, frozenset[str]] | None
+        """
+        function = self._function_node
+        if function is None or not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)):
+            return None
+        name = node.value.id
+        if name not in kept_for(function, _never_rebound):
+            return None
+        arguments = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
+        annotated = [argument.annotation for argument in arguments if argument.arg == name]
+        if len(annotated) != 1 or annotated[0] is None:
+            return None
+        if node.attr == "name":
+            return (name, frozenset()) if _annotated_class(annotated[0]) == "TableSchema" else None
+        if node.attr != "relation":
+            return None
+        named = [
+            self._restore_records.get(part.id) if isinstance(part, ast.Name) else None
+            for part in _union_parts(annotated[0])
+        ]
+        if not named or any(record is None for record in named):
+            return None
+        return name, frozenset(lead for record in named if record is not None for lead in _RESTORE_LEADS[record])
+
+    def _epoch_lead(self, relation: ast.expr, column: ast.expr) -> bool:
+        """whether ``column`` names the leading column of the row-epoch index the table ``relation`` names carries:
+        a restore record's own (``table.scope`` of a ``VersionedTable``, ``table.bucket`` of a ``StampedTable``); or,
+        for a ``TableSchema`` parameter, its declared restore scope (``schema.row_epoch.scope``, set only by
+        ``row_versions``) or the bucket column (``BUCKET_COLUMN``, stored only on a ``ROW_STAMPED`` table).
+
+        :param relation: the relation the read names
+        :ptype relation: ast.expr
+        :param column: a column it pins
+        :ptype column: ast.expr
+        :return: whether it is
+        :rtype: bool
+        """
+        found = self._row_epoch_parameter(relation)
+        if found is None:
+            return False
+        name, leads = found
+        if not leads:
+            if isinstance(column, ast.Constant):
+                return column.value == BUCKET_COLUMN
+            return (
+                isinstance(column, ast.Attribute)
+                and column.attr == "scope"
+                and isinstance(column.value, ast.Attribute)
+                and column.value.attr == "row_epoch"
+                and isinstance(column.value.value, ast.Name)
+                and column.value.value.id == name
+            )
+        return (
+            isinstance(column, ast.Attribute)
+            and column.attr in leads
+            and isinstance(column.value, ast.Name)
+            and column.value.id == name
+        )
+
+    def _index_range_arguments(self, call: ast.Call) -> dict[str, ast.expr | None] | None:
+        """an index range read's arguments by :data:`_INDEX_RANGE_ARGUMENTS`' keywords, wherever the call passes them;
+        None for any other call, or one spreading its arguments (``*args``, ``**options``).
+
+        :param call: the call, its arguments resolved
+        :ptype call: ast.Call
+        :return: each argument, None where the call passes none
+        :rtype: dict[str, ast.expr | None] | None
+        """
+        positions = _INDEX_RANGE_READS.get(_final(call) or "")
+        if positions is None or any(given.arg is None for given in call.keywords):
+            return None
+        if any(isinstance(argument, ast.Starred) for argument in call.args):
+            return None
+        return {
+            keyword: _bound_argument(call, keyword, position)
+            for keyword, position in zip(_INDEX_RANGE_ARGUMENTS, positions, strict=True)
+        }
+
+    def _epoch_index_range(self, call: ast.Call) -> bool:
+        """whether a read is one range of the row-epoch index the table it names carries: every versioned table
+        (``row_versions``) carries ``(scope, epoch, key...)``, every stamped one (``ROW_STAMPED``) ``(epoch_bucket,
+        epoch)``, both declared by that DDL. So a read naming such a table (:meth:`_row_epoch_parameter`), pinning the
+        index's leading column (:meth:`_epoch_lead`) to one value and nothing else, and bounding the epoch from below
+        (a ``where=`` fragment ``t."epoch" >= $n``: each fragment is ANDed in its own parentheses, so the rest only
+        narrow) reads one range of that index, keyed. Its order, when written, starts at the epoch (the index's own
+        order after the pin); it takes no visibility clause and selects no expression (``Selected``), whose reads of
+        other relations would be judged on their own.
+
+        A read of such a table pinning no lead, pinning more, or with no epoch bound stays unseen, as before.
+
+        :param call: a keyed helper call, its arguments resolved
+        :ptype call: ast.Call
+        :return: whether it is
+        :rtype: bool
+        """
+        given = self._index_range_arguments(call)
+        if given is None:
+            return False
+        relation, by = given["table"], given["by"]
+        if relation is None or not (isinstance(by, ast.Dict) and len(by.keys) == 1):
+            return False
+        lead, value = by.keys[0], by.values[0]
+        if lead is None or not self._epoch_lead(relation, lead):
+            return False
+        if (isinstance(value, ast.Constant) and value.value is None) or (
+            isinstance(value, ast.Call) and _final(value) == "AnyOf"
+        ):
+            return False
+        visible = given["visible"]
+        if visible is not None and not (isinstance(visible, ast.Tuple | ast.List) and not visible.elts):
+            return False
+        columns = given["columns"]
+        if columns is not None and any(
+            isinstance(node, ast.Call) and _final(node) == "Selected" for node in walk_tree(columns)
+        ):
+            return False
+        order = given["order"]
+        if isinstance(order, ast.Tuple | ast.List):
+            first = order.elts[0] if order.elts else None
+            if not (
+                isinstance(first, ast.Call)
+                and _final(first) == "Sort"
+                and first.args
+                and _constant_text(first.args[0], self._envs[-1]) == EPOCH_COLUMN
+                and not any(keyword.arg == "expression" for keyword in first.keywords)
+            ):
+                return False
+        where = given["where"]
+        if not isinstance(where, ast.Tuple | ast.List):
+            return False
+        return any(
+            isinstance(element, ast.Call)
+            and _final(element) == "Fragment"
+            and element.args
+            and isinstance(element.args[0], ast.Constant)
+            and isinstance(element.args[0].value, str)
+            and _EPOCH_LOWER_BOUND.fullmatch(element.args[0].value) is not None
+            for element in where.elts
         )
 
     def _source_bound(self, call: ast.Call, statement: HelperStatement, site: ast.Call) -> bool:
@@ -5134,7 +5739,7 @@ class _ModuleWalk(ast.NodeVisitor):
             return ast.Call(func=ast.Name("dict", ast.Load()), args=[ast.Name("pk", ast.Load())], keywords=[])
         if isinstance(by, ast.Dict):
             keys: list[ast.expr | None] = [
-                key if key is None or isinstance(key, ast.Constant | ast.Call) else self._key_column(key)
+                key if key is None or isinstance(key, ast.Constant | ast.Call) else self._pinned_column(key)
                 for key in by.keys
             ]
             return ast.Dict(keys=keys, values=by.values)
@@ -5148,6 +5753,26 @@ class _ModuleWalk(ast.NodeVisitor):
                 )
                 return ast.Call(func=by.func, args=[zipped], keywords=[])
         return by
+
+    def _pinned_column(self, column: ast.expr) -> ast.expr:
+        """a pin's column named at run time, as :meth:`_key_column` judges it; one it reads as unsourced that names a
+        row-epoch index's leading column (:meth:`_epoch_lead`: ``table.scope``, ``schema.row_epoch.scope``) kept as
+        written, so :meth:`_epoch_index_range` can tell it. Either way the helper's statement reads it as the
+        run-time column it is (a predicate the walk cannot see).
+
+        :param column: the column
+        :ptype column: ast.expr
+        :return: it, as judged
+        :rtype: ast.expr
+        """
+        judged = self._key_column(column)
+        if not (isinstance(judged, ast.Name) and judged.id == "unsourced" and isinstance(column, ast.Attribute)):
+            return judged
+        owner = column.value.value if isinstance(column.value, ast.Attribute) else column.value
+        if not isinstance(owner, ast.Name):
+            return judged
+        relation = ast.Attribute(value=owner, attr="name" if owner is not column.value else "relation", ctx=ast.Load())
+        return column if self._epoch_lead(relation, column) else judged
 
     def _bound_shape(self, name: str) -> ast.Dict | ast.Tuple | ast.List | ast.Call | ast.IfExp | None:
         """the literal mapping or sequence the enclosing function binds ``name`` to, if it binds it exactly once and
@@ -5689,7 +6314,7 @@ class _ModuleWalk(ast.NodeVisitor):
             for value in [*node.args[1:], *(k.value for k in node.keywords)]
         )
         whole_named = (
-            name != DECLARATION_CALL
+            name not in {DECLARATION_CALL, DECLARATION_BLOCK}
             and name not in self._pagers
             and name not in self._always_whole
             and _WHOLE_CALL.search(name.lower()) is not None
@@ -6337,9 +6962,19 @@ class _ModuleWalk(ast.NodeVisitor):
             callee = _final(node)
             if callee in _RELATION_CALLS:
                 named = True
+            elif callee in _LIVE_READS:
+                # a read in the table's place (``relation(versions_read(conn, table), "r")``): the table it is over
+                over = _wrapped_relation(node, function)
+                if over is None:
+                    break
+                node = over
+                continue
             elif not (callee in _NAME_QUOTERS and len(node.args) == 1):
                 break
             node = node.args[0]
+        if isinstance(node, ast.Name) and (over := _wrapped_relation(node, function)) is not None:
+            # a local bound once to a read in a table's place, or a step of one relation over it: the table it is over
+            node = over
         if named and isinstance(node, ast.Subscript):
             # one relation of a mapping the helper is handed (``relation(tables[label], "r")``)
             node = node.value
@@ -6391,9 +7026,10 @@ class _ModuleWalk(ast.NodeVisitor):
         )
 
     def _inside_keyed_helper(self) -> bool:
-        """whether the walk is in the body of a keyed helper of ``threetears/core/keyed`` each of whose calls it judges
-        as the statements it sends (:data:`JUDGED_BY_STATEMENTS`): a helper whose callers are judged otherwise (a
-        statement builder) has its inner calls judged in its body, as any function's.
+        """whether the walk is in the body of a keyed helper of ``threetears/core/keyed`` (or of
+        :data:`_STAMPING_HELPER_MODULES`) each of whose calls it judges as the statements it sends
+        (:data:`JUDGED_BY_STATEMENTS`): a helper whose callers are judged otherwise (a statement builder) has its inner
+        calls judged in its body, as any function's.
 
         :return: whether it is
         :rtype: bool
@@ -6402,7 +7038,7 @@ class _ModuleWalk(ast.NodeVisitor):
         return (
             function is not None
             and function.name in JUDGED_BY_STATEMENTS
-            and any(package in str(self.path) for package in _KEYED_PACKAGES)
+            and any(package in str(self.path) for package in (*_KEYED_PACKAGES, *_STAMPING_HELPER_MODULES))
         )
 
     def _helper_change_parameter(self, node: ast.expr) -> bool:
@@ -7513,6 +8149,14 @@ def _resolve(
             if caller not in reaches and targets and all(target in reaches for target in targets):
                 reaches.add(caller)
                 grew = True
+    # each function onto the functions it calls that reach a hit: a call ANY of whose targets reaches one counts here
+    # (wider than the reach above, which counts a call only when every target does), so the reads a whole-call runs
+    # are over-counted, never missed
+    calls_into: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for call, targets in resolved:
+        calls_into.setdefault((call.path, call.function), set()).update(
+            target for target in targets if target in reaches
+        )
     found: list[WholeReadHit] = []
     marks = {(mark.path, mark.function): mark.mark for mark in operators or [] if mark.mark in _ENTRY_ONLY_MARKS}
     callers = [
@@ -7543,7 +8187,13 @@ def _resolve(
         elif call.whole_named and (not targets or all(target in reaches for target in targets)):
             found.append(
                 WholeReadHit(
-                    call.path, call.line, call.function, f"whole-call {call.name}", call.spelled, tuple(sorted(targets))
+                    call.path,
+                    call.line,
+                    call.function,
+                    f"whole-call {call.name}",
+                    call.spelled,
+                    tuple(sorted(targets)),
+                    _reached_from(targets, calls_into),
                 )
             )
         if call.whole_flags and (not targets or any(target in reaches for target in targets)):
@@ -7552,6 +8202,28 @@ def _resolve(
                 for flag in call.whole_flags
             )
     return found, callers
+
+
+def _reached_from(
+    targets: list[tuple[str, str]], calls_into: dict[tuple[str, str], set[tuple[str, str]]]
+) -> tuple[tuple[str, str], ...]:
+    """every function the call graph reaches from ``targets``, them included, at any depth.
+
+    :param targets: a call's targets
+    :ptype targets: list[tuple[str, str]]
+    :param calls_into: each function onto the functions it calls that reach a hit
+    :ptype calls_into: dict[tuple[str, str], set[tuple[str, str]]]
+    :return: the functions, sorted
+    :rtype: tuple[tuple[str, str], ...]
+    """
+    seen: set[tuple[str, str]] = set(targets)
+    stack = list(targets)
+    while stack:
+        for callee in calls_into.get(stack.pop(), ()):
+            if callee not in seen:
+                seen.add(callee)
+                stack.append(callee)
+    return tuple(sorted(seen))
 
 
 def _cte_arguments(modules: list[tuple[str, ast.Module]]) -> dict[tuple[str, str], list[tuple[str, bool]]]:
@@ -7570,11 +8242,14 @@ def _cte_arguments(modules: list[tuple[str, ast.Module]]) -> dict[tuple[str, str
                 definitions.setdefault(node.name, [a.arg for a in [*node.args.posonlyargs, *node.args.args]])
     found: dict[tuple[str, str], list[tuple[str, bool]]] = {}
     for relative, tree in modules:
+        # a CTE named by a string the module binds once (``_MOVED_ROWS``), in the statement defining it and in the
+        # argument passing it, is that string in both
+        strings = _module_strings(tree)
         for caller in walk_tree(tree):
             if not isinstance(caller, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
                 continue
             body = caller.body
-            ctes = _function_ctes(body) | _formatted_ctes(body)
+            ctes = _function_ctes(body) | _formatted_ctes(body, strings)
             for call in _own_nodes(body):
                 if not isinstance(call, ast.Call):
                     continue
@@ -7585,7 +8260,13 @@ def _cte_arguments(modules: list[tuple[str, ast.Module]]) -> dict[tuple[str, str
                 params = parameters[1:] if parameters[:1] in (["self"], ["cls"]) else parameters
                 passed = [*zip(params, call.args, strict=False), *((k.arg, k.value) for k in call.keywords if k.arg)]
                 for parameter, value in passed:
-                    literal = value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None
+                    literal = (
+                        value.value
+                        if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                        else strings.get(value.id)
+                        if isinstance(value, ast.Name)
+                        else None
+                    )
                     site = f"{relative}:{call.lineno}"
                     found.setdefault((name, parameter), []).append(
                         (site, literal is not None and literal.lower() in ctes)
@@ -8968,11 +9649,14 @@ def _module_named[T](module: str, per_module: dict[str, dict[str, T]]) -> dict[s
     )
 
 
-def _formatted_ctes(body: list[ast.stmt]) -> frozenset[str]:
-    """the CTE names a function's f-strings define (``f"WITH runs AS ({...})"``).
+def _formatted_ctes(body: list[ast.stmt], strings: dict[str, str] | None = None) -> frozenset[str]:
+    """the CTE names a function's f-strings define (``f"WITH runs AS ({...})"``), a name its module binds to a string
+    read as that string (``f"WITH {_MOVED_ROWS} AS ({...})"``).
 
     :param body: the function's statements
     :ptype body: list[ast.stmt]
+    :param strings: the module's strings by name (:func:`_module_strings`); none when None
+    :ptype strings: dict[str, str] | None
     :return: the names, lower-cased
     :rtype: frozenset[str]
     """
@@ -8980,7 +9664,7 @@ def _formatted_ctes(body: list[ast.stmt]) -> frozenset[str]:
         match.group(1).lower()
         for node in _own_nodes(body)
         if isinstance(node, ast.JoinedStr)
-        for match in _CTE_DEFINED.finditer(_string_text(node, {}) or "")
+        for match in _CTE_DEFINED.finditer(_string_text(node, strings or {}) or "")
     )
 
 
@@ -9380,8 +10064,12 @@ def scan_whole_reads(
                 sentinels=sentinel_templates.get(relative),
                 key_sources=key_sources,
                 scope_sources=scope_sources,
+                declared_actions=declared_actions,
             )
 
+        # each foreign-key action a module declares to 3tears is judged where it is constructed, unless the walk holds
+        # 3tears' own module running its reads (judged there once per construction)
+        declared_actions = not any(relative.endswith(_DECLARED_ACTIONS_MODULE) for relative, _ in modules)
         # the repo's step builders, by name across every walked module: a call of one is a step judged where it is
         # written (R11)
         builders = step_builders([trees[relative] for relative, _ in walked])

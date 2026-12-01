@@ -7,8 +7,7 @@ as keyed by construction, judged by the key it names):
 - **a keyed read** by a batch of keys or key prefixes, chunked: :func:`read_keyed`, :func:`read_keyed_arrow`
   (:class:`KeyBatch`, ``by`` pins a tenant or scope; :class:`AnyOf` is a set filter); one key's rows, its first
   row or that row's column, bound as a hand-written ``WHERE a = $1`` binds it: :func:`read_by`, :func:`read_row`,
-  :func:`read_value`; one key's row and, beside it, the rows of a step that row decides, in one statement:
-  :func:`read_row_beside`;
+  :func:`read_value`;
 - **a listing's page**: a bound prefix, a closed sort, an opaque cursor, a ``LIMIT``, visibility as a keyed
   ``EXISTS``, filters on a partial index's predicate or a range (``where=``), a row lock (:class:`Lock`):
   :func:`keyset_page` (:class:`Sort`, :func:`exists_keyed`, :class:`Fragment`); its joined rows by a keyed read of
@@ -40,7 +39,8 @@ as keyed by construction, judged by the key it names):
   by its keys :func:`delete_matching`, the first row two hold otherwise :func:`first_difference`
   (:mod:`threetears.core.keyed.steps`; :func:`change_relation` declares the relation);
 - **a cache derived from rows**, kept by key: :class:`threetears.epoch.RowFollower`;
-- **the whole reads a component may still make**, named and counted: :class:`WholeReads`.
+- **the whole reads a component may still make**, named and counted: :class:`WholeReads`; a cold start's fill from a
+  stamped table's live rows: :func:`read_live_rows`.
 
 Every helper takes anything with an asyncpg-shaped ``fetch`` (and ``execute`` for a write): an L3 backend, the rail's
 proxy, a connection, DuckDB through :class:`ThreadedDuckDB`, or SQLite through :class:`ThreadedSQLite`; synchronous
@@ -69,6 +69,7 @@ from threetears.core.keyed._filters import (
     clause_guards,
     each_placeholder,
     narrowing,
+    newest_read,
     prefix_conditions,
     renumbered,
     selected_column,
@@ -111,7 +112,7 @@ from threetears.core.keyed.marks import MarkedRead, PageAfter, read_after, read_
 from threetears.core.keyed.options import with_options
 from threetears.core.keyed.joins import Joined, read_by_joined, read_reached
 from threetears.core.keyed.links import read_link_chain
-from threetears.core.keyed.point import read_by, read_nearest, read_row, read_row_beside, read_state_arrow, read_value
+from threetears.core.keyed.point import read_by, read_nearest, read_row, read_state_arrow, read_value
 from threetears.interfaces.keyed.keys import (
     DeclaredIndex,
     TableKey,
@@ -170,7 +171,7 @@ from threetears.core.keyed.steps import (
     windowed,
     xor_hash,
 )
-from threetears.core.keyed.whole_reads import WholeReads
+from threetears.core.keyed.whole_reads import WholeReads, read_live_rows
 from threetears.core.keyed.writes import (
     Increment,
     KeyedWrite,
@@ -283,13 +284,14 @@ __all__ = [
     "read_by_joined",
     "read_reached",
     "read_link_chain",
+    "read_live_rows",
     "read_joined",
     "read_keyed",
     "read_keyed_arrow",
     "read_packed",
     "read_past_marks",
+    "newest_read",
     "read_row",
-    "read_row_beside",
     "read_value",
     "rows_affected",
     "run_inline",

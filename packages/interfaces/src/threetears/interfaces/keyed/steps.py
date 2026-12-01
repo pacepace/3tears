@@ -22,10 +22,17 @@ class Step:
     :ptype sql: str
     :param params: its parameters, ``$1`` first
     :ptype params: tuple[Any, ...]
+    :param versioned: the append-only L3 tables (versioned or stamped) it names as plain relations
+        (``threetears.interfaces.keyed.keys``'s registries): a step is written with no reader in hand, so a reader that
+        goes to L3 refuses to run one (a versioned table's every version, a stamped one's gone rows would be read), and
+        a step reads such a table through its live relation instead (``threetears.core.keyed.newest_read``, a derived
+        relation: a versioned table's newest live versions, a stamped one's live rows)
+    :ptype versioned: tuple[str, ...]
     """
 
     sql: str
     params: tuple[Any, ...] = ()
+    versioned: tuple[str, ...] = ()
 
 
 #: a relation name as SQL writes it: identifiers, each bare or double-quoted, joined by dots (``"report"."lsf_rows"``)

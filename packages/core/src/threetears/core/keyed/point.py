@@ -22,7 +22,17 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal, overload
 
-from threetears.core.keyed._filters import Fragment, Lock, Selected, reads_l3, sent_by
+from threetears.core.keyed._filters import (
+    Fragment,
+    bounded_sent,
+    Lock,
+    Selected,
+    live_read,
+    one_statement_guards,
+    reads_l3,
+    sent_by,
+)
+from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.keyed._joining import Joined, check_joins, join_rows, joined_columns, lateral_joins
 from threetears.core.keyed.inline import InlineDuckDB
 from threetears.core.keyed.page import yugabyte_index_hint
@@ -33,9 +43,10 @@ from threetears.interfaces.keyed.filters import (
     narrowing,
     quote_identifier,
     quoted_table,
+    relation,
     selected_column,
 )
-from threetears.interfaces.keyed.keys import stated_literals
+from threetears.interfaces.keyed.keys import default_projection, stated_literals
 from threetears.interfaces.keyed.page import Sort
 from threetears.interfaces.keyed.point import (
     Nearest,
@@ -43,18 +54,15 @@ from threetears.interfaces.keyed.point import (
     TextRank,
     read_by_statement,
     read_nearest_statement,
-    read_row_beside_statement,
     read_row_statement,
     then_terms,
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
-from threetears.interfaces.keyed.steps import Step
 
 __all__ = [
     "read_by",
     "read_nearest",
     "read_row",
-    "read_row_beside",
     "read_state_arrow",
     "read_value",
 ]
@@ -126,10 +134,13 @@ async def read_by(
     :rtype: list[dict[str, Any]] | list[Any]
     :raises ValueError: when nothing is pinned, or ``columns`` is empty
     """
-    sql, params = read_by_statement(table, by=by, columns=columns, lock=lock, where=where, order=order)
+    # a versioned table's newest live versions, its key pins named inside the relation, a stamped one's live rows
+    read_from, where = live_read(conn, table, where, lock=lock, by=by)
+    sql, params = read_by_statement(read_from, by=by, columns=columns, lock=lock, where=where, order=order)
     # on YugabyteDB, a read names the declared index that serves its pins and order (unordered: binds the most pins)
-    sql = (await yugabyte_index_hint(conn, table, by, order, where=where)) + sql
-    rows = list(await sent_by(conn).fetch(sql, *params))
+    sql = (await yugabyte_index_hint(conn, table, by, order, where=where, live=True)) + sql
+    # under a newest read's bounds on a versioned table (bounded_sent)
+    rows = list(await bounded_sent(conn, table).fetch(sql, *params))
     return rows if records else [dict(row) for row in rows]
 
 
@@ -197,55 +208,12 @@ async def read_row(
     :rtype: dict[str, Any] | Any | None
     :raises ValueError: when nothing is pinned, or ``columns`` is empty
     """
-    sql, params = read_row_statement(table, by=by, columns=columns, lock=lock, where=where, beside=beside)
-    rows = list(await sent_by(conn).fetch(sql, *params))
+    read_from, where = live_read(conn, table, where, lock=lock, by=by)
+    sql, params = read_row_statement(read_from, by=by, columns=columns, lock=lock, where=where, beside=beside)
+    rows = list(await bounded_sent(conn, table).fetch(sql, *params))
     if not rows:
         return None
     return rows[0] if records else dict(rows[0])
-
-
-async def read_row_beside(
-    conn: Any,
-    table: str,
-    *,
-    by: Mapping[str, Any],
-    columns: Sequence[str | Selected],
-    beside: Step,
-    limit: int,
-    present: str,
-    first: str | None = None,
-) -> list[Any]:
-    """the first row of ``table`` the pins name and, beside it, up to ``limit`` rows of a step reading that row's
-    columns as ``r."col"``, in one statement: one round trip, and one snapshot for the row and the rows it decides
-    (:func:`~threetears.interfaces.keyed.read_row_beside_statement`). Each answered row is the table's row's columns,
-    then ``present`` (TRUE; NULL on the row alone when the step holds none), then the step's columns, as records.
-
-    :param conn: anything with an asyncpg-shaped ``fetch(query, *params)``
-    :ptype conn: Any
-    :param table: the table, a TRUSTED identifier
-    :ptype table: str
-    :param by: as :func:`read_by`'s; at least one
-    :ptype by: Mapping[str, Any]
-    :param columns: the row's columns, as :func:`read_by`'s; each one the step reads among them
-    :ptype columns: Sequence[str | Selected]
-    :param beside: the step (:mod:`threetears.core.keyed.steps`), its conditions on the row written ``r."col"``
-    :ptype beside: Step
-    :param limit: the most step rows read
-    :ptype limit: int
-    :param present: the name of the column TRUE on a step row, a TRUSTED identifier
-    :ptype present: str
-    :param first: given, the name of a column TRUE on one answered row alone: the table's row's columns come back on
-        that row (or on the row alone) and NULL on the rest, rather than repeated on every step row
-        (:func:`~threetears.interfaces.keyed.read_row_beside_statement`); the rows come in no particular order
-    :ptype first: str | None
-    :return: the rows, empty when the pins name no row
-    :rtype: list[Any]
-    :raises ValueError: when nothing is pinned, or for a limit under one row
-    """
-    sql, params = read_row_beside_statement(
-        table, by=by, columns=columns, beside=beside, limit=limit, present=present, first=first
-    )
-    return list(await sent_by(conn).fetch(sql, *params))
 
 
 async def read_value(
@@ -268,8 +236,9 @@ async def read_value(
     :rtype: Any
     :raises ValueError: when nothing is pinned
     """
-    sql, params = read_row_statement(table, by=by, columns=(column,), where=where)
-    rows = list(await sent_by(conn).fetch(sql, *params))
+    read_from, where = live_read(conn, table, where, by=by)
+    sql, params = read_row_statement(read_from, by=by, columns=(column,), where=where)
+    rows = list(await bounded_sent(conn, table).fetch(sql, *params))
     return rows[0][column] if rows else None
 
 
@@ -330,19 +299,33 @@ async def read_nearest(
     :raises ValueError: when nothing is pinned, ``columns`` is empty, ``limit`` is negative, or a join is an inner
         one or names nothing to join on
     """
+    # a versioned table's newest live versions, read in its place, the pins on its key named inside its DISTINCT ON
+    # (a ranked read's LIMIT is by its rank, past the key, so it reads its pinned scope's newest versions first), a
+    # stamped one's live rows alone; a joined table is joined inside the statement, where no live read reaches it,
+    # so an append-only one is refused (a versioned one's every version, a stamped one's gone rows)
+    read_from, where = live_read(conn, table, where, by=by)
+    # sent under a newest read's bounds (work_mem): the relation sorts its pinned scope's versions (a fill's bounds:
+    # no keyed batch's fetch limit, so the engine is not asked). WHY no LIMIT inside the relation: the read's LIMIT is
+    # by its rank, which only each key's newest version holds; a LIMIT inside would cut keys before they are ranked.
+    # The pins inside bound its scope, and work_mem holds its sort
+    sender = bounded_sent(conn, table)
+    # a versioned table's every version is refused; a stamped one's lookups are guarded in place (NOT j."gone")
+    guarded = one_statement_guards(conn, [join.table for join in joins], f"a ranked read of {table} joining")
     if isinstance(nearest, PatternCount):
-        sql, params = _pattern_count_statement(table, by, nearest, limit, columns, where, joins)
-        rows = list(await sent_by(conn).fetch(sql, *params))
+        sql, params = _pattern_count_statement(read_from, by, nearest, limit, columns, where, joins, guarded)
+        rows = list(await sender.fetch(sql, *params))
         return rows if records and not joins else [dict(row) for row in rows]
     if not joins:
-        sql, params = read_nearest_statement(table, by=by, nearest=nearest, limit=limit, columns=columns, where=where)
-        rows = list(await sent_by(conn).fetch(sql, *params))
+        sql, params = read_nearest_statement(
+            read_from, by=by, nearest=nearest, limit=limit, columns=columns, where=where
+        )
+        rows = list(await sender.fetch(sql, *params))
         return rows if records else [dict(row) for row in rows]
     check_joins(table, joins)
     if any(not (join.left or join.counts) for join in joins):
         raise ValueError(f"a ranked read of {table} joins LEFT only (an inner join drops rows past the limit)")
     read, hidden = joined_columns(columns, joins)
-    sql, params = read_nearest_statement(table, by=by, nearest=nearest, limit=limit, columns=read, where=where)
+    sql, params = read_nearest_statement(read_from, by=by, nearest=nearest, limit=limit, columns=read, where=where)
     if all(not (join.counts or join.matched) for join in joins) and _ranked_by(nearest) is not None:
         # One statement: the ranked rows, each joined to its parents by key (a LATERAL lookup per ranked row). The
         # ranked read then a keyed batch of the parents (join_rows) cost a second round trip: at real size (20k
@@ -357,24 +340,25 @@ async def read_nearest(
         # within_memory 5.81 / 5.73 / 5.69; semantic 39.9 ms against the old 1567; YugabyteDB at most 1.14x the bare
         # read. Guarded by packages/core/tests/integration/test_nearest_join_leg_speed_live.py (2x the bare read, one
         # statement a read).
-        joined_sql, joined_params = _joined_nearest_statement(sql, list(params), nearest, joins)
-        rows = [dict(row) for row in await sent_by(conn).fetch(joined_sql, *joined_params)]
+        joined_sql, joined_params = _joined_nearest_statement(sql, list(params), nearest, joins, guarded)
+        rows = [dict(row) for row in await sender.fetch(joined_sql, *joined_params)]
         for row in rows:
             for column in hidden:
                 del row[column]
         return rows
-    ranked = [dict(row) for row in await sent_by(conn).fetch(sql, *params)]
+    ranked = [dict(row) for row in await sender.fetch(sql, *params)]
     return (await join_rows(conn, ranked, joins, batch=batch, hidden=hidden))[:limit]
 
 
 def _pattern_count_statement(
-    table: str,
+    table: str | Derived,
     by: Mapping[str, Any],
     rank: PatternCount,
     limit: int,
     columns: Sequence[str | Selected] | None,
     where: Sequence[Fragment],
     joins: Sequence[Joined],
+    guarded: frozenset[str] = frozenset(),
 ) -> tuple[str, list[Any]]:
     """the rows ``by`` (and ``where``) name of ``table`` that match any of ``rank``'s patterns, each ``LEFT`` joined to
     the rows of each joined table its columns name, best first by how many patterns a row matches, then by ``then``,
@@ -392,7 +376,8 @@ def _pattern_count_statement(
     The joins are plain ``LEFT JOIN``s, inside the ranked read: a field a join adds ranks the row before the limit
     cuts, so the joined rows are read beside the pinned ones (the planner's hash join of each joined table), never
     after them as :func:`_joined_nearest_statement`'s ``LATERAL`` lookups of the ranked few are. A join's ``on``
-    names a column of the row or a name an earlier join adds; its ``by`` pins its own columns.
+    names a column of the row or a name an earlier join adds; its ``by`` pins its own columns. A joined table in
+    ``guarded`` (a stamped L3 table) joins its live rows alone, ``NOT jN."gone"`` in its ``ON``.
 
     :return: the statement and its binds
     :rtype: tuple[str, list[Any]]
@@ -404,7 +389,7 @@ def _pattern_count_statement(
     if limit < 0:
         raise ValueError(f"a ranked read of {table} asks for no fewer than no rows, got {limit}")
     if joins:
-        check_joins(table, joins)
+        check_joins(table if isinstance(table, str) else "a derived relation", joins)
     if any(not join.left or join.counts or join.matched for join in joins):
         raise ValueError(f"a pattern-ranked read of {table} joins plain LEFT joins only")
     conditions, params = by_conditions(by, alias="t", stated=stated_literals(table))
@@ -413,7 +398,7 @@ def _pattern_count_statement(
         params += list(fragment.params)
     qualifier: dict[str, str] = {}
     joined: list[str] = []
-    selected = ["t.*"] if columns is None else [selected_column(column) for column in columns]
+    selected = [default_projection(table)] if columns is None else [selected_column(column) for column in columns]
     for number, join in enumerate(joins, start=1):
         alias = f"j{number}"
         on = [
@@ -422,6 +407,9 @@ def _pattern_count_statement(
         ]
         pinned, values = by_conditions(join.by or {}, first=len(params) + 1, alias=alias)
         params += values
+        if join.table in guarded:
+            # in the ON clause, so a row whose joined row is gone keeps its place with the join's columns NULL
+            pinned = [*pinned, f"NOT {alias}.{quote_identifier(GONE_COLUMN)}"]
         joined.append(f" LEFT JOIN {quoted_table(join.table)} AS {alias} ON {' AND '.join([*on, *pinned])}")
         for name, column in join.columns.items():
             selected.append(f"{alias}.{quote_identifier(column)} AS {quote_identifier(name)}")
@@ -444,10 +432,13 @@ def _pattern_count_statement(
     )
     selected.append(f"({score or '0'}) AS {quote_identifier(rank.rank)}")
     params.append(limit)
+    limited = len(params)
     order = f"{quote_identifier(rank.rank)} DESC{then_terms(rank.then)}"
+    # a versioned table's relation binds its key pins (keyed.versions_read): bound after the limit, renumbered past it
+    source = relation(table, "t", params)
     sql = (
-        f"SELECT {', '.join(selected)} FROM {quoted_table(table)} AS t{''.join(joined)} "
-        f"WHERE {' AND '.join(conditions)} ORDER BY {order} LIMIT ${len(params)}"
+        f"SELECT {', '.join(selected)} FROM {source}{''.join(joined)} "
+        f"WHERE {' AND '.join(conditions)} ORDER BY {order} LIMIT ${limited}"
     )
     return sql, params
 
@@ -459,7 +450,11 @@ def _ranked_by(nearest: Nearest | TextRank) -> str | None:
 
 
 def _joined_nearest_statement(
-    ranked_sql: str, params: list[Any], nearest: Nearest | TextRank, joins: Sequence[Joined]
+    ranked_sql: str,
+    params: list[Any],
+    nearest: Nearest | TextRank,
+    joins: Sequence[Joined],
+    guarded: frozenset[str] = frozenset(),
 ) -> tuple[str, list[Any]]:
     """the ranked statement (:func:`~threetears.interfaces.keyed.read_nearest_statement`'s) as a derived table, each
     of its rows ``LEFT JOIN LATERAL``-ed to the rows of each joined table its columns name (``j1."media_id" =
@@ -474,13 +469,15 @@ def _joined_nearest_statement(
     :ptype nearest: Nearest | TextRank
     :param joins: the joins, each a plain LEFT one
     :ptype joins: Sequence[Joined]
+    :param guarded: the joined tables read as stamped L3 tables, each lookup guarded to its live rows
+    :ptype guarded: frozenset[str]
     :return: the statement and its binds
     :rtype: tuple[str, list[Any]]
     """
     ranked = _ranked_by(nearest)
     assert ranked is not None
     binds = list(params)
-    joined, laterals = lateral_joins(joins, binds)
+    joined, laterals = lateral_joins(joins, binds, guarded=guarded)
     selected = ["r.*", *joined]
     sql = (
         f"SELECT {', '.join(selected)} FROM ({ranked_sql}) AS r{laterals}"

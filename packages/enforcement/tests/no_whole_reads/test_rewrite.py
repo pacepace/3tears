@@ -45,6 +45,7 @@ from threetears.enforcement.no_whole_reads.rewrite import (
     plan_point_rewrites,
     plan_write_rewrites,
     render_test_module,
+    repage_manifest,
     write_manifest,
 )
 
@@ -2800,3 +2801,64 @@ def test_a_page_of_a_joined_read_is_sought_only_by_a_guard_binding_a_parameter()
         guards=True,
     )
     assert answer == "no parameter pins the FROM table (a joined read is keyed by the table its pins bind)", answer
+
+
+def test_repaged_re_records_a_read_since_paged_and_keeps_every_other_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if ``repaged`` stops re-recording an entry whose read_by call the module has since paged through
+    keyset_rows (its old statement kept, its call recorded as the module now makes it), rewrites an entry whose call
+    is still made, or drops one it cannot re-record instead of keeping and listing it."""
+    directory = re.sub(r"\W", "_", tmp_path.name)
+    package = f"repaged_{directory}"
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / f"{package}.py").write_text(
+        textwrap.dedent(
+            """\
+            from threetears.core.keyed import AnyOf, Sort, keyset_rows, read_by
+            class Reader:
+                async def paged(self, conn, ids):
+                    return await keyset_rows(
+                        conn, "items", columns=("id", "name"), by={"id": AnyOf(list(ids), cast="uuid")},
+                        order=(Sort("id", "uuid"),), page=500,
+                    )
+                async def whole(self, conn, ids):
+                    return await read_by(conn, "items", by={"id": AnyOf(list(ids), cast="uuid")}, records=True)
+                async def gone(self, conn, ids):
+                    return []
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "src"))
+    pin = {"column": "id", "kind": "any", "cast": "uuid", "param": 1, "literal": None, "params": []}
+    whole = {
+        "path": f"src/{package}.py",
+        "table": "items",
+        "helper": "read_by",
+        "shape": "point",
+        "method": "fetch",
+        "line": 1,
+        "columns": None,
+        "old_sql": "SELECT * FROM items WHERE id = ANY($1::uuid[])",
+        "pins": [pin],
+        "args": ["list(ids)"],
+        "new_call": "read_by(conn, 'items', by={'id': AnyOf(list(ids), cast='uuid')}, records=True)",
+        "returning": [],
+        "sets": [],
+    }
+    entries = [
+        {**whole, "function": "Reader.paged", "columns": ["id", "name"]},
+        {**whole, "function": "Reader.whole"},
+        {**whole, "function": "Reader.gone"},
+    ]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(entries), encoding="utf-8")
+    lines = repage_manifest(tmp_path, manifest)
+    written = json.loads(manifest.read_text(encoding="utf-8"))
+    assert written[1:] == entries[1:]
+    paged = written[0]
+    assert paged["shape"] == "rows" and paged["helper"] == "keyset_rows" and paged["old_sql"] == whole["old_sql"]
+    assert paged["read"] == ["id", "name"] and paged["page"] == "500"
+    assert_source_says(tmp_path, paged)
+    assert [line.split(":")[0].strip() for line in lines] == ["repaged src/" + package + ".py", "LEFT"]

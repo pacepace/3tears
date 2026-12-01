@@ -22,7 +22,9 @@ scope's rows are read from the copy by its scope column, and a table with no sco
 rows) is patched by key, its part read back from the Object Store, the touched keys dropped and the copy's rows of them
 added. A table is read whole from the copy only when no checkpoint holds it (its cold start), its schema digest
 changed, or the follower read it whole from L3 (a cold start, reset or schema change), each counted in
-``copy_checkpoint_whole_writes_total{table, why}``. A replica whose last checkpoint's parts are no longer named by the
+``copy_checkpoint_whole_writes_total{table, why}``. Every read of the copy and its parts' encoding is a job over the state the
+write pins (``copy_reads.PinnedCopy``): over a copy published as shared Arrow, in a query worker, so a write opens no
+DuckDB connection or cursor in the serving process. A replica whose last checkpoint's parts are no longer named by the
 newest or the previous checkpoint (another replica wrote twice since) writes no checkpoint: it never rewrites whole
 what the newest already holds. A write reads and encodes all its new parts before it puts the first, and asks the
 Object Store for their room together: refused up front (``ObjectStoreFullError``, nothing written) when it has none,
@@ -44,11 +46,11 @@ every replica restarts from a checkpoint older than that epoch is brought back: 
 log from the stale mark again, a start that sees the table for the first time does not.
 
 **When.** When the rows applied since the last checkpoint reach ``ratio`` (default half) of the rows it holds, once
-after the first warm, once a table left out of the load is read again, and once the oldest epoch the follower applied
-from the change notes (a commit too large to record its keys) is a quarter note fence old (:meth:`CopyCheckpoints.due`):
-a start from a checkpoint older than such an epoch needs its notes again, and they answer for at least half a fence.
-Writes are counted in ``copy_checkpoint_writes_total{kind, outcome}``; how long such an epoch has waited for a
-checkpoint, in ``copy_checkpoint_notes_unsaved_age_seconds{base}``.
+after the first warm, and once a table left out of the load is read again (:meth:`CopyCheckpoints.due`). An epoch the
+follower applied from a keys-unknown bracket makes none due: a start from an older checkpoint pages that bracket again
+from the table's own versions, which cleanup keeps for as long as the change log holds a record from then
+(append-only L3 chunk 7; until 0.95 the change notes answered a bracket for half a note fence, so such an epoch made a
+checkpoint due at a quarter fence). Writes are counted in ``copy_checkpoint_writes_total{kind, outcome}``.
 """
 
 from __future__ import annotations
@@ -57,28 +59,28 @@ import asyncio
 import hashlib
 import json
 import time
-import weakref
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final
+from datetime import timedelta
+from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 
-from threetears.interfaces.keyed.rows import KeyColumn
-from threetears.observe import contain, get_logger
-from threetears.observe.metrics import counter, gauge
+from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn
+from threetears.observe import cancel_and_wait, contain, get_logger, slow_path
+from threetears.observe.metrics import counter
 
 from threetears.core.declared import whole_read
 from threetears.core.operator import operator_reset
 from threetears.core import keyed
 from threetears.core.keyed import InlineDuckDB, WholeReads, run_inline
-from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChange
+from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.cache.duckdb_binds import KEYS, run_joined
 from threetears.core.frozen_state import frozen, with_entries, with_entry, without_entries, without_entry
-from threetears.core.ddl.change_notes import DEFAULT_NOTE_FENCE
 from threetears.core.sql_fragments import quote_identifier, unnest_key_join
 
 if TYPE_CHECKING:
     from threetears.core.collections.copy_follower import FollowedTable
+    from threetears.core.collections.copy_reads import PinnedCopy
 
 try:
     import pyarrow as pa
@@ -158,6 +160,16 @@ _PART_STAGE: Final = f"{STAGE_PREFIX}ckpt_part__"
 #: the touched keys a patched part drops from its old rows, staged beside it (:func:`_patched_part`)
 _PART_KEYS_STAGE: Final = f"{STAGE_PREFIX}ckpt_part_keys__"
 
+#: what a patch's job is handed (:func:`_patched_parts`): the touched keys, and the part's old bytes as the Object Store
+#: holds them (one row), decoded where the job runs, never in the serving process
+_PATCH_KEYS: Final = f"{STAGE_PREFIX}ckpt_touched__"
+_PATCH_OLD: Final = f"{STAGE_PREFIX}ckpt_old__"
+
+#: a parts job's answer (:func:`_encoded`): one row a part, its scope, its rows and its bytes (zstd Arrow IPC)
+_PARTS_SCHEMA: Final = (
+    pa.schema([("scope", pa.string()), ("rows", pa.int64()), ("data", pa.large_binary())]) if pa is not None else None
+)
+
 
 def _writes() -> Any:
     return counter(
@@ -166,18 +178,6 @@ def _writes() -> Any:
         "again) and outcome (written; failed; skipped: another replica holds the lock, the copy has no stamp yet, "
         "or a later checkpoint moved the pointer first)",
         label_names=("kind", "outcome"),
-    )
-
-
-def _notes_age() -> Any:
-    return gauge(
-        "copy_checkpoint_notes_unsaved_age_seconds",
-        description="seconds since the oldest epoch this replica's copy took from the change notes (a commit too "
-        "large to record its keys) that no checkpoint it wrote holds yet, 0 when none: a start from the checkpoint "
-        "needs those notes, which answer for at least half a note fence (5 of 10 min). A checkpoint is due at a "
-        "quarter fence; a value past it says the checkpoint is late, and past half a fence that a restart may be "
-        "stuck behind",
-        label_names=("base",),
     )
 
 
@@ -235,12 +235,41 @@ def _decode_part(data: bytes) -> Any:
     return ipc.open_stream(data).read_all()
 
 
+class _CheckpointCopy(Protocol):
+    """what a checkpoint loads into and records beside its parts: the copy's stages (a load stages each part, applied
+    by the follower) and each table's schema digest. A follower's backend (``copy_follower.FollowerBackend``), never a
+    read of the copy: a write reads its parts in query workers over the pinned state (``copy_reads.PinnedCopy``).
+    Each method is called on a thread.
+    """
+
+    def schema_digest(self, table: str) -> str:
+        """a digest of ``table``'s schema in the copy: a part written under another is not loaded."""
+        ...
+
+    def stage_rows(
+        self,
+        stage: str,
+        table: str,
+        rows: Any,
+        key: Annotated[Sequence[str], DeclaredKey],
+        *,
+        unique_keys: bool = False,
+    ) -> int:
+        """stage some rows of ``table`` under ``stage`` (``unique_keys``: no key repeats among them); the rows
+        staged."""
+        ...
+
+    def drop_stage(self, *stages: str) -> None:
+        """drop these stages."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class CheckpointTable:
     """one table in a checkpoint: the mark its rows are at, the schema they were written with, and its parts.
 
     :ivar mark: the table's epoch mark
-    :ivar digest: :meth:`DuckDBBackend.schema_digest` of the table that wrote it
+    :ivar digest: :meth:`_CheckpointCopy.schema_digest` of the table that wrote it
     :ivar parts: each part's object name, scope (None for a table with no scope) and rows, in order
     :ivar derived: a table the copy derives from the followed ones (no epoch mark): it holds what they hold at the
         checkpoint's stamp, so it loads only with every followed table from the same checkpoint
@@ -434,7 +463,6 @@ class _Taken:
     kinds: Mapping[str, str]
     due: bool
     whole: frozenset[str]
-    noted: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,7 +553,7 @@ class CopyCheckpoints:
     :param tables: the tables the copy holds
     :ptype tables: Sequence[FollowedTable]
     :param backend: the copy (each table's schema digest is recorded beside its parts)
-    :ptype backend: DuckDBBackend
+    :ptype backend: _CheckpointCopy
     :param store: the Object Store: ``put``, ``get``, ``list_names``, and ``require_room`` (a write asks it for all its
         new parts' room before it puts the first: :meth:`threetears.nats.object_store.NatsObjectStore.require_room`)
     :ptype store: Any
@@ -550,7 +578,7 @@ class CopyCheckpoints:
         *,
         name: str,
         tables: Sequence[FollowedTable],
-        backend: DuckDBBackend,
+        backend: _CheckpointCopy,
         store: Any,
         pointers: Any,
         retire: Callable[[list[str]], Awaitable[Any]],
@@ -559,7 +587,6 @@ class CopyCheckpoints:
         decode_stamp: Callable[[Any], Any] = lambda data: data,
         ratio: float = _DEFAULT_RATIO,
         part_rows: int = _DEFAULT_PART_ROWS,
-        note_fence: timedelta = DEFAULT_NOTE_FENCE,
     ) -> None:
         if pa is None:
             raise ImportError("a checkpoint needs pyarrow: install 3tears[snapshot]")
@@ -606,21 +633,6 @@ class CopyCheckpoints:
         self._broken: frozenset[tuple[int, str]] = frozenset()
         #: the tables a follower keeps by their epochs (:meth:`follow`); every other is derived. None: every table
         self._followed: frozenset[str] | None = None
-        #: where the oldest notes bracket begins of an epoch the follower applied from the change notes since the last
-        #: checkpoint (database clock); None when none
-        self._noted: datetime | None = None
-        # Why a quarter fence: the notes keep a bracket answerable for at least half a fence from where it begins,
-        # not a whole one. A reader refuses a bracket once its reach (its start less half the ring's wait, for a
-        # writer's cached slot) is older than the switch before the current one (change_notes.py, the
-        # not_covered checks), and switches are at least the wait (at least the fence) apart: a switch just after
-        # the reach is followed by the next one wait later, half a wait after the bracket began. Due at half of
-        # that, the follower has the other quarter fence to write the checkpoint, and under continuous large
-        # commits checkpoints come at most about once a quarter fence (2.5 min at the default 10)
-        self._noted_due_after = note_fence / 4
-        held = weakref.ref(self)
-        _notes_age().labels(base=self.base).set_function(
-            lambda: checkpoints.notes_age_seconds() if (checkpoints := held()) is not None else 0.0
-        )
 
     @property
     def table_names(self) -> frozenset[str]:
@@ -698,7 +710,6 @@ class CopyCheckpoints:
         """
         found = await self.newest()
         self._touched, self._keys, self._whole_kinds, self._since, self._stale = frozen(), frozen(), frozen(), 0, False
-        self._noted = None
         if found is None:
             self._held_rows, self._priors, self._whole, self._whole_due, self._missing = (
                 None,
@@ -801,6 +812,11 @@ class CopyCheckpoints:
                 what=f"checkpoint {source.seq}'s parts of {table.name} could not be loaded; "
                 "it loads from the previous checkpoint, or is read whole",
             )
+            slow_path(
+                "copy_checkpoint.stage_failed",
+                sum(rows for _, _, rows in source.tables[table.name].parts),
+                "a checkpoint's parts did not load: the previous checkpoint, or a whole read",
+            )
             await asyncio.to_thread(self._backend.drop_stage, stage)
             return False
         return True
@@ -834,7 +850,6 @@ class CopyCheckpoints:
         touched: Mapping[str, frozenset[str] | None],
         keys: Mapping[str, Any] | None = None,
         whys: Mapping[str, str] | None = None,
-        noted: datetime | None = None,
     ) -> None:
         """count a change the follower applied: its rows make the next checkpoint due, and what it touched is what
         the next checkpoint writes. Kept until a write lands.
@@ -851,9 +866,6 @@ class CopyCheckpoints:
         :param whys: each table read whole, onto why the follower read it (``cold_start``, ``reset``,
             ``schema_change``, ``legacy_whole_record``): the situation the checkpoint's whole read of it is
         :ptype whys: Mapping[str, str] | None
-        :param noted: when the change holds keys the follower named from the change notes, where the oldest of their
-            notes brackets begins (database clock): the next checkpoint is due a quarter note fence after it
-        :ptype noted: datetime | None
         :return: nothing
         :rtype: None
         :raises ValueError: when a table with no scope is touched, not whole, and no keys are named for it, or a table
@@ -864,7 +876,6 @@ class CopyCheckpoints:
         if unknown:
             raise ValueError(f"{unknown} were read whole: name why, one of {sorted(_FOLLOWER_KINDS)}")
         self._since += rows
-        self._note(noted)
         self._whole_kinds = with_entries(
             self._whole_kinds, {name: _FOLLOWER_KINDS[(whys or {})[name]] for name in whole}
         )
@@ -886,7 +897,7 @@ class CopyCheckpoints:
 
     def due(self) -> bool:
         """whether a checkpoint is due: none is known, a table the load left out is due, the rows applied since
-        reach the ratio of its rows, or an epoch applied from the change notes since is a quarter note fence old; never
+        reach the ratio of its rows; never
         while this replica is stale (the newest holds tables it could only rewrite whole, until it loads again).
 
         :return: whether it is due
@@ -896,49 +907,20 @@ class CopyCheckpoints:
             return False
         if self._held_rows is None or self._whole_due:
             return True
-        if self.noted_due_in() == 0.0:
-            return True
         return self._since >= max(1, int(self._ratio * self._held_rows))
-
-    def noted_due_in(self) -> float | None:
-        """the seconds until an epoch applied from the change notes since the last checkpoint makes one due: 0 once
-        it is due; None when there is none. A follower with no change to apply asks again then.
-
-        Compared on this process's clock against the notes' database clock: a skew is taken from the quarter fence the
-        rule leaves between a checkpoint due and the notes it saves being refused.
-
-        :return: the seconds; None when nothing was applied from the notes since
-        :rtype: float | None
-        """
-        if self._noted is None:
-            return None
-        waited = datetime.now(tz=self._noted.tzinfo or UTC) - self._noted
-        return max(0.0, (self._noted_due_after - waited).total_seconds())
-
-    def notes_age_seconds(self) -> float:
-        """how long the oldest epoch applied from the change notes has waited for a checkpoint holding it; 0 when
-        none waits (``copy_checkpoint_notes_unsaved_age_seconds``).
-
-        :return: the seconds
-        :rtype: float
-        """
-        if self._noted is None:
-            return 0.0
-        return max(0.0, (datetime.now(tz=self._noted.tzinfo or UTC) - self._noted).total_seconds())
-
-    def _note(self, noted: datetime | None) -> None:
-        if noted is not None:
-            self._noted = noted if self._noted is None else min(self._noted, noted)
 
     def _incremental(self) -> bool:
         return bool(self._priors)
 
-    async def write(self, read: Callable[[], Any]) -> Checkpoint | None:
+    async def write(
+        self, read: Callable[[], AbstractAsyncContextManager[tuple[PinnedCopy, Any, Mapping[str, str | None]]]]
+    ) -> Checkpoint | None:
         """write a checkpoint of the copy as one read holds it, and move the pointer to it.
 
-        :param read: opens the read: a context manager giving ``(cursor, stamp, marks)``
-            (:meth:`~threetears.core.collections.copy_follower.CopyFollower.reading_marked`)
-        :ptype read: Callable[[], Any]
+        :param read: pins the state the checkpoint writes: an async context manager giving ``(state, stamp, marks)``,
+            the state a :class:`~threetears.core.collections.copy_reads.PinnedCopy` its parts are read through in jobs
+            (:meth:`~threetears.core.collections.copy_follower.CopyFollower.current`)
+        :ptype read: Callable[[], AbstractAsyncContextManager[tuple[PinnedCopy, Any, Mapping[str, str | None]]]]
         :return: the checkpoint written; None when another replica holds the lock, the copy has no stamp yet, a later
             checkpoint got there first, or this replica could only rewrite whole what the newest holds
         :rtype: Checkpoint | None
@@ -966,10 +948,8 @@ class CopyCheckpoints:
             kinds=self._whole_kinds,
             due=self._whole_due,
             whole=frozenset(self._whole),
-            noted=self._noted,
         )
         self._touched, self._keys, self._whole_kinds, self._whole_due = frozen(), frozen(), frozen(), False
-        self._noted = None
         return taken
 
     def _give_back(self, taken: _Taken) -> None:
@@ -986,7 +966,6 @@ class CopyCheckpoints:
             self._keys = _with_keys(self._keys, table, keys)
         self._whole_kinds = frozen({**taken.kinds, **self._whole_kinds})
         self._whole_due = self._whole_due or taken.due
-        self._note(taken.noted)
 
     def _plan(self, table: FollowedTable, taken: _Taken, newest: Checkpoint | None) -> _Plan | None:
         """how a write writes one table; None when this replica could only rewrite whole what the newest holds.
@@ -1032,9 +1011,23 @@ class CopyCheckpoints:
             kinds = {taken.kinds[name] for name in whole}
             kind = next(k for k in ("cold_start", "schema_change", "rolling_upgrade") if k in kinds)
             return _Plan(table, None, why=_WHOLE_TOUCH, kind=kind)
-        return _Plan(table, prior, scopes=frozenset(s for scopes in followed.values() for s in scopes or ()))
+        # each touched scope named as the derived table names it: a followed table may name the same value with its
+        # own prefix (an LSF table's ``lsf:state:IL`` beside a panel's ``state:IL``), and a scope kept in the followed
+        # table's naming never matched a derived part, so the checkpoint kept that part stale
+        prefixes = {t.name: t.scope[1] for t in self._tables if t.scope is not None}
+        own = table.scope[1] if table.scope is not None else ""
+        scopes = frozenset(
+            own + s[len(prefixes.get(name, "")) :] if s.startswith(prefixes.get(name, "")) else s
+            for name, touched in followed.items()
+            for s in touched or ()
+        )
+        return _Plan(table, prior, scopes=scopes)
 
-    async def _write_locked(self, read: Callable[[], Any], lock: str) -> Checkpoint | None:
+    async def _write_locked(
+        self,
+        read: Callable[[], AbstractAsyncContextManager[tuple[PinnedCopy, Any, Mapping[str, str | None]]]],
+        lock: str,
+    ) -> Checkpoint | None:
         found = await self.newest()
         newest, revision = (found[0], found[1]) if found is not None else (None, None)
         seq = (newest.seq + 1) if newest is not None else 1
@@ -1044,7 +1037,7 @@ class CopyCheckpoints:
         taken: _Taken | None = None
         kind = "incremental" if self._incremental() else "full"
         try:
-            with read() as (cursor, stamp, marks):
+            async with read() as (state, stamp, marks):
                 if stamp is None:
                     _writes().labels(kind=kind, outcome="skipped").inc()
                     return None
@@ -1084,7 +1077,7 @@ class CopyCheckpoints:
                 # pod's 16 GiB limit beside its copy: no bound per batch of parts is needed at that size
                 pending: list[tuple[str, bytes]] = []
                 for plan in plans:
-                    parts = await self._write_table(cursor, plan, seq, pending, (lock, claim))
+                    parts = await self._write_table(state, plan, seq, pending, (lock, claim))
                     derived = self._derived(plan.table.name)
                     tables[plan.table.name] = CheckpointTable(
                         mark=None if derived else marks[plan.table.name],
@@ -1167,11 +1160,12 @@ class CopyCheckpoints:
         return None
 
     async def _write_table(
-        self, cursor: Any, plan: _Plan, seq: int, pending: list[tuple[str, bytes]], keys: tuple[str, str]
+        self, state: PinnedCopy, plan: _Plan, seq: int, pending: list[tuple[str, bytes]], keys: tuple[str, str]
     ) -> tuple[tuple[str, str | None, int], ...]:
-        """one table's parts: read whole from the read (its cold start, a schema change, or a whole read of it), or
+        """one table's parts: read whole from the state (its cold start, a schema change, or a whole read of it), or
         its touched scopes read again by scope, or its one part patched by the touched keys; every other part named
-        again as the plan's prior holds it.
+        again as the plan's prior holds it. Each read and its parts' encoding is a job over the state
+        (:meth:`~threetears.core.collections.copy_reads.PinnedCopy.run_job`: a query worker over a shared copy).
 
         :return: the parts, in order
         :rtype: tuple[tuple[str, str | None, int], ...]
@@ -1179,16 +1173,15 @@ class CopyCheckpoints:
         """
         table, prior = plan.table, plan.prior
         if prior is None:
-            read = WHOLE_WRITE_READS[plan.kind]
-            reader = await asyncio.to_thread(read, cursor, table.name, self._part_rows)
-            parts = await self._put_parts(_split_by_scope(reader, table), table.name, seq, pending, keys)
+            encoded = await self._read_parts(state, _whole_parts, (plan.kind, table, self._part_rows), None, keys)
+            parts = self._named(encoded, table.name, seq, pending)
             self._refuse_unscoped(table, parts)
             return tuple(parts)
         if table.scope is None:
             if plan.keys is None:
                 return prior.parts
-            patched = await self._patch(cursor, table, prior, plan.keys)
-            parts = await self._put_parts(iter([(None, patched)]), table.name, seq, pending, keys)
+            encoded = await self._patch(state, table, prior, plan.keys, keys)
+            parts = self._named(encoded, table.name, seq, pending)
             self._refuse_unscoped(table, parts)
             return tuple(parts)
         kept = [part for part in prior.parts if part[1] not in plan.scopes]
@@ -1196,12 +1189,13 @@ class CopyCheckpoints:
             return prior.parts
         column, prefix = table.scope
         cast = table.key_cast(column)
+        scopes = tuple((scope, scope[len(prefix) :]) for scope in sorted(plan.scopes) if scope.startswith(prefix))
         fresh: list[tuple[str, str | None, int]] = []
-        for scope in sorted(plan.scopes):
-            if not scope.startswith(prefix):
-                continue
-            batches = _scope_rows(cursor, table.name, column, cast, scope, scope[len(prefix) :], self._part_rows)
-            fresh.extend(await self._put_parts(batches, table.name, seq, pending, keys))
+        if scopes:
+            encoded = await self._read_parts(
+                state, _scope_parts, (table, column, cast, self._part_rows, scopes), None, keys
+            )
+            fresh = self._named(encoded, table.name, seq, pending)
         order = sorted({part[1] or "" for part in [*kept, *fresh]})
         return tuple(part for scope in order for part in [*kept, *fresh] if (part[1] or "") == scope)
 
@@ -1216,55 +1210,78 @@ class CopyCheckpoints:
                 "declares no scope: give it the scope its rows belong to (FollowedTable.scope)"
             )
 
-    async def _patch(self, cursor: Any, table: FollowedTable, prior: CheckpointTable, keys: Any) -> Any:
-        """a table with no scope's one part, patched by key: read back from the Object Store, the touched keys'
-        rows dropped and the copy's rows of them (a keyed read) added.
+    async def _patch(
+        self, state: PinnedCopy, table: FollowedTable, prior: CheckpointTable, keys: Any, held: tuple[str, str]
+    ) -> list[tuple[str | None, int, bytes]]:
+        """a table with no scope's one part, patched by key: its bytes read back from the Object Store and handed to
+        the patch's job (:func:`_patched_parts`), which drops the touched keys' rows and adds the copy's rows of them
+        (a keyed read), and encodes the part again.
 
-        :return: the rows
-        :rtype: pyarrow.Table
+        :return: the part, encoded (none when it holds no rows)
+        :rtype: list[tuple[str | None, int, bytes]]
         """
-        old = None
+        tables: dict[str, Any] = {_PATCH_KEYS: keys}
+        expected, object_name = -1, ""
         if prior.parts:
             (object_name, _, rows), *more = prior.parts
             if more:
                 raise ValueError(f"{table.name} has {len(prior.parts)} parts and no scope: it cannot be patched by key")
-            old = await asyncio.to_thread(_decode_part, await self._store.get(object_name))
-            if old.num_rows != rows:
-                raise ValueError(f"part {object_name} holds {old.num_rows} rows, its manifest says {rows}")
-        return await asyncio.to_thread(_patched_part, cursor, table, old, keys)
+            data = await self._store.get(object_name)
+            tables[_PATCH_OLD] = await asyncio.to_thread(_old_part, data)
+            expected = rows
+        return await self._read_parts(state, _patched_parts, (table, expected, object_name), tables, held)
 
-    async def _put_parts(
+    async def _read_parts(
         self,
-        batches: Iterator[tuple[str | None, Any]],
-        table: str,
-        seq: int,
-        pending: list[tuple[str, bytes]],
-        keys: tuple[str, str],
+        state: PinnedCopy,
+        job: Callable[[Any, Sequence[Any]], Any],
+        args: tuple[Any, ...],
+        tables: Mapping[str, Any] | None,
+        held: tuple[str, str],
+    ) -> list[tuple[str | None, int, bytes]]:
+        """a parts job's answer (:func:`_encoded`): each part's scope, rows and bytes, the lock and claim renewed every
+        :data:`_RENEW_EVERY_SECONDS` while the job runs.
+
+        :return: the parts, in order
+        :rtype: list[tuple[str | None, int, bytes]]
+        """
+        renewing = asyncio.ensure_future(self._renew_every(held))
+        try:
+            answer = await state.run_job(job, args, tables=tables)
+        finally:
+            await cancel_and_wait(renewing)
+        return await asyncio.to_thread(_parts_of, answer)
+
+    async def _renew_every(self, held: tuple[str, str]) -> None:
+        """renew the lock and claim every :data:`_RENEW_EVERY_SECONDS`, until cancelled.
+
+        :param held: the lock and claim
+        :ptype held: tuple[str, str]
+        :return: nothing
+        :rtype: None
+        """
+        while True:
+            await asyncio.sleep(_RENEW_EVERY_SECONDS)
+            for key in held:
+                await self._renew(key)
+
+    def _named(
+        self, encoded: Sequence[tuple[str | None, int, bytes]], table: str, seq: int, pending: list[tuple[str, bytes]]
     ) -> list[tuple[str, str | None, int]]:
-        """encode each (scope, batch) as one part of that scope, held in ``pending`` until the write puts them all
-        (:meth:`_put_pending`), renewing the lock and claim every :data:`_RENEW_EVERY_SECONDS`.
+        """name each encoded part of its scope, held in ``pending`` until the write puts them all
+        (:meth:`_put_pending`).
 
         :return: the parts
         :rtype: list[tuple[str, str | None, int]]
         """
         parts: list[tuple[str, str | None, int]] = []
         counts: dict[str | None, int] = {}
-        renewed = time.monotonic()
-        while True:
-            # the next part read and encoded in one hop off the loop
-            item = await asyncio.to_thread(_next_part, batches)
-            if item is None:
-                break
-            scope, rows, data = item
+        for scope, rows, data in encoded:
             n = counts.get(scope, 0)
             counts[scope] = n + 1
             name = f"{self.base}/{seq}/{self._owner}/{table}/{_scope_segment(scope)}/{n}"
             pending.append((name, data))
             parts.append((name, scope, rows))
-            if time.monotonic() - renewed >= _RENEW_EVERY_SECONDS:
-                for key in keys:
-                    await self._renew(key)
-                renewed = time.monotonic()
         return parts
 
     async def _put_pending(self, pending: list[tuple[str, bytes]], written: list[str], keys: tuple[str, str]) -> None:
@@ -1439,7 +1456,7 @@ def _batches_schema_change(cursor: Any, table: str, rows: int) -> Any:
 
 def _batches_rolling_upgrade(cursor: Any, table: str, rows: int) -> Any:
     """a table's rows on a read's cursor, as :func:`_batches_cold_start` reads them, because the follower read it whole
-    for a writer older than 0.95.0 that recorded the whole table mid-roll (gone by 0.96.0).
+    for a writer older than 0.95.0 that recorded the whole table mid-roll (gone by 0.97.0).
 
     :return: the reader
     :rtype: pyarrow.RecordBatchReader
@@ -1448,8 +1465,8 @@ def _batches_rolling_upgrade(cursor: Any, table: str, rows: int) -> Any:
         cursor.execute(f"SELECT * FROM {quote_identifier(table)}").fetch_record_batch(rows),  # noqa: S608
         kind="rolling_upgrade",
         reason="a writer older than 0.95.0 recorded the whole table mid-roll: the checkpoint writes it whole again",
-        until="0.96.0",
-        ruling="Pace 2026-11-12: rolling_upgrade until 0.96.0 (the older writers' whole record is read for one release)",
+        until="0.97.0",
+        ruling="Pace 2026-11-12: rolling_upgrade until 0.97.0 (moved from 0.96.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API) (the older writers' whole record is read for one release)",
         proof="packages/core/tests/unit/collections/test_copy_checkpoint.py::test_a_whole_write_is_reached_only_at_a_cold_start_a_schema_change_or_a_whole_read",
         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_checkpoint_whole_write_speed_at_real_size",
     )
@@ -1498,6 +1515,11 @@ def _scope_runs(batch: Any, column: str) -> Iterator[tuple[Any, Any]]:
     cut where the value changes (slices, no copy) when each value's rows run together, as a copy's rows of one scope
     do; else cut the same way after one stable sort by value. One pass over the column, never one per value.
 
+    The runs are found on the column itself, and the column is dictionary encoded (the sort's codes) only when a value
+    heads two runs (its rows not together). Measured 2026-11-26 at 1M rows (50 scopes, batches of 250k rows, on one
+    thread as a query worker runs it): 12.3 ms when the split always encoded (11.2 ms of it the encode), ~5.8 ms with
+    the runs found on the column.
+
     :param batch: the rows
     :ptype batch: pyarrow.RecordBatch
     :param column: the scope column
@@ -1507,28 +1529,51 @@ def _scope_runs(batch: Any, column: str) -> Iterator[tuple[Any, Any]]:
     """
     if batch.num_rows == 0:
         return
-    encoded = batch.column(batch.schema.get_field_index(column)).dictionary_encode(null_encoding="encode")
+    scopes = batch.column(batch.schema.get_field_index(column))
+    starts = _run_starts(scopes)
+    heads = scopes.take(pa.array(starts, pa.int64()))  # a value a run: per scope, never per row
+    if pc.count_distinct(heads, mode="all").as_py() == len(starts):  # each value's rows together
+        yield from _cut(batch, starts, heads.to_pylist())
+        return
+    encoded = scopes.dictionary_encode(null_encoding="encode")
     values = encoded.dictionary.to_pylist()
-    codes = encoded.indices
+    order = pc.sort_indices(encoded.indices)  # stable: the codes number the values in their first appearance
+    batch, codes = batch.take(order), encoded.indices.take(order)
     starts = _run_starts(codes)
-    if len(starts) != len(values):
-        order = pc.sort_indices(codes)
-        batch, codes = batch.take(order), codes.take(order)
-        starts = _run_starts(codes)
-    for start, end in zip(starts, [*starts[1:], batch.num_rows], strict=True):
-        yield values[codes[start].as_py()], batch.slice(start, end - start)
+    yield from _cut(batch, starts, [values[codes[start].as_py()] for start in starts])
 
 
-def _run_starts(codes: Any) -> list[int]:
-    """where each run of equal codes starts.
+def _cut(batch: Any, starts: list[int], values: list[Any]) -> Iterator[tuple[Any, Any]]:
+    """each run's value with its rows: the batch sliced at the runs' starts (no copy).
 
-    :param codes: the codes, none null
-    :ptype codes: pyarrow.Array
+    :param batch: the rows
+    :ptype batch: pyarrow.RecordBatch
+    :param starts: the first row of each run, in order
+    :ptype starts: list[int]
+    :param values: each run's value
+    :ptype values: list[Any]
+    :return: each value and its rows
+    :rtype: Iterator[tuple[Any, pyarrow.RecordBatch]]
+    """
+    for value, start, end in zip(values, starts, [*starts[1:], batch.num_rows], strict=True):
+        yield value, batch.slice(start, end - start)
+
+
+def _run_starts(column: Any) -> list[int]:
+    """where each run of equal values starts, compared null-safe: a null is a value of its own, equal to a null beside
+    it and to no other value (``pc.not_equal`` alone answers null where either side is null).
+
+    :param column: the values, at least one
+    :ptype column: pyarrow.Array
     :return: the first row of each run, in order
     :rtype: list[int]
     """
-    rows = len(codes)
-    changed = pc.not_equal(codes.slice(1), codes.slice(0, rows - 1))
+    rows = len(column)
+    after, before = column.slice(1), column.slice(0, rows - 1)
+    changed = pc.not_equal(after, before)
+    if column.null_count:
+        after_null, before_null = pc.is_null(after), pc.is_null(before)
+        changed = pc.if_else(pc.or_(after_null, before_null), pc.xor(after_null, before_null), changed)
     return [0, *(int(index) + 1 for index in pc.indices_nonzero(changed).to_pylist())]
 
 
@@ -1631,3 +1676,111 @@ def _next_batch(reader: Any) -> Any:
         return reader.read_next_batch()
     except StopIteration:  # NOSILENT: the reader's end is its answer: no more batches
         return None
+
+
+# --- the jobs a write reads its parts in (copy_reads: a query worker over a shared copy) ---------------------------
+
+
+def _encoded(batches: Iterator[tuple[str | None, Any]]) -> Any:
+    """each (scope, batch) with rows encoded as one part (:func:`_next_part`), as a reader of one row a part
+    (:data:`_PARTS_SCHEMA`): read as it is written, so the job holds one answer file's parts at a time, never every
+    part of a table.
+
+    :param batches: each scope and its rows
+    :ptype batches: Iterator[tuple[str | None, pyarrow.RecordBatch | pyarrow.Table]]
+    :return: the parts
+    :rtype: pyarrow.RecordBatchReader
+    """
+
+    def parts() -> Iterator[Any]:
+        while (item := _next_part(batches)) is not None:
+            scope, rows, data = item
+            yield pa.record_batch(
+                [pa.array([scope], pa.string()), pa.array([rows], pa.int64()), pa.array([data], pa.large_binary())],
+                schema=_PARTS_SCHEMA,
+            )
+
+    return pa.RecordBatchReader.from_batches(_PARTS_SCHEMA, parts())
+
+
+def _whole_parts(connection: Any, args: Sequence[Any]) -> Any:
+    """a job: a table's parts, read whole from the state by the situation's own declared read
+    (:data:`WHOLE_WRITE_READS`), cut by scope and encoded.
+
+    :param connection: the state's connection or cursor
+    :ptype connection: duckdb.DuckDBPyConnection
+    :param args: the situation (``cold_start``, ``schema_change``, ``rolling_upgrade``), the table, its part's rows
+    :ptype args: Sequence[Any]
+    :return: the parts (:func:`_encoded`)
+    :rtype: pyarrow.RecordBatchReader
+    """
+    kind, table, rows = args
+    return _encoded(_split_by_scope(WHOLE_WRITE_READS[kind](connection, table.name, rows), table))
+
+
+def _scope_parts(connection: Any, args: Sequence[Any]) -> Any:
+    """a job: a table's parts of some scopes, each read by its scope column (:func:`_scope_rows`) and encoded.
+
+    :param connection: the state's connection or cursor
+    :ptype connection: duckdb.DuckDBPyConnection
+    :param args: the table, its scope column, that column's SQL type, its part's rows, and each scope with its value
+    :ptype args: Sequence[Any]
+    :return: the parts, scope by scope in the order given (:func:`_encoded`)
+    :rtype: pyarrow.RecordBatchReader
+    """
+    table, column, cast, rows, scopes = args
+    return _encoded(
+        item
+        for scope, value in scopes
+        for item in _scope_rows(connection, table.name, column, cast, scope, value, rows)
+    )
+
+
+def _patched_parts(connection: Any, args: Sequence[Any]) -> Any:
+    """a job: a table with no scope's one part patched by the touched keys (:func:`_patched_part`), its old bytes
+    (handed as :data:`_PATCH_OLD`, when it held a part) decoded here and the result encoded.
+
+    :param connection: the state's connection or cursor, the touched keys registered as :data:`_PATCH_KEYS`
+    :ptype connection: duckdb.DuckDBPyConnection
+    :param args: the table, the rows its old part's manifest entry says (-1 for no old part), and that part's name
+    :ptype args: Sequence[Any]
+    :return: the part (:func:`_encoded`; none when it holds no rows)
+    :rtype: pyarrow.RecordBatchReader
+    :raises ValueError: when the old part holds other than the rows its manifest says
+    """
+    table, expected, object_name = args
+    keys = connection.table(_PATCH_KEYS).to_arrow_table()
+    old = None
+    if expected >= 0:
+        old = _decode_part(connection.table(_PATCH_OLD).to_arrow_table().column("data")[0].as_py())
+        if old.num_rows != expected:
+            raise ValueError(f"part {object_name} holds {old.num_rows} rows, its manifest says {expected}")
+    return _encoded(iter([(None, _patched_part(connection, table, old, keys))]))
+
+
+def _old_part(data: bytes) -> Any:
+    """a part's bytes as the one-row table a patch's job is handed (:data:`_PATCH_OLD`).
+
+    :param data: the bytes
+    :ptype data: bytes
+    :return: the table
+    :rtype: pyarrow.Table
+    """
+    return pa.table({"data": pa.array([data], pa.large_binary())})
+
+
+def _parts_of(answer: Any) -> list[tuple[str | None, int, bytes]]:
+    """a parts job's answer as each part's scope, rows and bytes (a Python object a part, never a row). Blocking:
+    run it on a thread.
+
+    :param answer: the answer (:data:`_PARTS_SCHEMA`)
+    :ptype answer: pyarrow.Table
+    :return: the parts, in order
+    :rtype: list[tuple[str | None, int, bytes]]
+    """
+    found: list[tuple[str | None, int, bytes]] = []
+    for batch in answer.to_batches():
+        scopes, rows, datas = batch.column(0), batch.column(1), batch.column(2)
+        for at in range(batch.num_rows):
+            found.append((scopes[at].as_py(), int(rows[at].as_py()), datas[at].as_py()))
+    return found

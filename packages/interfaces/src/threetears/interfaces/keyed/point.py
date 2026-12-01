@@ -29,19 +29,16 @@ from threetears.interfaces.keyed.filters import (
     narrowing,
     quote_identifier,
     relation,
-    renumbered,
     selected_column,
 )
-from threetears.interfaces.keyed.keys import primary_key, stated_literals
+from threetears.interfaces.keyed.keys import declared_columns, default_projection, primary_key, stated_literals
 from threetears.interfaces.keyed.page import Sort, order_by_terms
-from threetears.interfaces.keyed.steps import Step
 
 __all__ = [
     "Nearest",
     "TextRank",
     "read_by_statement",
     "read_nearest_statement",
-    "read_row_beside_statement",
     "read_row_statement",
     "then_terms",
 ]
@@ -86,7 +83,8 @@ def _clauses(
         raise ValueError(f"a point read of {table} pins at least one column; with none it reads the table whole")
     if columns is not None and not columns:
         raise ValueError(f"a point read of {table} names the columns it reads, or None for every column")
-    selected = "t.*" if columns is None else ", ".join(selected_column(column) for column in columns)
+    # every column of a stamped table is its declared ones, never its L3 restore bucket (keys.default_projection)
+    selected = default_projection(table) if columns is None else ", ".join(selected_column(c) for c in columns)
     if also:
         selected = f"{selected}, {also}"
     # a text a declared partial index's predicate names is written as its literal (keys.stated_literals)
@@ -213,76 +211,6 @@ def read_row_statement(
     if beside is not None:
         return _beside_sql(table, beside, by, columns, lock, where)
     return _sql(table, by, columns, limit=True, lock=lock, where=where)
-
-
-def read_row_beside_statement(
-    table: str,
-    *,
-    by: Mapping[str, Any],
-    columns: Sequence[str | Selected],
-    beside: Step,
-    limit: int,
-    present: str,
-    first: str | None = None,
-) -> tuple[str, list[Any]]:
-    """the statement reading the first row of ``table`` the pins name (``r``, as :func:`read_row_statement` reads it)
-    and, beside it, up to ``limit`` rows of a step that reads that row's columns (``r."col"``): one statement, so one
-    round trip and one snapshot for the row and the rows it decides. What ``threetears.core.keyed.read_row_beside``
-    sends::
-
-        SELECT r.*, s.* FROM (<the row's read>) AS r
-          LEFT JOIN LATERAL (SELECT TRUE AS "<present>", b.* FROM (<beside>) AS b LIMIT $n) AS s ON TRUE
-
-    A row with no step row comes back once, ``present`` and every step column NULL; no row comes back when the pins
-    name none.
-
-    :param table: the table, a TRUSTED identifier (``schema.table`` quoted a segment at a time)
-    :ptype table: str
-    :param by: its pins, as :func:`read_by_statement` takes them; at least one
-    :ptype by: Mapping[str, Any]
-    :param columns: the row's columns, as :func:`read_by_statement` takes them; each one the step reads among them
-    :ptype columns: Sequence[str | Selected]
-    :param beside: the step, its conditions on the row written ``r."col"`` (a correlated read, each leg a keyed read
-        of its own relation: :mod:`threetears.core.keyed.steps`)
-    :ptype beside: Step
-    :param limit: the most step rows read
-    :ptype limit: int
-    :param present: the name of the column that is TRUE on a step row (NULL on the row alone), a TRUSTED identifier
-    :ptype present: str
-    :param first: given, the name of a column TRUE on one step row and FALSE on the rest, a TRUSTED identifier: the
-        row's columns then come back on that row alone (and on the row alone), NULL on every other, in no particular
-        order of rows. Each answered row otherwise repeats them, and at hundreds of step rows that is hundreds of
-        values more to send and decode for one row read (the change notes' ring, 2026-11-16, YugabyteDB, 500 notes
-        with the ring's five columns: the statement's best 1.58 -> 1.33 ms, its median 2.08 -> 1.64 ms, 2026-11-16).
-        ``None`` repeats them on every row
-    :ptype first: str | None
-    :return: the statement, and its binds: the pins', the step's, then ``limit``
-    :rtype: tuple[str, list[Any]]
-    :raises ValueError: when nothing is pinned, or for a limit under one row
-    """
-    if isinstance(limit, bool) or limit < 1:
-        raise ValueError(f"a read beside a row reads at least one row of its step, not {limit!r}")
-    row, params = _sql(table, by, columns, limit=True)
-    step = renumbered(Fragment(beside.sql, beside.params), len(params))
-    params += list(beside.params)
-    params.append(limit)
-    marked = quote_identifier(present)
-    if first is None:
-        return (
-            f"SELECT r.*, s.* FROM ({row}) AS r LEFT JOIN LATERAL (SELECT TRUE AS {marked}, b.* "
-            f"FROM ({step}) AS b LIMIT ${len(params)}) AS s ON TRUE",
-            params,
-        )
-    # numbered after the limit, so the one numbered first is among the rows kept whatever order an engine limits in
-    once = quote_identifier(first)
-    names = [quote_identifier(column.alias if isinstance(column, Selected) else column) for column in columns]
-    head = ", ".join(f"CASE WHEN s.{once} IS NOT FALSE THEN r.{name} END AS {name}" for name in names)
-    return (
-        f"SELECT {head}, s.* FROM ({row}) AS r LEFT JOIN LATERAL (SELECT TRUE AS {marked}, "
-        f"row_number() OVER () = 1 AS {once}, k.* FROM (SELECT b.* FROM ({step}) AS b LIMIT ${len(params)}) AS k) "
-        "AS s ON TRUE",
-        params,
-    )
 
 
 #: the names a nearest read's wrapper uses: the distance it re-sorts by, and the whole row (every column)
@@ -551,6 +479,9 @@ def read_nearest_statement(
     # packages/core/tests/integration/test_nearest_heavy_owner_live.py.
     similarity = [] if nearest.similarity is None else [f"1 - ({distance}) AS {quote_identifier(nearest.similarity)}"]
     hidden = quote_identifier(_NEAREST_DISTANCE)
+    # every column of a stamped table is its declared ones (keys.declared_columns), never its L3 restore bucket nor
+    # its gone flag: named one by one through the wrapper, as a read naming its columns is, never the row spread whole
+    columns = declared_columns(table) if columns is None else columns
     if columns is None:
         # every column: the row travels whole through the wrapper and is spread again outside it
         row = quote_identifier(_NEAREST_ROW)

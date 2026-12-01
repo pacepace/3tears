@@ -32,11 +32,13 @@ from typing import Any, ClassVar
 from sqlalchemy import MetaData
 
 from threetears.interfaces.keyed.rows import KeyColumns
+from threetears.core.backends.broker_generation import stamping_write
 from threetears.core.backends.protocol import parse_rowcount
 from threetears.core.backends.schema_sql import normalize_write_value, render_param
 from threetears.core.cache.base import UnsupportedL1ColumnError
 from threetears.core.collections.base import BaseCollection, EntityT
 from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.gone_marks import mark_gone_keyed
 from threetears.core.collections.schema_backed import (
     TSVECTOR_TYPE,
     Column,
@@ -44,6 +46,13 @@ from threetears.core.collections.schema_backed import (
     check_declared_row_types,
     schema_datetime_columns,
     schema_field_types,
+    stamped_values,
+)
+from threetears.core.ddl.row_epoch import (
+    EPOCH_COLUMN,
+    GONE_COLUMN,
+    AppendOnlyWriteError,
+    rising_epoch_assignment,
 )
 from threetears.core.serialization import deserialize_from_json, serialize_to_json
 from threetears.observe import get_logger
@@ -323,6 +332,96 @@ class DeclaredTableCollection(BaseCollection[EntityT]):
             if name not in carried and not self._column(name).nullable and self._column(name).server_default is None
         ]
 
+    def stamped_values(self, values: Mapping[str, Any], *, conn: Any = None) -> dict[str, Any]:
+        """``values`` for a keyed ``UPDATE`` of this table, stamped (``schema_backed.stamped_values``).
+
+        :param values: column -> its new value, as ``update_keyed`` takes them
+        :ptype values: Mapping[str, Any]
+        :param conn: the connection the update runs on, or None for the pool
+        :ptype conn: Any
+        :return: the values, the epoch's term added for a stamped table
+        :rtype: dict[str, Any]
+        :raises AppendOnlyWriteError: when the table is versioned
+        """
+        return stamped_values(self.schema, values, conn=conn)
+
+    async def mark_gone_in_store(self, entity_id: Any, *, conn: Any = None) -> None:
+        """mark one stamped row gone in place: one keyed ``UPDATE`` setting its gone flag, its epoch risen past a fresh
+        stamp (:func:`~threetears.core.collections.gone_marks.mark_gone_keyed`, drawn from ``conn``'s transaction when it joins one), a row already gone left as
+        it is. Nothing without an L3 pool.
+
+        :param entity_id: pk value (single-pk) or tuple of pk values (composite-pk)
+        :ptype entity_id: Any
+        :param conn: the connection of the caller's transaction, or None for one statement on the pool
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table is not stamped (``ROW_STAMPED``)
+        """
+        if not self._rises_epoch():
+            raise ValueError(f"{type(self).__name__}.mark_gone_in_store: {self.table_name} is not ROW_STAMPED")
+        pool = self.l3_pool if conn is None else conn
+        if pool is None:
+            return
+        await mark_gone_keyed(
+            pool,
+            self.schema.name,
+            # the table's own key, written where the statement is so the key it binds is the one read
+            by=dict(zip(self.schema.pk_columns, self.normalize_pk(entity_id), strict=True)),
+        )
+
+    def _rises_epoch(self) -> bool:
+        """whether this is a stamped table (``ROW_STAMPED``: one row a key, updated in place), whose write sets its epoch
+        to ``GREATEST(epoch + 1, <new>)`` (``rising_epoch_assignment``).
+
+        :return: whether it is
+        :rtype: bool
+        """
+        declared = self.schema.row_epoch
+        return declared is not None and not declared.versions
+
+    def _live_arbiter(self) -> str:
+        """the predicate an upsert on a stamped table's natural key names after its conflict columns: ``WHERE NOT gone``.
+
+        Pace 2026-11-25: a stamped table's unique names hold its live rows only (``UNIQUE (...) WHERE NOT gone``,
+        :mod:`threetears.core.data.migrations.live_unique`), so a gone row keeps its name until cleanup without
+        refusing a re-create. PostgreSQL infers such a partial index as the arbiter only from a predicate implying its
+        own, and a whole index satisfies the same clause, so the clause holds before and after the index is made
+        live-only. The primary key stays whole: a write on it revives a gone row in place (:meth:`_stamped_row`).
+
+        :return: `` WHERE NOT gone`` for a stamped table upserting on a natural key; empty otherwise
+        :rtype: str
+        """
+        if self._rises_epoch() and tuple(self.conflict_columns) != tuple(self.schema.pk_columns):
+            return f" WHERE NOT {GONE_COLUMN}"
+        return ""
+
+    def _stamped_row(self, data: dict[str, Any], conn: Any) -> dict[str, Any]:
+        """``data`` with its write's epoch, for a table that declares a row epoch: a stamped table's write carries a
+        fresh stamp, from the caller's transaction when ``conn`` is in one (``CallerTransaction.in_place_epoch``, so its
+        ``s_min`` counts it), else the process clock (one statement, its own commit), and its ``gone`` flag false.
+        Unchanged for any other table.
+
+        :param data: the row as the write sends it
+        :ptype data: dict[str, Any]
+        :param conn: the caller's connection, or None
+        :ptype conn: Any
+        :return: the row, stamped
+        :rtype: dict[str, Any]
+        :raises AppendOnlyWriteError: when the table is versioned: its own statements are upserts, never appends
+        """
+        declared = self.schema.row_epoch
+        if declared is None:
+            return data
+        if declared.versions:
+            raise AppendOnlyWriteError(
+                f"{type(self).__name__}.write_row: {self.table_name} is versioned (append-only); its writes append "
+                f"through SchemaBackedCollection, never this upsert"
+            )
+        # stamped live, as every stamped write is (SchemaBackedCollection._epoch_stamp): a write of a key a delete
+        # marked gone brings it back
+        return {**data, EPOCH_COLUMN: CallerTransaction.stamp_for(conn, self.table_name), GONE_COLUMN: False}
+
     def write_statement(self, data: dict[str, Any], *, returning: bool = False) -> tuple[str, list[Any]]:
         """the statement writing exactly the columns ``data`` carries, with its parameters.
 
@@ -353,26 +452,42 @@ class DeclaredTableCollection(BaseCollection[EntityT]):
         if not self.missing_required(data):
             placeholders = ", ".join(render_param(self._column(name), index) for index, name in enumerate(carried, 1))
             if updated:
-                assignments = ", ".join(f"{name} = EXCLUDED.{name}" for name in updated)
+                # a stamped table's epoch never goes back, whichever process's clock stamped the write
+                assignments = ", ".join(
+                    rising_epoch_assignment(table)
+                    if name == EPOCH_COLUMN and self._rises_epoch()
+                    else f"{name} = EXCLUDED.{name}"
+                    for name in updated
+                )
                 action = f"DO UPDATE SET {assignments}"
             else:
                 action = "DO NOTHING"
             sql = (
                 f"INSERT INTO {table} ({', '.join(carried)}) VALUES ({placeholders}) "  # noqa: S608 - declared names
-                f"ON CONFLICT ({', '.join(conflict)}) {action}"
+                f"ON CONFLICT ({', '.join(conflict)}){self._live_arbiter()} {action}"
             )
             bound = list(carried)
         else:
-            if not updated:
+            # a stamped table's stamp (its epoch and gone flag, _stamped_row) rides every write and updates nothing of
+            # the row's own: a row carrying no other column to update is refused as it was before the stamp
+            stamp = (EPOCH_COLUMN, GONE_COLUMN) if self._rises_epoch() else ()
+            if not [name for name in updated if name not in stamp]:
                 raise KeyError(f"{table}: a write of an existing row must carry a column to update")
             assignments = ", ".join(
-                f"{name} = {render_param(self._column(name), index)}" for index, name in enumerate(updated, 1)
+                f"{name} = GREATEST({name} + 1, {render_param(self._column(name), index)})"
+                if name == EPOCH_COLUMN and self._rises_epoch()
+                else f"{name} = {render_param(self._column(name), index)}"
+                for index, name in enumerate(updated, 1)
             )
             keys = " AND ".join(
                 f"{name} = {render_param(self._column(name), index)}"
                 for index, name in enumerate(conflict, start=len(updated) + 1)
             )
-            sql = f"UPDATE {table} SET {assignments} WHERE {keys}"  # noqa: S608 - declared names
+            if self._live_arbiter():
+                # a natural key holds its live rows only: a gone row of the same name is another row, never this one
+                sql = f"UPDATE {table} SET {assignments} WHERE {keys} AND NOT {GONE_COLUMN}"  # noqa: S608 - declared names
+            else:
+                sql = f"UPDATE {table} SET {assignments} WHERE {keys}"  # noqa: S608 - declared names
             bound = [*updated, *conflict]
         if returning:
             sql = f"{sql} RETURNING {', '.join(self.schema.pk_columns)}"
@@ -399,10 +514,15 @@ class DeclaredTableCollection(BaseCollection[EntityT]):
         target = conn if conn is not None else self.l3_pool
         if target is None:
             return 0
+        data = self._stamped_row(data, conn)
+        # a stamped table's statement says so on the wire with its stamp as s_min, as every stamped write does; the
+        # stamp was noted as the statement's own when it was drawn (stamp_for)
+        stamp = data[EPOCH_COLUMN] if self._rises_epoch() else None
         pk = self.schema.pk_columns
         if self.conflict_columns != pk:
             sql, params = self.write_statement(data, returning=True)
-            row = await target.fetchrow(sql, *params)
+            with stamping_write(stamp):
+                row = await target.fetchrow(sql, *params)
             sent = data.get(pk[0]) if len(pk) == 1 else tuple(data.get(column) for column in pk)
             stored: Any = None
             if row is not None:
@@ -411,7 +531,8 @@ class DeclaredTableCollection(BaseCollection[EntityT]):
             rows = 0 if row is None else 1
         else:
             sql, params = self.write_statement(data)
-            rows = parse_rowcount(await target.execute(sql, *params))
+            with stamping_write(stamp):
+                rows = parse_rowcount(await target.execute(sql, *params))
         missing = self.missing_required(data)
         if rows == 0 and missing:
             key = {column: f"{data[column]}" for column in self.conflict_columns}

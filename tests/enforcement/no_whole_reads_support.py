@@ -29,6 +29,13 @@ NO_WHOLE_READS_CONFIG = NoWholeReadsConfig(
     # key its consumer declares for the copy relation (reports' COPY_KEYS). The mapping is handed tables of any key, so
     # it declares none of its own
     view_producers={"MappedTables.connect": ()},
+    # quiet-time cleanup's own tables, named at run time in the cleaned tables' schema (QuietCleanup's progress= and
+    # run_markers=, defaulting to CLEANUP_PROGRESS_TABLE and RUN_MARKERS_TABLE): each attribute only ever holds that
+    # table, so each read of one is judged by that table's declared key (CLEANUP_PROGRESS_SCHEMA's, RUN_MARKERS_SCHEMA's)
+    relation_producers={
+        "QuietCleanup._progress": ("table_name", "scope"),
+        "QuietCleanup._run_markers": ("table_name", "scope", "prefix", "epoch"),
+    },
     # the collections, caches and follower: load code, where even one key's count or fingerprint re-verifies by
     # scanning what the epoch already said
     verify_prefixes=(f"{_CORE}/collections/", f"{_CORE}/cache/"),
@@ -46,16 +53,17 @@ NO_WHOLE_READS_CONFIG = NoWholeReadsConfig(
         # a collection's declared-table writer, over the table its subclass declares (its base writes none of its
         # own since its reads went through the keyed helpers, 2026-11-14)
         f"{_CORE}/collections/declared_table.py",
-        # the change-note ring and the scope epochs: the epoch machinery every keyed read is told its keys by
-        f"{_CORE}/collections/change_notes.py",
-        f"{_CORE}/collections/change_note_keeper.py",
+        # the log keeper and the scope epochs: the epoch machinery every keyed read is told its keys by
+        f"{_CORE}/collections/log_keeper.py",
         f"{_CORE}/collections/scope_epochs.py",
-        # the copy machinery: a follower, its checkpoint and a complete copy, over the copied tables it is handed
+        # the copy machinery: a follower, its reads of its copy, its checkpoint and a complete copy, over the copied
+        # tables it is handed
         f"{_CORE}/collections/copy_follower.py",
+        f"{_CORE}/collections/copy_reads.py",
         f"{_CORE}/collections/copy_checkpoint.py",
         f"{_CORE}/collections/complete_copy.py",
         # the writer's recreation of a lost delta file, over the opted-in table it is handed: that change's keys by key,
-        # its key prefixes a page at a time by the prefix (decision 29 of design-pod-delta-files)
+        # its key prefixes a page at a time by the prefix (decision 29 of docs/design-pod-delta-files.md)
         f"{_CORE}/collections/delta_recreate.py",
         # a table's fingerprint, over the table its caller names
         f"{_CORE}/fingerprint.py",

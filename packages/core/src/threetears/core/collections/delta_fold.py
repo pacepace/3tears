@@ -4,7 +4,7 @@
 saves every commit's rows as a file a pod copy applies (:mod:`~threetears.core.collections.delta_files`), and a copy
 starts from the full on the same volume (:mod:`~threetears.core.collections.volume_fulls`). Nothing expires on a timer,
 so without a fold a restarted copy would apply every delta since the full was first written, and the volume would hold
-every one. The writing load folds them: a change is kept until a newer full covers it (``design-pod-delta-files.md``,
+every one. The writing load folds them: a change is kept until a newer full covers it (``docs/design-pod-delta-files.md``,
 decisions 2, 8, 9, 10, 13, 15, 16, 19 and "How it works", the writer's step 3).
 
 **When a state folds** (decision 10). :meth:`DeltaFolds.committed` is told each commit's delta files after the commit.
@@ -48,7 +48,7 @@ whose commit has not ended. Versions, never times: no clock is compared. A file 
 never covered (read as before; decision 53's expand step).
 
 **Kept or deleted after the publish: the fold's ``retention``** (:data:`~threetears.core.collections.delta_files.
-DeltaRetention`, required, no default; ``design-pod-delta-files.md`` decision 51). Always deleted: the fulls' own old
+DeltaRetention`, required, no default; ``docs/design-pod-delta-files.md`` decision 51). Always deleted: the fulls' own old
 files, every part and manifest no current or previous manifest names (a reader holds one of those two; a part is
 written only for the next manifest of the one writer of the term) and a temporary file a write that died left, and the
 rebuild's and recovery's work files beside the fulls. With ``"keep"`` (the reports pod's) nothing else: no delta file
@@ -121,15 +121,32 @@ are, every part current to the generation read before the keys; published at the
 files deleted when the fold deletes (kept, the listing holds every file the table ever saved: decision 51). Logged at WARNING and counted (``delta_fold_recoveries_total``). The same for a round that finds a
 commit of another incarnation than the table's full. A whole read stays only for no full at all (decision 14).
 
+**A quiet table's full moves with the log** (Pace, 2026-11-28). A full's versions are where a copy loading it walks
+the epoch log from, and the log keeps 24 h: a table nothing writes kept the version it was published at, so a copy
+started a day later was judged ``aged_out`` and waited for a recovered full for ever. The writer's quiet pass
+(:meth:`DeltaFolds._advance_quiet`) reads the log's state, then each folded table's newest epoch (NATS, by key), and
+moves to the log's head every table the log holds no epoch of after its oldest version and that has no change open here
+(a file queued, in a share not folded, waiting to be confirmed, or saved by a write not yet committed, of any lane): the
+manifest alone, published again at the writer's term, every part file as it was. A write not yet in the log lands past
+that head and is walked as usual. A table whose floor the log already aged past is recovered by key instead (decision
+28), published at a position the log vouches for. The pass runs once each burst of rounds ends (after the writer's start
+and after each fold round) and every quiet pass interval (``epoch_change.quiet_pass_interval``, the follower's: a
+quarter of the log's retention), so a writer whose loads write nothing keeps its fulls inside the retention too. Never
+L3; a manifest only when a version moves.
+
 **A lost file of a commit too big to list is recovered from the notes, else by its states** (decision 31, with 21, 28
 and 29). Such a commit's record lists no rows, so its keys were only in the file the copies could not read
 (:meth:`DeltaFolds.recover_table`). Its recovery adds, beside the leftover files' keys: (a) the keys the change notes
 name in the record's bracket (``noted_between``), read a page at a time while the ring still covers it (the notes
 reader, keyed), and then only those keys' rows from L3 by key; else (b) every row of the states the record names
 (``EpochChange.scopes``), read from L3 a keyset page at a time led by the state, which replace those states' parts
-whole (a key L3 no longer holds simply is not there). Counted (``delta_fold_lost_file_recoveries_total``, why
-``notes``, ``states``, or ``unnamed`` when the record names neither) and logged at WARNING. Never the table whole, and
-never a copy: only the writer reads L3.
+whole (a key L3 no longer holds simply is not there). The record's states are trusted only when it marks them complete
+(:func:`~threetears.core.collections.epoch_change.complete_scopes`, decision 54 (c)): before the mark a record named
+the states its writer touched, which nothing tied to the rows written, so one naming a strict subset left the full
+with the old rows of a state it missed. A record of a scoped table without the mark is recovered by every state
+instead: those the full holds and those L3 holds, read and replaced the same way (``every_state``). Counted
+(``delta_fold_lost_file_recoveries_total``, why ``notes``, ``states``, ``every_state``, or ``unnamed`` when the record
+names neither) and logged at WARNING. Never a copy: only the writer reads L3.
 """
 
 from __future__ import annotations
@@ -147,7 +164,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal
 
-from threetears.observe import get_logger
+from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge, histogram
 
 from threetears.core.collections.delta_files import (
@@ -180,10 +197,17 @@ from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.delta_keep import DeltaKeepRule
-from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, EpochChangeReader
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    EpochChange,
+    EpochChangeReader,
+    EpochLogNewest,
+    complete_scopes,
+    quiet_pass_interval,
+)
 from threetears.core.frozen_state import with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
-from threetears.core.collections.generation import GenerationSource, split_generation_token
+from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import GenerationUnavailableError
@@ -207,17 +231,12 @@ from threetears.core.collections.volume_fulls import (
 )
 from threetears.core.process_workers import ProcessWorkers
 
-try:
-    import numpy as np
-    import pyarrow as pa
-    import pyarrow.compute as pc
-    import pyarrow.ipc as pa_ipc
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.ipc as pa_ipc
 
-    from threetears.core.arrow_keys import key_codes
-
-    _PYARROW = True
-except ImportError:  # NOSILENT: the snapshot extra is optional; a fold refuses without it, saying so
-    _PYARROW = False
+from threetears.core.arrow_keys import key_codes
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -290,17 +309,19 @@ _RECOVERIES = counter(
 
 #: lost files of commits too big to list recovered (decision 31), by table and why: ``notes`` (the record's notes
 #: bracket still covered: its keys read from the notes, their rows from L3 by key), ``states`` (past the notes: the
-#: states the record names read from L3 by state), ``unnamed`` (the record names neither, or is gone: only what the
-#: leftover files name is recovered)
+#: states the record names read from L3 by state), ``every_state`` (past the notes, its record not marking its states
+#: complete: every state the table holds read from L3 by state, decision 54 (c)), ``unnamed`` (the record names
+#: neither, or is gone: only what the leftover files name is recovered)
 _LOST_FILE_RECOVERIES = counter(
     "delta_fold_lost_file_recoveries_total",
     description="writer recoveries of a lost delta file of a commit too big to list its rows, by table and why: "
-    "notes (keys from the change notes), states (the record's states read from L3), unnamed (neither)",
+    "notes (keys from the change notes), states (the record's states read from L3), every_state (its states not "
+    "marked complete: every state read from L3), unnamed (neither)",
     label_names=("table", "why"),
 )
 
 #: how a lost file's commit was recovered (decision 31)
-_LostWhy = Literal["notes", "states", "unnamed"]
+_LostWhy = Literal["notes", "states", "every_state", "unnamed"]
 
 #: rounds cut short (:meth:`DeltaFolds.close` past its bound, or :meth:`DeltaFolds.start` of a newer term finding
 #: this process's round of an older one): ``stop`` or ``new_term``. A cut round's files go back to the queue (the next
@@ -310,6 +331,24 @@ _CUTS = counter(
     description="writer fold rounds cut short, by why: stop (close past its bound) or new_term (a newer holding's "
     "start found this process's round of an older term); their files are kept for the next round",
     label_names=("why",),
+)
+
+#: the writer's quiet passes over its fulls (:meth:`DeltaFolds._advance_quiet`), by outcome: ``advanced`` (a manifest
+#: published moving a quiet table's version to the log's head), ``quiet`` (nothing to move), ``stale`` (a later
+#: writer's full is current), ``no_full``, ``unreadable`` (the log could not be read) or ``failed``
+_QUIET_ROUNDS = counter(
+    "delta_fold_quiet_rounds_total",
+    description="the writer's passes moving a quiet table's full to the epoch log's head (NATS and the manifest only, "
+    "never L3), by outcome",
+    label_names=("outcome",),
+)
+
+#: tables whose full a quiet pass moved to the log's head, by table: a copy loading it stays inside the log's retention
+_QUIET_MOVED = counter(
+    "delta_fold_quiet_fulls_moved_total",
+    description="times the writer moved a quiet table's full version to the epoch log's head (no epoch of the table "
+    "since its version, no write of it open), so a copy loading the full is never judged aged_out",
+    label_names=("table",),
 )
 
 #: tables whose queued files were handed to a recovery by key after straight failed rounds (:data:`_FAILED_ROUNDS_CAP`)
@@ -384,6 +423,10 @@ _RECOVERY_WRITE: Final = "recovery"
 #: where a rebuild's rows are written as they are read, under the fulls' directory: one file a stream of a table's read,
 #: removed once its parts are published (or the rebuild fails)
 _REBUILD_DIR: Final = ".fulls/rebuild"
+
+#: the full manifests' directory under the root (``volume_fulls``' ``.fulls/manifests``): a quiet pass deletes only the
+#: old manifests it lists there, never a part
+_FULLS_MANIFESTS: Final = ".fulls/manifests"
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,10 +515,15 @@ class _Started:
 
 @dataclass(frozen=True, slots=True)
 class _Fresh:
-    """a table reset or recreated by a migration (:meth:`DeltaFolds.start_fresh`)."""
+    """a table reset or recreated by a migration (:meth:`DeltaFolds.start_fresh`).
+
+    :ivar at: for a reset this writer committed, the reset's own generation: the table holds nothing older, so its full
+        is published empty at it, L3 never read (:meth:`DeltaFolds._fresh_fulls`); None to rebuild it from L3
+    """
 
     table: str
     why: _FreshWhy
+    at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,7 +550,13 @@ class _Recheck:
     table the full lacks before its next fold, and rebuilds them."""
 
 
-_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck
+@dataclass(frozen=True, slots=True)
+class _Quiet:
+    """the quiet pass's interval passed (:meth:`DeltaFolds._quiet_passes`): the round moves each quiet table's full to
+    the log's head (:meth:`DeltaFolds._advance_quiet`) though no commit was told."""
+
+
+_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,6 +662,21 @@ def instant_key_columns(key: Sequence[str], kinds: Sequence[tuple[str, str]]) ->
     return frozenset(name for name, kind in kinds if name in key and kind == DATETIMETZ_TYPE)
 
 
+def _at_or_before(token: str, at: str) -> bool:
+    """whether a commit at ``token`` is at or before the reset at ``at``: an older incarnation's, or one of the same
+    incarnation counted no later. A token that does not parse is judged before (the reset covers it)."""
+    mine, reset = split_generation_token(token), split_generation_token(at)
+    if mine is None or reset is None or mine[0] != reset[0]:
+        return True
+    return mine[1] <= reset[1]
+
+
+async def _no_pages() -> AsyncIterator[Any]:
+    """no page: the rows of a table published empty."""
+    return
+    yield  # pragma: no cover - makes this an async generator of no pages
+
+
 class DeltaFolds:
     """the writing load's fold of the tables that opt in to delta files: call :meth:`committed` after each commit.
 
@@ -644,8 +713,6 @@ class DeltaFolds:
         copies: CopyPositionsReader | None = None,
         rebuild: RebuildConcurrency = _REBUILD_CONCURRENCY,
     ) -> None:
-        if not _PYARROW:
-            raise ImportError("a fold needs pyarrow: install 3tears[snapshot]")
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
         if retention == "delete" and copies is None:
@@ -694,6 +761,11 @@ class DeltaFolds:
         self._reader: _Reader | None = None
         #: tables reset or recreated (:meth:`start_fresh`), by why: rebuilt before any round folds them
         self._fresh: Mapping[str, _FreshWhy] = MappingProxyType({})
+        #: each table owed fresh by this writer's own reset, at the reset's generation: its full is published empty at
+        #: it, L3 never read (:meth:`_fresh_fulls`). WHY: a reset leaves every older version in L3, hidden by its
+        #: marker; reading the table to rebuild it read every hidden version (replay of 2026-11-03, run 2026-11-27: no
+        #: full of 14 reset tables in 20 minutes, pages of 4.5 s on YugabyteDB) to answer the empty table it is
+        self._empty_at: Mapping[str, str] = MappingProxyType({})
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
         self._recover: Mapping[str, _RecoveryWhy] = MappingProxyType({})
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
@@ -726,6 +798,11 @@ class DeltaFolds:
         self._relearning: tuple[_Started, ...] = ()
         #: the starts applied whose answer is the tables published once the rounds end
         self._answers: tuple[asyncio.Future[tuple[str, ...]], ...] = ()
+        #: whether the round moves each quiet table's full to the log's head before it ends (:meth:`_advance_quiet`):
+        #: after a writer's start, after each fold round, and each quiet pass interval (:meth:`_quiet_passes`)
+        self._quiet_due = False
+        #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
+        self._quiet_task: asyncio.Task[None] | None = None
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -853,11 +930,16 @@ class DeltaFolds:
             the file is current to
         :ptype generations: Mapping[str, str]
         :param version: the write's version (:meth:`~threetears.core.collections.scope_epochs.ScopeEpochs.begin`),
-            taken under the write lease: the writer's term (module docstring)
+            taken under the write lease: the writer's term (module docstring). A writer of lanes (``ScopeEpochs``'
+            "Lanes") passes the commit epoch :meth:`~threetears.core.collections.scope_epochs.ScopeEpochs.commit`
+            answers: its own version unless another lane began since, and only ever higher commit after commit, so a
+            lane committing after a later-begun one never publishes an older term
         :ptype version: int
         :param in_flight_from: the oldest write version the writer may still save a delta file for: a write still open
             (begun with ``ScopeEpochs.begin``, not yet committed; this commit's own while its write goes on) or a
-            commit in flight; None when no write is open. A full the fold publishes claims every delta file below it
+            commit in flight; None when no write is open. With lanes, the oldest of any lane:
+            :attr:`~threetears.core.collections.scope_epochs.ScopeEpochs.in_flight_from`, so one lane's open write is
+            never claimed by a full the other lane's commit publishes. A full the fold publishes claims every delta file below it
             (or past ``version`` when None) folded but those it lists open (decision 53), so a file a write may still
             save is never claimed: a recovery reads it, a fold that deletes never takes it. A version, never a time: no clock is compared (the volume's is not the writer's).
             Required, no default: a writer that left it out would have a file of a commit still in flight claimed
@@ -995,6 +1077,11 @@ class DeltaFolds:
             self._starting = ()
         self._relearning = (*self._relearning, started)
         self._answers = (*self._answers, started.answer)
+        self._quiet_due = True
+        if isinstance(started.changes, EpochLogNewest) and (self._quiet_task is None or self._quiet_task.done()):
+            self._quiet_task = asyncio.get_running_loop().create_task(
+                self._quiet_passes(started.changes), name="delta folds quiet passes"
+            )
 
     async def _relearn(self, generations: GenerationSource, changes: EpochChangeReader) -> None:
         """queue, as commits told, each delta file the epoch log names since each table's oldest part (module
@@ -1051,6 +1138,8 @@ class DeltaFolds:
                 default=held[1],
             )
             if at[1] <= low:
+                # nothing to re-learn; a full whose floor the log's retention passed is recovered by the quiet pass the
+                # start's rounds end with (_advance_quiet), never left for a copy to wait on
                 continue
             walk = await changes.changes_after(name, f"{held[0]}:{low}", now)
             resets = [change.token for change in walk.changes if change.whole_table and change.reason == RESET_REASON]
@@ -1112,7 +1201,7 @@ class DeltaFolds:
                 },
             )
 
-    def start_fresh(self, table: str, *, why: _FreshWhy) -> None:
+    def start_fresh(self, table: str, *, why: _FreshWhy, at: str | None = None) -> None:
         """start ``table`` fresh: it was reset (``SchemaBackedCollection.reset``) or dropped and recreated by a
         migration, so its delta files and parts no longer hold it. Rebuilt from L3 under the writer's term before any
         round folds it again, its old files dropped (decision 12). Call it once the reset or the migration has
@@ -1131,7 +1220,9 @@ class DeltaFolds:
             raise KeyError(table)
         if why not in ("reset", "schema_change"):
             raise ValueError(f"a table starts fresh after a reset or a schema change, not {why!r}")
-        self._post(_Fresh(table=table, why=why))
+        if at is not None and (why != "reset" or split_generation_token(at) is None):
+            raise ValueError(f"a table starts fresh empty at its own reset's generation token, not {why!r} at {at!r}")
+        self._post(_Fresh(table=table, why=why, at=at))
 
     def _owe_fresh(self, table: str, why: _FreshWhy, *, detail: str = "") -> None:
         """mark ``table`` owed a rebuild from L3 before any round folds it again, its old files dropped.
@@ -1375,9 +1466,18 @@ class DeltaFolds:
                 # an ask of the table: a rebuild that read its generation before it is owed again (:meth:`_fresh_fulls`)
                 self._asked = with_entry(self._asked, command.table, self._asked.get(command.table, 0) + 1)
                 self._owe_fresh(command.table, command.why)
+                # a reset this writer committed, its generation known: published empty at it, never read from L3; any
+                # other ask of the table (a migration, a reset read from another writer's record) reads it from L3
+                self._empty_at = (
+                    with_entry(self._empty_at, command.table, command.at)
+                    if command.at is not None
+                    else without_entry(self._empty_at, command.table)
+                )
             elif isinstance(command, _Recheck):
                 # _fresh_fulls reads the manifest and rebuilds each table it lacks: no table named, none to forget
                 self._recheck = True
+            elif isinstance(command, _Quiet):
+                self._quiet_due = True
             else:
                 self._apply_lost(command)
         if commands:
@@ -1440,6 +1540,11 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
+        # the quiet passes first: none posts a round once the fold is ending
+        quiet, self._quiet_task = self._quiet_task, None
+        if quiet is not None:
+            quiet.cancel()
+            await asyncio.wait({quiet})
         cut = False
         if within is None:
             await self.wait()
@@ -1546,6 +1651,11 @@ class DeltaFolds:
             if not self._queued:
                 if self._marked and self._reader is not None:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
+                if self._quiet_due and self._reader is not None:
+                    # once a burst of rounds ends, never between two of them: one manifest for the burst
+                    self._quiet_due = False
+                    await self._advance_quiet()
+                    continue
                 return
             taken, self._queued = self._queued, ()
             self._taken = tuple(taken)
@@ -1599,9 +1709,139 @@ class DeltaFolds:
             self._failed_rounds = 0
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._took(answer)
+            self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})
             await self._delete_covered()
+
+    async def _quiet_passes(self, changes: EpochLogNewest) -> None:
+        """post a quiet pass (:class:`_Quiet`) every :func:`~threetears.core.collections.epoch_change.
+        quiet_pass_interval` of the log's own retention, until :meth:`close` cancels it: the follower's quiet pass
+        interval (``threetears.epoch.generation_tick``), so a writer whose loads write nothing still keeps each quiet
+        table's full inside the log's retention while other tables' writes move the log on.
+
+        :param changes: the epoch log
+        :ptype changes: EpochLogNewest
+        :return: nothing; it ends only when cancelled
+        :rtype: None
+        """
+        while True:
+            try:
+                state, _ = await changes.newest_epochs(())
+                interval = quiet_pass_interval(state)
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged; the retention a source declares by default sets this interval, and the pass reads again
+                log.warning(
+                    "the writer's quiet pass could not read the epoch log's retention",
+                    extra={"extra_data": {"error": str(error)}},
+                )
+                interval = quiet_pass_interval(None)
+            await asyncio.sleep(interval.total_seconds())
+            self._post(_Quiet())
+
+    def _unfolded_or_in_flight(self, table: str) -> bool:
+        """whether ``table`` has a change the full does not hold yet that this writer knows of: a commit's file queued,
+        in the round, or in a share not folded; a file waiting to be confirmed; or a save of this process whose commit
+        has not ended (an open write of the table, of any lane). Such a table's full is never moved past it.
+
+        :param table: the table
+        :ptype table: str
+        :return: whether it has one
+        :rtype: bool
+        """
+        return (
+            any(name == table for name, _, _ in (*self._queued, *self._taken))
+            or any(share[0] == table for share in self._pending)
+            or bool(self._outside_round(table))
+        )
+
+    async def _advance_quiet(self) -> None:
+        """move each quiet table's full to the epoch log's head, and owe a recovery for each whose full the log's
+        retention passed (decision 28's, by key). Never raises but on cancellation: a failure is logged and counted,
+        and the next round or quiet pass tries again.
+
+        WHY (Pace, 2026-11-28, option A): a full's version is where a copy loading it walks the log from. A table
+        nothing writes keeps the version it was published at, and once the log's retention passes it every copy that
+        loads the full is judged ``aged_out`` and waits for a recovered full (the registry's ``BEHIND_REASONS``): a
+        static table rebuilt at a writer's start hung the copy started a day later. A full whose table the log holds
+        no epoch of after its oldest version, and with no change of it open here, holds every change up to the log's
+        head, so its versions move there: the manifest alone, published again at the writer's term, every part file
+        and its fingerprint as they were (``recovery_round`` carries an unreached part the same way). A write of the
+        table not yet in the log lands past the head read here, and is walked as usual.
+
+        Cost a pass: one read of the log's state and one of each folded table's newest epoch (NATS, by key), then in
+        the worker one manifest read and, only when a version moves, one manifest written; no L3 read, no rows. Run
+        once a burst of rounds ends (after a writer's start and after each fold round) and every quiet pass interval.
+
+        :return: nothing
+        :rtype: None
+        """
+        changes, term = self._changes, self._term
+        if term is None or not isinstance(changes, EpochLogNewest):
+            return
+        judged = tuple(sorted(name for name in self.tables if name not in self._fresh and name not in self._recover))
+        if not judged:
+            return
+        try:
+            state, newest = await changes.newest_epochs(judged)
+        except GenerationUnavailableError as error:
+            # NOSILENT: logged and counted; the next round or quiet pass reads the log again
+            _QUIET_ROUNDS.labels(outcome="unreadable").inc()
+            log.warning(
+                "the writer's quiet pass could not read the epoch log; it reads again at the next round or pass",
+                extra={"extra_data": {"error": str(error)}},
+            )
+            return
+        if state is None:
+            return
+        # every command posted while the log was read applied first: a table owed meanwhile is left to its rebuild or
+        # recovery, and a commit told meanwhile makes its table open
+        self._drain()
+        judged = tuple(name for name in judged if name not in self._fresh and name not in self._recover)
+        busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
+        try:
+            outcome, manifest, moved, aged = await self._workers.run(
+                quiet_round,
+                str(self.root),
+                term,
+                (state.incarnation, state.first_seq, state.last_seq),
+                tuple((name, newest.get(name, 0)) for name in judged),
+                busy,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # prawduct:allow prawduct/broad-except -- a quiet pass never fails a write: contained, counted, tried again at the next round or pass
+            _QUIET_ROUNDS.labels(outcome="failed").inc()
+            contain(
+                error,
+                log=log,
+                what="the writer's quiet pass over its fulls failed; tried again at the next round or pass",
+            )
+            return
+        _QUIET_ROUNDS.labels(outcome=outcome).inc()
+        for name in moved:
+            _QUIET_MOVED.labels(table=name).inc()
+        for name in aged:
+            self._owe_recovery(
+                name, "log_lost", detail="the log's retention passed the full's floor: aged out, so recovered by key"
+            )
+        if moved:
+            log.info(
+                "quiet tables' fulls moved to the epoch log's head: the manifest alone, no row read or written",
+                extra={
+                    "extra_data": {
+                        "manifest": manifest,
+                        "tables": list(moved),
+                        "head": f"{state.incarnation}:{state.last_seq}",
+                        "open": list(busy),
+                    }
+                },
+            )
+        elif outcome == "stale":
+            log.warning(
+                "a later writer's full is current: this writer's quiet pass publishes nothing",
+                extra={"extra_data": {"term": term, "manifest": manifest}},
+            )
 
     async def _relearned(self) -> bool:
         """walk the epoch log for each start applied (:meth:`_relearn`). A walk that fails answers every start waiting
@@ -1742,17 +1982,38 @@ class DeltaFolds:
         try:
             #: each table read, with its generation: every generation read before any table's rows
             reads: list[tuple[str, str, FoldedTable, str]] = []
+            #: each table this writer reset itself, published empty at its reset's generation, never read from L3
+            empties: list[tuple[str, tuple[str, ...], str, int]] = []
             for name, why in sorted(owed.items()):
                 # what was posted before the generation is read is judged covered by it; what comes after, not
                 self._drain()
+                at = self._empty_at.get(name) if why == "reset" else None
+                if at is not None:
+                    # the table holds nothing older than its reset: a file of no rows at the reset's generation, and
+                    # only the files at or before it covered (a commit after the reset stays open, folded over it)
+                    known[name] = frozenset(
+                        file
+                        for table_name, file, token in self._queued
+                        if table_name == name and _at_or_before(token, at)
+                    ) | {share[2] for share in self._pending if share[0] == name and _at_or_before(share[3], at)}
+                    asked[name] = self._asked.get(name, 0)
+                    file, rows = await self._written_beside(self.tables[name], _no_pages())
+                    empties.append((name, (file,), at, rows))
+                    log.info(
+                        "a table this writer reset is published empty at its reset, never read from L3",
+                        extra={"extra_data": {"table": name, "at": at}},
+                    )
+                    continue
                 known[name] = frozenset(file for table_name, file, _ in self._queued if table_name == name) | {
                     share[2] for share in self._pending if share[0] == name
                 }
                 asked[name] = self._asked.get(name, 0)
                 try:
                     # the generation before the rows: a commit during the read is in the rows and applied again over
-                    # them (module docstring), never missed. All read first, so the tables' rows can be read at once
-                    token = await reader.generations.current(name)
+                    # them (module docstring), never missed. All read first, so the tables' rows can be read at once.
+                    # A position the log vouches for, never the compare-only ``:0`` of a table whose epochs aged out:
+                    # a full stamped there left every copy loading it aged_out for ever (vouched_generation's why)
+                    token = await vouched_generation(reader.generations, name)
                 except GenerationUnavailableError as error:
                     # never written: its first commit makes one, and the round that commit starts looks again
                     self._recheck = True
@@ -1765,6 +2026,7 @@ class DeltaFolds:
                 reads.append((name, why, self.tables[name], token))
             if reads:
                 staged = await self._read_tables(reader, tuple(reads))
+            staged = (*empties, *staged)
             if not staged:
                 self._rebuilding = None
                 return
@@ -1813,6 +2075,7 @@ class DeltaFolds:
                 # nothing asked of the table since its generation was read: the rows hold every change asked of it, its
                 # leftover and lost files' too, so neither a rebuild nor a recovery is owed after it
                 self._fresh = without_entry(self._fresh, name)
+                self._empty_at = without_entry(self._empty_at, name)
                 self._recover = without_entry(self._recover, name)
                 self._lost = without_entry(self._lost, name)
             else:
@@ -2136,8 +2399,9 @@ class DeltaFolds:
         # this process's saves not ended when the recovery began: never dropped, whatever their name
         saving = OWN_DELTA_SAVES.in_flight
         try:
-            # the generation before the keys' rows: every part is current to it once the recovery is folded
-            token = await reader.generations.current(name)
+            # the generation before the keys' rows: every part is current to it once the recovery is folded. A position
+            # the log vouches for, as the rebuild's (vouched_generation's why)
+            token = await vouched_generation(reader.generations, name)
         except GenerationUnavailableError as error:
             self._recheck = True
             _RECOVERIES.labels(table=name, why=why, outcome="no_generation").inc()
@@ -2237,6 +2501,8 @@ class DeltaFolds:
                 + {
                     "notes": "from the keys its change notes name, read from L3 by key",
                     "states": "by its states, read from L3 by state: the notes no longer cover it",
+                    "every_state": "by every state of the table, read from L3 by state: the notes no longer cover it "
+                    "and its record does not mark its states complete",
                     "unnamed": "only as far as the leftover files name: its record names no notes bracket the ring "
                     "covers and no states",
                 }[lost_reach.why],
@@ -2360,11 +2626,11 @@ class DeltaFolds:
             unstated = await self._workers.run(
                 recovery_unstated_job, str(self.root), table.key, table.kinds, reach_file, pages_file
             )
-            if unstated and all(lost_reach.fallback for lost_reach in noting):
+            if unstated and all(lost_reach.fallback or lost_reach.fallback_every for lost_reach in noting):
                 named = [
                     replace(
                         lost_reach,
-                        why="states",
+                        why="every_state" if lost_reach.fallback_every else "states",
                         scopes=lost_reach.fallback,
                         detail="a key its notes name is gone from L3 and no file names its state",
                     )
@@ -2376,6 +2642,9 @@ class DeltaFolds:
                 # none gone of an unknown state; or one commit names no states, and its marker is refused (retried)
                 unstated = False
         replaced = tuple(sorted({scope for lost_reach in named for scope in lost_reach.scopes}))
+        if any(lost_reach.why == "every_state" for lost_reach in named):
+            # a record not marking its states complete (decision 54 (c)): every state the table holds, replaced whole
+            replaced = tuple(sorted({*replaced, *await self._every_state(reader, table)}))
         state_files: tuple[str, ...] = ()
         if replaced:
             states_file = f"{work}.states.arrow"
@@ -2431,10 +2700,43 @@ class DeltaFolds:
             await asyncio.to_thread(_unlink_all, self.root, [noted_file])
         scopes = _table_scopes(table, record)
         if isinstance(noted, int):
-            return _LostReach(epoch=epoch, why="notes", noted=noted, fallback=scopes)
+            return _LostReach(
+                epoch=epoch, why="notes", noted=noted, fallback=scopes or (), fallback_every=scopes is None
+            )
+        if scopes is None:
+            # the record does not mark its states complete: they may be a strict subset of what the commit wrote
+            return _LostReach(
+                epoch=epoch, why="every_state", detail=f"{noted}; its record does not mark its states complete"
+            )
         if scopes:
             return _LostReach(epoch=epoch, why="states", scopes=scopes, detail=noted)
         return _LostReach(epoch=epoch, why="unnamed", detail=f"{noted}; the record names none of the table's states")
+
+    async def _every_state(self, reader: _Reader, table: FoldedTable) -> tuple[str, ...]:
+        """every state ``table`` holds, as its scopes name them, for a lost file whose record does not mark its states
+        complete (decision 54 (c)): the states the current full has parts of (one L3 no longer holds then has no part),
+        and the distinct states L3 holds (one the full lacks: a state new since it), read a page of states at a time.
+
+        :param reader: how L3 is read
+        :ptype reader: _Reader
+        :param table: the table, which has a scope
+        :ptype table: FoldedTable
+        :return: the states
+        :rtype: tuple[str, ...]
+        """
+        assert table.scope is not None  # noqa: S101 -- _table_scopes answers None only for a scoped table
+        column, prefix = table.scope
+        current = await asyncio.to_thread(current_full_manifest, self.root)
+        entry = current.tables.get(table.name) if current is not None else None
+        held = {part.scope for part in entry.parts if part.scope is not None} if entry is not None else set()
+        values = await keyset_scope_values(
+            reader.l3,
+            table.name,
+            scope_column=column,
+            scope_type=_table_types(table)[column],
+            page_size=reader.page_size,
+        )
+        return tuple(sorted(held | {f"{prefix}{value}" for value in values if value is not None}))
 
     async def _noted_keys(self, table: FoldedTable, record: EpochChange, sink: _RowsFile) -> int | str:
         """write every key the change notes name in ``record``'s bracket to ``sink``, a page at a time as Arrow; how
@@ -2605,6 +2907,7 @@ class _LostReach:
     :ivar detail: why the notes could not name the keys, for the log line
     :ivar fallback: for ``notes``, the states the record names: read instead when a key the notes name is gone from L3
         and no file names its state (a table keyed without its state), so no marker of it could be filed
+    :ivar fallback_every: for ``notes``, the record does not mark its states complete: every state is read instead
     """
 
     epoch: str
@@ -2613,6 +2916,7 @@ class _LostReach:
     scopes: tuple[str, ...] = ()
     detail: str = ""
     fallback: tuple[str, ...] = ()
+    fallback_every: bool = False
 
 
 def _lacking(current: FullManifest | None, tables: Mapping[str, FoldedTable]) -> tuple[str, ...]:
@@ -2637,20 +2941,28 @@ def _lacking(current: FullManifest | None, tables: Mapping[str, FoldedTable]) ->
     )
 
 
-def _table_scopes(table: FoldedTable, record: EpochChange) -> tuple[str, ...]:
-    """the states of ``table`` a record names: its scopes under the table's scope prefix (a scope of another prefix is
-    another table's, since each row's scope is its prefix and its scope column's value).
+def _table_scopes(table: FoldedTable, record: EpochChange) -> tuple[str, ...] | None:
+    """the states of ``table`` a record names, when it marks them complete
+    (:func:`~threetears.core.collections.epoch_change.complete_scopes`): its scopes under the table's scope prefix (a
+    scope of another prefix is another table's, since each row's scope is its prefix and its scope column's value).
+
+    Why only marked (decision 54 (c)): a record without the mark names the states its writer touched, which nothing
+    ties to the rows its commit wrote; recovering only those would keep the old rows of a state it missed.
 
     :param table: the table
     :ptype table: FoldedTable
     :param record: the record
     :ptype record: EpochChange
-    :return: the states, as the table's scopes name them; empty for a table with no scope, or a record naming none
-    :rtype: tuple[str, ...]
+    :return: the states, as the table's scopes name them; None for a scoped table whose record does not mark its states
+        complete (every state is recovered); empty for a table with no scope
+    :rtype: tuple[str, ...] | None
     """
-    if table.scope is None or not record.scopes:
+    if table.scope is None:
         return ()
-    return tuple(scope for scope in record.scopes if scope.startswith(table.scope[1]))
+    complete = complete_scopes(record.scopes)
+    if complete is None:
+        return None
+    return tuple(scope for scope in complete if scope.startswith(table.scope[1]))
 
 
 async def _state_rows(
@@ -2767,7 +3079,7 @@ def _declared_pages(
             reason="a folded table was dropped or recreated by a migration: the writer reads that table alone once and publishes its "
             "full",
             ruling="Pace 2026-11-12: reset, schema change, rolling upgrade; Pace 2026-11-23: a schema change starts the table fresh, "
-            "one read of it from L3 (design-pod-delta-files decision 12)",
+            "one read of it from L3 (docs/design-pod-delta-files.md decision 12)",
             proof="packages/core/tests/unit/collections/test_delta_fold.py::test_the_writer_reads_l3_whole_only_for_a_table_owed_a_rebuild",
             speed="packages/core/tests/integration/test_delta_fold_rebuild_streams_live.py::test_rebuild_streams_speed_at_real_size",
         )
@@ -2777,7 +3089,7 @@ def _declared_pages(
         reason="no full on the delta-files volume holds the table (a lost volume, a new environment), or it was reset: the writer "
         "reads it once and publishes its full; copies wait for that, never reading L3 whole",
         ruling="Pace 2026-11-12: the one full load is a true no-data cold start; Pace 2026-11-23: with only L3 left the writer "
-        "rebuilds the full, once (design-pod-delta-files decisions 12 and 14); Pace 2026-11-25: several tables and states read at once",
+        "rebuilds the full, once (docs/design-pod-delta-files.md decisions 12 and 14); Pace 2026-11-25: several tables and states read at once",
         proof="packages/core/tests/unit/collections/test_delta_fold.py::test_the_writer_reads_l3_whole_only_for_a_table_owed_a_rebuild",
         speed="packages/core/tests/integration/test_delta_fold_rebuild_streams_live.py::test_rebuild_streams_speed_at_real_size",
     )
@@ -2877,12 +3189,13 @@ def _cold_start_pages(
             types=types,
             page_size=reader.page_size,
             lead_array=_lead_array(table),
+            table=table.name,
         ),
         kind="cold_start",
         reason="no full on the delta-files volume holds the table (a lost volume, a new environment), or it was reset: the writer "
         "reads it once and publishes its full; copies wait for that, never reading L3 whole",
         ruling="Pace 2026-11-12: the one full load is a true no-data cold start; Pace 2026-11-23: with only L3 left the writer "
-        "rebuilds the full, once (design-pod-delta-files decisions 12 and 14); Pace 2026-11-25: several tables and states read at once",
+        "rebuilds the full, once (docs/design-pod-delta-files.md decisions 12 and 14); Pace 2026-11-25: several tables and states read at once",
         proof="packages/core/tests/unit/collections/test_delta_fold.py::test_the_writer_reads_l3_whole_only_for_a_table_owed_a_rebuild",
         speed="packages/core/tests/integration/test_delta_fold_rebuild_streams_live.py::test_rebuild_streams_speed_at_real_size",
     )
@@ -2911,12 +3224,13 @@ def _schema_change_pages(
             types=types,
             page_size=reader.page_size,
             lead_array=_lead_array(table),
+            table=table.name,
         ),
         kind="schema_change",
         reason="a folded table was dropped or recreated by a migration: the writer reads that table alone once and publishes its "
         "full",
         ruling="Pace 2026-11-12: reset, schema change, rolling upgrade; Pace 2026-11-23: a schema change starts the table fresh, "
-        "one read of it from L3 (design-pod-delta-files decision 12)",
+        "one read of it from L3 (docs/design-pod-delta-files.md decision 12)",
         proof="packages/core/tests/unit/collections/test_delta_fold.py::test_the_writer_reads_l3_whole_only_for_a_table_owed_a_rebuild",
         speed="packages/core/tests/integration/test_delta_fold_rebuild_streams_live.py::test_rebuild_streams_speed_at_real_size",
     )
@@ -3680,6 +3994,113 @@ def recovery_round(
             continue
         deleted += 1
     return ("recovered", published.name, len(by_scope), deleted, _full_bytes(base, published, (table.name,)), covered)
+
+
+def _quiet_entry(
+    entry: FullTable, incarnation: str, first_seq: int, last_seq: int, newest: int
+) -> FullTable | Literal["aged_out"] | None:
+    """a table's entry moved to the log's head when the log vouches nothing of it changed since its oldest version;
+    ``"aged_out"`` when the log's retention passed that version (nobody can say); None when it stays as it is (an
+    epoch of it after its floor, folded as usual; the head no further; another incarnation, the start's recovery).
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param first_seq: the log's oldest sequence
+    :ptype first_seq: int
+    :param last_seq: the log's newest sequence, read before ``newest``
+    :ptype last_seq: int
+    :param newest: the sequence of the table's newest epoch, ``0`` for none
+    :ptype newest: int
+    :return: the moved entry, ``"aged_out"``, or None
+    :rtype: FullTable | str | None
+    """
+    seqs: list[int] = []
+    for version in (entry.version, *(part.version for part in entry.parts)):
+        parsed = split_generation_token(version)
+        if parsed is None or parsed[0] != incarnation:
+            return None
+        seqs.append(parsed[1])
+    floor = min(seqs)
+    if last_seq <= floor:
+        return None
+    if first_seq > floor + 1:
+        # the quiet_after rule a copy judges by: the epoch after the floor is gone
+        return "aged_out"
+    if newest > floor:
+        return None
+    head = f"{incarnation}:{last_seq}"
+    return replace(entry, version=head, parts=tuple(replace(part, version=head) for part in entry.parts))
+
+
+def quiet_round(
+    root: str,
+    term: int,
+    log_state: tuple[str, int, int],
+    newest: tuple[tuple[str, int], ...],
+    busy: tuple[str, ...],
+) -> tuple[Any, ...]:
+    """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
+    judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
+    manifest published at the writer's term when any moved, every part file as it was; the manifests older than the
+    previous deleted, never a part (a copy loading an older full keeps its parts until a fold's publish lets them go).
+
+    Plain data in and out (:mod:`~threetears.core.process_workers`): names and versions, never rows.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param term: the writer's term
+    :ptype term: int
+    :param log_state: the log's ``(incarnation, first_seq, last_seq)``, read before the newest epochs
+    :ptype log_state: tuple[str, int, int]
+    :param newest: each judged table's ``(table, its newest epoch's sequence)``; a table not named is not judged
+    :ptype newest: tuple[tuple[str, int], ...]
+    :param busy: the judged tables with a change open (:meth:`DeltaFolds._unfolded_or_in_flight`): never moved, still
+        judged aged out
+    :ptype busy: tuple[str, ...]
+    :return: ``(outcome, manifest, moved, aged)``: ``"advanced"``, ``"quiet"``, ``"stale"`` or ``"no_full"``; the
+        manifest published (or the current one); the tables moved; the tables whose full the log aged past
+    :rtype: tuple
+    """
+    base = Path(root)
+    current = current_full_manifest(base)
+    if current is None:
+        return ("no_full", "", (), ())
+    if current.term > term:
+        return ("stale", current.name, (), ())
+    incarnation, first_seq, last_seq = log_state
+    tables_now = dict(current.tables)
+    moved: list[str] = []
+    aged: list[str] = []
+    for name, seq in newest:
+        entry = current.tables.get(name)
+        if entry is None:
+            continue  # not in the full: the rebuild's
+        judged = _quiet_entry(entry, incarnation, first_seq, last_seq, seq)
+        if judged == "aged_out":
+            aged.append(name)
+        elif judged is not None and name not in busy:
+            tables_now[name] = judged
+            moved.append(name)
+    if not moved:
+        return ("quiet", current.name, (), tuple(aged))
+    try:
+        published = publish_full_manifest(base, term=term, tables=tables_now)
+    except StaleTermError:
+        stale = current_full_manifest(base)
+        return ("stale", stale.name if stale is not None else "", (), tuple(aged))
+    for doomed in deletable_full_files(base):
+        if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
+            continue  # a part stays until a fold, rebuild or recovery publishes past it
+        try:
+            (base / doomed).unlink(missing_ok=True)
+        except OSError as error:  # NOSILENT: logged; a later publish lists it again
+            log.warning(
+                "an old full manifest could not be deleted",
+                extra={"extra_data": {"file": doomed, "error": repr(error)}},
+            )
+    return ("advanced", published.name, tuple(moved), tuple(aged))
 
 
 def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[FullPart, ...]:

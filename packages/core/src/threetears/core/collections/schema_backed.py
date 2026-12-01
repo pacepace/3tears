@@ -35,9 +35,10 @@ from __future__ import annotations
 import re
 
 import asyncio
+import hashlib
 import inspect
 import json
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -48,27 +49,42 @@ from uuid import UUID
 import sqlalchemy as sa
 from sqlalchemy import BigInteger, Boolean, DateTime, Integer, Numeric, Text
 from sqlalchemy import Enum as SAEnum
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TSVECTOR
+from sqlalchemy.engine import Dialect
+from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.dialects.postgresql import UUID as PgUUID
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import TextClause, UnaryExpression
 
 from threetears.interfaces.keyed.keys import (
     DeclaredIndex,
+    StampedTable,
     TableKey,
     not_null_predicate,
     null_predicate,
     register_partial_predicates,
+    register_stamped_table,
     register_table_indexes,
     register_table_keys,
+    register_versioned_table,
     partial_predicate,
+    VersionedTable,
 )
+from threetears.interfaces.keyed.filters import Fragment
 from threetears.interfaces.keyed.rows import DeclaredScope, KeyColumn, KeyColumns
-from threetears.core.backends.arrow_copy import arrow_python_columns, arrow_python_rows, with_constant_columns
+from threetears.core.backends.arrow_copy import (
+    arrow_python_columns,
+    arrow_python_rows,
+    with_constant_columns,
+    with_time_filled,
+    with_typed_constants,
+)
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
 from threetears.core.backends.protocol import (
     ANALYZE_AFTER_ROWS,
     AnalyzingStore,
+    ArrowGoneMarkingStore,
     ArrowWritingStore,
     BulkDeletingStore,
     ManyKeyReadingStore,
@@ -76,6 +92,7 @@ from threetears.core.backends.protocol import (
     BulkDurableStore,
     CopyingStore,
     DurableStore,
+    GoneMarkingStore,
     KeyLedReadingStore,
     LoadFile,
     LoadingStore,
@@ -92,11 +109,14 @@ from threetears.core.backends.schema_sql import (
     build_select_column_list,
     bulk_update_columns,
     coerce_row as _coerce_row_fn,
+    copy_writes,
     decode_l2_value as _decode_l2_value,
     decode_vector as _decode_vector,
     encode_jsonb as encode_jsonb,
     insert_columns_for_data,
+    key_array_type,
     json_default as _json_default,
+    sql_cast,
     upsert_set_columns,
 )
 from threetears.core.backends.sql import SqlL3Backend
@@ -126,11 +146,41 @@ from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, WholeReach, records_changes
 from threetears.core.collections.flush import FlushStrategy
 from threetears.core.collections.l2_order import L2_EPOCH_COLUMN, L2_ORDER_COLUMNS, L2_REVISION_COLUMN
+from threetears.core.collections.l2_shape import L2_CODEC_VERSION, shape_digest
 from threetears.core.declared import whole_read
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
+from threetears.core.ddl.row_epoch import (
+    AppendOnlyWriteError,
+    BUCKET_COLUMN,
+    EPOCH_COLUMN,
+    GONE_COLUMN,
+    RowEpoch,
+    UnstampedWriteError,
+    bucket_epoch_index_name,
+    bucket_split_sql,
+    bucket_sql,
+    key_hash_sql,
+    lane_mark,
+    lane_record,
+    restore_declaration,
+    rising_stamp,
+    scope_epoch_index_name,
+    next_epoch,
+    stamped_restore_declaration,
+    versioned_primary_key_sql,
+)
+from threetears.core.ddl.tenant_moves import (
+    MoveRecord,
+    MoveStamp,
+    moved_columns,
+    moved_epoch_column,
+    moved_from_column,
+)
 from threetears.core.keyset import keyset_pages
+from threetears.core.sql_fragments import quote_identifier
 from threetears.core.entities.base import BaseEntity
 from threetears.core.serialization import resolve_base_type
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 from threetears.observe.metrics import counter
 
 try:
@@ -142,6 +192,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; rail_arrow_type
 
 __all__ = [
     "register_sa_table_indexes",
+    "stamped_values",
     "rail_text",
     "sql_cast",
     "BIGINT_TYPE",
@@ -194,6 +245,38 @@ log = get_logger(__name__)
 #: ``committed_before`` not given (:meth:`SchemaBackedCollection._drop_and_advance`): the change was named by no broker
 #: reply (a reset, a failed load's settle, a key-prefix delete settled after its transaction)
 _NO_REPLY: Final = object()
+
+#: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a change that
+#: left no delta file to apply (:meth:`SchemaBackedCollection._drop_and_advance`): key prefixes dropped here, which
+#: every replica's copy then reads back from L3, counted with the prefixes; and the table dropped whole, every later
+#: read of it asking L3, counted once a drop -- but never a reset's drop: a reset is the job itself, not a slower way
+#: to do one (Pace, 2026-11-29), and ``collection_whole_table_drops_total{why="reset"}`` still counts it
+SLOW_PARTITIONS_DROPPED: Final = "schema_backed.partitions_dropped"
+SLOW_TABLE_DROPPED: Final = "schema_backed.table_dropped"
+
+#: the restore read a versioned table's ``(scope, epoch, key...)`` index serves by its ``(scope, epoch)`` lead, and the
+#: plan test proving it does (the index's own plan_test)
+_RESTORE_READ: Final = "packages/core/src/threetears/core/collections/table_restore.py::_scope_versions"
+_RESTORE_PLAN_TEST: Final = (
+    "packages/core/tests/integration/test_table_restore_plans_live.py::"
+    "test_a_restore_reads_a_scope_through_the_scope_epoch_index"
+)
+
+#: the restore read a stamped table's ``(bucket, epoch)`` index serves, and the plan test proving it does
+_STAMPED_RESTORE_READ: Final = "packages/core/src/threetears/core/collections/table_restore.py::_bucket_rows"
+_STAMPED_RESTORE_PLAN_TEST: Final = (
+    "packages/core/tests/integration/test_table_restore_plans_live.py::"
+    "test_a_restore_reads_a_stamped_table_a_bucket_at_a_time_on_its_own_tablet"
+)
+
+
+#: the cleanup read a versioned table's ``(scope, epoch, key...)`` index serves, and the plan test proving it does (the
+#: index names the restore's as its plan_test: one string a declaration; this one proves cleanup's read)
+_CLEANUP_READ: Final = "packages/core/src/threetears/core/collections/quiet_cleanup.py::QuietCleanup._candidates"
+_CLEANUP_PLAN_TEST: Final = (
+    "packages/core/tests/integration/test_quiet_cleanup_plans_live.py::"
+    "test_cleanup_pages_a_scope_through_the_scope_epoch_index"
+)
 
 
 #: a page of more values than this (rows times the schema's columns) is read-coerced on a worker thread taking turns
@@ -316,27 +399,91 @@ BIGINT_TYPE = "bigint"
 BOOL_TYPE = "bool"
 VECTOR_TYPE = "vector"
 
-#: the SQL type a column's value is cast to where a statement binds it in an array, by its type tag; ``text`` for
-#: every tag not here
-_SQL_CASTS: Final[Mapping[str, str]] = {
+#: the kind of hash (:func:`~threetears.core.ddl.row_epoch.key_hash_sql`) a stamped table's key column of each type tag
+#: feeds its restore bucket; a key column of any other type refuses the table
+_BUCKET_HASH_KINDS: Final[Mapping[str, str]] = {
+    STRING_TYPE: "text",
     UUID_TYPE: "uuid",
-    INT_TYPE: "bigint",
-    BIGINT_TYPE: "bigint",
-    BOOL_TYPE: "boolean",
-    NUMERIC_TYPE: "numeric",
+    INT_TYPE: "int4",
+    BIGINT_TYPE: "int8",
     DATETIMETZ_TYPE: "timestamptz",
+    NUMERIC_TYPE: "numeric",
+    BOOL_TYPE: "bool",
+    ENUM_TYPE: "enum",
+    BYTES_TYPE: "bytea",
+    JSONB_TYPE: "jsonb",
 }
 
 
-def sql_cast(column_type: str) -> str:
-    """the SQL type a value of a column of ``column_type`` is cast to where a statement binds it in an array.
+def stamped_values(schema: TableSchema, values: Mapping[str, Any], *, conn: Any = None) -> dict[str, Any]:
+    """``values`` for a keyed ``UPDATE`` of ``schema``'s table (``threetears.core.keyed.update_keyed``), stamped: a
+    stamped table's (``ROW_STAMPED``) epoch set to ``GREATEST(epoch + 1, <a fresh stamp>)``, as its upsert sets it
+    (``rising_epoch_assignment``), so the row a restore reads by its ``(bucket, epoch)`` index is never one an update
+    left at its older stamp. The stamp is drawn from the caller's transaction when ``conn`` is in one
+    (``CallerTransaction.in_place_epoch``, counted in its ``s_min``), else from the process clock (one statement, its
+    own commit). Unchanged for a table that declares no row epoch.
 
-    :param column_type: the column's type tag
-    :ptype column_type: str
-    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``; ``text`` for a string and every other tag)
-    :rtype: str
+    WHY a helper, not the keyed layer: ``update_keyed`` knows a table by its name alone, and only the schema says it is
+    stamped; an update that left the epoch alone would succeed and be invisible to a restore.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param values: column -> its new value, as ``update_keyed`` takes them
+    :ptype values: Mapping[str, Any]
+    :param conn: the connection the update runs on, or None for the pool
+    :ptype conn: Any
+    :return: the values, the epoch's term added for a stamped table
+    :rtype: dict[str, Any]
+    :raises AppendOnlyWriteError: when the table is versioned (append-only: never updated in place)
     """
-    return _SQL_CASTS.get(column_type, "text")
+    declared = schema.row_epoch
+    if declared is None:
+        return dict(values)
+    if declared.versions:
+        raise AppendOnlyWriteError(f"stamped_values: {schema.name} is versioned (append-only), never updated in place")
+    stamp = CallerTransaction.stamp_for(conn, schema.name)
+    # a RisingStamp, not a bare Fragment: update_keyed reads the stamp off it and sends it as the write's s_min
+    stamped = {**values, EPOCH_COLUMN: rising_stamp(stamp, quote_identifier(EPOCH_COLUMN))}
+    for name in schema.moveable:
+        if name in values:
+            stamped.update(_moved_values(schema, name, values[name], stamp))
+    return stamped
+
+
+def _moved_values(schema: TableSchema, name: str, new: Any, stamp: int) -> dict[str, Fragment]:
+    """a keyed ``UPDATE``'s values for a moveable column's two L3-only columns (:mod:`~threetears.core.ddl.tenant_moves`):
+    the row's old value and the update's rising stamp, set only when the column's value changes. In the same statement
+    as the column's own value, from the row as it was (an ``UPDATE``'s right-hand sides read the old row).
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param name: the moveable column
+    :ptype name: str
+    :param new: the value the update sets it to
+    :ptype new: Any
+    :param stamp: the update's stamp, as its epoch's value carries it
+    :ptype stamp: int
+    :return: ``{<name>_moved_from: ..., <name>_moved_epoch: ...}``
+    :rtype: dict[str, Fragment]
+    :raises ValueError: when the new value is an expression (a move is judged against a bound value)
+    """
+    if isinstance(new, Fragment):
+        raise ValueError(f"{schema.name}.{name} is moveable: set it to a value, not an expression, so a move is seen")
+    column = quote_identifier(name)
+    moved_from = quote_identifier(moved_from_column(name))
+    moved_epoch = quote_identifier(moved_epoch_column(name))
+    moving = f"{column} IS DISTINCT FROM $1::{sql_cast(schema.column(name).column_type)}"
+    return {
+        moved_from_column(name): Fragment(f"CASE WHEN {moving} THEN {column} ELSE {moved_from} END", (new,)),
+        # the same rising stamp as the epoch's own (rising_stamp), so a write that moved the row returns
+        # moved_epoch = epoch
+        # a MoveStamp: update_keyed reads the table's moves off it and appends them in the same statement
+        moved_epoch_column(name): MoveStamp(
+            f"CASE WHEN {moving} THEN GREATEST({quote_identifier(EPOCH_COLUMN)} + 1, $2::bigint) ELSE {moved_epoch} END",
+            (new, stamp),
+            record=schema.move_record,
+        ),
+    }
 
 
 # the rail's Arrow types live here, beside the type tags, rather than in complete_copy (which re-exports them): a
@@ -362,6 +509,10 @@ def rail_text(column_type: str) -> bool:
 
 #: the prefix of the columns the rail's proxy answers as aware datetimes (``nats_proxy.deserialize_row``)
 _DATED_PREFIX: Final = "date_"
+
+#: the stamp column a row is created at: an upsert's conflict clause never sets it (immutable), and a versioned table's
+#: append keeps the one a row carries, the key's first version's, which its writer carried forward (``save_rows``)
+_CREATED: Final = "date_created"
 
 
 def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
@@ -407,7 +558,7 @@ def rail_arrow_types(columns: Sequence[Any]) -> dict[str, Any]:
     return types
 
 
-# what a delta file may hold of a column's database default (design-pod-delta-files.md, decision 20): the file is
+# what a delta file may hold of a column's database default (docs/design-pod-delta-files.md, decision 20): the file is
 # written before the commit, so it holds only what 3tears knows without the database's answer. A plain literal of the
 # column's own type is a fixed value, written into the file's row as the rail answers it; anything else -- a function
 # (now(), gen_random_uuid()), a sequence (nextval), an expression, a literal 3tears does not read exactly -- is the
@@ -997,21 +1148,18 @@ class Column:
         bleed class of bug.
 
         **A partition column whose value is DERIVED from another column
-        can move, and no generated statement can move it.** ``namespaces
-        .row_scope`` is the live example -- it is ``platform`` exactly
-        when ``customer_id IS NULL`` -- so a row that gains a customer
-        changes its own primary key. :func:`~threetears.core.backends
-        .schema_sql.build_insert_sql` nominates the PK as its ``ON
-        CONFLICT`` arbiter, which then does not name the stored row,
-        while any SECONDARY unique index on the bare entity id still
-        does: the write becomes an unretryable ``UniqueViolationError``
-        rather than a conflict the upsert resolves. Such a move has to
-        be an explicit, deliberate method on the owning Collection
-        (:meth:`~threetears.agent.acl.NamespaceCollection.rescope`) --
-        it is deliberately NOT handled here, because a generic
-        "reconcile a conflicting id into whatever partition the writer
-        asked for" is precisely the cross-partition bleed the composite
-        key exists to prevent.
+        can move, and no generated statement can move it.** A row that
+        gains the other value changes its own primary key:
+        :func:`~threetears.core.backends.schema_sql.build_insert_sql`
+        nominates the PK as its ``ON CONFLICT`` arbiter, which then does
+        not name the stored row, while any SECONDARY unique index on the
+        bare entity id still does: the write becomes an unretryable
+        ``UniqueViolationError`` rather than a conflict the upsert
+        resolves. A column that must move is no partition column: key
+        the table by the entity id and declare the column moveable
+        (``TableSchema.moveable``, :mod:`~threetears.core.ddl.tenant_moves`),
+        as ``namespaces.row_scope`` is since agent_acl v007
+        (:meth:`~threetears.agent.acl.NamespaceCollection.rescope`).
     :cvar nullable: when ``True``, missing values default to ``None``;
         ignored when ``partition=True`` (partition columns must be
         non-null by construction)
@@ -1185,10 +1333,10 @@ def _servable_index(
     """
     if not plain:
         return None
-    predicate = (frozenset(), frozenset()) if where is None else partial_predicate(where)
+    predicate = (frozenset(), frozenset(), frozenset()) if where is None else partial_predicate(where)
     if predicate is None:
         return None
-    stated, guarded = predicate
+    stated, guarded, live = predicate
     return DeclaredIndex(
         name,
         tuple(column for column, _ in columns),
@@ -1196,6 +1344,7 @@ def _servable_index(
         stated=stated,
         guarded=guarded,
         unique=unique,
+        live=live,
     )
 
 
@@ -1313,15 +1462,23 @@ class TableSchema:
     :cvar delta_keep: the rows of each state a full of the table keeps when the writer folds its delta files
         (:class:`~threetears.core.collections.delta_keep.DeltaKeepRule`, a subclass: it crosses to the fold's worker
         process as its name); None keeps every row. Read only for a table that opts in (:attr:`delta_files`): the
-        same rule the table's copy keeps by, so a full holds what a copy holds (``design-pod-delta-files.md``,
+        same rule the table's copy keeps by, so a full holds what a copy holds (``docs/design-pod-delta-files.md``,
         decision 13)
     :cvar delta_scope: for a table that opts in to delta files and whose key does not name a row's state (AP results,
         keyed by the race, ``office_key``, with the state in ``join_state_code``), the row column holding the state: a
         delete marker carries the key alone otherwise, and fulls are cut per state, so each of the table's deletes
         names the state of the keys it deletes (``delete_rows(..., delta_scope=...)``), the marker carries it in this
-        column, and the fold files the delete under that state's part (``design-pod-delta-files.md``, decision 27). A
+        column, and the fold files the delete under that state's part (``docs/design-pod-delta-files.md``, decision 27). A
         delete naming no state is refused before it reaches L3. None: the key names the state, or the table is not cut
         per state
+    :cvar delta_state_scope: for a table that opts in to delta files, the state each row is of as the writer's seqlock
+        names it, ``(column, prefix)`` (the form of a copy's
+        :attr:`~threetears.core.collections.copy_follower.FollowedTable.scope`, ``("join_state_code", "state:")``):
+        its column a key column, or :attr:`delta_scope` (so every delete marker carries it too). Declared, each commit
+        reads the states it wrote off its delta file's rows and its record names every one of them, marked complete
+        (:data:`~threetears.core.collections.epoch_change.EVERY_STATE_NAMED`), so a copy that finds the file gone
+        reloads only those states from the full (``docs/design-pod-delta-files.md``, decision 54 (c)). None: a record's
+        states are never known complete, and a copy reloads the whole table
     :cvar cas_null_safe: opt in to a NULL-safe compare-and-swap fence
         that also covers the FIRST write of a row. default ``False``,
         which leaves every existing schema's emitted SQL untouched.
@@ -1415,12 +1572,32 @@ class TableSchema:
     # the row column a delete marker carries the row's state in, for a table whose key does not name it (decision 27):
     # the table's declared state column (DeclaredScope), the one a local copy's state read is pinned by
     delta_scope: Annotated[str | None, DeclaredScope] = None
+    # the state each row is of, (column, prefix): a commit's record names every state its file's rows are of (decision 54)
+    delta_state_scope: tuple[str, str] | None = None
+    # every row carries the epoch of the write that left it (threetears.core.ddl.row_epoch): row_versions(scope) keeps a
+    # version a write, the epoch the last column of the stored key; ROW_STAMPED keeps one row a key, stamped. The
+    # column is added when not declared; every write of the table stamps it, and a write without it is refused
+    row_epoch: RowEpoch | None = None
+    # the columns a write may move a row's tenant by, in place (threetears.core.ddl.tenant_moves): a stamped table's
+    # tenancy (invalidation) columns that can change. Each gets its L3-only <column>_moved_from and _moved_epoch, which
+    # the write that moves the row fills in the same statement, and the statement appends the move to the moves table
+    # (threetears_tenant_moves, in the table's schema), so the tenant it left hears of it live and on a restore
+    moveable: tuple[str, ...] = ()
+    # the columns, beyond the key, whose values every change of a row names (BaseCollection.invalidation_columns, read
+    # by the collection class from here as it reads tenancy): a stamped or versioned table's restore declaration names
+    # them, so a restore's records and the epoch-range readers carry each one, as the change notes did until 0.95. A
+    # class over a table that carries an epoch declares them here, not on the class (refused there)
+    invalidation_columns: tuple[str, ...] = ()
 
     _pk_columns: KeyColumns = field(init=False, repr=False)
+    # the key the table stores rows by: the primary key, then the epoch for a versioned table (row_epoch)
+    _stored_key: KeyColumns = field(init=False, repr=False)
     _by_name: dict[str, Column] = field(init=False, repr=False)
     # each column's fixed database default, for a table that opts in to delta files (TableSchema.delta_file_defaults)
     _delta_defaults: dict[str, Any] = field(init=False, repr=False, compare=False)
     _partition_column: str | None = field(init=False, repr=False)
+    # the digest of what this table's L2 entries are (threetears.core.collections.l2_shape), computed once here
+    _l2_shape: bytes = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """validate + index the schema after construction.
@@ -1440,6 +1617,12 @@ class TableSchema:
         if self.l1_eviction is not None:
             # declared where the table is declared: every L1 and the cache metrics read it by the table's name
             declare_l1_table(self.name, self.l1_eviction)
+        if self.row_epoch is not None:
+            # before anything reads the columns or the indexes: the epoch column and the (scope, epoch) index are
+            # the table's own, added where not declared
+            self._declare_row_epoch()
+        self._refuse_unsound_moveable()
+        self._refuse_unsound_invalidation_columns()
         if self.delta_files:
             # refused where it is declared, not at the first write: a column no file can type would refuse every one
             rail_arrow_types(self.columns)
@@ -1448,6 +1631,8 @@ class TableSchema:
         pk_cols: tuple[str, ...] = (pk,) if isinstance(pk, str) else tuple(pk)
         if self.delta_scope is not None:
             self._check_delta_scope(pk_cols)
+        if self.delta_state_scope is not None:
+            self._check_delta_state_scope(pk_cols)
         # coerce partition columns to immutable so callers do not have
         # to declare both flags. partition columns identify the slot a
         # row belongs to; mutating the value would corrupt the partition
@@ -1492,10 +1677,11 @@ class TableSchema:
                 f"row uniqueness through the partition",
             )
         by_name = {c.name: c for c in coerced_columns}
-        if len(pk_cols) > MAX_INDEX_COLUMNS:
+        stored_key = (*pk_cols, EPOCH_COLUMN) if self.row_epoch is not None and self.row_epoch.versions else pk_cols
+        if len(stored_key) > MAX_INDEX_COLUMNS:
             raise ValueError(
-                f"TableSchema(name={self.name!r}): primary_key lists {len(pk_cols)} columns; "
-                f"YugabyteDB indexes at most {MAX_INDEX_COLUMNS}",
+                f"TableSchema(name={self.name!r}): primary_key lists {len(stored_key)} columns"
+                f"{' with the epoch' if stored_key != pk_cols else ''}; YugabyteDB indexes at most {MAX_INDEX_COLUMNS}",
             )
         for pk_col in pk_cols:
             if pk_col not in by_name:
@@ -1510,8 +1696,10 @@ class TableSchema:
         # attributes
         object.__setattr__(self, "columns", coerced_columns)
         object.__setattr__(self, "_pk_columns", pk_cols)
+        object.__setattr__(self, "_stored_key", stored_key)
         object.__setattr__(self, "_by_name", by_name)
         object.__setattr__(self, "_partition_column", partition_column)
+        object.__setattr__(self, "_l2_shape", shape_digest(self._l2_shape_inputs()))
         # v0.8.0 cross-field validators. placed AFTER ``_by_name`` is
         # installed because they reference the indexed column map.
         for fk in self.foreign_keys:
@@ -1523,7 +1711,8 @@ class TableSchema:
                     )
         for idx in self.indexes:
             for col_name in idx.columns:
-                if col_name not in by_name:
+                # a stamped table's bucket column is the L3 table's alone, declared with its restore index
+                if col_name not in by_name and not (col_name == BUCKET_COLUMN and self._stamped()):
                     raise ValueError(
                         f"TableSchema(name={self.name!r}): index name={idx.name!r} "
                         f"references col={col_name!r} which is not declared in columns",
@@ -1560,13 +1749,322 @@ class TableSchema:
             )
         self._validate_cas_null_safe(pk_cols, by_name)
         self._validate_l2_order(pk_cols, by_name)
-        # the keys a keyset read of this table must hold (its order and pins), for the pagers' run-time refusal
-        register_table_keys(self.name, self._declared_keys(pk_cols, partition_column))
+        # the keys a keyset read of this table must hold (its order and pins), for the pagers' run-time refusal. A
+        # versioned table's stored key holds a version a write; every keyed read of it sees only each key's newest
+        # live version (keys.newest_relation), so among the rows a read sees its key alone is unique too
+        register_table_keys(self.name, self._declared_keys(stored_key, partition_column))
+        if stored_key != pk_cols:
+            register_table_keys(self.name, self._declared_keys(pk_cols, partition_column))
+            register_versioned_table(self._versioned_table(pk_cols))
         # the indexes a keyed read of it names to YugabyteDB, whose planner prefers the primary key (keys.serving_index)
-        register_table_indexes(self.name, self._declared_indexes(pk_cols))
+        register_table_indexes(self.name, self._declared_indexes(stored_key))
         # the texts its partial indexes' predicates name, which a keyed read pinning them writes as literals, so a
         # generic plan can prove the predicate (keys.register_partial_predicates)
         register_partial_predicates(self.name, (index.where for index in self.indexes if index.where is not None))
+        if self._stamped():
+            # every shared keyed read of it answers its live rows alone and its declared columns, never its L3 restore
+            # bucket (keys.StampedTable): a delete marks a row gone in place, so a restore hears it
+            register_stamped_table(
+                StampedTable(
+                    self.name,
+                    GONE_COLUMN,
+                    tuple(column.name for column in self.columns if column.name != GONE_COLUMN),
+                )
+            )
+
+    def _declare_row_epoch(self) -> None:
+        """give a table that declares a row epoch its epoch column where not declared, and a versioned one its
+        ``(scope, epoch, key...)`` index; refuse what cannot hold beside it. Two reads use the index, a scope at a
+        time: a restore of a lost change log reads its ``(scope, epoch)`` lead
+        (:mod:`~threetears.core.collections.table_restore`), and quiet-time cleanup pages a scope's versions by the whole
+        of it (:mod:`~threetears.core.collections.quiet_cleanup`).
+
+        The column is ``BIGINT NOT NULL`` with no default: a write that bypasses 3tears and leaves it out is refused by
+        the database. On a versioned table it is part of the stored key, so it is immutable (never in an upsert's
+        ``SET``); on a stamped one each write sets it.
+
+        A versioned table keeps a version of a key a write, so the key alone is unique no longer: a unique constraint
+        or a unique index would refuse the second version, a compare-and-swap fence or the L2 order would fence one
+        version against another. Each is refused where it is declared.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the epoch column is declared otherwise than as above, or named in the primary key; or,
+            versioned, the scope column is not declared, or the table declares any of the above
+        """
+        declared = self.row_epoch
+        assert declared is not None  # noqa: S101 -- called only when declared
+        versions = declared.versions
+        pk = self.primary_key
+        if EPOCH_COLUMN in ((pk,) if isinstance(pk, str) else tuple(pk)):
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): {EPOCH_COLUMN!r} is not named in primary_key: a versioned table "
+                "stores rows by the key and then the epoch on its own, a stamped one by the key alone"
+            )
+        expected = Column(EPOCH_COLUMN, BIGINT_TYPE, immutable=versions, nullable=False)
+        held = next((column for column in self.columns if column.name == EPOCH_COLUMN), None)
+        if held is None:
+            object.__setattr__(self, "columns", [*self.columns, expected])
+        elif held != expected:
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): its {EPOCH_COLUMN!r} column must be {expected!r} (or left out, "
+                f"and it is added so): a BIGINT NOT NULL with no default, so a write that leaves it out is refused, "
+                f"immutable on a versioned table"
+            )
+        if not versions:
+            self._declare_stamped_gone()
+            self._declare_bucket_index()
+            return
+        # the "gone" marker's flag: a delete appends the key's version at its epoch with it set (append-only L3, chunk 2)
+        gone = Column(GONE_COLUMN, BOOL_TYPE, immutable=True, nullable=False, server_default="false")
+        held_gone = next((column for column in self.columns if column.name == GONE_COLUMN), None)
+        if held_gone is None:
+            object.__setattr__(self, "columns", [*self.columns, gone])
+        elif held_gone != gone:
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): its {GONE_COLUMN!r} column must be {gone!r} (or left out, and it "
+                f"is added so): a delete appends the key's version with it set, and a write that leaves it out writes "
+                f"a live version"
+            )
+        scope = declared.scope
+        if scope is None or not any(column.name == scope for column in self.columns):
+            raise ValueError(f"TableSchema(name={self.name!r}): row_versions scope {scope!r} is not one of its columns")
+        refused = [
+            (self.cas_column is not None, f"cas_column={self.cas_column!r}"),
+            (self.cas_null_safe, "cas_null_safe=True"),
+            (any(column.name in L2_ORDER_COLUMNS for column in self.columns), "the L2 order columns"),
+            (bool(self.unique_constraints), "a unique constraint"),
+            (any(index.unique for index in self.indexes), "a unique index"),
+        ]
+        for refuse, what in refused:
+            if refuse:
+                raise ValueError(
+                    f"TableSchema(name={self.name!r}): row_versions with {what}: each write keeps its own version of "
+                    "a key, so the key alone is unique no longer and one version cannot be fenced against another"
+                )
+        name = scope_epoch_index_name(self.name)
+        if not any(index.name == name for index in self.indexes):
+            # ONE index serves both reads (no second index a write keeps up). WHY the scope leads, hashed on
+            # YugabyteDB (its default for a first column): the epochs rise, so an index led by them sends every insert
+            # to the last tablet; led by the scope, the rising end spreads across scopes, and a restore reads one
+            # scope's versions since X as one range of the (scope, epoch) lead (design-append-only-l3.md, decision 3).
+            # WHY the key after the epoch: cleanup pages a scope's versions in (epoch, key) order, and one write
+            # statement stamps all its rows alike (a load from files, tens of thousands in one scope), so only the key
+            # orders a page inside one epoch without sorting the whole of it. The plan tests: the restore's
+            # (_RESTORE_PLAN_TEST, named here) and cleanup's (_CLEANUP_PLAN_TEST), each asking for this index
+            keyed = tuple(column for column in ((pk,) if isinstance(pk, str) else tuple(pk)) if column != scope)
+            versions_index = Index(
+                name,
+                scope,
+                EPOCH_COLUMN,
+                *keyed,
+                purpose=(_RESTORE_READ, _CLEANUP_READ),
+                plan_test=_RESTORE_PLAN_TEST,
+                reason=(
+                    "a lost change log is rebuilt from each scope's versions since the keeper's mark, and cleanup pages "
+                    "a scope's versions by (epoch, key), the key ordering one write's many rows"
+                ),
+            )
+            object.__setattr__(self, "indexes", (*self.indexes, versions_index))
+
+    def _declare_stamped_gone(self) -> None:
+        """give a stamped table its "gone" flag: a delete of a key updates its row in place, the flag set and the epoch
+        risen (``GREATEST(epoch + 1, <the delete's stamp>)``), never a ``DELETE`` (append-only L3, decision 2: "deletes
+        become markers everywhere, because a real delete leaves nothing for a restore to find"). One row a key, as
+        before: the restore's bucket read (:mod:`~threetears.core.collections.table_restore`) finds it, every shared
+        keyed read skips it (``keys.StampedTable``), every write of the key sets it false again
+        (:meth:`SchemaBackedCollection._epoch_stamp`), and quiet-time cleanup removes it, by key, once it is below the
+        restore window (:func:`~threetears.core.collections.stamped_cleanup.clear_stamped_gone`).
+
+        ``BOOLEAN NOT NULL DEFAULT false``, mutable. WHY no ``CHECK`` beside it (a versioned table's ``<table>_live``):
+        a gone row keeps every column its last write left, so no required column is ever missing from one; the
+        versioned table's marker is a new row carrying the key alone.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table declares a ``gone`` column of another shape
+        """
+        gone = Column(GONE_COLUMN, BOOL_TYPE, nullable=False, server_default="false")
+        held = next((column for column in self.columns if column.name == GONE_COLUMN), None)
+        if held is None:
+            object.__setattr__(self, "columns", [*self.columns, gone])
+        elif held != gone:
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): its {GONE_COLUMN!r} column must be {gone!r} (or left out, and it "
+                f"is added so): a delete marks the key's row gone in place, and every write of the key sets it false"
+            )
+
+    def _declare_bucket_index(self) -> None:
+        """give a stamped table its ``(bucket, epoch)`` index, the read a restore of a lost change log makes of it a
+        bucket at a time (:mod:`~threetears.core.collections.table_restore`). The bucket column is the L3 table's alone
+        (:data:`~threetears.core.ddl.row_epoch.BUCKET_COLUMN`, rendered by :meth:`_sqlalchemy_table` when stored): no
+        cache, entity or write names it.
+
+        WHY a stored generated column, not an expression index: the keyed helpers, the declared indexes and the
+        no-whole-reads rule all know an index by its columns, so a read pinning ``epoch_bucket = $1`` is one range of a
+        declared index, judged keyed like any other; an expression index serves only a read that repeats its
+        expression word for word, which none of them can check. Both engines store a generated column (Postgres 12+,
+        YugabyteDB 2.25+).
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when a key column's type has no hash a bucket can be made of
+        """
+        self._bucket_expression()  # refused where declared: a key no bucket can hash refuses the table
+        name = bucket_epoch_index_name(self.name)
+        if any(index.name == name for index in self.indexes):
+            return
+        # WHY the bucket leads, range-sharded on YugabyteDB (``asc``) and split a tablet a bucket (create_statements):
+        # the epochs rise, so an index led by them sends every write to the last tablet; led by the bucket, the rising
+        # end is spread over RESTORE_BUCKETS tablets, and a restore reads one bucket's rows since X as one range
+        restore = Index(
+            name,
+            BUCKET_COLUMN,
+            EPOCH_COLUMN,
+            asc=BUCKET_COLUMN,
+            purpose=_STAMPED_RESTORE_READ,
+            plan_test=_STAMPED_RESTORE_PLAN_TEST,
+            reason="a lost change log is rebuilt from each bucket's rows stamped since the keeper's mark",
+        )
+        object.__setattr__(self, "indexes", (*self.indexes, restore))
+
+    def _stamped(self) -> bool:
+        """whether this is a stamped table (``ROW_STAMPED``: one row a key, updated in place).
+
+        :return: whether it is
+        :rtype: bool
+        """
+        return self.row_epoch is not None and not self.row_epoch.versions
+
+    def _refuse_unsound_moveable(self) -> None:
+        """refuse a :attr:`moveable` declaration no write could keep (:mod:`~threetears.core.ddl.tenant_moves`).
+
+        Only a stamped table moves a row in place: a versioned one appends the key's new version, whose record names
+        its own tenant, and an unstamped one has no epoch a restore reads it by. Each moveable column is declared, is
+        not a key column (a row moved by its key is another row), and no declared column takes either of its L3-only
+        names.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the declaration is any of the above
+        """
+        if not self.moveable:
+            return
+        if not self._stamped():
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): moveable={self.moveable!r} on a table that is not ROW_STAMPED: only a "
+                "stamped table's write moves a row between tenants in place"
+            )
+        pk = self.primary_key
+        keys = (pk,) if isinstance(pk, str) else tuple(pk)
+        declared = {column.name for column in self.columns}
+        for name in self.moveable:
+            if name not in declared:
+                raise ValueError(f"TableSchema(name={self.name!r}): moveable column {name!r} is not one of its columns")
+            if name in keys:
+                raise ValueError(f"TableSchema(name={self.name!r}): moveable column {name!r} is a key column")
+            taken = [each for each in moved_columns(name) if each in declared]
+            if taken:
+                raise ValueError(
+                    f"TableSchema(name={self.name!r}): {taken[0]!r} is the L3-only column moveable {name!r} carries; "
+                    "declare no column of that name"
+                )
+        if len(set(self.moveable)) != len(self.moveable):
+            raise ValueError(f"TableSchema(name={self.name!r}): moveable names a column twice: {self.moveable!r}")
+
+    def _refuse_unsound_invalidation_columns(self) -> None:
+        """refuse an :attr:`invalidation_columns` declaration no change could name: a column not declared, or one named
+        twice.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the declaration is either
+        """
+        if not isinstance(self.invalidation_columns, tuple) or not all(
+            isinstance(name, str) and name for name in self.invalidation_columns
+        ):
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): invalidation_columns must be a tuple of column names; got "
+                f"{self.invalidation_columns!r}"
+            )
+        declared = {column.name for column in self.columns}
+        for name in self.invalidation_columns:
+            if name not in declared:
+                raise ValueError(
+                    f"TableSchema(name={self.name!r}): invalidation column {name!r} is not one of its columns"
+                )
+        if len(set(self.invalidation_columns)) != len(self.invalidation_columns):
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): invalidation_columns names a column twice: "
+                f"{self.invalidation_columns!r}"
+            )
+
+    @property
+    def moved_from_columns(self) -> tuple[tuple[str, str, str], ...]:
+        """each :attr:`moveable` column with its two L3-only columns: ``(column, moved_from, moved_epoch)``.
+
+        :return: them, in declared order
+        :rtype: tuple[tuple[str, str, str], ...]
+        """
+        return tuple((name, *moved_columns(name)) for name in self.moveable)
+
+    @property
+    def move_record(self) -> MoveRecord | None:
+        """what a write that moves this table's row appends to the moves table (:mod:`~threetears.core.ddl.
+        tenant_moves`): its key, its tenancy and the columns its restore declaration names, of which those a write may
+        move. None for a table no write moves (no :attr:`moveable` column among the columns a record carries: a key
+        alone, on ``_all`` or its tenant, is what every follower of it hears).
+
+        :return: the record, or None
+        :rtype: MoveRecord | None
+        """
+        if not self.moveable or self.row_epoch is None or self.row_epoch.versions:
+            return None
+        tenant = self.tenancy.column if self.tenancy.kind == "column" else None
+        # the columns the restore declaration names (row_epoch.invalidation_columns_of): declared, then the tenant's
+        columns = tuple(dict.fromkeys((*self.invalidation_columns, *((tenant,) if tenant else ()))))
+        moved = tuple(column for column in columns if column in self.moveable)
+        if not moved:
+            return None
+        return MoveRecord(
+            table=self.name,
+            keys=tuple(self._pk_columns),
+            instants=tuple(name for name in self._pk_columns if self._by_name[name].column_type == DATETIMETZ_TYPE),
+            tenant_column=tenant,
+            columns=columns,
+            moved=moved,
+        )
+
+    def _bucket_expression(self) -> str:
+        """a stamped table's :data:`~threetears.core.ddl.row_epoch.BUCKET_COLUMN` expression, from its key columns.
+
+        :return: the expression
+        :rtype: str
+        :raises ValueError: when a key column's type has no hash a bucket can be made of
+        """
+        pk = self.primary_key
+        keys = (pk,) if isinstance(pk, str) else tuple(pk)
+        return bucket_sql(tuple(key_hash_sql(quote_identifier(key), self.bucket_hash_kind(key)) for key in keys))
+
+    def bucket_hash_kind(self, key: str) -> str:
+        """the kind of hash (:func:`~threetears.core.ddl.row_epoch.key_hash_sql`) a stamped table's key column feeds
+        its restore bucket: what its bucket is made of, and what a migration that stamps the table later names it by
+        (``threetears.core.data.migrations.stamp_tables.stamping_table_of``).
+
+        :param key: a key column
+        :ptype key: str
+        :return: the kind (``uuid``, ``text``, ...)
+        :rtype: str
+        :raises ValueError: when the column is not declared, or its type has no hash a bucket can be made of
+        """
+        column = next((column for column in self.columns if column.name == key), None)
+        kind = None if column is None else _BUCKET_HASH_KINDS.get(column.column_type)
+        if kind is None:
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): ROW_STAMPED key column {key!r} is of no type a restore bucket "
+                f"can hash ({sorted(_BUCKET_HASH_KINDS)})"
+            )
+        return kind
 
     def _declared_indexes(self, pk_cols: tuple[str, ...]) -> list[DeclaredIndex]:
         """the B-tree indexes a keyed read's pins and order can be served by: the primary key, and each declared index
@@ -1608,6 +2106,44 @@ class TableSchema:
             for constraint in self.unique_constraints
         )
         return indexes
+
+    def _versioned_table(self, pk_cols: tuple[str, ...]) -> VersionedTable:
+        """this versioned table as a read of it sees only each key's newest live version
+        (:func:`~threetears.interfaces.keyed.keys.newest_relation`): its key, the epoch and "gone" columns, the run
+        markers a whole run deleted leaves, found by a prefix of the key holding the scope, each prefix value as text
+        cast from its column's type as the marker's write casts it (``SqlL3Backend._run_marker_statements``), and its
+        reset markers (:meth:`reset_table`), found by the table alone.
+
+        :param pk_cols: the key's columns
+        :ptype pk_cols: tuple[str, ...]
+        :return: the declaration
+        :rtype: VersionedTable
+        """
+        assert self.row_epoch is not None and self.row_epoch.scope is not None  # noqa: S101 -- a versioned table's
+        scope = self.row_epoch.scope
+        # every versioned table's reads cut at its newest reset marker (reset_table, a TRUNCATE's marker), whatever
+        # its key: the run-marker table in its schema holds them
+        resets = RUN_MARKERS_TABLE
+        if scope not in pk_cols:
+            # no prefix of the key names the scope, so no run marker names the table (delete_prefixes refuses one).
+            # Every version of a key holds its scope (a gone marker carries the key's scope, decision 27), so a read's
+            # pin on it is judged inside the newest relation, by the scope's index (VersionedTable.fixed); never a
+            # moveable one (refused on a versioned table today, kept out here all the same)
+            fixed = () if scope in self.moveable else (scope,)
+            return VersionedTable(self.name, pk_cols, EPOCH_COLUMN, GONE_COLUMN, resets=resets, fixed=fixed)
+        texts: list[str] = []
+        for name in pk_cols:
+            kind = key_array_type(self, name)
+            if kind is None:
+                # a prefix reaching this column has no text a marker can hold: no marker names one so long
+                break
+            texts.append(kind.removesuffix("[]"))
+        at = pk_cols.index(scope)
+        if len(texts) <= at:
+            return VersionedTable(self.name, pk_cols, EPOCH_COLUMN, GONE_COLUMN, resets=resets)
+        return VersionedTable(
+            self.name, pk_cols, EPOCH_COLUMN, GONE_COLUMN, RUN_MARKERS_TABLE, at, tuple(texts), resets=resets
+        )
 
     def _declared_keys(self, pk_cols: tuple[str, ...], partition_column: str | None) -> list[TableKey]:
         """the keys this declaration says the table holds: its primary key, each ``UNIQUE`` constraint, each unique
@@ -1718,10 +2254,36 @@ class TableSchema:
                 f"so every delete marker carries it"
             )
 
+    def _check_delta_state_scope(self, pk_cols: tuple[str, ...]) -> None:
+        """refuse a :attr:`delta_state_scope` whose state a delete marker would not carry: then a file's markers could
+        not say their states, and a record would name its states complete without them.
+
+        :param pk_cols: the key columns
+        :ptype pk_cols: tuple[str, ...]
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table does not opt in to delta files, the prefix is empty, or the column is
+            neither a key column nor :attr:`delta_scope`
+        """
+        assert self.delta_state_scope is not None  # noqa: S101 -- the caller's condition
+        column, prefix = self.delta_state_scope
+        if not self.delta_files:
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): delta_state_scope={self.delta_state_scope!r} names the states a "
+                f"delta file's rows are of; only a table that opts in to delta files writes one (delta_files=True)"
+            )
+        if not prefix:
+            raise ValueError(f'TableSchema(name={self.name!r}): delta_state_scope needs a scope prefix ("state:")')
+        if column not in pk_cols and column != self.delta_scope:
+            raise ValueError(
+                f"TableSchema(name={self.name!r}): delta_state_scope's column {column!r} is neither a key column nor "
+                f"delta_scope, so a delete marker would not carry its state"
+            )
+
     def _refuse_undecided(self) -> dict[str, Any]:
         """refuse a table opting in to delta files when the database decides part of what a write leaves: a column
         whose default it computes, a column a trigger maintains, or a guarded write it may skip. The file is written
-        before the commit and cannot know the database's answer (design-pod-delta-files.md, decision 20), so such a
+        before the commit and cannot know the database's answer (docs/design-pod-delta-files.md, decision 20), so such a
         table is refused where it is declared rather than given a file that guesses.
 
         :return: each column's fixed default, as the rail answers it (:attr:`delta_file_defaults`)
@@ -1843,6 +2405,193 @@ class TableSchema:
         """
         return self._pk_columns
 
+    @property
+    def l2_shape(self) -> bytes:
+        """the 8-byte digest of what this table's L2 entries are: the tag every one carries
+        (:mod:`~threetears.core.collections.l2_shape`). Computed once, when the schema is built.
+
+        :return: the digest
+        :rtype: bytes
+        """
+        return self._l2_shape
+
+    def _l2_shape_inputs(self) -> dict[str, Any]:
+        """what the L2 shape tag covers: exactly what changes how an entry decodes or what it means.
+
+        The columns' names, types and order (a vector's width with its type); the row epoch's kind and the move
+        columns (the ``epoch`` and ``gone`` columns a row epoch adds are among the columns); the key and the stored
+        key; and the codec version. Never an index, a comment, a purpose, nullability, a default, a foreign key,
+        tenancy or eviction: none changes an entry, and a change to one must not empty every cache.
+
+        :return: the inputs, JSON-able
+        :rtype: dict[str, Any]
+        """
+        row_epoch = self.row_epoch
+        kind = "plain" if row_epoch is None else ("versioned" if row_epoch.versions else "stamped")
+        return {
+            "codec": L2_CODEC_VERSION,
+            "columns": [[column.name, column.column_type, column.vector_dim] for column in self.columns],
+            "key": list(self._pk_columns),
+            "stored_key": list(self._stored_key),
+            "row_epoch": kind,
+            "moveable": list(self.moveable),
+        }
+
+    @property
+    def stored_key(self) -> KeyColumns:
+        """the columns the table stores rows by, its database primary key: :attr:`pk_columns`, then the epoch for a
+        versioned table (:attr:`row_epoch`), whose key keeps a version a write. What an upsert's ``ON CONFLICT``
+        names; every read and every cache keys rows by :attr:`pk_columns`.
+
+        :return: the columns, in order
+        :rtype: tuple[str, ...]
+        """
+        return self._stored_key
+
+    @property
+    def versioned(self) -> bool:
+        """whether the table keeps a version a write, append-only (:attr:`row_epoch` is ``row_versions``): a write
+        appends the key's new version and a delete appends a "gone" marker, never an upsert or a ``DELETE``.
+
+        :return: whether it does
+        :rtype: bool
+        """
+        return self.row_epoch is not None and self.row_epoch.versions
+
+    @property
+    def gone_marker_columns(self) -> tuple[str, ...]:
+        """the columns a versioned table's "gone" marker carries: the key, the scope (when the key does not name it),
+        the epoch and the gone flag. Empty for any other table.
+
+        :return: the columns, in that order
+        :rtype: tuple[str, ...]
+        """
+        if not self.versioned:
+            return ()
+        assert self.row_epoch is not None and self.row_epoch.scope is not None  # noqa: S101 -- narrowed by versioned
+        scope = () if self.row_epoch.scope in self._pk_columns else (self.row_epoch.scope,)
+        return (*self._pk_columns, *scope, EPOCH_COLUMN, GONE_COLUMN)
+
+    @property
+    def live_only_columns(self) -> tuple[str, ...]:
+        """a versioned table's required columns a "gone" marker leaves out: every ``NOT NULL`` column but the key, the
+        epoch, the gone flag and the scope. Nullable in the stored table, where one ``CHECK`` requires them of a live
+        version (:meth:`create_statements`); empty for any other table.
+
+        :return: the columns, in declared order
+        :rtype: tuple[str, ...]
+        """
+        if not self.versioned:
+            return ()
+        assert self.row_epoch is not None  # noqa: S101 -- narrowed by versioned
+        kept = {*self._pk_columns, EPOCH_COLUMN, GONE_COLUMN, self.row_epoch.scope}
+        return tuple(column.name for column in self.columns if not column.nullable and column.name not in kept)
+
+    @property
+    def stamps_epoch(self) -> bool:
+        """whether every write of the table stamps each row with its epoch (:attr:`row_epoch` declared).
+
+        :return: whether it does
+        :rtype: bool
+        """
+        return self.row_epoch is not None
+
+    def create_statements(self, *, yugabyte: bool) -> tuple[str, ...]:
+        """the DDL that creates the table in L3 and its indexes, as :meth:`to_sqlalchemy_table` declares them but stored
+        by :attr:`stored_key`, for Postgres or YugabyteDB.
+
+        A versioned table (:attr:`row_epoch`) is stored by its key and then the epoch, newest first: on YugabyteDB its
+        primary key is written out as :func:`~threetears.core.ddl.row_epoch.versioned_primary_key_sql` writes it (the
+        first key column hashed, ``epoch DESC`` the last range column), which SQLAlchemy's primary key cannot say.
+        Every other table, and every table on Postgres, is SQLAlchemy's DDL as it renders it.
+
+        :param yugabyte: whether the database is YugabyteDB
+        :ptype yugabyte: bool
+        :return: the ``CREATE TABLE``, then each ``CREATE INDEX``
+        :rtype: tuple[str, ...]
+        """
+        # typed through Dialect: SQLAlchemy leaves the dialect classes' constructors unannotated
+        dialect_class: type[Dialect] = postgresql.dialect
+        dialect = dialect_class()
+        table = self._sqlalchemy_table(sa.MetaData(), stored=True)
+        create = str(CreateTable(table).compile(dialect=dialect))
+        if yugabyte and self.row_epoch is not None and self.row_epoch.versions:
+            quote = dialect.identifier_preparer.quote
+            rendered = f"PRIMARY KEY ({', '.join(quote(name) for name in self._stored_key)})"
+            if create.count(rendered) != 1:
+                raise ValueError(f"TableSchema(name={self.name!r}): no one {rendered!r} in its DDL to order: {create}")
+            ordered = versioned_primary_key_sql(
+                tuple(quote(name) for name in self._pk_columns), quote(EPOCH_COLUMN), yugabyte=True
+            )
+            create = create.replace(rendered, ordered)
+        indexes = tuple(self._index_statement(index, dialect, yugabyte) for index in table.indexes)
+        return (create, *indexes, *self._restore_comment())
+
+    def _index_statement(self, index: sa.Index, dialect: Dialect, yugabyte: bool) -> str:
+        """an index's ``CREATE INDEX``; a stamped table's restore index split a tablet a bucket on YugabyteDB
+        (:func:`~threetears.core.ddl.row_epoch.bucket_split_sql`: WHY there).
+
+        :param index: the index
+        :ptype index: sa.Index
+        :param dialect: the dialect it is rendered in
+        :ptype dialect: Dialect
+        :param yugabyte: whether the database is YugabyteDB
+        :ptype yugabyte: bool
+        :return: the statement
+        :rtype: str
+        """
+        statement = str(CreateIndex(index).compile(dialect=dialect))
+        if yugabyte and self._stamped() and index.name == bucket_epoch_index_name(self.name):
+            statement = f"{statement} {bucket_split_sql()}"
+        return statement
+
+    def _restore_comment(self) -> tuple[str, ...]:
+        """a versioned or stamped table's ``COMMENT ON INDEX`` naming how a restore reads it (:func:`~threetears.core.ddl.
+        row_epoch.restore_declaration`, :func:`~threetears.core.ddl.row_epoch.stamped_restore_declaration`); nothing
+        for any other table.
+
+        WHY in the catalog: the keeper that restores a lost change log runs in the hub, which imports no consumer's
+        table classes; the comment rides with the index the read goes through, created and dropped with it.
+
+        :return: the statement, or nothing
+        :rtype: tuple[str, ...]
+        """
+        declared = self.row_epoch
+        if declared is None:
+            return ()
+        instants = tuple(name for name in self._pk_columns if self._by_name[name].column_type == DATETIMETZ_TYPE)
+        tenancy = (self.tenancy.kind, self.tenancy.column)
+        # every declared invalidation column, so a restore's records carry each one as the change notes did
+        columns = self.invalidation_columns
+        if declared.versions:
+            text = restore_declaration(declared, self._pk_columns, instants, tenancy, columns)
+            index = scope_epoch_index_name(self.name)
+        else:
+            text = stamped_restore_declaration(self._pk_columns, instants, tenancy, self.moveable, columns)
+            index = bucket_epoch_index_name(self.name)
+        quoted = text.replace("'", "''")
+        return (f"COMMENT ON INDEX {quote_identifier(index)} IS '{quoted}'",)
+
+    def _live_check(self) -> Any:
+        """a versioned table's ``CHECK`` that a live version holds every required column a "gone" marker leaves out
+        (:attr:`live_only_columns`): ``gone OR (c IS NOT NULL AND ...)``, so the database still refuses a live version
+        missing one, as the column's ``NOT NULL`` did.
+
+        WHY a CHECK and not a marker carrying every column: a delete names the key (and the scope), never the row it
+        removes; filling the rest would mean reading the old version back a key at a time, the read the append was
+        made to avoid. A separate marker table would make every newest-per-key read a second probe; in the table, the
+        marker is the key's first entry newest-first, which the read stops at.
+
+        :return: the constraint
+        :rtype: sqlalchemy.CheckConstraint
+        """
+        required = " AND ".join(f'"{name}" IS NOT NULL' for name in self.live_only_columns)
+        name = f"{self.name}_live"
+        if len(name) > 63:
+            # a constraint name is bounded (NAMEDATALEN): a digest keeps it one per table
+            name = f"live_{hashlib.sha256(self.name.encode()).hexdigest()[:24]}"
+        return sa.CheckConstraint(f'"{GONE_COLUMN}" OR ({required})', name=name)
+
     def keyset_order(self, pinned: Iterable[str] = ()) -> tuple[str, ...]:
         """the columns a keyset read of the rows ``pinned``'s equality filters name pages on, so an index answers
         each page in that order.
@@ -1957,6 +2706,10 @@ class TableSchema:
         passed metadata, returns the existing Table without
         re-registering.
 
+        Its primary key is :attr:`pk_columns`, the key every cache holds one row of: a process's L1 is made from it.
+        A versioned table's L3 table is stored by :attr:`stored_key` (its key, then the epoch), which
+        :meth:`create_statements` renders.
+
         SQLAlchemy + pgvector imports are deferred inside the method
         body so non-Alembic / non-SQLAlchemy consumers of
         :mod:`threetears.core.collections.schema_backed` (e.g. the
@@ -1975,6 +2728,19 @@ class TableSchema:
             column and ``pgvector`` is not installed (mirrors the
             v0.7.5 factory behaviour -- the failure is legible at
             registration time, not at first INSERT)
+        """
+        return self._sqlalchemy_table(metadata, stored=False)
+
+    def _sqlalchemy_table(self, metadata: Any, *, stored: bool) -> Any:
+        """:meth:`to_sqlalchemy_table`, its primary key :attr:`stored_key` when ``stored`` (the L3 table's) and
+        :attr:`pk_columns` otherwise (a cache's).
+
+        :param metadata: SQLAlchemy ``MetaData`` instance to attach the table to
+        :ptype metadata: sqlalchemy.MetaData
+        :param stored: whether the primary key is the stored key
+        :ptype stored: bool
+        :return: the registered :class:`sqlalchemy.Table`
+        :rtype: sqlalchemy.Table
         """
         if self.name in metadata.tables:
             return metadata.tables[self.name]
@@ -2001,7 +2767,11 @@ class TableSchema:
             ),
         }
 
-        pk_set = set(self._pk_columns)
+        # the stored key: a versioned table's epoch is the last column of it, its constraint given in the key's own
+        # order (below) so the epoch is last whatever the columns' order
+        versioned = stored and self.row_epoch is not None and self.row_epoch.versions
+        pk_set = set(self._stored_key if stored else self._pk_columns)
+        live_only = frozenset(self.live_only_columns) if stored else frozenset()
         sa_columns: list[Any] = []
         for col in self.columns:
             if col.column_type not in type_mapping:
@@ -2016,8 +2786,11 @@ class TableSchema:
             # PK columns are NOT NULL by definition; for non-PK columns
             # carry through the schema's :attr:`Column.nullable` flag.
             nullable = False if is_pk else col.nullable
+            if col.name in live_only:
+                # a "gone" marker leaves it out: required of a live version by the table's CHECK below
+                nullable = True
             kwargs: dict[str, Any] = {
-                "primary_key": is_pk,
+                "primary_key": is_pk and not versioned,
                 "nullable": nullable,
             }
             if col.server_default is not None:
@@ -2063,10 +2836,30 @@ class TableSchema:
             sa.UniqueConstraint(*uc.columns, name=uc.name) for uc in self.unique_constraints
         ]
 
+        bucketed = stored and self._stamped()
+        if bucketed:
+            # the stamped table's restore bucket, derived by the database on every write (_declare_bucket_index: WHY)
+            sa_columns.append(
+                sa.Column(
+                    BUCKET_COLUMN,
+                    sa.SmallInteger(),
+                    sa.Computed(self._bucket_expression(), persisted=True),
+                    nullable=False,
+                )
+            )
+            by_name = {col.name: col for col in self.columns}
+            for name, moved_from, moved_epoch in self.moved_from_columns:
+                # the tenant a moved row left and its move's epoch: the L3 table's alone, as the bucket is
+                # (threetears.core.ddl.tenant_moves), NULL in a row that never moved
+                held = by_name[name]
+                sa_columns.append(sa.Column(moved_from, type_mapping[held.column_type](held), nullable=True))
+                sa_columns.append(sa.Column(moved_epoch, BigInteger(), nullable=True))
         table = sa.Table(
             self.name,
             metadata,
             *sa_columns,
+            *((sa.PrimaryKeyConstraint(*self._stored_key),) if versioned else ()),
+            *(() if not live_only else (self._live_check(),)),
             *sa_fk_constraints,
             *sa_unique_constraints,
             info={} if self.l1_eviction is None else {L1_EVICTION_INFO: self.l1_eviction},
@@ -2076,6 +2869,9 @@ class TableSchema:
         # column can be emitted as ``column.desc()``; an Index over bound
         # columns attaches itself to their table.
         for idx in self.indexes:
+            if not bucketed and BUCKET_COLUMN in idx.columns and self._stamped():
+                # the restore index of a stamped table is the L3 table's alone: a cache holds no bucket column
+                continue
             idx_kwargs: dict[str, Any] = {
                 "unique": idx.unique,
             }
@@ -2624,6 +3420,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             key=self.schema.pk_columns,
             defaults=self.schema.delta_file_defaults,
             scope_column=self.schema.delta_scope,
+            state_scope=self.schema.delta_state_scope,
         )
 
     def _refuse_unfiled(self, writer: str) -> None:
@@ -2641,6 +3438,71 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"record its rows for one; write it by key on a CallerTransaction (save_rows, save_arrow, "
                 f"delete_rows, delete_arrow, save_entity(conn=...))"
             )
+
+    def _epoch_stamp(self, conn: Any, writer: str) -> dict[str, int]:
+        """the epoch column one write statement stamps its rows with, for a table that declares a row epoch: a fresh
+        epoch of the write the caller's transaction took its turn at (:meth:`CallerTransaction.row_epoch`). Empty for
+        any other table. A stamped table's rows are stamped live too (its ``gone`` flag false): a write of a key a
+        delete marked gone brings it back, its upsert's ``SET`` naming the flag (``TableSchema._declare_stamped_gone``).
+
+        **A stamped table** (``ROW_STAMPED``) is stamped whether or not its write took a turn: on the caller's
+        transaction from it (:meth:`CallerTransaction.in_place_epoch`, so its ``s_min`` and age refusal count the
+        stamp), and a write that joins none (one statement, its own commit) from the process clock. WHY no turn: its
+        epoch rises on every write (``GREATEST``), so newest-wins needs no fence (``in_place_epoch``: WHY); the hub's
+        own update-in-place tables are written outside any seqlock writer, and every one of their writes is stamped.
+
+        :param conn: the connection the write joins, or None
+        :ptype conn: Any
+        :param writer: the call writing, for the refusal
+        :ptype writer: str
+        :return: ``{"epoch": ...}`` (and ``{"gone": False}`` for a stamped table), or nothing
+        :rtype: dict[str, int]
+        :raises UnstampedWriteError: when the table is versioned and the write joins no transaction that took its
+            write's turn
+        """
+        if not self.schema.stamps_epoch:
+            return {}
+        transaction = None if conn is None else CallerTransaction.enclosing(conn)
+        if not self.schema.versioned:
+            # stamped: in place, its epoch risen on every write, so no write's turn is needed (in_place_epoch: WHY);
+            # its row stamped live, so a write of a key a delete marked gone brings it back
+            return {EPOCH_COLUMN: CallerTransaction.stamp_for(conn, self.table_name), GONE_COLUMN: False}
+        if transaction is None:
+            raise UnstampedWriteError(
+                f"{type(self).__name__}.{writer}: {self.table_name} declares a row epoch, so every write carries its "
+                f"write's epoch, and this one joins no transaction to take it from: write it on a CallerTransaction "
+                f"that took its write's turn (ScopeEpochs.touch)"
+            )
+        return {EPOCH_COLUMN: transaction.row_epoch(self.table_name)}
+
+    def _appended_epoch(self, stamps: Mapping[str, Any]) -> int | None:
+        """the epoch a versioned table's write stamped its rows with (:meth:`_epoch_stamp`), which its enrollment names
+        so rows appended after the transaction's run markers are checked newer than them
+        (:meth:`CallerTransaction.enroll_all`); None for any other table, whose write beside a key-prefix delete is
+        refused.
+
+        :param stamps: the constants the write stamped its rows with
+        :ptype stamps: Mapping[str, Any]
+        :return: the epoch, or None
+        :rtype: int | None
+        """
+        if not self.schema.versioned:
+            return None
+        epoch = stamps.get(EPOCH_COLUMN)
+        return None if epoch is None else int(epoch)
+
+    def stamped_values(self, values: Mapping[str, Any], *, conn: Any = None) -> dict[str, Any]:
+        """``values`` for a keyed ``UPDATE`` of this table, stamped (:func:`stamped_values`).
+
+        :param values: column -> its new value, as ``update_keyed`` takes them
+        :ptype values: Mapping[str, Any]
+        :param conn: the connection the update runs on, or None for the pool
+        :ptype conn: Any
+        :return: the values, the epoch's term added for a stamped table
+        :rtype: dict[str, Any]
+        :raises AppendOnlyWriteError: when the table is versioned (append-only: never updated in place)
+        """
+        return stamped_values(self.schema, values, conn=conn)
 
     def _record_one(self, data: dict[str, Any], conn: Any, writer: str, *, fenced: bool = False) -> None:
         """record one row a store write sends, and the columns its statement sets in a row already held
@@ -2831,6 +3693,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"l2_order_columns() in its schema and a durable store implementing OrderedDurableStore, "
                 f"got store {type(store).__name__}"
             )
+        data = {**data, **self._epoch_stamp(conn, "save_ordered_to_store")}
         self._record_one(data, conn, "save_ordered_to_store")
         return await store.upsert_ordered(self.schema.name, data, conn=conn)
 
@@ -2959,6 +3822,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 list(schema.pk_columns),
                 page_size=page_size,
                 lead_array=schema.hashed_lead_array(schema.pk_columns),
+                table=schema.name,
             ),
             kind="cold_start",
             reason="L2 holds nothing for this table (its first fill, or NATS lost the memory bucket and the complete mark with it)",
@@ -3053,7 +3917,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         Each row is stamped ``date_created`` and ``date_updated`` (when the schema has them) with
         the write's time; an upsert of a row already held keeps its ``date_created``, an immutable
-        column the conflict clause does not set. No CAS fence applies: a bulk write replaces.
+        column the conflict clause does not set. A versioned table's write is an append, with no
+        conflict clause to keep it: a row carrying its ``date_created`` (its writer read the key's
+        version and carries the creation forward) keeps it, and a row with none is stamped with the
+        write's time. No CAS fence applies: a bulk write replaces.
 
         **With** ``copy=True`` **the write inserts and never updates**, for a load into a table just
         emptied (:meth:`truncate`): the rows go to the store's
@@ -3093,23 +3960,43 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"contract (it caches absences, defers its L3 writes, or fences with a null-safe CAS)"
             )
         now = datetime.now(UTC)
-        stamps = {name: now for name in ("date_created", "date_updated") if self.schema.get_column(name) is not None}
+        stamps: dict[str, Any] = {
+            name: now for name in ("date_created", "date_updated") if self.schema.get_column(name) is not None
+        }
+        # one epoch for the statement's rows: one call writes a key once (refused below otherwise)
+        stamps.update(self._epoch_stamp(conn, "save_rows"))
         # each row checked, stamped and keyed, and its enrollment made, on a worker thread taking turns with the loop,
         # from the count where a thread costs less than the work: on the loop, 33,786 rows of 179 columns held it 87-103 ms with the
         # collector held (the WD2 bench, 2026-11-16)
+        # a versioned table's append keeps the date_created a row carries: no conflict clause keeps it for it
+        kept = (_CREATED,) if self.schema.versioned and _CREATED in stamps else ()
         stamped, keys, enrollments = (
-            await asyncio.to_thread(self._stamped_rows, rows, stamps, asyncio.get_running_loop())
+            await asyncio.to_thread(self._stamped_rows, rows, stamps, asyncio.get_running_loop(), kept)
             if len(rows) >= self.L1_EVICT_OFF_LOOP_KEYS
-            else self._stamped_rows(rows, stamps)
+            else self._stamped_rows(rows, stamps, kept=kept)
         )
-        # enrolled before the write, so a write whose outcome is unknown is settled with the rest
-        transaction.enroll_all(enrollments)
+        # enrolled before the write, so a write whose outcome is unknown is settled with the rest; a versioned table's
+        # append names its epoch, which the transaction checks against its run markers of the table (enroll_all)
+        transaction.enroll_all(enrollments, epoch=self._appended_epoch(stamps))
         transaction.record_rows(self, stamped, self._bulk_written(stamped, store, copy=copy))
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
         written = 0
         if copy:
             written = await self._copy_rows(store, stamped, conn=conn, max_rows=max_rows, max_bytes=max_bytes)
+        elif stamped and self._appends_by_copy(store, stamped[0]):
+            # a versioned table's rewrite is an append of the keys' new versions: a COPY, never an upsert
+            # (TableSchema.versioned). WHY: an upsert into a table with a row trigger reads and flushes a row at a time
+            # on YugabyteDB, 1.58 ms a row against 0.09 for a copy (append-only L3, scratch copies of
+            # latest_results_candidates_by_id, 2026-11-25)
+            written = await self._copy_rows(
+                store,
+                stamped,
+                conn=conn,
+                max_rows=max_rows or self.BULK_MAX_ROWS,
+                max_bytes=max_bytes or self.BULK_MAX_BYTES,
+                append=True,
+            )
         elif stamped and isinstance(store, BulkDurableStore):
             written = await store.upsert_many(
                 self.table_name,
@@ -3136,18 +4023,22 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
     def _stamped_rows(
         self,
         rows: Sequence[dict[str, Any]],
-        stamps: Mapping[str, datetime],
+        stamps: Mapping[str, Any],
         loop: asyncio.AbstractEventLoop | None = None,
+        kept: Collection[str] = (),
     ) -> tuple[list[dict[str, Any]], list[Any], list[tuple[BaseCollection[Any], Any, dict[str, Any] | None]]]:
         """:meth:`save_rows`' rows checked and stamped, each one's key, and their enrollments; pure, for a thread.
 
         :param rows: the rows, each keyed by column
         :ptype rows: Sequence[dict[str, Any]]
-        :param stamps: the write's stamp columns and their value
-        :ptype stamps: Mapping[str, datetime]
+        :param stamps: the write's stamp columns and their value: its time, and its epoch for a table that declares one
+        :ptype stamps: Mapping[str, Any]
         :param loop: the caller's event loop, handed the thread's turns (:class:`LoopTurns`); None on the loop itself
             or off any loop (a few rows: no turn taken)
         :ptype loop: asyncio.AbstractEventLoop | None
+        :param kept: the stamp columns a row's own value wins over, when it has one (a versioned table's
+            ``date_created``)
+        :ptype kept: Collection[str]
         :return: the stamped rows, their keys (a value, or a tuple for a key of many columns) and their enrollments
             (:meth:`CallerTransaction.enrollments`), in row order
         :rtype: tuple[list[dict[str, Any]], list[Any], list[tuple[BaseCollection, Any, dict[str, Any] | None]]]
@@ -3169,6 +4060,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             if vectors:
                 _refuse_misfit_vectors(self.schema, row)
             data = {**row, **stamps}
+            for name in kept:
+                if row.get(name) is not None:
+                    data[name] = row[name]
             stamped.append(data)
             key = tuple(data[name] for name in key_columns)
             keys.append(key if len(key) > 1 else key[0])
@@ -3237,12 +4131,24 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if not rows.num_rows:
             return 0
         now = datetime.now(UTC)
-        stamps = {name: now for name in ("date_created", "date_updated") if self.schema.get_column(name) is not None}
+        stamps: dict[str, datetime | int] = {
+            name: now for name in ("date_created", "date_updated") if self.schema.get_column(name) is not None
+        }
+        # one epoch for the statement's rows, a constant Arrow column as the times are
+        stamps.update(self._epoch_stamp(conn, "save_arrow"))
         arrow_store = store if isinstance(store, ArrowWritingStore) else None
         plan = None
         stamped = rows
+        # a versioned table's append keeps the date_created a row carries (save_rows): stamped where a row has none
+        created = (
+            stamps.pop(_CREATED)
+            if self.schema.versioned and _CREATED in stamps and _CREATED in rows.column_names
+            else None
+        )
         if arrow_store is not None:
             stamped = await asyncio.to_thread(with_constant_columns, rows, stamps)
+            if isinstance(created, datetime):
+                stamped = await asyncio.to_thread(with_time_filled, stamped, _CREATED, created)
             plan = arrow_store.arrow_write_plan(
                 self.table_name,
                 stamped.column_names,
@@ -3252,6 +4158,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             )
         if arrow_store is None or plan is None:
             # no door for these rows: today's write, the rows read into Python off the loop
+            slow_path(
+                "schema_backed.save_arrow",
+                rows.num_rows,
+                "the store writes no arrow" if arrow_store is None else "no arrow write plan for these columns",
+            )
             return await self.save_rows(
                 await asyncio.to_thread(arrow_python_rows, rows), conn=conn, copy=copy, max_rows=max_rows
             )
@@ -3259,9 +4170,18 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # them held it 6-7 ms with the collector held and 50-55 ms with it running (the WD2 bench, 179 columns,
         # 2026-11-16)
         keys, enrollments = await asyncio.to_thread(self._arrow_enrollments, stamped, asyncio.get_running_loop())
-        # enrolled before the write, so a write whose outcome is unknown is settled with the rest
-        transaction.enroll_all(enrollments)
-        transaction.record_arrow(self, stamped, plan.update_columns)
+        # enrolled before the write, so a write whose outcome is unknown is settled with the rest; a versioned table's
+        # append names its epoch, which the transaction checks against its run markers of the table (enroll_all)
+        transaction.enroll_all(enrollments, epoch=self._appended_epoch(stamps))
+        # an append (a versioned table's new version) replaces the key's row whole, as the upsert it stands for set every
+        # mutable column: its delta file records that SET list, never the append's empty one
+        written = (
+            bulk_update_columns(self.schema, insert_columns_for_data(self.schema, dict.fromkeys(stamped.column_names)))
+            or []
+            if plan.kind == "append"
+            else plan.update_columns
+        )
+        transaction.record_arrow(self, stamped, written)
         # every key leaves L1 in one write before the store's, not one write a key
         await self._evict_l1_many_off_loop(keys)
         bound = max_rows if max_rows is not None or copy else self.BULK_MAX_ROWS
@@ -3311,6 +4231,25 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         return keys, CallerTransaction.enrollments(self, keys, seen, turns)
 
+    def _appends_by_copy(self, store: DurableStore, first: Mapping[str, Any]) -> bool:
+        """whether :meth:`save_rows`' upsert of a versioned table is written as a copy of the keys' new versions: the
+        table is versioned, its store copies, and a copy writes every column the rows send
+        (:func:`~threetears.core.backends.schema_sql.copy_writes`: not a jsonb or a vector). Otherwise the store's bulk
+        statement writes them, an ``INSERT`` with no conflict clause for a versioned table.
+
+        :param store: the collection's durable store
+        :ptype store: DurableStore
+        :param first: the first row, whose columns every row supplies
+        :ptype first: Mapping[str, Any]
+        :return: whether
+        :rtype: bool
+        """
+        return (
+            self.schema.versioned
+            and isinstance(store, CopyingStore)
+            and all(copy_writes(column) for column in insert_columns_for_data(self.schema, dict(first)))
+        )
+
     async def _copy_rows(
         self,
         store: DurableStore,
@@ -3319,6 +4258,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         conn: Any,
         max_rows: int | None,
         max_bytes: int | None,
+        append: bool = False,
     ) -> int:
         """insert ``rows``, already stamped and checked, on the caller's transaction: :meth:`save_rows` with ``copy``.
 
@@ -3332,6 +4272,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype max_rows: int | None
         :param max_bytes: the most bytes one copy's request comes to; when neither bound is given, :func:`copy_bounds`
         :ptype max_bytes: int | None
+        :param append: the rows are a versioned table's new versions, noted a row each (``CopyingStore.copy_many``)
+        :ptype append: bool
         :return: rows written
         :rtype: int
         """
@@ -3340,12 +4282,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if isinstance(store, CopyingStore):
             if max_rows is None and max_bytes is None:
                 max_rows, max_bytes = copy_bounds(conn, len(rows))
+            appending: dict[str, bool] = {"append": True} if append else {}
             return await store.copy_many(
                 self.table_name,
                 rows,
                 max_rows=max_rows or self.BULK_MAX_ROWS,
                 max_bytes=max_bytes or self.BULK_MAX_BYTES,
                 conn=conn,
+                **appending,
             )
         # a store that cannot copy: still insert-only, a write per row
         for data in rows:
@@ -3442,6 +4386,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         delta: LoadDelta | None = None,
         on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None = None,
         write_version: int | None = None,
+        lane: str | None = None,
     ) -> int:
         """load the table in L3 from parquet files, then drop what every cache holds of it.
 
@@ -3519,11 +4464,18 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             committed raises, and the fold must still hear the ones that did. It must not raise
             (``DeltaFolds.committed`` never does)
         :ptype on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None
-        :param write_version: with a ``delta``, the write's version (``ScopeEpochs.begin``) the load is part of: its delta
-            files are named by it (:func:`~threetears.core.collections.delta_files.versioned_write_id`, decision 53), so a
+        :param write_version: the write's version (``ScopeEpochs.begin``) the load is part of. For a table that declares a
+            row epoch (``TableSchema.row_epoch``) it is required, and every row loaded is stamped with one fresh epoch.
+            With a ``delta``, its delta files are named by it (:func:`~threetears.core.collections.delta_files.versioned_write_id`, decision 53), so a
             full's manifest covers them exactly. None names them in the older, unversioned form, which a recovery always
             reads (decision 53's expand step; its contract makes it required)
         :ptype write_version: int | None
+        :param lane: the ``ScopeEpochs`` writer lane the write ``write_version`` is in (``ScopeEpochs.begin(lane=...)``),
+            required with it: a versioned table's load then touches the scopes its files' rows name on the lane's marks,
+            pending by the write, so the lane's commit moves every one of them (one with no row yet too) and hears the
+            load's stamp. None for the default lane, whose requests are exactly today's. The deleted prefixes' own
+            transaction (``delta.replaces``) takes the lane's turn too, so any scope it touches lands on the lane's marks
+        :ptype lane: str | None
         :return: the rows written
         :rtype: int
         :raises ValueError: when the collection has no durable store, its store cannot load files,
@@ -3540,6 +4492,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: on_commit is given with no delta; a load that saves no delta "
                 f"file has none to hand"
             )
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{type(self).__name__}.load_files: a load under lane {lane!r} names the lane's write in progress "
+                    f"(write_version)"
+                )
         if delta is None:
             self._refuse_unfiled("load_files")
         elif not self.writes_delta_files:
@@ -3563,9 +4522,19 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"would land among the loaded ones"
             )
         if delta is not None and delta.replaces:
-            await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version)
+            await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
         if not files:
             return 0
+        if self.schema.stamps_epoch:
+            if write_version is None:
+                raise UnstampedWriteError(
+                    f"{type(self).__name__}.load_files: {self.table_name} declares a row epoch, so every row loaded "
+                    f"carries its write's epoch: name the write's version (write_version)"
+                )
+            # one epoch for the load's rows, the process clock's next stamp: a load inserts only, so it writes a key once.
+            # The write's version stays required: its begin is what moved this process's clock past the previous
+            # writer's last_epoch (ScopeEpochs.begin), so the load's rows sort above that writer's
+            constants = {**(constants or {}), EPOCH_COLUMN: next_epoch()}
         reach = WholeReach(prefixes=tuple(self._load_reach(constants or {}, prefixes)))
         per_transaction = self.LOAD_ROWS_PER_TRANSACTION if rows_per_transaction is None else rows_per_transaction
         bound = self.LOAD_TIMEOUT_MS if timeout_ms is None else timeout_ms
@@ -3575,6 +4544,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             requests = side_by_side_requests(requests, connections)
         elif connections < 1:
             raise ValueError(f"a load runs over at least one connection, not {connections} connections")
+        # named only under a lane: a default-lane load calls the store as ever
+        laned: dict[str, Any] = {"lane": lane, "write_version": write_version} if lane is not None else {}
         written = 0
         slots = asyncio.Semaphore(connections)
         # each file's rows the caller gave, by the file: a request's delta file holds its files' rows alone
@@ -3609,6 +4580,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                                 rows_per_transaction=per_transaction,
                                 timeout_ms=bound,
                                 key_prefixes=[dict(prefix) for prefix in reach.prefixes],
+                                **laned,
                             )
                         except (Exception, asyncio.CancelledError) as exc:
                             if named:
@@ -3795,6 +4767,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None = None,
         *,
         write_version: int | None,
+        lane: str | None = None,
     ) -> None:
         """delete every row of the key prefixes a load replaces, in a transaction of its own committed before the
         load: a load is insert-only, so the rows it replaces leave L3 first. Its delta file names the prefixes
@@ -3809,6 +4782,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None
         :param write_version: the load's write version, naming the delete's delta file (:meth:`load_files`)
         :ptype write_version: int | None
+        :param lane: the load's writer lane: a versioned table's transaction takes its turn, so the scopes it touches
+            land on the lane's marks (``CallerTransaction.take_lane``); None the default lane
+        :ptype lane: str | None
         :return: nothing
         :rtype: None
         :raises ValueError: when the store opens no connection of its own, or as :meth:`delete_prefixes`
@@ -3822,6 +4798,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         async with acquire() as conn, CallerTransaction(conn) as transaction:
             if write_version is not None:
                 transaction.note_write_version(write_version)
+            declared = self.schema.row_epoch
+            if lane is not None and declared is not None and declared.epochs is not None:
+                transaction.take_lane(declared.epochs, lane_mark(lane, ""))
             await self.delete_prefixes(replaces, conn=conn)
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
@@ -3977,9 +4956,19 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # (_advance_then_apply_file); without one it drops what the change reached here
         if registry is not None and not from_file:
             if reach is not None and reach.prefixes:
+                # every replica's copy reads these prefixes back from L3 (copy_follower.partition_l3_read)
+                slow_path(
+                    SLOW_PARTITIONS_DROPPED,
+                    len(reach.prefixes),
+                    f"a key-prefix change of a table with no delta file ({reason}): its copies read it from L3",
+                )
                 await registry.drop_partitions(self.table_name, reach.prefixes, reason=reason)
             else:
                 why = "reset" if reach is not None and reach.reason == RESET_REASON else "local"
+                # counted by why on collection_whole_table_drops_total; a reset's drop is the reset itself, so only
+                # another drop is a slow path
+                if why != "reset":
+                    slow_path(SLOW_TABLE_DROPPED, 1, f"a whole-table change ({reason}, {why}): the table dropped")
                 registry.drop_table(self.table_name, reason=reason, why=why)
         if registry is None or registry.get_collection(self.table_name) is not self:
             # an instance the registry does not hold hears no epoch it applies, so it drops its own L1 here, after the
@@ -4055,7 +5044,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             )
         else:
-            await registry.drop_partitions(self.table_name, reach.prefixes, reason=reason)
+            # no generation named here (a transaction's commit, whose reply names none): only this process's own rows
+            # under the prefixes leave its L1. Its copy is never told the prefixes: a copy of a table that opts in
+            # refuses a partition naming no file as an older writer's and waits for the next full, an ERROR each
+            # (replay of 2026-11-03, run 2026-11-27: every LSF static table's replace of its national part). The commit's
+            # record names this file, and the copy applies it from the change log as every other pod's copy does
+            registry.drop_local_scans(self.table_name)
+            await self.drop_cached_prefixes(reach.prefixes)
         log.info(
             "table changed by key prefixes with its delta file; generation advanced, the file applied here",
             extra={
@@ -4129,6 +5124,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         **One kind of write a table a transaction**: a transaction that deletes a table's prefixes writes no row of
         that table by key (:meth:`CallerTransaction.enroll_prefixes`); its new rows go in a transaction of their own.
+        **But a versioned table** replaces a run in one transaction: its run markers first, then its new rows appended
+        (:meth:`save_rows`, :meth:`save_arrow`), each stamped newer than the markers so none hides them; the commit is
+        one epoch naming the markers' prefixes and the rows'. Rows appended before the markers are refused: a marker
+        would hide them.
 
         **A table that opts in to delta files** (:attr:`TableSchema.delta_files`): the commit's delta file names the
         prefixes and no rows (:meth:`CallerTransaction.record_prefixes`), saved before the commit and named in its
@@ -4162,12 +5161,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if not prefixes:
             return 0
         reach = self._load_reach({}, prefixes)
+        # a versioned table's prefixes are run markers at the delete's epoch, ONE a prefix, never a DELETE. Drawn before
+        # the enrollment, which keeps it: rows the transaction appends after the markers are taken only stamped newer
+        marking = {"epoch": self._epoch_stamp(conn, "delete_prefixes")[EPOCH_COLUMN]} if self.schema.versioned else {}
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
-        transaction.enroll_prefixes(self, reach)
+        transaction.enroll_prefixes(self, reach, marker_epoch=marking.get("epoch"))
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
         # from their own rows (decision 23); no row is listed, so L3 is never read for them
         transaction.record_prefixes(self, prefixes)
-        deleted = await store.delete_prefixes(self.table_name, [dict(prefix) for prefix in prefixes], conn=conn)
+        deleted = await store.delete_prefixes(
+            self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking
+        )
         log.debug(
             "key-prefix delete written on the caller's transaction",
             extra={"extra_data": {"table": self.table_name, "prefixes": len(reach), "rows": deleted}},
@@ -4189,6 +5193,75 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             "key prefixes deleted", reach=WholeReach(prefixes=tuple(dict(prefix) for prefix in prefixes))
         )
 
+    async def reset_table(self, *, conn: Any) -> int:
+        """reset this versioned table on a caller's transaction: ONE reset marker (the run-marker table's row under
+        :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`, an empty prefix, the whole table) at the reset's
+        epoch, and nothing deleted. Every read then sees no version older than the marker
+        (:func:`~threetears.interfaces.keyed.keys.newest_relation`), and quiet-time cleanup removes them once the marker
+        falls below the restore window. What a live table keyed by no state does in place of :meth:`reset`'s
+        ``TRUNCATE``: a run marker needs a key prefix naming the scope, and a ``TRUNCATE`` takes YugabyteDB's catalog
+        version cluster-wide and is no part of a transaction.
+
+        **Then its new rows, in the same transaction**: appended after the marker (:meth:`save_rows`,
+        :meth:`save_arrow`), each stamped newer than it so none is hidden, the commit replacing the table atomically. A
+        crash before ``COMMIT`` leaves the marker unwritten and every old row visible. Rows the transaction wrote
+        before the marker are refused (:meth:`CallerTransaction.enroll_reset`): the marker would hide them.
+
+        When the transaction ends, whichever way, the table is settled as a reset (:meth:`settle_reset`): every cache
+        drops it, and its epoch's record names the whole table, a reset, so every following process and the fold read
+        it again as on a first start (a reset's record names no delta file).
+
+        :param conn: the caller's connection, its transaction opened by :class:`CallerTransaction`
+        :ptype conn: Any
+        :return: the reset markers written (one)
+        :rtype: int
+        :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the table is not versioned
+            (:meth:`reset` empties any other); when the collection has no durable store, its store cannot write the
+            marker, or it defers its L3 writes; when the transaction wrote rows of the table already
+        """
+        transaction = CallerTransaction.join(conn, writer=f"{type(self).__name__}.reset_table")
+        if not self.schema.versioned:
+            raise ValueError(
+                f"{type(self).__name__}.reset_table: {self.table_name} is not versioned (row_versions): no read of it "
+                f"cuts at a reset marker. Empty it with reset() (an operator's TRUNCATE)"
+            )
+        store = self._durable_store()
+        if store is None:
+            raise ValueError(f"{type(self).__name__}.reset_table: {self.table_name} has no durable store to reset")
+        if not isinstance(store, PrefixDeletingStore):
+            raise ValueError(
+                f"{type(self).__name__}.reset_table: the store of {self.table_name} cannot write a reset marker"
+            )
+        if self._defers_l3_writes:
+            raise ValueError(
+                f"{type(self).__name__}.reset_table: {self.table_name} defers its L3 writes, and a buffered row would "
+                f"land after the reset hid it"
+            )
+        # drawn before the enrollment, which keeps it: rows the transaction appends after the marker are taken only
+        # stamped newer (CallerTransaction.enroll_all)
+        epoch = self._epoch_stamp(conn, "reset_table")[EPOCH_COLUMN]
+        # enrolled before the write, so a reset whose outcome is unknown is settled with the rest
+        transaction.enroll_reset(self, marker_epoch=epoch)
+        # the empty prefix is the whole table: the store writes the table's reset marker, never a DELETE
+        written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch)
+        log.debug(
+            "table reset marker written on the caller's transaction",
+            extra={"extra_data": {"table": self.table_name, "epoch": epoch}},
+        )
+        return written
+
+    async def settle_reset(self) -> None:
+        """settle every cache of the table once the caller's transaction that reset it (:meth:`reset_table`) has
+        ended: dropped whole and the write generation advanced once, its epoch's record a reset, as :meth:`reset`
+        settles a ``TRUNCATE``.
+
+        :return: nothing
+        :rtype: None
+        :raises GenerationUnavailableError: when the table's write generation had to advance and could not; this
+            process's caches were dropped
+        """
+        await self._drop_and_advance("table reset", reach=WholeReach(reason=RESET_REASON))
+
     async def delete_rows(
         self,
         keys: Sequence[Sequence[Any]],
@@ -4196,8 +5269,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         conn: Any,
         max_rows: int | None = None,
         delta_scope: Any = None,
+        scope: Any = None,
     ) -> int:
         """delete many rows by key on a caller's transaction, through the collection's durable store.
+
+        **A versioned table** (:attr:`TableSchema.versioned`) is never deleted from: each key is a "gone" marker
+        appended at the delete's epoch (the store's ``mark_gone``), carrying the key, the table's scope and the epoch.
+        **A stamped table** (``ROW_STAMPED``) is never deleted from either: each key's row is marked gone in place, its
+        epoch risen past the delete's stamp (the store's ``mark_gone``), so a restore of a lost change log hears it.
 
         The other half of :meth:`save_rows`, for a load that makes a table match a source: the rows
         the source no longer holds leave in a few multi-row ``DELETE`` statements, not one round trip
@@ -4222,12 +5301,16 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             file carries it, and the fold files the delete under that state's part (decision 27). A writer deletes
             within one state's load, so it knows it. None for any other table
         :ptype delta_scope: Any
+        :param scope: for a versioned table whose key does not name its scope column (``row_versions(scope)``), the
+            scope of every key deleted, which each gone marker carries; when None, ``delta_scope`` where the table's
+            delta scope is that column. None for any other table
+        :ptype scope: Any
         :return: how many keys were named (a key no row holds is not an error)
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection
             has no durable store, caches absences or defers its L3 writes; when ``max_rows`` is under
             one; when a key is not as wide as the table's key; when ``delta_scope`` is given for a table that declares
-            none
+            none; when a versioned table's markers' scope cannot be named
         :raises DeltaFileRefusedError: when the table declares a :attr:`TableSchema.delta_scope` and no
             ``delta_scope`` is given, before any statement
         """
@@ -4256,7 +5339,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         # each key named is a delete marker in the table's delta file, whichever way it is enrolled below
         transaction.record_deletes(self, named, scope=delta_scope)
-        if self.invalidation_columns and named and isinstance(store, ReturningDeletingStore):
+        # a versioned table is never deleted from (its "gone" markers are appended below), nor a stamped one (its rows
+        # marked gone in place), so never DELETE ... RETURNING
+        versioned = self.schema.versioned
+        marks = self.schema.stamps_epoch
+        marker_scope = self._marker_scope(delta_scope, scope) if versioned else None
+        if self.invalidation_columns and named and isinstance(store, ReturningDeletingStore) and not marks:
             return await self._delete_rows_returning(store, named, transaction, conn=conn, max_rows=max_rows)
         # a collection whose row messages carry columns reads each row before it goes, on the caller's
         # transaction, so the message can say whose it was: a statement a batch of keys where the store reads
@@ -4286,7 +5374,23 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         deleted = 0
-        if named and isinstance(store, BulkDeletingStore):
+        if marks and named:
+            # a "gone" marker a key at the delete's epoch (versioned: appended; stamped: the row marked in place), never
+            # a DELETE: a real delete leaves nothing for a restore to find (append-only L3, decision 2)
+            if not isinstance(store, GoneMarkingStore):
+                raise ValueError(
+                    f"{type(self).__name__}.delete_rows: {self.table_name} declares a row epoch, and its store cannot "
+                    f"mark keys gone"
+                )
+            deleted = await store.mark_gone(
+                self.table_name,
+                named,
+                epoch=self._epoch_stamp(conn, "delete_rows")[EPOCH_COLUMN],
+                scope=marker_scope,
+                max_rows=max_rows or self.BULK_MAX_ROWS,
+                conn=conn,
+            )
+        elif named and isinstance(store, BulkDeletingStore):
             deleted = await store.delete_many(
                 self.table_name, named, max_rows=max_rows or self.BULK_MAX_ROWS, conn=conn
             )
@@ -4313,6 +5417,34 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :raises ValueError: when a state is named for a table whose markers carry none
         """
         check_delta_scope(self.table_name, self.schema.delta_scope, delta_scope)
+
+    def _marker_scope(self, delta_scope: Any, scope: Any) -> Any:
+        """the scope value every "gone" marker of a versioned table's delete carries when its key does not name the
+        scope column: the delete's ``scope``, else its ``delta_scope`` (the state of every key it deletes) when the
+        table's delta scope is that column. None when the key names it.
+
+        :param delta_scope: the delete's named state, or None
+        :ptype delta_scope: Any
+        :param scope: the delete's named scope, or None
+        :ptype scope: Any
+        :return: the scope value, or None
+        :rtype: Any
+        :raises ValueError: when the key names the scope and a scope is given anyway, or does not and none can be named
+        """
+        epoch = self.schema.row_epoch
+        assert epoch is not None and epoch.scope is not None  # noqa: S101 -- a versioned table's
+        if epoch.scope in self.schema.pk_columns:
+            if scope is not None:
+                raise ValueError(f"{self.table_name}: its key names its scope {epoch.scope!r}; give no scope")
+            return None
+        if scope is not None:
+            return scope
+        if delta_scope is None or self.schema.delta_scope != epoch.scope:
+            raise ValueError(
+                f"{type(self).__name__}: {self.table_name}'s key does not name its scope {epoch.scope!r}, and each gone "
+                f"marker carries it (a restore finds the marker by it): name the scope of every key deleted (scope)"
+            )
+        return delta_scope
 
     def _delete_keys_named(
         self, keys: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop | None = None
@@ -4368,14 +5500,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         )
         return entity_keys, CallerTransaction.enrollments(self, entity_keys, seen, turns)
 
-    async def delete_arrow(self, keys: Any, *, conn: Any, max_rows: int | None = None, delta_scope: Any = None) -> int:
+    async def delete_arrow(
+        self, keys: Any, *, conn: Any, max_rows: int | None = None, delta_scope: Any = None, scope: Any = None
+    ) -> int:
         """:meth:`delete_rows` for keys already in an Arrow table: deleted through the store's Arrow write door, the
         keys sent as Arrow and merged by one ``DELETE ... USING`` a request, at most ``max_rows`` keys a request
         (:attr:`BULK_MAX_ROWS` when None), as :meth:`delete_rows` names them a statement: the request is one
         statement under the transaction's statement timeout (:meth:`save_arrow` has the measure).
 
         As :meth:`delete_rows`: on the caller's transaction only, every key leaving L1 now and settled with the rest
-        when the transaction ends. The keys become Python only for the enrolment and the eviction. **Falls back to**
+        when the transaction ends. The keys become Python only for the enrolment and the eviction. A stamped table's
+        keys are marked gone in place from their Arrow columns (the store's ``mark_gone_arrow``). **Falls back to**
         :meth:`delete_rows` when the store has no Arrow door or declines the keys
         (:meth:`~threetears.core.backends.sql.SqlL3Backend.arrow_write_plan`), and for a collection that declares
         :attr:`invalidation_columns`, whose messages need each row read as it goes.
@@ -4389,6 +5524,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param delta_scope: the state of every key deleted, for a table whose key does not name it (as
             :meth:`delete_rows`)
         :ptype delta_scope: Any
+        :param scope: a versioned table's scope of every key, when neither its key nor ``keys`` carry the scope column
+            (as :meth:`delete_rows`)
+        :ptype scope: Any
         :return: how many keys were named (a key no row holds is not an error)
         :rtype: int
         :raises ValueError: as :meth:`delete_rows`: no :class:`CallerTransaction` open on ``conn``; no durable store,
@@ -4420,30 +5558,90 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         named, entity_keys, enrollments = await asyncio.to_thread(
             self._arrow_delete_enrollments, keys, asyncio.get_running_loop()
         )
-        arrow_store = store if isinstance(store, ArrowWritingStore) and not self.invalidation_columns else None
+        # a stamped table's keys are marked gone in place by keyed UPDATEs, never the door's DELETE: from their Arrow
+        # columns where the store takes them so (mark_gone_arrow), no Python object a key bound
+        stamped = self.schema.stamps_epoch and not self.schema.versioned
+        if stamped and isinstance(store, ArrowGoneMarkingStore) and not self.invalidation_columns:
+            transaction.enroll_all(enrollments)
+            transaction.record_deletes(self, named, scope=delta_scope)
+            await self._evict_l1_many_off_loop(entity_keys)
+            return await store.mark_gone_arrow(
+                self.table_name,
+                keys.select(key_columns),
+                epoch=self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN],
+                max_rows=max_rows if max_rows is not None else self.BULK_MAX_ROWS,
+                conn=conn,
+            )
+        arrow_store = (
+            store if isinstance(store, ArrowWritingStore) and not self.invalidation_columns and not stamped else None
+        )
+        sent = keys
+        if arrow_store is not None and self.schema.versioned:
+            # append-only: the keys become "gone" markers at the delete's epoch, appended (TableSchema.versioned)
+            sent = await self._gone_markers(keys, delta_scope, scope, conn)
         plan = (
             arrow_store.arrow_write_plan(
-                self.table_name, keys.column_names, keys.schema.types, kind="delete", conn=conn
+                self.table_name,
+                sent.column_names,
+                sent.schema.types,
+                kind="gone" if self.schema.versioned else "delete",
+                conn=conn,
             )
             if arrow_store is not None
             else None
         )
         if arrow_store is None or plan is None:
             # no door for these keys, or messages that carry each row's columns: today's delete
-            return await self.delete_rows(named, conn=conn, max_rows=max_rows, delta_scope=delta_scope)
+            return await self.delete_rows(named, conn=conn, max_rows=max_rows, delta_scope=delta_scope, scope=scope)
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_all(enrollments)
         transaction.record_deletes(self, named, scope=delta_scope)
         # every key leaves L1 in one write before the store's delete, not one write a key
         await self._evict_l1_many_off_loop(entity_keys)
         await arrow_store.write_arrow(
-            self.table_name, keys, plan, conn=conn, max_rows=max_rows if max_rows is not None else self.BULK_MAX_ROWS
+            self.table_name, sent, plan, conn=conn, max_rows=max_rows if max_rows is not None else self.BULK_MAX_ROWS
         )
         log.debug(
             "Arrow bulk delete written on the caller's transaction",
             extra={"extra_data": {"table": self.table_name, "rows": len(named)}},
         )
         return len(named)
+
+    async def _gone_markers(self, keys: Any, delta_scope: Any, scope: Any, conn: Any) -> Any:
+        """a versioned table's "gone" markers of ``keys``, as Arrow: the key's columns, the scope (the keys' own
+        column when they carry it, else the delete's ``delta_scope``), the delete's epoch and the flag, each constant
+        laid out by Arrow with its declared type (:attr:`TableSchema.gone_marker_columns`).
+
+        :param keys: the keys, a column for each key column
+        :ptype keys: pyarrow.Table
+        :param delta_scope: the delete's named state, or None
+        :ptype delta_scope: Any
+        :param scope: the delete's named scope, or None
+        :ptype scope: Any
+        :param conn: the caller's connection, its transaction's write turn taken
+        :ptype conn: Any
+        :return: the markers
+        :rtype: pyarrow.Table
+        :raises ValueError: when the markers' scope cannot be named (:meth:`_marker_scope`)
+        :raises UnstampedWriteError: when the transaction took no write's turn
+        """
+        epoch = self.schema.row_epoch
+        assert epoch is not None and epoch.scope is not None  # noqa: S101 -- a versioned table's
+        carried = epoch.scope in keys.column_names
+        selected = [
+            *self.schema.pk_columns,
+            *((epoch.scope,) if carried and epoch.scope not in self.schema.pk_columns else ()),
+        ]
+        constants: dict[str, tuple[Any, Any]] = {
+            EPOCH_COLUMN: (self._epoch_stamp(conn, "delete_arrow")[EPOCH_COLUMN], pa.int64()),
+            GONE_COLUMN: (True, pa.bool_()),
+        }
+        if not carried:
+            named = self._marker_scope(delta_scope, scope)
+            if named is not None:
+                column = self.schema.column(epoch.scope)
+                constants[epoch.scope] = (named, rail_arrow_types([column])[epoch.scope])
+        return await asyncio.to_thread(with_typed_constants, keys.select(selected), constants)
 
     def _arrow_delete_enrollments(
         self, keys: Any, loop: asyncio.AbstractEventLoop | None = None
@@ -4666,6 +5864,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             and self.schema.on_conflict == "update"
             and original_timestamp is not None
         )
+        data = {**data, **self._epoch_stamp(conn, "save_to_store")}
         self._record_one(data, conn, "save_to_store", fenced=fenced)
         pk = list(self.schema.pk_columns)
         return await store.upsert(
@@ -4712,46 +5911,84 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
     async def delete_from_store(self, entity_id: Any) -> None:
         """delete one row from L3 by primary key via the :class:`DurableStore` seam.
 
+        **A stamped table** (``ROW_STAMPED``) is never deleted from: the key's row is marked gone in place, its epoch
+        risen past a fresh stamp (the store's ``mark_gone``, one keyed ``UPDATE``), so a restore of a lost change log
+        hears the delete (append-only L3, decision 2). WHY here and not in the store's ``delete``: the store refuses a
+        real ``DELETE`` of a stamped table outright (``_refuse_versioned_delete``), and the collection is the one place
+        that knows its delete is a gone mark; a delete outside a transaction is its own statement, stamped from the
+        process clock (``CallerTransaction.stamp_for``).
+
         :param entity_id: pk value (single-pk) or tuple of pk values
             (composite-pk)
         :ptype entity_id: Any
         :return: nothing
         :rtype: None
+        :raises ValueError: when the table is stamped and its store cannot mark a key gone
         """
+        if self.schema.stamps_epoch and not self.schema.versioned:
+            await self.mark_gone_in_store(entity_id)
+            return
         self._refuse_unfiled("delete_from_store")
         store = self._durable_store()
         if store is None:
             return
-        pk_values = self.normalize_pk(entity_id)
-        pk = dict(zip(self.schema.pk_columns, pk_values, strict=True))
+        pk = dict(zip(self.schema.pk_columns, self.normalize_pk(entity_id), strict=True))
         await store.delete(self.schema.name, pk)
 
-    async def delete_from_store_in_transaction(self, entity_id: Any, *, conn: Any) -> None:
-        """delete one row on a caller's open transaction: :meth:`delete_rows` with its one key.
-
-        See :meth:`BaseCollection.delete_from_store_in_transaction`. One path for a single key and many: the join,
-        the delta file's delete marker (and its ``delta_scope`` check: a table whose markers carry a state is refused
-        here, as :meth:`delete_rows` without one is), the row read before it goes for :attr:`invalidation_columns`,
-        the enrollment and the L1 eviction.
+    async def delete_from_store_on(self, entity_id: Any, *, conn: Any) -> None:
+        """:meth:`delete_from_store` on the caller's transaction: a stamped row marked gone in place, any other deleted
+        by key, on ``conn``.
 
         :param entity_id: pk value (single-pk) or tuple of pk values (composite-pk)
         :ptype entity_id: Any
-        :param conn: the caller's connection, with its transaction open
+        :param conn: the caller's connection, its transaction opened by ``CallerTransaction``
         :ptype conn: Any
         :return: nothing
         :rtype: None
-        :raises ValueError: when the collection has no durable store, a subclass deletes its own way (it
-            overrides :meth:`delete_from_store`, which this cannot know), or no ``CallerTransaction`` is open on
-            ``conn``
-        :raises DeltaFileRefusedError: when the table's delete markers carry a state (``delta_scope``)
+        :raises DeltaFileRefusedError: when the table opts in to delta files (a delete of one key records no file)
+        """
+        if self.schema.stamps_epoch and not self.schema.versioned:
+            await self.mark_gone_in_store(entity_id, conn=conn)
+            return
+        self._refuse_unfiled("delete_from_store_on")
+        store = self._durable_store()
+        if store is None:
+            return
+        pk = dict(zip(self.schema.pk_columns, self.normalize_pk(entity_id), strict=True))
+        await store.delete(self.schema.name, pk, conn=conn)
+
+    async def mark_gone_in_store(self, entity_id: Any, *, conn: Any = None) -> None:
+        """mark one stamped row gone in place: the store's ``mark_gone``, one keyed ``UPDATE``, its stamp drawn from
+        ``conn``'s transaction when it joins one, else from the process clock as its own statement
+        (``CallerTransaction.stamp_for``).
+
+        :param entity_id: pk value (single-pk) or tuple of pk values (composite-pk)
+        :ptype entity_id: Any
+        :param conn: the connection of the caller's transaction, or None for one statement on the pool
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table is not stamped, or its store cannot mark a key gone
         """
         self._refuse_unfiled("delete_from_store")
-        if type(self).delete_from_store is not SchemaBackedCollection.delete_from_store:
+        if not self.schema.stamps_epoch or self.schema.versioned:
+            raise ValueError(f"{type(self).__name__}.mark_gone_in_store: {self.table_name} is not ROW_STAMPED")
+        store = self._durable_store()
+        if store is None:
+            return
+        if not isinstance(store, GoneMarkingStore):
             raise ValueError(
-                f"{type(self).__name__} deletes its own way (it overrides delete_from_store), so a delete cannot "
-                f"join a caller's transaction (conn=)"
+                f"{type(self).__name__}.delete_from_store: {self.table_name} is stamped, and its store cannot "
+                f"mark a key gone"
             )
-        await self.delete_rows([self.normalize_pk(entity_id)], conn=conn)
+        await store.mark_gone(
+            self.schema.name,
+            [tuple(self.normalize_pk(entity_id))],
+            epoch=CallerTransaction.stamp_for(conn, self.table_name),
+            scope=None,
+            max_rows=1,
+            conn=conn,
+        )
 
     def serialize(self, data: dict[str, Any]) -> bytes:
         """serialize row dict to JSON bytes for L2 storage.

@@ -37,14 +37,14 @@ reader ignores a field it does not know (no model here forbids one), so it reads
 from an older writer names no database and every reader walks it as before. Once every writer of a shared log names
 its database, a contract release may treat a record naming none as another database's.
 
-**A record names its commit's delta file** (:attr:`EpochChange.delta_file`; ``design-pod-delta-files.md``, decision
+**A record names its commit's delta file** (:attr:`EpochChange.delta_file`; ``docs/design-pod-delta-files.md``, decision
 4). A table that opts in to delta files (:mod:`~threetears.core.collections.delta_files`) has each commit's rows saved
 as a file on the pods' shared volume before the commit; the commit's record names that file, so a pod fetches exactly
 it and nothing lists the volume. Every record of the commit for the table names it (a commit too large for one record
 is several), so a follower that reaches any of them has the whole commit. Rolled out as :attr:`database` was: the
 field is optional, an older reader ignores it, and a record from an older writer names none.
 
-**A keys-unknown record names the scopes its commit touched** (:attr:`EpochChange.scopes`; ``design-pod-delta-files
+**A keys-unknown record names the scopes its commit touched** (:attr:`EpochChange.scopes`; ``docs/design-pod-delta-files
 .md``, decision 31). A commit too big to list its rows has its keys only in its delta file (decision 21); should that
 file be lost past the change notes' window, nothing else names them. So the record also names the scopes (the states,
 ``state:CA``, as the writer's seqlock names them: :class:`~threetears.core.collections.scope_epochs.ScopeEpochs`) the
@@ -52,6 +52,17 @@ commit's transaction touched, and the writer recovers by re-reading just those s
 (:meth:`~threetears.core.collections.delta_fold.DeltaFolds.recover_table`). Bounded (:data:`_EPOCH_SCOPES_MAX`, each
 :data:`_SCOPE_MAX_CHARS`): a commit touching more names none, and its recovery then has only the notes. Rolled out as
 :attr:`delta_file` was: optional, an older reader ignores it, a record from an older writer names none.
+
+**A record's scopes are known complete only when it says so** (:data:`EVERY_STATE_NAMED`; decision 54 (c)). A commit's
+scopes were what its transaction touched (``ScopeEpochs.touch``), which nothing ties to the rows it wrote: a write
+that touched fewer states than it wrote would name a strict subset, and a copy reloading just those states from the
+full would keep the old rows of the others. So a commit names the mark among its scopes only when its delta files'
+own rows say which state each row and delete marker is of
+(:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_state_scope`), and then names every one of those
+states: complete by construction, from the data. A record without the mark (an older writer, a table that declares no
+state scope, a load) is read as naming its states incompletely (:func:`complete_scopes` answers None), so a reader
+that must have every state goes by the whole table. The mark is one more scope, so the broker carries it as it carries
+the rest (whole, or none past the bound) and an older reader that filters scopes by a table's prefix never sees it.
 
 **A load request that failed after committing some rows names its file unconfirmed** (stored as
 ``unconfirmed_delta_file``; read as :attr:`EpochChange.delta_file` with :attr:`EpochChange.delta_file_unconfirmed`
@@ -93,12 +104,14 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from threetears.core.backends.broker_generation import cleanup_delete_floor
 from threetears.core.cache.base import stored_instant
 from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
 from threetears.core.utils.write_ledger import process_write_ledger
 
 if TYPE_CHECKING:
     from threetears.core.collections.generation import GenerationSource
+    from threetears.nats.change_log import ChangeLogState
 
 __all__ = [
     "EPOCH_CHANGE_MAX_AGE",
@@ -109,15 +122,18 @@ __all__ = [
     "EpochChange",
     "EpochChangeReader",
     "EpochLogExtent",
+    "EpochLogNewest",
     "EpochQuiet",
     "EpochWalk",
     "epoch_change_body",
-    "KeyedRecordForm",
     "keyed_record_form",
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
+    "EVERY_STATE_NAMED",
+    "complete_scopes",
     "walk_by_count",
+    "read_changes",
     "advance_recording",
     "records_changes",
     "changed_row_runs",
@@ -126,6 +142,7 @@ __all__ = [
     "check_whole_reach",
     "epoch_change_record",
     "read_epoch_change",
+    "quiet_pass_interval",
 ]
 
 #: the one reason a whole-table record names: an operator's reset (``SchemaBackedCollection.reset``), which a follower
@@ -150,6 +167,28 @@ class WholeReach:
 #: how long a change record is kept, wherever it is kept: long enough for a partitioned pod to catch
 #: up from it. A record gone is a pod behind, never a drop.
 EPOCH_CHANGE_MAX_AGE: Final = timedelta(hours=24)
+
+#: how many quiet passes run per retention window of the change log: a follower's (``threetears.epoch.generation_tick``)
+#: and the writer's fold's (``delta_fold``, a quiet table's full moved to the log's head). A quiet table's position is
+#: moved several times before retention could take the epoch after it, so one late or failed pass is never the one
+#: that lets it age out
+_QUIET_PASSES_PER_RETENTION: Final = 4
+
+
+def quiet_pass_interval(state: ChangeLogState | None) -> timedelta:
+    """how long between quiet passes: well inside the change log's retention.
+
+    The log's own declared retention (``max_age``) over :data:`_QUIET_PASSES_PER_RETENTION`; where the log
+    does not say, the retention a source declares by default (:data:`EPOCH_CHANGE_MAX_AGE`).
+
+    :param state: the log's state, or ``None``
+    :ptype state: ChangeLogState | None
+    :return: the interval
+    :rtype: timedelta
+    """
+    retention = state.max_age if state is not None and state.max_age else EPOCH_CHANGE_MAX_AGE
+    return retention / _QUIET_PASSES_PER_RETENTION
+
 
 #: the largest record of a commit's rows. A commit whose rows would not fit in one is recorded as
 #: several consecutive records, each naming its run of the rows (:func:`changed_row_runs`); never as
@@ -179,9 +218,9 @@ def key_text(value: Any, *, instant: bool = False) -> str:
     """a key's or an invalidation column's value as a change record, a row message and a change note name it.
 
     A time zone-aware ``datetime`` (a ``timestamptz``) is named in UTC, to the microsecond, in ISO form
-    (``2026-11-09T10:22:10.082658+00:00``): the form the note trigger writes it in
-    (:mod:`threetears.core.ddl.change_notes`), whatever zone the value came in, so a note and a record of one row
-    name it in one spelling, and a key read back from the notes binds as the same instant. Anything else is its
+    (``2026-11-09T10:22:10.082658+00:00``): the form a table restore's read spells it in, whatever zone the value
+    came in, so a restored record and a written record of one row name it in one spelling, and a key read back from
+    the table binds as the same instant. Anything else is its
     ``str``. Every key derived from a row's key values (its L2 key, its fence key) is built from these forms too, so a
     message's text values land on the key the typed values made.
 
@@ -287,6 +326,18 @@ class EpochChange(BaseModel):
         (the states, ``state:CA``, as the writer's seqlock names them; module docstring): what the writer re-reads
         from L3 should the file be lost past the notes' window. ``None`` when unknown, past :data:`_EPOCH_SCOPES_MAX`,
         or from a writer built before the field
+    :ivar s_min: the lowest row epoch the commit stamped (the row epoch's hybrid logical clock,
+        :mod:`~threetears.core.ddl.row_epoch`), on every record of the commit: a scrub of a restore proves its margin
+        held by it (a record after the keeper's mark whose ``s_min`` is below the restore's floor is a violation,
+        ``design-append-only-l3.md`` decision 3). ``None`` for a commit that stamped no row, and from a writer built
+        before the field
+    :ivar cleanup_floor: the record is of quiet-time cleanup's own delete (:mod:`~threetears.core.collections
+        .quiet_cleanup`), sent marked with the floor F it was worked out against (``CLEANUP_FLOOR_FIELD`` on the
+        wire): every row it removed is stamped below F, so no follower or restore reads it, a follower applies it by
+        marking it applied, reading nothing (``CollectionRegistry.catch_up_generation``; a cleanup commit carries no
+        other write, ``broker_generation.cleanup_mix_refusal``), and a gate fed by the change log
+        (``LoadGate.from_change_log``) does not hear it as a load. ``None`` for every other write, and from
+        a writer built before the field
     """
 
     table: str
@@ -303,6 +354,8 @@ class EpochChange(BaseModel):
     scopes: list[str] | None = None
     delta_file_unconfirmed: bool = False
     unconfirmed_writer: str | None = None
+    s_min: int | None = None
+    cleanup_floor: int | None = None
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -329,7 +382,35 @@ class EpochChange(BaseModel):
         if self.delta_file_unconfirmed:
             _check_unconfirmed(self.delta_file, None, whole_table=self.whole_table, prefixes=self.prefixes)
         _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
+        _check_s_min(self.s_min)
+        _check_cleanup_floor(self.cleanup_floor)
         return self
+
+
+def _check_s_min(s_min: int | None) -> None:
+    """refuse an ``s_min`` that is no row epoch: a positive BIGINT.
+
+    :param s_min: the commit's lowest stamp, or None
+    :ptype s_min: int | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if s_min is not None and not 0 < s_min < 1 << 63:
+        raise ValueError(f"a record's s_min is a row epoch, a positive BIGINT: got {s_min}")
+
+
+def _check_cleanup_floor(floor: int | None) -> None:
+    """refuse a ``cleanup_floor`` that is no row epoch: a positive BIGINT, as the wire's ``CLEANUP_FLOOR_FIELD``.
+
+    :param floor: the floor cleanup's delete was worked out against, or None
+    :ptype floor: int | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if floor is not None and not 0 < floor < 1 << 63:
+        raise ValueError(f"a record's cleanup_floor is a row epoch, a positive BIGINT: got {floor}")
 
 
 def _check_unconfirmed(
@@ -406,6 +487,28 @@ def _check_scopes(scopes: Sequence[str] | None, *, keys_unknown: bool) -> None:
             f"a record names 1 to {_EPOCH_SCOPES_MAX} distinct scopes of 1 to {_SCOPE_MAX_CHARS} characters, "
             f"got {len(scopes)}"
         )
+
+
+#: the scope a commit's record names beside its states when they are every state its delta files' rows are of
+#: (module docstring, decision 54 (c)): no scope of a product's (``state:``, ``race:``) begins ``3tears:``
+EVERY_STATE_NAMED: Final = "3tears:every-state-named"
+
+
+def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
+    """a record's scopes when they are known to name every state its commit wrote (:data:`EVERY_STATE_NAMED` among
+    them), the mark left out; None when they are not known complete (no mark: an older writer, a table declaring no
+    state scope) or there are none. Why: a reader reloading only these states must have every state the commit wrote,
+    or it keeps the old rows of one it missed (module docstring).
+
+    :param scopes: the record's scopes (:attr:`EpochChange.scopes`)
+    :ptype scopes: Sequence[str] | None
+    :return: the states, the mark left out, or None
+    :rtype: tuple[str, ...] | None
+    """
+    if not scopes or EVERY_STATE_NAMED not in scopes:
+        return None
+    named = tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
+    return named or None
 
 
 def recordable_scopes(scopes: Iterable[str]) -> list[str] | None:
@@ -531,6 +634,54 @@ class EpochChangeReader(Protocol):
         ...
 
 
+@runtime_checkable
+class _EpochChangesReader(Protocol):
+    """reads the change records of some epochs of one table together: a log whose read costs a round trip a read.
+
+    :class:`threetears.epoch.EpochGenerationReader` is: one read of the log a key for the run of epochs asked.
+    """
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        """each epoch's record, as :meth:`EpochChangeReader.change` answers it, read together.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param tokens: the epochs, each a generation an advance wrote
+        :ptype tokens: Sequence[str]
+        :return: each epoch's record in the order asked, ``None`` where the log does not hold it
+        :rtype: tuple[EpochChange | None, ...]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
+
+
+async def read_changes(
+    reader: EpochChangeReader, table_name: str, tokens: Sequence[str]
+) -> tuple[EpochChange | None, ...]:
+    """the records of some epochs of one table: read together when the reader can (:class:`_EpochChangesReader`),
+    else one at a time.
+
+    Why together: a copy follower's pass of one load read its 560 epochs' records one at a time, each a read of the
+    change log (its state, and a named consumer made, read and deleted a key), and spent 23-47 s of the pass staging
+    (reports' replay run 20, 2026-11-29). Read together they are one read of the log a key.
+
+    :param reader: the log
+    :ptype reader: EpochChangeReader
+    :param table_name: the table
+    :ptype table_name: str
+    :param tokens: the epochs
+    :ptype tokens: Sequence[str]
+    :return: each epoch's record in the order asked, ``None`` where the log does not hold it
+    :rtype: tuple[EpochChange | None, ...]
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    if not tokens:
+        return ()
+    if isinstance(reader, _EpochChangesReader):
+        return await reader.changes_of(table_name, tokens)
+    return tuple([await reader.change(table_name, token) for token in tokens])
+
+
 @dataclass(frozen=True, slots=True)
 class EpochWalk:
     """the epochs of one table a follower reads to catch up, in order.
@@ -595,6 +746,25 @@ class EpochQuiet:
 
     through: str | None
     aged_out: bool = False
+
+
+@runtime_checkable
+class EpochLogNewest(Protocol):
+    """a change log read in one pass: its state, then each table's newest epoch (the quiet passes' read).
+
+    :class:`threetears.epoch.EpochGenerationReader` and ``EpochGenerationSource`` are.
+    """
+
+    async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
+        """the log's state, then each table's newest epoch's sequence (``0`` for none).
+
+        :param tables: the tables
+        :ptype tables: Sequence[str]
+        :return: the state (``None`` when the broker holds no log) and each table's newest
+        :rtype: tuple[ChangeLogState | None, dict[str, int]]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        ...
 
 
 @runtime_checkable
@@ -708,6 +878,8 @@ async def advance_recording(
     repair: bool = True,
     unconfirmed_delta_file: str | None = None,
     unconfirmed_writer: str | None = None,
+    s_min: int | None = None,
+    cleanup_floor: int | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -760,12 +932,20 @@ async def advance_recording(
     :param unconfirmed_writer: beside ``unconfirmed_delta_file`` on a load's intent record, the loading writer's beat
         key (:attr:`EpochChange.unconfirmed_writer`), for a source that records it
     :ptype unconfirmed_writer: str | None
+    :param s_min: the commit's lowest row epoch (:attr:`EpochChange.s_min`), for a source that records it
+    :ptype s_min: int | None
+    :param cleanup_floor: the write was quiet-time cleanup's own delete, worked out against this floor
+        (:attr:`EpochChange.cleanup_floor`), for a source that records it: the broker passes the floor its request
+        named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the one of the :func:`~threetears.core.backends
+        .broker_generation.cleanup_deleting` block this advance runs in (a direct pool's cleanup), none outside one
+    :ptype cleanup_floor: int | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
     :raises ValueError: when ``keys_unknown`` is set with rows, before anything is advanced
     """
     check_change_form(rows, keys_unknown=keys_unknown)
+    _check_s_min(s_min)
     _check_delta_file(delta_file)
     named_scopes = list(scopes) if scopes and keys_unknown else None
     _check_scopes(named_scopes, keys_unknown=keys_unknown)
@@ -774,6 +954,9 @@ async def advance_recording(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
+    # read here, in the writer's context: a retry from the ledger runs outside it and names the same floor
+    cleaning = cleanup_floor if cleanup_floor is not None else cleanup_delete_floor()
+    _check_cleanup_floor(cleaning)
     if not repair:
         return await _advance_recording_once(
             source,
@@ -789,6 +972,8 @@ async def advance_recording(
             scopes=named_scopes,
             unconfirmed_delta_file=unconfirmed_delta_file,
             unconfirmed_writer=unconfirmed_writer,
+            s_min=s_min,
+            cleanup_floor=cleaning,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -807,6 +992,8 @@ async def advance_recording(
             scopes=named_scopes,
             unconfirmed_delta_file=unconfirmed_delta_file,
             unconfirmed_writer=unconfirmed_writer,
+            s_min=s_min,
+            cleanup_floor=cleaning,
         )
 
     try:
@@ -834,6 +1021,8 @@ async def _advance_recording_once(
     scopes: list[str] | None,
     unconfirmed_delta_file: str | None = None,
     unconfirmed_writer: str | None = None,
+    s_min: int | None = None,
+    cleanup_floor: int | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -863,6 +1052,10 @@ async def _advance_recording_once(
     :ptype unconfirmed_delta_file: str | None
     :param unconfirmed_writer: the loading writer's beat key beside it, on a load's intent record
     :ptype unconfirmed_writer: str | None
+    :param s_min: the commit's lowest row epoch
+    :ptype s_min: int | None
+    :param cleanup_floor: the floor of quiet-time cleanup's delete the write was, or None
+    :ptype cleanup_floor: int | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -894,6 +1087,11 @@ async def _advance_recording_once(
                 # a source built before it records the intent as a stopped load's record: the writer then confirms it
                 # when asked, as decision 43 does, which the loading hub's own later record supersedes
                 extra["unconfirmed_writer"] = unconfirmed_writer
+        if s_min is not None and _takes(source, "s_min"):
+            extra["s_min"] = s_min
+        if cleanup_floor is not None and _takes(source, "cleanup_floor"):
+            # a source built before it records cleanup's delete as any write's: a change-log gate then hears it
+            extra["cleanup_floor"] = cleanup_floor
         return await source.advance_with_change(table_name, rows, keys_unknown=keys_unknown, **extra)
     return await source.advance(table_name)
 
@@ -1062,6 +1260,12 @@ class _EpochBody(BaseModel):
     #: the loading writer's beat key, beside unconfirmed_delta_file on a load's intent record; a reader built before
     #: it ignores it
     unconfirmed_writer: str | None = None
+    #: the commit's lowest row epoch, on every record of it; last, so a keyed record's form (cut from a record naming
+    #: none) is unchanged, and a reader built before it ignores it
+    s_min: int | None = None
+    #: on a record of quiet-time cleanup's own delete, the floor it was worked out against; after s_min, so a keyed
+    #: record's form (cut from a record naming none) is unchanged, and a reader built before it ignores it
+    cleanup_floor: int | None = None
 
 
 def epoch_change_body(
@@ -1078,6 +1282,8 @@ def epoch_change_body(
     scopes: Sequence[str] | None = None,
     unconfirmed_delta_file: str | None = None,
     unconfirmed_writer: str | None = None,
+    s_min: int | None = None,
+    cleanup_floor: int | None = None,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -1113,6 +1319,11 @@ def epoch_change_body(
     :param unconfirmed_writer: beside ``unconfirmed_delta_file`` on a load's intent record, the loading writer's beat
         key (:attr:`EpochChange.unconfirmed_writer`); ``None`` names none
     :ptype unconfirmed_writer: str | None
+    :param s_min: the commit's lowest row epoch (:attr:`EpochChange.s_min`); ``None`` names none
+    :ptype s_min: int | None
+    :param cleanup_floor: for a record of quiet-time cleanup's own delete, its floor (:attr:`EpochChange
+        .cleanup_floor`); ``None`` for any other write
+    :ptype cleanup_floor: int | None
     :return: the stored body
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
@@ -1131,6 +1342,8 @@ def epoch_change_body(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
+    _check_s_min(s_min)
+    _check_cleanup_floor(cleanup_floor)
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -1145,6 +1358,8 @@ def epoch_change_body(
         scopes=list(scopes) if scopes is not None else None,
         unconfirmed_delta_file=unconfirmed_delta_file,
         unconfirmed_writer=unconfirmed_writer,
+        s_min=s_min,
+        cleanup_floor=cleanup_floor,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -1152,7 +1367,7 @@ def epoch_change_body(
 
 
 @dataclass(frozen=True, slots=True)
-class KeyedRecordForm:
+class _KeyedRecordForm:
     """the stored form of a keyed change (:func:`epoch_change_body` over rows) in its fixed pieces, for a record
     assembled from rows already in JSON (a restore's, in a worker process: :mod:`threetears.core.change_note_fold`).
 
@@ -1178,19 +1393,22 @@ class KeyedRecordForm:
     max_bytes: int
 
 
-def keyed_record_form(database: str | None = None) -> KeyedRecordForm:
+def keyed_record_form(database: str | None = None, *, s_min: int | None = None) -> _KeyedRecordForm:
     """the stored form of a keyed change in its fixed pieces, cut out of :func:`epoch_change_body`'s output.
 
     :param database: the database its records name (:attr:`EpochChange.database`), carried in the form's tail
     :ptype database: str | None
+    :param s_min: the lowest row epoch its records name (:attr:`EpochChange.s_min`): a restore from the tables names
+        its floor, the lowest stamp any row it read may carry
+    :ptype s_min: int | None
     :return: the form
-    :rtype: KeyedRecordForm
+    :rtype: _KeyedRecordForm
     """
     table, ids = "T", ["I"]
     columns: dict[str, str | None] = {"C": "V"}
     bare = ChangedRow(ids=ids).model_dump_json(exclude_none=True).encode("utf-8")
     carried = ChangedRow(ids=ids, columns=columns).model_dump_json(exclude_none=True).encode("utf-8")
-    body = epoch_change_body(table, [ChangedRow(ids=ids)], database=database)
+    body = epoch_change_body(table, [ChangedRow(ids=ids)], database=database, s_min=s_min)
     ids_json, table_json = json.dumps(ids, separators=(",", ":")).encode(), json.dumps(table).encode()
     columns_json = json.dumps(columns, separators=(",", ":")).encode()
     head, _, rest = body.partition(table_json)
@@ -1199,7 +1417,7 @@ def keyed_record_form(database: str | None = None) -> KeyedRecordForm:
     row_columns, _, carried_tail = carried.removeprefix(row_head + ids_json).partition(columns_json)
     if carried_tail != row_tail or head + table_json + middle + bare + tail != body:
         raise RuntimeError(f"a keyed record's form could not be cut out of {body!r} and {carried!r}")
-    return KeyedRecordForm(
+    return _KeyedRecordForm(
         head=head,
         middle=middle,
         tail=tail,
@@ -1242,6 +1460,8 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             scopes=body.scopes,
             delta_file_unconfirmed=body.unconfirmed_delta_file is not None,
             unconfirmed_writer=body.unconfirmed_writer,
+            s_min=body.s_min,
+            cleanup_floor=body.cleanup_floor,
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")

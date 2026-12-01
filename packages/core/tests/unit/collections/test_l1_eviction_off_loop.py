@@ -167,23 +167,31 @@ _TICK = 0.002
 async def _evicted(keys: list[str]) -> tuple[list[Tick], list[Tick], list[bool]]:
     """the loop's ticks and the host's idle loop's (:class:`HostTicker`, in a process of its own) while ``keys`` leave
     a fresh collection's L1, and whether the first ten are still held after."""
-    collection, l1 = _cached_collection()
-    _cache(l1, keys, payload="x" * 200)
+    # the collection made and its L1 filled on a thread: the test's own setup, 100k rows written to SQLite, held the
+    # loop 0.8-0.95 s in one turn on it (the loop-stall guard, 2026-11-30)
+    collection, l1 = await asyncio.to_thread(_cached_collection)
+    await asyncio.to_thread(_cache, l1, keys, "x" * 200)
     with HostTicker() as host:
         ticks = await ticks_while(lambda: collection.invalidate_cache_many(keys), every=_TICK)
     return ticks, host.ticks, _held(collection, keys[:10])
+
+
+def _one_delete(keys: list[str]) -> float:
+    """how long one delete of ``keys`` from a fresh L1 holding them takes here, timed on the calling thread."""
+    _, timing_l1 = _cached_collection()
+    _cache(timing_l1, keys, payload="x" * 200)
+    started = time.perf_counter()
+    timing_l1.delete_many_by_id("rows", [(key,) for key in keys], ("id",))
+    return time.perf_counter() - started
 
 
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileManyKeysLeaveL1:
     async def test_a_ticker_is_never_held_while_100k_keys_leave_l1(self) -> None:
         keys = _keys(100_000)
-        # how long the delete alone takes here, so the bound below is in proportion to this machine
-        _, timing_l1 = _cached_collection()
-        _cache(timing_l1, keys, payload="x" * 200)
-        started = time.perf_counter()
-        timing_l1.delete_many_by_id("rows", [(key,) for key in keys], ("id",))
-        one_delete = time.perf_counter() - started
+        # how long the delete alone takes here, so the bound below is in proportion to this machine; made, filled and
+        # timed on a thread, never the loop the test times
+        one_delete = await asyncio.to_thread(_one_delete, keys)
         bound = max(0.05, one_delete / 3)
         # judged past the host's own idle loop at the same moments, and only over a window it was on time for
         ticks, host, held = await trusted(

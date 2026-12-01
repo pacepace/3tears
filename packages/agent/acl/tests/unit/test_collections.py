@@ -180,7 +180,10 @@ class TestGroupCollectionPages:
         page = await coll.page_all(limit=5)
         assert page.entities == [] and page.next_cursor is None
         sql = pool.fetch.await_args.args[0]
-        assert "WHERE" not in sql and 'ORDER BY t."group_id"' in sql and sql.endswith("LIMIT 6")
+        # every group, its live rows alone (ROW_STAMPED: a deleted group is marked gone): the guard is the one condition
+        assert (
+            ' WHERE (NOT t."gone") ORDER BY t."group_id"' in sql and sql.count("WHERE") == 1 and sql.endswith("LIMIT 6")
+        )
 
 
 class TestGroupCollectionGetMany:
@@ -524,7 +527,7 @@ class TestNamespaceListOwnedBy:
 
     @pytest.mark.asyncio
     async def test_the_owned_rows_come_back_as_entities(self) -> None:
-        child_id = uuid7()
+        child_id, owner_id = uuid7(), uuid7()
         pool = AsyncMock()
         pool.fetch.return_value = [
             {
@@ -533,28 +536,22 @@ class TestNamespaceListOwnedBy:
                 "name": "tools.probe.example.1-0",
                 "namespace_type": "tool",
                 "owner_namespace": "agents.owner",
+                "owner_namespace_id": owner_id,
             },
         ]
         coll = make_collection(NamespaceCollection, l3_pool=pool)
-        owned = await coll.list_owned_by("agents.owner")
+        owned = await coll.list_owned_by(owner_id)
         assert [entity.id for entity in owned] == [child_id]
-        # bound after the two row scopes it reads across
-        assert pool.fetch.await_args.args[1:3] == (["platform", "customer"], "agents.owner")
-
-    @pytest.mark.asyncio
-    async def test_an_empty_owner_owns_nothing_and_asks_nothing(self) -> None:
-        """an empty name must never reach the query, where it would match every row owned by ``''``."""
-        pool = AsyncMock()
-        coll = make_collection(NamespaceCollection, l3_pool=pool)
-        assert await coll.list_owned_by("") == []
-        pool.fetch.assert_not_awaited()
+        # the owner by id, bound after the two row scopes it reads across: never its name
+        assert pool.fetch.await_args.args[1:3] == (["platform", "customer"], owner_id)
+        assert '"owner_namespace_id"' in pool.fetch.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_no_pool_refuses_rather_than_answering_nothing_is_owned(self) -> None:
         """an empty list tells a teardown walker the owner is a leaf; with no pool that is a guess."""
         coll = make_collection(NamespaceCollection, l3_pool=None)
         with pytest.raises(RuntimeError, match="list_owned_by requires an L3 pool"):
-            await coll.list_owned_by("agents.owner")
+            await coll.list_owned_by(uuid7())
 
 
 class TestNamespaceSchemaInUse:
@@ -670,7 +667,10 @@ class TestEnsureGroupRoleAssignment:
         sql, *args = reread
         # the winner is read in either row scope (the natural-key index that absorbed ours spans both), by the grant
         assert '"row_scope" = ANY($1' in sql, sql
-        assert args[1:] == [group_id, role_id, "namespace", scope_id, "bootstrap"]
+        # the scope written as the literal its natural-key index's predicate names (WHERE scope_type = 'namespace'),
+        # so a generic plan proves the predicate; every other pin bound
+        assert "\"scope_type\" = 'namespace'" in sql, sql
+        assert args[1:] == [group_id, role_id, scope_id, "bootstrap"]
         assert sorted(args[0]) == ["customer", "platform"]
         # through the broker the absorbed insert still advanced the table: the winner is announced
         coll.invalidate_cache_many.assert_awaited_once_with([("platform", winner)], rows=[{"group_id": group_id}])
@@ -829,6 +829,22 @@ class TestDeleteByGroupAndScope:
         assert keys == [("platform", ids[0]), ("platform", ids[1])]
 
     @pytest.mark.asyncio
+    async def test_a_revoke_whose_statement_raised_is_still_announced(self) -> None:
+        """Flips if a revoke announces its grants only after its statement returns: one that raised may still have
+        reached L3, and every pod would keep the grants it marked gone."""
+        ids = [uuid7(), uuid7()]
+        pool = AsyncMock()
+        pool.fetch.side_effect = [[{"assignment_id": i} for i in ids], ConnectionError("lost after the statement")]
+        coll = make_collection(RoleAssignmentCollection, l3_pool=pool)
+        coll.invalidate_cache_many = AsyncMock()
+        group_id = uuid7()
+        with pytest.raises(ConnectionError):
+            await coll.delete_by_group_and_scope(group_id=group_id, scope_type="all", scope_id=None)
+        coll.invalidate_cache_many.assert_awaited_once_with(
+            [("platform", i) for i in ids], rows=[{"group_id": group_id}] * 2
+        )
+
+    @pytest.mark.asyncio
     async def test_managed_by_filter_appended(self) -> None:
         """``managed_by`` argument adds a fifth predicate."""
         pool = AsyncMock()
@@ -841,9 +857,12 @@ class TestDeleteByGroupAndScope:
             scope_id=uuid7(),
             managed_by="auto:agent-yaml",
         )
+        # a revoke marks its grants gone in place (ROW_STAMPED), never a DELETE: the gone flag and the risen epoch are
+        # $1 and $2, so the pins follow from $3; the scope is the literal its partial indexes' predicates name
         delete = pool.fetch.await_args_list[1]
-        assert delete.args[0].lstrip().upper().startswith("DELETE")
-        assert '"managed_by" = $5' in delete.args[0]
+        assert delete.args[0].lstrip().upper().startswith('UPDATE "ROLE_ASSIGNMENTS" SET "GONE" = $1')
+        assert "\"scope_type\" = 'namespace'" in delete.args[0]
+        assert '"managed_by" = $6' in delete.args[0]
         assert delete.args[-1] == "auto:agent-yaml"
 
 
@@ -1064,7 +1083,7 @@ class TestGroupMemberPageByGroup:
         assert page.entities == [] and page.next_cursor is None
         sql = pool.fetch.await_args.args[0]
         # the pinned group is a constant on every row: the page orders by the key alone
-        assert sql.endswith('WHERE t."group_id" = $1 ORDER BY t."id" ASC LIMIT 11'), sql
+        assert sql.endswith('WHERE t."group_id" = $1 AND (NOT t."gone") ORDER BY t."id" ASC LIMIT 11'), sql
         assert pool.fetch.await_args.args[1:] == (group_id,)
 
 
@@ -1187,15 +1206,18 @@ class _GroupEdges:
         self.asked: list[list[Any]] = []
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        # the first page of the memberships naming the members, in the members' order under the rail's cap: one page
+        # holds every edge here
         assert sql == (
-            'SELECT t."group_id", t."member_type", t."member_id", t."customer_id" FROM "group_members" AS t'
-            ' WHERE t."member_type" = $1 AND t."member_id" = ANY($2::uuid[])'
+            'SELECT t."group_id", t."member_type", t."member_id", t."customer_id", t."id" FROM "group_members" AS t'
+            ' WHERE t."member_type" = $1 AND t."member_id" = ANY($2::uuid[]) AND (NOT t."gone")'
+            ' ORDER BY t."member_id" ASC, t."group_id" ASC, t."id" ASC LIMIT 999'
         ), sql
         member_type, member_ids = params
         assert member_type == "group", params
         self.asked.append(list(member_ids))
         return [
-            {"group_id": parent, "member_type": "group", "member_id": child, "customer_id": None}
+            {"group_id": parent, "member_type": "group", "member_id": child, "customer_id": None, "id": parent}
             for parent, child in self.edges
             if child in member_ids
         ]

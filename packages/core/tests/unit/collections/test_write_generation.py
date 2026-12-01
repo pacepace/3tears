@@ -25,6 +25,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Literal
 
+import asyncpg
 import pytest
 from sqlalchemy import BigInteger, Column, DateTime, MetaData, String, Table
 
@@ -200,8 +201,15 @@ class _Pod:
         self.collection = cls(self.registry, rows, nats_client=nats_client, write_buffer=write_buffer)
 
 
-def _messages(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+def _broadcasts(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+    """the invalidation messages published, as sent: a write of many rows is one message naming them all."""
     return [message for message in bus.published if isinstance(message, CacheInvalidationMessage)]
+
+
+def _messages(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+    """each row the published messages name, as its own row message (``CacheInvalidationMessage.each_row``): what a
+    receiver applies, a row at a time."""
+    return [row for message in _broadcasts(bus) for row in message.each_row()]
 
 
 async def _save(collection: _Members, entity_id: str, member_id: str = "person-1") -> None:
@@ -316,6 +324,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
         members = _Pod(_SwitchedOnMembers, bus, {}, source=source).collection
         await members.invalidate_cache_many([f"m{i}" for i in range(7)])
         assert source.counts == {_TABLE: 1}
+        assert len(_broadcasts(bus)) == 1, "the keys evicted together go as one message"
         published = _messages(bus)
         assert sorted(message.ids[0] for message in published) == sorted(f"m{i}" for i in range(7))
         assert {(message.generation, message.bump_rows) for message in published} == {("inc:1", 7)}
@@ -336,6 +345,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
                 await members.save_entity(entity, conn=conn)
             assert source.counts == {}, "nothing advances before the transaction ends"
         assert source.counts == {_TABLE: 1}
+        assert len(_broadcasts(bus)) == 1, "the transaction's rows go as one message"
         published = _messages(bus)
         assert len(published) == 5
         assert {(message.generation, message.bump_rows) for message in published} == {("inc:1", 5)}
@@ -732,7 +742,11 @@ class _FlakyMembers(_SwitchedOnMembers):
     async def save_to_store(
         self, data: dict[str, Any], original_timestamp: datetime | None = None, *, conn: Any = None
     ) -> int:
-        if self.mode == "raise":
+        if self.mode == "refused":
+            # the database answered with its own error: the write did not land
+            raise asyncpg.SerializationError("could not serialize access due to concurrent update")
+        if self.mode == "lost":
+            # the reply never came: the write may have landed
             raise ConnectionError("L3 unreachable")
         if self.mode == "kept":
             return 0
@@ -763,7 +777,7 @@ class TestASubscriptWriteWithdrawnFromTheCaches:
     async def _l2_holds(self, bus: FakeNatsClient, members: _Members, entity_id: str) -> bool:
         return await (await bus.kv_bucket(name="collections")).get(key=members.l2_key(entity_id)) is not None
 
-    @pytest.mark.parametrize("mode", ["raise", "kept"])
+    @pytest.mark.parametrize("mode", ["refused", "kept"])
     async def test_a_write_that_did_not_land_is_withdrawn_and_advances_nothing(
         self, bus: FakeNatsClient, source: _CountingSource, mode: str
     ) -> None:
@@ -774,6 +788,19 @@ class TestASubscriptWriteWithdrawnFromTheCaches:
         (message,) = _messages(bus)
         assert message.ids == ["m1"]
         assert (message.generation, message.bump_rows) == (None, None)
+
+    async def test_a_write_whose_outcome_is_unknown_is_withdrawn_and_advances_once(
+        self, bus: FakeNatsClient, source: _CountingSource
+    ) -> None:
+        """Flips if a write whose reply never came (it may have landed) is withdrawn with no advance: a pod that missed
+        the broadcast would never hear it (every epoch heard)."""
+        members = await self._assigned(bus, source, "lost")
+        assert source.counts == {_TABLE: 2}
+        assert not members.exists_in_cache_sync("m1")
+        assert not await self._l2_holds(bus, members, "m1")
+        (message,) = _messages(bus)
+        assert message.ids == ["m1"]
+        assert (message.generation, message.bump_rows) == ("inc:2", 1)
 
     async def test_a_committed_write_that_cannot_be_read_back_is_withdrawn_and_advances_once(
         self, bus: FakeNatsClient, source: _CountingSource

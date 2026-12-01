@@ -62,7 +62,8 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
     UniqueConstraint,
 )
-from threetears.core.keyed import Sort, delete_keyed, keyset_rows, read_row
+from threetears.core.ddl.row_epoch import ROW_STAMPED
+from threetears.core.keyed import Fragment, Sort, delete_keyed, keyset_rows, read_row
 from threetears.core.security.secret_refs import validate_ref
 from threetears.datasources.customer_scope import BY_CUSTOMER, COLUMN_CATALOGUE, TABLE_CATALOGUE
 from threetears.datasources.entities import (
@@ -123,13 +124,23 @@ _DATASOURCE_TABLES_SCHEMA = TableSchema(
         Column("column_hash", STRING_TYPE, nullable=True),
         Column("coverage_dimension", STRING_TYPE, nullable=True),
     ],
-    # the hub's unique index on the natural key (hub v001): a table by its datasource, schema and name
-    unique_constraints=(
-        UniqueConstraint(
-            "datasource_tables_datasource_id_schema_name_table_name_key", "datasource_id", "schema_name", "table_name"
-        ),
-    ),
     indexes=(
+        # the hub's unique index on the natural key (hub v001), among live rows only (LIVE_UNIQUE_INDEXES, Pace
+        # 2026-11-25): a table by its datasource, schema and name; a gone table keeps its name until cleanup without
+        # refusing a re-create, which is a new row with a new id
+        Index(
+            "datasource_tables_datasource_id_schema_name_table_name_key",
+            "datasource_id",
+            "schema_name",
+            "table_name",
+            unique=True,
+            where="NOT gone",
+            # the introspector's "insert vs update" read of one table by its natural key
+            purpose="packages/datasources/src/threetears/datasources/collections.py::"
+            "DataSourceTableCollection.get_by_natural_key",
+            plan_test="packages/datasources/tests/integration/test_index_plans.py::"
+            "test_a_table_is_read_by_its_natural_key_through_its_live_unique_index",
+        ),
         # hub v146: the tables bound to a template. Declared here too because 3tears reads by it: a template's delete
         # reads the tables its ON DELETE SET NULL unbinds (DeleteCascade on TableTemplateCollection), through
         # read_delete_cascade's keyset read by template_id. The hub's own read keeps its place in the purpose (the
@@ -149,6 +160,11 @@ _DATASOURCE_TABLES_SCHEMA = TableSchema(
         ),
     ),
     write_generation=WRITE_GENERATION,
+    # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+    # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore hears
+    # it. Stamped, not versioned: a table's description and introspection are rewritten in place, a key at a time. The hub's migration stamps it (its DDL is the hub's:
+    # threetears.datasources.stamp_tables.STAMPED_TABLES)
+    row_epoch=ROW_STAMPED,
     l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
@@ -240,6 +256,11 @@ _TABLE_TEMPLATES_SCHEMA = TableSchema(
     ],
     # a template a follower missed the change of is caught up from its epoch, as every datasource table is
     write_generation=WRITE_GENERATION,
+    # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+    # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore hears
+    # it. Stamped, not versioned: a template is edited in place, a key at a time. The hub's migration stamps it (its DDL is the hub's:
+    # threetears.datasources.stamp_tables.STAMPED_TABLES)
+    row_epoch=ROW_STAMPED,
     l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
@@ -287,6 +308,11 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
     schema = TableSchema(
         name="datasources",
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads its rows stamped since X a bucket at a time, and a delete marks a row gone in place, so the restore hears
+        # it. Stamped, not versioned: a source is edited in place (its status, its flags), a key at a time. The hub's migration stamps it (its DDL is the hub's:
+        # threetears.datasources.stamp_tables.STAMPED_TABLES)
+        row_epoch=ROW_STAMPED,
         primary_key="id",
         columns=[
             Column("id", UUID_TYPE),
@@ -378,9 +404,21 @@ class CapabilitySourceCollection(SchemaBackedCollection[CapabilitySourceEntity])
             Column("date_created", DATETIMETZ_TYPE, immutable=True),
             Column("date_updated", DATETIMETZ_TYPE),
         ],
-        # the hub's unique index on the name (hub v001): a datasource by its name
-        unique_constraints=(UniqueConstraint("idx_datasources_name", "name"),),
         indexes=(
+            # the hub's unique index on the name (hub v001), among live rows only (LIVE_UNIQUE_INDEXES, Pace
+            # 2026-11-25): a datasource by its name; a gone datasource keeps its name until cleanup without refusing a
+            # re-create, which is a new row with a new id
+            Index(
+                "idx_datasources_name",
+                "name",
+                unique=True,
+                where="NOT gone",
+                # schema priming's name -> id resolution, one row a name
+                purpose="packages/datasources/src/threetears/datasources/schema_priming.py::"
+                "SchemaPrimingIntegration.datasource_ids",
+                plan_test="packages/datasources/tests/integration/test_index_plans.py::"
+                "test_schema_priming_reads_its_names_through_the_unique_name_index",
+            ),
             # hub v001: the rows of one status (``USING lsm (status HASH)`` on YugabyteDB). Declared here because 3tears
             # reads by it: the scheduler sweep's active ids (iter_active_ids), run on its own by the hub's introspect
             # scheduler. The hub's migration stays the one that builds the index
@@ -691,16 +729,16 @@ class DataSourceTableCollection(DeclaredTableCollection[DataSourceTableEntity]):
         return await self.write_row(data, conn=conn)
 
     async def delete_from_store(self, entity_id: Any) -> None:
-        """hard-delete data source table from L3.
+        """delete a data source table from L3: its row
+        marked gone in place, never deleted (``ROW_STAMPED``): the gone flag set and the epoch risen past a fresh stamp
+        (``mark_gone_in_store``), so a restore of a lost change log hears the delete.
 
         :param entity_id: data source table UUID
         :ptype entity_id: Any
         :return: nothing
         :rtype: None
         """
-        if self.l3_pool is None:
-            return
-        await delete_keyed(self.l3_pool, "datasource_tables", by={"id": entity_id})
+        await self.mark_gone_in_store(entity_id)
 
     async def get_by_natural_key(
         self,
@@ -732,6 +770,9 @@ class DataSourceTableCollection(DeclaredTableCollection[DataSourceTableEntity]):
                 self.l3_pool,
                 "datasource_tables",
                 by={"datasource_id": datasource_id, "schema_name": schema_name, "table_name": table_name},
+                # its live rows, as the natural key's unique index holds them (WHERE NOT gone): stated, so the read
+                # is the index's
+                where=[Fragment('NOT "gone"')],
                 records=True,
             )
             if row is not None:
@@ -1234,16 +1275,16 @@ class TableTemplateCollection(DeclaredTableCollection[TableTemplateEntity]):
         return await self.write_row(data, conn=conn)
 
     async def delete_from_store(self, entity_id: Any) -> None:
-        """hard-delete template row from L3.
+        """delete a template row from L3: its row
+        marked gone in place, never deleted (``ROW_STAMPED``): the gone flag set and the epoch risen past a fresh stamp
+        (``mark_gone_in_store``), so a restore of a lost change log hears the delete.
 
         :param entity_id: template UUID
         :ptype entity_id: Any
         :return: nothing
         :rtype: None
         """
-        if self.l3_pool is None:
-            return
-        await delete_keyed(self.l3_pool, "table_templates", by={"id": entity_id})
+        await self.mark_gone_in_store(entity_id)
 
 
 #: ``datasource_customers`` as the hub declares it (hub v001): which customers a ``restricted`` shared datasource

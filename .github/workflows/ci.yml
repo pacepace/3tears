@@ -76,9 +76,10 @@ jobs:
 
   # The suite on the testament pool: .testament.toml's unit suite selects what ci-unit-tests.sh runs
   # (packages/ and tests/, -m "not integration and not loop_timing", less `docker` and `secrets`,
-  # which the shards skip or leave out too); the loop_timing tests run serially on
-  # this job's own runner after it. Its outcome is passed, failed or unreachable; the last runs the
-  # shards below, whose verdict `check` then reads.
+  # which the shards skip or leave out too); the loop_timing tests run after it in the pool's own
+  # `loop_timing` suite, or serially on this job's runner when the pool gives that suite no verdict.
+  # Its outcome is passed, failed or unreachable; the last runs the shards below, whose verdict
+  # `check` then reads.
   unit-pool:
     name: unit (testament pool)
     needs: route
@@ -88,6 +89,11 @@ jobs:
     outputs:
       outcome: ${{ steps.pool.outputs.outcome }}
       why: ${{ steps.pool.outputs.why }}
+      # the loop_timing suite's outcome (passed, failed or unreachable) and, after `unreachable`,
+      # how the serial fallback on this runner ended; `check` refuses a pool verdict without either
+      timing: ${{ steps.timing.outputs.outcome }}
+      timing_why: ${{ steps.timing.outputs.why }}
+      timing_fallback: ${{ steps.timing_fallback.outcome }}
     steps:
       # fetch-depth 0: the scope step diffs against the PR base, and the client sends the worktree
       # as a commit whose objects it walks, with the release tags the manifest asks for.
@@ -120,20 +126,40 @@ jobs:
         run: ./scripts/ci-unit-pool.sh run
 
       # The event loop's wall-clock tests, which the pool run leaves out (`-m "not loop_timing"`):
-      # on a shared runner they run beside other batches and fail on the machine's load, not the
-      # code (#1140). Here they run serially on this job's own runner, as the `rest` shard runs them,
-      # after a pool verdict whether it passed or failed, so one failure does not hide the other.
-      # Not after `unreachable`: the shards then run the whole suite, these tests included.
-      - name: Set up Python (loop_timing, serial)
+      # beside other batches they fail on the machine's load, not the code (#1140). They run in the
+      # pool's `loop_timing` suite, each batch alone on a quiet runner (.testament.toml, `exclusive`),
+      # where the loop-stall guard holds them to exactly 0.25 s with no host factor. Not on this
+      # runner (2026-11-30): they are calibrated for a quiet host, and on GitHub's shared 2-4 core
+      # runner one absolute bound cannot be met (test_copy_follower_stage_speed.py's wire-speed
+      # test: 12.95 s here against its 12.23 s bound, 8.0 s on the pool's runner). After a pool
+      # verdict whether it passed or failed, so one failure does not hide the other; not after
+      # `unreachable`, when the shards run the whole suite, these tests included (in `rest`).
+      - name: Test loop_timing (on the testament pool, each batch alone on a quiet runner)
+        id: timing
         if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.pool.outputs.outcome != 'unreachable'"
+        env:
+          TESTAMENT_KEY: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.TESTAMENT_KEY || '' }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.head_ref || github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run loop_timing
+
+      # The fallback, only when the pool gave the loop_timing suite no verdict (lost, or no quiet
+      # runner within the coordinator's wait: `runners_loaded`), as the shards are the unit suite's:
+      # the tests serially on this shared runner, as the `rest` shard runs them. Its result is the
+      # job's, so a failure here is red, and its bounds may miss on a busy runner (above).
+      - name: Set up Python (loop_timing FALLBACK, shared runner)
+        if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.timing.outputs.outcome == 'unreachable'"
         run: uv python install 3.14
 
-      - name: Install dependencies (loop_timing, serial)
-        if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.pool.outputs.outcome != 'unreachable'"
+      - name: Install dependencies (loop_timing FALLBACK, shared runner)
+        if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.timing.outputs.outcome == 'unreachable'"
         run: uv sync --extra vision
 
-      - name: Test loop_timing (serial, on this runner)
-        if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.pool.outputs.outcome != 'unreachable'"
+      - name: Test loop_timing (FALLBACK, the pool gave no verdict; serial on this shared GitHub runner)
+        id: timing_fallback
+        if: "!cancelled() && steps.scope.outputs.needed == 'true' && steps.timing.outputs.outcome == 'unreachable'"
         run: ./scripts/ci-unit-tests.sh --loop-timing -v
 
       # the envelope and JUnit report, for reading a run after the fact: never the verdict, so an
@@ -156,7 +182,10 @@ jobs:
     name: unit (${{ matrix.shard }})
     needs: [route, unit-pool]
     if: "!cancelled() && needs.route.result == 'success' && (needs.route.outputs.pool == 'false' || needs.unit-pool.outputs.outcome == 'unreachable')"
-    runs-on: ubuntu-latest
+    # ubuntu-24.04, not -latest: the locked playwright (<1.61, packages/scrape/pyproject.toml says why)
+    # cannot install chromium-headless-shell on ubuntu-26.04, which -latest became on 2026-11-25, and the
+    # evals shards' browser tests need it. Move back to -latest when the pin lifts.
+    runs-on: ubuntu-24.04
     strategy:
       # every shard reports, so one failure does not hide another's
       fail-fast: false
@@ -244,6 +273,9 @@ jobs:
       # that ran runs its suite or, for a doc-only PR, skips its steps and still succeeds, so
       # anything but success (failure, cancelled, or skipped because the run broke before it
       # started) means the suite did not pass. A `route` that never decided fails here too.
+      # After a pool verdict, the loop_timing suite must have one too: passed on the pool, or no
+      # verdict there and its fallback on unit-pool's own runner succeeded. Anything else (failed,
+      # skipped, never ran) is red, so a skipped suite never reads as a pass.
       # tests/enforcement/test_ci_unit_shards.py runs this step against every combination.
       - name: The unit suite passed
         env:
@@ -253,6 +285,9 @@ jobs:
           POOL_RESULT: ${{ needs.unit-pool.result }}
           POOL_OUTCOME: ${{ needs.unit-pool.outputs.outcome }}
           POOL_WHY: ${{ needs.unit-pool.outputs.why }}
+          TIMING: ${{ needs.unit-pool.outputs.timing }}
+          TIMING_WHY: ${{ needs.unit-pool.outputs.timing_why }}
+          TIMING_FALLBACK: ${{ needs.unit-pool.outputs.timing_fallback }}
         run: |
           level=notice
           case "$ROUTE" in
@@ -268,8 +303,31 @@ jobs:
           esac
           echo "::${level} title=unit route::${ran}: ${why//%/%25}"
           printf '### unit route: %s\n\n%s\n' "$ran" "$why" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          timing_bad=""
+          if [ "$ROUTE" = true ] && [ -n "$POOL_OUTCOME" ] && [ "$POOL_OUTCOME" != unreachable ]; then
+            case "$TIMING:$TIMING_FALLBACK" in
+              passed:*) timing="passed on the pool" ;;
+              unreachable:success)
+                timing="the pool gave no verdict (${TIMING_WHY}); the fallback, serial on a shared GitHub runner, passed" ;;
+              unreachable:*)
+                timing="the pool gave no verdict (${TIMING_WHY}); the fallback on a shared GitHub runner finished '${TIMING_FALLBACK:-not run}'"
+                timing_bad=1 ;;
+              failed:*) timing="failed on the pool (${TIMING_WHY})"; timing_bad=1 ;;
+              *) timing="no outcome ('${TIMING}'): the suite never ran to a verdict"; timing_bad=1 ;;
+            esac
+            if [ -n "$timing_bad" ]; then
+              echo "::error title=loop_timing::${timing//%/%25}"
+            elif [ "$TIMING" = unreachable ]; then
+              echo "::warning title=loop_timing::${timing//%/%25}"
+            fi
+            printf '### loop_timing\n\n%s\n' "$timing" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
           if [ "$result" != "success" ]; then
             echo "::error::$ran finished '$result'; see the failing unit (...) job."
+            exit 1
+          fi
+          if [ -n "$timing_bad" ]; then
+            echo "::error::loop_timing: ${timing//%/%25}; see unit (testament pool)."
             exit 1
           fi
           echo "$ran passed."
@@ -325,6 +383,14 @@ jobs:
         # single source of truth for the mypy target set (avoids CI/local drift).
         if: steps.scope.outputs.needed == 'true'
         run: ./scripts/typecheck.sh
+
+      # The hub and reports read only the CHANGELOG when they re-pin, so a change they must act on (a name a
+      # consumer outside this repo calls, new or changed; a new migration) is refused unless the Unreleased
+      # section names it or a commit in the PR says why. What it holds and cannot see: scripts/check_changelog.py.
+      # tests/enforcement/test_changelog_names_consumer_changes.py fails if this step goes away.
+      - name: Refuse a consumer-facing change the CHANGELOG does not name
+        if: github.event_name == 'pull_request' && steps.scope.outputs.needed == 'true'
+        run: uv run --frozen python scripts/check_changelog.py '${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}'
 
       # The unit shards only ever see the OpenTelemetry uv.lock pins, which is always recent, so a
       # declared floor can fall behind the code with everything green. It did: observe imported a
@@ -432,4 +498,9 @@ jobs:
         # queries (`list_owned_by`, `schema_in_use`) a consumer drops schemas on. tests/integration is the repo's
         # own: the use-the-helper rewrite and hand-conversion equivalence proofs (old statement vs helper call, row for
         # row, on a schema every rewritten package's migrations build; pgvector for memory's), PostgreSQL half.
-        run: uv run pytest packages/core packages/nats packages/epoch packages/scheduled-jobs packages/agent/acl tests/integration -m integration -v
+        # `not loop_timing`: an integration test that bounds its own time (a real-size speed test) needs a quiet host
+        # with cores to spare, and this shared runner has neither: test_rebuild_streams_speed_at_real_size read at 6
+        # streams only 1.19x one stream's rate here (2026-11-30; it holds 2.0x on the pool). They run in the pool's
+        # integration_timing suites (scripts/test-integration.sh, part of scripts/check-all.sh), as the unit
+        # loop_timing tests run in the pool's loop_timing suite above.
+        run: uv run pytest packages/core packages/nats packages/epoch packages/scheduled-jobs packages/agent/acl tests/integration -m "integration and not loop_timing" -v

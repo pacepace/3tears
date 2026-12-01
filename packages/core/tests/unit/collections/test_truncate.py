@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import MetaData
 
 import threetears.core
@@ -219,6 +220,23 @@ async def test_reset_empties_the_table_through_its_store(bus: FakeNatsClient, st
     await pod.results.reset()
     assert store.truncated == ["lsf_results"]
     assert store.rows == {}
+
+
+async def test_a_reset_drops_the_table_whole_counted_as_a_drop_never_a_slow_path(
+    bus: FakeNatsClient, store: _TableStore
+) -> None:
+    """Flips if a reset's whole-table drop is counted on ``schema_backed.table_dropped`` (a reset is the job itself, not
+    a slower way to do one: Pace, 2026-11-29), or if ``collection_whole_table_drops_total{why="reset"}`` stops counting
+    it."""
+    pod = _Pod(bus, store)
+    await _save(pod, "a", 1)
+    slow = {"site": "schema_backed.table_dropped"}
+    drops = {"table": pod.results.table_name, "why": "reset"}
+    slow_before = REGISTRY.get_sample_value("threetears_slow_path_total", slow) or 0.0
+    drops_before = REGISTRY.get_sample_value("collection_whole_table_drops_total", drops) or 0.0
+    await pod.results.reset()
+    assert (REGISTRY.get_sample_value("threetears_slow_path_total", slow) or 0.0) - slow_before == 0
+    assert (REGISTRY.get_sample_value("collection_whole_table_drops_total", drops) or 0.0) - drops_before == 1
 
 
 async def test_this_process_s_l1_rows_leave(bus: FakeNatsClient, store: _TableStore) -> None:
@@ -430,7 +448,16 @@ async def test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset(
     truncate = store.truncate
 
     async def recorded(table: str, *, reason: str | None = None) -> None:
-        calls.append([frame.function for frame in inspect.stack()[1:6]])
+        # the five callers' names, read off the frame chain: inspect.stack() would also read every frame's source
+        # file from disk, which held the loop past the loop-stall guard's limit on a busy pool
+        names: list[str] = []
+        frame = inspect.currentframe()
+        caller = frame.f_back if frame is not None else None
+        while caller is not None and len(names) < 5:
+            names.append(caller.f_code.co_name)
+            caller = caller.f_back
+        del frame, caller
+        calls.append(names)
         await truncate(table, reason=reason)
 
     store.truncate = recorded  # type: ignore[method-assign]
@@ -448,18 +475,7 @@ async def test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset(
     assert len(calls) == 1 and calls[0][:2] == ["_truncate_l3", "reset"], calls
     assert store.reasons == ["reset"]
 
-    callers = []
-    source_root = Path(threetears.core.__file__).parent
-    for path in sorted(source_root.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for inner in ast.walk(node):
-                    if (
-                        isinstance(inner, ast.Call)
-                        and isinstance(inner.func, ast.Attribute)
-                        and inner.func.attr == "truncate"
-                    ):
-                        callers.append(f"{path.name}:{node.name}")
+    callers = await asyncio.to_thread(_callers_of, "truncate")
     assert sorted(set(callers)) == ["schema_backed.py:_truncate_l3", "sql.py:truncate"], callers
 
 
@@ -491,3 +507,22 @@ async def test_a_follower_hears_a_reset_as_a_reset_never_as_an_older_writers_who
     await writer.results.reset()
     await follower.registry.catch_up_generation("lsf_results", await source.current("lsf_results"), changes=source)
     assert heard == ["reset"]
+
+
+def _callers_of(attr: str) -> list[str]:
+    """``file:function`` of every function in threetears.core's source that calls a method named ``attr``. Run on a
+    thread: parsing the whole source tree on the loop held it past the loop-stall guard's limit
+    (threetears.core.testing.loop_stall)."""
+    callers: list[str] = []
+    source_root = Path(threetears.core.__file__).parent
+    for path in sorted(source_root.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for inner in ast.walk(node):
+                    if (
+                        isinstance(inner, ast.Call)
+                        and isinstance(inner.func, ast.Attribute)
+                        and inner.func.attr == attr
+                    ):
+                        callers.append(f"{path.name}:{node.name}")
+    return callers

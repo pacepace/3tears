@@ -36,9 +36,11 @@ from threetears.core.keyed import (
     keyset_page,
     keyset_rows,
     read_by,
+    register_table_indexes,
     serving_index,
 )
-from threetears.interfaces.keyed.keys import stated_literals
+from threetears.core.ddl.row_epoch import ROW_STAMPED
+from threetears.interfaces.keyed.keys import partial_predicate, stated_literals
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 from packages.core.tests.optional_support import present
@@ -138,6 +140,36 @@ TableSchema(
     l1_eviction=TEST_L1_TABLE,
 )
 
+#: datasources as declared since live-only names (Pace 2026-11-25): stamped, the name unique among live rows only
+#: (``WHERE NOT gone``), and an index of the status
+_LIVE_NAMED = "lu_hint_datasources"
+
+TableSchema(
+    name=_LIVE_NAMED,
+    primary_key="id",
+    columns=[Column("id", UUID_TYPE), Column("name", STRING_TYPE), Column("status", STRING_TYPE)],
+    indexes=(Index("lu_ds_name", "name", unique=True, where="NOT gone"), Index("lu_ds_status", "status")),
+    row_epoch=ROW_STAMPED,
+    l1_eviction=TEST_L1_TABLE,
+)
+
+#: a datasource's tables, as the hub declares them since v198: a name unique among a datasource's live rows only
+#: (``WHERE NOT gone``) and, beside it, a whole index of the datasource for the database's foreign-key check during
+#: cleanup, which must find gone children too
+_FK_CHILD = "lt_hint_datasource_tables"
+
+TableSchema(
+    name=_FK_CHILD,
+    primary_key="id",
+    columns=[Column("id", UUID_TYPE), Column("datasource_id", UUID_TYPE), Column("name", STRING_TYPE)],
+    indexes=(
+        Index("lt_tables_ds", "datasource_id"),
+        Index("lt_tables_ds_name", "datasource_id", "name", unique=True, where="NOT gone"),
+    ),
+    row_epoch=ROW_STAMPED,
+    l1_eviction=TEST_L1_TABLE,
+)
+
 #: one agent's skills, as agent-skills declares them (v001): the primary key (agent_id, skill_id), a unique name per
 #: user and an index of the user's enabled ones; none of them holds the listing's recency order
 _SKILLS = "yb1_hint_skills"
@@ -157,6 +189,40 @@ TableSchema(
     indexes=(
         Index("yb1_skills_agent_user_name", "agent_id", "user_id", "name", unique=True),
         Index("yb1_skills_agent_user_enabled", "agent_id", "user_id", "enabled"),
+    ),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+#: a group's grants, as agent-acl declares role_assignments: by group and scope, a namespace's (its id IS NOT NULL),
+#: by scope type, and a namespace grant's natural key, unique among the namespace scope's rows
+_GRANTS = "ai_hint_grants"
+
+TableSchema(
+    name=_GRANTS,
+    primary_key=("row_scope", "grant_id"),
+    columns=[
+        Column("row_scope", STRING_TYPE),
+        Column("grant_id", UUID_TYPE),
+        Column("group_id", UUID_TYPE),
+        Column("role_id", UUID_TYPE),
+        Column("scope_type", STRING_TYPE),
+        Column("scope_ns", UUID_TYPE, nullable=True),
+        Column("managed_by", STRING_TYPE),
+        Column("date_granted", STRING_TYPE),
+    ],
+    indexes=(
+        Index("ai_grants_group_scope", "group_id", "scope_type"),
+        Index("ai_grants_ns", "scope_ns", where="scope_ns IS NOT NULL"),
+        Index("ai_grants_scope_type", "scope_type", "grant_id"),
+        Index(
+            "ai_grants_ns_key",
+            "group_id",
+            "role_id",
+            "scope_ns",
+            "managed_by",
+            unique=True,
+            where="scope_type = 'namespace'",
+        ),
     ),
     l1_eviction=TEST_L1_TABLE,
 )
@@ -517,3 +583,231 @@ class TestASetOfAUniqueKeyIsBound:
         assert single is not None and single.name == "d7_ds_name", single
         other = serving_index(_NAMED, {"id": AnyOf([1]), "status": "active"}, [])
         assert other is not None and other.name == "d7_ds_status", other
+
+
+class TestALiveOnlyIndexServesLiveReadsOnly:
+    """A stamped table's unique index among live rows only (``WHERE NOT gone``, core ``make_unique_index_live_only``)
+    holds no gone row. Every shared keyed read of a stamped L3 table answers live rows alone (``live_only`` adds
+    ``NOT t."gone"``), so it states that predicate; a read of the table as stored (``with_gone``: the restore,
+    quiet cleanup) does not, and named to it would miss every gone row.
+
+    WHY (datasources' schema priming on YugabyteDB, 2026-11-26): with ``idx_datasources_name`` live-only, the predicate
+    was no shape a read could state, so the name index was never named and the read was hinted to the status index
+    again, every active datasource read and filtered (4,900 rows for 2 names), the D8 regression back."""
+
+    def test_the_predicate_is_the_live_rows_guard(self) -> None:
+        """Flips if ``NOT gone`` (alone, or beside an equality or a guard) is not read as the live-rows guard."""
+        assert partial_predicate("NOT gone") == (frozenset(), frozenset(), frozenset({"gone"}))
+        assert partial_predicate("(customer_id IS NOT NULL) AND (NOT gone)") == (
+            frozenset(),
+            frozenset({"customer_id"}),
+            frozenset({"gone"}),
+        )
+        assert partial_predicate("status = 'a' AND NOT \"gone\"") == (
+            frozenset({("status", "a")}),
+            frozenset(),
+            frozenset({"gone"}),
+        )
+
+    def test_served_to_a_live_read_never_to_a_with_gone_one(self) -> None:
+        """Flips if a set of names read live is not served by the live-only unique name index, or a read stating no
+        live guard (with_gone, quiet cleanup) is served by it."""
+        by = {"name": AnyOf(["a", "b"]), "status": "active"}
+        live = serving_index(_LIVE_NAMED, by, [], live=frozenset({"gone"}))
+        assert live is not None and live.name == "lu_ds_name" and live.unique, live
+        stored = serving_index(_LIVE_NAMED, by, [])
+        assert stored is not None and stored.name == "lu_ds_status", stored
+        assert serving_index(_LIVE_NAMED, {"name": "a"}, [], live=frozenset({"other"})) is None or (
+            present(serving_index(_LIVE_NAMED, {"name": "a"}, [], live=frozenset({"other"}))).name != "lu_ds_name"
+        )
+
+    async def test_a_live_read_is_hinted_to_it_a_with_gone_read_never(self) -> None:
+        """Flips if read_by (live) of a set of names is not hinted on YugabyteDB to the live-only name index, or a
+        keyset page read with_gone names it, or any hint is sent on PostgreSQL."""
+        for reader, hinted in ((_yugabyte(), True), (_postgres(), False)):
+            await read_by(reader, _LIVE_NAMED, by={"name": AnyOf(["a", "b"]), "status": "active"})
+            await keyset_page(
+                reader,
+                _LIVE_NAMED,
+                columns=("id",),
+                by={"name": AnyOf(["a", "b"]), "status": "active"},
+                order=[Sort("id", cast="uuid")],
+                limit=5,
+                with_gone=True,
+            )
+            live, stored = [sql for sql in reader.asked if not sql.startswith("SELECT version()")]
+            assert live.startswith("/*+ IndexOnlyScan(t lu_ds_name) */ ") is hinted, live
+            assert 'NOT t."gone"' in live, live
+            assert "lu_ds_name" not in stored and '"gone"' not in stored.split("WHERE", 1)[-1], stored
+
+
+class TestALiveReadKeepsItsLiveOnlyIndexBesideAWholeOne:
+    """A whole index beside a live-only one leading with the same column (hub v198: ``datasource_tables.datasource_id``
+    and the rest, for the database's foreign-key check during cleanup) never takes a live read: the live-only index
+    holds only the live rows it asks. It wins a tie of binding before the narrower index, and a same-shape pair is
+    decided by that, never by the order a set registered them in; a read stating no live guard never sees it.
+
+    WHY (2026-11-26): ranked by binding and width alone, a live read of a datasource's tables was hinted to the whole
+    (datasource_id), every gone row read and filtered, and a same-shape whole/live pair went to whichever the set
+    named first."""
+
+    _LIVE = frozenset({"gone"})
+    _WHOLE = DeclaredIndex(name="lt_whole_ds", columns=("ds",))
+    _LIVE_SAME = DeclaredIndex(name="lt_live_ds", columns=("ds",), live=frozenset({"gone"}))
+    _LIVE_WIDE = DeclaredIndex(name="lt_live_ds_name", columns=("ds", "name"), unique=True, live=frozenset({"gone"}))
+    _KEY = DeclaredIndex(name="lt_pk", columns=("id",), primary=True)
+
+    def _registered(self, table: str, *indexes: DeclaredIndex) -> str:
+        """``table`` with ``indexes`` registered one call each, so the registry holds them in exactly that order."""
+        for index in (self._KEY, *indexes):
+            register_table_indexes(table, [index])
+        return table
+
+    def test_a_same_shape_pair_goes_to_the_live_only_index_in_either_order(self) -> None:
+        """Flips if a live read pinning the lead is served by the whole index of the same shape, in either order the
+        two were registered, or a read stating no live guard is served by the live-only one."""
+        for table, indexes in (
+            ("lt_hint_same_whole_first", (self._WHOLE, self._LIVE_SAME)),
+            ("lt_hint_same_live_first", (self._LIVE_SAME, self._WHOLE)),
+        ):
+            self._registered(table, *indexes)
+            live = serving_index(table, {"ds": 1}, [], live=self._LIVE)
+            assert live is not None and live.name == "lt_live_ds", (table, live)
+            stored = serving_index(table, {"ds": 1}, [])
+            assert stored is not None and stored.name == "lt_whole_ds", (table, stored)
+
+    def test_a_narrower_whole_index_never_takes_a_live_read(self) -> None:
+        """Flips if a live read pinning only the lead is served by the narrower whole index rather than the live-only
+        one, in either registration order, or a read stating no live guard (with_gone, quiet cleanup) by the live-only
+        one, which would answer it without its gone rows."""
+        for table, indexes in (
+            ("lt_hint_wide_whole_first", (self._WHOLE, self._LIVE_WIDE)),
+            ("lt_hint_wide_live_first", (self._LIVE_WIDE, self._WHOLE)),
+        ):
+            self._registered(table, *indexes)
+            live = serving_index(table, {"ds": 1}, [], live=self._LIVE)
+            assert live is not None and live.name == "lt_live_ds_name", (table, live)
+            for guard in (frozenset(), frozenset({"other"})):
+                stored = serving_index(table, {"ds": 1}, [], live=guard)
+                assert stored is not None and stored.name == "lt_whole_ds", (table, guard, stored)
+
+    def test_an_ordered_same_shape_pair_goes_to_the_live_only_index_in_either_order(self) -> None:
+        """Flips if an ordered live read is served by the whole index of the live-only one's shape in either
+        registration order, or an ordered read stating no live guard by the live-only one."""
+        whole = DeclaredIndex(name="lt_whole_ds_name", columns=("ds", "name"))
+        for table, indexes in (
+            ("lt_hint_order_whole_first", (whole, self._LIVE_WIDE)),
+            ("lt_hint_order_live_first", (self._LIVE_WIDE, whole)),
+        ):
+            self._registered(table, *indexes)
+            live = serving_index(table, {"ds": 1}, [Sort("name")], live=self._LIVE)
+            assert live is not None and live.name == "lt_live_ds_name", (table, live)
+            stored = serving_index(table, {"ds": 1}, [Sort("name")])
+            assert stored is not None and stored.name == "lt_whole_ds_name", (table, stored)
+
+    async def test_read_by_of_a_datasources_tables_is_hinted_to_the_live_only_index(self) -> None:
+        """Flips if read_by (live) of one datasource's tables is not hinted on YugabyteDB to the live-only index, the
+        whole one named instead, or a keyset page read with_gone names the live-only one, or PostgreSQL gets a hint."""
+        for reader, hinted in ((_yugabyte(), True), (_postgres(), False)):
+            await read_by(reader, _FK_CHILD, by={"datasource_id": 1})
+            await keyset_page(
+                reader,
+                _FK_CHILD,
+                columns=("id",),
+                by={"datasource_id": 1},
+                order=[Sort("id", cast="uuid")],
+                limit=5,
+                with_gone=True,
+            )
+            live, stored = [sql for sql in reader.asked if not sql.startswith("SELECT version()")]
+            assert live.startswith("/*+ IndexOnlyScan(t lt_tables_ds_name) */ ") is hinted, live
+            assert ("/*+" in live) is hinted, live
+            assert "lt_tables_ds_name" not in stored, stored
+
+
+class TestAWholeUniqueKeyServesAnyOrder:
+    """An ordered read binding every column of a unique index (each to a value or a set) finds at most one row a value
+    through it: its order sorts that handful, so no index need hold it.
+
+    WHY (agent-acl's grant_winner, oldest first by (date_granted, assignment_id)): no declared index held that order,
+    so the read was left to the planner rather than named to the natural-key unique index that holds the one row."""
+
+    _KEY = {"group_id": 1, "role_id": 2, "scope_ns": 3, "managed_by": "manual"}
+    _OLDEST = [Sort("date_granted"), Sort("grant_id")]
+
+    def test_an_ordered_read_binding_the_whole_key_takes_it(self) -> None:
+        """Flips if an ordered read binding the whole natural key, its predicate stated, is not served by the unique
+        index, or one with the row scope a set beside it."""
+        for by in (
+            {**self._KEY, "scope_type": "namespace"},
+            {**self._KEY, "scope_type": "namespace", "row_scope": AnyOf(["platform", "customer"])},
+        ):
+            served = serving_index(_GRANTS, by, self._OLDEST)
+            assert served is not None and served.name == "ai_grants_ns_key", (by, served)
+
+    def test_not_for_a_null_pin_another_scope_or_part_of_the_key(self) -> None:
+        """Flips if the unique index is named for a read pinning a key column to NULL (two NULLs are distinct: it binds
+        no single row), stating another scope's text (it holds none of those rows), or binding part of the key."""
+        for by in (
+            {**self._KEY, "scope_ns": None, "scope_type": "namespace"},
+            {**self._KEY, "scope_type": "all"},
+            {"group_id": 1, "role_id": 2, "scope_ns": 3, "scope_type": "namespace"},
+        ):
+            served = serving_index(_GRANTS, by, self._OLDEST)
+            assert served is None or served.name != "ai_grants_ns_key", (by, served)
+
+    def test_a_live_only_unique_index_serves_an_ordered_live_read_never_a_with_gone_one(self) -> None:
+        """Flips if the live-only unique name index is not named for an ordered live read of one name, or is named for
+        one stating no live guard (with_gone, quiet cleanup), which it would answer without its gone rows."""
+        live = serving_index(_LIVE_NAMED, {"name": "a"}, [Sort("id")], live=frozenset({"gone"}))
+        assert live is not None and live.name == "lu_ds_name", live
+        stored = serving_index(_LIVE_NAMED, {"name": "a"}, [Sort("id")])
+        assert stored is None or stored.name != "lu_ds_name", stored
+
+
+class TestASetOnALeadingColumnBindsIt:
+    """An unordered read pinning an index's leading column to a set of values (``col = ANY(...)``) narrows that index
+    as a value does, one seek a value, so the set counts as binding the column when the indexes are ranked.
+
+    WHY (the hub's outside grants, 2026-11-26): an agent's grants on its namespaces, ``scope_namespace_id = ANY(...)``
+    and ``scope_type = 'namespace'`` with the namespace index's ``IS NOT NULL`` stated, were hinted on YugabyteDB to
+    (scope_type, assignment_id), every namespace grant read and filtered, rather than the namespace index; the hub
+    read once a namespace to reach it."""
+
+    _OUTSIDE = {"scope_ns": AnyOf([1, 2, 3]), "scope_type": "namespace"}
+    _STATED = frozenset({"scope_ns"})
+
+    def test_the_index_whose_lead_a_set_binds_wins_over_one_matching_a_constant(self) -> None:
+        """Flips if the read of a set of namespaces, its partial index's guard stated (both partitions as a set too, or
+        not), is served by the scope-type index, which matches only the constant scope type; or if the partial index is
+        named for the read that does not state its guard, which it would answer without the other rows."""
+        for by in (self._OUTSIDE, {**self._OUTSIDE, "row_scope": AnyOf(["platform", "customer"])}):
+            served = serving_index(_GRANTS, by, [], guarded=self._STATED)
+            assert served is not None and served.name == "ai_grants_ns", (by, served)
+        unstated = serving_index(_GRANTS, self._OUTSIDE, [])
+        assert unstated is not None and unstated.name == "ai_grants_scope_type", unstated
+
+    def test_a_set_the_primary_key_leads_with_names_no_secondary_index(self) -> None:
+        """Flips if a read binding by a set only what the primary key leads with too (a set of agents) is handed a
+        secondary index, or an ordered read by a set takes the index holding the order after that column (a set of
+        leads reads several runs of it, unordered across them), or the read of the namespaces is not hinted on
+        YugabyteDB to the index whose lead its set binds."""
+        assert serving_index(_CONV, {"agent_id": AnyOf([1, 2])}, []) is None
+        assert serving_index(_CONV, {"agent_id": AnyOf([1, 2])}, _BY_STATUS) is None
+        assert serving_index(_GRANTS, {"scope_ns": AnyOf([1, 2])}, [Sort("grant_id")], guarded=self._STATED) is None
+        served = serving_index(_GRANTS, self._OUTSIDE, [], guarded=self._STATED)
+        assert served is not None and served.name == "ai_grants_ns", served
+
+    async def test_read_by_a_set_of_namespaces_names_the_namespace_index_on_yugabyte_only(self) -> None:
+        """Flips if read_by of a set of namespaces with the guard stated is not hinted on YugabyteDB to the namespace
+        index, or carries any hint on PostgreSQL."""
+        for reader, hinted in ((_yugabyte(), True), (_postgres(), False)):
+            await read_by(
+                reader,
+                _GRANTS,
+                by={**self._OUTSIDE, "scope_ns": AnyOf([1, 2, 3], "uuid")},
+                where=[Fragment('t."scope_ns" IS NOT NULL')],
+            )
+            (read,) = [sql for sql in reader.asked if not sql.startswith("SELECT version()")]
+            assert read.startswith("/*+ IndexOnlyScan(t ai_grants_ns) */ ") is hinted, read
+            assert ("/*+" in read) is hinted, read

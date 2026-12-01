@@ -75,7 +75,7 @@ from threetears.core.security.door_request import (
     datasource_query_op,
     omit_absent_proof,
 )
-from threetears.core.backends.arrow_reply import arrow_schema_text, read_reply, reply_rows
+from threetears.core.backends.arrow_reply import ReplyNotArrowError, arrow_schema_text, read_reply, reply_rows
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, with_entry, without_entry
 from threetears.core.keyed import Fragment, Selected, renumbered, selected_column
@@ -99,6 +99,7 @@ __all__ = [
     "DATASOURCE_BUSY",
     "DEFAULT_QUERY_TIMEOUT_SECONDS",
     "RESULT_TOO_LARGE",
+    "REPLY_NOT_ARROW",
     "QUERY_STATEMENT_TIMEOUT_SECONDS",
     "EXPORT_LIST_MAX_PAGES",
     "EXPORT_LIST_UNSUPPORTED",
@@ -128,6 +129,7 @@ __all__ = [
     "read_all_arrow",
     "read_scope_pages",
     "read_counted",
+    "read_counted_arrow",
 ]
 
 log = get_logger(__name__)
@@ -641,8 +643,10 @@ class DatasourceQueryRequest(ProvenDoorRequest, TolerantWireModel):
     export_list: DatasourceExportListRequest | None = None
     #: ``"arrow"`` asks a query's rows as one Arrow IPC stream behind the reply's envelope (``L3ARROW1``,
     #: the ``l3.query`` rail's framing), typed by :attr:`arrow_schema`; a hub that answers so does it for a read
-    #: alone, and answers JSON for anything else. Off the wire when absent, so a JSON ask is byte for byte what it was;
-    #: an older hub ignores both fields (a tolerant reader) and answers JSON, which the client reads as Arrow itself
+    #: alone, building the table from the warehouse's values (:mod:`threetears.datasources.reply_arrow`) and refusing
+    #: values not of those types (:data:`REPLY_NOT_ARROW`). Off the wire when absent, so a JSON ask is byte for byte
+    #: what it was; an older hub ignores both fields (a tolerant reader) and answers JSON, which the client reads as
+    #: Arrow itself
     reply_format: Literal["json", "arrow"] | None = None
     #: the rows' Arrow schema, its IPC serialization base64 (:func:`~threetears.core.backends.arrow_reply.arrow_schema_text`)
     arrow_schema: str | None = None
@@ -1194,6 +1198,11 @@ class DatasourceQueryClient:
                     }
                 },
             )
+            if error_code == REPLY_NOT_ARROW:
+                # the hub's own build of the rows refused a value's type, as this client's parse of the JSON did
+                raise ReplyNotArrowError(
+                    refusal.error_message or f"datasource query on {datasource_name!r}: {error_code}"
+                )
             raise DatasourceQueryError(
                 error_code, refusal.error_message or f"datasource query on {datasource_name!r} refused"
             )
@@ -1792,6 +1801,12 @@ RESULT_TOO_LARGE: Final = "RESULT_TOO_LARGE"
 #: later (a refresh that meets it fails, and the next one runs)
 DATASOURCE_BUSY: Final = "DATASOURCE_BUSY"
 
+#: the hub's refusal of a read asked as Arrow whose values are not of the types asked for (the hub builds the rows'
+#: table from the warehouse's values, :mod:`threetears.datasources.reply_arrow`, and refuses rather than answer them
+#: otherwise). :meth:`DatasourceQueryClient.query_arrow` raises it as
+#: :class:`~threetears.core.backends.arrow_reply.ReplyNotArrowError`, as it raised the JSON reply's parse of such rows
+REPLY_NOT_ARROW: Final = "REPLY_NOT_ARROW"
+
 #: the hub's refusal of an export from a caller no operator granted one to (``aibots datasource
 #: export-grant``); its reads are unaffected
 EXPORT_NOT_GRANTED: Final = "EXPORT_NOT_GRANTED"
@@ -2283,12 +2298,98 @@ async def read_counted(
         to have stepped past every row
     :raises ValueError: when the arguments cannot describe a complete read, or ``rows`` is negative
     """
+    read: list[dict[str, Any]] = await _read_counted(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=relation,
+        key=key,
+        rows=rows,
+        where=where,
+        where_in=where_in,
+        not_null=not_null,
+        page_size=page_size,
+        max_pages=max_pages,
+    )
+    return read
+
+
+async def read_counted_arrow(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str],
+    relation: str,
+    key: Sequence[str],
+    rows: int,
+    types: Mapping[str, Any],
+    where: Mapping[str, FilterValue] | None = None,
+    where_in: Mapping[str, Sequence[FilterValue]] | None = None,
+    not_null: Sequence[str] = (),
+    page_size: int = _DEFAULT_PAGE_SIZE,
+    max_pages: int = 10_000,
+) -> Any:
+    """:func:`read_counted`, its rows one Arrow table: the same pages, the same count check and the same
+    ``not_null``, each page read by :meth:`DatasourceQueryClient.query_arrow` as :func:`read_all_arrow`'s are, so no
+    row is ever a Python object; ``to_pylist()`` equals :func:`read_counted`'s rows. Needs ``pyarrow``.
+
+    :param types: column name -> its Arrow type as the reply's JSON carries it, every column selected, in order
+        (:func:`~threetears.datasources.arrow_rows.warehouse_arrow_types`)
+    :ptype types: Mapping[str, pyarrow.DataType]
+    :return: the part's rows, in key order (an empty table of ``types`` when the part holds none)
+    :rtype: pyarrow.Table
+    :raises IncompleteReadError: when the pages do not hold exactly ``rows`` rows, or cannot be shown
+        to have stepped past every row
+    :raises ReplyNotArrowError: when a value is not of its column's type
+    :raises ValueError: when the arguments cannot describe a complete read, or ``rows`` is negative
+    """
+    return await _read_counted(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=relation,
+        key=key,
+        rows=rows,
+        where=where,
+        where_in=where_in,
+        not_null=not_null,
+        page_size=page_size,
+        max_pages=max_pages,
+        types=types,
+    )
+
+
+async def _read_counted(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str],
+    relation: str,
+    key: Sequence[str],
+    rows: int,
+    where: Mapping[str, FilterValue] | None,
+    where_in: Mapping[str, Sequence[FilterValue]] | None,
+    not_null: Sequence[str],
+    page_size: int,
+    max_pages: int,
+    types: Mapping[str, Any] | None = None,
+) -> Any:
+    """the one counted read :func:`read_counted` and :func:`read_counted_arrow` both are (the former's docstring says
+    what it proves): the filtered part's pages, as dicts or (``types`` given) one Arrow table, checked against
+    ``rows``.
+
+    :return: the rows
+    :rtype: list[dict[str, Any]] | pyarrow.Table
+    :raises IncompleteReadError: when the pages do not hold exactly ``rows`` rows
+    :raises ValueError: when the arguments cannot describe a complete read, or ``rows`` is negative
+    """
     _check_read(columns, key, page_size)
     if rows < 0:
         raise ValueError(f"rows must not be negative, got {rows}")
     filters = _Filters.of(where, where_in, not_null)
-    read: list[dict[str, Any]] = []
-    if not filters.reads_nothing:
+    if filters.reads_nothing:
+        read = _joined([], types)
+    else:
         read = await _pages(
             client,
             datasource_name,
@@ -2298,7 +2399,9 @@ async def read_counted(
             filters=filters,
             page_size=page_size,
             max_pages=max_pages,
+            types=types,
         )
+    # len() is a table's num_rows: the count check reads no row
     if len(read) != rows:
         raise IncompleteReadError(
             f"{datasource_name}: {relation}: read {len(read)} rows of the {rows} counted"

@@ -4,7 +4,7 @@
 (:mod:`~threetears.core.collections.delta_files`). Until now a copy that found that file missing read the change's
 keys from L3 itself, so a lost or damaged file sent every pod to L3 at once: the load that failed election night. Now
 the copy reads nothing from L3, holds the table and asks the writer; the writer reads that one change's rows from L3 by
-key, once, and writes the file back under the same name (``design-pod-delta-files.md``, decision 29, which amends 3).
+key, once, and writes the file back under the same name (``docs/design-pod-delta-files.md``, decision 29, which amends 3).
 
 **The request** rides 3tears' owner-routed forward (:func:`threetears.nats.forward.forward` /
 :func:`~threetears.nats.forward.serve_owner`) in the ``delta-files`` family
@@ -105,12 +105,9 @@ from threetears.core.keyed import KeyBatch, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
 
-try:
-    import numpy as np
-    import pyarrow as pa
-    import pyarrow.compute as pc
-except ImportError:  # NOSILENT: the snapshot extra is optional; a delta file is read only with it (read_delta_table)
-    pass
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 
 if TYPE_CHECKING:
     from threetears.nats.capabilities import RawRequester
@@ -720,6 +717,7 @@ class DeltaRecreator:
                 where={column: typed_text(table.kind(column), prefix[column]) for column in columns[:-1]} or None,
                 where_any={last: (f"{sql_cast(table.kind(last))}[]", [typed_text(table.kind(last), prefix[last])])},
                 page_size=self._page_size,
+                table=table.name,
             )
             async for page in pages:
                 delta.arrow(page, every)

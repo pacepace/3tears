@@ -9,6 +9,7 @@ covering every instance's rows.
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import threading
 import time
@@ -113,6 +114,29 @@ def _enroll(transaction: CallerTransaction, collections: list[Any], count: int, 
     """``count`` rows enrolled round the ``collections``, each row held by its enrollment alone."""
     for index in range(count):
         transaction.enroll(collections[index % len(collections)], _key(index), row=_row(index, width))
+
+
+def _enrollments(
+    collections: list[Any], count: int, *, width: int
+) -> list[tuple[Any, tuple[str, ...], dict[str, Any]]]:
+    """the enrollments :func:`_enroll` makes, for :meth:`CallerTransaction.enroll_all`. Blocking, a Python pass a row
+    (0.5-0.75 s at :data:`_REAL` rows of 40 columns): the test's own setup, made on a thread as a write makes its
+    enrollments (:meth:`CallerTransaction.enrollments`), never on the loop it times."""
+    return [(collections[index % len(collections)], _key(index), _row(index, width)) for index in range(count)]
+
+
+def _one_build(collection: Any) -> float:
+    """what the per-key work alone takes here, a change record a key over :data:`_REAL` rows, done as the loop once
+    did it. Timed on the calling thread: run on a worker thread, never the loop the test times."""
+    rows = [_row(index, 0) for index in range(_REAL)]
+    gc.disable()
+    try:
+        started = time.perf_counter()
+        for index, row in enumerate(rows):
+            collection.changed_row(_key(index), row)
+        return time.perf_counter() - started
+    finally:
+        gc.enable()
 
 
 class TestManyRowsSettleOffTheLoop:
@@ -224,7 +248,9 @@ async def _settled(instances: int, *, advancing: bool) -> tuple[list[Tick], list
     collections = [_collection(registry, advancing=advancing) for _ in range(instances)]
     transaction = CallerTransaction(_Conn())
     await transaction.__aenter__()
-    _enroll(transaction, collections, _REAL, width=40)
+    # the rows made on a thread, enrolled on the loop in one call: made on the loop they held one turn 0.5-0.75 s,
+    # the loop-stall guard's red (2026-11-30)
+    transaction.enroll_all(await asyncio.to_thread(_enrollments, collections, _REAL, width=40))
     gc.freeze()
     try:
         with HostTicker() as host:
@@ -244,16 +270,7 @@ class TestTheLoopRunsWhileARealSizeTransactionSettles:
     async def test_a_ticker_is_never_held_while_33786_rows_settle(self, instances: int, advancing: bool) -> None:
         # what the per-key work alone takes here -- a change record a key -- so the bound is in proportion to this
         # machine: the loop once ran all of it (and more) in one stretch, 41-71 ms in the WD2 bench
-        collection = _collection()
-        rows = [_row(index, 0) for index in range(_REAL)]
-        gc.disable()
-        try:
-            started = time.perf_counter()
-            for index, row in enumerate(rows):
-                collection.changed_row(_key(index), row)
-            one_build = time.perf_counter() - started
-        finally:
-            gc.enable()
+        one_build = await asyncio.to_thread(_one_build, _collection())
         bound = max(0.02, one_build / 2)
         ticks, host = await trusted(
             lambda: _settled(instances, advancing=advancing), lambda measured: measured, host_may_be_late=bound

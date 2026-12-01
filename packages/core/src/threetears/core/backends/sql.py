@@ -30,8 +30,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import operator
 import os
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -45,9 +46,18 @@ from threetears.interfaces.keyed.rows import DeclaredKey, KeyValues
 from threetears.observe import get_logger
 
 import threetears.core.backends.schema_sql as schema_sql
-from threetears.core.backends.arrow_copy import arrow_copy_available, planned_write_table, write_type
+from threetears.core.backends.arrow_copy import (
+    arrow_copy_available,
+    column_max,
+    column_min,
+    distinct_scopes,
+    planned_write_table,
+    write_type,
+)
+from threetears.core.backends.broker_generation import StampedScopes, stamped_send, stamping_write
 from threetears.core.backends.arrow_reply import l3_fetch_arrow
 from threetears.core.backends.dialect import known_on_yugabyte
+from threetears.core.backends.read_bounds import answers_directly, bounded_call, read_bounds
 from threetears.core.backends.protocol import (
     L3_RAIL_ROW_CAP,
     ArrowWritePlan,
@@ -62,21 +72,28 @@ from threetears.core.backends.protocol import (
 )
 from threetears.core.declared import whole_read
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
-from threetears.core.ddl.change_notes import (
-    NOTE_REACH_SETTING,
-    NOTE_WHOLE_SETTING,
-    WHOLE_COPY_ROWS,
-    note_reach_text,
-    prefix_write_mark_sql,
-    prefix_write_restore_sql,
-)
 from threetears.core.ddl.ddl_lock import database_ddl_lock
+from threetears.core.ddl.row_epoch import (
+    EPOCH_COLUMN,
+    GONE_COLUMN,
+    AppendOnlyWriteError,
+    RowEpoch,
+    UnstampedWriteError,
+    lane_record,
+    next_epoch,
+    touch_lane_marks,
+    touch_last_epoch_sql,
+)
+from threetears.core.ddl.run_markers import record_table_reset, run_marker_insert_sql, table_reset_marker_sql
+from threetears.core.ddl.tenant_moves import moves_returned, note_moves
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.keyed._filters import binds_native_arrays
 from threetears.core.keyed.point import read_row
-from threetears.core.keyed.writes import delete_keyed
+from threetears.core.keyed.rows import KeyBatch
+from threetears.core.keyed.writes import delete_keyed, update_keyed
+from threetears.interfaces.keyed.filters import Fragment
 from threetears.core.keyset import read_keyset_pages
-from threetears.core.sql_fragments import as_written
+from threetears.core.sql_fragments import as_written, quote_identifier
 
 try:
     import httpx
@@ -93,7 +110,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a load of parqu
     _PARQUET = False
 
 if TYPE_CHECKING:
-    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.collections.schema_backed import Column, TableSchema
 
 __all__ = ["SqlL3Backend", "bound_request_connection"]
 
@@ -201,6 +218,410 @@ class _BoundConnCM:
 
     async def __aexit__(self, *exc: object) -> None:
         return None
+
+
+def _unstamped(table: str) -> UnstampedWriteError:
+    """the refusal of a write to a table that declares a row epoch, of a row that carries none.
+
+    :param table: the table
+    :ptype table: str
+    :return: the error
+    :rtype: UnstampedWriteError
+    """
+    return UnstampedWriteError(
+        f"{table} declares a row epoch: every row written carries the epoch of its write ({EPOCH_COLUMN!r}), and a row "
+        f"of this write has none. Write it through its collection on a transaction that took its write's turn "
+        f"(ScopeEpochs.touch), which stamps it; a load from files names its write's version (write_version)"
+    )
+
+
+def _refuse_unstamped_rows(schema: Any, table: str, rows: Iterable[Mapping[str, Any]]) -> None:
+    """refuse rows of a table that declares a row epoch when any carries none: before anything is sent, so a write
+    that would leave the newest version of a key unknowable never reaches L3.
+
+    :param schema: the table's registered schema
+    :ptype schema: TableSchema
+    :param table: the table
+    :ptype table: str
+    :param rows: the rows
+    :ptype rows: Iterable[Mapping[str, Any]]
+    :return: nothing
+    :rtype: None
+    :raises UnstampedWriteError: when a row carries no epoch
+    """
+    if getattr(schema, "row_epoch", None) is not None and any(row.get(EPOCH_COLUMN) is None for row in rows):
+        raise _unstamped(table)
+
+
+def _refuse_unstamped_arrow(schema: Any, table: str, rows: Any) -> None:
+    """:func:`_refuse_unstamped_rows` for rows in an Arrow table: its epoch column, read by Arrow's null count, never a
+    Python value a row.
+
+    :param schema: the table's registered schema
+    :ptype schema: TableSchema
+    :param table: the table
+    :ptype table: str
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :return: nothing
+    :rtype: None
+    :raises UnstampedWriteError: when the rows have no epoch column, or a row's is null
+    """
+    if getattr(schema, "row_epoch", None) is None:
+        return
+    if EPOCH_COLUMN not in rows.column_names or rows.column(EPOCH_COLUMN).null_count:
+        raise _unstamped(table)
+
+
+def _stamps(schema: Any) -> bool:
+    """whether a write of ``schema``'s table stamps row epochs: it declares one (``TableSchema.stamps_epoch``,
+    ``row_versions`` or ``ROW_STAMPED``). Read duck-typed, as this module reads a schema.
+
+    :param schema: the table's registered schema, or None
+    :ptype schema: TableSchema | None
+    :return: whether it does
+    :rtype: bool
+    """
+    return getattr(schema, "row_epoch", None) is not None
+
+
+def _stamp_of(schema: Any, epoch: Any) -> int | None:
+    """the lowest row epoch a write of ``schema``'s table sends as its stamp (``stamping_write``), from the one epoch
+    its rows carry: None for a table that stamps none, whatever column of that name it holds (``scope_epochs``).
+
+    :param schema: the table's registered schema, or None
+    :ptype schema: TableSchema | None
+    :param epoch: the rows' epoch
+    :ptype epoch: Any
+    :return: the stamp, or None
+    :rtype: int | None
+    """
+    return int(epoch) if _stamps(schema) and epoch is not None else None
+
+
+def _versions(schema: Any) -> RowEpoch | None:
+    """``schema``'s row-epoch declaration when it is a versioned table's (``row_versions``): the scope column its rows
+    name, and the scope epochs table and prefix those scopes are touched in. None for any other table.
+
+    :param schema: the table's registered schema, or None
+    :ptype schema: TableSchema | None
+    :return: the declaration, or None
+    :rtype: RowEpoch | None
+    """
+    declared = getattr(schema, "row_epoch", None)
+    return declared if isinstance(declared, RowEpoch) and declared.versions else None
+
+
+def _touched(declared: RowEpoch | None, values: Any, s_min: int | None, s_max: int | None) -> StampedScopes | None:
+    """what a versioned write's rows touch (``stamped_send``): the distinct scopes of their scope column ``values``
+    (:func:`~threetears.core.backends.arrow_copy.distinct_scopes`, by Arrow) and their stamps. None for a write of any
+    other table, or one that stamps nothing. Pure, for the building thread.
+
+    :param declared: the table's declaration, when versioned (:func:`_versions`)
+    :ptype declared: RowEpoch | None
+    :param values: the rows' scope column: an Arrow column, or the values as bound
+    :ptype values: Any
+    :param s_min: the rows' lowest stamp
+    :ptype s_min: int | None
+    :param s_max: their highest
+    :ptype s_max: int | None
+    :return: the scopes and stamps, or None
+    :rtype: StampedScopes | None
+    """
+    if declared is None or declared.epochs is None or s_min is None or s_max is None:
+        return None
+    return StampedScopes(
+        epochs=declared.epochs,
+        scopes=distinct_scopes(values, declared.scope_prefix),
+        s_min=int(s_min),
+        s_max=int(s_max),
+    )
+
+
+def _row_touched(schema: Any, row: Mapping[str, Any]) -> StampedScopes | None:
+    """:func:`_touched` of one row: its scope, as bound, and its one stamp.
+
+    :param schema: the table's registered schema
+    :ptype schema: TableSchema
+    :param row: the row
+    :ptype row: Mapping[str, Any]
+    :return: the scopes and stamps, or None
+    :rtype: StampedScopes | None
+    """
+    declared = _versions(schema)
+    epoch = row.get(EPOCH_COLUMN)
+    if declared is None or declared.scope is None or epoch is None:
+        return None
+    value = schema_sql.normalize_write_value(schema.column(declared.scope), row.get(declared.scope))
+    return _touched(declared, [value], int(epoch), int(epoch))
+
+
+def _bound_touched(
+    schema: Any, names: Sequence[str], params: Sequence[Sequence[Any]], lowest: int | None, highest: int | None
+) -> StampedScopes | None:
+    """:func:`_touched` of a bulk write's bound rows: their scope column taken out of every row's parameters by the
+    interpreter's C loop (``map`` and ``itemgetter``, no Python step a row) into one Arrow array. Pure, for the thread.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param names: the columns every row's parameters name, in order
+    :ptype names: Sequence[str]
+    :param params: each row's parameters
+    :ptype params: Sequence[Sequence[Any]]
+    :param lowest: the rows' lowest stamp
+    :ptype lowest: int | None
+    :param highest: their highest
+    :ptype highest: int | None
+    :return: the scopes and stamps, or None
+    :rtype: StampedScopes | None
+    :raises ValueError: when the rows of a versioned table do not name its scope column
+    """
+    declared = _versions(schema)
+    if declared is None or declared.scope is None or not params:
+        return None
+    if declared.scope not in names:
+        raise ValueError(f"{schema.name}: a versioned table's rows name its scope column {declared.scope!r}")
+    position = list(names).index(declared.scope)
+    return _touched(declared, list(map(operator.itemgetter(position), params)), lowest, highest)
+
+
+def _loaded_touched(schema: Any, names: Sequence[str], records: Sequence[Any]) -> StampedScopes | None:
+    """:func:`_bound_touched` of a loaded file's records, their stamps read by the interpreter's C loop (``map`` and
+    ``itemgetter``, no Python step a row). Pure, for a thread.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param names: the columns each record holds, in order
+    :ptype names: Sequence[str]
+    :param records: the records; at least one
+    :ptype records: Sequence[Any]
+    :return: the scopes and stamps, or None
+    :rtype: StampedScopes | None
+    """
+    epoch_at = list(names).index(EPOCH_COLUMN)
+    lowest = min(map(operator.itemgetter(epoch_at), records))
+    highest = max(map(operator.itemgetter(epoch_at), records))
+    return _bound_touched(schema, names, records, int(lowest), int(highest))
+
+
+def _planned_stamped(rows: Any, plan: ArrowWritePlan, stamps: bool) -> tuple[Any, int | None]:
+    """an Arrow write's request table (:func:`~threetears.core.backends.arrow_copy.planned_write_table`) and, for a
+    table that stamps, the lowest epoch its rows carry, read by Arrow; pure, for a thread.
+
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :param plan: the write's plan
+    :ptype plan: ArrowWritePlan
+    :param stamps: whether the table stamps row epochs
+    :ptype stamps: bool
+    :return: the request table, and the lowest stamp or None
+    :rtype: tuple[pyarrow.Table, int | None]
+    """
+    planned = planned_write_table(rows, plan.columns, sort_by=plan.sort_by)
+    lowest = column_min(rows, EPOCH_COLUMN) if stamps else None
+    return planned, None if lowest is None else int(lowest)
+
+
+def _planned_touched(
+    schema: Any, rows: Any, plan: ArrowWritePlan, stamps: bool
+) -> tuple[Any, int | None, StampedScopes | None]:
+    """:func:`_planned_stamped`, and what a versioned table's rows touch (:func:`_arrow_touched`): pure, for a thread.
+
+    :param schema: the table's registered schema, or None
+    :ptype schema: TableSchema | None
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :param plan: the write's plan
+    :ptype plan: ArrowWritePlan
+    :param stamps: whether the write stamps row epochs
+    :ptype stamps: bool
+    :return: the request table, the lowest stamp or None, and the scopes touched or None
+    :rtype: tuple[pyarrow.Table, int | None, StampedScopes | None]
+    """
+    planned, lowest = _planned_stamped(rows, plan, stamps)
+    return planned, lowest, _arrow_touched(schema, rows, lowest)
+
+
+def _arrow_touched(schema: Any, rows: Any, lowest: int | None) -> StampedScopes | None:
+    """:func:`_touched` of an Arrow write's rows: their scope column and highest stamp, both read by Arrow. Pure, for
+    the build thread.
+
+    :param schema: the table's registered schema
+    :ptype schema: TableSchema
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :param lowest: their lowest stamp; None for a write that stamps none
+    :ptype lowest: int | None
+    :return: the scopes and stamps, or None
+    :rtype: StampedScopes | None
+    :raises ValueError: when the rows of a versioned table carry no scope column
+    """
+    declared = _versions(schema)
+    if declared is None or declared.scope is None or lowest is None:
+        return None
+    if declared.scope not in rows.column_names:
+        raise ValueError(f"{schema.name}: a versioned table's rows carry its scope column {declared.scope!r}")
+    return _touched(declared, rows.column(declared.scope), lowest, int(column_max(rows, EPOCH_COLUMN)))
+
+
+def _stamped_table(schema: Any) -> bool:
+    """whether ``schema`` declares a stamped table (``ROW_STAMPED``: one row a key, updated in place). Read duck-typed,
+    as this module reads a schema.
+
+    :param schema: the table's registered schema, or None
+    :ptype schema: TableSchema | None
+    :return: whether it does
+    :rtype: bool
+    """
+    return _stamps(schema) and not getattr(schema, "versioned", False)
+
+
+def _refuse_versioned_delete(schema: Any, table: str) -> None:
+    """refuse a ``DELETE`` of a table that declares a row epoch before anything is sent. A versioned table
+    (``TableSchema.versioned``) is append-only: a delete of a key is a "gone" marker (``SchemaBackedCollection.
+    delete_rows``, :meth:`SqlL3Backend.mark_gone`), a whole run's one run marker (:meth:`SqlL3Backend.delete_prefixes`
+    with its ``epoch``). A stamped one (``ROW_STAMPED``) marks a key's row gone in place (:meth:`SqlL3Backend.mark_gone`
+    too): a real delete leaves nothing for a restore of a lost change log to find (append-only L3, decision 2). Only
+    quiet-time cleanup deletes from it, below the restore window
+    (:func:`~threetears.core.collections.stamped_cleanup.clear_stamped_gone`).
+
+    :param schema: the table's registered schema, or None
+    :ptype schema: TableSchema | None
+    :param table: the table
+    :ptype table: str
+    :return: nothing
+    :rtype: None
+    :raises AppendOnlyWriteError: when the table is versioned or stamped
+    """
+    if getattr(schema, "versioned", False):
+        raise AppendOnlyWriteError(
+            f"{table} is versioned (row_versions): append-only, never deleted from. Delete its keys through the "
+            f"collection's delete_rows / delete_arrow (each a gone marker at the delete's epoch), or a whole run "
+            f"through delete_prefixes (one run marker)"
+        )
+    if _stamped_table(schema):
+        raise AppendOnlyWriteError(
+            f"{table} is stamped (ROW_STAMPED): a delete marks a key's row gone in place, so a restore hears it; never "
+            f"a DELETE. Delete its keys through the collection's delete_rows / delete_arrow (the store's mark_gone)"
+        )
+
+
+def _gone_marker_rows(
+    schema: TableSchema, keys: Sequence[Sequence[Any]], *, scope: Any, epoch: int
+) -> tuple[list[Column], list[list[Any]]]:
+    """the "gone" markers of ``keys`` as rows of :meth:`SqlL3Backend.mark_gone`'s statements: the marker's columns
+    (``TableSchema.gone_marker_columns``) and each key's values bound as they are written; pure, for a thread.
+
+    :param schema: the versioned table's schema
+    :ptype schema: TableSchema
+    :param keys: each key's values, in the schema's key order
+    :ptype keys: Sequence[Sequence[Any]]
+    :param scope: the scope column's value for every marker, when the key does not name it; None when it does
+    :ptype scope: Any
+    :param epoch: the delete's epoch
+    :ptype epoch: int
+    :return: the columns, and each marker's values in their order
+    :rtype: tuple[list[Column], list[list[Any]]]
+    :raises ValueError: when a key is not as wide as the table's key, or the key names no scope and none is given
+    """
+    columns = [schema.column(name) for name in schema.gone_marker_columns]
+    width = len(schema.pk_columns)
+    tail: list[Any] = []
+    if len(columns) - width == 3:
+        if scope is None:
+            raise ValueError(
+                f"{schema.name}: its key does not name its scope column {columns[width].name!r}, and a gone marker "
+                f"carries it (a restore finds the marker by it): name the deletes' scope"
+            )
+        tail.append(schema_sql.normalize_write_value(columns[width], scope))
+    tail += [epoch, True]
+    rows: list[list[Any]] = []
+    for key in keys:
+        if len(key) != width:
+            raise ValueError(f"{schema.name}: key {tuple(key)!r} has {len(key)} values where the key has {width}")
+        rows.append([*(schema_sql.normalize_write_value(columns[i], key[i]) for i in range(width)), *tail])
+    return columns, rows
+
+
+def _gone_markers(
+    schema: TableSchema, keys: Sequence[Sequence[Any]], *, scope: Any, epoch: int
+) -> tuple[list[Column], list[list[Any]], StampedScopes | None]:
+    """:func:`_gone_marker_rows`, and the scopes the markers touch (:func:`_bound_touched`); pure, for a thread.
+
+    :param schema: the versioned table's schema
+    :ptype schema: TableSchema
+    :param keys: each key's values, in the schema's key order
+    :ptype keys: Sequence[Sequence[Any]]
+    :param scope: the scope column's value for every marker, when the key does not name it; None when it does
+    :ptype scope: Any
+    :param epoch: the delete's epoch
+    :ptype epoch: int
+    :return: the columns, each marker's values in their order, and the scopes touched
+    :rtype: tuple[list[Column], list[list[Any]], StampedScopes | None]
+    :raises ValueError: as :func:`_gone_marker_rows`
+    """
+    columns, rows = _gone_marker_rows(schema, keys, scope=scope, epoch=epoch)
+    return columns, rows, _bound_touched(schema, [column.name for column in columns], rows, epoch, epoch)
+
+
+def _prefixes_touched(
+    schema: TableSchema, table: str, prefixes: Sequence[Mapping[str, Any]], epoch: int
+) -> StampedScopes | None:
+    """the scopes a versioned table's run markers touch: each prefix's scope value (every run marker's prefix names
+    it), as bound. A count of prefixes, never of rows.
+
+    :param schema: the versioned table's schema
+    :ptype schema: TableSchema
+    :param table: the table, for the refusal
+    :ptype table: str
+    :param prefixes: each prefix, the key's leading columns and their values
+    :ptype prefixes: Sequence[Mapping[str, Any]]
+    :param epoch: the delete's epoch
+    :ptype epoch: int
+    :return: the scopes and the stamp, or None for no prefix
+    :rtype: StampedScopes | None
+    :raises ValueError: when a prefix does not name the scope column
+    """
+    declared = _versions(schema)
+    if declared is None or declared.scope is None or not prefixes:
+        return None
+    column = schema.column(declared.scope)
+    unnamed = [dict(prefix) for prefix in prefixes if declared.scope not in prefix][:1]
+    if unnamed:
+        raise ValueError(
+            f"{table}: a run marker is found by the table's scope {declared.scope!r}, and the prefix {unnamed[0]} "
+            f"does not name it"
+        )
+    values = [schema_sql.normalize_write_value(column, prefix[declared.scope]) for prefix in prefixes]
+    return _touched(declared, values, epoch, epoch)
+
+
+def _reset_prefixes(table: str, prefixes: Sequence[Mapping[str, Any]], *, versioned: bool) -> bool:
+    """whether a key-prefix delete is a versioned table's reset: its one empty prefix, the whole table
+    (:func:`~threetears.core.ddl.run_markers.table_reset_marker_sql`).
+
+    :param table: the table, for the refusal
+    :ptype table: str
+    :param prefixes: the delete's prefixes
+    :ptype prefixes: Sequence[Mapping[str, Any]]
+    :param versioned: whether the table is versioned
+    :ptype versioned: bool
+    :return: whether it is a reset
+    :rtype: bool
+    :raises ValueError: when an empty prefix is named beside others, or for a table that is not versioned
+    """
+    empty = sum(1 for prefix in prefixes if not prefix)
+    if not empty:
+        return False
+    if not versioned:
+        raise ValueError(
+            f"{table}: an empty key prefix is a versioned table's reset (its reset marker); {table} is not versioned"
+        )
+    if len(prefixes) != 1:
+        raise ValueError(
+            f"{table}: a reset (the empty key prefix, the whole table) is named alone, never beside others"
+        )
+    return True
 
 
 def _quote_ident(name: str) -> str:
@@ -340,8 +761,9 @@ def _request_measure(transport: Any) -> Callable[[str, list[Any]], int | None] |
 
 def _bulk_params(
     schema: TableSchema, table: str, rows: Sequence[Mapping[str, Any]], form: str, turns: LoopTurns | None = None
-) -> tuple[list[Any], list[list[Any]]]:
-    """the columns a bulk write names, and every row's parameters for them, in the rows' order.
+) -> tuple[list[Any], list[list[Any]], int | None, StampedScopes | None]:
+    """the columns a bulk write names, every row's parameters for them, in the rows' order, and the lowest row epoch
+    the rows carry, for a table that stamps (``stamping_write``).
 
     :param schema: the table's schema
     :ptype schema: TableSchema
@@ -353,24 +775,37 @@ def _bulk_params(
     :ptype form: str
     :param turns: the building thread's turns with the caller's loop, taken a row at a time; None to take none
     :ptype turns: LoopTurns | None
-    :return: the columns, and each row's parameters
-    :rtype: tuple[list[Any], list[list[Any]]]
+    :return: the columns, each row's parameters, the rows' lowest stamp (None for a table that stamps none), and what
+        a versioned table's rows touch (:func:`_bound_touched`; None for any other)
+    :rtype: tuple[list[Any], list[list[Any]], int | None, StampedScopes | None]
     :raises ValueError: when the rows disagree on which columns they supply
+    :raises UnstampedWriteError: when the table declares a row epoch and a row carries none
     """
     columns = schema_sql.insert_columns_for_data(schema, dict(rows[0]))
     names = [c.name for c in columns]
     params: list[list[Any]] = []
+    # checked here, a row at a time on the building thread, never in a pass of its own on the loop; the lowest stamp
+    # read in the same pass
+    stamped = _stamps(schema)
+    lowest: int | None = None
+    highest: int | None = None
     for row in rows:
         if turns is not None:
             turns.take()
         data = dict(row)
+        if stamped:
+            epoch = data.get(EPOCH_COLUMN)
+            if epoch is None:
+                raise _unstamped(table)
+            lowest = int(epoch) if lowest is None else min(lowest, int(epoch))
+            highest = int(epoch) if highest is None else max(highest, int(epoch))
         if [c.name for c in schema_sql.insert_columns_for_data(schema, data)] != names:
             raise ValueError(
                 f"{table}: rows of one bulk {form} must supply the same columns; "
                 f"a server-default column is supplied by some rows and not others"
             )
         params.append(schema_sql.build_insert_params(schema, data))
-    return list(columns), params
+    return list(columns), params, lowest, _bound_touched(schema, names, params, lowest, highest)
 
 
 def _upsert_batches(
@@ -382,8 +817,9 @@ def _upsert_batches(
     max_bytes: int,
     measure: Callable[[str, list[Any]], int | None] | None,
     loop: asyncio.AbstractEventLoop | None = None,
-) -> tuple[list[Any], list[list[list[Any]]]]:
-    """:meth:`SqlBackend.upsert_many`'s columns and statement batches: the CPU half of the write, run off the loop.
+) -> tuple[list[Any], list[list[list[Any]]], int | None, StampedScopes | None]:
+    """:meth:`SqlBackend.upsert_many`'s columns, statement batches, lowest stamp and touched scopes (:func:`_bulk_params`): the CPU
+    half of the write, run off the loop.
 
     Every row's parameters are built and each candidate statement is measured as the transport sends it,
     which for a page of a thousand rows is tens of milliseconds of Python: on the event loop it held every
@@ -405,16 +841,25 @@ def _upsert_batches(
         built and measured a row at a time, 33,786 rows of 179 columns a second of Python that held the loop 15 ms at
         a time under the default switch interval (the WD2 bench, 2026-11-16); None off any loop
     :ptype loop: asyncio.AbstractEventLoop | None
-    :return: the columns, and the batches of rows' parameters
-    :rtype: tuple[list[Any], list[list[list[Any]]]]
+    :return: the columns, the batches of rows' parameters, the rows' lowest stamp, and what they touch
+    :rtype: tuple[list[Any], list[list[list[Any]]], int | None, StampedScopes | None]
     :raises ValueError: when the rows disagree on which columns they supply
     """
     turns = LoopTurns(loop)
-    columns, params = _bulk_params(schema, table, rows, "upsert", turns)
-    batches = schema_sql.bulk_insert_batches(
-        schema, columns, params, max_rows=max_rows, max_bytes=max_bytes, request_bytes=measure, turns=turns
-    )
-    return columns, list(batches)
+    columns, params, lowest, touched = _bulk_params(schema, table, rows, "upsert", turns)
+    # measured as sent: each statement says whether its rows stamp, with their lowest stamp (stamping_write)
+    with stamping_write(lowest):
+        batches = list(
+            schema_sql.bulk_insert_batches(
+                schema, columns, params, max_rows=max_rows, max_bytes=max_bytes, request_bytes=measure, turns=turns
+            )
+        )
+    return columns, batches, lowest, touched
+
+
+#: the most scopes one touch of a loaded file's scopes names (:meth:`SqlL3Backend._touch_loaded_scopes`), as a
+#: transaction's own touch batches them (``CallerTransaction``)
+_TOUCH_BATCH: Final = 500
 
 
 #: a bulk statement binding more parameters than this has its text and parameters laid out on a thread
@@ -460,8 +905,9 @@ def _copy_batches(
     max_bytes: int,
     conn: Any,
     loop: asyncio.AbstractEventLoop | None = None,
-) -> tuple[list[str], list[list[tuple[Any, ...]]]]:
-    """:meth:`SqlBackend.copy_many`'s column names and copy batches: the CPU half of the copy, run off the loop.
+) -> tuple[list[str], list[list[tuple[Any, ...]]], int | None, StampedScopes | None]:
+    """:meth:`SqlBackend.copy_many`'s column names, copy batches, lowest stamp and touched scopes (:func:`_bulk_params`): the CPU
+    half of the copy, run off the loop.
 
     As :func:`_upsert_batches`: every row's values built, ordered by key and each sized as the request
     sends it, which on the event loop held the process's every call a page at a time.
@@ -481,13 +927,13 @@ def _copy_batches(
     :param loop: the caller's event loop, handed the thread's turns as :func:`_upsert_batches` hands them; None off
         any loop
     :ptype loop: asyncio.AbstractEventLoop | None
-    :return: the column names, and the batches of records
-    :rtype: tuple[list[str], list[list[tuple[Any, ...]]]]
+    :return: the column names, the batches of records, the rows' lowest stamp, and what they touch
+    :rtype: tuple[list[str], list[list[tuple[Any, ...]]], int | None, StampedScopes | None]
     :raises ValueError: when the rows disagree on which columns they supply, or a column is one a
         copy cannot write
     """
     turns = LoopTurns(loop)
-    columns, params = _bulk_params(schema, table, rows, "copy", turns)
+    columns, params, lowest, touched = _bulk_params(schema, table, rows, "copy", turns)
     names = [c.name for c in columns]
     unwritable = [c for c in columns if not schema_sql.copy_writes(c)]
     if unwritable:
@@ -501,10 +947,18 @@ def _copy_batches(
     if not callable(measure):
         # a direct connection streams a copy, so nothing bounds its bytes: rows alone cut it, and no row is
         # encoded only to be measured (a third of a 50,000-row copy's preparation)
-        return names, [
-            [tuple(values) for values in params[start : start + max_rows]] for start in range(0, len(params), max_rows)
-        ]
-    measured = measure(table, names, [])
+        return (
+            names,
+            [
+                [tuple(values) for values in params[start : start + max_rows]]
+                for start in range(0, len(params), max_rows)
+            ],
+            lowest,
+            touched,
+        )
+    # measured as sent: each copy says whether its rows stamp, with their lowest stamp (stamping_write)
+    with stamping_write(lowest):
+        measured = measure(table, names, [])
     base = measured if isinstance(measured, int) and not isinstance(measured, bool) else 0
     batches = schema_sql.bulk_batches(
         params,
@@ -517,7 +971,7 @@ def _copy_batches(
         position_bytes=lambda position: 2 if position else 0,
         turns=turns,
     )
-    return names, [[tuple(values) for values in batch] for batch in batches]
+    return names, [[tuple(values) for values in batch] for batch in batches], lowest, touched
 
 
 def _key_led_deletes(
@@ -733,6 +1187,8 @@ class _LedRead:
             page_size=row_cap - 1,
             quote=as_written,
             mark=lambda column, index: schema_sql.render_param(self.schema.column(column), index),
+            # a versioned table's newest live versions, a stamped one's live rows alone (the pager's table=)
+            table=self.schema.name,
         )
         self.statements += read.statements
         return read.rows
@@ -849,10 +1305,15 @@ class SqlL3Backend:
     async def fetch(
         self, query: str, *params: Any, namespace: str | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
-        """Run a SELECT and return all rows as dicts (bound request conn, else the pool)."""
+        """Run a SELECT and return all rows as dicts (bound request conn, else the pool); inside a
+        :func:`~threetears.core.backends.read_bounds.bounded_read` block on a direct connection, in a transaction
+        setting the read's bounds first (on the rail the proxy names them on the request)."""
         target, scope_aware = self._target()
+        bounds = read_bounds()
         with _unmask_asyncpg_release_race():
-            if scope_aware:
+            if bounds and answers_directly(target):
+                rows = await bounded_call(target, bounds, lambda conn: conn.fetch(query, *params))
+            elif scope_aware:
                 rows = await target.fetch(query, *params, namespace=namespace, **kwargs)
             else:
                 rows = await target.fetch(query, *params)
@@ -861,20 +1322,28 @@ class SqlL3Backend:
     async def fetchrow(
         self, query: str, *params: Any, namespace: str | None = None, **kwargs: Any
     ) -> dict[str, Any] | None:
-        """Run a SELECT and return the first row dict, or ``None`` (bound request conn, else pool)."""
+        """Run a SELECT and return the first row dict, or ``None`` (bound request conn, else pool); under a read's
+        bounds as :meth:`fetch` runs one."""
         target, scope_aware = self._target()
+        bounds = read_bounds()
         with _unmask_asyncpg_release_race():
-            if scope_aware:
+            if bounds and answers_directly(target):
+                row = await bounded_call(target, bounds, lambda conn: conn.fetchrow(query, *params))
+            elif scope_aware:
                 row = await target.fetchrow(query, *params, namespace=namespace, **kwargs)
             else:
                 row = await target.fetchrow(query, *params)
         return dict(row) if row is not None else None
 
     async def fetchval(self, query: str, *params: Any, namespace: str | None = None, **kwargs: Any) -> Any:
-        """Run a SELECT and return the first column of the first row (bound request conn, else pool)."""
+        """Run a SELECT and return the first column of the first row (bound request conn, else pool); under a read's
+        bounds as :meth:`fetch` runs one."""
         target, scope_aware = self._target()
+        bounds = read_bounds()
         with _unmask_asyncpg_release_race():
-            if scope_aware:
+            if bounds and answers_directly(target):
+                value = await bounded_call(target, bounds, lambda conn: conn.fetchval(query, *params))
+            elif scope_aware:
                 value = await target.fetchval(query, *params, namespace=namespace, **kwargs)
             else:
                 value = await target.fetchval(query, *params)
@@ -979,7 +1448,11 @@ class SqlL3Backend:
         """
         schema = self._schemas.get(table)
         if schema is not None:
-            return await self._upsert_schema(schema, dict(row), cas=cas, conn=conn)
+            _refuse_unstamped_rows(schema, table, (row,))
+            # a stamped table's upsert or fenced update says so on its request, with its one stamp; a versioned table's
+            # row hands its scope to the transaction that commits it
+            with stamped_send(conn, _stamp_of(schema, row.get(EPOCH_COLUMN)), _row_touched(schema, row), table=table):
+                return await self._upsert_schema(schema, dict(row), cas=cas, conn=conn)
 
         if pk is None:
             raise ValueError("upsert without a registered schema requires the pk argument")
@@ -1055,7 +1528,7 @@ class SqlL3Backend:
         if rows:
             # the rows' parameters built and each statement measured on a thread: tens of milliseconds of
             # Python a page, which on the loop held every call the process answers (_upsert_batches)
-            columns, batches = await asyncio.to_thread(
+            columns, batches, lowest, touched = await asyncio.to_thread(
                 _upsert_batches,
                 schema,
                 table,
@@ -1069,14 +1542,19 @@ class SqlL3Backend:
             # (32,000 of them at 179 columns) and its parameters are flattened a value at a time, 7-8 ms a statement
             # on the loop, 187 statements a 33,786-row write (the WD2 bench, 2026-11-16). One text a statement size
             texts: dict[int, str] = {}
-            for batch in batches:
-                sql, params = (
-                    await asyncio.to_thread(_bulk_statement, schema, columns, batch, texts, asyncio.get_running_loop())
-                    if len(batch) * len(columns) > _STATEMENT_ON_THREAD_PARAMS
-                    else _bulk_statement(schema, columns, batch, texts)
-                )
-                await self._execute(sql, *params, conn=conn)
-                written += len(batch)
+            # each statement says whether its rows stamp, with the rows' lowest stamp, as it was measured; a versioned
+            # table's rows hand their scopes to the transaction that commits them
+            with stamped_send(conn, lowest, touched, table=table):
+                for batch in batches:
+                    sql, params = (
+                        await asyncio.to_thread(
+                            _bulk_statement, schema, columns, batch, texts, asyncio.get_running_loop()
+                        )
+                        if len(batch) * len(columns) > _STATEMENT_ON_THREAD_PARAMS
+                        else _bulk_statement(schema, columns, batch, texts)
+                    )
+                    await self._execute(sql, *params, conn=conn)
+                    written += len(batch)
             # the rows' parameters are this call's alone: freed as it returned, 33,786 rows of 179 held the loop
             # 10-15 ms (the WD2 bench, 2026-11-16), so they are freed on a thread, taking turns with the loop
             await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
@@ -1090,6 +1568,7 @@ class SqlL3Backend:
         max_rows: int,
         max_bytes: int,
         conn: Any,
+        append: bool = False,
     ) -> int:
         """Insert many new rows of a schema-registered table with ``COPY``, on the caller's transaction.
 
@@ -1103,12 +1582,6 @@ class SqlL3Backend:
         measures its request (``copy_request_bytes``: the rail's), by ``max_bytes`` of the whole request; a
         direct connection streams the copy, so its batches are cut by rows alone.
 
-        A copy of :data:`~threetears.core.ddl.change_notes.WHOLE_COPY_ROWS` rows or more on a direct
-        connection marks its transaction whole (:data:`~threetears.core.ddl.change_notes.NOTE_WHOLE_SETTING`):
-        one change note for the table, not a note (a write) a row that names nothing past that many. On
-        the rail's connection the broker marks it, counting the session's copied rows; a client may not
-        set it there.
-
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
         :param rows: the rows, each keyed by column
@@ -1119,6 +1592,9 @@ class SqlL3Backend:
         :ptype max_bytes: int
         :param conn: the caller's connection, its transaction open
         :ptype conn: Any
+        :param append: the rows are a versioned table's new versions (append-only L3); on the rail the request says
+            so (``append``)
+        :ptype append: bool
         :return: rows written
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, ``max_rows`` is under one,
@@ -1133,7 +1609,7 @@ class SqlL3Backend:
         if not rows:
             return 0
         # the rows' values built, ordered and sized on a thread, as an upsert's are (_copy_batches)
-        names, batches = await asyncio.to_thread(
+        names, batches, lowest, touched = await asyncio.to_thread(
             _copy_batches,
             schema,
             table,
@@ -1143,12 +1619,16 @@ class SqlL3Backend:
             conn=conn,
             loop=asyncio.get_running_loop(),
         )
-        if len(rows) >= WHOLE_COPY_ROWS and getattr(conn, "copy_request_bytes", None) is None:
-            await conn.execute("SELECT set_config($1, '1', true)", NOTE_WHOLE_SETTING)
+        rail = getattr(conn, "copy_request_bytes", None) is not None
+        # on the rail an append says so, for the broker's own marking; a direct connection's copy takes no such word
+        appending: dict[str, bool] = {"append": True} if append and rail else {}
         written = 0
-        for batch in batches:
-            await conn.copy_records_to_table(table, records=batch, columns=names)
-            written += len(batch)
+        # each copy says whether its rows stamp, with the rows' lowest stamp, as it was measured; a versioned table's
+        # rows hand their scopes to the transaction that commits them
+        with stamped_send(conn, lowest, touched, table=table):
+            for batch in batches:
+                await conn.copy_records_to_table(table, records=batch, columns=names, **appending)
+                written += len(batch)
         # the records are this call's alone, freed on a thread as an upsert's parameters are (upsert_many)
         await asyncio.to_thread(emptied, [*batches, batches], asyncio.get_running_loop())
         _logger.debug("bulk copy", extra={"extra_data": {"table": table, "rows": written}})
@@ -1160,7 +1640,7 @@ class SqlL3Backend:
         columns: Sequence[str],
         types: Sequence[Any],
         *,
-        kind: Literal["upsert", "copy", "delete"],
+        kind: Literal["upsert", "copy", "delete", "gone"],
         conn: Any,
     ) -> ArrowWritePlan | None:
         """how an Arrow table's rows are written to ``table`` through the hub's Arrow write door on ``conn``; None
@@ -1182,31 +1662,54 @@ class SqlL3Backend:
         :ptype columns: Sequence[str]
         :param types: each column's Arrow type, in the order of ``columns``
         :ptype types: Sequence[pyarrow.DataType]
-        :param kind: an upsert, a copy of new rows, or a delete of keys
-        :ptype kind: Literal["upsert", "copy", "delete"]
+        :param kind: an upsert, a copy of new rows, a delete of keys, or a versioned table's "gone" markers (the rows
+            its :attr:`~threetears.core.collections.schema_backed.TableSchema.gone_marker_columns`)
+        :ptype kind: Literal["upsert", "copy", "delete", "gone"]
         :param conn: the caller's connection, its transaction open
         :ptype conn: Any
+        **A versioned table** (``TableSchema.versioned``) is append-only: its upsert is planned as an ``"append"``
+        (the rows inserted as the key's new versions, no conflict clause; the hub copies them into the table) and its
+        "gone" markers likewise; a ``"delete"`` of it is refused.
+
         :return: the plan, or None
         :rtype: ArrowWritePlan | None
-        :raises ValueError: when no schema is registered for ``table``
-        :raises KeyError: when the rows lack a key column, or a required column of an upsert or a copy
+        :raises ValueError: when no schema is registered for ``table``, or the kind does not fit the table
+            (:class:`~threetears.core.ddl.row_epoch.AppendOnlyWriteError` for a delete of a versioned table)
+        :raises KeyError: when the rows lack a key column, a required column of an upsert or a copy, or a marker's
         """
         schema = self._schemas.get(table)
         if schema is None:
             raise ValueError(f"an Arrow write needs the schema of {table!r} registered")
+        versioned = schema.versioned
+        if kind == "delete":
+            _refuse_versioned_delete(schema, table)
+        if kind == "gone" and not versioned:
+            raise ValueError(f"{table}: gone markers are a versioned table's; it is not one (row_versions)")
         given = dict(zip(columns, types, strict=True))
         missing_key = [name for name in schema.pk_columns if name not in given]
         if missing_key:
             raise KeyError(f"{table}: the rows have no key column {missing_key[0]!r}")
         if getattr(conn, "write_arrow", False) is not True or not arrow_copy_available():
             return None
-        emitted = (
-            [column for name in schema.pk_columns if (column := schema.get_column(name)) is not None]
-            if kind == "delete"
-            else schema_sql.insert_columns_for_data(schema, given)
-        )
-        update = None if kind != "upsert" else schema_sql.bulk_update_columns(schema, emitted)
-        if (kind == "upsert" and update is None) or not all(schema_sql.copy_writes(column) for column in emitted):
+        if kind == "delete":
+            emitted = [column for name in schema.pk_columns if (column := schema.get_column(name)) is not None]
+        elif kind == "gone":
+            emitted = [schema.column(name) for name in schema.gone_marker_columns]
+            unmarked = [column.name for column in emitted if column.name not in given]
+            if unmarked:
+                raise KeyError(f"{table}: a gone marker carries {unmarked[0]!r}, and the rows have none")
+        else:
+            emitted = schema_sql.insert_columns_for_data(schema, given)
+        # a versioned table's write appends (no conflict clause, so no update list): its own epoch is a new version
+        appends = versioned and kind in ("upsert", "gone")
+        update = None if kind != "upsert" or appends else schema_sql.bulk_update_columns(schema, emitted)
+        if (kind == "upsert" and not appends and update is None) or not all(
+            schema_sql.copy_writes(column) for column in emitted
+        ):
+            return None
+        if set(update or ()) & set(getattr(schema, "moveable", ())):
+            # the door's upsert sets only the columns it is sent; a moveable column's move is recorded by the
+            # statement's own SET terms (tenant_moves), which the bulk statement with VALUES writes and the door does not
             return None
         sent: list[tuple[str, str | None, Any]] = []
         for column in emitted:
@@ -1219,6 +1722,9 @@ class SqlL3Backend:
                 sent.append((column.name, None, None))
             else:
                 raise KeyError(f"{table}.save_to_store: required column {column.name!r} missing from data")
+        if appends or kind == "gone":
+            # "gone" is a versioned table's alone (refused above otherwise), so it always appends
+            return ArrowWritePlan(kind="append", columns=tuple(sent))
         return ArrowWritePlan(
             kind=kind,
             columns=tuple(sent),
@@ -1250,15 +1756,28 @@ class SqlL3Backend:
         """
         if not rows.num_rows:
             return 0
-        planned = await asyncio.to_thread(planned_write_table, rows, plan.columns, sort_by=plan.sort_by)
-        written: int = await conn.write_arrow_rows(
-            table,
-            planned,
-            conflict_columns=plan.conflict_columns,
-            update_columns=plan.update_columns,
-            delete=plan.kind == "delete",
-            max_rows=max_rows,
+        schema = self._schemas.get(table)
+        if plan.kind != "delete":
+            _refuse_unstamped_arrow(schema, table, rows)
+        # the request's table, and the rows' lowest stamp for a table that stamps (a key delete carries none), by Arrow
+        planned, lowest, touched = await asyncio.to_thread(
+            _planned_touched, schema, rows, plan, plan.kind != "delete" and _stamps(schema)
         )
+        # an append (a versioned table's versions or gone markers) says so, so the hub copies the rows into the table
+        # and notes them a row each, as the upsert they replace was noted; named only then, for a door that predates it
+        appending: dict[str, bool] = {"append": True} if plan.kind == "append" else {}
+        # every request of the write says whether its rows stamp: the hub reads it, never the table's catalog; a
+        # versioned table's rows hand their scopes to the transaction that commits them
+        with stamped_send(conn, lowest, touched, table=table):
+            written: int = await conn.write_arrow_rows(
+                table,
+                planned,
+                conflict_columns=plan.conflict_columns,
+                update_columns=plan.update_columns,
+                delete=plan.kind == "delete",
+                max_rows=max_rows,
+                **appending,
+            )
         _logger.debug(
             "Arrow write", extra={"extra_data": {"table": table, "kind": plan.kind, "rows": int(rows.num_rows)}}
         )
@@ -1266,9 +1785,12 @@ class SqlL3Backend:
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """Empty ``table`` with ``TRUNCATE``, alone and outside any transaction. On a direct pool the collection
-        records the epoch itself, ``reason`` with it, and the truncate's change note names it too
-        (:data:`~threetears.core.ddl.change_notes.NOTE_REACH_SETTING`, set for the statement's session and cleared
-        after), so a log restored from the notes puts the reset back as a reset.
+        records the epoch itself, ``reason`` with it.
+
+        A table that carries an epoch (a restore reads it back from its rows) gets its reset marker first, on the same
+        connection under the same lock (:func:`~threetears.core.ddl.run_markers.record_table_reset`): a ``TRUNCATE``
+        leaves no row, so the marker is what a restore, the writers' backstop and a keys-unknown page hear the reset
+        by. One in a schema without the run-marker table is refused before anything is emptied.
 
         On the rail the broker runs it (``NatsProxyL3Backend.truncate``, the ``l3.truncate``
         request), under the database's DDL lock and only for a table of the caller's own data
@@ -1285,6 +1807,7 @@ class SqlL3Backend:
         :rtype: None
         :raises ValueError: when a request-scoped connection is bound, or the name is not a plain
             identifier
+        :raises TableResetUnrecordedError: when the table carries an epoch and its schema holds no run-marker table
         """
         if _request_l3_conn.get() is not None:
             raise ValueError(
@@ -1300,23 +1823,17 @@ class SqlL3Backend:
             )
             return
         name = as_written(_plain_identifier(table))
-        reach = note_reach_text(reason=reason)
         with _unmask_asyncpg_release_race():
             async with self._pool.acquire() as conn, database_ddl_lock(ConnectionSession(conn)):
-                # TRUNCATE runs alone, so its reach is the session's for the one statement, never left behind
-                if reach:
-                    await conn.execute("SELECT set_config($1, $2, false)", NOTE_REACH_SETTING, reach)
-                try:
-                    await whole_read(
-                        conn.execute(f"TRUNCATE TABLE {name}"),
-                        kind="operator_reset",
-                        reason="an operator's reset empties the table with TRUNCATE; SchemaBackedCollection.reset is its one caller",
-                        ruling="Pace 2026-11-12: operator_reset declared in code; coordinator 2026-11-12: plain truncate() retired, reset() the one caller",
-                        proof="packages/core/tests/unit/collections/test_truncate.py::test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset",
-                    )
-                finally:
-                    if reach:
-                        await conn.execute("SELECT set_config($1, $2, false)", NOTE_REACH_SETTING, "")
+                # the reset's marker before the rows go, so a restore or the backstop never misses it
+                await record_table_reset(conn, name, next_epoch())
+                await whole_read(
+                    conn.execute(f"TRUNCATE TABLE {name}"),
+                    kind="operator_reset",
+                    reason="an operator's reset empties the table with TRUNCATE; SchemaBackedCollection.reset is its one caller",
+                    ruling="Pace 2026-11-12: operator_reset declared in code; coordinator 2026-11-12: plain truncate() retired, reset() the one caller",
+                    proof="packages/core/tests/unit/collections/test_truncate.py::test_the_store_s_truncate_is_reached_only_from_an_operator_s_reset",
+                )
         _logger.info("table truncated", extra={"extra_data": {"table": table}})
 
     async def analyze(self, table: str) -> None:
@@ -1349,11 +1866,18 @@ class SqlL3Backend:
         rows_per_transaction: int,
         timeout_ms: int,
         key_prefixes: Sequence[Mapping[str, Any]] | None = None,
+        lane: str | None = None,
+        write_version: int | None = None,
     ) -> LoadResult:
         """Insert every row of parquet ``files`` into ``table`` with ``COPY``, committing as it goes. On a direct pool
-        the collection records the epoch itself, ``key_prefixes`` with it, and each transaction's whole-table change
-        note names them too (:data:`~threetears.core.ddl.change_notes.NOTE_REACH_SETTING`), so a log restored from
-        the notes puts the load back as its prefixes. On the rail the request names them for the broker.
+        the collection records the epoch itself, ``key_prefixes`` with it. On the rail the request names them for the
+        broker.
+
+        **Under a writer lane** (``lane``, with the lane's ``write_version``: ``ScopeEpochs``' "Lanes"), a versioned
+        table's touch of each file's scopes names the lane's marks of them, pending by the write, instead of the
+        scopes' own rows (:func:`~threetears.core.ddl.row_epoch.touch_lane_marks`): the lane's commit then moves every
+        scope the load wrote, one with no row yet among them, and hears its stamp. The same statements as the default
+        lane's touch, one a batch of scopes. On the rail the request names the lane (the broker touches the marks).
 
         The load's columns are checked against the table's registered schema first, on either path,
         so a caller's local run refuses what the rail would. On the rail the broker then does it
@@ -1365,8 +1889,6 @@ class SqlL3Backend:
         off the loop), held to the row count its :class:`LoadFile` declares, its rows given the
         ``constants`` and ordered by primary key, and copied in transactions of
         ``rows_per_transaction`` rows (``copy_records_to_table``), each bounded by ``timeout_ms``.
-        Each transaction is marked whole (:data:`~threetears.core.ddl.change_notes.NOTE_WHOLE_SETTING`), so
-        a noted table's trigger writes one whole-table change note for it rather than one per row.
         Values are written as an insert binds them (:func:`schema_sql.normalize_write_value`).
         Insert-only: a key already held fails that transaction, and the load stops there; the
         transactions before it stay committed. The load's own checks run before anything is
@@ -1386,12 +1908,17 @@ class SqlL3Backend:
         :ptype timeout_ms: int
         :param key_prefixes: the key prefixes the load's rows fall in, each the leading key columns and their values
         :ptype key_prefixes: Sequence[Mapping[str, Any]] | None
+        :param lane: the writer lane the load writes in; None for the default lane, whose statements are today's
+        :ptype lane: str | None
+        :param write_version: the lane's write in progress (``ScopeEpochs.begin(lane=...)``); required with ``lane``
+        :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
         :raises ValueError: when no schema is registered for ``table``, no column is named, a column
             is named twice, is not the table's or is one a copy cannot write, the key is not wholly supplied,
             ``rows_per_transaction`` or ``timeout_ms`` is under one, a request's bound connection is
-            open, or a file lacks a column or holds a different number of rows than declared
+            open, or a file lacks a column or holds a different number of rows than declared; when ``lane`` is not
+            a lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
         """
         if _request_l3_conn.get() is not None:
@@ -1417,19 +1944,39 @@ class SqlL3Backend:
             raise ValueError(
                 f"{table}: a load must supply every key column; {unkeyed[0]!r} is in no file and no constant"
             )
+        if schema.row_epoch is not None and EPOCH_COLUMN not in columns and constants.get(EPOCH_COLUMN) is None:
+            raise _unstamped(table)
+        if lane is not None:
+            lane_record(lane)
+            if write_version is None:
+                raise ValueError(
+                    f"{table}: a load under lane {lane!r} names the lane's write in progress (write_version)"
+                )
         if isinstance(self._pool, LoadingStore):
             # the checks above are the schema's, so both paths refuse alike; what follows is this
             # path's own: the broker copies parquet with its own codecs (so a column a binary copy
             # of bound values cannot write is for it to judge) and admits a URL by its own rule
-            return await self._pool.load_files(
-                table,
-                files,
-                columns=columns,
-                constants=constants,
-                rows_per_transaction=rows_per_transaction,
-                timeout_ms=timeout_ms,
-                **({"key_prefixes": key_prefixes} if key_prefixes else {}),
-            )
+            if _stamps(schema) and constants.get(EPOCH_COLUMN) is None:
+                # the broker commits the load and names its lowest stamp on its records: a stamp read from files
+                # only the broker sees is one this request cannot name
+                raise UnstampedWriteError(
+                    f"{table} declares a row epoch: a load through the broker stamps its rows with one epoch, named "
+                    f"as a constant ({EPOCH_COLUMN!r}), so its request names its stamp; this one reads it from the files"
+                )
+            named: dict[str, Any] = {"key_prefixes": key_prefixes} if key_prefixes else {}
+            if lane is not None:
+                # named only under a lane: a default-lane request is exactly today's
+                named = {**named, "lane": lane, "write_version": write_version}
+            with stamping_write(_stamp_of(schema, constants.get(EPOCH_COLUMN)), table=table):
+                return await self._pool.load_files(
+                    table,
+                    files,
+                    columns=columns,
+                    constants=constants,
+                    rows_per_transaction=rows_per_transaction,
+                    timeout_ms=timeout_ms,
+                    **named,
+                )
         unwritable = [declared[name] for name in names if not schema_sql.copy_writes(declared[name])]
         if unwritable:
             raise ValueError(
@@ -1439,7 +1986,6 @@ class SqlL3Backend:
             _check_load_url(file.url)
         fixed = [schema_sql.normalize_write_value(declared[name], value) for name, value in constants.items()]
         key_positions = [names.index(name) for name in schema.pk_columns]
-        reach = note_reach_text(prefixes=key_prefixes)
         loaded: list[FileLoad] = []
         for index, file in enumerate(files):
             data = await _fetch_load_file(file.url)
@@ -1457,22 +2003,12 @@ class SqlL3Backend:
                 for row in zip(*values)
             ]
             records.sort(key=lambda record: tuple(record[position] for position in key_positions))
+            # a versioned table's file touches the scopes its rows name before any of them commit
+            await self._touch_loaded_scopes(schema, names, records, lane=lane, version=write_version)
             for start in range(0, len(records), rows_per_transaction):
                 batch = records[start : start + rows_per_transaction]
                 with _unmask_asyncpg_release_race():
                     async with asyncio.timeout(timeout_ms / 1000), self._pool.acquire() as conn, conn.transaction():
-                        # the load's epoch names the whole table, so its change note does too: one per
-                        # transaction, never one per copied row (threetears.core.collections.change_notes)
-                        if reach:
-                            # and names the load's prefixes, as its epoch does
-                            await conn.execute(
-                                "SELECT set_config($1, '1', true), set_config($2, $3, true)",
-                                NOTE_WHOLE_SETTING,
-                                NOTE_REACH_SETTING,
-                                reach,
-                            )
-                        else:
-                            await conn.execute("SELECT set_config($1, '1', true)", NOTE_WHOLE_SETTING)
                         await conn.copy_records_to_table(table, records=batch, columns=names)
             loaded.append(FileLoad(index=index, rows_loaded=len(records)))
         result = LoadResult(row_count=sum(file.rows_loaded for file in loaded), files=tuple(loaded))
@@ -1481,6 +2017,62 @@ class SqlL3Backend:
             extra={"extra_data": {"table": table, "files": len(loaded), "rows": result.row_count}},
         )
         return result
+
+    async def _touch_loaded_scopes(
+        self,
+        schema: TableSchema,
+        names: Sequence[str],
+        records: Sequence[Any],
+        *,
+        lane: str | None = None,
+        version: int | None = None,
+    ) -> None:
+        """touch the scopes a versioned table's loaded file names (``ddl.row_epoch``'s "Every scope a stamped write's
+        rows name is touched"), with the file's highest stamp, in a transaction of its own committed before the file's
+        first. WHY its own: a load's transactions are marked whole for the change notes, and a scope epochs row written
+        in one would be noted with them; and WHY first: a scope touched and its rows then lost only makes a restore
+        read a scope with nothing new, while rows committed before their touch could be missed. Nothing for any other
+        table. Under a writer lane, the lane's marks of the scopes, pending by its write (:func:`touch_lane_marks`), in
+        as many statements.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param names: the columns each record holds, in order
+        :ptype names: Sequence[str]
+        :param records: the file's records
+        :ptype records: Sequence[Any]
+        :param lane: the writer lane; None the default one
+        :ptype lane: str | None
+        :param version: the lane's write in progress; required with ``lane``
+        :ptype version: int | None
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when ``lane`` comes without ``version``
+        """
+        declared = _versions(schema)
+        if declared is None or declared.epochs is None or not records:
+            return
+        touched = await asyncio.to_thread(_loaded_touched, schema, names, records)
+        if touched is None or not touched.scopes:
+            return
+        quoted = quote_identifier(touched.epochs)
+        async with self._pool.acquire() as conn, conn.transaction():
+            if lane is not None:
+                if version is None:
+                    raise ValueError(f"a load under lane {lane!r} names the lane's write in progress (write_version)")
+                await touch_lane_marks(
+                    conn,
+                    quoted,
+                    lane=lane,
+                    version=version,
+                    scopes=touched.scopes,
+                    stamp=touched.s_max,
+                    batch=_TOUCH_BATCH,
+                )
+                return
+            for start in range(0, len(touched.scopes), _TOUCH_BATCH):
+                batch = touched.scopes[start : start + _TOUCH_BATCH]
+                await conn.execute(touch_last_epoch_sql(quoted), touched.s_max, list(batch))
 
     async def fetch_page(self, query: str, *params: Any) -> L3Page:
         """a keyset page's SELECT through the transport that may cut it: its rows, whether it was cut, its bytes.
@@ -1645,7 +2237,235 @@ class SqlL3Backend:
         )
         return found
 
-    async def delete_prefixes(self, table: str, prefixes: Sequence[Mapping[str, Any]], *, conn: Any) -> int:
+    async def mark_gone(
+        self,
+        table: str,
+        keys: Sequence[Sequence[Any]],
+        *,
+        epoch: int,
+        scope: Any,
+        max_rows: int,
+        conn: Any,
+    ) -> int:
+        """Append a "gone" marker for each of ``keys`` of a versioned table at ``epoch``: its delete, never a
+        ``DELETE``; for a stamped table (``ROW_STAMPED``), mark each key's row gone in place
+        (:meth:`_mark_stamped_gone`). Each versioned marker is the key, the scope, the epoch and ``gone`` true
+        (:attr:`~threetears.core.collections.schema_backed.TableSchema.gone_marker_columns`); the table's other columns
+        are left out, required of a live version only (its ``CHECK``). ``max_rows`` markers a multi-row ``INSERT``
+        with no conflict clause, each within the bind-parameter limit; on ``conn`` a failing statement fails the
+        caller's transaction.
+
+        :param table: the versioned or stamped table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param keys: each key's values, in the schema's key order
+        :ptype keys: Sequence[Sequence[Any]]
+        :param epoch: the delete's epoch
+        :ptype epoch: int
+        :param scope: the scope column's value of every key, when the key does not name it; None when it does (and
+            always for a stamped table, which has no scope)
+        :ptype scope: Any
+        :param max_rows: the most markers one statement appends; at least one
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle
+        :ptype conn: Any
+        :return: the markers appended (for a stamped table, the keys named)
+        :rtype: int
+        :raises ValueError: when no schema is registered, the table is neither versioned nor stamped, ``max_rows`` is
+            under one, a key is not as wide as the table's key, or the key names no scope and none is given
+        """
+        schema = self._schemas.get(table)
+        if schema is None or not (schema.versioned or _stamped_table(schema)):
+            raise ValueError(f"mark_gone needs the schema of versioned or stamped table {table!r} registered")
+        if max_rows < 1:
+            raise ValueError(f"{table}: max_rows must be at least 1, got {max_rows}")
+        if not keys:
+            return 0
+        if not schema.versioned:
+            if scope is not None:
+                raise ValueError(f"{table} is stamped (ROW_STAMPED): it has no scope; give none")
+            return await self._mark_stamped_gone(schema, keys, epoch=epoch, max_rows=max_rows, conn=conn)
+        # the markers' values bound on a thread past a few: a Python list a key, as a bulk upsert's parameters are
+        columns, rows, touched = (
+            await asyncio.to_thread(_gone_markers, schema, keys, scope=scope, epoch=epoch)
+            if len(keys) * len(schema.pk_columns) > _STATEMENT_ON_THREAD_PARAMS
+            else _gone_markers(schema, keys, scope=scope, epoch=epoch)
+        )
+        width = len(columns)
+        per_statement = max(1, min(max_rows, schema_sql.MAX_STATEMENT_PARAMS // width))
+        names = ", ".join(column.name for column in columns)
+        # every marker carries the delete's one stamp, and each statement says so; their scopes are handed to the
+        # transaction that commits them
+        with stamped_send(conn, _stamp_of(schema, epoch), touched, table=table):
+            for start in range(0, len(rows), per_statement):
+                batch = rows[start : start + per_statement]
+                values = ", ".join(
+                    "("
+                    + ", ".join(
+                        schema_sql.render_param(column, row * width + place + 1) for place, column in enumerate(columns)
+                    )
+                    + ")"
+                    for row in range(len(batch))
+                )
+                await self._execute(
+                    f"INSERT INTO {table} ({names}) VALUES {values}",
+                    *(value for row in batch for value in row),
+                    conn=conn,
+                )
+        _logger.debug("gone markers appended", extra={"extra_data": {"table": table, "keys": len(rows)}})
+        return len(rows)
+
+    async def _mark_stamped_gone(
+        self, schema: TableSchema, keys: Sequence[Sequence[Any]], *, epoch: int, max_rows: int, conn: Any
+    ) -> int:
+        """mark each of ``keys`` of a stamped table gone in place: one keyed ``UPDATE`` a batch of ``max_rows`` keys,
+        each key's row its ``gone`` flag set and its epoch risen past its own (``GREATEST(epoch + 1, <the delete's
+        stamp>)``, as a stamped upsert's), so the restore's bucket read (``epoch >= X``) hears the delete. One row a
+        key, as before; a row already gone is left as it is (``NOT gone``). Never a ``DELETE``
+        (:func:`_refuse_versioned_delete`).
+
+        :param schema: the stamped table's schema
+        :ptype schema: TableSchema
+        :param keys: each key's values, in the schema's key order
+        :ptype keys: Sequence[Sequence[Any]]
+        :param epoch: the delete's stamp
+        :ptype epoch: int
+        :param max_rows: the most keys one statement names
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle; a failing statement fails it whole
+        :ptype conn: Any
+        :return: the keys named
+        :rtype: int
+        :raises ValueError: when a key is not as wide as the table's key, or a key column has no array type a batch
+            binds it by
+        """
+        table = schema.name
+        casts = self._gone_casts(schema)
+        # the keys bound as a delete binds them and laid out a column each, on a thread past a few (as _planned_delete
+        # binds them): never on the loop for a large delete
+        columns = (
+            await asyncio.to_thread(self._gone_key_columns, table, keys, max_rows)
+            if len(keys) * len(schema.pk_columns) > _STATEMENT_ON_THREAD_PARAMS
+            else self._gone_key_columns(table, keys, max_rows)
+        )
+        await self._update_stamped_gone(schema, columns, casts, epoch=epoch, max_rows=max_rows, conn=conn)
+        _logger.debug("stamped rows marked gone", extra={"extra_data": {"table": table, "keys": len(keys)}})
+        return len(keys)
+
+    async def mark_gone_arrow(self, table: str, keys: Any, *, epoch: int, max_rows: int, conn: Any) -> int:
+        """:meth:`mark_gone` of a stamped table's keys held as Arrow (``SchemaBackedCollection.delete_arrow``): each
+        key column handed to the keyed ``UPDATE`` as its Arrow array, bound as one text a column in Arrow's kernels
+        (``threetears.core.keyed.binding``), never a Python object a key.
+
+        :param table: the stamped table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param keys: the keys, a column for each of the table's key columns (others are not sent)
+        :ptype keys: pyarrow.Table
+        :param epoch: the delete's stamp
+        :ptype epoch: int
+        :param max_rows: the most keys one statement names; at least one
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle
+        :ptype conn: Any
+        :return: the keys named
+        :rtype: int
+        :raises ValueError: when no stamped schema is registered, ``max_rows`` is under one, the keys lack a key
+            column, or a key column has no array type a batch binds it by
+        """
+        schema = self._schemas.get(table)
+        if schema is None or not _stamped_table(schema):
+            raise ValueError(f"mark_gone_arrow needs the schema of stamped table {table!r} registered")
+        if max_rows < 1:
+            raise ValueError(f"{table}: max_rows must be at least 1, got {max_rows}")
+        missing = [name for name in schema.pk_columns if name not in keys.column_names]
+        if missing:
+            raise ValueError(f"{table}: the keys have no key column {missing[0]!r}")
+        if not keys.num_rows:
+            return 0
+        columns = [keys.column(name).combine_chunks() for name in schema.pk_columns]
+        await self._update_stamped_gone(
+            schema, columns, self._gone_casts(schema), epoch=epoch, max_rows=max_rows, conn=conn
+        )
+        _logger.debug("stamped rows marked gone", extra={"extra_data": {"table": table, "keys": keys.num_rows}})
+        return int(keys.num_rows)
+
+    @staticmethod
+    def _gone_casts(schema: TableSchema) -> list[str]:
+        """each key column's SQL type, a stamped gone mark's key batch cast back to it.
+
+        :param schema: the stamped table's schema
+        :ptype schema: TableSchema
+        :return: the types, in key order
+        :rtype: list[str]
+        :raises ValueError: when a key column has no array type a batch binds it by
+        """
+        casts: list[str] = []
+        for name in schema.pk_columns:
+            kind = schema_sql.key_array_type(schema, name)
+            if kind is None:
+                raise ValueError(
+                    f"{schema.name}: key column {name!r} has no array type a gone mark binds a batch of keys by"
+                )
+            casts.append(kind.removesuffix("[]"))
+        return casts
+
+    async def _update_stamped_gone(
+        self, schema: TableSchema, columns: Sequence[Any], casts: Sequence[str], *, epoch: int, max_rows: int, conn: Any
+    ) -> None:
+        """the keyed ``UPDATE`` marking a stamped table's keys gone: the flag set and the epoch risen past the
+        delete's stamp, a row already gone left as it is, ``max_rows`` keys a statement.
+
+        :param schema: the stamped table's schema
+        :ptype schema: TableSchema
+        :param columns: each key column's values (a list, or an Arrow array), in key order
+        :ptype columns: Sequence[Any]
+        :param casts: each key column's SQL type
+        :ptype casts: Sequence[str]
+        :param epoch: the delete's stamp
+        :ptype epoch: int
+        :param max_rows: the most keys one statement names
+        :ptype max_rows: int
+        :param conn: the caller's transaction handle, or None for the pool
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        """
+        epoch_column = quote_identifier(EPOCH_COLUMN)
+        gone = quote_identifier(GONE_COLUMN)
+        # every row carries the delete's one stamp, and each statement says so
+        with stamping_write(_stamp_of(schema, epoch), table=schema.name):
+            await update_keyed(
+                self._pool if conn is None else conn,
+                schema.name,
+                values={
+                    GONE_COLUMN: True,
+                    EPOCH_COLUMN: Fragment(f"GREATEST({epoch_column} + 1, $1::bigint)", (epoch,)),
+                },
+                # the table's own key, written where the statement is so the key it binds is the one read
+                keys=KeyBatch(tuple(schema.pk_columns), keys=list(columns), casts=tuple(casts)),
+                where=[Fragment(f"NOT {gone}")],
+                batch=max_rows,
+            )
+
+    def _gone_key_columns(self, table: str, keys: Sequence[Sequence[Any]], max_rows: int) -> list[list[Any]]:
+        """:meth:`_mark_stamped_gone`'s keys bound as a delete binds them (:meth:`_keys_to_delete`), one list a key
+        column (a key batch is column-major); pure, for a thread.
+
+        :param table: the table
+        :ptype table: str
+        :param keys: each key's values, in the schema's key order
+        :ptype keys: Sequence[Sequence[Any]]
+        :param max_rows: the most keys one statement names
+        :ptype max_rows: int
+        :return: each key column's values, in ``keys``' order
+        :rtype: list[list[Any]]
+        :raises ValueError: as :meth:`_keys_to_delete`
+        """
+        schema, named = self._keys_to_delete(table, keys, max_rows=max_rows)
+        return [list(column) for column in zip(*named, strict=True)] if named else [[] for _ in schema.pk_columns]
+
+    async def delete_prefixes(
+        self, table: str, prefixes: Sequence[Mapping[str, Any]], *, conn: Any, epoch: int | None = None
+    ) -> int:
         """Delete every row of a schema-registered table whose key leads with one of ``prefixes``, on ``conn``'s
         transaction, in statements whose count is the prefixes' and never the rows': nothing is read back.
 
@@ -1654,15 +2474,18 @@ class SqlL3Backend:
         array when that column has an array form, else one statement a prefix. A state's gone runs, ``(state,
         run_id)``, are one statement however many rows they hold.
 
-        The delete is noted as ONE whole-table change note of the table naming the prefixes (the note a load from
-        files leaves, :mod:`threetears.core.ddl.change_notes`), never a note a row: the statements are marked whole
-        before (:func:`~threetears.core.ddl.change_notes.prefix_write_mark_sql`) and the marks put back after
-        (:func:`~threetears.core.ddl.change_notes.prefix_write_restore_sql`), so the transaction's other writes are
-        noted as they would have been. Two statements more, whatever the rows.
+        A versioned table's runs deleted are their run markers, stamped at the delete's epoch: a restore, the
+        writers' backstop and a keys-unknown page read each one back by its key (:mod:`~threetears.core.collections
+        .epoch_reads`), so nothing else marks the transaction (until 0.95 its statements were marked whole for the
+        change-note ring, two statements more and a no-row delete to fire its trigger).
 
-        On the L3 rail a pod may not set those marks (the broker refuses ``set_config``), so the broker runs the
-        delete itself: the connection's ``delete_prefixes`` (the ``l3.tx.delete_prefixes`` request), whose commit
-        the broker then records by the prefixes.
+        **A versioned table's one empty prefix is the whole table**: its reset marker
+        (:func:`~threetears.core.ddl.run_markers.table_reset_marker_sql`, ``SchemaBackedCollection.reset_table``), at the
+        delete's epoch; every read then hides each version older than it. It goes alone: no other prefix beside it.
+
+        On the L3 rail the broker runs the delete itself: the connection's ``delete_prefixes`` (the
+        ``l3.tx.delete_prefixes`` request), whose commit the broker then records by the prefixes (by the whole table,
+        a reset, for the empty prefix).
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -1670,34 +2493,60 @@ class SqlL3Backend:
         :ptype prefixes: Sequence[Mapping[str, Any]]
         :param conn: the caller's connection, its transaction open
         :ptype conn: Any
-        :return: the rows deleted
+        :param epoch: a versioned table's delete epoch: each prefix is then ONE run marker
+            (:mod:`~threetears.core.ddl.run_markers`) and nothing is deleted. Required for a versioned table, refused for
+            any other
+        :ptype epoch: int | None
+        :return: the rows deleted; for a versioned table, the run markers written
         :rtype: int
-        :raises ValueError: when no schema is registered for ``table``, or a prefix is not a leading part of the key
+        :raises ValueError: when no schema is registered for ``table``, or a prefix is not a leading part of the key;
+            when ``epoch`` does not fit the table; when a versioned table's prefix does not name its scope column
+        :raises AppendOnlyWriteError: for a stamped table, whose keys are marked gone (:meth:`mark_gone`)
         """
+        schema = self._schemas.get(table)
+        versioned = schema is not None and schema.versioned
+        if versioned and epoch is None:
+            raise UnstampedWriteError(
+                f"{table} is versioned (row_versions): a whole run deleted is a run marker at the delete's epoch; "
+                f"name it (epoch)"
+            )
+        if not versioned and epoch is not None:
+            raise ValueError(f"{table}: a run marker's epoch is a versioned table's; it is not one (row_versions)")
+        if _stamped_table(schema):
+            # a prefix's rows deleted would leave nothing for a restore to find: a stamped table's keys are marked gone
+            _refuse_versioned_delete(schema, table)
+        reset = _reset_prefixes(table, prefixes, versioned=versioned)
+        # a versioned table's run markers touch the scopes their prefixes name, in the transaction that commits them; a
+        # reset marker names no scope (a restore reads it by its own key, table_restore.table_resets)
+        touched = (
+            None
+            if not versioned or epoch is None or schema is None or reset
+            else _prefixes_touched(schema, table, prefixes, epoch)
+        )
         if self._scope_aware:
-            deleted = await conn.delete_prefixes(table, [dict(prefix) for prefix in prefixes])
+            # the broker runs it, writing the run markers for a versioned table (the request names the epoch)
+            marking: dict[str, Any] = (
+                {}
+                if epoch is None or schema is None or schema.row_epoch is None
+                else {"epoch": epoch, "scope": schema.row_epoch.scope}
+            )
+            # a versioned table's run markers carry the delete's stamp, and the request says so
+            with stamped_send(conn, _stamp_of(schema, epoch), touched, table=table):
+                deleted = await conn.delete_prefixes(table, [dict(prefix) for prefix in prefixes], **marking)
             return int(deleted)
-        statements = self._prefix_deletes(table, prefixes)
+        if reset and epoch is not None:
+            statements = [(table_reset_marker_sql(), [table, epoch])]
+        elif versioned and epoch is not None:
+            statements = self._run_marker_statements(table, prefixes, epoch)
+        else:
+            statements = self._prefix_deletes(table, prefixes)
         if not statements:
             return 0
-        reach = note_reach_text(prefixes=prefixes)
-        prior = await self._fetchrow(
-            prefix_write_mark_sql(), NOTE_WHOLE_SETTING, NOTE_REACH_SETTING, reach, table, conn=conn
-        )
-        assert prior is not None  # narrow: a SELECT of no FROM answers one row
         deleted = 0
-        for sql, args in statements:
-            deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
-        await self._execute(
-            prefix_write_restore_sql(),
-            NOTE_WHOLE_SETTING,
-            prior["whole"] or "",
-            NOTE_REACH_SETTING,
-            prior["reach"] or "",
-            prior["guard"],
-            prior["noted"] or "",
-            conn=conn,
-        )
+        # a versioned table's run markers carry the delete's stamp, and their scopes go to the transaction
+        with stamped_send(conn, _stamp_of(schema, epoch), touched):
+            for sql, args in statements:
+                deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
         _logger.debug(
             "key-prefix delete",
             extra={
@@ -1710,6 +2559,53 @@ class SqlL3Backend:
             },
         )
         return deleted
+
+    def _run_marker_statements(
+        self, table: str, prefixes: Sequence[Mapping[str, Any]], epoch: int
+    ) -> list[tuple[str, list[Any]]]:
+        """:meth:`delete_prefixes`' run markers of a versioned table, each prefix once: one ``INSERT`` a prefix
+        (:func:`~threetears.core.ddl.run_markers.run_marker_insert_sql`), its values bound with their columns' write
+        forms and cast to text by the database.
+
+        :param table: the versioned table
+        :ptype table: str
+        :param prefixes: each prefix, the key's leading columns and their values
+        :ptype prefixes: Sequence[Mapping[str, Any]]
+        :param epoch: the delete's epoch
+        :ptype epoch: int
+        :return: each statement and its arguments, in the prefixes' first-seen order
+        :rtype: list[tuple[str, list[Any]]]
+        :raises ValueError: when a prefix is not a leading part of the key, names no scope column, or a key column has
+            no type a marker can cast
+        """
+        schema = self._schemas[table]
+        assert schema.row_epoch is not None  # noqa: S101 -- a versioned table's
+        scope = schema.row_epoch.scope
+        statements: list[tuple[str, list[Any]]] = []
+        seen: list[list[Any]] = []
+        for prefix in prefixes:
+            columns = tuple(schema.pk_columns[: len(prefix)])
+            if not prefix or set(columns) != set(prefix):
+                raise ValueError(
+                    f"{table}: {dict(prefix)} is not a key prefix (the leading columns of {list(schema.pk_columns)})"
+                )
+            if scope not in columns:
+                raise ValueError(
+                    f"{table}: a run marker is found by the table's scope {scope!r}, and the prefix {dict(prefix)} "
+                    f"does not name it"
+                )
+            values = [schema_sql.normalize_write_value(schema.column(name), prefix[name]) for name in columns]
+            if values in seen:
+                continue
+            seen.append(values)
+            declared = []
+            for name in columns:
+                kind = schema_sql.key_array_type(schema, name)
+                if kind is None:
+                    raise ValueError(f"{table}: key column {name!r} has no type a run marker's prefix can cast")
+                declared.append(kind.removesuffix("[]"))
+            statements.append((run_marker_insert_sql(declared, columns.index(scope)), [table, epoch, *values]))
+        return statements
 
     def _prefix_deletes(self, table: str, prefixes: Sequence[Mapping[str, Any]]) -> list[tuple[str, list[Any]]]:
         """:meth:`delete_prefixes`' statements, each with its arguments: the prefixes grouped by their columns and
@@ -1765,6 +2661,7 @@ class SqlL3Backend:
         :raises ValueError: as :meth:`_keys_to_delete`, and when no key column has an array form
         """
         schema = self._schemas.get(table)
+        _refuse_versioned_delete(schema, table)
         if schema is not None and len(keys) * len(schema.pk_columns) > _STATEMENT_ON_THREAD_PARAMS:
             return await asyncio.to_thread(
                 self._delete_plan, table, keys, max_rows=max_rows, loop=asyncio.get_running_loop()
@@ -2036,7 +2933,46 @@ class SqlL3Backend:
         every SQL store (this one and the SQLite store) writes by.
         """
         sql, params = schema_sql.build_upsert_statement(schema, data, cas)
-        return parse_rowcount(await self._execute(sql, *params, conn=conn))
+        # the fenced UPDATE is the shape build_upsert_statement picks for a declared fence with a value read
+        fenced = schema.cas_column is not None and schema.on_conflict == "update" and cas is not None
+        return await self._write_noting_moves(schema, data, sql, params, fenced=fenced, conn=conn)
+
+    async def _write_noting_moves(
+        self, schema: TableSchema, data: Mapping[str, Any], sql: str, params: Sequence[Any], *, fenced: bool, conn: Any
+    ) -> int:
+        """run a single-row write of ``schema``'s table and return the rows it affected; when it sets a moveable
+        column (``TableSchema.moveable``, :mod:`~threetears.core.ddl.tenant_moves`), return the row's move from the
+        statement itself (``RETURNING``, no second read) and note it for the collection that asked for the write
+        (:func:`~threetears.core.ddl.tenant_moves.note_moves`), which names the tenant the row left in its record.
+
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param data: the row as written
+        :ptype data: Mapping[str, Any]
+        :param sql: the write
+        :ptype sql: str
+        :param params: its parameters
+        :ptype params: Sequence[Any]
+        :param fenced: the write is the fenced ``UPDATE``
+        :ptype fenced: bool
+        :param conn: the caller's connection; ``None`` uses the pool
+        :ptype conn: Any
+        :return: the rows affected
+        :rtype: int
+        """
+        moving = schema_sql.moving_columns(schema, data, fenced=fenced)
+        if not moving:
+            return parse_rowcount(await self._execute(sql, *params, conn=conn))
+        record = schema.move_record
+        # each move appended to the moves table in this same statement, so a restore reads every one (tenant_moves)
+        sql = (
+            sql + schema_sql.moving_returning(moving)
+            if record is None
+            else schema_sql.with_moves_returning(sql, record, moving)
+        )
+        rows = await self._fetch(sql, *params, conn=conn)
+        note_moves(schema.name, moves_returned(rows[0], moving) if rows else ())
+        return len(rows)
 
     async def upsert_ordered(self, table: str, row: Mapping[str, Any], *, conn: Any = None) -> int:
         """Insert ``row``, or update the stored row only when its compare-and-swap order is older.
@@ -2062,7 +2998,8 @@ class SqlL3Backend:
         data = dict(row)
         sql = schema_sql.build_ordered_upsert_sql(schema, data)
         params = schema_sql.build_insert_params(schema, data)
-        return parse_rowcount(await self._execute(sql, *params, conn=conn))
+        with stamped_send(conn, _stamp_of(schema, data.get(EPOCH_COLUMN)), _row_touched(schema, data), table=table):
+            return await self._write_noting_moves(schema, data, sql, params, fenced=False, conn=conn)
 
     async def delete(self, table: str, pk: KeyValues, *, conn: Any = None) -> None:
         """Delete the row whose primary key equals ``pk`` via a generated DELETE (missing is not an error).
@@ -2076,6 +3013,7 @@ class SqlL3Backend:
             _quote_ident(table)  # a name holding a quote is refused, as it always was
             await delete_keyed(self if conn is None else conn, table, by=dict(pk))
             return
+        _refuse_versioned_delete(schema, table)
         coerced: list[Any] = [
             schema_sql.normalize_write_value(schema.column(name), pk[name]) for name in schema.pk_columns
         ]
@@ -2108,14 +3046,19 @@ class SqlL3Backend:
             raise ValueError(f"SqlL3Backend.scan: {table!r} has no column {unknown[0]!r} to filter on")
         cap = self.rows_per_statement
         order = schema.keyset_order(filters or {})
+        # a table that declares a row epoch is read by its declared columns, never its gone flag nor a stamped table's
+        # L3 restore bucket (schema_sql.build_select_column_list); the pager's table= then reads a versioned table's
+        # newest live versions, a stamped one's live rows alone
+        projection = schema_sql.build_select_column_list(schema) if schema.row_epoch is not None else "*"
         read = await read_keyset_pages(
             self,
-            f"SELECT * FROM {_quote_ident(table)}",  # noqa: S608 - a registered schema's table
+            f"SELECT {projection} FROM {_quote_ident(table)}",  # noqa: S608 - a registered schema's table
             list(order),
             where=dict(filters or {}),
             # a page asks one row past its size to see the next page (keyset.py), so it stays under the cap
             page_size=max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1),
             lead_array=schema.hashed_lead_array(order),
+            table=table,
         )
         return read.rows
 

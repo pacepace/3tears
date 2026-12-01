@@ -1334,10 +1334,13 @@ class TestARealSizedErasure:
                 serde.dumps_typed(serde.loads_typed((type_tag, blob)))
 
         classification = metadata_key_classification()
-        in_process = min(
-            _timed(lambda: anonymize_blobs(UUIDSafeSerializer, classification.identifying, classification.kept, blobs))
-            for _ in range(3)
-        )
+
+        def anonymized_here() -> None:
+            anonymize_blobs(UUIDSafeSerializer, classification.identifying, classification.kept, blobs)
+
+        # the in-process and bare passes are timed on a thread, one take a call: the test's own CPU work, three takes
+        # in one turn held the loop 0.3-0.4 s (the loop-stall guard, 2026-11-30)
+        in_process = min([await asyncio.to_thread(_timed, anonymized_here) for _ in range(3)])
         await close_anonymize_workers()
         began = time.perf_counter()
         first = await saver.aanonymize_threads(threads)
@@ -1349,7 +1352,7 @@ class TestARealSizedErasure:
             took = float("inf")
             with HostTicker() as host:
                 first = time.perf_counter()
-                baseline = min(_timed(bare) for _ in range(3))
+                baseline = min([await asyncio.to_thread(_timed, bare) for _ in range(3)])
                 for _ in range(3):
                     _restore(executor, snapshot, writes)
                     began = time.perf_counter()

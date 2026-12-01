@@ -28,14 +28,28 @@ every package's source off Acero.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-__all__ = ["distinct_keys", "key_codes", "last_rows", "rows_named", "rows_not_named"]
+from threetears.core.frozen_state import EMPTY
+
+__all__ = [
+    "CANONICAL_CASTS",
+    "canonical_texts",
+    "decimal_texts",
+    "distinct_keys",
+    "key_codes",
+    "last_rows",
+    "rows_named",
+    "rows_found",
+    "rows_not_named",
+    "stored_instants",
+    "zoned_instant_texts",
+]
 
 #: the most distinct keys a combined code may count before the next column is folded in: past it the codes so far are
 #: coded again (their own dictionary), so the mixed-radix number never passes an int64
@@ -213,3 +227,297 @@ def last_rows(rows: pa.Table, key: Sequence[str]) -> np.ndarray:
     _, first_reversed = np.unique(codes[::-1], return_index=True)
     kept: np.ndarray = np.sort(rows.num_rows - 1 - first_reversed).astype(np.int64, copy=False)
     return kept
+
+
+# -- an instant in a key, in one spelling --------------------------------------------------------------------------
+
+#: ISO 8601's basic forms and Python's separators, rewritten in its extended form before an instant is read: each a
+#: (pattern, replacement) for Arrow's ``replace_substring_regex`` (RE2), in order
+_ISO_EXTENDED: Final = (
+    # a basic date, 20261103, then nothing or no digit
+    (r"^(\d{4})(\d{2})(\d{2})(\D.*|)$", r"\1-\2-\3\4"),
+    # any one character between the date and the hour (``datetime.fromisoformat`` takes any)
+    (r"^(\d{4}-\d{2}-\d{2})[^\d](\d)", r"\1T\2"),
+    # a basic time, T235900 or T2359
+    (r"^(\d{4}-\d{2}-\d{2}T)(\d{2})(\d{2})(\d{2})(.*)$", r"\1\2:\3:\4\5"),
+    (r"^(\d{4}-\d{2}-\d{2}T)(\d{2})(\d{2})(\D.*|)$", r"\1\2:\3\4"),
+    # a comma before the fraction, and a fraction past the microsecond (cut, as ``fromisoformat`` cuts it)
+    (r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}),(\d)", r"\1.\2"),
+    (r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6})\d+", r"\1"),
+)
+
+#: an instant's text in the extended form: its date, then its hour, minute, second and fraction, then its offset
+_ISO_INSTANT: Final = (
+    r"^(?P<date>\d{4}-\d{2}-\d{2})"
+    r"(?:T(?P<hour>\d{2})(?::(?P<minute>\d{2})(?::(?P<second>\d{2})(?:\.(?P<fraction>\d{1,6}))?)?)?"
+    r"(?P<zone>Z|[+-]\d{2}(?::?\d{2})?)?)?$"
+)
+_OFFSET: Final = r"^(?P<sign>[+-])(?P<hours>\d{2}):?(?P<minutes>\d{2})?$"
+
+#: an instant's stored text (``threetears.core.cache.base.stored_instant``): a zoned one in UTC with its offset, a
+#: naive one its wall clock; ``%S`` carries the microseconds of a ``us`` timestamp
+_STORED_ZONED: Final = "%Y-%m-%dT%H:%M:%S+00:00"
+_STORED_NAIVE: Final = "%Y-%m-%dT%H:%M:%S"
+_SECOND: Final = 1_000_000
+#: a zoned instant's stored text, as RE2 reads it
+_STORED_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$"
+
+
+def _group(found: pa.Array, at: int) -> pa.Array:
+    """a regex's group ``at`` of each value (``extract_regex``): its text, empty where it took no part, null where
+    the value did not match."""
+    group: pa.Array = pc.struct_field(found, [at])
+    taken: pa.Array = pc.if_else(pc.is_valid(found), pc.fill_null(group, ""), pa.nulls(len(found), pa.string()))
+    return taken
+
+
+def _or(values: pa.Array, default: str) -> pa.Array:
+    """a regex group's text, ``default`` where the group took no part."""
+    found: pa.Array = pc.if_else(pc.equal(values, ""), default, values)
+    return found
+
+
+def stored_instants(values: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """a column of instants as text in any ISO 8601 spelling, each as
+    :func:`~threetears.core.cache.base.stored_instant_text` keeps it: a zoned instant in UTC to the microsecond
+    (``2026-11-03T23:59:00.000000+00:00``), a naive one its wall clock to the microsecond, and text that is no instant
+    as it is. In Arrow's kernels alone, never a Python object a value.
+
+    **Why** (moved from reports' ``follower_parts.stored_instants``). The rail answers a ``timestamptz`` as the hub's
+    JSON writes it (``2026-11-03T23:59:00Z``) and a change record names a key's instant as ``key_text`` does: matched
+    as text, a deleted row keyed by its instant was never found and stayed in the copy. Reports read a column holding
+    any value without an offset value by value in Python (``stored_instant_text``); here every spelling it meets is
+    read in Arrow: the extended and basic forms, any separator between date and time, a comma or a fraction past the
+    microsecond (cut), an offset of ``Z``, ``+HH``, ``+HHMM`` or ``+HH:MM``. A text the form does not take (a week
+    or ordinal date, an offset in seconds, ``24:00``, a date that is not one: Feb 30) is kept as it is: those are
+    never an instant L3 or the rail writes.
+
+    :param values: the column, as text (or any type cast to text)
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column, each instant in its stored spelling; a null stays null
+    :rtype: pa.Array
+    """
+    column = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    text: pa.Array = pc.cast(column, pa.string())
+    if not len(text) or pc.all(pc.match_substring_regex(text, _STORED_RE2)).as_py() is not False:
+        # each value spelled as stored already (a change record's key_text), or null: one pass, nothing rewritten
+        return text
+    try:
+        # every value an instant with its offset (the rail's ``Z``): Arrow's own ISO parse, the cast the column takes
+        # whole or not at all; 5x faster than the general reading below (200k values: 155 ms against 735 ms, Apple M4)
+        zoned_only = zoned_instant_texts(text)
+    except pa.ArrowInvalid, pa.ArrowNotImplementedError:
+        pass  # NOSILENT: a value with no offset, or no instant: the general reading below takes each
+    else:
+        return zoned_only
+    extended = text
+    for pattern, replacement in _ISO_EXTENDED:
+        extended = pc.replace_substring_regex(extended, pattern=pattern, replacement=replacement)
+    found = pc.extract_regex(extended, pattern=_ISO_INSTANT)
+    date, hour, minute, second, fraction, zone = (_group(found, at) for at in range(6))
+    hours = _or(hour, "00")
+    base = pc.binary_join_element_wise(date, "T", hours, ":", _or(minute, "00"), ":", _or(second, "00"), "")
+    wall = pc.strptime(base, format=_STORED_NAIVE, unit="us", error_is_null=True)
+    # strptime carries an hour or a day past its range into the next (Feb 30 is Mar 2): such a text is no instant
+    real = pc.equal(pc.utf8_slice_codeunits(pc.strftime(wall, format=_STORED_NAIVE), 0, 19), base)
+    micros = pc.cast(pc.utf8_slice_codeunits(pc.utf8_rpad(fraction, 6, "0"), 0, 6), pa.int64())
+    offset = pc.extract_regex(pc.if_else(pc.equal(zone, "Z"), "+00:00", zone), pattern=_OFFSET)
+    sign, off_hours, off_minutes = (_group(offset, at) for at in range(3))
+    off_h = pc.cast(_or(off_hours, "00"), pa.int64())
+    off_m = pc.cast(_or(off_minutes, "00"), pa.int64())
+    shift = pc.multiply(pc.add(pc.multiply(off_h, 3600), pc.multiply(off_m, 60)), _SECOND)
+    shift = pc.if_else(pc.equal(sign, "-"), pc.negate(shift), shift)
+    at = pc.add(pc.cast(wall, pa.int64()), micros)
+    zoned = pc.not_equal(zone, "")
+    real = pc.and_kleene(real, pc.or_kleene(pc.invert(zoned), pc.and_kleene(pc.less(off_h, 24), pc.less(off_m, 60))))
+    # a date alone takes no offset (``fromisoformat`` refuses "2026-11-03+00:00")
+    real = pc.and_kleene(real, pc.or_kleene(pc.invert(zoned), pc.not_equal(hour, "")))
+    utc = pc.cast(pc.subtract(at, pc.fill_null(shift, 0)), pa.timestamp("us", tz="UTC"))
+    spelled = pc.if_else(
+        zoned,
+        pc.strftime(utc, format=_STORED_ZONED),
+        pc.strftime(pc.cast(at, pa.timestamp("us")), format=_STORED_NAIVE),
+    )
+    stored: pa.Array = pc.if_else(pc.fill_null(real, False), spelled, text)
+    return stored
+
+
+def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray | pa.Array:
+    """a column of zoned instants (any unit to the microsecond, any zone), or of ISO text each carrying its offset, as
+    :func:`~threetears.core.cache.base.stored_instant` spells each: in UTC to the microsecond
+    (``2026-11-03T21:45:00.000000+00:00``). In Arrow's kernels alone, never a Python object a value.
+
+    :param values: the column
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column as text; a null stays null
+    :rtype: pa.ChunkedArray | pa.Array
+    :raises pyarrow.ArrowInvalid: for a value the cast to a microsecond instant refuses (text with no offset, a
+        nanosecond fraction)
+    """
+    texts: pa.ChunkedArray | pa.Array = pc.strftime(pc.cast(values, pa.timestamp("us", tz="UTC")), format=_STORED_ZONED)
+    return texts
+
+
+#: Arrow's text of a decimal below ``1E-6`` (or a zero past six places): its unscaled digits in exponent form
+#: (``-1.5E-9``, ``0E-10``), the form :func:`decimal_texts` rewrites as plain digits
+_DECIMAL_EXPONENT: Final = r"^(?P<sign>-?)(?P<lead>[0-9])(?:\.(?P<rest>[0-9]+))?E-[0-9]+$"
+
+
+def decimal_texts(values: pa.ChunkedArray | pa.Array) -> pa.Array | None:
+    """a column of decimals as their digits at the column's scale, exactly as ``format(Decimal, "f")`` spells each
+    (``1.50`` at scale 2, ``0.0000000000`` for a zero at scale 10, ``-0.0000000015``). In Arrow's kernels alone, never a
+    Python object a value; None for a column it cannot spell so (a negative scale: ``format`` writes its zeros).
+
+    **Why** (3tears' copy, 2026-11-28). A copy's merge of a delta file typed each held ``NUMERIC`` as the rail's text
+    value by value (100k values 1196 ms, Apple M4); Arrow's cast is 19 ms but spells a value below ``1E-6`` in exponent
+    form (``1E-10``, as Python's ``str`` does), so those values alone are rewritten: their digits after ``0.``,
+    zero-padded to the scale, which Arrow's text of them carries whole.
+
+    :param values: the column, of a decimal type
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column as text, a null null; or None
+    :rtype: pa.Array | None
+    """
+    column = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    scale = column.type.scale
+    if scale < 0:
+        return None
+    text: pa.Array = pc.cast(column, pa.string())
+    exponent = pc.fill_null(pc.match_substring(text, "E"), False)
+    if not pc.any(exponent).as_py():
+        return text
+    found = pc.extract_regex(text, pattern=_DECIMAL_EXPONENT)
+    if not pc.all(pc.or_(pc.invert(exponent), pc.is_valid(found))).as_py():
+        return None  # NOSILENT: a text not of the form Arrow writes; the caller spells the column value by value
+    sign, lead, rest = (_group(found, at) for at in range(3))
+    digits = pc.utf8_lpad(pc.binary_join_element_wise(lead, rest, ""), width=scale, padding="0")
+    plain = pc.binary_join_element_wise(sign, "0.", digits, "")
+    made: pa.Array = pc.if_else(exponent, plain, text)
+    return made
+
+
+#: the rewrites that spell a NUMERIC's text one way, in order (RE2, Arrow's ``replace_substring_regex``): a leading
+#: ``+`` dropped, a fraction's trailing zeros and then a bare point dropped, the whole part's leading zeros dropped, a
+#: fraction with no whole part given its ``0``, and a negative zero made zero
+_NUMERIC_REWRITES: Final = (
+    (r"^\+", ""),
+    (r"^(-?[0-9]*\.[0-9]*?)0+$", r"\1"),
+    (r"^(-?[0-9]*)\.$", r"\1"),
+    (r"^(-?)0+([0-9])", r"\1\2"),
+    # RE2 names a group by one digit: ``\10.`` is group 1, then ``0.``
+    (r"^(-?)\.", r"\10."),
+    (r"^-0$", "0"),
+)
+
+
+def _numeric_texts(values: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """a column of NUMERIC values as text, each in one spelling of its value (``1.50``, ``01.5`` and ``+1.5`` are all
+    ``1.5``; ``-0.0`` is ``0``), so two texts of one value are equal. In Arrow's kernels alone, never a Python object a
+    value.
+
+    **Why.** The rail answers a ``NUMERIC`` as its digits at the column's scale (``1.50``), and a change record names a
+    key as ``key_text`` spells the value it was given (``1.5``): matched as text, the key never found its row. The
+    copy's read by key compared them in SQL cast to ``numeric`` (``FollowedTable.held_key``); a keyed lookup in
+    Arrow's hash kernels (``collections.copy_queries``) compares them so spelled. A text in exponent form (``1E+2``)
+    or one that is no number is kept as it is (trimmed): neither is a ``NUMERIC``'s text the rail or L3 writes.
+
+    :param values: the column, as text (or any type cast to text)
+    :ptype values: pa.ChunkedArray | pa.Array
+    :return: the column, each value in its one spelling; a null stays null
+    :rtype: pa.Array
+    """
+    column = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    text: pa.Array = pc.utf8_trim_whitespace(pc.cast(column, pa.string()))
+    for pattern, replacement in _NUMERIC_REWRITES:
+        text = pc.replace_substring_regex(text, pattern=pattern, replacement=replacement)
+    return text
+
+
+#: the SQL types (``FollowedTable.key_cast``) of a key column held as text whose values have one spelling the copy keeps
+#: (:func:`canonical_texts`): a ``NUMERIC``'s (and an integer's held as text) by :func:`_numeric_texts`, a UUID's lower
+#: case. An instant's has its own (:func:`stored_instants`, the copy's ``instants``)
+CANONICAL_CASTS: Final = frozenset({"numeric", "bigint", "uuid"})
+
+
+def canonical_texts(values: pa.ChunkedArray | pa.Array, cast: str) -> pa.ChunkedArray | pa.Array:
+    """a key column held as text in its type's one spelling: a ``NUMERIC``'s (or an integer's) by
+    :func:`_numeric_texts` (``1.50`` is ``1.5``), a UUID's lower-cased; a column of any other type as it is. In Arrow's
+    kernels alone, never a Python object a value.
+
+    **Why** (3tears' copy, 2026-11-25). A lookup of the copy by key compared a NUMERIC or UUID held as text by value,
+    respelling the held column across the whole part on every lookup. The copy now stores this spelling once, as each
+    change is applied (``shared_copy.SharedCopyBackend``'s ``canonical``), and a lookup spells only its asked keys so.
+
+    :param values: the column
+    :ptype values: pa.ChunkedArray | pa.Array
+    :param cast: the column's SQL type
+    :ptype cast: str
+    :return: the column in its one spelling; a null stays null
+    :rtype: pa.ChunkedArray | pa.Array
+    """
+    if cast in ("numeric", "bigint"):
+        return _numeric_texts(values)
+    if cast == "uuid":
+        lowered: pa.ChunkedArray | pa.Array = pc.utf8_lower(pc.cast(values, pa.string()))
+        return lowered
+    return values
+
+
+def _compared(
+    column: pa.ChunkedArray | pa.Array, cast: str | None, held: pa.DataType, *, asked: bool
+) -> pa.ChunkedArray | pa.Array:
+    """a key column as a lookup compares it: an asked key's or a held row's.
+
+    A column held typed (an integer, a decimal, a boolean) is compared as it is held, the asked keys cast to its type
+    (:func:`rows_named`, Arrow's cast). A column held as text whose type is not text is compared by value, as
+    the copy's read by key compared it in SQL cast to the column's type (``FollowedTable.held_key``): the asked keys in
+    the one spelling the copy stores (:func:`canonical_texts`: a NUMERIC's ``1.50`` is ``1.5``, a UUID lower-cased;
+    an instant's :func:`stored_instants`), and the held column as it is, never respelled.
+
+    **Why only the asked side** (2026-11-25). Respelled on both sides, every lookup rewrote the held column across the
+    whole part it probed, a cost of the part's rows, not the keys'. The copy now stores that spelling once, as each
+    change is applied (``collections.shared_copy.SharedCopyBackend``'s ``canonical`` and ``instants``), so a
+    lookup's cost is its keys'. In Arrow's kernels alone, never a Python object a key.
+
+    :param column: the column
+    :ptype column: pa.ChunkedArray | pa.Array
+    :param cast: the column's SQL type; None compares it as it is
+    :ptype cast: str | None
+    :param held: the copy's Arrow type of the column
+    :ptype held: pa.DataType
+    :param asked: whether the column is the asked keys' (else the copy's rows')
+    :ptype asked: bool
+    :return: the column as compared
+    :rtype: pa.ChunkedArray | pa.Array
+    """
+    if not asked or cast is None or not (pa.types.is_string(held) or pa.types.is_large_string(held)):
+        return column
+    if cast in CANONICAL_CASTS:
+        return canonical_texts(column, cast)
+    if cast == "timestamptz":
+        return stored_instants(column)
+    return column
+
+
+def rows_found(rows: pa.Table, keys: pa.Table, key: Sequence[str], casts: Mapping[str, str] = EMPTY) -> pa.Table:
+    """the rows of ``rows`` whose key ``keys`` names, in their order in ``rows`` (Arrow's hash kernels, no Python
+    object a key), each key column compared as :func:`_compared` compares it.
+
+    :param rows: the rows looked in
+    :ptype rows: pa.Table
+    :param keys: the keys looked for
+    :ptype keys: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :param casts: each key column's SQL type, for a column held as text compared by value; others as they are
+    :ptype casts: Mapping[str, str]
+    :return: the rows found, as the copy holds them
+    :rtype: pa.Table
+    """
+    held = rows.select(list(key))
+    asked = keys.select(list(key))
+    for at, column in enumerate(key):
+        kind = held.schema.field(column).type
+        held = held.set_column(at, column, _compared(held.column(column), casts.get(column), kind, asked=False))
+        asked = asked.set_column(at, column, _compared(asked.column(column), casts.get(column), kind, asked=True))
+    return rows.take(pa.array(rows_named(held, asked, key)))

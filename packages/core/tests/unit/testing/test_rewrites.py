@@ -4,6 +4,7 @@ in each repo's generated equivalence test."""
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from threetears.core.testing.rewrites import (
     CatalogTable,
     assert_source_says,
     entry_id,
+    record_paged,
 )
 from threetears.core.testing.same_results import Seeded
 
@@ -107,6 +109,44 @@ def test_the_source_check_refuses_columns_it_cannot_read_as_recorded(
     """Flips if columns named by a constant that differs, is not a literal tuple, or is not there pass the check."""
     with pytest.raises(AssertionError, match="as the manifest records it"):
         assert_source_says(_module_with_columns(tmp_path, constant, call_columns), _ENTRY)
+
+
+#: the entry with a guard binding nothing (``WHERE id = $1 AND NOT "gone"``)
+_GUARDED: dict[str, Any] = {
+    **_ENTRY,
+    "where": [
+        {
+            "cast": None,
+            "column": "",
+            "compared": [],
+            "kind": "guard",
+            "literal": 'NOT "gone"',
+            "param": None,
+            "params": [],
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("fragment", ["Fragment('NOT \"gone\"')", "Fragment('NOT \"gone\"', ())"])
+def test_the_source_check_reads_a_guard_binding_nothing_either_way(tmp_path: Path, fragment: str) -> None:
+    """Flips if a guard binding no parameter is missed when written without its empty arguments, or with them."""
+    call = (
+        "read_row(conn, 'agents', by={'id': self.key(agent_id), 'is_deleted': False},"
+        f" where=[{fragment}], columns=('id', 'name'), records=True)"
+    )
+    assert_source_says(_module(tmp_path, f"        return await {call}\n"), _GUARDED)
+
+
+@pytest.mark.parametrize("fragment", ["Fragment('NOT \"stale\"')", "Fragment('NOT \"gone\"', (agent_id,))"])
+def test_the_source_check_refuses_another_guard(tmp_path: Path, fragment: str) -> None:
+    """Flips if a guard of other text, or one binding an argument the entry does not record, passes."""
+    call = (
+        "read_row(conn, 'agents', by={'id': self.key(agent_id), 'is_deleted': False},"
+        f" where=[{fragment}], columns=('id', 'name'), records=True)"
+    )
+    with pytest.raises(AssertionError, match="as the manifest records it"):
+        assert_source_says(_module(tmp_path, f"        return await {call}\n"), _GUARDED)
 
 
 def _shape() -> CatalogTable:
@@ -237,3 +277,194 @@ def test_a_vector_column_is_seeded_as_pgvector_text_of_its_width() -> None:
         assert seed_scalar(column, "U", 8) != seed_scalar(column, "U", 7)
     with pytest.raises(AssertionError, match="no declared width"):
         seed_scalar(CatalogColumn("embedding", "vector", "U", "", True, False, False), "U", 7)
+
+
+def test_a_stamped_table_s_rows_are_seeded_live() -> None:
+    """Flips if a stamped table's seeded rows hold its gone flag true (a boolean's generic value is true on every other
+    row): a keyed read answers live rows alone, so the proof would compare the statement with the helper over rows the
+    helper rightly skips. A plain table's boolean keeps its generic values."""
+    shape = _shape()
+    gone = CatalogColumn("gone", "boolean", "B", "", False, True, False)
+    stamped = CatalogTable(columns={**shape.columns, "gone": gone}, unique=shape.unique, stamped=True)
+    entry = {"table": "agents", "pins": [{"column": "customer_id", "kind": "param", "param": 1, "literal": None}]}
+    row, _ = row_factory(stamped, entry, {})
+    assert [row(_seed(index))["gone"] for index in range(6)] == [False] * 6
+    plain = CatalogTable(columns={**shape.columns, "gone": gone}, unique=shape.unique)
+    row, _ = row_factory(plain, entry, {})
+    assert {row(_seed(index))["gone"] for index in range(6)} == {False, True}
+
+
+_WRITE: dict[str, Any] = {
+    "path": "m.py",
+    "function": "Reader.one",
+    "table": "agents",
+    "helper": "update_keyed",
+    "shape": "write",
+    "pins": [{"column": "id", "kind": "param", "param": 2, "literal": None}],
+    "sets": [{"column": "name", "kind": "param", "param": 1, "literal": None}],
+    "args": ["name", "agent_id"],
+}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        "{'name': name}",
+        "self.stamped_values({'name': name}, conn=conn)",
+        "stamped_values(SCHEMA, {'name': name}, conn=conn)",
+        "stamped_set(conn, 'agents', {'name': name})",
+    ],
+)
+def test_the_source_check_reads_a_write_s_values_through_the_call_stamping_them(tmp_path: Path, values: str) -> None:
+    """Flips if a write whose values a stamping call wraps (a stamped table's update: ``stamped_values``, a repo's
+    ``stamped_set``) is not found: the call's one dict is what it sets."""
+    root = _module(tmp_path, f"        await update_keyed(conn, 'agents', values={values}, by={{'id': agent_id}})\n")
+    assert_source_says(root, _WRITE)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        "self.stamped_values({'name': other}, conn=conn)",
+        "stamped_set(conn, 'agents', {'name': name, 'slug': name})",
+        "stamped_set(conn, {'name': name}, {'name': name})",
+        "self.stamped_values(values, conn=conn)",
+    ],
+)
+def test_the_source_check_refuses_a_stamping_call_setting_otherwise(tmp_path: Path, values: str) -> None:
+    """Flips if a stamping call passes whose one dict sets other values, or that holds no single dict."""
+    root = _module(tmp_path, f"        await update_keyed(conn, 'agents', values={values}, by={{'id': agent_id}})\n")
+    with pytest.raises(AssertionError, match="as the manifest records it"):
+        assert_source_says(root, _WRITE)
+
+
+#: a whole read's entry, as the rewrite recorded it, whose call the module has since paged (``record_paged``)
+_WHOLE: dict[str, Any] = {
+    "path": "",
+    "function": "Reader.many",
+    "table": "grants",
+    "helper": "read_by",
+    "shape": "point",
+    "method": "fetch",
+    "line": 3,
+    "columns": ["grant_id", "role_id"],
+    "old_sql": "SELECT grant_id, role_id FROM grants WHERE group_id = ANY($1::uuid[])",
+    "pins": [{"column": "group_id", "kind": "any", "cast": "uuid", "param": 1, "literal": None, "params": []}],
+    "args": ["list(group_ids)"],
+    "new_call": "read_by(conn, 'grants', by={'group_id': AnyOf(list(group_ids), cast='uuid')}, records=True)",
+    "returning": [],
+    "sets": [],
+}
+
+#: the paged module's head: a sort constant of its own, and a call naming its columns
+_PAGED_HEAD = (
+    "from threetears.core.keyed import AnyOf, Sort, keyset_rows\n"
+    "ORDER = (Sort('group_id', 'uuid'), Sort('grant_id', 'uuid'))\n"
+    "PAGE = 2\n"
+    "def columns():\n"
+    "    return ('grant_id', 'role_id', 'group_id')\n"
+)
+
+
+def _paged_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> dict[str, Any]:
+    """a module under ``src/`` (importable: the source check evaluates its constants there) whose ``Reader.many``
+    makes ``call``; the whole-read entry pointed at it."""
+    (tmp_path / "src").mkdir(exist_ok=True)
+    # a name of its own in the process (the test's directory, and the modules already written there)
+    directory = re.sub(r"\W", "_", tmp_path.name)
+    name = f"paged_{directory}_{len(list((tmp_path / 'src').iterdir()))}"
+    (tmp_path / "src" / f"{name}.py").write_text(
+        f"{_PAGED_HEAD}class Reader:\n    async def many(self, conn, group_ids, group_id):\n        return await {call}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "src"))
+    return {**_WHOLE, "path": f"src/{name}.py"}
+
+
+_PAGED_CALL = (
+    "keyset_rows(conn, 'grants', columns=columns(), by={'group_id': AnyOf(list(group_ids), cast='uuid')},"
+    " order=ORDER, page=PAGE)"
+)
+
+
+def test_a_paged_call_is_recorded_as_the_rows_it_reads_and_its_source_check_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if ``record_paged`` stops recording a read_by call since paged through keyset_rows as the columns, sort
+    and page the module's names come to (keeping the old statement and its pins), or the source check misses it."""
+    entry = _paged_module(tmp_path, monkeypatch, _PAGED_CALL)
+    paged = record_paged(tmp_path, entry)
+    assert isinstance(paged, dict), paged
+    assert paged["shape"] == "rows" and paged["helper"] == "keyset_rows"
+    assert paged["old_sql"] == _WHOLE["old_sql"] and paged["pins"] == _WHOLE["pins"]
+    assert paged["read"] == ["grant_id", "role_id", "group_id"]
+    assert [term["column"] for term in paged["order"]] == ["group_id", "grant_id"]
+    assert paged["order"][0] == {
+        "column": "group_id",
+        "cast": "uuid",
+        "descending": False,
+        "nullable": False,
+        "nulls": None,
+    }
+    assert paged["page"] == "PAGE"
+    assert_source_says(tmp_path, paged)
+
+
+def test_a_one_element_any_now_bound_as_its_element_restates_the_statement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a pin recorded ``= ANY($1::uuid[])`` over ``[group_id]`` and now written ``group_id`` is not restated
+    as ``= $1`` bound to ``group_id`` (the same rows), or is restated for any other argument."""
+    entry = _paged_module(tmp_path, monkeypatch, _PAGED_CALL.replace("AnyOf(list(group_ids), cast='uuid')", "group_id"))
+    paged = record_paged(tmp_path, {**entry, "args": ["[group_id]"]})
+    assert isinstance(paged, dict), paged
+    assert paged["old_sql"] == "SELECT grant_id, role_id FROM grants WHERE group_id = $1"
+    assert paged["args"] == ["group_id"]
+    assert paged["pins"][0]["kind"] == "param" and paged["pins"][0]["cast"] is None
+    assert_source_says(tmp_path, paged)
+    assert isinstance(record_paged(tmp_path, {**entry, "args": ["[other]"]}), str)
+
+
+@pytest.mark.parametrize(
+    ("call", "reason"),
+    [
+        (_PAGED_CALL.replace("order=ORDER", "order=ORDER, with_gone=True"), "writes"),
+        (_PAGED_CALL.replace("list(group_ids)", "list(other_ids)"), "not written as recorded"),
+        (_PAGED_CALL.replace("'grants'", "'roles'"), "0 keyset_rows calls"),
+        (_PAGED_CALL.replace("columns=columns()", "columns=('grant_id', 'role_id', 'name')"), "did not read"),
+        (_PAGED_CALL.replace("columns=columns()", "columns=cols"), "name a local"),
+    ],
+    ids=["with-gone", "other-argument", "other-table", "column-beyond-the-statement", "local-columns"],
+)
+def test_a_paged_call_reading_other_rows_or_columns_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str, reason: str
+) -> None:
+    """Flips if ``record_paged`` records a call reading gone rows, binding another argument, of another table, reading
+    a column the statement did not (no sort needs), or one whose columns it cannot know."""
+    entry = _paged_module(tmp_path, monkeypatch, call)
+    refused = record_paged(tmp_path, entry)
+    assert isinstance(refused, str) and reason in refused, refused
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        _PAGED_CALL.replace("order=ORDER", "order=(Sort('grant_id', 'uuid'),)"),
+        _PAGED_CALL.replace("order=ORDER", "order=(Sort('group_id'), Sort('grant_id', 'uuid'))"),
+        _PAGED_CALL.replace("page=PAGE", "page=3"),
+        _PAGED_CALL.replace("columns=columns()", "columns=('grant_id', 'role_id')"),
+        _PAGED_CALL.replace("order=ORDER", "order=ORDER, where=[]"),
+    ],
+    ids=["other-sort", "other-cast", "other-page", "other-columns", "a-where"],
+)
+def test_the_source_check_refuses_a_paged_call_other_than_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """Flips if the source check holds a paged entry to a keyset_rows call with another sort (a column or its cast),
+    page, columns or guard than the one recorded."""
+    entry = _paged_module(tmp_path, monkeypatch, _PAGED_CALL)
+    paged = record_paged(tmp_path, entry)
+    assert isinstance(paged, dict), paged
+    changed = _paged_module(tmp_path, monkeypatch, call)
+    with pytest.raises(AssertionError, match="as the manifest records it"):
+        assert_source_says(tmp_path, {**paged, "path": changed["path"]})

@@ -40,12 +40,14 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     UUID_TYPE,
     Column,
+    Index,
     SchemaBackedCollection,
     TableSchema,
 )
+from threetears.core.ddl.row_epoch import ROW_STAMPED
 from threetears.core.declared import whole_read
 from threetears.core.entities.base import BaseEntity
-from threetears.core.keyed import Fragment, Sort, keyset_page, read_row
+from threetears.core.keyed import Fragment, Sort, keyset_page, read_live_rows, read_row
 from threetears.core.tenancy import no_tenant
 from threetears.observe import get_logger
 from uuid_utils import uuid7
@@ -132,6 +134,24 @@ class McpToolGrantCollection(SchemaBackedCollection[McpToolGrantEntity]):
         # so LocalGrantAuthorizer follows the table and reads each changed grant by key -- a lost
         # broadcast included -- never every grant again
         write_generation=WRITE_GENERATION,
+        # one row a key, carrying its last write's epoch (append-only L3, decision 3): a restore of a lost change log
+        # reads the grants stamped since X a bucket at a time, and a revoke marks its grant gone in place
+        # (remove_grant, the collection's delete), so the restore hears it. Stamped though the table is append-only
+        # (a grant is inserted once and revoked, never rewritten): a version a write buys nothing over one row a key,
+        # since no key is written twice, and versioning needs a scope its writer takes a turn at (ScopeEpochs), which
+        # the admin write path has none of. mcp v003 stamps the table
+        row_epoch=ROW_STAMPED,
+        # mcp v004: an operator's live grants a page at a time, never through the revoked ones until cleanup
+        indexes=(
+            Index(
+                "mcp_tool_grants_live_by_id",
+                "grant_id",
+                where="NOT gone",
+                asc="grant_id",
+                purpose="packages/mcp/src/threetears/mcp/rbac.py::McpToolGrantCollection.list_grants_page",
+                plan_test="packages/mcp/tests/integration/test_index_plans.py::test_grants_live_page",
+            ),
+        ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
@@ -304,8 +324,11 @@ class McpToolGrantCollection(SchemaBackedCollection[McpToolGrantEntity]):
                 "calling load_all_grants",
             )
         rows = await whole_read(
-            self.l3_pool.fetch(
-                "SELECT grant_id, principal_type, principal_id, tool_name, permission, date_created FROM mcp_tool_grants",
+            # live grants alone, filtered in the database: a revoked grant is marked gone in place (ROW_STAMPED)
+            read_live_rows(
+                self.l3_pool,
+                "mcp_tool_grants",
+                ("grant_id", "principal_type", "principal_id", "tool_name", "permission", "date_created"),
             ),
             kind="cold_start",
             reason="LocalGrantAuthorizer fills its empty grant cache once at start, and again only when a write changed "

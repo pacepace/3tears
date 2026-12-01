@@ -2,7 +2,7 @@
 
 **Why.** A table that opts in to delta files (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_files`)
 keeps every change on the shared volume, and nothing there expires on a timer, so a pod copy can always catch up
-(``design-pod-delta-files.md``). Its starting point, the full, lives on the same volume instead of the pod's NATS
+(``docs/design-pod-delta-files.md``). Its starting point, the full, lives on the same volume instead of the pod's NATS
 Object Store (decision 7): a copy loads the full, then applies every delta newer than each part. L3 is never read
 whole by a copy: with no full on the volume it waits for the writer to publish one (decision 14).
 
@@ -63,7 +63,7 @@ from typing import TYPE_CHECKING, Any, Final
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, histogram
 
-from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
+from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
 from threetears.core.collections.delta_files import (
     DeltaFileUnreadableError,
     delta_file_version,
@@ -72,14 +72,15 @@ from threetears.core.collections.delta_files import (
 )
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
+from threetears.core.keyed import InlineDuckDB, read_state_arrow, run_inline
 
 if TYPE_CHECKING:
-    from threetears.core.collections.copy_follower import FollowedTable, FollowerBackend
+    from threetears.core.collections.copy_follower import FollowedTable, FollowerStages
+    from threetears.core.collections.copy_reads import CopyReads
 
 try:
     import pyarrow as pa
     import pyarrow.compute as pc
-    import pyarrow.ipc as pa_ipc
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; a full refuses without it, saying so
@@ -87,6 +88,10 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a full refuses 
 
 try:
     import duckdb
+
+    from threetears.core.utils.duckdb_module import release_default_threads
+
+    release_default_threads()
 
     _DUCKDB = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; a fingerprint needs it (the rows are hashed in DuckDB)
@@ -101,12 +106,12 @@ __all__ = [
     "FullTable",
     "StagedFull",
     "StaleTermError",
+    "StatesNotSplitError",
     "VolumeFulls",
     "current_full_manifest",
     "deletable_full_files",
     "fingerprint_columns",
     "fingerprint_comparable",
-    "fingerprint_ipc",
     "fingerprint_kinds",
     "full_table_floor",
     "other_columns_parts",
@@ -114,6 +119,7 @@ __all__ = [
     "read_full_part",
     "row_digests",
     "rows_fingerprint",
+    "state_rows",
     "write_full_part",
 ]
 
@@ -426,20 +432,6 @@ def other_columns_parts(entry: FullTable, kinds: Sequence[tuple[str, str]]) -> t
     )
 
 
-def fingerprint_ipc(ipc: bytes, kinds: tuple[tuple[str, str], ...]) -> str:
-    """:func:`rows_fingerprint` of rows handed over as an Arrow IPC stream: the worker-process job a copy runs it as
-    (plain data in and out, :mod:`~threetears.core.process_workers`).
-
-    :param ipc: the rows, an Arrow IPC stream
-    :ptype ipc: bytes
-    :param kinds: :func:`fingerprint_kinds` of the columns
-    :ptype kinds: tuple[tuple[str, str], ...]
-    :return: the fingerprint
-    :rtype: str
-    """
-    return rows_fingerprint(pa_ipc.open_stream(ipc).read_all(), kinds)
-
-
 @dataclass(frozen=True, slots=True)
 class FullPart:
     """one (table, state) part of a full.
@@ -498,7 +490,7 @@ class FullTable:
     :ivar version: the generation token the table as a whole is current to: a state with no part holds no rows at it
     :ivar parts: its parts, one a state
     :ivar folded_below: the write version below which every delta file of the table whose commit landed is folded into
-        this full, but those :attr:`open` names (``design-pod-delta-files.md`` decision 53): a file's name carries its
+        this full, but those :attr:`open` names (``docs/design-pod-delta-files.md`` decision 53): a file's name carries its
         write's version (:func:`~threetears.core.collections.delta_files.delta_file_version`). None for a manifest an
         older writer published, which claims nothing: every file is then read as before
     :ivar open: the delta files below :attr:`folded_below` not folded into this full (told and not yet due, or waiting
@@ -934,15 +926,49 @@ class FullAbsent:
     lacking: tuple[str, ...] = ()
 
 
+class StatesNotSplitError(ValueError):
+    """a full's table asked to be staged by state (:meth:`VolumeFulls.stage` with ``states``) whose rows are not split
+    by state: the table has no scope (:attr:`~threetears.core.collections.copy_follower.FollowedTable.scope`), or its
+    entry in the manifest holds a part of no state. Nothing is staged; the caller reloads the table whole instead
+    (``states=None``), the only way such a table's full is loaded.
+    """
+
+
+def state_rows(connection: Any, args: Sequence[Any]) -> Any:
+    """a job over one state of the copy (``copy_reads``): its rows of one state, pinned by the table's scope column
+    (``read_state_arrow``, pinned by its DeclaredScope column), every row it holds of the state, never L3. Run in a
+    query worker over a version of the shared copy.
+
+    :param connection: the state's connection or cursor
+    :ptype connection: duckdb.DuckDBPyConnection
+    :param args: the table (scoped), the state's scope column value as text (the column's type binds it), and the
+        columns read
+    :ptype args: Sequence[Any]
+    :return: the rows
+    :rtype: pyarrow.Table
+    """
+    table, value, columns = args
+    assert table.scope is not None  # noqa: S101 -- asked only of a scoped table
+    # the job's caller's thread or worker: the read runs inline on the state's connection (InlineDuckDB)
+    return run_inline(
+        read_state_arrow(
+            InlineDuckDB(connection), table.name, scope_column=table.scope[0], state=value, columns=list(columns)
+        )
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class StagedFull:
     """what :meth:`VolumeFulls.stage` staged beside the copy from the current full.
 
     :ivar manifest: the manifest's name
     :ivar versions: each table's version per state: the part's, or the table's for a state with no part (key None
-        for a table with no scope, or a table with no part). A delta at or below a state's version is in the copy
-    :ivar marks: each table's oldest version, of the table and its parts: where the copy catches up from
-    :ivar changes: each table's stage, whole, to apply in one transaction
+        for a table with no scope, or a table with no part). A delta at or below a state's version is in the copy. Staged
+        by state, only the states asked for (no None key): every other state is as the copy held it
+    :ivar marks: each table's oldest version, of the table and its parts: where the copy catches up from (staged by
+        state, the oldest of the states asked for)
+    :ivar changes: each table's stage, to apply in one transaction: whole, or staged by state the states' keys the copy
+        held (``keys``, which leave) and their parts' rows
     :ivar rows: the rows staged
     """
 
@@ -975,24 +1001,44 @@ class VolumeFulls:
 
     async def stage(
         self,
-        backend: FollowerBackend,
+        backend: FollowerStages,
         *,
         manifest: FullManifest | None = None,
         stage_name: Callable[[str], str] | None = None,
+        states: Collection[str] | None = None,
+        reads: CopyReads | None = None,
+        whole_kind: WholeKind = "cold_start",
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
 
         :param backend: the copy
-        :ptype backend: FollowerBackend
+        :ptype backend: FollowerStages
         :param manifest: the manifest to load, read already; None reads the current one
         :ptype manifest: FullManifest | None
         :param stage_name: each table's stage name; None stages in the table's rows stage, as a start does. A running
             copy's reload stages beside its passes, in a stage of its own (``copy_follower._reload_stage``)
         :ptype stage_name: Callable[[str], str] | None
+        :param states: stage only these states (scopes as the manifest names them, ``"state:AZ"``), each table's rows
+            of them replaced and every other state left as the copy holds it; None stages every part whole. Why
+            (decision 54 (c)): a copy that finds a covered delta file gone reloads only the states it touched from the
+            full, never the whole table and never L3. Staged outside the pass lock, the copy's rows of a state are read
+            as it holds them then: the caller holds those states' changes back until the stage is applied, as a reload
+            does its table's
+        :ptype states: Collection[str] | None
+        :param reads: the copy's reads (``copy_reads``): staged by state, the keys the copy holds of each state are read
+            through them (a job over the state, never a cursor of the serving process over a shared copy). Required with
+            ``states``
+        :ptype reads: CopyReads | None
+        :param whole_kind: the declared whole read a table staged whole is staged under, so its apply empties the table
+            under the same declaration: ``cold_start`` for a start from the full, ``recovery`` for a running copy's
+            reload of a table waiting for it (``CopyFollower._reload_from_volume``)
+        :ptype whole_kind: WholeKind
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
+        :raises StatesNotSplitError: staged by state, when a table's rows are not split by state (reload it whole)
+        :raises ValueError: staged by state, when a state is not one of a table's scopes
         """
         if manifest is None:
             manifest = await asyncio.to_thread(current_full_manifest, self.root)
@@ -1016,6 +1062,10 @@ class VolumeFulls:
                     f"{other[0].fingerprint}); the writer starts it fresh and publishes one over its columns",
                     lacking=(name,),
                 )
+        if states is not None:
+            if reads is None:
+                raise ValueError("a full staged by state reads the copy's keys of each state: give the copy's reads")
+            return await self._stage_states(backend, reads, manifest, stage_name, frozenset(states))
         versions: dict[str, dict[str | None, str]] = {}
         marks: dict[str, str] = {}
         changes: list[StagedChange] = []
@@ -1035,15 +1085,79 @@ class VolumeFulls:
             except BaseException:
                 await asyncio.to_thread(backend.drop_stage, *[c.rows for c in changes if c.rows], stage)
                 raise
-            # a start from the full fills an empty copy: its apply empties the table as a cold start, as a checkpoint's
-            changes.append(StagedChange(table=name, key=table.key, rows=stage, whole=True, whole_kind="cold_start"))
+            # a start from the full fills an empty copy: its apply empties the table as a cold start, as a checkpoint's;
+            # a running copy's reload of a waiting table replaces it as the recovery it is
+            changes.append(StagedChange(table=name, key=table.key, rows=stage, whole=True, whole_kind=whole_kind))
         log.info(
             "full staged from the volume",
             extra={"extra_data": {"manifest": manifest.name, "tables": len(changes), "rows": rows}},
         )
         return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
 
-    def _stage_part(self, backend: FollowerBackend, stage: str, table: FollowedTable, part: FullPart) -> int:
+    async def _stage_states(
+        self,
+        backend: FollowerStages,
+        reads: CopyReads,
+        manifest: FullManifest,
+        stage_name: Callable[[str], str] | None,
+        states: frozenset[str],
+    ) -> StagedFull:
+        """:meth:`stage` of only some states: each table's change is not whole; the keys the copy holds of the states
+        leave and their parts' rows go in, so a row the copy holds that the full no longer does goes too.
+
+        :raises StatesNotSplitError: when a table's rows are not split by state
+        :raises ValueError: when a state is not one of a table's scopes
+        """
+        # every table checked before anything is staged: a refusal leaves no stage behind
+        for name, table in self.tables.items():
+            if table.scope is None or any(part.scope is None for part in manifest.tables[name].parts):
+                raise StatesNotSplitError(
+                    f"{name}: its full is not split by state (no scope), so states {sorted(states)} cannot be staged "
+                    "alone; reload the table whole (states=None)"
+                )
+            foreign = sorted(state for state in states if not state.startswith(table.scope[1]))
+            if foreign:
+                raise ValueError(f"{name}: {foreign} are not scopes of it (its scopes begin {table.scope[1]!r})")
+        versions: dict[str, dict[str | None, str]] = {}
+        marks: dict[str, str] = {}
+        changes: list[StagedChange] = []
+        rows = 0
+        for name, table in self.tables.items():
+            assert table.scope is not None  # noqa: S101 -- checked above
+            entry = manifest.tables[name]
+            parts = [part for part in entry.parts if part.scope in states]
+            # a state with no part holds no rows at the table's version: its rows in the copy only leave
+            held: dict[str | None, str] = {state: entry.version for state in states}
+            held.update((part.scope, part.version) for part in parts)
+            versions[name] = held
+            marks[name] = _versions_floor(name, held.values())
+            stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
+            # named through stage_name too, so a reload's keys stage is a reload's (is_reload_stage) and no pass sweeps it
+            keys_stage = f"{STAGE_PREFIX}{name}__keys" if stage_name is None else stage_name(f"{name}__keys")
+            await asyncio.to_thread(backend.drop_stage, stage, keys_stage)
+            try:
+                await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
+                await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, pa.table({}))
+                for state in sorted(states):
+                    # the copy's keys of the state, an Arrow table straight into the keys stage, never rows in Python
+                    held_keys = await reads.run_job(state_rows, (table, state[len(table.scope[1]) :], tuple(table.key)))
+                    await asyncio.to_thread(backend.stage_keys, keys_stage, name, table.key, held_keys)
+                for part in parts:
+                    rows += await asyncio.to_thread(self._stage_part, backend, stage, table, part)
+            except BaseException:
+                staged = [stage_ for change in changes for stage_ in (change.keys, change.rows) if stage_]
+                await asyncio.to_thread(backend.drop_stage, *staged, stage, keys_stage)
+                raise
+            changes.append(StagedChange(table=name, key=table.key, keys=keys_stage, rows=stage))
+        log.info(
+            "states staged from the volume's full",
+            extra={
+                "extra_data": {"manifest": manifest.name, "tables": len(changes), "states": len(states), "rows": rows}
+            },
+        )
+        return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
+
+    def _stage_part(self, backend: FollowerStages, stage: str, table: FollowedTable, part: FullPart) -> int:
         """one part read off the volume and staged, on the caller's worker thread.
 
         :return: the rows staged

@@ -12,8 +12,9 @@ secrets, or ends up inside a published artifact:
   controls the action's repository, and the release jobs hold the publish credentials;
 - every checkout sets ``persist-credentials: false``, so the token is not left in ``.git/config`` for
   any later step, or an uploaded artifact, to read;
-- the release workflow restores no cache into anything it publishes. The one cache it keeps holds the
-  test browser, which runs the render tests and never reaches an artifact;
+- the release workflow restores no cache at all, so none can reach anything it publishes. Its unit gate
+  runs on the testament pool (2026-11-30), whose image carries the test browser, so the one cache it
+  used to keep (that browser, for the GitHub shards' render tests) went with the shards;
 - Dependabot keeps the pins current, so a pin does not become a way of staying on a vulnerable release.
 """
 
@@ -30,8 +31,8 @@ _GITHUB = Path(__file__).resolve().parents[2] / ".github"
 _WORKFLOWS = sorted([*(_GITHUB / "workflows").glob("*.yml"), *(_GITHUB / "workflows").glob("*.yaml")])
 _DANGEROUS_TRIGGERS = frozenset({"pull_request_target", "issue_comment", "workflow_run"})
 _PINNED = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
-#: the release workflow's one cache: the test browser, never part of a published artifact
-_RELEASE_CACHE_PATHS = frozenset({"~/.cache/ms-playwright"})
+#: the caches the release workflow may restore: none
+_RELEASE_CACHE_PATHS: frozenset[str] = frozenset()
 
 
 def _load(path: Path) -> dict[Any, Any]:
@@ -147,7 +148,7 @@ def test_every_checkout_leaves_no_credentials_behind(path: Path) -> None:
 
 
 def test_the_release_restores_no_cache_into_what_it_publishes() -> None:
-    """uv and npm run uncached in the release workflow; its only cache is the test browser.
+    """uv and npm run uncached in the release workflow, and it restores no cache.
 
     :return: nothing
     :rtype: None
@@ -160,7 +161,7 @@ def test_the_release_restores_no_cache_into_what_it_publishes() -> None:
         ]
         assert not cached, f"release.yml: {action} in {cached} must set {toggle}: false"
     caches = [str((step.get("with") or {}).get("path")) for _, step in steps if _uses(step, "actions/cache")]
-    assert set(caches) <= _RELEASE_CACHE_PATHS, f"release.yml restores a cache beyond the test browser: {caches}"
+    assert set(caches) <= _RELEASE_CACHE_PATHS, f"release.yml restores a cache: {caches}"
 
 
 def test_dependabot_keeps_the_action_pins_current() -> None:

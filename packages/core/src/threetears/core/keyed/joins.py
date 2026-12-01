@@ -29,7 +29,8 @@ from collections.abc import Hashable, Mapping, Sequence
 from typing import Any, Final
 
 from threetears.core.keyed._filters import Const, Fragment, Selected
-from threetears.core.keyed._filters import sent_by
+from threetears.core.keyed._filters import one_statement_guards, sent_by
+from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.keyed._joining import Joined, cast_of, check_joins, join_rows, joined_columns, lateral_joins
 from threetears.interfaces.keyed.filters import AnyOf, by_conditions, quote_identifier, quoted_table
 from threetears.core.keyed.page import keyset_page
@@ -115,6 +116,7 @@ async def read_reached(
     batch: int | None = None,
     depth: int | None = None,
     joins: Sequence[Joined] = (),
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """every row a walk of ``table``'s links reaches, each once: what a recursive statement walking them answered
     (``WITH RECURSIVE reached(node, path) AS (... UNION ALL SELECT s.<to>, ... JOIN reached r ON s.<on> = r.node
@@ -156,20 +158,43 @@ async def read_reached(
     :param joins: the tables each reached row is joined to, by its ``columns`` (a ``left`` join keeps a row none
         matches); only with ``depth``
     :ptype joins: Sequence[Joined]
+    :param limit: the most rows the one statement answers (``LIMIT``, written as its literal), in no promised order:
+        an answer of ``limit`` rows may hold only some of the walk's, and the caller reads them another way (a page at
+        a time). For a walk whose answer can pass the cap of a transport that cuts it (the NATS proxy's
+        :data:`~threetears.core.backends.protocol.L3_RAIL_ROW_CAP`); only with ``depth``; every row when None
+    :ptype limit: int | None
     :return: the rows reached, each its ``columns`` (and each join's), distinct, level by level
     :rtype: list[dict[str, Any]]
-    :raises ValueError: when ``start`` pins nothing, no column is answered, ``depth`` is under one, or ``joins`` come
-        without a ``depth``
+    :raises ValueError: when ``start`` pins nothing, no column is answered, ``depth`` is under one, ``joins`` or a
+        ``limit`` come without a ``depth``, or ``limit`` is under one
     """
     if not start:
         raise ValueError(f"a walk of {table} starts at the rows its pins name")
     if not columns:
         raise ValueError(f"a walk of {table} answers at least one column")
     if depth is not None:
+        # one recursive statement: no newest relation reaches its levels, so a versioned table is refused there (its
+        # every version); a stamped one is guarded in place, each level and each join its live rows alone
+        # (NOT "gone"), so the walk reads no row a delete marked gone. A walk a level a read is keyed reads, each live
+        named = [table, *(join.table for join in joins or ())]
+        # checked once a shape for each generation of the registrations (one_statement_guards: the why there)
+        guarded = one_statement_guards(conn, named, f"a walk of {table} in one statement")
         sql, params = _held_statement(
-            table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins
+            table,
+            start=start,
+            on=on,
+            to=to,
+            columns=columns,
+            by=by,
+            follow=follow,
+            depth=depth,
+            joins=joins,
+            guarded=guarded,
+            limit=limit,
         )
         return [dict(row) for row in await sent_by(conn).fetch(sql, *params)]
+    if limit is not None:
+        raise ValueError(f"a walk of {table} is limited only in one statement: give it a depth")
     if joins:
         raise ValueError(f"a walk of {table} joins what it reaches only in one statement: give it a depth")
     followed = dict(follow or {})
@@ -246,6 +271,7 @@ def _statement_key(
     follow: Mapping[str, Any] | None,
     depth: int,
     joins: Sequence[Joined],
+    limit: int | None = None,
 ) -> Hashable | None:
     """what a walk's statement text is written from: every argument as given, except the first rows' bound pins,
     held by their shape (:func:`_pin_shape`); None when a value is not hashable (an :class:`AnyOf` of a list).
@@ -253,6 +279,10 @@ def _statement_key(
     :return: the key, or None
     :rtype: Hashable | None
     """
+    joined = tuple(j.shape for j in joins)
+    if None in joined:
+        # a join whose pin is not hashable (Joined.shape None): its statement is written for the call
+        return None
     key = (
         table,
         on,
@@ -263,7 +293,10 @@ def _statement_key(
         tuple((type(c), c, _pin_shape(v)) for c, v in start.items()),
         _mapping_key(by),
         _mapping_key(follow),
-        tuple(j.shape for j in joins),
+        # each join's shape, computed once when it was built (Joined.shape), not rebuilt from its mappings a call
+        joined,
+        type(limit),
+        limit,
     )
     try:
         hash(key)
@@ -285,26 +318,50 @@ def _held_statement(
     follow: Mapping[str, Any] | None,
     depth: int,
     joins: Sequence[Joined],
+    guarded: frozenset[str] = frozenset(),
+    limit: int | None = None,
 ) -> tuple[str, list[Any]]:
     """:func:`_reached_statement`'s statement and binds, its text written once a call shape
     (:data:`_HELD_STATEMENTS`): the first rows' pins are bound first, so a held shape's binds are this call's
-    pins' then the binds held after them.
+    pins' then the binds held after them. The stamped tables it guards are part of the shape: a local copy's walk
+    (no gone flag) and an L3 walk of one table are two texts.
 
     :return: the statement and its binds
     :rtype: tuple[str, list[Any]]
     """
-    key = _statement_key(
-        table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins
+    shape = _statement_key(
+        table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins, limit=limit
     )
+    key = None if shape is None else (shape, guarded)
     if key is None:
         return _reached_statement(
-            table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins
+            table,
+            start=start,
+            on=on,
+            to=to,
+            columns=columns,
+            by=by,
+            follow=follow,
+            depth=depth,
+            joins=joins,
+            guarded=guarded,
+            limit=limit,
         )
     pinned = by_conditions(start, alias="t")[1]
 
     def write() -> tuple[str, tuple[Any, ...]]:
         sql, params = _reached_statement(
-            table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins
+            table,
+            start=start,
+            on=on,
+            to=to,
+            columns=columns,
+            by=by,
+            follow=follow,
+            depth=depth,
+            joins=joins,
+            guarded=guarded,
+            limit=limit,
         )
         return sql, tuple(params[len(pinned) :])
 
@@ -323,6 +380,8 @@ def _reached_statement(
     follow: Mapping[str, Any] | None,
     depth: int,
     joins: Sequence[Joined],
+    guarded: frozenset[str] = frozenset(),
+    limit: int | None = None,
 ) -> tuple[str, list[Any]]:
     """the walk of :func:`read_reached` capped at ``depth`` levels, and what each reached row joins, as ONE statement::
 
@@ -354,12 +413,18 @@ def _reached_statement(
     its literal, in ``start``, ``by`` and ``follow`` alike: bound, PostgreSQL never cached the walk's generic plan and
     re-planned it every call (Pace's ruling 2026-11-16; the why and numbers at :class:`Const`).
 
+    With ``limit``, the statement answers at most that many rows (``LIMIT n``, the number written as its literal: a
+    code constant, as a :class:`~threetears.core.keyed.Const` pin is, so the plan PostgreSQL caches is the same for
+    every caller), in no promised order.
+
     :return: the statement and its binds
     :rtype: tuple[str, list[Any]]
-    :raises ValueError: when ``depth`` is under one
+    :raises ValueError: when ``depth`` or ``limit`` is under one
     """
     if isinstance(depth, bool) or depth < 1:
         raise ValueError(f"a walk of {table} walks at least one level, not {depth!r}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError(f"a walk of {table} answers at least one row, not {limit!r}")
     followed = dict(follow or {})
     read = list(dict.fromkeys([on, to, *followed, *columns]))
     level = quote_identifier("level")
@@ -378,6 +443,11 @@ def _reached_statement(
     params.append(depth)
     walked.append(f"r.{level} < ${len(params)}")
     on_link = [f"t.{quote_identifier(on)} = r.{quote_identifier(to)}", *pinned]
+    if table in guarded:
+        # a stamped L3 table: each level reads its live rows alone, the first and every one after
+        live = f"NOT t.{quote_identifier(GONE_COLUMN)}"
+        first = [*first, live]
+        on_link.append(live)
     recursive = (
         f"WITH RECURSIVE reached({listed}, {level}) AS ("
         f" SELECT {', '.join(f't.{quote_identifier(column)}' for column in read)}, 1"
@@ -392,9 +462,10 @@ def _reached_statement(
     # it hashed from the joined side (every grant of 500 groups scanned for the caller's one, the plan test
     # test_the_typed_set_reads_the_callers_memberships_then_their_groups_grants, 2026-11-15); the reached-CTE this
     # replaced fenced its grants the same way
-    joined, laterals = lateral_joins(joins, params, fenced=True)
+    joined, laterals = lateral_joins(joins, params, fenced=True, guarded=guarded)
     selected = ", ".join([answered, *joined])
+    limited = "" if limit is None else f" LIMIT {int(limit)}"
     return (
-        f"{recursive} SELECT DISTINCT {selected} FROM (SELECT DISTINCT {distinct} FROM reached) AS r{laterals}",
+        f"{recursive} SELECT DISTINCT {selected} FROM (SELECT DISTINCT {distinct} FROM reached) AS r{laterals}{limited}",
         params,
     )

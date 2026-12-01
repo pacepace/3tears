@@ -104,7 +104,14 @@ async def seeded(db_container: str) -> AsyncIterator[_Seeded]:
             FROM generate_series(1, {_STATES}) s, generate_series(1, {_GEOS}) g, generate_series(1, {_IDS}) i""",
             _START,
         )
+        # ANALYZE samples 300 x the statistics target rows; at the default (100) that is 30,000 of these 300,000, and a
+        # write's plan is never run (explain_write), so its rows_scanned IS the planner's estimate from those sampled
+        # frequencies of state and geo, so a key's 30 rows are estimated a few rows off either way (35 failed 1.1x on PG,
+        # markpace-mbp, f0f4ba2be). A target that samples every row makes the statistics exact and each estimate 30.
+        whole_table_target = -(-(_STATES * _GEOS * _IDS) // 300)
+        await conn.execute(f"SET default_statistics_target = {whole_table_target}")
         await conn.execute(f"ANALYZE {_TABLE}")
+        await conn.execute("RESET default_statistics_target")
         yield _Seeded(conn=conn, yugabyte=await on_yugabyte(conn))
     finally:
         await conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
@@ -963,6 +970,23 @@ class TestCountsByRelations:
         assert narrowed == {"a": dict.fromkeys(geos, _IDS), "p": dict.fromkeys(geos, _IDS // 3)}
 
 
+def _build_cached(local: sqlite3.Connection) -> None:
+    """the trim test's table: 300,000 rows written in one transaction.
+
+    :param local: the connection
+    :ptype local: sqlite3.Connection
+    :return: nothing
+    :rtype: None
+    """
+    local.execute("CREATE TABLE cached (state TEXT, geo TEXT, id INTEGER, pad TEXT)")
+    local.execute("BEGIN")
+    local.executemany(
+        "INSERT INTO cached VALUES (?, ?, ?, ?)",
+        ((f"S{n % _STATES:02d}", f"{n % _GEOS:03d}", n, "x" * 40) for n in range(_STATES * _GEOS * _IDS)),
+    )
+    local.execute("COMMIT")
+
+
 class TestDeleteOldest:
     @pytest.mark.loop_timing
     async def test_a_cache_trim_deletes_its_oldest_rows_within_budget(self) -> None:
@@ -976,13 +1000,8 @@ class TestDeleteOldest:
         back, so every run deletes from the same 300,000 rows."""
         local = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
         try:
-            local.execute("CREATE TABLE cached (state TEXT, geo TEXT, id INTEGER, pad TEXT)")
-            local.execute("BEGIN")
-            local.executemany(
-                "INSERT INTO cached VALUES (?, ?, ?, ?)",
-                ((f"S{n % _STATES:02d}", f"{n % _GEOS:03d}", n, "x" * 40) for n in range(_STATES * _GEOS * _IDS)),
-            )
-            local.execute("COMMIT")
+            # the 300,000-row build is setup, held off the loop (it held it 0.379 s on the exclusive runner)
+            await asyncio.to_thread(_build_cached, local)
             plan = " ".join(
                 str(row[-1])
                 for row in local.execute(

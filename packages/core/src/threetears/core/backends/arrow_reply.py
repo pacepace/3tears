@@ -33,10 +33,13 @@ from typing import Any, Final
 from threetears.core.backends.protocol import ArrowL3Reader
 
 try:
+    import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.ipc as pa_ipc
     import pyarrow.json as pa_json
+
+    from threetears.core.arrow_keys import key_codes
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; reply_rows refuses without it, saying so
@@ -44,6 +47,10 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; reply_rows refu
 
 __all__ = [
     "ReplyNotArrowError",
+    "counted_type",
+    "flag_type",
+    "without_counted",
+    "without_full_groups",
     "arrow_schema_text",
     "l3_fetch_arrow",
     "read_reply",
@@ -290,6 +297,76 @@ def _rail_arrow_table(rows: Sequence[Mapping[str, Any]], types: Mapping[str, Any
     schema = pa.schema([pa.field(name, kind) for name, kind in types.items()])
     columns = [pa.array([_rail_value(row.get(name), kind) for row in rows], kind) for name, kind in types.items()]
     return pa.Table.from_arrays(columns, schema=schema)
+
+
+def counted_type() -> Any:
+    """the Arrow type of a count a statement answers beside its rows (``count(*)``, a ``bigint``): a versioned read's
+    versions a key (``threetears.interfaces.keyed.keys.NEWEST_VERSIONS``).
+
+    :return: ``pyarrow.int64()``
+    :rtype: pyarrow.DataType
+    :raises RuntimeError: without pyarrow
+    """
+    if not _PYARROW:
+        raise RuntimeError("an Arrow read needs pyarrow (threetears-core[arrow])")
+    return pa.int64()
+
+
+def flag_type() -> Any:
+    """the Arrow type of a flag a statement answers beside its rows (a ``boolean``): a fill page's kept flag.
+
+    :return: ``pyarrow.bool_()``
+    :rtype: pyarrow.DataType
+    :raises RuntimeError: without pyarrow
+    """
+    if not _PYARROW:
+        raise RuntimeError("an Arrow read needs pyarrow (threetears-core[arrow])")
+    return pa.bool_()
+
+
+def without_counted(table: Any, column: str) -> tuple[Any, int]:
+    """``table`` without the count ``column`` a statement answered beside its rows, and that column's sum (Arrow's own
+    sum, no value made a Python object).
+
+    :param table: the rows read
+    :ptype table: pyarrow.Table
+    :param column: the count's column
+    :ptype column: str
+    :return: the rows without it, and its sum (0 for no rows)
+    :rtype: tuple[pyarrow.Table, int]
+    """
+    total = pc.sum(table.column(column)).as_py()
+    return table.drop_columns([column]), int(total or 0)
+
+
+def without_full_groups(table: Any, columns: Sequence[str], at_least: int) -> tuple[Any, Any]:
+    """``table`` without the rows of each group of ``columns`` holding ``at_least`` rows, and those groups (their
+    ``columns`` alone, a row each, in the order each first appears): each row's group coded by Arrow's hash kernels
+    (:func:`~threetears.core.arrow_keys.key_codes`), counted and matched in numpy, no Acero plan and no row made a
+    Python object. What a read of several scopes under one ``LIMIT`` each tells apart: a scope that filled its limit
+    is read again on its own.
+
+    :param table: the rows read
+    :ptype table: pyarrow.Table
+    :param columns: the columns naming a group
+    :ptype columns: Sequence[str]
+    :param at_least: the rows a full group holds
+    :ptype at_least: int
+    :return: the rows of the other groups, and the full groups
+    :rtype: tuple[pyarrow.Table, pyarrow.Table]
+    """
+    named = list(columns)
+    groups = table.select(named)
+    if not table.num_rows:
+        return table, groups
+    (codes,) = key_codes([table], named)
+    distinct, first, counts = np.unique(codes, return_index=True, return_counts=True)
+    filled = counts >= at_least
+    full = groups.take(pa.array(np.sort(first[filled]), pa.int64()))
+    if full.num_rows == 0:
+        return table, full
+    kept = np.flatnonzero(~np.isin(codes, distinct[filled]))
+    return table.take(pa.array(kept, pa.int64())), full
 
 
 async def l3_fetch_arrow(l3: Any, query: str, *params: Any, types: Mapping[str, Any]) -> Any:

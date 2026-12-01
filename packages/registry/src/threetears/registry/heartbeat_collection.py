@@ -241,17 +241,19 @@ class HeartbeatCollection(BaseCollection[HeartbeatEntity]):
 
         :param entity_id: pod id
         :ptype entity_id: Any
-        :param conn: a caller's transaction; refused, this collection cannot join one
+        :param conn: a caller's L3 transaction to join (``BaseCollection.delete``'s); refused, as a heartbeat holds
+            no L3 row a transaction could join: its delete is never part of one
         :ptype conn: Any
         :return: ``True`` -- deletes are idempotent
         :rtype: bool
+        :raises ValueError: when ``conn`` is given
         :raises L2WriteRefusedError: when a KV bucket is configured and L2 refused the delete; the
             row is still there for every other replica
-        :raises ValueError: when ``conn`` is given
         """
         if conn is not None:
             raise ValueError(
-                f"{type(self).__name__} cannot delete inside a caller's transaction: its rows live in L1 and L2 only, with no L3 transaction to join"
+                f"{type(self).__name__} cannot delete inside a caller's transaction: {self.table_name} is L1+L2 "
+                f"only, so its delete joins no L3 transaction"
             )
         if self._l1 is not None:
             self._l1.delete_by_id(

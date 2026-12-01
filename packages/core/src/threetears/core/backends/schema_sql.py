@@ -24,10 +24,20 @@ import json
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, TYPE_CHECKING
+from typing import Annotated, Any, Final, TYPE_CHECKING
 from uuid import UUID
 
+from threetears.interfaces.keyed.filters import quote_identifier
+from threetears.interfaces.keyed.keys import newest_relation, versioned_table
 from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn, KeyColumns
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, rising_epoch_assignment
+from threetears.core.ddl.tenant_moves import (
+    MoveRecord,
+    moved_assignments,
+    moved_columns,
+    moved_returning,
+    with_moves_appended,
+)
 from threetears.core.loop_turns import LoopTurns
 from threetears.core.serialization import json_datetime
 from threetears.core.sql_fragments import as_written, equality_conditions
@@ -83,10 +93,14 @@ __all__ = [
     "insert_columns_for_data",
     "json_default",
     "key_array_type",
+    "moving_columns",
+    "moving_returning",
+    "with_moves_returning",
     "normalize_read_value",
     "normalize_write_value",
     "pull_value",
     "render_param",
+    "sql_cast",
     "transport_param",
     "upsert_set_columns",
     "transport_params_bytes",
@@ -106,6 +120,29 @@ _BOOL_TYPE = "bool"
 _NUMERIC_TYPE = "numeric"
 _VECTOR_TYPE = "vector"
 _TSVECTOR_TYPE = "tsvector"
+
+#: the SQL type a column's value is cast to where a statement binds it in an array, or twice in one statement, by its
+#: type tag; ``text`` for every tag not here. Here, not in ``schema_backed`` (which re-exports it), so the statement
+#: builders below reach it without an import cycle
+_SQL_CASTS: Final[Mapping[str, str]] = {
+    _UUID_TYPE: "uuid",
+    _INT_TYPE: "bigint",
+    _BIGINT_TYPE: "bigint",
+    _BOOL_TYPE: "boolean",
+    _NUMERIC_TYPE: "numeric",
+    _DATETIMETZ_TYPE: "timestamptz",
+}
+
+
+def sql_cast(column_type: str) -> str:
+    """the SQL type a value of a column of ``column_type`` is cast to where a statement binds it in an array.
+
+    :param column_type: the column's type tag
+    :ptype column_type: str
+    :return: the SQL type (``uuid``, ``bigint``, ``timestamptz``; ``text`` for a string and every other tag)
+    :rtype: str
+    """
+    return _SQL_CASTS.get(column_type, "text")
 
 
 # ── codec (verbatim from schema_backed) ──────────────────────────────────────────
@@ -521,6 +558,25 @@ def render_param(column: Column, idx: int) -> str:
     return result
 
 
+def _typed_param(column: Column, rendered: str) -> str:
+    """``rendered`` (:func:`render_param`) with an explicit type, so every place a statement binds it deduces the same
+    one: its enum's type for an enum, :func:`sql_cast` for every other bare ``$N``; a placeholder already cast
+    (``::jsonb``, ``::vector``) as it is.
+
+    :param column: column descriptor
+    :ptype column: Column
+    :param rendered: the placeholder :func:`render_param` rendered for it
+    :ptype rendered: str
+    :return: the typed placeholder
+    :rtype: str
+    """
+    if "::" in rendered:
+        return rendered
+    if column.column_type == _ENUM_TYPE and column.enum_name is not None:
+        return f"{rendered}::{column.enum_name}"
+    return f"{rendered}::{sql_cast(column.column_type)}"
+
+
 def copy_writes(column: Column) -> bool:
     """whether a ``COPY`` can write ``column`` from the value an insert would bind for it.
 
@@ -617,12 +673,125 @@ def _update_set_clause(schema: TableSchema, mutable: Sequence[Column], named: Co
     :rtype: str
     """
     chosen = _named_set(mutable, named)
+    rising = _rises_epoch(schema)
     if chosen:
-        result = ", ".join(f"{c.name} = EXCLUDED.{c.name}" for c in chosen)
+        target = _conflict_target_ref(schema)
+        # a stamped table's epoch never goes back, whichever process's clock stamped the write (row_epoch)
+        terms = [
+            rising_epoch_assignment(target) if rising and c.name == EPOCH_COLUMN else f"{c.name} = EXCLUDED.{c.name}"
+            for c in chosen
+        ]
+        # a moveable column the row sets records the tenant the row leaves, in this same statement (tenant_moves); its
+        # move's epoch is the row's new one, as rising_epoch_assignment sets it
+        moveable = _moveable(schema)
+        new_epoch = f"GREATEST({target}.{EPOCH_COLUMN} + 1, EXCLUDED.{EPOCH_COLUMN})"
+        terms.extend(
+            moved_assignments(c.name, f"EXCLUDED.{c.name}", new_epoch, target=target)
+            for c in chosen
+            if c.name in moveable
+        )
+        result = ", ".join(terms)
     else:
         first = mutable[0].name
         result = f"{first} = {_conflict_target_ref(schema)}.{first}"
     return result
+
+
+def _moveable(schema: TableSchema) -> tuple[str, ...]:
+    """the columns a write may move ``schema``'s row between tenants by (``TableSchema.moveable``,
+    :mod:`~threetears.core.ddl.tenant_moves`), read duck-typed as this module reads a schema.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :return: them; none for most tables
+    :rtype: tuple[str, ...]
+    """
+    return tuple(getattr(schema, "moveable", ()) or ())
+
+
+def moving_columns(schema: TableSchema, data: Mapping[str, Any], *, fenced: bool = False) -> list[str]:
+    """the moveable columns (``TableSchema.moveable``) a single-row write of ``data`` sets in a row L3 holds: those whose
+    move the statement records (:func:`_update_set_clause`, :func:`build_cas_update_sql`) and returns
+    (:func:`moving_returning`). Empty for a table with none, or a write that sets none of them.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param data: the row as written
+    :ptype data: Mapping[str, Any]
+    :param fenced: the write is the fenced ``UPDATE`` (:func:`upsert_set_columns`' ``fenced``)
+    :ptype fenced: bool
+    :return: the columns, in declared order
+    :rtype: list[str]
+    """
+    moveable = _moveable(schema)
+    if not moveable:
+        return []
+    return [name for name in upsert_set_columns(schema, data, fenced=fenced) if name in moveable]
+
+
+def moving_returning(columns: Sequence[str]) -> str:
+    """the ``RETURNING`` clause a single-row write that sets the moveable ``columns`` ends with (:func:`moving_columns`):
+    the row's epoch and each column's ``moved_from`` and ``moved_epoch``, so the writer learns from the statement
+    itself whether, and from which tenant, the row moved (:func:`~threetears.core.ddl.tenant_moves.moves_returned`).
+
+    :param columns: the moveable columns the write sets
+    :ptype columns: Sequence[str]
+    :return: the clause, with its leading space
+    :rtype: str
+    """
+    return moved_returning(columns)
+
+
+def with_moves_returning(sql: str, record: MoveRecord, columns: Sequence[str]) -> str:
+    """a single-row write that sets the moveable ``columns`` (:func:`moving_columns`) as one statement that also
+    appends its move to the moves table (:func:`~threetears.core.ddl.tenant_moves.with_moves_appended`), answering
+    what :func:`moving_returning` answers: the row's epoch and each column's ``moved_from`` and ``moved_epoch``.
+
+    :param sql: the write, without a ``RETURNING``
+    :ptype sql: str
+    :param record: the table's moves (``TableSchema.move_record``)
+    :ptype record: MoveRecord
+    :param columns: the moveable columns the write sets
+    :ptype columns: Sequence[str]
+    :return: the statement
+    :rtype: str
+    """
+    answered = [EPOCH_COLUMN, *(name for column in columns for name in moved_columns(column))]
+    returned = tuple(dict.fromkeys((*record.returned, *answered)))
+    statement = f"{sql} RETURNING {', '.join(quote_identifier(name) for name in returned)}"
+    return with_moves_appended(statement, record, [quote_identifier(name) for name in answered])
+
+
+def _bulk_moves(schema: TableSchema, cols: Sequence[Column]) -> MoveRecord | None:
+    """the moves a bulk upsert of ``cols`` (:func:`build_bulk_insert_sql`) may make: the table's moves record when its
+    ``DO UPDATE`` sets a moveable column a record carries; None otherwise.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param cols: the columns every row supplies
+    :ptype cols: Sequence[Column]
+    :return: the record, or None
+    :rtype: MoveRecord | None
+    """
+    record: MoveRecord | None = getattr(schema, "move_record", None)
+    if record is None:
+        return None
+    updated = bulk_update_columns(schema, cols) or []
+    return record if set(updated) & set(record.moved) else None
+
+
+def _rises_epoch(schema: TableSchema) -> bool:
+    """whether ``schema`` is a stamped table (``ROW_STAMPED``: one row a key, updated in place, carrying its last write's
+    epoch), whose update sets the epoch to ``GREATEST(epoch + 1, <new>)`` rather than the new stamp alone: each
+    writing process keeps its own clock (:mod:`~threetears.core.ddl.row_epoch`), so the new stamp may be behind the
+    row's.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :return: whether its epoch rises on update
+    :rtype: bool
+    """
+    return bool(getattr(schema, "stamps_epoch", False)) and not getattr(schema, "versioned", False)
 
 
 def _named_set(mutable: Sequence[Column], named: Collection[str] | None) -> list[Column]:
@@ -721,7 +890,11 @@ def _with_conflict_clause(
     :rtype: str
     """
     pk_cols = ", ".join(schema.pk_columns)
-    if schema.on_conflict == "raise":
+    if schema.on_conflict == "raise" or getattr(schema, "versioned", False):
+        # a versioned table is append-only (row_epoch.row_versions): a write appends the key's new version at its own
+        # epoch, which no older version holds, so it never conflicts and is never an upsert. WHY (append-only L3,
+        # chunk 2): an upsert into a table with a row trigger runs a read and a flush a row on YugabyteDB (its ON
+        # CONFLICT batching is off for such tables), 1.58 ms a row against 0.09 for a COPY
         result = sql
     elif schema.on_conflict == "ignore":
         result = f"{sql} ON CONFLICT ({pk_cols}) DO NOTHING"
@@ -793,9 +966,33 @@ def build_cas_update_sql(schema: TableSchema, data: dict[str, Any] | None = None
     pk_where = " AND ".join(f"{col} = ${i + 1}" for i, col in enumerate(pk_cols))
     set_parts: list[str] = []
     next_idx = len(pk_cols) + 1
+    rising = _rises_epoch(schema)
+    values: dict[str, str] = {}
+    moveable = _moveable(schema)
+    moves = bool(moveable) and EPOCH_COLUMN in {col.name for col in mutable}
     for col in mutable:
-        set_parts.append(f"{col.name} = {render_param(col, next_idx)}")
+        value = render_param(col, next_idx)
+        if moves and col.name in moveable:
+            # the move's terms bind the value a second time, in an IS DISTINCT FROM (moved_assignments). Bare, the
+            # SET deduces the parameter as the L3 column's own type and the comparison as that type's operator's, which
+            # differ for a varchar (text): Postgres refuses the statement ("inconsistent types deduced for parameter").
+            # One explicit type for both, as stamped_values' keyed update binds it
+            value = _typed_param(col, value)
+        values[col.name] = value
+        # a stamped table's epoch never goes back (row_epoch): GREATEST(epoch + 1, the new stamp)
+        set_parts.append(
+            f"{col.name} = GREATEST({col.name} + 1, {value})"
+            if rising and col.name == EPOCH_COLUMN
+            else f"{col.name} = {value}"
+        )
         next_idx += 1
+    if moves:
+        # a moveable column the row sets records the tenant the row leaves, in this same statement (tenant_moves): the
+        # right-hand sides read the row as it was. Its move's epoch is the row's new one, as the epoch's term sets it
+        new_epoch = f"GREATEST({EPOCH_COLUMN} + 1, {values[EPOCH_COLUMN]})"
+        set_parts.extend(
+            moved_assignments(col.name, values[col.name], new_epoch) for col in mutable if col.name in moveable
+        )
     # final $ is the CAS fence value
     cas_idx = next_idx
     if not set_parts:
@@ -865,7 +1062,14 @@ def _bulk_insert_sql(schema: TableSchema, cols: list[Column], values: str) -> st
     :rtype: str
     """
     col_names = ", ".join(c.name for c in cols)
-    return _with_conflict_clause(schema, cols, f"INSERT INTO {schema.name} ({col_names}) VALUES {values}")
+    sql = _with_conflict_clause(schema, cols, f"INSERT INTO {schema.name} ({col_names}) VALUES {values}")
+    record = _bulk_moves(schema, cols)
+    if record is not None:
+        # a row the upsert moves between tenants appends its move to the moves table in this same statement
+        # (tenant_moves); the statement answers how many rows it wrote
+        returned = ", ".join(quote_identifier(name) for name in record.returned)
+        sql = with_moves_appended(f"{sql} RETURNING {returned}", record, ["count(*) AS count"])
+    return sql
 
 
 #: column type tag -> the Postgres type of an array of its values, for a key-led ``= ANY($1::t[])``.
@@ -1045,7 +1249,60 @@ def build_whole_key_select_sql(schema: TableSchema) -> str:
     if len(arrays) > 1:
         key = ", ".join(as_written(name) for name in schema.pk_columns)
         pk_where += f" AND ({key}) IN (SELECT * FROM unnest({', '.join(arrays)}))"
-    return f"SELECT {build_select_column_list(schema)} FROM {schema.name} WHERE {pk_where}"
+    # a versioned table's batch names its keys inside its newest relation: no planner pushes a join's keys into it
+    return (
+        f"SELECT {build_select_column_list(schema)} FROM {_newest_source(schema, pk_where)} "
+        f"WHERE {pk_where}{_live_condition(schema)}"
+    )
+
+
+def _versioned(schema: TableSchema) -> bool:
+    """whether ``schema`` declares a versioned table (``row_epoch=row_versions(...)``); a stand-in schema with no
+    declaration is not one."""
+    declared = getattr(schema, "row_epoch", None)
+    return declared is not None and declared.versions
+
+
+def _newest_source(schema: TableSchema, within: str | None = None) -> str:
+    """what an L3 read of ``schema``'s rows names in its ``FROM``: the table, or for a versioned table its newest live
+    versions (:func:`~threetears.interfaces.keyed.keys.newest_relation`, read under the table's own bare name), so the
+    read answers only each key's newest version, never an older one, a key whose newest version is a "gone" marker,
+    or a key under a newer run marker.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param within: the read's own condition on the key (its batch, its lead), placed inside the relation too, where the
+        planner would not push it; None for a read whose plain conditions it pushes itself
+    :ptype within: str | None
+    :return: the ``FROM`` item
+    :rtype: str
+    """
+    versioned = versioned_table(schema.name, l3=True) if _versioned(schema) else None
+    if versioned is None:
+        return schema.name
+    relation = newest_relation(versioned, schema.name, within=() if within is None else (within,))
+    return f"({relation}) AS {quote_identifier(schema.name.replace(chr(34), '').rsplit('.', 1)[-1])}"
+
+
+def _stamped(schema: TableSchema) -> bool:
+    """whether ``schema`` declares a stamped table (``row_epoch=ROW_STAMPED``: one row a key, updated in place, a
+    delete marking it gone); a stand-in schema with no declaration is not one."""
+    declared = getattr(schema, "row_epoch", None)
+    return declared is not None and not declared.versions
+
+
+def _live_condition(schema: TableSchema) -> str:
+    """the condition (`` AND ...``) an L3 read of a stamped table's rows by its key adds, so it answers only live rows,
+    never one a delete marked gone (``TableSchema``: a stamped delete is an update in place setting the flag, so a
+    restore hears it). Empty for any other table. The stamped half of an L3 read of a schema's rows: its versioned
+    half is :func:`_newest_source`, the relation the read names (a table is one or the other, never both).
+
+    :param schema: table schema, read as ``FROM <schema.name>`` with no alias
+    :ptype schema: TableSchema
+    :return: the condition with its leading `` AND ``, or the empty string
+    :rtype: str
+    """
+    return f" AND NOT {as_written(GONE_COLUMN)}" if _stamped(schema) else ""
 
 
 def build_led_by_select_sql(schema: TableSchema, columns: Sequence[str]) -> str:
@@ -1063,9 +1320,10 @@ def build_led_by_select_sql(schema: TableSchema, columns: Sequence[str]) -> str:
     :raises ValueError: when the leading key column's type has no array form
     """
     lead_key = schema.pk_columns[0]
+    led = f"{as_written(lead_key)} = ANY($1::{_required_array_type(schema, lead_key)})"
     return (
-        f"SELECT {build_select_column_list(schema, columns)} FROM {schema.name} "
-        f"WHERE {as_written(lead_key)} = ANY($1::{_required_array_type(schema, lead_key)})"
+        f"SELECT {build_select_column_list(schema, columns)} FROM {_newest_source(schema, led)} "
+        f"WHERE {led}{_live_condition(schema)}"
     )
 
 
@@ -1457,7 +1715,14 @@ def build_select_column_list(schema: TableSchema, columns: Sequence[str] | None 
     :rtype: str
     """
     text_cast_types = (_VECTOR_TYPE, _TSVECTOR_TYPE)
-    chosen = list(schema.columns) if columns is None else [schema.column(name) for name in columns]
+    # a versioned or stamped table's "gone" flag is no column of a row a read answers: a read sees only live rows (a
+    # versioned table's live newest versions, _newest_source; a stamped one's live rows, _live_condition), whose flag is
+    # always false; a stamped table's L3 restore bucket is no declared column at all
+    chosen = (
+        [col for col in schema.columns if not ((_versioned(schema) or _stamped(schema)) and col.name == GONE_COLUMN)]
+        if columns is None
+        else [schema.column(name) for name in columns]
+    )
     parts: list[str] = []
     for col in chosen:
         name = as_written(col.name)
@@ -1475,7 +1740,7 @@ def build_fetch_sql(schema: TableSchema) -> str:
     """
     pk_where, _ = build_where_pk(schema, start=1)
     columns = build_select_column_list(schema)
-    return f"SELECT {columns} FROM {schema.name} WHERE {pk_where}"
+    return f"SELECT {columns} FROM {_newest_source(schema)} WHERE {pk_where}{_live_condition(schema)}"
 
 
 def build_delete_sql(schema: TableSchema) -> str:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from threetears.core.declared import whole_read
+from threetears.core.declared import whole_read, whole_read_block
 from threetears.enforcement.no_whole_reads import NoWholeReadsConfig, no_whole_reads_findings, use_the_helper_findings
 from threetears.enforcement.no_whole_reads.rewrite import plan_list_rewrites
 
@@ -741,153 +741,6 @@ def test_a_schema_change_omits_its_speed_test_only_when_it_is_the_maintenance_op
         )
 
 
-_RING = """
-    from threetears.core.collections.schema_backed import TableSchema
-    from threetears.core.declared import whole_read
-
-    ITEMS = TableSchema(name="items", primary_key="id", columns=[])
-
-    def note_table(index):
-        return f"threetears_change_notes_{index}"
-
-    async def empty(conn, schema, index, start, end):
-        return await whole_read(
-            conn.execute(f"DELETE FROM {schema}.{note_table(index)} WHERE yb_hash_code(id) >= $1 AND yb_hash_code(id) < $2", start, end),
-            kind="ring_empty",
-            reason="an idle ring slot is emptied whole, a band of its key hashes a statement",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_empty_entry",
-            speed="tests/test_backup.py::test_empty_speed",
-        )
-
-    async def count_coverage(conn, schema, current, previous):
-        return await whole_read(
-            conn.fetch(
-                f"SELECT count(*) AS notes FROM (SELECT noted_at FROM {schema}.{note_table(current)} "
-                f"UNION ALL SELECT noted_at FROM {schema}.{note_table(previous)}) n"
-            ),
-            kind="restore",
-            reason="a lost change log is put back from every note of the ring's coverage",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_count_coverage_entry",
-            speed="tests/test_backup.py::test_count_coverage_speed",
-        )
-
-    async def empty_items(conn, body):
-        return await whole_read(
-            conn.execute("DELETE FROM items WHERE body = $1", body),
-            kind="ring_empty",
-            reason="an idle ring slot is emptied whole, a band of its key hashes a statement",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_empty_items_entry",
-            speed="tests/test_backup.py::test_empty_items_speed",
-        )
-
-    async def count_items(conn):
-        return await whole_read(
-            conn.fetchval("SELECT count(*) FROM items"),
-            kind="restore",
-            reason="a lost change log is put back from every note of the ring's coverage",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_count_items_entry",
-            speed="tests/test_backup.py::test_count_items_speed",
-        )
-
-    async def read_ring(conn, schema, index):
-        return await whole_read(
-            conn.fetch(f"SELECT key_text FROM {schema}.{note_table(index)}"),
-            kind="ring_empty",
-            reason="an idle ring slot is emptied whole, a band of its key hashes a statement",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_read_ring_entry",
-            speed="tests/test_backup.py::test_read_ring_speed",
-        )
-"""
-
-
-def test_a_ring_empty_or_restore_declaration_covers_the_ring_alone(tmp_path: Path) -> None:
-    """Flips if a ring_empty declaration does not let through the DELETE emptying a change-note ring slot, or a
-    restore declaration the read of the ring's coverage (Pace 2026-11-14); or if either lets through anything else:
-    a delete or count of another table, or a ring_empty wrapping a read of the ring."""
-    proofs = _PROOFS + textwrap.indent(
-        "".join(
-            f"\ndef test_{name}_entry():\n    assert {name}\n\ndef test_{name}_speed():\n    budget_problem({name})\n"
-            for name in ("empty", "count_coverage", "empty_items", "count_items", "read_ring")
-        ),
-        "    ",
-    )
-    findings = _findings(tmp_path, {"ring.py": _RING}, proofs)
-    assert not [finding for finding in findings if " in empty:" in finding or " empty whole_read" in finding], findings
-    assert not [finding for finding in findings if "count_coverage" in finding], findings
-    assert any(" in empty_items: " in finding for finding in findings), findings
-    assert any(" in count_items: " in finding for finding in findings), findings
-    assert any(" in read_ring: " in finding for finding in findings), findings
-
-
-_RING_VACUUM = """
-    from threetears.core.collections.schema_backed import TableSchema
-    from threetears.core.declared import whole_read
-
-    ITEMS = TableSchema(name="items", primary_key="id", columns=[])
-
-    def note_table(index):
-        return f"threetears_change_notes_{index}"
-
-    async def vacuum_slot(conn, schema, index):
-        return await whole_read(
-            conn.execute(f"VACUUM {schema}.{note_table(index)}"),
-            kind="RING_KIND",
-            reason="an emptied ring slot's dead notes are vacuumed before the ring may switch back into it",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_vacuum_slot_entry",
-            speed="tests/test_backup.py::test_vacuum_slot_speed",
-        )
-
-    async def vacuum_items(conn):
-        return await whole_read(
-            conn.execute("VACUUM items"),
-            kind="RING_KIND",
-            reason="an emptied ring slot's dead notes are vacuumed before the ring may switch back into it",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_vacuum_items_entry",
-            speed="tests/test_backup.py::test_vacuum_items_speed",
-        )
-
-    async def analyze_slot(conn, schema, index):
-        return await whole_read(
-            conn.execute(f"ANALYZE {schema}.{note_table(index)}"),
-            kind="RING_KIND",
-            reason="an emptied ring slot's dead notes are vacuumed before the ring may switch back into it",
-            ruling="RULING",
-            proof="tests/test_backup.py::test_analyze_slot_entry",
-            speed="tests/test_backup.py::test_analyze_slot_speed",
-        )
-
-    async def vacuum_bare(conn, schema, index):
-        await conn.execute(f"VACUUM {schema}.{note_table(index)}")
-"""
-
-
-@pytest.mark.parametrize(("kind", "passes"), [("ring_empty", True), ("drain", False), ("restore", False)])
-def test_a_ring_empty_admits_the_vacuum_of_an_emptied_ring_slot(tmp_path: Path, kind: str, passes: bool) -> None:
-    """Flips if the VACUUM of an emptied change-note ring slot (on Postgres, before the ring may switch back into it:
-    Pace 2026-11-15) is still reported once declared ring_empty, if another kind (a drain, a restore) lets it through,
-    if ring_empty lets through a VACUUM of another table or an ANALYZE of the slot, or if an undeclared VACUUM passes."""
-    proofs = _PROOFS + textwrap.indent(
-        "".join(
-            f"\ndef test_{name}_entry():\n    assert {name}\n\ndef test_{name}_speed():\n    budget_problem({name})\n"
-            for name in ("vacuum_slot", "vacuum_items", "analyze_slot")
-        ),
-        "    ",
-    )
-    findings = _findings(tmp_path, {"ring.py": _RING_VACUUM.replace("RING_KIND", kind)}, proofs)
-    slot = [finding for finding in findings if "vacuum_slot" in finding]
-    assert (slot == []) is passes, findings
-    assert any("in vacuum_items: whole-maintenance" in finding for finding in findings), findings
-    assert any("in analyze_slot: whole-maintenance" in finding for finding in findings), findings
-    assert any("in vacuum_bare: whole-maintenance" in finding for finding in findings), findings
-
-
 _EMPTIED = """
     from threetears.core.collections.schema_backed import TableSchema
     from threetears.core.declared import whole_read
@@ -1017,7 +870,7 @@ _L1_DROP = """
 
 @pytest.mark.parametrize(
     ("kind", "passes"),
-    [("l1_table_drop", True), ("ring_empty", False), ("restore", False), ("every_state_answer", False)],
+    [("l1_table_drop", True), ("every_state_answer", False)],
 )
 def test_an_l1_table_drop_admits_the_whole_delete_of_an_l1_table_alone(tmp_path: Path, kind: str, passes: bool) -> None:
     """Flips if emptying a process's own L1 copy of a table whole (one DELETE with no WHERE, on its thread, when the
@@ -1052,3 +905,187 @@ def test_the_l1_table_drop_kind_is_declared_at_run_time() -> None:
         )
         == 1
     )
+
+
+# ---- a declared call into a function with no reads of its own: covered by what it reaches (Pace 2026-11-26) ----------
+
+_RECOVERY_RULING = "Pace 2026-11-26: recovery reloads stay, but are never silent"
+
+
+def _apply_declaring(*kinds: str, extra: str = "") -> str:
+    """a copy's apply emptying its in-process table, declared under each of ``kinds`` (one branch a kind), as
+    ``DuckDBBackend.apply_staged`` declares its whole changes; ``extra`` is more of its body."""
+    branches = "".join(
+        f"""
+        if kind == "{kind}":
+            return await whole_read(
+                conn.execute(f"DELETE FROM {{table}}"),
+                kind="{kind}",
+                reason="the complete rows replace the in-process copy's table, so it is emptied first",
+                ruling="{_RECOVERY_RULING}",
+                proof="tests/test_backup.py::test_apply_entry",
+                speed="tests/test_backup.py::test_apply_speed",
+            )"""
+        for kind in kinds
+    )
+    return f"""
+    from threetears.core.declared import whole_read
+
+    async def apply_staged(conn, table, kind):{branches}{extra}
+        return None
+"""
+
+
+#: the follower's chain, its shape today: looked -> _reload_from_volume -> _swap_in_full -> apply_staged, the two
+#: between holding no read of their own
+_FOLLOWER = f"""
+    from threetears.core.declared import whole_read
+    from copy_apply import apply_staged
+
+    async def _swap_in_full(conn, table):
+        return await apply_staged(conn, table, "recovery")
+
+    async def _reload_from_volume(conn, table):
+        return await _swap_in_full(conn, table)
+
+    async def _reload_reading(conn, table):
+        await conn.execute(f"DELETE FROM {{table}}")
+        return await _swap_in_full(conn, table)
+
+    async def looked(conn, table):
+        return await whole_read(
+            CALLEE(conn, table),
+            kind="KIND",
+            reason="a table waiting for the writer's full is reloaded whole from the full on the volume",
+            ruling="{_RECOVERY_RULING}",
+            proof="tests/test_backup.py::test_looked_entry",
+            speed="tests/test_backup.py::test_looked_speed",
+        )
+"""
+
+_RECOVERY_PROOFS = _PROOFS + textwrap.indent(
+    "".join(
+        f"\ndef test_{name}_entry():\n    assert {name}\n\ndef test_{name}_speed():\n    budget_problem({name})\n"
+        for name in ("apply", "looked")
+    )
+    + "\ndef test_apply_entry():\n    assert apply_staged\n\ndef test_apply_speed():\n    budget_problem(apply_staged)\n",
+    "    ",
+)
+
+
+def _recovery_findings(
+    tmp_path: Path, apply: str, *, callee: str = "_reload_from_volume", kind: str = "recovery"
+) -> list[str]:
+    """the gate over the follower's chain into ``apply``, the call at ``looked`` into ``callee`` declared ``kind``."""
+    follower = _FOLLOWER.replace("CALLEE", callee).replace("KIND", kind)
+    return _findings(tmp_path, {"copy_apply.py": apply, "follower.py": follower}, _RECOVERY_PROOFS)
+
+
+def test_a_declared_call_into_a_function_with_no_reads_is_covered_by_the_reads_it_reaches(tmp_path: Path) -> None:
+    """Flips if a recovery-declared reload call into a function with no reads of its own is refused when every whole
+    read its chain reaches is declared under kinds including recovery (the reload -> its swap -> the apply)."""
+    apply = _apply_declaring("cold_start", "schema_change", "recovery")
+    findings = _recovery_findings(tmp_path, apply)
+    assert not any("in looked:" in finding or " looked whole_read" in finding for finding in findings), findings
+    assert not any("copy_apply.py" in finding for finding in findings), findings
+
+
+def test_a_declared_call_whose_reached_reads_allow_another_kind_is_still_flagged(tmp_path: Path) -> None:
+    """Flips if a recovery-declared call passes when the reads it reaches are declared, but none for recovery
+    (DuckDBBackend.apply_staged before it declared one): the kinds must include the call's."""
+    apply = _apply_declaring("cold_start", "schema_change")
+    findings = _recovery_findings(tmp_path, apply)
+    assert any("in looked: whole-call _reload_from_volume" in finding for finding in findings), findings
+    # the reads themselves are soundly declared: the call alone is refused, for its kind
+    assert not any("copy_apply.py" in finding for finding in findings), findings
+
+
+def test_a_declared_call_reaching_an_undeclared_read_is_still_flagged(tmp_path: Path) -> None:
+    """Flips if a declared call passes when a function its chain reaches holds a whole read nobody declared, beside
+    the declared ones."""
+    undeclared = """
+        await conn.execute(f"DELETE FROM {table}")"""
+    apply = _apply_declaring("cold_start", "recovery", extra=undeclared)
+    findings = _recovery_findings(tmp_path, apply)
+    assert any("in looked: whole-call _reload_from_volume" in finding for finding in findings), findings
+    assert any("in apply_staged: whole-delete" in finding for finding in findings), findings
+
+
+def test_a_declared_call_into_a_callee_with_its_own_undeclared_read_is_still_flagged(tmp_path: Path) -> None:
+    """Flips if a declared call passes into a callee that reads whole itself with no declaration, however well
+    declared the reads further down are: the callee's own read is the callee's to declare."""
+    apply = _apply_declaring("cold_start", "recovery")
+    findings = _recovery_findings(tmp_path, apply, callee="_reload_reading")
+    assert any("in looked: whole-call _reload_reading" in finding for finding in findings), findings
+    assert any("in _reload_reading: whole-delete" in finding for finding in findings), findings
+
+
+def test_a_recovery_empties_only_an_in_process_copy_never_an_l3_table(tmp_path: Path) -> None:
+    """Flips if recovery lets a whole DELETE of a declared L3 table through: it admits only the bare emptying of a
+    relation no declared table is (the in-process copy's table)."""
+    module = """
+    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.declared import whole_read
+
+    ITEMS = TableSchema(name="items", primary_key="id", columns=[])
+
+    async def apply_staged(conn):
+        return await whole_read(
+            conn.execute("DELETE FROM items"),
+            kind="recovery",
+            reason="the complete rows replace the in-process copy's table, so it is emptied first",
+            ruling="RULING",
+            proof="tests/test_backup.py::test_apply_entry",
+            speed="tests/test_backup.py::test_apply_speed",
+        )
+"""
+    findings = _findings(tmp_path, {"store.py": module}, _RECOVERY_PROOFS)
+    assert any("in apply_staged: whole-delete items" in finding for finding in findings), findings
+
+
+# ---- the statement form: ``with whole_read_block(kind=..., ...):``, its body the declared read --------------------
+
+_BLOCK = """
+    async def fill_into(conn, whole):
+        with whole_read_block(
+            kind="cold_start",
+            reason="an empty copy is filled once at its cold start, nothing in L2",
+            ruling="RULING",
+            proof="tests/test_backup.py::test_fill_into_only_when_empty",
+            speed="tests/test_backup.py::test_fill_into_speed",
+        ):
+            whole.extend(await conn.fetch("SELECT id, body FROM items"))
+        return await conn.fetch("SELECT body FROM items")
+"""
+
+_BLOCK_PROOFS = _PROOFS + textwrap.indent(
+    "\ndef test_fill_into_only_when_empty():\n    assert fill_into\n"
+    "\ndef test_fill_into_speed():\n    assert fill_into\n    budget_problem()\n",
+    "    ",
+)
+
+
+def test_a_block_declaration_covers_its_body_alone(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Flips if the statement form is not a declaration (its body's whole select still reported, nothing printed),
+    if it covers a whole select after its body in the same function, or if the declaring call reads as a whole call."""
+    module = _STORE.replace(
+        "from threetears.core.declared import whole_read\n",
+        "from threetears.core.declared import whole_read, whole_read_block\n",
+    )
+    findings = _findings(tmp_path, {"store.py": module + _BLOCK}, _BLOCK_PROOFS)
+    printed = capsys.readouterr().err
+    assert "declared-whole cold_start src/store.py:30 fill_into" in printed, printed
+    mine = [finding for finding in findings if "fill_into" in finding]
+    assert len(mine) == 1 and "src/store.py:38" in mine[0] and "whole-select items" in mine[0], findings
+
+
+def test_a_block_declaration_is_checked_at_run_time_and_does_nothing() -> None:
+    """Flips if the statement form takes a declaration whole_read refuses, or changes what its body does."""
+    with pytest.raises(ValueError, match="a whole read declares a kind"):
+        whole_read_block(kind="nightly", reason="r", ruling="Pace 2026-11-12", proof="a::b")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="until"):
+        whole_read_block(kind="rolling_upgrade", reason="r", ruling="Pace 2026-11-12", proof="a::b")
+    marked: set[str] = set()
+    with whole_read_block(kind="cold_start", reason="r", ruling="Pace 2026-11-12", proof="a::b"):
+        marked.add("items")
+    assert marked == {"items"}

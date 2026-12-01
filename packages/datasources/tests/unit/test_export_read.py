@@ -7,6 +7,7 @@ under the export's own prefix) hold exactly that many. Every way that can fail i
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
@@ -475,6 +476,47 @@ class TestTheExportIsTheOneAskedFor:
 
 
 class TestDeleteAfterLoad:
+    @pytest.mark.asyncio
+    async def test_a_part_cancelled_while_the_export_is_asked_is_deleted_at_once_without_waiting_for_the_hub(
+        self,
+    ) -> None:
+        """Flips if a cancel landing while the hub still writes leaves the export, or waits for the hub's UNLOAD.
+
+        As on the bus, the cancel stops only the caller's wait: the hub goes on and answers. The delete is asked at
+        once and the hub runs it when its UNLOAD ends, so the cancel is raised while the hub is still held.
+        """
+        asking, answer = asyncio.Event(), asyncio.Event()
+
+        class _HeldHub(_Client):
+            async def export(self, datasource: str, select: str, *, destination: str) -> DatasourceExportResult:
+                async def hub() -> DatasourceExportResult:
+                    asking.set()
+                    await answer.wait()
+                    return await _Client.export(self, datasource, select, destination=destination)
+
+                self.running = asyncio.ensure_future(hub())
+                return await asyncio.shield(self.running)
+
+        client = _HeldHub([_print(3), _print(3)], exported=3)
+        task = asyncio.create_task(_part(client, _Store(_export([_ROWS]))))
+        await asking.wait()
+        task.cancel()
+        for _ in range(100):  # passes of the loop with the hub held, never a timer
+            if task.done():
+                break
+            await asyncio.sleep(0)
+        settled = task.done()
+        answer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait({client.running})
+
+        assert settled, "the cancel waited for the hub's answer"
+        # the held hub records its export as it answers: the delete was asked before that
+        assert [kind for kind, _ in client.calls] == ["fingerprint", "delete", "export"], (
+            "the export was left, or its delete waited for the hub's answer"
+        )
+
     @pytest.mark.asyncio
     async def test_a_refused_export_is_deleted_and_its_refusal_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         """delete after load, no timer (Pace's ruling): a refusal keeps no copy of the rows either."""

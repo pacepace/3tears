@@ -106,7 +106,7 @@ __all__ = [
 CROSS_PLATFORM_CACHE_INVALIDATE = "threetears.cache.invalidate"
 
 #: the owner-routed forward family a pod's copy asks its writer replica to recreate a lost or unreadable delta file in
-#: (``threetears.core.collections.delta_recreate``, design-pod-delta-files.md decision 29). Granted to a tool pod whose
+#: (``threetears.core.collections.delta_recreate``, docs/design-pod-delta-files.md decision 29). Granted to a tool pod whose
 #: registry row opts in (``build_permissions(..., delta_files=True)``, decision 30), the way ``object_store`` is.
 DELTA_FILES_FORWARD_FAMILY: Final = "delta-files"
 
@@ -1847,6 +1847,7 @@ def _agent_pod(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
         str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops
         f"{ns}.channels.deliver.*",  # publishes finished answers (any inbound channel type)
@@ -2039,6 +2040,7 @@ def _tool_pod(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
         str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",  # mirrors Subjects.l3_tx(op) over all its ops, as the agent pod holds it
         # a datasource, reached the same way: the hub answers ``{ns}.datasource.{name}.query``
@@ -2417,6 +2419,7 @@ def _hub(
         str(Subjects.l3_batch()),
         str(Subjects.l3_truncate()),
         str(Subjects.l3_load_files()),
+        str(Subjects.l3_load_lane_files()),
         str(Subjects.l3_noted_keys()),
         f"{ns}.l3.tx.*",
         str(Subjects.datasource_query_wildcard()),  # answers every datasource's query subject

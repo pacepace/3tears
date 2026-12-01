@@ -3,8 +3,9 @@
 **The ruling** (Pace 2026-11-15): pyarrow stays an optional extra of core (``3tears[arrow]``, or ``[snapshot]`` with
 DuckDB). 26dabec04 made it a base dependency by accident: ``core.collections.change_notes`` imported the restore's
 Arrow fold (``core.change_note_fold``) at module top, so every process following the epoch log needed pyarrow, and the
-SDK's unit suite failed 111 tests on ``ModuleNotFoundError: pyarrow``. The keeper, the one importer of the fold, now
-lives in ``core.collections.change_note_keeper``; this gate keeps the rest of core free of Arrow.
+SDK's unit suite failed 111 tests on ``ModuleNotFoundError: pyarrow``. The keeper, an importer of the fold, lives in
+``core.collections.log_keeper`` (``change_note_keeper`` until the ring retired); this gate keeps the rest of core free
+of Arrow.
 
 **How.** ``uv export --frozen`` names, from ``uv.lock``, the distributions core and the epoch package install with
 every core extra but the Arrow ones. A fresh venv (stdlib ``venv``, no pip) gets exactly those: each one's installed
@@ -51,12 +52,54 @@ _ARROW_MODULES: dict[str, str] = {
         "a restore's serving side: hands its note pages to a worker as Arrow tables (shared_arrow), never pickled"
     ),
     "threetears.core.change_note_fold_job": "a restore's worker side: parses the notes' CSV and folds them in Arrow",
-    "threetears.core.collections.change_note_keeper": (
-        "the change-note keeper: its restore folds through change_note_fold; run by the hub alone"
+    "threetears.core.collections.quiet_cleanup": (
+        "quiet-time cleanup of versioned tables: works out what a page of versions supersedes in Arrow; run by the "
+        "process that owns the tables' writes, which installs the arrow extra"
     ),
-    "threetears.core.testing.note_ring": "test support installing the ring through ChangeNoteKeeper.install",
+    "threetears.core.collections.log_keeper": (
+        "the change log's keeper: its restore folds through change_note_fold; run by the hub and identity-core alone"
+    ),
     "threetears.core.arrow_keys": (
         "Arrow rows matched by a key in Arrow's hash kernels (never Acero): Arrow tables in, NumPy row numbers out"
+    ),
+    "threetears.core.collections.copy_parts": (
+        "a copied table's parts: its rows split by its scope column in Arrow, its locator an Arrow table"
+    ),
+    "threetears.core.collections.shared_copy": (
+        "the copy's apply in its worker process: a change's parts rewritten in Arrow and published as shared Arrow"
+    ),
+    "threetears.core.collections.copy_lane": (
+        "the copy's apply lane: a change's Arrow pages queued in order for shared_copy's apply worker"
+    ),
+    "threetears.core.collections.copy_reload": (
+        "the copy's reload lane: a reload's Arrow pages staged in shared_copy's reload worker, published in order"
+    ),
+    "threetears.core.collections.copy_queries": (
+        "queries over the copy in worker processes: each answer written by its worker as shared Arrow, mapped back"
+    ),
+    "threetears.core.collections.copy_reads": (
+        "the copy follower's own reads: keyed reads and a pinned checkpoint's parts as Arrow from its query workers"
+    ),
+    "threetears.core.collections.copy_follower": (
+        "a pod's whole copy in a DuckDB L1 (the snapshot extra): its reads through copy_reads, Arrow end to end"
+    ),
+    "threetears.core.collections.copy_stages": (
+        "the copy follower's stages on shared_copy's worker backend: its changes handed over as Arrow pages"
+    ),
+    "threetears.core.collections.delta_fold": (
+        "the writer's fold of delta files into the full: Arrow rows, and the copy's FollowedTable and typed_text"
+    ),
+    "threetears.core.collections.delta_drift": (
+        "drift checks of the full against L3: the copy's FollowedTable, its parts read as Arrow"
+    ),
+    "threetears.core.collections.delta_recreate": (
+        "the writer's recreation of a missing delta file: the copy's FollowedTable and delta_fold's typed texts"
+    ),
+    "threetears.core.collections.stamped_cleanup": (
+        "quiet-time cleanup of stamped tables' gone rows: pages read as Arrow; run under quiet_cleanup"
+    ),
+    "threetears.core.testing.published_copy": (
+        "test support: a published copy built through shared_copy and copy_stages, its parts written as Arrow IPC"
     ),
 }
 

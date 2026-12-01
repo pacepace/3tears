@@ -23,6 +23,7 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 import pytest
+from prometheus_client import REGISTRY
 from sqlalchemy import MetaData
 
 from threetears.core.cache.sqlite import SQLiteBackend
@@ -277,6 +278,28 @@ class TestANonFiniteNumericIsServedFromL3:
         assert prices.get_row_sync("a") is None and prices.get_row_sync("b") is None
         logged = [record for record in caplog.records if "an exact L1 cannot hold" in record.getMessage()]
         assert len(logged) == 1, [record.getMessage() for record in caplog.records]
+
+    async def test_each_read_of_a_nan_row_served_from_l3_is_a_slow_path(self, l1: SQLiteBackend) -> None:
+        """Flips if a row L1 cannot hold (a ``NUMERIC`` ``NaN``), so served from L3 on every read, is not counted on
+        ``base.non_finite_numeric_l3_read`` once a read."""
+        prices, table = _prices(l1)
+        now = datetime.now(UTC)
+        table.rows["a"] = {
+            "code": "a",
+            "sku": "sku-a",
+            "price": Decimal("NaN"),
+            "tier": 3,
+            "date_created": now,
+            "date_updated": now,
+        }
+        labels = {"site": "base.non_finite_numeric_l3_read"}
+        before = REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0.0
+
+        for _ in range(3):
+            entity = await prices.get("a")
+            assert entity is not None and entity.price.is_nan()
+
+        assert (REGISTRY.get_sample_value("threetears_slow_path_total", labels) or 0.0) - before == 3
 
     async def test_a_write_of_nan_drops_the_copy_l1_held_under_its_key(self, l1: SQLiteBackend) -> None:
         prices, _ = _prices(l1)

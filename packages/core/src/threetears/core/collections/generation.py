@@ -35,14 +35,16 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from threetears.core.backends.broker_generation import (
+    named_commit_s_min,
     named_commit_scopes,
     named_delta_files,
     named_unconfirmed_delta_files,
     note_advanced_generation,
+    taken_statement_stamp,
 )
 from threetears.core.collections.epoch_change import advance_recording, records_changes
 from threetears.core.collections.undeclared_tables import report_undeclared_table
-from threetears.core.frozen_state import frozen, with_entry, without_entry
+from threetears.core.frozen_state import frozen, logged, with_entry, without_entry
 from threetears.observe import FrozenWeakSet
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
 from threetears.core.exceptions import GenerationUnavailableError, SchemaTenantUnknownError
@@ -56,11 +58,11 @@ __all__ = [
     "L2_WRITE_GENERATION",
     "WRITE_GENERATION",
     "WRITE_GENERATION_UNDECLARED",
+    "CollectionClasses",
     "GenerationMarks",
     "GenerationSource",
     "GenerationVerdict",
     "L2WriteGeneration",
-    "NotedTable",
     "NoWriteGeneration",
     "READS_GENERATIONS_ATTRIBUTE",
     "UndeclaredWriteGeneration",
@@ -68,19 +70,22 @@ __all__ = [
     "WriteGenerationDeclaration",
     "advance_for_write",
     "announce_unheard_writes",
+    "collection_classes",
     "note_generation_class",
     "primary_key_of_table",
     "note_l2_first_class",
+    "note_schema_class",
     "note_tenancy_class",
+    "restore_collection_classes",
+    "schema_of_table",
     "has_write_generation",
     "written_l2_first",
-    "noted_tables",
     "source_reads",
     "split_generation_token",
-    "switched_tables_not_noted",
     "table_named_by_class",
     "tables_with_write_generation",
     "tenancy_of_table",
+    "vouched_generation",
 ]
 
 
@@ -126,6 +131,50 @@ class GenerationSource(Protocol):
         :raises GenerationUnavailableError: when the generation cannot be advanced
         """
         ...
+
+
+@runtime_checkable
+class _VouchedGenerationSource(Protocol):
+    """a source over a log with a retention, which can say a position the log vouches for, not only compare.
+
+    :class:`threetears.epoch.EpochGenerationSource` and a :class:`~threetears.core.backends.BrokerGenerationSource`
+    over an epoch reader are; read through :func:`vouched_generation`.
+    """
+
+    async def current_vouched(self, table_name: str) -> str:
+        """the table's generation as a position its log vouches for: its newest epoch's, or, when the log holds none
+        of the table (never written, or every epoch aged out), the log's newest sequence. What a full, or a copy's
+        cold-start mark, is stamped at, its rows read after.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the generation token
+        :rtype: str
+        :raises GenerationUnavailableError: when the generation cannot be read
+        """
+        ...
+
+
+async def vouched_generation(source: GenerationSource, table_name: str) -> str:
+    """the token a writer stamps a full it rebuilds or recovers at, read BEFORE the rows: a position the log vouches
+    for (:meth:`_VouchedGenerationSource.current_vouched`).
+
+    WHY (2026-11-28): :meth:`GenerationSource.current` is a compare-only token, ``:0`` for a table whose every epoch
+    aged out of the epoch log's 24 h retention. A full stamped there was judged ``aged_out`` by every copy loading it,
+    which then waited for ever for a recovered full (``threetears.epoch.generation``'s ``read_vouched``). A source with
+    no such method keeps no log with a retention (a counter, a test's double): its current token is its vouched one.
+
+    :param source: the writer's generation source
+    :ptype source: GenerationSource
+    :param table_name: the table
+    :ptype table_name: str
+    :return: the generation token
+    :rtype: str
+    :raises GenerationUnavailableError: when the generation cannot be read
+    """
+    if isinstance(source, _VouchedGenerationSource):
+        return await source.current_vouched(table_name)
+    return await source.current(table_name)
 
 
 async def announce_unheard_writes(
@@ -347,14 +396,18 @@ class _TableMark:
     :ivar accounted: every advance up to and including this count, under :attr:`incarnation`, is
         accounted for
     :ivar heard: advances beyond :attr:`accounted` this pod has heard rows of, by
-        ``(incarnation, count)``
+        ``(incarnation, count)``; a :func:`~threetears.core.frozen_state.logged` map, so a count (one advance set)
+        copies a key about log2(n) times over its life, never every waiting advance a count. Replaced whole by
+        :func:`~dataclasses.replace` and a frozen ``dict`` copied each count, hearing W waiting advances cost O(W^2):
+        20,000 advances heard behind one gap held one turn 0.52 s, and counting each one's last rows 0.88 s more
+        (``_MAX_REMEMBERED_ADVANCES`` waiting; macOS arm64, Python 3.14, 2026-11-25)
     :ivar overflowed: whether :attr:`heard` stopped recording because it was full
     """
 
     sighted: bool = False
     incarnation: str | None = None
     accounted: int = 0
-    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=frozen)
+    heard: Mapping[tuple[str, int], _Heard] = field(default_factory=logged)
     overflowed: bool = False
 
 
@@ -492,19 +545,21 @@ class GenerationMarks:
             for (incarnation, count), heard in sorted(mark.heard.items(), key=lambda item: item[0][1])
         )
 
-    def hear(self, table_name: str, token: str, bump_rows: int) -> None:
-        """record one row broadcast of the advance that wrote ``token``.
+    def hear(self, table_name: str, token: str, bump_rows: int, *, rows: int = 1) -> None:
+        """record row broadcasts of the advance that wrote ``token``: one, or a batched message's ``rows``.
 
-        :param table_name: the table the row belongs to
+        :param table_name: the table the rows belong to
         :ptype table_name: str
-        :param token: the generation the row's commit advanced to
+        :param token: the generation the rows' commit advanced to
         :ptype token: str
         :param bump_rows: how many rows that advance covered
         :ptype bump_rows: int
+        :param rows: how many of its rows were heard
+        :ptype rows: int
         :return: nothing
         :rtype: None
         """
-        self._record(table_name, token, rows=1, of=bump_rows)
+        self._record(table_name, token, rows=rows, of=bump_rows)
 
     def account(self, table_name: str, token: str) -> None:
         """record an advance this pod made itself: it needs no broadcast to know every row of it.
@@ -568,7 +623,7 @@ class GenerationMarks:
             mark,
             accounted=parts[1],
             overflowed=False,
-            heard=frozen(
+            heard=logged(
                 {key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > parts[1]}
             ),
         )
@@ -633,7 +688,7 @@ class GenerationMarks:
         ):
             return False
         self._tables = with_entry(
-            self._tables, table_name, replace(mark, incarnation=restored, accounted=0, heard=frozen(), overflowed=False)
+            self._tables, table_name, replace(mark, incarnation=restored, accounted=0, heard=logged(), overflowed=False)
         )
         return True
 
@@ -659,7 +714,7 @@ class GenerationMarks:
             incarnation=incarnation,
             accounted=count,
             overflowed=False,
-            heard=frozen({key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}),
+            heard=logged({key: heard for key, heard in mark.heard.items() if key[0] == incarnation and key[1] > count}),
         )
         self._tables = with_entry(self._tables, table_name, self._moved_on(mark))
 
@@ -688,10 +743,13 @@ class GenerationMarks:
         heard = mark.heard.get(parts)
         if heard is None:
             if len(mark.heard) >= _MAX_REMEMBERED_ADVANCES:
-                self._tables = with_entry(self._tables, table_name, replace(mark, overflowed=True))
+                if not mark.overflowed:
+                    # once full, an advance more changes nothing: never the mark rebuilt again a count
+                    self._tables = with_entry(self._tables, table_name, replace(mark, overflowed=True))
                 return
-            heard = _Heard(rows=0, of=of)
-        heard = replace(heard, rows=heard.rows + rows)
+            heard = _Heard(rows=rows, of=of)
+        else:
+            heard = _Heard(rows=heard.rows + rows, of=heard.of)
         self._tables = with_entry(
             self._tables, table_name, self._moved_on(replace(mark, heard=with_entry(mark.heard, parts, heard)))
         )
@@ -716,14 +774,11 @@ class GenerationMarks:
             accounted += 1
         if accounted == mark.accounted:
             return mark
-        passed = range(mark.accounted + 1, accounted + 1)
-        return replace(
-            mark,
-            accounted=accounted,
-            heard=frozen(
-                {key: heard for key, heard in mark.heard.items() if not (key[0] == incarnation and key[1] in passed)}
-            ),
-        )
+        # each passed advance unset alone: a move past a few never rebuilds every advance still waiting
+        heard = mark.heard
+        for passed in range(mark.accounted + 1, accounted + 1):
+            heard = without_entry(heard, (incarnation, passed))
+        return replace(mark, accounted=accounted, heard=heard)
 
     def judge(self, table_name: str, token: str | None) -> GenerationVerdict:
         """compare a generation just read with the table's mark, changing nothing.
@@ -934,6 +989,46 @@ def written_l2_first(table_name: str) -> bool:
     return False
 
 
+#: every collection class defined in this process that declares its table's schema on the class (a ``schema``
+#: attribute naming its table), joined by :func:`note_schema_class` and read by :func:`schema_of_table`.
+_SCHEMA_CLASSES: FrozenWeakSet[type] = FrozenWeakSet()
+
+
+def note_schema_class(cls: type) -> None:
+    """record a collection class that declares its table's schema on the class.
+
+    :param cls: the collection class
+    :ptype cls: type
+    :return: nothing
+    :rtype: None
+    """
+    global _SCHEMA_CLASSES
+    with _CLASSES_LOCK:
+        _SCHEMA_CLASSES = _SCHEMA_CLASSES.with_item(cls)
+
+
+def schema_of_table(table_name: str) -> Any | None:
+    """the schema (``TableSchema``) the collection classes defined here declare for ``table_name``.
+
+    For a writer that rewrites rows of a table it holds no collection for (a user merge's repoint,
+    ``merge.repoint_user_rows``) and must still write them as the table's own writes do: a stamped table's epoch
+    risen (``stamped_values``), so a restore and every follower hear the rows.
+
+    :param table_name: the table
+    :ptype table_name: str
+    :return: the first declaration found; None when no class defined here names the table with one. A table no module
+        listed under the ``threetears.collections`` entry points declares gets None too, and is reported
+        (:func:`~threetears.core.collections.undeclared_tables.report_undeclared_table`). NEXT RELEASE: refused.
+    :rtype: TableSchema | None
+    """
+    for cls in list(_SCHEMA_CLASSES):
+        schema = getattr(cls, "schema", None)
+        if getattr(schema, "name", None) == table_name:
+            return schema
+    report_undeclared_table(table_name, "schema")
+    return None
+
+
 #: every collection class defined in this process that declares a tenancy, joined by
 #: :func:`note_tenancy_class` and read by :func:`tenancy_of_table`.
 _TENANCY_CLASSES: FrozenWeakSet[type] = FrozenWeakSet()
@@ -950,6 +1045,57 @@ def note_tenancy_class(cls: type) -> None:
     global _TENANCY_CLASSES
     with _CLASSES_LOCK:
         _TENANCY_CLASSES = _TENANCY_CLASSES.with_item(cls)
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionClasses:
+    """every collection class the four class registries hold, as one value: what :func:`restore_collection_classes`
+    puts back.
+
+    A test harness holds a test module's own classes to that module's tests
+    (``threetears.core.testing.declaration_isolation``): the registries are per process, so a class one test module
+    defines at import naming a table (``role_assignments``, keyed by ``id``) answered for that table in every other
+    module the same process collects: two classes disagreeing, :func:`primary_key_of_table` gave None, and acl's
+    namespace delete read no grant it cascades to (CI's integration step, 2026-11-30).
+
+    :ivar generation: :func:`note_generation_class`'s
+    :ivar l2_first: :func:`note_l2_first_class`'s
+    :ivar schema: :func:`note_schema_class`'s
+    :ivar tenancy: :func:`note_tenancy_class`'s
+    """
+
+    generation: FrozenWeakSet[type]
+    l2_first: FrozenWeakSet[type]
+    schema: FrozenWeakSet[type]
+    tenancy: FrozenWeakSet[type]
+
+
+def collection_classes() -> CollectionClasses:
+    """every class the registries hold now, as one value.
+
+    :return: the registries
+    :rtype: CollectionClasses
+    """
+    with _CLASSES_LOCK:
+        return CollectionClasses(_GENERATION_CLASSES, _L2_FIRST_CLASSES, _SCHEMA_CLASSES, _TENANCY_CLASSES)
+
+
+def restore_collection_classes(saved: CollectionClasses) -> None:
+    """put back the registries :func:`collection_classes` returned, dropping every class noted since.
+
+    :param saved: the registries to put back
+    :ptype saved: CollectionClasses
+    :return: nothing
+    :rtype: None
+    """
+    global _GENERATION_CLASSES, _L2_FIRST_CLASSES, _SCHEMA_CLASSES, _TENANCY_CLASSES
+    with _CLASSES_LOCK:
+        _GENERATION_CLASSES, _L2_FIRST_CLASSES, _SCHEMA_CLASSES, _TENANCY_CLASSES = (
+            saved.generation,
+            saved.l2_first,
+            saved.schema,
+            saved.tenancy,
+        )
 
 
 def tenancy_of_table(table_name: str) -> Tenancy:
@@ -993,6 +1139,8 @@ async def advance_for_write(
     unconfirmed_delta_file: str | None = None,
     unconfirmed_writer: str | None = None,
     repair: bool = True,
+    s_min: int | None = None,
+    cleanup_floor: int | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1013,7 +1161,7 @@ async def advance_for_write(
     :ptype keys_unknown: bool
     :param tenancy: the table's tenancy, for a writer that knows it otherwise than by a class it imported: a table
         switched on by its trigger alone, which no class here declares, lives in the schema its write ran in
-        (:func:`~threetears.core.collections.lost_writes.tables_switched_by_trigger`), so it is
+        (:func:`~threetears.core.collections.lost_writes.tables_switched_by_epoch`), so it is
         :data:`~threetears.core.tenancy.TENANT_BY_SCHEMA`. ``None`` reads the classes (:func:`tenancy_of_table`)
     :ptype tenancy: Tenancy | None
     :param partition: for a whole-table change that is a load from files, the columns its rows hold and their values
@@ -1048,6 +1196,15 @@ async def advance_for_write(
         for an advance whose failure the caller answers itself, so no retry lands after it (a load's intent record,
         whose failure stops the load before its first commit)
     :ptype repair: bool
+    :param s_min: the commit's lowest row epoch (``EpochChange.s_min``), named by every record of the advance: the
+        broker passes the one its commit request named (``COMMIT_S_MIN_FIELD``); ``None`` takes the one the commit
+        being settled in this context named (``naming_commit_s_min``); a write that joined no transaction, the lowest
+        stamp its statements carried (``taken_statement_stamp``); none when none is named
+    :ptype s_min: int | None
+    :param cleanup_floor: the write was quiet-time cleanup's own delete (``EpochChange.cleanup_floor``): the broker
+        passes the floor its request named (``CLEANUP_FLOOR_FIELD``); ``None`` takes the enclosing ``cleanup_deleting``
+        block's (``advance_recording``), none outside one
+    :ptype cleanup_floor: int | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1072,6 +1229,11 @@ async def advance_for_write(
         if unconfirmed_delta_file is not None
         else named_unconfirmed_delta_files().get(table_name)
     )
+    # a one-statement stamped write is its own commit, so its record names its own stamp (taken_statement_stamp); a
+    # transaction's commit names its lowest (naming_commit_s_min). Taken either way, so the next advance starts afresh
+    statement = taken_statement_stamp(table_name)
+    committed = named_commit_s_min()
+    lowest = s_min if s_min is not None else committed if committed is not None else statement
     token = await advance_recording(
         source,
         table_name,
@@ -1088,115 +1250,11 @@ async def advance_for_write(
         unconfirmed_delta_file=unconfirmed,
         unconfirmed_writer=unconfirmed_writer if unconfirmed is not None else None,
         repair=repair,
+        s_min=lowest,
+        cleanup_floor=cleanup_floor,
     )
     if isinstance(token, str) and token:
         # a commit settling in this context collects it: a writer folds its delta files by the generation it wrote
         # (CallerTransaction.committed_generations)
         note_advanced_generation(table_name, token)
     return token
-
-
-@dataclass(frozen=True, slots=True)
-class NotedTable:
-    """a table whose writes leave a change note in L3, and the columns its note names.
-
-    :ivar table: the table
-    :ivar keys: its primary-key columns, in declared order
-    :ivar columns: its declared invalidation columns, which a note carries as a row broadcast does
-    :ivar tenancy: which tenant its rows belong to (:mod:`threetears.core.tenancy`), whose token each note
-        carries
-    """
-
-    table: str
-    keys: tuple[str, ...]
-    columns: tuple[str, ...] = ()
-    tenancy: Tenancy = TENANCY_UNDECLARED
-
-
-def _declared_key(cls: type) -> tuple[str, ...] | None:
-    """the primary key a collection class declares, or ``None`` when it declares none readable.
-
-    :param cls: the collection class
-    :ptype cls: type
-    :return: the columns in declared order
-    :rtype: tuple[str, ...] | None
-    """
-    declared = getattr(cls, "primary_key_column", None)
-    if isinstance(declared, str):
-        return (declared,)
-    if isinstance(declared, tuple) and declared and all(isinstance(column, str) for column in declared):
-        return declared
-    return None
-
-
-def noted_tables() -> tuple[NotedTable, ...]:
-    """every table whose epochs go into the change log, with the key and columns its change note names.
-
-    The tables of every class this process defined that carries a write generation, caches absences
-    (:func:`tables_with_write_generation`) or commits L2-first (:func:`written_l2_first`): each of
-    their L3 writes leaves a note in its own transaction
-    (:mod:`~threetears.core.collections.change_notes`). A table two classes name with different keys, or
-    whose class names it per instance, is left out: no one trigger can name its rows. Two classes naming
-    one table with one key carry every invalidation column either declares.
-
-    :return: the tables, in table order
-    :rtype: tuple[NotedTable, ...]
-    """
-    keys_of: dict[str, set[tuple[str, ...]]] = {}
-    columns_of: dict[str, dict[str, None]] = {}
-    tenancy_of: dict[str, Tenancy] = {}
-    for cls in [*list(_GENERATION_CLASSES), *list(_L2_FIRST_CLASSES)]:
-        name = table_named_by_class(cls)
-        keys = _declared_key(cls)
-        if name is None or keys is None:
-            continue
-        keys_of.setdefault(name, set()).add(keys)
-        tenancy = getattr(cls, "tenancy", None)
-        if isinstance(tenancy, Tenancy) and tenancy.kind != "undeclared":
-            tenancy_of.setdefault(name, tenancy)
-        declared = getattr(cls, "invalidation_columns", ())
-        for column in declared if isinstance(declared, tuple) else ():
-            if isinstance(column, str):
-                columns_of.setdefault(name, {})[column] = None
-    return tuple(
-        NotedTable(
-            table=name,
-            keys=next(iter(keys)),
-            columns=tuple(columns_of.get(name, {})),
-            tenancy=tenancy_of.get(name, TENANCY_UNDECLARED),
-        )
-        for name, keys in sorted(keys_of.items())
-        if len(keys) == 1
-    )
-
-
-def switched_tables_not_noted() -> dict[str, str]:
-    """every table with a write generation that :func:`noted_tables` leaves out, with why: the tables whose missed
-    writes the change notes can never name.
-
-    Each switched-on table's lost advance is announced from its notes (:mod:`threetears.core.collections.lost_writes`);
-    one with no note trigger leaves nothing to announce from, and the migration runner refuses to create it switched on
-    (``switched_tables_without_notes``). The enforcement census (``threetears.enforcement.collection_census``) lists these
-    so none ships silently.
-
-    :return: ``table -> why``, in table order: classes naming it with different keys, or no class naming a key readable
-        off the class
-    :rtype: dict[str, str]
-    """
-    noted = {entry.table for entry in noted_tables()}
-    keys_of: dict[str, dict[str, tuple[str, ...] | None]] = {}
-    for cls in [*list(_GENERATION_CLASSES), *list(_L2_FIRST_CLASSES)]:
-        name = table_named_by_class(cls)
-        if name is not None:
-            keys_of.setdefault(name, {})[f"{cls.__module__}.{cls.__qualname__}"] = _declared_key(cls)
-    found: dict[str, str] = {}
-    for table in sorted(tables_with_write_generation() - noted):
-        declared = keys_of.get(table, {})
-        keys = {key for key in declared.values() if key is not None}
-        if len(keys) > 1:
-            found[table] = "its classes declare different keys: " + ", ".join(
-                f"{name} {list(key) if key is not None else None}" for name, key in sorted(declared.items())
-            )
-        else:
-            found[table] = "no class declares a primary key readable off the class: " + ", ".join(sorted(declared))
-    return found

@@ -207,6 +207,15 @@ def _run_of(texts: Sequence[str], states: bytes, firsts: array[int], writes: tup
 #: the buffer's runs when it holds nothing
 _NO_RUNS: Final[tuple[_Run, ...]] = ()
 
+#: the writes one turn of :meth:`WriteBuffer.ack_many` acknowledges: a few milliseconds of bisection a slice at 100,000
+#: keys held (an ack's lookup 8 us), and one L1 transaction a slice
+_ACKED_PER_TURN: Final = 512
+
+#: the durable rows one turn of :meth:`WriteBuffer.drain` decodes: decoded all in one turn, a drain of 33,786 rows held
+#: the loop 0.30 s (the loop-stall guard, markpace-mbp in a whole collections run, 2026-11-25), 5 of 9 samples in the
+#: rows' JSON decode
+_DRAINED_PER_TURN: Final = 512
+
 
 def _merged(older: _Run, newer: _Run, *, oldest: bool) -> _Run:
     """``older`` and ``newer`` as one run: a merge of two sorted runs, ``newer``'s entry kept where both hold a key.
@@ -284,8 +293,9 @@ class WriteBuffer:
     the runs stay logarithmic in the keys held and an entry is copied a logarithmic number of times over its life,
     never every key at each change. A key's newest entry is the one in the newest run holding it, found by bisection
     of each run. A drain merges every run into one, newest first. A claim is the entry's state byte: a newer write's
-    entry is pending, which is what releases the claim. Every change replaces the tuple whole under the buffer's lock,
-    with no await between its read and its replacement.
+    entry is pending, which is what releases the claim. Every change replaces the tuple whole under the buffer's lock;
+    every method that changes it holds the lock from its read to its replacement, so a drain may await (its L1 read on
+    a thread, its claim a slice a turn) and no other change lands between.
 
     Measured (2026-11-23, M-series, one coroutine; the dict it replaced in brackets): at 10,000 keys an add costs
     9 us (1.2), an ack 3.5 us (0.5) and a drain 3.5 ms (1.1); at 100,000 keys an add 12 us (0.7), an ack 8 us (0.5), a
@@ -467,6 +477,22 @@ class WriteBuffer:
         :rtype: list[PendingWrite]
         """
         async with self._lock:
+            l1 = self._l1
+            # function-local: the durable rows, every one (none without an L1)
+            rows: list[dict[str, Any]] = []
+            if l1 is not None:
+                # read on a thread: the statement and its rows' objects are the drain's IO, and on the loop a buffer of
+                # 33,786 rows held it 0.1 s of a 0.30-0.46 s turn (the loop-stall guard, brooks-5950x and brooks-nas,
+                # 2026-11-25). Under the buffer's lock, as ack_many's deletes: no add writes a row between
+                rows = await asyncio.to_thread(
+                    lambda: whole_read(
+                        l1.execute_query("SELECT * FROM write_buffer"),
+                        kind="drain",
+                        reason="the process's own write buffer (L1, never L3): every pending write is claimed to flush",
+                        ruling="Pace 2026-11-12: a drain of a process-local buffer reads it whole (declared kind drain)",
+                        proof="packages/core/tests/unit/collections/test_write_buffer_typed_recovery.py::test_drain_reads_only_the_process_local_write_buffer",
+                    )
+                )
             # newest first: the runs grow toward the oldest, so each merge copies about the entries merged so far and
             # the whole drain about twice the buffer's (oldest first copied the oldest run once a run: 25x, at 100,000)
             runs = self._runs
@@ -479,33 +505,19 @@ class WriteBuffer:
             states = bytearray(run.states)
             claimed: list[PendingWrite] = []
             recovered: list[str] = []
-            if self._l1 is not None:
-                rows = whole_read(
-                    self._l1.execute_query("SELECT * FROM write_buffer"),
-                    kind="drain",
-                    reason="the process's own write buffer (L1, never L3): every pending write is claimed to flush",
-                    ruling="Pace 2026-11-12: a drain of a process-local buffer reads it whole (declared kind drain)",
-                    proof="packages/core/tests/unit/collections/test_write_buffer_typed_recovery.py::test_drain_reads_only_the_process_local_write_buffer",
-                )
-                for row in rows:
+            # function-local: the durable rows this drain claims, decoded once the claim is made (below)
+            taken: list[dict[str, Any]] = []
+            if l1 is not None:
+                for index, row in enumerate(rows):
+                    if index and not index % _CLAIMED_PER_TURN:
+                        # a slice of the claim a turn (each a bisection of the run, 4 us), under the lock: nothing of
+                        # the buffer changes between slices, and the loop answers everything else
+                        await asyncio.sleep(0)
                     text = _buffer_text(self._key(row["table_name"], row["entity_id"]))
                     at = run.find(text)
                     if at >= 0 and states[at] in (_CLAIMED, _RECOVERED):
                         continue
-                    raw_data = row["data"]
-                    parsed_data = (
-                        _decoded_row(row["table_name"], row["entity_id"], raw_data, decode)
-                        if isinstance(raw_data, str)
-                        else raw_data
-                    )
-                    claimed.append(
-                        PendingWrite(
-                            table_name=row["table_name"],
-                            entity_id=row["entity_id"],
-                            data=parsed_data,
-                            retries=row["retries"],
-                        )
-                    )
+                    taken.append(row)
                     if at < 0 or states[at] == _GONE:
                         recovered.append(text)
                     else:
@@ -519,6 +531,9 @@ class WriteBuffer:
                     assert write is not None  # narrow: a pending entry carries its write
                     claimed.append(write)
                     states[at] = _CLAIMED
+            if self._runs is not runs:
+                # the claim's slices let the loop run, under the lock: every change of the runs holds it, so none lands
+                raise RuntimeError("the write buffer's runs changed during a drain, under its lock")
             self._runs = (
                 (_Run(keys=run.keys, offsets=run.offsets, states=bytes(states), firsts=run.firsts, writes=run.writes),)
                 if run.writes
@@ -527,7 +542,26 @@ class WriteBuffer:
             for text in recovered:
                 self._append(text, _RECOVERED, None, self._next_first)
                 self._next_first += 1
-            return claimed
+        # the claim is made whole above, under the lock; the claimed rows' text is decoded after it, a slice a turn, so
+        # the loop answers everything else between slices: the decode touches nothing of the buffer's
+        for index, row in enumerate(taken):
+            if index and not index % _DRAINED_PER_TURN:
+                await asyncio.sleep(0)
+            raw_data = row["data"]
+            parsed_data = (
+                _decoded_row(row["table_name"], row["entity_id"], raw_data, decode)
+                if isinstance(raw_data, str)
+                else raw_data
+            )
+            claimed.append(
+                PendingWrite(
+                    table_name=row["table_name"],
+                    entity_id=row["entity_id"],
+                    data=parsed_data,
+                    retries=row["retries"],
+                )
+            )
+        return claimed
 
     async def ack(self, table_name: str, entity_id: Any) -> None:
         """Evict a durably-persisted write once its L3 write is acked.
@@ -554,6 +588,67 @@ class WriteBuffer:
             if self._l1 is not None:
                 l1_key = f"{table_name}:{entity_id}"
                 self._l1.delete_by_id("write_buffer", l1_key, primary_key="key")
+
+    async def ack_many(self, writes: Sequence[PendingWrite]) -> None:
+        """:meth:`ack` each of ``writes``, version-guarded alike: a flush's batch, committed in one transaction.
+
+        A slice of :data:`_ACKED_PER_TURN` writes a turn, the loop answering everything else between: each run's state
+        bytes copied once a slice, not once a write, and their durable rows deleted in one L1 transaction a slice, on a
+        thread. Why: acked a write at a time, a batch copied its run's states a write (quadratic) and deleted its L1 rows
+        a transaction a write, all in one turn of the loop: a drain of every write the buffer held, acked at once.
+
+        :param writes: the writes the durable tier took
+        :ptype writes: Sequence[PendingWrite]
+        :return: nothing
+        :rtype: None
+        """
+        for start in range(0, len(writes), _ACKED_PER_TURN):
+            if start:
+                await asyncio.sleep(0)
+            async with self._lock:
+                durable = self._ack_locked(writes[start : start + _ACKED_PER_TURN])
+                if durable and self._l1 is not None:
+                    # under the lock, as ack's: a newer write's durable row written after this would be deleted with it
+                    await asyncio.to_thread(self._l1.delete_many_by_id, "write_buffer", durable, "key")
+
+    def _ack_locked(self, writes: Sequence[PendingWrite]) -> list[str]:
+        """mark each of ``writes`` gone that is still the claim a drain made; caller MUST hold ``self._lock``.
+
+        :param writes: the writes
+        :ptype writes: Sequence[PendingWrite]
+        :return: the durable row keys of those marked gone
+        :rtype: list[str]
+        """
+        runs = self._runs
+        # function-local: each run touched, its state bytes as marked so far
+        marked: dict[int, bytearray] = {}
+        seen: set[str] = set()
+        durable: list[str] = []
+        for write in writes:
+            text = _buffer_text(self._key(write.table_name, write.entity_id))
+            if text in seen:
+                continue  # acked already in this slice: gone, as a second ack would find it
+            seen.add(text)
+            newest = self._newest(text)
+            if newest is None or newest.state not in (_CLAIMED, _RECOVERED):
+                continue
+            if newest.state == _CLAIMED:
+                self._held -= 1
+            states = marked.get(newest.run)
+            if states is None:
+                states = marked[newest.run] = bytearray(runs[newest.run].states)
+            states[newest.row] = _GONE
+            durable.append(f"{write.table_name}:{write.entity_id}")
+        if marked:
+            self._runs = tuple(
+                run
+                if at not in marked
+                else _Run(
+                    keys=run.keys, offsets=run.offsets, states=bytes(marked[at]), firsts=run.firsts, writes=run.writes
+                )
+                for at, run in enumerate(runs)
+            )
+        return durable
 
     async def re_enqueue(self, table_name: str, entity_id: Any, data: dict[str, Any], retries: int) -> bool:
         """Return a failed write to the buffer for a later retry, version-guarded.
@@ -615,6 +710,13 @@ class WriteBuffer:
     def pending_count(self) -> int:
         """Return the number of pending writes in the buffer."""
         return self._held
+
+
+#: the durable rows one turn of :meth:`WriteBuffer.drain` claims: each a key text and a bisection of the drained run
+#: (4.2 us at 33,786 keys, M-series), so a slice is about 2 ms of the loop. Claimed all in one turn, a drain of 33,786
+#: rows held the loop 0.30-0.46 s with its L1 read (the loop-stall guard, brooks-5950x and brooks-nas, 2026-11-25),
+#: most samples in the bisection (packed_keys.find_sorted)
+_CLAIMED_PER_TURN: Final = 512
 
 
 def _decoded_row(
@@ -1150,8 +1252,7 @@ async def flush_pending(
                 # transaction committed -> now safe to evict the whole batch.
                 # ack is version-guarded, so any write that coalesced in during
                 # the commit window is preserved for the next cycle.
-                for pw in fresh:
-                    await write_buffer.ack(pw.table_name, pw.entity_id)
+                await write_buffer.ack_many(fresh)
             except TransactionTooLargeError as exc:
                 # the store cannot carry this batch as one unit (a git change set over the broker's request size,
                 # refused before it was sent): nothing was written, and one write per entity is the expected answer

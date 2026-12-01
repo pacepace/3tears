@@ -3,15 +3,16 @@ direct delete keeps.
 
 Over the SQLite L3 (a real transaction), a schema-backed collection's delete commits with the caller's transaction and
 rolls back with it. Each refusal is a collection whose direct delete does something a caller's transaction cannot:
-announce its delete cascades after its own commit, advance a cached absence, commit L2 first or defer its L3 write,
-delete its own way (an overridden ``delete_from_store``), or keep no L3 at all. A connection no ``CallerTransaction``
-opened is refused too.
+advance a cached absence, commit L2 first or defer its L3 write, delete its own way (an overridden
+``delete_from_store``), or keep no L3 at all. A connection no ``CallerTransaction`` opened is refused too. A collection
+that declares delete cascades is not refused: its cascade is read and announced once the transaction commits
+(``test_delete_joins_caller_transaction.py``).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,6 @@ from threetears.core.backends import SqliteL3Backend
 from threetears.core.cache import SQLiteBackend
 from threetears.core.collections import NO_L2
 from threetears.core.collections.caller_transaction import CallerTransaction
-from threetears.core.collections.delete_cascade import DeleteCascade
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
@@ -66,10 +66,6 @@ class _L2FirstNotes(Notes):  # type: ignore[valid-type,misc]
     @property
     def writes_l2_first(self) -> bool:
         return True
-
-
-class _CascadingNotes(Notes):  # type: ignore[valid-type,misc]
-    delete_cascades = (DeleteCascade(child_table="note_links", child_column="note_id", action="CASCADE"),)
 
 
 @pytest.fixture
@@ -124,7 +120,6 @@ async def test_a_delete_rolls_back_with_the_callers_transaction(store: SqliteL3B
         pytest.param(_OwnDeleteNotes, "deletes its own way", id="overridden-delete_from_store"),
         pytest.param(_AbsenceCachingNotes, "caches absences", id="absence-caching"),
         pytest.param(_L2FirstNotes, "L2-first", id="l2-first"),
-        pytest.param(_CascadingNotes, "delete cascades", id="delete-cascades"),
     ],
 )
 async def test_a_collection_that_cannot_keep_a_direct_deletes_obligations_refuses_conn(
@@ -213,10 +208,11 @@ async def test_a_durable_store_collection_that_deletes_its_own_way_refuses_conn(
     assert await store.fetch_one("notes", {"id": "a"}) is not None
 
 
-async def test_a_durable_store_collection_enrolls_the_row_before_it_goes_for_its_invalidation_columns(
-    store: SqliteL3Backend, monkeypatch: pytest.MonkeyPatch
+async def test_a_durable_store_collection_announces_the_row_before_it_goes_for_its_invalidation_columns(
+    store: SqliteL3Backend,
 ) -> None:
-    """the eviction's broadcast carries the declared columns of the row removed, read on the caller's transaction."""
+    """the eviction's broadcast carries the declared columns of the row removed, read on the caller's transaction, and
+    goes once the transaction has committed."""
     from threetears.core.collections.durable_store import DurableStoreCollection
     from threetears.core.entities.base import BaseEntity
 
@@ -234,19 +230,21 @@ async def test_a_durable_store_collection_enrolls_the_row_before_it_goes_for_its
         def entity_class(self) -> type[BaseEntity]:
             return BaseEntity
 
-    enrolled: list[tuple[Any, dict[str, Any] | None]] = []
-    original = CallerTransaction.enroll
+    announced: list[tuple[Any, dict[str, Any] | None]] = []
 
-    def enroll(self: CallerTransaction, collection: Any, entity_id: Any, *, row: dict[str, Any] | None = None) -> None:
-        enrolled.append((entity_id, row))
-        original(self, collection, entity_id, row=row)
+    class _Announcing(_Docs):
+        async def invalidate_cache_many(
+            self, entity_ids: Sequence[Any], *, rows: Sequence[dict[str, Any] | None] | None = None
+        ) -> None:
+            announced.extend(zip(entity_ids, rows or [None] * len(entity_ids), strict=True))
+            await super().invalidate_cache_many(entity_ids, rows=rows)
 
-    monkeypatch.setattr(CallerTransaction, "enroll", enroll)
     built = CollectionRegistry()
     built.configure(l3_pool=store)
-    docs = _Docs(built, DefaultCoreConfig(), store, nats_client=None)
+    docs = _Announcing(built, DefaultCoreConfig(), store, nats_client=None)
     await store.upsert("notes", _row("a"))
     async with store.acquire() as conn, CallerTransaction(conn):
         await docs.delete("a", conn=conn)
-    assert [(key, None if row is None else row["text"]) for key, row in enrolled] == [("a", "kept")]
+        assert announced == [], "announced before the transaction committed"
+    assert [(key, None if row is None else row["text"]) for key, row in announced] == [("a", "kept")]
     assert await store.fetch_one("notes", {"id": "a"}) is None

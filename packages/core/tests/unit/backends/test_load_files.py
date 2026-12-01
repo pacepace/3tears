@@ -26,7 +26,12 @@ import pytest
 from threetears.nats import Subject
 from threetears.nats.errors import RequestError
 
-from threetears.core.backends.broker_generation import BrokerGenerationSource
+from threetears.core.backends.broker_generation import (
+    LOAD_LANE_FIELD,
+    LOAD_WRITE_VERSION_FIELD,
+    STAMPS_EPOCH_FIELD,
+    BrokerGenerationSource,
+)
 from threetears.core.backends.nats_proxy import (
     CONSTRAINT_VIOLATION_ERROR_CODE,
     NatsProxyL3Backend,
@@ -50,7 +55,6 @@ from threetears.core.collections.schema_backed import (
     Column,
     TableSchema,
 )
-from threetears.core.ddl.change_notes import NOTE_REACH_SETTING, NOTE_WHOLE_SETTING
 from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
@@ -140,7 +144,10 @@ async def test_a_load_sends_one_request_carrying_every_field_of_the_contract() -
         "format",
         "rows_per_transaction",
         "timeout_ms",
+        STAMPS_EPOCH_FIELD,
     }
+    # a load the store did not stamp says so (test_stamp_wire)
+    assert body[STAMPS_EPOCH_FIELD] is False
     assert body["identity_token"] == "test-identity-token"
     assert body["namespace"] == "agents.agent-123"
     assert body["table"] == "lsf_rows"
@@ -332,6 +339,78 @@ async def test_a_sql_store_over_the_rail_loads_through_the_broker() -> None:
     assert [subject for subject, _ in broker.requests] == ["test.l3.load_files"]
 
 
+# -- a load under a writer lane: l3.load_lane_files ------------------------------------------------------------------
+
+
+async def test_a_lane_s_load_goes_on_its_own_door_naming_the_lane_and_its_write() -> None:
+    """Flips if a load under a writer lane goes on ``l3.load_files`` (which a hub before lanes takes, ignoring the
+    lane, and stamps the scopes' own rows), or its request does not name the lane and the write it is part of, or
+    carries anything else differently from a default-lane load's."""
+    broker = _Broker()
+    await _load(broker.proxy(), lane="lsf", write_version=4242)
+    await _load(broker.proxy())
+    [(laned_subject, laned), (subject, plain)] = broker.requests
+    assert laned_subject == "test.l3.load_lane_files" and subject == "test.l3.load_files"
+    assert laned[LOAD_LANE_FIELD] == "lsf" and laned[LOAD_WRITE_VERSION_FIELD] == 4242
+    assert LOAD_LANE_FIELD not in plain and LOAD_WRITE_VERSION_FIELD not in plain
+    differing = {name for name in set(laned) | set(plain) if laned.get(name) != plain.get(name)}
+    assert differing == {"correlation_id", LOAD_LANE_FIELD, LOAD_WRITE_VERSION_FIELD}
+
+
+async def test_a_lane_s_load_to_a_hub_before_lanes_is_refused_and_never_sent_on_the_default_door(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a lane's load that no broker answers (a hub before lanes serves no ``l3.load_lane_files``: no
+    responder, or the subject not granted) is retried on ``l3.load_files``, where it would be stamped as the default
+    lane's, or is not raised loudly."""
+    sent: list[str] = []
+
+    async def no_responder(*, subject: Subject, payload: bytes, timeout: timedelta | None = None) -> bytes:
+        sent.append(subject.path)
+        raise RequestError("no responders available for request")
+
+    nats = MagicMock()
+    nats.request_raw = AsyncMock(side_effect=no_responder)
+    proxy = NatsProxyL3Backend(
+        nats_client=nats, namespace_prefix="test", agent_id="agent-123", identity_token=lambda: "test-identity-token"
+    )
+    with pytest.raises(DataLayerUnavailableError, match="no responders"):
+        await _load(proxy, lane="lsf", write_version=7)
+    assert sent == ["test.l3.load_lane_files"]
+    assert any("predates lanes" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("lane", "match"), [({"lane": "lsf"}, "write_version"), ({"lane": "LSF|x", "write_version": 1}, "lane's name")]
+)
+async def test_a_lane_s_load_without_its_write_or_with_no_lane_s_name_is_refused_before_anything_is_sent(
+    lane: dict[str, Any], match: str
+) -> None:
+    broker = _Broker()
+    with pytest.raises(ValueError, match=match):
+        await _load(broker.proxy(), **lane)
+    assert broker.requests == []
+
+
+async def test_a_sql_store_over_the_rail_names_the_lane_only_for_a_lane_s_load() -> None:
+    """Flips if the store drops a load's lane on the way to the broker, or names one for a default-lane load (whose
+    request must stay exactly today's)."""
+    broker = _Broker()
+    store = SqlL3Backend(broker.proxy())
+    store.register_schema("lsf_rows", SCHEMA)
+    arguments: dict[str, Any] = {
+        "columns": ["geo", "votes"],
+        "constants": {"race": "r1"},
+        "rows_per_transaction": 50_000,
+        "timeout_ms": 60_000,
+    }
+    await store.load_files("lsf_rows", _FILES, lane="lsf", write_version=11, **arguments)
+    await store.load_files("lsf_rows", _FILES, **arguments)
+    [(laned_subject, laned), (subject, plain)] = broker.requests
+    assert laned_subject == "test.l3.load_lane_files" and (laned["lane"], laned["write_version"]) == ("lsf", 11)
+    assert subject == "test.l3.load_files" and "lane" not in plain and "write_version" not in plain
+
+
 async def test_a_sql_store_over_the_rail_names_the_load_s_key_prefixes_to_the_broker() -> None:
     broker = _Broker()
     store = SqlL3Backend(broker.proxy())
@@ -484,7 +563,7 @@ async def test_a_direct_load_copies_each_file_ordered_by_key_in_transactions_of_
     result = await _direct(_store(pool), files)
     assert result == LoadResult(row_count=4, files=(FileLoad(0, 3), FileLoad(1, 1)))
     assert [[len(records) for _, records, _ in copies] for copies in pool.committed] == [[2], [1], [1]]
-    assert pool.settings == [(NOTE_WHOLE_SETTING,)] * 3, "each transaction is marked whole for its change note"
+    assert pool.settings == [], "no transaction is marked whole: no change note is written since the ring retired"
     [(table, records, columns)] = pool.committed[0]
     assert table == "lsf_rows"
     assert columns == ["geo", "votes", "source_id", "race", "loaded_at"]
@@ -493,15 +572,13 @@ async def test_a_direct_load_copies_each_file_ordered_by_key_in_transactions_of_
     assert pool.committed[1][0][1] == [("g3", 0, _SOURCE, "r1", _WHEN)]
 
 
-async def test_a_direct_load_names_its_key_prefixes_for_each_transaction_s_whole_note(tmp_path: Path) -> None:
+async def test_a_direct_load_sets_no_note_setting_for_its_key_prefixes(tmp_path: Path) -> None:
+    """Flips if a direct load still names its key prefixes to a change note's session setting: no trigger reads it
+    since the ring retired, so it would be a statement a transaction for nothing."""
     pool = _Pool()
     files = [_parquet_file(tmp_path / "a.parquet", _geo_rows("g3", "g1", "g2"))]
     await _direct(_store(pool), files, key_prefixes=[{"race": "r1"}])
-    assert len(pool.settings) == 2, "one setting statement a transaction"
-    for setting in pool.settings:
-        assert setting[0] == NOTE_WHOLE_SETTING
-        assert setting[1] == NOTE_REACH_SETTING
-        assert json.loads(setting[2]) == {"prefixes": [{"race": "r1"}]}
+    assert pool.settings == []
 
 
 async def test_a_key_already_held_stops_the_load_at_that_transaction(tmp_path: Path) -> None:

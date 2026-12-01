@@ -159,7 +159,6 @@ class _FakeScheduleCollection(WakeScheduleCollection):
         ]
 
     async def delete(self, entity_id: Any, *, conn: Any = None) -> bool:
-        del conn
         self.rows.pop(entity_id, None)
         return True
 
@@ -221,7 +220,6 @@ class _FakeSubscriptionsCollection(WebhookSubscriptionCollection):
         ]
 
     async def delete(self, entity_id: Any, *, conn: Any = None) -> bool:
-        del conn
         self.rows.pop(entity_id, None)
         return True
 

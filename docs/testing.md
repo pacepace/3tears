@@ -148,7 +148,8 @@ every run for its own reasons, for example `env_build_failed` on every branch, o
 refused after the probe. Then set the repo variable `TESTAMENT_CI` to `off` (*Settings → Secrets
 and variables → Actions → Variables*) and re-run the checks. Delete it when the pool is back.
 
-**Releasing.** Unchanged: `release.yml` runs the GitHub shards and never uses the pool.
+**Releasing.** `release.yml` runs the unit gate on the pool only, both suites, and never falls back
+to the shards or a GitHub runner: with the pool down a release waits for it (`docs/releasing.md`).
 
 **On another machine.**
 - With no testament installed, `test.sh` runs locally, as it always has, and so does
@@ -172,7 +173,8 @@ CI's unit + enforcement suite takes one of two routes, and `check` is green only
 that ran to a verdict passed:
 
 - **The testament pool**, one job, `unit (testament pool)`, running
-  `./scripts/ci-unit-pool.sh run`. GitHub's runner only waits.
+  `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's
+  runner only waits.
 - **The GitHub shards** (above), otherwise.
 
 The `route` job chooses, with `./scripts/ci-unit-pool.sh route`. It takes the shards, without
@@ -197,14 +199,17 @@ OOMs its xdist workers (`ci-unit-tests.sh`'s header) and takes about two hours.
 | passes | failed: a test failed or errored, nothing collected, or any other refusal (`forbidden`, `upgrade_required`, ...) | the pool only | red |
 | passes | unreachable: `coordinator_unreachable`, `connection_lost`, `batches_lost` or `no_runner`, and no test failed; or the client could not be had, so nothing ran | the pool, then the shards | the shards' verdict |
 | passes | the job broke, timed out (75 min) or was cancelled | the pool only | red |
+| passes | passed or failed, and the `loop_timing` suite failed, or gave no verdict and its fallback on the job's runner failed or never ran | the pool, then the fallback if any | red |
+| passes | passed, and the `loop_timing` suite gave no verdict and its fallback passed | the pool, then the fallback | green, with a warning naming the fallback |
 | `route` itself broke | | nothing | red |
 
 A retryable ending (`coordinator_unreachable`, `connection_lost`, `batches_lost`) runs once more
 before it counts. A fallback found during the run starts the shards only once `unit-pool` ends, so
 that run takes the pool's time plus the shards'. A fallback is never silent: `route` or
 `unit (testament pool)` says why in an annotation and its job summary, and `check` names the route
-that ran and why in both. `tests/test_ci_unit_pool_script.py` pins the script's choices and
-`tests/enforcement/test_ci_unit_shards.py` runs `check`'s verdict against each row.
+that ran and why in both, and how the `loop_timing` suite ended. `tests/test_ci_unit_pool_script.py`
+pins the script's choices and `tests/enforcement/test_ci_unit_shards.py` runs `check`'s verdict
+against each row.
 
 **To take the shards on purpose**, set the repo's Actions variable `TESTAMENT_CI` to `off`
 (*Settings → Secrets and variables → Actions → Variables*); delete it to go back. The secret stays.
@@ -223,14 +228,25 @@ serving an earlier passing result on the same tree. Every difference from the sh
 - **Batches, not xdist workers.** The pool runs each batch with `-n 0`, its runners being the
   parallelism; the shards run `-n 4 --dist loadgroup` inside each session. An `xdist_group` still
   keeps its tests together on the pool.
-- **`loop_timing`** stays off the pool in CI. Its tests bound the event loop's lateness by wall
-  clock, and in a pool batch beside other work they fail on the runner's load, not the code
-  (#1140). The pool run passes `-m "not loop_timing"`, which testament narrows the manifest's
-  expression with rather than replacing it, and the same `unit (testament pool)` job then runs them
-  serially on its own runner (`./scripts/ci-unit-tests.sh --loop-timing`), as the `rest` shard
-  does. When the pool is lost mid-run it skips that step, since the shards run them. The manifest
-  leaves them out of every pool run too, so a local `test.sh` pool run never meets them;
-  `./scripts/ci-unit-tests.sh --loop-timing` runs them serially here.
+- **`loop_timing`** runs in its own pool suite. Its tests bound the event loop's lateness by wall
+  clock, and in a batch beside other work they fail on the runner's load, not the code (#1140).
+  The unit run passes `-m "not loop_timing"`, which testament narrows the manifest's expression
+  with rather than replacing it, and the same `unit (testament pool)` job then runs
+  `./scripts/ci-unit-pool.sh run loop_timing`: `testament run --suite loop_timing --fresh
+  --no-cache --no-fallback`, every package's and `tests/`' loop_timing tests, each batch alone on a
+  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It runs after
+  a unit verdict, passed or failed, so one failure does not hide the other; when the pool is lost
+  during the unit run it is skipped, since the shards run these tests in `rest`.
+  Why not GitHub's runner (2026-11-30): the tests are calibrated for a quiet host, and on GitHub's
+  shared 2-4 core runner one absolute bound cannot be met.
+  `test_copy_follower_stage_speed.py`'s wire-speed test took 12.95 s there against its 12.23 s
+  bound, and 8.0 s on the pool's runner.
+  **When the pool gives the suite no verdict** (lost, or `runners_loaded`: no quiet runner within the
+  coordinator's wait), the job runs the tests serially on its own runner instead
+  (`./scripts/ci-unit-tests.sh --loop-timing`), in a step named "FALLBACK", and that run's result is
+  the job's. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
+  unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
+  pass.
 - **`docker` and `secrets`** are left out on the pool; the shards collect them. Every `docker` test
   is also an integration test, so the shards leave it out too. The `secrets` tests outside the
   integration set (the live Claude CLI batch, the live Tavily call) skip on the shards, which have
@@ -294,6 +310,33 @@ counts each test once (its inventory times its typical duration), so it is the f
 run, and the one behind "evals is about four fifths": 13,904 s of 16,887 s (82%) on 2026-11-10.
 The unit suite is two testament suites, `default` and `loop_timing` (the event loop's wall-clock
 tests, one batch a runner: `testament run --suite loop_timing`); the areas divide both.
+A test belongs in `loop_timing` when its verdict rests on this host's time: a `HostTicker`, a loop turn bound by
+`turn_holds()`, a best-of-N by `best_seconds()`, a CPU bound by `best_cpu_seconds()` on a real clock, or a hand-timed
+ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
+of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
+(`tests/timing_suite.py`).
+
+**The loop-stall guard calibrates per host.** Every test, in every suite, fails when one turn of its
+event loop held the loop past 0.25 s of the loop thread's CPU (`threetears.core.testing.loop_stall`),
+naming the function that spent it. That 0.25 s is the reference host's: monad-1, quiet. In a shared
+suite (`default`, `integration`: batches beside other batches) the limit is 0.25 s x this host's
+factor, and so is a test's own `@pytest.mark.loop_stall_limit(seconds=...)`; in an exclusive suite (a
+test marked `loop_timing`) it is exactly 0.25 s.
+
+| | |
+|---|---|
+| the probe | ~4 ms: a Python pass over a dict of rows and two Arrow kernels, on the loop thread's CPU clock, before the first test and every 30 s, between tests (`threetears.core.testing.host_factor`) |
+| reference | 3.9 ms, monad-1 quiet (2026-11-26); 2.1 ms for the Python half alone, the probe of a process without pyarrow |
+| factor | max(1, median of the last 3 probes, each the best of 3 takes / 3.9 ms) |
+| cap | 4x: past it a turn over 1.0 s fails as "could not measure: this host spends N x the reference host's CPU...", never a pass and never a stall red |
+
+Why: a CPU clock skips the wait for a core, but the pool's oversubscribed runners (brooks-5950x, 30
+slots on 16 cores; brooks-nas, 12 on 6) still spent 1.4-3x the CPU of the quietest on the same
+tests (2026-11-26), so a turn of 0.08-0.25 s of reference work passed or failed by runner. A stall
+red says the limit it was held to: `the limit is 0.450 s on this host: 0.250 s x 1.80 (host factor
+1.80: the probe took 7.02 ms ...)`. `tests/enforcement/test_exclusive_suites_are_loop_timing.py`
+holds `.testament.toml` to it: every `exclusive = true` suite selects `loop_timing` tests, every
+other suite drops them.
 
 `platform` names its packages one by one rather than ending in a catch-all `packages/**`: a
 catch-all overlaps every area above it, and `areas check --strict` reports each overlap. A new
@@ -341,8 +384,8 @@ handover or a credentialed package; without the credential a `secrets` test skip
 and agent/acl against Postgres and NATS service containers.
 
 The evals render tests are not here. They need headless Chromium, not Docker, so they carry the
-`browser` marker and run in the unit suite: on the testament pool and on the GitHub evals shards of
-`ci.yml` and `release.yml` (above).
+`browser` marker and run in the unit suite: on the testament pool (CI and the release) and on
+`ci.yml`'s GitHub evals shards when CI falls back to them (above).
 A local run without Chromium skips them; `-m "not browser"` leaves them out.
 
 **Run them before any PR** (`check-all.sh` does, where the pool is reachable). Cross-pod behaviour lives entirely there.
@@ -360,7 +403,7 @@ process's `db_container` is then a one-node YugabyteDB cluster of its own, start
 | | |
 |---|---|
 | release | 2026.1.0.0-b118, the one production runs: `_YB_VERSION`, and `docker/testament.Dockerfile` copies its install tree from `yugabytedb/yugabyte` pinned by digest |
-| servers | `yb-master` and `yb-tserver`, with the settings `yugabyted` gave the local cluster every earlier proof ran on (one tablet per table, read committed, `yb_enable_cbo=on`, packed rows) |
+| servers | `yb-master` and `yb-tserver`, with the settings `yugabyted` gave the local cluster every earlier proof ran on (one tablet per table, read committed, `yb_enable_cbo=on`, packed rows); the tablet server holds 20% of its memory for tablets' overheads (`tablet_overhead_size_percentage`), a ceiling of 584 tablet replicas where its recommended 10% gave 292, which the root integration suite's one migrated schema passed |
 | address | a loopback address of the cluster's own (`127.x.y.z`, YugabyteDB's usual ports on it), so the batches in one container never share a port |
 | URL | `postgresql://yugabyte:yugabyte@<address>:5433/test`: YSQL authentication on, as in production |
 | start | about 7 s alone; a batch's tests then share the cluster, as they share a Postgres |
