@@ -48,6 +48,8 @@ partial".
 - Only a change that loads as is (a full's part files, a split table keyed by its scope, no pack, nothing computed or
   respelled) of a table held a part a state is landed so; a first load (no old copy) and every other shape apply in
   one job as before.
+- `shared_copy.ApplyPlan` gains `landing` and `landed` (both defaulted to none): a caller building a plan has
+  nothing to change.
 - Measured (`test_copy_whole_republish`, 12 states, a 16.6 MB copy, 1.4 MB a state): the store held at most 31.8 MB
   during the republish on 66e4a998d (the copy and the whole new table), 18.0 MB now (the copy and one state).
 
