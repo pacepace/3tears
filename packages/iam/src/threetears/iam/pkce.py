@@ -77,9 +77,25 @@ def generate_code_verifier() -> str:
     return secrets.token_urlsafe(_VERIFIER_BYTES)
 
 
-def create_challenge() -> PkceChallenge:
-    """Generate a fresh :class:`PkceChallenge` for an outbound authorization request."""
-    verifier = generate_code_verifier()
+def create_challenge(*, code_verifier: str | None = None) -> PkceChallenge:
+    """Build a :class:`PkceChallenge` for an outbound authorization request.
+
+    :param code_verifier: the verifier to derive the challenge from; a fresh
+        :func:`generate_code_verifier` by default. Supplied by a caller that owns its own id
+        source, or by a test that must repeat, so the request draws no randomness of its own.
+        Checked by :func:`validate_code_verifier`, and it must be as unpredictable as the
+        default: whoever can guess it can redeem an intercepted authorization code.
+    :ptype code_verifier: str | None
+    :return: the verifier and its S256 challenge.
+    :rtype: PkceChallenge
+    :raises PkceError: a supplied ``code_verifier`` is not 43-128 characters of the RFC 7636
+        unreserved charset.
+    """
+    if code_verifier is None:
+        verifier = generate_code_verifier()
+    else:
+        validate_code_verifier(code_verifier)
+        verifier = code_verifier
     return PkceChallenge(code_verifier=verifier, code_challenge=compute_s256_challenge(verifier))
 
 
