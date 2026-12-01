@@ -119,6 +119,10 @@ its version), and then:
   next writer before any reader abandoned it), withholds the same marks first, so the next commit moves only the scopes
   that write touches again.
 
+- *a load of it still landing* after that (a hub's ``load_files`` request in flight when its pod died: a load's touch
+  has no fence) marks its scopes withheld too (``ddl.row_epoch.touch_lane_marks``), and a lane's commit leaves
+  withheld any mark still pending by such a write (one whose touch raced the withhold), never moving it.
+
 A scope so withheld moves once a later write touches it and commits, as one a commit withheld does. Lanes only: the
 default lane's record is :data:`WHOLE`, the data's version, whose ``pending`` no reader reads. A write begun without it
 sends the statements it always sent; WHY on the record and not in the process: the abandon runs in a reader, and the
@@ -1473,6 +1477,15 @@ class ScopeEpochs:
         transaction.before_commit(lambda on, s_max: self._raise_last_epoch(on, [WHOLE], s_max))
         # a negative pending is a scope an earlier commit withheld and no write has touched since: it stays withheld
         touched = [row for row in rows if str(row["scope"]) != WHOLE and int(row["pending"]) > 0]
+        if lane is not None:
+            # a lane's mark pending by a write begun withheld whose writer is gone (its marks withheld by its abandon or
+            # the next begin: the module's "A write begun withheld"), touched by a load of it that landed after the
+            # withhold, stays withheld: never moved by another write's commit
+            gone = {-int(row["pending"]) for row in rows if int(row["pending"]) < 0}
+            late = {
+                str(row["scope"]) for row in touched if int(row["pending"]) != version and int(row["pending"]) in gone
+            }
+            holding = holding | {_held_scope(mark) for mark in late}
         pending = [row for row in touched if _held_scope(str(row["scope"])) not in holding]
         behind = [str(row["scope"]) for row in pending if int(row["epoch"]) >= epoch][:5]
         if behind:

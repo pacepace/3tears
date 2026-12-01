@@ -15,6 +15,10 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
 - An abandon of it (its writer's lease free) withholds every scope its lane's marks hold, each mark's `pending` set to
   the version negated, and commits it moving no scope. A later `begin` of its lane that supersedes it does the same
   first. Each such scope moves once a later write touches it and commits, as one a commit withheld does.
+- A load of such a write still landing after the withhold (a hub's `load_files` request in flight when its pod died)
+  marks its scopes withheld: `touch_lane_marks` reads it in its one statement (the write no longer in progress, and the
+  lane holding marks withheld at the version negated), so a load of any other write marks exactly as before. A lane's
+  commit leaves withheld any mark still pending by such a write (a touch that raced the withhold).
 - WHY (reports, local stack 2026-12-01): an LSF update's writer killed part way through its pages, a reader's
   `settled()` abandoned the write, which moved all 466 scopes it touched, and the pages showed its unrecorded senate run
   on 31 of 35 races. Begun withheld, the same kill left all 440 scopes withheld and the pages on the last whole runs.

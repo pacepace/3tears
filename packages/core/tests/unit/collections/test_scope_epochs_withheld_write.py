@@ -177,3 +177,35 @@ async def test_the_default_lane_cannot_begin_withheld() -> None:
     db, lease = EpochsDb(), _Lease()
     with pytest.raises(ValueError, match="names its lane"):
         await _begin(db, _epochs(db, lease), None, withheld=True)
+
+
+async def test_a_mark_pending_by_a_gone_withheld_write_is_never_moved_by_another_commit() -> None:
+    """Flips if a mark left pending by a write begun withheld after its abandon withheld its other marks (a load's
+    touch that raced the abandon, so it read the write still in progress) is moved by the next write's commit."""
+    db, lease = EpochsDb(), _Lease()
+    _, settled = await _settled_scopes(db, lease)
+    writer = _epochs(db, lease)
+    dead = await _begin(db, writer, LSF, withheld=True)
+    await _write(db, writer, dead, SCOPES[:1], LSF)
+    lease.held_keys.clear()
+    assert not isinstance(await _epochs(db, lease, lanes=()).settled(), Unsettled)
+    # the raced touch: the dead write's mark of another scope, pending by the write
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        await conn.execute(
+            'UPDATE "scope_epochs" SET pending = $1, date_updated = now() WHERE scope = $2',
+            dead,
+            f"*lane:{LSF}|{SCOPES[1]}",
+        )
+
+    lease.held_keys.add("writer")
+    version = await _begin(db, writer, LSF)
+    await _write(db, writer, version, SCOPES[2:], LSF)
+    epoch = await _commit(db, writer, version, LSF)
+
+    snapshot = await _epochs(db, lease, lanes=()).snapshot()
+    assert snapshot.epoch(SCOPES[2]) == epoch
+    assert {scope: snapshot.epoch(scope) for scope in SCOPES[:2]} == dict.fromkeys(SCOPES[:2], settled), (
+        "another write's commit moved a mark the gone withheld write left pending"
+    )
+    assert snapshot.withheld == frozenset(SCOPES[:2])

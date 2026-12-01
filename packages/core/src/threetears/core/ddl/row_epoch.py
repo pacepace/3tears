@@ -534,6 +534,14 @@ def _lane_touch_sql(quoted_table: str) -> str:
     leaves its marks pending, so the lane's next commit moves its scopes: its rows are heard either way, as ``touch``'s
     "a write that dies after committing some of its rows leaves them covered by the next write's epochs".
 
+    **A load of a write begun withheld whose writer is gone** (``ScopeEpochs``' "A write begun withheld") marks its
+    scopes withheld, never pending by the write: its marks land as the version negated, so no commit moves them. Such a
+    load is still landing after the write was abandoned or superseded (a hub's ``load_files`` request in flight when
+    its pod died), when the write is no longer the lane's write in progress and the lane holds marks the write's
+    abandon or the next ``begin`` withheld (``pending`` the version negated). Read in the statement itself: no statement
+    is added, and a load of any other write marks its scopes exactly as before (``GREATEST`` of a positive version and
+    what the mark holds). A mark another write holds pending keeps it; one withheld keeps the highest withholding.
+
     :param quoted_table: the scope epochs table, quoted
     :ptype quoted_table: str
     :return: the statement
@@ -541,10 +549,18 @@ def _lane_touch_sql(quoted_table: str) -> str:
     """
     t = quoted_table
     read_lock = _scopes_locked_first(t, "$2")
+    # the lane's record, from the first mark's key (every mark is ``<record>|<scope>``)
+    record = f"split_part(($2::text[])[1], '{LANE_MARK_SEPARATOR}', 1)"
+    gone_withheld = (
+        f"(NOT EXISTS (SELECT 1 FROM {t} AS r WHERE r.scope = {record} AND r.writing = $3::bigint) "
+        f"AND EXISTS (SELECT 1 FROM {t} AS m WHERE m.pending IS NOT NULL AND m.pending = -$3::bigint "
+        f"AND left(m.scope, length({record}) + 1) = {record} || '{LANE_MARK_SEPARATOR}'))"
+    )
     return (
         f"INSERT INTO {t} (scope, epoch, pending, last_epoch, date_created, date_updated) "  # noqa: S608 - a quoted identifier
-        f"SELECT unnest($2::text[]), 0, $3::bigint, $1::bigint, now(), now() {read_lock} ON CONFLICT (scope) DO UPDATE SET "
-        f"pending = GREATEST(COALESCE({t}.pending, 0), EXCLUDED.pending), "
+        f"SELECT unnest($2::text[]), 0, CASE WHEN {gone_withheld} THEN -$3::bigint ELSE $3::bigint END, $1::bigint, "
+        f"now(), now() {read_lock} ON CONFLICT (scope) DO UPDATE SET "
+        f"pending = GREATEST(COALESCE({t}.pending, EXCLUDED.pending), EXCLUDED.pending), "
         f"last_epoch = GREATEST(COALESCE({t}.last_epoch, 0), EXCLUDED.last_epoch), date_updated = now()"
     )
 
