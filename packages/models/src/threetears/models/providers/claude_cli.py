@@ -34,6 +34,15 @@ nothing; it answers with a placeholder no model turn ever reads. The tool-use bl
 ``AIMessage.tool_calls`` under the caller's own tool names, and the caller's next round arrives
 with the results as ordinary history.
 
+A tool call the model WRITES instead of making it (found live: a reply ending in a bare, unclosed
+``<invoke name="look_test">`` with ``<parameter>`` lines, sometimes under the CLI's own
+``mcp__langchain-tools__<name>``) ends the CLI's turn normally with no tool use, so the caller's
+loop took the markup as the answer and nothing ran. With ``recover_written_tool_calls=True`` such a
+call is handed back as a made one: under the caller's own tool name, on the last chunk of a stream
+as ``tool_call_chunks`` (the markup held off the stream until then), in ``tool_calls`` of an
+invoked answer. Only a reply with no tool use of its own, whose every written call names a bound
+tool, is promoted (:mod:`threetears.models.written_tool_calls`).
+
 One kind of call gets more turns: a call that asks for a schema and gives the model no tool but the
 CLI's own ``StructuredOutput`` (found live, in 0.55.0: about a third of one consumer's structured
 calls failed with ``error_max_turns``). The CLI does not constrain the model's output to the schema,
@@ -178,7 +187,7 @@ import html
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import MappingProxyType
 from typing import Any, Callable
@@ -206,7 +215,9 @@ from threetears.models.claude_cli_pool import (
 from threetears.models._claude_sdk_internals import cli_process_pid, spawn_clis_without_fork
 from threetears.models.errors import ModelProviderError, ModelRateLimitError, ModelRefusalError
 from threetears.models.providers._junk_tool_calls import drop_junk_tool_calls
+from threetears.models.providers._written_tool_calls_stream import WrittenToolCallStreamFilter
 from threetears.models.tool_name_translation import NameMangledToolProxy, build_name_translation
+from threetears.models.written_tool_calls import promote_written_tool_calls
 from threetears.tool_schema import self_contained_input_schema
 
 from threetears.observe import get_logger
@@ -257,6 +268,8 @@ _FORWARDED_KWARGS = frozenset(
         # either credential (see _SubscriptionChatModel.thinking / .effort).
         "thinking",
         "effort",
+        # Promote tool calls the model wrote out as text (see _SubscriptionChatModel's field).
+        "recover_written_tool_calls",
         # The CLI's own API retries and output cap, set through its environment (see
         # _SubscriptionChatModel.max_retries / .max_output_tokens). The anthropic factory forwards
         # max_retries only when a caller set it, so the CLI's default stands otherwise.
@@ -518,7 +531,7 @@ def _render_turn(message: BaseMessage, called: dict[str, str]) -> str:
     text = _content_text(message.content)
     named = ""
     if isinstance(message, AIMessage) and message.tool_calls:
-        calls = ", ".join(f"{tc['name']}({tc['args']})" for tc in message.tool_calls)
+        calls = ", ".join(f"{tc['name']}({json.dumps(tc['args'], default=str)})" for tc in message.tool_calls)
         text = f"{text}\n[Tool calls: {calls}]" if text else f"[Tool calls: {calls}]"
     elif isinstance(message, ToolMessage):
         name = message.name or called.get(message.tool_call_id) or "tool"
@@ -691,6 +704,26 @@ def _subscription_model_cls() -> type:
         # default. Declared here for the same reason as :attr:`tools`.
         max_retries: int | None = Field(default=None, strict=True, ge=0)
         max_output_tokens: int | None = Field(default=None, strict=True, gt=0)
+
+        # Make tool calls the model wrote out as text into real ones (see
+        # :mod:`threetears.models.written_tool_calls`). On this route the model is shown the caller's
+        # tools over MCP, and it sometimes writes ``<invoke name="...">`` -- under the tool's name or
+        # the CLI's ``mcp__<server>__<name>`` -- instead of calling one. A promoted call is handed
+        # back exactly as a made one is: under the name the caller bound, with a fresh id.
+        recover_written_tool_calls: bool = False
+
+        def _written_call_names(self) -> list[str]:
+            """The names the caller bound its tools under, when written calls are to be promoted.
+
+            :return: the names; empty when promotion is off or no tool is bound
+            :rtype: list[str]
+            """
+            if not self.recover_written_tool_calls:
+                return []
+            return [
+                bound.canonical_name if isinstance(bound, NameMangledToolProxy) else bound.name
+                for bound in (self._bound_tools or [])
+            ]
 
         def _build_options(self, **overrides: Any) -> Any:
             """Force ``tools`` from :attr:`tools`, and cut the CLI off from the host's Claude config.
@@ -1012,6 +1045,8 @@ def _subscription_model_cls() -> type:
                 usage_metadata=usage,
             )
             drop_junk_tool_calls(message)
+            if names := self._written_call_names():
+                promote_written_tool_calls(message, names)
             return message
 
         async def _astream(
@@ -1021,6 +1056,44 @@ def _subscription_model_cls() -> type:
             run_manager: AsyncCallbackManagerForLLMRun | None = None,
             **kwargs: Any,
         ) -> AsyncIterator[ChatGenerationChunk]:
+            """The CLI's stream, a tool call the model wrote out as text held back and promoted.
+
+            With ``recover_written_tool_calls`` off, no tool bound, or a schema asked for, this is
+            :meth:`_cli_stream` as it is. Otherwise each chunk goes through a
+            :class:`~threetears.models.providers._written_tool_calls_stream.WrittenToolCallStreamFilter`
+            before the run manager hears of it, so markup the filter holds back never reaches a
+            token callback, and a promoted call rides the last chunk's ``tool_call_chunks`` as a
+            made call does.
+            """
+            names = [] if "output_config" in kwargs else self._written_call_names()
+            if not names:
+                async for chunk in self._cli_stream(messages, stop, run_manager, **kwargs):
+                    yield chunk
+                return
+            written = WrittenToolCallStreamFilter(names)
+            stream = self._cli_stream(messages, stop, None, **kwargs)
+            try:
+                async for chunk in stream:
+                    for out in written.feed(chunk):
+                        # Text only, as the unfiltered stream reports: its last chunk, which hands
+                        # the calls back, is not reported either.
+                        if run_manager and out.text:
+                            await run_manager.on_llm_new_token(out.text, chunk=out)
+                        yield out
+                for out in written.finish():
+                    if run_manager and out.text:
+                        await run_manager.on_llm_new_token(out.text, chunk=out)
+                    yield out
+            finally:
+                await stream.aclose()
+
+        async def _cli_stream(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: AsyncCallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> AsyncGenerator[ChatGenerationChunk]:
             """Real token-level streaming, with the model's tool calls handed back on the last chunk.
 
             Reimplements the base class's query/receive loop rather than wrapping it --

@@ -60,6 +60,18 @@ _DEPENDENCY_FLOORS = (
         ),
     ),
     DependencyFloor(
+        package="packages/tool-contract",
+        allowed=("3tears-observe", "3tears-tool-schema"),
+        rationale=(
+            "the TearsTool contract installable on its own: a host that serves its tools locally -- over MCP, with "
+            "no platform behind it -- takes TearsTool, ToolResult and MCPToolDefinition and must not install a NATS "
+            "client, a Postgres driver, LangGraph or LangChain, which 3tears-agent-tools' base pulls. TearsTool.run "
+            "reports a coercion fallback through observe's contain() and reads declared types through tool-schema; "
+            "the REST face's type comes from core for type checking only. The MCP face rides the [mcp] extra. "
+            "tests/enforcement/test_tool_contract_installs_light.py checks what the lock resolves an install to"
+        ),
+    ),
+    DependencyFloor(
         package="packages/iam",
         allowed=(
             "3tears-observe",
@@ -82,6 +94,32 @@ _DEPENDENCY_FLOORS = (
             "checking only; and agent-acl, needed for one six-member enum, is replaced by the "
             "dependency-free interfaces package that holds it. As hard dependencies they put sqlalchemy, "
             "asyncpg, nats-py and nkeys into every install, though the base modules load none of them"
+        ),
+    ),
+    DependencyFloor(
+        package="packages/conversations",
+        allowed=(
+            "3tears",
+            "3tears-agent-acl",
+            "3tears-agent-audit",
+            "3tears-interfaces",
+            "3tears-langgraph",
+            "3tears-observe",
+            "3tears-scheduled-jobs",
+            "asyncpg",
+            "langchain",
+            "langchain-core",
+            "pydantic",
+        ),
+        rationale=(
+            "owner ruling 2026-11-24: the conversation-request broker (approvals, questions and messages, "
+            "docs/conversation-requests-design.md) lives in this package, not a new one, and it is the "
+            "package's core path: every request is audited (agent-audit), times out through a scheduled job "
+            "(scheduled-jobs), reads the confirmation rule a tool declares (interfaces), builds the stock "
+            "HumanInTheLoopMiddleware map (langchain), reads its NATS bodies as tolerant pydantic models, and "
+            "refuses a second answer through the answers table's primary key (asyncpg's UniqueViolationError). "
+            "langchain, pydantic and asyncpg were already in the closure through langgraph and core, so the "
+            "install grows by agent-audit and scheduled-jobs only"
         ),
     ),
     DependencyFloor(
@@ -211,6 +249,7 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "3tears-nats",
             "3tears-observe",
             "3tears-search",
+            "3tears-tool-contract",
             "3tears-tool-schema",
             "langchain-core",
             "httpx",
@@ -269,16 +308,6 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "3tears-observe",
             "pydantic",
             "sqlalchemy",
-        ),
-    ),
-    (
-        "packages/conversations",
-        (
-            "3tears",
-            "3tears-agent-acl",
-            "3tears-langgraph",
-            "3tears-observe",
-            "langchain-core",
         ),
     ),
     (

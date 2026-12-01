@@ -266,7 +266,7 @@ async def _round_trip(published: PublishedCopy) -> None:
 @pytest.mark.loop_timing
 async def test_stage_whole_speed_at_real_size(db: _Db) -> None:
     """a cold start, end to end (CopyFollower.warm and the catch-up that applies it): the whole read of the table from
-    L3 declared in CopyFollower._stage_cold_start (and its twins _stage_schema_change and _stage_legacy_whole_record,
+    L3 declared in CopyFollower._stage_cold_start (and its twin _stage_schema_change,
     the same read), which CopyFollower._stage_whole stages, and the one apply (DuckDBBackend.apply_staged, its declared
     empty of the table and the rows' copy-in), within 2x a bare keyset
     read of the same pages and their copy-in to DuckDB (the work a cold start must do: the rows read, and held)."""
@@ -427,7 +427,7 @@ async def test_checkpoint_stage_speed_at_real_size() -> None:
 @pytest.mark.loop_timing
 async def test_checkpoint_whole_write_speed_at_real_size() -> None:
     """a checkpoint write at a table's cold start, whose whole read of the copy is copy_checkpoint._batches_cold_start
-    (the same statement _batches_schema_change and _batches_rolling_upgrade run), within 2x the bare read of the same
+    (the same statement _batches_schema_change runs), within 2x the bare read of the same
     rows and their encoding as the same parts, at a query worker's share (one thread), plus a trivial job's round trip
     to the worker.
 

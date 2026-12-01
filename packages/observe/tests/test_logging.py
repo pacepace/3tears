@@ -118,6 +118,12 @@ class TestContextFormatter:
         assert "[conv:conv-3]" in output
         assert "hello" in output
 
+    def test_timestamp_is_the_records_own_created_instant(self) -> None:
+        record = logging.LogRecord("test", logging.INFO, "test.py", 1, "hello", None, None)
+        record.created = 1_700_000_000.123456  # 2023-11-14T22:13:20.123Z
+        output = ContextFormatter(use_color=False).format(record)
+        assert output.startswith("INFO 2023-11-14T22:13:20.123Z ")
+
     def test_format_says_which_process_wrote_the_line_when_asked(self) -> None:
         import os
 

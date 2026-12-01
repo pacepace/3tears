@@ -1,4 +1,4 @@
-// @3tears/web-suggest 0.96.0: contract 1, session 1 and the picker, in one file that imports nothing. MIT.
+// @3tears/web-suggest 0.97.0: contract 1, session 1 and the picker, in one file that imports nothing. MIT.
 // Made by build.js from src/ in web/packages/suggest of https://github.com/pacepace/3tears; do not edit.
 
 // --- contract ---

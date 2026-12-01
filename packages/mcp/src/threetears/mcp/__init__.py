@@ -13,8 +13,16 @@ modules:
   (:class:`McpHttpTransport`, :func:`build_mcp_http_app`, :func:`serve_mcp_http`,
   :func:`current_bearer_token`) running the SAME wired SDK server over
   HTTP
+- :mod:`threetears.mcp.context` -- :class:`CallContext`, the per-call context a
+  handler asks for by signature (progress, a client log channel, cancellation)
+- :mod:`threetears.mcp.errors` -- the error model: :class:`ErrorCode`,
+  :class:`ErrorCodes` (a server's closed code set and its exception mapping),
+  :class:`McpToolError`, the built-in codes and :data:`ERROR_META_KEY`
+- :mod:`threetears.mcp.resources` -- :class:`McpResource`,
+  :class:`McpResourceTemplate`, :class:`ResourceRegistry`, :data:`ResourceProvider`,
+  :class:`ResourceContent`: MCP resources, each with a required permission
 - :mod:`threetears.mcp.tool` -- :class:`McpTool`, :class:`McpToolAnnotations`,
-  :class:`ToolRegistry`, :data:`ToolProvider`, :func:`register_tool` decorator
+  :class:`ToolRegistry`, :data:`ToolProvider`, :data:`CallerToolProvider`, :func:`register_tool` decorator
 - :mod:`threetears.mcp.http_client` -- :class:`PlatformHttpClient`
   (typed httpx with JWT login + refresh-on-401; used by both MCP
   servers and CLI scripts)
@@ -57,13 +65,20 @@ from threetears.mcp.auth import (
     Authorizer,
     BearerTokenIdentityProvider,
     BearerTokenResolver,
+    CallAuthorizer,
     EnvVarIdentityProvider,
     Identity,
     IdentityProvider,
     LocalGrantAuthorizer,
     PrincipalType,
+    Refusal,
+    ResourceAuthorizer,
+    ResourceRequest,
     TokenSource,
+    ToolCall,
 )
+from threetears.mcp.context import CallContext, CallObserver, CallRecord, LogLevel
+from threetears.mcp.errors import ERROR_META_KEY, ErrorCode, ErrorCodes, McpToolError
 from threetears.mcp.http_client import PlatformHttpClient, PlatformHttpError
 from threetears.mcp.http_server import (
     McpHttpTransport,
@@ -71,8 +86,17 @@ from threetears.mcp.http_server import (
     current_bearer_token,
     serve_mcp_http,
 )
+from threetears.mcp.resources import (
+    McpResource,
+    McpResourceTemplate,
+    ResourceContent,
+    ResourceProvider,
+    ResourceReader,
+    ResourceRegistry,
+)
 from threetears.mcp.server import McpServer, tool_error
 from threetears.mcp.tool import (
+    CallerToolProvider,
     McpTool,
     McpToolAnnotations,
     ToolHandler,
@@ -96,24 +120,44 @@ except ImportError as _exc:  # NOSILENT: the grants extra is optional; __getattr
 _GRANT_STORE_NAMES = frozenset({"McpToolGrantCollection", "McpToolGrantEntity", "mcp_tool_grants_table"})
 
 __all__ = [
+    "ERROR_META_KEY",
     "Authorizer",
     "BearerTokenIdentityProvider",
     "BearerTokenResolver",
+    "CallAuthorizer",
+    "CallContext",
+    "CallObserver",
+    "CallRecord",
+    "CallerToolProvider",
     "EnvVarIdentityProvider",
+    "ErrorCode",
+    "ErrorCodes",
     "Identity",
     "IdentityProvider",
     "LocalGrantAuthorizer",
+    "LogLevel",
     "McpHttpTransport",
+    "McpResource",
+    "McpResourceTemplate",
     "McpServer",
     "McpTool",
     "McpToolAnnotations",
+    "McpToolError",
     "McpToolGrantCollection",
     "McpToolGrantEntity",
     "PlatformHttpClient",
     "PlatformHttpError",
     "PrincipalType",
+    "Refusal",
+    "ResourceAuthorizer",
+    "ResourceContent",
+    "ResourceProvider",
+    "ResourceReader",
+    "ResourceRegistry",
+    "ResourceRequest",
     "TokenSource",
     "ToolHandler",
+    "ToolCall",
     "ToolProvider",
     "ToolRegistry",
     "build_mcp_http_app",

@@ -44,7 +44,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.enforcement.scan_cache import ScanCache, module_names, referenced_and_defined, surfaces_at, surfaces_now
+from tests.enforcement.scan_cache import module_names, referenced_and_defined, surfaces_at, surfaces_now
+from threetears.enforcement.common.scan_cache import ScanCache
 from threetears.enforcement.release import release_tags
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

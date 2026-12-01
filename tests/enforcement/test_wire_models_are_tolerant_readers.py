@@ -25,6 +25,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _WIRE_MODELS: dict[str, str] = {
     "threetears.registry.proxy.ProxyCallRequest": "the registry, from an agent",
     "threetears.core.tool_wire.messages.CallRequest": "a tool pod, from the registry",
+    "threetears.core.tool_wire.messages.CallUpdates": "a tool pod and the registry, inside a call request",
+    "threetears.core.tool_wire.messages.CallUpdate": "the registry from a tool pod, and a caller from the registry",
     "threetears.datasources.query_client.DatasourceQueryRequest": "the hub, from an agent or tool pod",
     "threetears.datasources.query_client.RelationFingerprintRequest": "the hub, from a tool pod",
     "threetears.datasources.query_client.RelationFingerprintResult": "a tool pod, from the hub",
@@ -35,6 +37,13 @@ _WIRE_MODELS: dict[str, str] = {
     "threetears.datasources.query_client.DatasourceExportRequest": "the hub, from a tool pod",
     "threetears.datasources.query_client.DatasourceExportDeleteRequest": "the hub, from a tool pod",
     "threetears.datasources.query_client.DatasourceExportListRequest": "the hub, from a tool pod",
+    "threetears.conversations.requests.wire._RequestRecordBody": "the hub, from an agent",
+    "threetears.conversations.requests.wire._RequestToolRef": "the hub, from an agent (inside _RequestRecordBody)",
+    "threetears.conversations.requests.wire._RequestRecordReply": "an agent, from the hub",
+    "threetears.conversations.requests.wire._RequestResolveBody": "the hub, from a channel adapter or the chat door",
+    "threetears.conversations.requests.wire._RequestResolveReply": "a channel adapter or the chat door, from the hub",
+    "threetears.conversations.requests.wire._RequestWithdrawBody": "the hub, from an agent",
+    "threetears.conversations.requests.wire._RequestEventBody": "a channel adapter, from the hub",
 }
 
 _SOURCE_ROOTS = tuple(

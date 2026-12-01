@@ -1,6 +1,6 @@
 {
   "name": "@3tears/web-suggest",
-  "version": "0.96.0",
+  "version": "0.97.0",
   "description": "Suggestions while typing: the contract, the session and a picker, for any page and any answerer",
   "license": "MIT",
   "type": "module",
