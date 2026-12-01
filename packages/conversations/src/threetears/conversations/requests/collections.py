@@ -68,8 +68,10 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
 )
 from threetears.core.config import CoreConfig
+from threetears.core.eviction import Declared, Policy
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import ConcurrentModificationError
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
 __all__ = [
@@ -169,6 +171,7 @@ class _RequestCollectionBase(SchemaBackedCollection[Any]):
 class ConversationRequestsCollection(_RequestCollectionBase):
     """three-tier collection over ``conversation_requests``, fenced on ``date_updated``."""
 
+    tenancy = TENANT_BY_SCHEMA
     primary_key_column: str | tuple[str, ...] = ("customer_id", "request_id")
     schema = TableSchema(
         name=REQUESTS_TABLE,
@@ -213,6 +216,7 @@ class ConversationRequestsCollection(_RequestCollectionBase):
             SchemaIndex("idx_conv_requests_open", "customer_id", "conversation_id", "status"),
             SchemaIndex("idx_conv_requests_due", "status", "expires_at"),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -239,6 +243,7 @@ class ConversationRequestsCollection(_RequestCollectionBase):
 class RequestAnswersCollection(_RequestCollectionBase):
     """three-tier collection over ``conversation_request_answers``: append-only, one row per answerer."""
 
+    tenancy = TENANT_BY_SCHEMA
     primary_key_column: str | tuple[str, ...] = ("customer_id", "request_id", "answer_id")
     schema = TableSchema(
         name=ANSWERS_TABLE,
@@ -258,6 +263,7 @@ class RequestAnswersCollection(_RequestCollectionBase):
             Column("details", JSONB_TYPE, nullable=True, immutable=True),  # v002
         ],
         on_conflict="raise",
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -284,6 +290,7 @@ class RequestAnswersCollection(_RequestCollectionBase):
 class RequestDeliveriesCollection(_RequestCollectionBase):
     """three-tier collection over ``conversation_request_deliveries``, fenced on ``date_updated``."""
 
+    tenancy = TENANT_BY_SCHEMA
     primary_key_column: str | tuple[str, ...] = ("customer_id", "request_id", "recipient")
     schema = TableSchema(
         name=DELIVERIES_TABLE,
@@ -304,6 +311,7 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
         ],
         cas_column="date_updated",
         indexes=(SchemaIndex("idx_conv_request_deliveries_claimed", "status", "claimed_by"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property

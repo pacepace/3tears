@@ -36,7 +36,9 @@ from threetears.core.collections.schema_backed import (
     spans_partitions,
 )
 from threetears.core.config import CoreConfig
+from threetears.core.eviction import Declared, Policy
 from threetears.core.entities.base import BaseEntity
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
 __all__ = [
@@ -59,6 +61,7 @@ class _WaitingRow(BaseEntity):
 class WaitingMessagesCollection(SchemaBackedCollection[Any]):
     """three-tier collection over ``conversation_waiting_messages``: rows are written once and deleted."""
 
+    tenancy = TENANT_BY_SCHEMA
     primary_key_column: str | tuple[str, ...] = ("customer_id", "conversation_id", "message_id")
     schema = TableSchema(
         name=WAITING_TABLE,
@@ -73,6 +76,7 @@ class WaitingMessagesCollection(SchemaBackedCollection[Any]):
             Column("date_queued", DATETIMETZ_TYPE, immutable=True),
         ],
         indexes=(SchemaIndex("idx_conv_waiting_messages_order", "customer_id", "conversation_id", "date_queued"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
