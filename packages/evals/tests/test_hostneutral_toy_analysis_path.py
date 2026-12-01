@@ -17,7 +17,7 @@ Pinned here — each class is a property a mutation of the engine turned red:
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -272,7 +272,10 @@ class TestEveryIntervalIsAtTheOneLevel:
             _, storage = toyhost_campaign()
             (run_id,) = cell.run_ids
             results = storage.query_eval_results_by_run(run_id, TOYHOST_SCOPE)
-            values = [result.latency.total_ms if name == "total_ms" else result.cost_usd for result in results]
+            values = cast(
+                "list[float]",
+                [cast(Any, result.latency).total_ms if name == "total_ms" else result.cost_usd for result in results],
+            )
             cases = [result.test_case_id for result in results]
             expected = stats.observed_mean_interval(values, cases=cases, floor=0.0, skewed=True)
             assert expected is not None

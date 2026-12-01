@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import random
+from typing import cast
 
 import pytest
 
@@ -284,5 +285,8 @@ def test_the_exact_interval_is_clopper_pearson_s_at_its_known_values() -> None:
     }.items():
         interval = exact_rate_interval(caught, failed)
         assert interval is not None
-        assert interval == (pytest.approx(low, abs=1e-4), pytest.approx(high, abs=1e-4)), (caught, failed)
+        assert interval == cast("tuple[float, float]", (pytest.approx(low, abs=1e-4), pytest.approx(high, abs=1e-4))), (
+            caught,
+            failed,
+        )
     assert exact_rate_interval(0, 0) is None

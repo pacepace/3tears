@@ -34,7 +34,7 @@ from threetears.evals.analysis.judge_noise import (
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel import IDENTITY_VERSION, CampaignArm
 from threetears.evals.schema.models import EvalResult, JudgeRepeat, RepeatedScore, RubricScore
-from threetears.evals.schema.reading_states import SampleKind, StateOf
+from threetears.evals.schema.reading_states import Reason, SampleKind, StateOf
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSION, TOYHOST_SCOPE, ToyhostStorage
@@ -324,7 +324,9 @@ class TestTheBundleFillsTheJudgesTable:
         assert not _paths(bundle.to_dict(), "rescore_share")
 
     @pytest.mark.parametrize(("sample", "reason"), [("selected", "not_drawn_at_random"), (None, "not_recorded")])
-    def test_repeats_not_drawn_at_random_are_not_read_and_say_why(self, sample: SampleKind | None, reason: str) -> None:
+    def test_repeats_not_drawn_at_random_are_not_read_and_say_why(
+        self, sample: SampleKind | None, reason: Reason
+    ) -> None:
         # Named by id, or stored before the draw was recorded: they may not stand for the arm, so no figure, no share.
         bundle = _bundle(sample=sample)
         for measure in bundle.judged_measures:

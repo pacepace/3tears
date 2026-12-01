@@ -21,7 +21,7 @@ import asyncio
 import dataclasses
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -29,7 +29,13 @@ from packages.evals.tests.factories import make_eval_run, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals.kernel import EvalStorage
-from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink, CellSpanWindow, VariantConfig
+from threetears.evals.kernel.candidate_kind import (
+    CandidateKind,
+    CandidateOutput,
+    CellSink,
+    CellSpanWindow,
+    VariantConfig,
+)
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.readings import claim_readings
 from threetears.evals.kernel.claims.grading import (
@@ -58,7 +64,13 @@ from threetears.evals.run.runner import (
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
 from threetears.evals.schema import Segment
 from threetears.evals.schema.call_inputs import current_call_inputs
-from threetears.evals.schema.completion import CompletionProtocolDefect, ProviderFailure, ProviderFailureDescriber
+from threetears.evals.schema.completion import (
+    BoundCompletionClient,
+    CompletionClient,
+    CompletionProtocolDefect,
+    ProviderFailure,
+    ProviderFailureDescriber,
+)
 from threetears.evals.schema.models import (
     CLAIM_LOSS_REASON_CHARS,
     ClaimCall,
@@ -287,7 +299,7 @@ async def _cell(judge: Any, template: EvalTemplate, kind: _FakeClaimsKind) -> An
         eval_run_id="run-1",
         scope_id="u",
         judge_service=_service(judge),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}),
+        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -394,7 +406,7 @@ async def test_a_run_a_claims_completion_breaks_records_its_cell_with_what_it_sp
             template=template,
             test_cases=[case],
             judge_service=_service(judge),
-            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}),
+            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}),
         )
 
     (result,) = off_loop(host.storage.query_eval_results_by_run, run.id, run.scope_id)
@@ -583,7 +595,7 @@ async def test_a_template_with_claim_criteria_needs_a_judge_and_a_web_budget_nee
             template=template,
             test_cases=[_case(template)],
             judge_service=None,
-            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}),
+            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}),
         )
     webbed = _template(
         _criterion(
@@ -621,10 +633,10 @@ async def _judged_run(
             test_cases=[case],
             judge_service=_service(judge),
             options=RunnerOptions(
-                candidate_kinds={_KIND: lambda _cell: kind},
-                **({"cell_timeout_s": cell_timeout_s} if cell_timeout_s is not None else {}),
+                candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)},
+                **cast("dict[str, Any]", {"cell_timeout_s": cell_timeout_s} if cell_timeout_s is not None else {}),
             ),
-            **({"budget_gate": cap.check, "on_cost": cap.record} if cap is not None else {}),
+            **cast("dict[str, Any]", {"budget_gate": cap.check, "on_cost": cap.record} if cap is not None else {}),
         )
     except BudgetStoppedError as error:
         stopped = error
@@ -729,15 +741,25 @@ def test_a_criterion_is_priced_per_step_each_with_its_own_repair_budget() -> Non
     # Two batches (one unit, and the segment outside any unit), three attempts each, and four repairs per step:
     # the extraction 3 + 4, the truth step 2 x 3 + 4 and, since the key states a fact, its one re-ask of three
     # attempts, the ground step 2 x 3 + 4.
-    assert criterion_ceiling(_criterion(), _EVIDENCE, key=_KEY, client=judge) == 7 + 13 + 10
-    assert criterion_ceiling(_criterion(grounded_in=None), _EVIDENCE, key=_KEY, client=judge) == 7 + 13
-    assert criterion_ceiling(_criterion(grounded_in=None), _EVIDENCE, key=None, client=judge) == 7 + 10
-    assert criterion_ceiling(_criterion(), _EVIDENCE, key=_KEY, client=_FakeClaimsJudge()) is None
+    assert criterion_ceiling(_criterion(), _EVIDENCE, key=_KEY, client=cast(CompletionClient, judge)) == 7 + 13 + 10
+    assert (
+        criterion_ceiling(_criterion(grounded_in=None), _EVIDENCE, key=_KEY, client=cast(CompletionClient, judge))
+        == 7 + 13
+    )
+    assert (
+        criterion_ceiling(_criterion(grounded_in=None), _EVIDENCE, key=None, client=cast(CompletionClient, judge))
+        == 7 + 10
+    )
+    assert (
+        criterion_ceiling(_criterion(), _EVIDENCE, key=_KEY, client=cast(CompletionClient, _FakeClaimsJudge())) is None
+    )
 
 
 def test_a_criterions_fingerprint_moves_with_its_definition_and_never_with_its_model() -> None:
     def fingerprint(criterion: ClaimCriterion, model: str) -> str:
-        return criterion_fingerprint(criterion, *criterion_steps(criterion, _FakeClaimsJudge(model_name=model)))
+        return criterion_fingerprint(
+            criterion, *criterion_steps(criterion, cast(CompletionClient, _FakeClaimsJudge(model_name=model)))
+        )
 
     base = fingerprint(_criterion(), _JUDGE)
     assert fingerprint(_criterion(), "scripted/another-judge") == base
@@ -836,7 +858,7 @@ async def test_a_failed_trace_whose_loss_could_not_be_written_leaves_its_claims_
 
 
 async def _graded_cell() -> tuple[Any, Any]:
-    return await _cell(_FakeClaimsJudge(), _template(), _FakeClaimsKind(_output()))
+    return cast("tuple[Any, Any]", await _cell(_FakeClaimsJudge(), _template(), _FakeClaimsKind(_output())))
 
 
 @pytest.mark.parametrize("write", ["save_run_cell", "save_eval_result"])
@@ -971,7 +993,10 @@ async def test_a_cell_records_each_due_criterions_fingerprint_whether_it_was_gra
 
     result, _ = await _cell(judge, template, _FakeClaimsKind(_output()))
 
-    expected = {c.name: criterion_fingerprint(c, *criterion_steps(c, judge)) for c in template.claim_criteria}
+    expected = {
+        c.name: criterion_fingerprint(c, *criterion_steps(c, cast(CompletionClient, judge)))
+        for c in template.claim_criteria
+    }
     assert result.claim_failures == {"almanac.first": "provider_error"}
     assert result.claim_fingerprints == expected and len(set(expected.values())) == 2
     assert result.claim_tallies["almanac.second"].criterion_fingerprint == expected["almanac.second"]
@@ -1021,7 +1046,7 @@ async def _run_refused(judge: _FakeClaimsJudge, template: EvalTemplate) -> tuple
             template=template,
             test_cases=[case],
             judge_service=_service(judge, _account_describer),
-            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}),
+            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}),
         )
     except AccountExhaustedError as error:
         stopped = error
@@ -1065,7 +1090,7 @@ async def test_a_claims_call_the_provider_declined_for_the_moment_stops_no_run()
 
 
 def _witnessed(judge: _FakeClaimsJudge) -> tuple[EvalHost, EvalTemplate, Any, EvalTestCase]:
-    host = toyhost_host(clients=lambda role, model, *, temperature=None: judge)
+    host = toyhost_host(clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, judge))
     template = _template()
     off_loop(host.storage.save_template, template)
     case = EvalTestCase(id="visit-3", scope_id="u", template_id=None, reference=_KEY)
@@ -1155,7 +1180,9 @@ async def _stored_cell(
 ) -> tuple[EvalHost, Any, Any]:
     """One claims-only cell graded by ``first`` and stored under a finished run, on a host whose judge is ``again``;
     its trace stored too unless ``trace_stored`` is False, as a cell whose trace write never landed."""
-    host = toyhost_host(clients=lambda role, model, *, temperature=None: again, storage=storage)
+    host = toyhost_host(
+        clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, again), storage=storage
+    )
     case = _case(template)
     off_loop(host.storage.save_template, template)
     off_loop(host.storage.save_test_case, case)
@@ -1180,7 +1207,7 @@ async def _stored_cell(
         eval_run_id=run.id,
         scope_id="u",
         judge_service=_service(first),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: _FakeClaimsKind(_output())}),
+        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, _FakeClaimsKind(_output()))}),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -1221,7 +1248,7 @@ async def test_settling_a_pending_criterion_passes_no_apparatus_check_since_it_a
         _FakeClaimsJudge(),
         template,
         _NoCallJudge(),
-        **({"judge_asked_settings": None} if moved == "request_settings" else {}),
+        **cast("dict[str, Any]", {"judge_asked_settings": None} if moved == "request_settings" else {}),
     )
     if moved == "template_edited":
         off_loop(host.storage.save_template, template.model_copy(update={"updated_at": "2099-01-01T00:00:00+00:00"}))
@@ -1262,6 +1289,7 @@ async def test_a_rejudge_that_grades_a_lost_criterion_drops_its_stale_loss_recor
 
     assert rejudged.claim_failures == {} and _CRITERION in rejudged.claim_tallies
     stored = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored is not None
     assert _CRITERION in stored.claim_grades
     assert stored.claim_losses == {}, "the record described the loss the new grade replaces, so it goes with it"
 
@@ -1276,7 +1304,9 @@ async def test_a_rejudge_that_loses_a_criterion_again_records_what_spent_its_own
     rejudged = await rejudge_result(host, result.id, "u")
 
     assert rejudged.claim_failures == {_CRITERION: "repair_budget_spent"}
-    record = off_loop(host.storage.load_eval_trace, result.id, "u").claim_losses[_CRITERION]
+    stored_trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored_trace is not None
+    record = stored_trace.claim_losses[_CRITERION]
     assert [(call.step, call.role, call.reason) for call in record.calls] == [
         ("extract", "extract", None),
         ("truth", "truth", None),
@@ -1310,7 +1340,7 @@ async def test_a_lost_criterion_is_graded_again_whole_and_a_completed_grade_is_n
         {},
     )
     (row,) = rescore.usage
-    assert (row.call_count, rescore.cost_usd) == (3, pytest.approx(0.006))
+    assert (row.call_count, rescore.cost_usd) == (3, cast(Any, pytest.approx(0.006)))
     assert rejudged.cost_usd == result.cost_usd, "a re-judge's spend is its own, never the cell's"
 
 
@@ -1366,7 +1396,9 @@ async def test_a_replayed_claims_call_is_keyed_by_its_prompt_so_a_changed_docume
     path = tmp_path / "claims.jsonl"
     template = _template()
     recorded, _ = await _cell(
-        RecordedCompletions.record(_FakeClaimsJudge(), path, settings=None), template, _FakeClaimsKind(_output())
+        RecordedCompletions.record(cast(CompletionClient, _FakeClaimsJudge()), path, settings=None),
+        template,
+        _FakeClaimsKind(_output()),
     )
 
     replayed, _ = await _cell(RecordedCompletions.replay(path, settings=None), template, _FakeClaimsKind(_output()))
@@ -1425,7 +1457,7 @@ async def test_a_row_left_pending_is_settled_when_its_holding_ends(trace: str) -
         template=template,
         test_cases=[case],
         judge_service=_service(_FakeClaimsJudge()),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}),
+        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}),
     )
 
     assert store.blinked == 1, "the control: the cell's own rewrite met the blink and left its row pending"
@@ -1494,7 +1526,7 @@ async def test_a_take_up_recovers_an_earlier_holdings_pending_rows_and_never_los
         template=template,
         test_cases=[first_case, second],
         judge_service=_service(_FakeClaimsJudge()),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}),
+        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}),
         stored=StoredCells(done=(StoredCell.from_result(row),)),
     )
 

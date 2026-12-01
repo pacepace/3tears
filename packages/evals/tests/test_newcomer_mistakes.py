@@ -16,7 +16,7 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 import pytest
 
@@ -410,7 +410,7 @@ def test_an_arm_and_a_world_agent_are_refused_in_their_own_names() -> None:
     with pytest.raises(ValueError, match=r"^the arm 'v2' two\(case, extra\) cannot be called as two\(case\)"):
         Eval(CASES, {"v1": _right, "v2": two}, ["label"], name="pair")
     with pytest.raises(ValueError, match=r"declare it to take exactly that: async def alone\(case, tools\): \.\.\.$"):
-        Eval(CASES, World(tools=[look])(alone), ["label"])
+        Eval(CASES, World(tools=[look])(cast(Any, alone)), ["label"])
 
 
 def _with_client(function: Callable[..., Any]) -> Callable[..., Any]:

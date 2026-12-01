@@ -253,7 +253,8 @@ def test_a_revision_that_fails_part_way_leaves_the_prior_revision_live_and_whole
     live = second.template_id
     held = {case.id for case in _cases(fixture, live)}
     assert len(held) == 2
-    save, saved = storage.save_test_case, []
+    saved: list[Any] = []
+    save = storage.save_test_case
 
     def fail_on_the_second_case(case: Any) -> None:
         if len(saved) == 1:

@@ -22,13 +22,13 @@ import json
 from dataclasses import dataclass, field, replace
 
 import pytest
-from typing import Any
+from typing import Any, cast
 
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.claim_read import read_claim_calibration, report_checks
 from threetears.evals.kernel.claims.grading import criterion_fingerprint, criterion_steps, grade_tally
 from threetears.evals.kernel.errors import EvalServiceError
-from threetears.evals.schema.completion import CompletionProtocolDefect
+from threetears.evals.schema.completion import CompletionClient, CompletionProtocolDefect
 from threetears.evals.ops import claim_reads
 from threetears.evals.ops.claim_reads import keep_repeats
 from threetears.evals.ops.host import OpsHost
@@ -148,7 +148,9 @@ def _world(
     storage = fixture.host.eval_host.storage
     template = toyhost_template().model_copy(update={"claim_criteria": [CRITERION]})
     off_loop(storage.save_template, template)
-    fingerprint = criterion_fingerprint(CRITERION, *criterion_steps(CRITERION, _FakeClaimsJudge()))
+    fingerprint = criterion_fingerprint(
+        CRITERION, *criterion_steps(CRITERION, cast(CompletionClient, _FakeClaimsJudge()))
+    )
     redefined = shelves = 0
     for run_id in fixture.campaign.run_ids:
         run = off_loop(storage.load_eval_run, run_id, TOYHOST_SCOPE)
@@ -535,8 +537,8 @@ async def _repeated_with(mode: str, *, completed: bool = True) -> tuple[ClaimRea
 def _outcomes(read: ClaimRead, cell: str) -> tuple[set[str | None], set[str | None]]:
     """The losses the misbehaving cell's repeats carry, and the verdicts every other cell's repeats read."""
     cells = {item.item: item.result_id for item in read.items}
-    tripped = {repeat.loss for repeat in read.repeats if cells[repeat.item] == cell}
-    others = {repeat.verdict for repeat in read.repeats if cells[repeat.item] != cell}
+    tripped: set[str | None] = {repeat.loss for repeat in read.repeats if cells[repeat.item] == cell}
+    others: set[str | None] = {repeat.verdict for repeat in read.repeats if cells[repeat.item] != cell}
     return tripped, others
 
 
