@@ -7,6 +7,7 @@ from pathlib import Path
 
 from threetears.enforcement.common import find_local_src_roots
 from threetears.enforcement.no_whole_reads import NoWholeReadsConfig
+from threetears.enforcement.no_whole_reads.walker import TEMPLATE_VALUE
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CORE = "packages/core/src/threetears/core"
@@ -40,6 +41,12 @@ NO_WHOLE_READS_CONFIG = NoWholeReadsConfig(
     # scanning what the epoch already said
     verify_prefixes=(f"{_CORE}/collections/", f"{_CORE}/cache/"),
     minimum_files_scanned=900,
+    # the late-load fence's touch (ddl.row_epoch._lane_touch_sql) writes the scope epochs table its caller hands it,
+    # whichever owner's (named at run time, as SqlL3Backend.load_files reads it from the table's declaration): judged
+    # against the table scope_epochs_schema builds, its key and its C-ordered pending index, as ScopeEpochs' own are
+    declared_parameters={
+        "_lane_touch_sql.quoted_table": (f"{TEMPLATE_VALUE}{_CORE}/collections/scope_epochs.py",),
+    },
     # the hub reads 3tears' per-agent tables through their declarations (the admin conversations listing): an index
     # purpose may name its read, which the hub's own gate keys by that index
     consumer_purposes=("src/aibots/hub/",),

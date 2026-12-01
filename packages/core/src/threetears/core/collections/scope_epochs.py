@@ -438,6 +438,25 @@ def scope_epochs_schema(name: str = SCOPE_EPOCHS_TABLE) -> TableSchema:
                 plan_test=f"{_PLANS}::test_the_pending_scopes_are_read_through_their_partial_index",
                 reason="the scopes a write touched and no commit moved, a few hundred among tens of thousands",
             ),
+            # WHY (Pace 2026-12-01, 0.96.2): a lane's pending marks are a range of its key prefix,
+            # ``*lane:<name>|``, compared in code points (``COLLATE "C"``: a linguistic collation orders the marks
+            # apart from the prefix's bound, 2026-11-28). The index above is in the database's collation, so it cannot
+            # seek that range: a lane commit's read of its marks, and a lane load's check for its write's withheld
+            # marks (the late-load fence, ``ddl.row_epoch._lane_touch_sql``), filtered every pending row. The same
+            # partial rows, C-ordered, seek it. A new name beside the old, never the old redefined: a data-space
+            # upgrade adds an index online and drops one only for a cover of the same collation, so the old stays.
+            # The purpose names the fence's read; a lane commit's (``_pending_rows``, a keyset page whose range is a
+            # run-time fragment) plans through it too, which the plan test holds
+            Index(
+                f"{name}_pending_c",
+                "scope",
+                where=_PENDING,
+                asc="scope",
+                collate={"scope": "C"},
+                purpose="packages/core/src/threetears/core/ddl/row_epoch.py::_lane_touch_sql",
+                plan_test=f"{_PLANS}::test_a_lane_s_pending_marks_are_read_through_their_c_ordered_index",
+                reason="a lane's pending marks, a code-point range of its key prefix among every pending scope",
+            ),
             # WHY (d1, 2026-11-14): a reader's read of a change finds the scopes moved past the version it last
             # read. Without this index that is every scope's row read for the few a commit moved (the copy follower
             # asks twice a pass). Led by the epoch in order (range-sharded on YugabyteDB, where a hashed epoch would

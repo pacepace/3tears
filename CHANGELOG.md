@@ -22,6 +22,12 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
 - WHY (reports, local stack 2026-12-01): an LSF update's writer killed part way through its pages, a reader's
   `settled()` abandoned the write, which moved all 466 scopes it touched, and the pages showed its unrecorded senate run
   on 31 of 35 races. Begun withheld, the same kill left all 440 scopes withheld and the pages on the last whole runs.
+- **Consumers: raise your table list version.** `scope_epochs_schema` declares a new index, `<name>_pending_c`
+  (`scope COLLATE "C"`, `WHERE pending IS NOT NULL`), beside `<name>_pending`, which is unchanged. The load's check
+  reads the lane's record by its key and the withheld marks as a code-point range of the lane's key prefix through it,
+  and a lane commit's read of its pending marks plans through it too; without it both filter every pending scope. An
+  owner's next table list version adds it online (a data-space upgrade builds a new index concurrently; nothing is
+  dropped). Reads stay correct before then, only slower.
 
 ### core: a commit settles the collection cache a batch at a time, for every writer
 
