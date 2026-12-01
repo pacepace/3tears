@@ -97,7 +97,7 @@ def _old_part(root: Path, scope: str, rows: Any, version: str) -> FullPart:
         }
     )
     with (root / file).open("wb") as sink:
-        write_volume_file(sink, held)  # the delta files' own codec: zstd
+        write_volume_file(sink, held, compression="zstd")  # every writer before 0.96.2 wrote zstd
     return FullPart(scope=scope, file=file, version=version, rows=rows.num_rows)
 
 

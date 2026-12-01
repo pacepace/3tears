@@ -19,6 +19,8 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pa_ipc = pytest.importorskip("pyarrow.ipc")
 
+import numpy as np  # noqa: E402
+
 from prometheus_client import REGISTRY  # noqa: E402
 
 from threetears.core.collections import delta_files  # noqa: E402
@@ -505,21 +507,146 @@ def test_a_table_opting_in_with_a_column_no_file_can_type_is_refused_where_decla
 _ZSTD_MAGIC = bytes.fromhex("28b52ffd")
 
 
-def test_a_file_is_arrow_ipc_with_zstd_inside_and_reads_back_the_same_rows(tmp_path: Path) -> None:
-    """Flips if a delta file is written plain rather than with zstd inside its IPC buffers (decision 18), if it stops
-    reading back as the rows written."""
+def test_a_file_is_arrow_ipc_uncompressed_in_key_order_and_reads_back_the_same_rows(tmp_path: Path) -> None:
+    """Flips if a delta file is written with zstd inside its IPC buffers (a copy applying it decodes it into new memory:
+    0.96.2, Pace 2026-12-01), or out of key order, or stops saying its order, or stops reading back as the rows
+    written."""
     delta = TableDelta(name="results", types={"geo_id": pa.string(), "votes": pa.int64()}, key=("geo_id",))
-    rows = [{"geo_id": f"{i:05d}", "votes": i % 7} for i in range(2_000)]
+    rows: list[dict[str, Any]] = [{"geo_id": f"{i * 7919 % 2_000:05d}", "votes": i % 7} for i in range(2_000)]
     delta.rows(rows, ["votes"])
     name = write_delta_file(tmp_path, delta, "w1")
     raw = (tmp_path / name).read_bytes()
     assert raw.startswith(b"ARROW1")
+    assert _ZSTD_MAGIC not in raw
+    read = read_volume_file(tmp_path / name)
+    assert read.column("geo_id").to_pylist() == sorted(row["geo_id"] for row in rows), "in key order"
+    assert read.schema.metadata[delta_files.ORDERED_METADATA] == b'["geo_id"]'
+    assert [change.row for change in read_delta_file(tmp_path / name).changes] == sorted(
+        rows, key=lambda row: row["geo_id"]
+    )
+
+
+def test_a_load_s_delta_is_uncompressed_each_key_once_in_key_order_and_says_so(tmp_path: Path) -> None:
+    """Flips if a load's delta (its files' rows, the prefixes it replaces) is written compressed, in the files' order
+    rather than the table's key order, or without saying it is each key once in key order: the fold names such a delta
+    as its state's part (decision 16), which a copy then decodes and sorts at every start (0.96.2)."""
+    key = ("state", "geo_id")
+    types = {"state": pa.string(), "geo_id": pa.int64(), "votes": pa.int64()}
+    first = pa.table({"geo_id": pa.array([9, 3, 7], pa.int64()), "votes": pa.array([90, 30, 70], pa.int64())})
+    second = pa.table({"geo_id": pa.array([1, 8], pa.int64()), "votes": pa.array([10, 80], pa.int64())})
+    delta = TableDelta(name="votes", types=types, key=key)
+    delta.clears([{"state": "TX"}])
+    delta.load([first, second], [3, 2], {"state": "TX"})
+    name = write_delta_file(tmp_path, delta, "load1")
+    assert _ZSTD_MAGIC not in (tmp_path / name).read_bytes()
+    read = read_volume_file(tmp_path / name)
+    assert read.column("geo_id").to_pylist() == [1, 3, 7, 8, 9]
+    assert read.column("votes").to_pylist() == [10, 30, 70, 80, 90], "each row moved whole"
+    assert read.schema.metadata[delta_files.ORDERED_METADATA] == b'["state", "geo_id"]'
+    assert read_delta_file(tmp_path / name).prefixes == ({"state": "TX"},)
+
+
+def test_a_key_s_changes_keep_the_order_written_and_a_key_written_twice_is_not_said_ordered(tmp_path: Path) -> None:
+    """Flips if putting a delta in key order moves a key's changes out of the order written (the order a copy applies
+    them in), or a delta whose rows written name a key twice says it is each key once (a copy loading it as a part
+    would refuse it); a delete then a write of one key is each key once in its rows written."""
+    types = {"geo_id": pa.string(), "votes": pa.int64()}
+    twice = TableDelta(name="results", types=types, key=("geo_id",))
+    twice.rows([{"geo_id": "b", "votes": 1}, {"geo_id": "a", "votes": 2}], ["votes"])
+    twice.deletes([("b",)])
+    twice.rows([{"geo_id": "a", "votes": 3}, {"geo_id": "b", "votes": 4}], ["votes"])
+    read = read_delta_file(tmp_path / write_delta_file(tmp_path, twice, "w1"))
+    assert [(c.row["geo_id"], c.row["votes"], c.deleted) for c in read.changes] == [
+        ("a", 2, False),
+        ("a", 3, False),
+        ("b", 1, False),
+        ("b", None, True),
+        ("b", 4, False),
+    ]
+    assert delta_files.ORDERED_METADATA not in read_volume_file(tmp_path / "results" / "w1.arrow").schema.metadata
+    replaced = TableDelta(name="results", types=types, key=("geo_id",))
+    replaced.deletes([("b",), ("a",)])
+    replaced.rows([{"geo_id": "b", "votes": 5}], ["votes"])
+    metadata = read_volume_file(tmp_path / write_delta_file(tmp_path, replaced, "w2")).schema.metadata
+    assert metadata[delta_files.ORDERED_METADATA] == b'["geo_id"]'
+
+
+def _wide_delta(count: int) -> TableDelta:
+    """a delta of ``count`` rows in no key order: text and number columns, as a night's change of a results table."""
+    types = {"state": pa.string(), "geo_id": pa.string(), "votes": pa.int64(), "note": pa.string()}
+    delta = TableDelta(name="results", types=types, key=("state", "geo_id"))
+    at = [i * 7919 % count for i in range(count)]
+    delta.arrow(
+        pa.table(
+            {
+                "state": pa.array([f"S{i % 51:02d}" for i in at]),
+                "geo_id": pa.array([f"g{i:07d}" for i in at]),
+                "votes": pa.array(at, pa.int64()),
+                "note": pa.array([f"note-{i % 997}" for i in at]),
+            }
+        ),
+        ["votes", "note"],
+    )
+    return delta
+
+
+def test_a_copy_reads_an_uncompressed_delta_without_its_bytes_in_the_pool(tmp_path: Path) -> None:
+    """Flips if a copy's read of a change's file (``read_delta_table``, its apply's read) allocates the file's bytes:
+    the file is mapped and its buffers are its rows (0.96.2). A zstd file (before 0.96.2) is decoded into the pool,
+    every copy, every change: measured here as the contrast."""
+    delta = _wide_delta(200_000)
+    name = write_delta_file(tmp_path, delta, "w1")
+    pool = pa.default_memory_pool()
+    before = pa.total_allocated_bytes()
+    read = delta_files.read_delta_table(tmp_path / name, table="results")
+    allocated = pa.total_allocated_bytes() - before
+    assert read.rows.num_rows == 200_000
+    assert allocated < 4096, f"reading the delta allocated {allocated} bytes ({pool.backend_name}): decoded, not mapped"
+    del read
+    old = tmp_path / "results" / "w0.arrow"
+    with old.open("wb") as sink:
+        delta_files.write_volume_file(sink, delta.table("w0"), compression="zstd")
+    before = pa.total_allocated_bytes()
+    zstd = delta_files.read_delta_table(old, table="results")
+    assert pa.total_allocated_bytes() - before > zstd.rows.nbytes // 2, "a zstd file decodes into the pool"
+
+
+def test_an_older_writer_s_zstd_delta_in_the_order_written_still_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a delta file written before 0.96.2 (zstd inside, its rows in the order written, nothing said of order)
+    stops reading or applies otherwise than the same change written now: copies mid-upgrade apply both (expand and
+    contract)."""
+    types = {"geo_id": pa.string(), "votes": pa.int64()}
+
+    def change() -> TableDelta:
+        delta = TableDelta(name="results", types=types, key=("geo_id",))
+        delta.rows([{"geo_id": "c", "votes": 1}, {"geo_id": "a", "votes": 2}], ["votes"])
+        delta.deletes([("c",)])
+        delta.rows([{"geo_id": "b", "votes": 3}, {"geo_id": "c", "votes": 4}], ["votes"])
+        return delta
+
+    new = write_delta_file(tmp_path, change(), "new")
+    with monkeypatch.context() as patched:
+        # the writer before 0.96.2: its rows as written, zstd inside
+        patched.setattr(delta_files, "_in_key_order", lambda joined, _key: (joined, False))
+        plain = delta_files.write_volume_file
+        patched.setattr(delta_files, "write_volume_file", lambda sink, t: plain(sink, t, compression="zstd"))
+        old = write_delta_file(tmp_path, change(), "old")
+    raw = (tmp_path / old).read_bytes()
     assert _ZSTD_MAGIC in raw
-    plain = pa.BufferOutputStream()
-    with pa_ipc.new_file(plain, delta.table("w1").schema) as writer:
-        writer.write_table(delta.table("w1"))
-    assert len(raw) < plain.getvalue().size / 2
-    assert [change.row for change in read_delta_file(tmp_path / name).changes] == rows
+    read = read_volume_file(tmp_path / old)
+    assert read.column("geo_id").to_pylist() == ["c", "a", "c", "b", "c"], "the order written"
+    assert delta_files.ORDERED_METADATA not in read.schema.metadata
+
+    def applied(name: str) -> list[dict[str, Any]]:
+        held = delta_files.HeldDeltaRows(("geo_id",), [("a",), ("b",), ("c",)], types)
+        held.apply(delta_files.read_delta_table(tmp_path / name, table="results"), np.arange(3))
+        applied_rows: list[dict[str, Any]] = held.rows()[0].to_pylist()
+        return applied_rows
+
+    expected = [{"geo_id": "a", "votes": 2}, {"geo_id": "b", "votes": 3}, {"geo_id": "c", "votes": 4}]
+    assert applied(old) == applied(new) == expected
 
 
 def _set_list(sql: str) -> list[str]:
@@ -546,11 +673,14 @@ async def test_each_row_records_the_columns_its_statement_set_as_the_statement_n
     changes = read_delta_file(root / transaction.delta_files["results"]).changes
     recorded = [change.written for change in changes]
     [single_sql, bulk_sql, *_] = [sql for sql, _ in conn.committed]
-    assert recorded[0] == frozenset(_set_list(single_sql)) == frozenset({"date_updated"})
-    assert recorded[1] == recorded[2] == frozenset(_set_list(bulk_sql)) == frozenset({"votes", "date_updated"})
+    # in key order, a key's changes in the order written (0.96.2): the bulk's 00000, then 00001's single upsert and
+    # the bulk's, then the delete of 00009
+    assert [change.row["geo_id"] for change in changes] == ["00000", "00001", "00001", "00009"]
+    assert recorded[1] == frozenset(_set_list(single_sql)) == frozenset({"date_updated"})
+    assert recorded[0] == recorded[2] == frozenset(_set_list(bulk_sql)) == frozenset({"votes", "date_updated"})
     assert recorded[3] == frozenset()
     # the nullable column the single row left out shows null in the file; the set says it was not written
-    assert changes[0].row["votes"] is None
+    assert changes[1].row["votes"] is None
 
 
 def test_the_recorded_sets_are_the_statements_own() -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import os
 import re
 import shutil
@@ -63,15 +64,21 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     TableSchema,
     rail_arrow_types,
 )
+from threetears.core.cache.duckdb import StagedChange  # noqa: E402
+from threetears.core.collections import shared_copy  # noqa: E402
+from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
+    FullAbsent,
     FullManifest,
     FullPart,
     FullTable,
     current_full_manifest,
     full_table_floor,
+    VolumeFulls,
     publish_full_manifest,
     write_full_part,
 )
+from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
@@ -666,6 +673,64 @@ async def test_a_delta_that_replaces_its_part_whole_is_named_as_the_part(
     assert (tmp_path / named[2]).exists() and (tmp_path / named[1]).exists()
     assert not (tmp_path / named[0]).exists()
     await writer.folds.close()
+
+
+class _Applied(logging.Handler):
+    """the copy's apply logs (``copy applied a change``): what each says of the parts it put in key order."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.resorted: list[int] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        data = getattr(record, "extra_data", None) or {}
+        if record.getMessage() == "copy applied a change":
+            self.resorted.append(int(data["parts_resorted"]))
+
+
+async def test_a_delta_named_as_a_part_loads_in_a_copy_as_it_is_never_resorted(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a delta the fold names as its state's part (decision 16) is written compressed or out of key order, or
+    without saying so: a copy loading the full then decodes it and sorts it at every start (``parts_resorted``), the one
+    part of a full not loaded as it is (0.96.2, Pace 2026-12-01). Written out of key order here, as a load's files are."""
+    schema = _runs_schema(_NewestRun)
+    writer = _writer(tmp_path, schema, workers)
+    writer.write_open = False
+    for run in (1, 2):
+        writer.version = 5 + run
+        file = await writer.commit([{"state": "TX", "race": race, "run": run, "votes": run} for race in "cab"])
+    part = _part(tmp_path, "runs", "state:TX")
+    assert part is not None and part.file == file, "the delta is the part"
+    held = read_volume_file(tmp_path / part.file)
+    assert held.schema.metadata[b"threetears.full.ordered"] == b'["state", "race", "run"]'
+    await writer.folds.close()
+    followed = FollowedTable(
+        name="runs", key=("state", "race", "run"), columns=tuple(schema.columns), scope=_SCOPE, delta_files=True
+    )
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    applied = _Applied()
+    logger = logging.getLogger(shared_copy.__name__)
+    level = logger.level
+    logger.addHandler(applied)
+    logger.setLevel(logging.INFO)
+    shared = await SharedCopy([followed]).started()
+    try:
+        copy = shared.copy
+
+        async def apply_each(change: StagedChange) -> None:
+            await copy.apply_staged([change])
+
+        staged = await VolumeFulls(tmp_path, [followed]).stage(copy, manifest=manifest, apply_each=apply_each)
+        assert not isinstance(staged, FullAbsent)
+        rows = await asyncio.to_thread(shared.rows, "runs", ["state", "race", "run", "votes"])
+    finally:
+        await shared.close()
+        logger.removeHandler(applied)
+        logger.setLevel(level)
+    assert rows == [("TX", race, 2, 2) for race in "abc"]
+    assert applied.resorted and all(count == 0 for count in applied.resorted), applied.resorted
 
 
 async def test_a_delta_of_two_states_is_never_named_as_a_part(tmp_path: Path, workers: ProcessWorkers) -> None:

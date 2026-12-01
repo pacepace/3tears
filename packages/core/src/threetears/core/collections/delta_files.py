@@ -7,7 +7,8 @@ saved as a file on a volume every pod mounts, so a copy applies the change from 
 nothing expires on a timer (``docs/design-pod-delta-files.md``, decisions 5, 6, 9, 11 and 12).
 
 **One file per table per commit.** A commit is one epoch of each table it wrote (the broker advances each table once
-for it), so the file holds every row the commit wrote to the table, in the order written, and a delete marker
+for it), so the file holds every row the commit wrote to the table, in key order (a key's rows in the order written),
+and a delete marker
 (:data:`_DELETED_COLUMN` true, the key columns set, every other column null but, for a table keyed without its
 state, the state the delete named in its ``delta_scope`` column, decision 27) for each key it deleted. The columns are
 the table's own, typed as the L3 rail answers them (:func:`~threetears.core.collections.schema_backed.rail_arrow_types`):
@@ -15,9 +16,17 @@ the same table a copy reads from L3 today, so applying a file and reading the ke
 schema's metadata names the table, the write (a unique id: the commit's version is the broker's, known only after the
 commit, so the epoch record names the file rather than the file the version) and the key columns.
 
-**Arrow IPC with zstd inside** (decision 18). An open Apache standard the pod's Arrow copy loads without decoding,
-each record batch's buffers compressed with zstd, which keeps a file close to Parquet's size on the volume. Plain IPC
-was only ever needed for the browser's per-report files, which these are not.
+**Arrow IPC, uncompressed, in key order** (decision 18; 0.96.2, Pace 2026-12-01). An open Apache standard a pod's
+Arrow copy maps without decoding: a copy applying a change reads its file off a memory map zero-copy (the file's pages
+are the rows' memory), where a zstd file (decision 18 as first built) is decoded into new memory every copy, every
+change. The rows are sorted by the table's key where the file is made (:func:`build_file_table`, in the save's worker
+process), stably, so a key's rows and markers keep the order written, which is all a copy and the fold apply them by
+(:meth:`HeldDeltaRows.apply`: each key's changes in the order written; prefixes clear first). When its rows written are
+each key once, the file says so (:data:`ORDERED_METADATA`): the fold names such a delta as a state's part (decision 16)
+and a copy loads that part as it is, never sorting it. A file written zstd and in the order written (before 0.96.2)
+still reads, applies and loads: Arrow's reader decodes either, and order is never assumed without the metadata. Why
+(cobalt prod 2026-12-01): a reused delta was the one part of a full still zstd and unordered, decoded and sorted at
+every start, and every copy decoded every nightly change; Pace: "I don't care at all about EFS space in this regard".
 
 **Which columns each write set** (decision 19). L3 merges an upsert of a row it already holds: the ``DO UPDATE``
 sets only the columns its statement names (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`), so a
@@ -61,7 +70,7 @@ before Arrow decodes a byte (:func:`_checked_ipc`), and a file whose bytes do no
 :class:`DeltaFileUnreadableError`, which a copy waits on and the writer recreates. Why: without it about two in five
 single-byte flips still read as a valid file holding other values (measured 2026-11-23, a 2,000-row file, a flip every
 23 bytes), which a copy would apply as the change. The hash costs about 4 ms for a 12.7 MB file (3 GB/s, measured
-2026-11-23 on the builder's machine), small beside the zstd decode that follows.
+2026-11-23 on the builder's machine); it reads the mapped pages and allocates nothing.
 """
 
 from __future__ import annotations
@@ -113,8 +122,10 @@ __all__ = [
     "delta_files_root",
     "entity_key_batch",
     "fold_delta_tables",
+    "in_key_order",
     "joined_key_texts",
     "key_text_table",
+    "one_batch",
     "part_rows_of",
     "read_delta_file_keys",
     "read_delta_table",
@@ -174,15 +185,15 @@ _CONFIRMED_METADATA: Final = b"threetears.delta.confirmed"
 _CONFIRMED_FROM_L3: Final = b"l3"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
-#: (:data:`_PREFIXES_METADATA`), zstd inside, the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`).
-#: Version 1 was plain IPC with no written columns, version 2 named no prefixes, version 3 carried no checksum; none was
-#: released
+#: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
+#: key order from 0.96.2, zstd and in the order written before: the format stays 4, since either reader reads either
+#: (Arrow decodes a compressed buffer, maps a plain one; order is read from :data:`ORDERED_METADATA` alone). Version 1
+#: was plain IPC with no written columns, version 2 named no prefixes, version 3 carried no checksum; none was released
 _DELTA_FORMAT: Final = b"4"
-#: the codec inside a delta file's IPC buffers (a full's part has none: ``volume_fulls.write_full_part``)
-_COMPRESSION: Final = "zstd"
-#: a full's part's schema metadata, from 0.96.2 (``volume_fulls.write_full_part``): the key its rows are in strictly
-#: ascending order of (each key once), as JSON (``["state", "geo_id"]``). A copy whose table is keyed so checks the
-#: order and never sorts the part; a part without it (an older writer's, a delta named as the part) is put in key
+#: a full's part's and a delta file's schema metadata, from 0.96.2 (``volume_fulls.write_full_part``,
+#: :func:`build_file_table`): the key its rows are in strictly ascending order of (each key once; a delta's rows
+#: written, its delete markers left out), as JSON (``["state", "geo_id"]``). A copy whose table is keyed so checks the
+#: order and never sorts the part; a part without it (an older writer's, a delta naming a key twice) is put in key
 #: order as it loads, a part at a time. Here, beside the volume's file format, so a copy's apply worker reads it
 #: without the fulls' module (and its DuckDB)
 ORDERED_METADATA: Final = b"threetears.full.ordered"
@@ -557,8 +568,8 @@ class TableDelta:
         return segments
 
     def table(self, write_id: str, *, confirmed: bool = False) -> Any:
-        """every part as one Arrow table, rows and delete markers in the order written, each row naming the columns
-        its write set, with the file's metadata. Blocking: run it on a thread.
+        """every part as one Arrow table, rows and delete markers in key order (a key's in the order written), each row
+        naming the columns its write set, with the file's metadata. Blocking: run it on a thread.
 
         :param write_id: the write's unique id
         :ptype write_id: str
@@ -662,6 +673,68 @@ def _marker_table(
     return pa.Table.from_arrays(columns, schema=pa.schema([pa.field(name, kind) for name, kind in types.items()]))
 
 
+def in_key_order(rows: Any, key: Sequence[str], *, strict: bool = True) -> bool:
+    """whether ``rows`` are in ascending ``key`` order: strictly (each key once) or not (a key's rows together). One
+    pass over the key columns; a null in the key is never in order. The one comparison the writer's parts and deltas
+    (:func:`build_file_table`, ``volume_fulls.write_full_part``) and a copy's load (``shared_copy._ascending``) judge
+    order by.
+
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :param key: the key columns, in key order
+    :ptype key: Sequence[str]
+    :param strict: each key once; False lets a key name several rows in a row
+    :ptype strict: bool
+    :return: whether they are in that order (two rows or fewer always are)
+    :rtype: bool
+    """
+    count = rows.num_rows
+    if count < 2:
+        return True
+    before: Any = None
+    for at, column in enumerate(reversed(key)):
+        values = rows.column(column)
+        this, after = values.slice(0, count - 1), values.slice(1)
+        less = pc.less(this, after) if strict or at else pc.less_equal(this, after)
+        before = less if before is None else pc.or_(less, pc.and_(pc.equal(this, after), before))
+    return bool(pc.all(pc.fill_null(before, False)).as_py())
+
+
+def one_batch(rows: Any) -> Any:
+    """``rows`` as one record batch, so a reader maps each column as one array: a table of several chunks (a fold's
+    kept rows then its merged ones, a delta's segments) is several batches, which a copy's write joins into its own
+    memory. A column too big for one array (a string column past 2 GiB of text) stays in its chunks.
+
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :return: the rows, one chunk a column where they fit
+    :rtype: pyarrow.Table
+    """
+    try:
+        return rows.combine_chunks()
+    except pa.ArrowInvalid:  # NOSILENT: offsets past one array's: written as its chunks, which a reader reads alike
+        return rows
+
+
+def _in_key_order(joined: Any, key: Sequence[str]) -> tuple[Any, bool]:
+    """a delta file's rows and markers in ``key`` order, a key's in the order written (a stable sort), as one batch;
+    and whether its rows written are each key once (:data:`ORDERED_METADATA`). In the save's worker process.
+
+    Why here (0.96.2, Pace 2026-12-01): the fold names a delta that replaces a state whole as the state's part
+    (decision 16), which a copy loads as it is only in key order; sorted once where the file is made, never at every
+    copy's start. Measured cost in the CHANGELOG under 0.96.2 and ``test_delta_files``.
+    """
+    if not key:
+        return joined, False
+    if not in_key_order(joined, key, strict=False):
+        # stable (Arrow's sort_indices): a key's changes keep the order written, the order a copy applies them in
+        joined = joined.sort_by([(column, "ascending") for column in key])
+    joined = one_batch(joined)
+    deleted = joined.column(_DELETED_COLUMN)
+    written = joined.filter(pc.invert(deleted)) if pc.any(deleted).as_py() else joined
+    return joined, in_key_order(written, key)
+
+
 def build_file_table(
     name: str,
     types: Mapping[str, Any],
@@ -674,7 +747,9 @@ def build_file_table(
     confirmed: bool = False,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
-    rows marked deleted or not and each naming the columns its write set, joined in order, with the file's metadata.
+    rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
+    order written, :func:`_in_key_order`), with the file's metadata (:data:`ORDERED_METADATA` when its rows written
+    are each key once).
     Blocking; where a write saves its files, in a worker process (:mod:`~threetears.core.collections.delta_save`).
 
     :param name: the table
@@ -740,6 +815,7 @@ def build_file_table(
         ]
     )
     joined = pa.concat_tables(joined_segments) if joined_segments else schema.empty_table()
+    joined, ordered = _in_key_order(joined, key)
     metadata = {
         _TABLE_METADATA: name.encode(),
         _WRITE_METADATA: write_id.encode(),
@@ -750,6 +826,8 @@ def build_file_table(
     }
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
+    if ordered:
+        metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
     return joined.replace_schema_metadata(metadata)
 
 
@@ -779,7 +857,8 @@ class DeltaTable:
     :ivar table: the table
     :ivar write: the write's unique id
     :ivar key: the table's key columns, in key order
-    :ivar rows: every row and delete marker, in the order written: the table's columns as the file holds them (a
+    :ivar rows: every row and delete marker, in the order the file holds them (key order from 0.96.2, a key's in the
+        order written; the order written before): the table's columns as the file holds them (a
         delete marker's key columns alone set), the file's two marker columns left out
     :ivar deleted: per row, whether the write deleted the key
     :ivar written: per row, an index into ``sets``: the columns its write set in a row L3 already held
@@ -936,18 +1015,18 @@ class _HashingSink:
         return self._hash.digest()
 
 
-def write_volume_file(sink: BinaryIO, table: Any, *, compression: str | None = _COMPRESSION) -> None:
+def write_volume_file(sink: BinaryIO, table: Any, *, compression: str | None = None) -> None:
     """write ``table`` to ``sink`` as Arrow IPC, then its checksum trailer: the sha256 of every IPC byte, then
-    :data:`_CHECKSUM_MARK`. Blocking. Every file on the delta-files volume is written so (module docstring): a delta
-    file with zstd inside, a full's part uncompressed (``compression=None``,
-    :func:`~threetears.core.collections.volume_fulls.write_full_part`). A reader reads either: Arrow's IPC reader
-    decodes a compressed buffer and maps an uncompressed one in place.
+    :data:`_CHECKSUM_MARK`. Blocking. Every file on the delta-files volume is written so (module docstring), from
+    0.96.2 uncompressed: a delta file and a full's part alike, so a reader maps it in place. A reader reads a zstd file
+    too (an older writer's, or a test's ``compression="zstd"``): Arrow's IPC reader decodes a compressed buffer.
 
     :param sink: the open binary file, at its start
     :ptype sink: BinaryIO
     :param table: the rows
     :ptype table: pyarrow.Table
-    :param compression: the codec inside its buffers; None for none (the file's pages are the rows' memory, mapped)
+    :param compression: the codec inside its buffers; None (every writer's) for none: the file's pages are the rows'
+        memory, mapped
     :ptype compression: str | None
     :return: nothing
     :rtype: None
@@ -997,8 +1076,7 @@ def _checked_ipc(path: Path) -> Any:
 
 def part_rows_of(body: Any) -> Any:
     """a part's rows from its checked IPC bytes (``delta_files.checked_volume_body``): mapped in place when the part is
-    uncompressed, decoded when it is zstd (an older writer's, or a delta named as the part), a delta's delete markers
-    left out. Blocking: the copy's apply worker runs it, a part at a time.
+    uncompressed, decoded when it is zstd (an older writer's part or delta), a delta's delete markers left out. Blocking: the copy's apply worker runs it, a part at a time.
 
     :param body: the part's IPC bytes, its checksum verified
     :ptype body: pyarrow.Buffer

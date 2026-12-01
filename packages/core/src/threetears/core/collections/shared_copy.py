@@ -161,7 +161,7 @@ from threetears.core.collections.copy_parts import (
     tier_of,
     tier_part,
 )
-from threetears.core.collections.delta_files import ORDERED_METADATA, checked_volume_body, part_rows_of
+from threetears.core.collections.delta_files import ORDERED_METADATA, checked_volume_body, in_key_order, part_rows_of
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -1677,15 +1677,9 @@ def _packing_due(sizes: Mapping[str, int], below: int, target: int) -> tuple[int
 
 def _ascending(rows: pa.Table, key: Sequence[str]) -> bool:
     """whether rows are in key order already, each key once: a sort leaves them as they are. A pass over the key
-    columns; a null in the key is never in order here (the sort places it)."""
-    count = rows.num_rows
-    before: Any = None
-    for column in reversed(key):
-        values = rows.column(column)
-        this, after = values.slice(0, count - 1), values.slice(1)
-        less = pc.less(this, after)
-        before = less if before is None else pc.or_(less, pc.and_(pc.equal(this, after), before))
-    return bool(pc.all(pc.fill_null(before, False)).as_py())
+    columns; a null in the key is never in order here (the sort places it). The writer's own comparison
+    (``delta_files.in_key_order``)."""
+    return in_key_order(rows, key)
 
 
 def _in_key_order(rows: pa.Table, key: Sequence[str]) -> pa.Table:

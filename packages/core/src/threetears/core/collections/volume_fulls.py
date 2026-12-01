@@ -21,8 +21,10 @@ once, in the table's key order, and its metadata says so (:data:`ORDERED_METADAT
 the copy cuts a state into its parts by slices and checks the order rather than sorting it. Why: cobalt prod
 2026-12-01, a reports pod's serving process decoded every zstd part of a table into its own memory and held it until
 the table's apply (2.6-3 GB), and the apply worker took, cut and sorted it again; pods reached 24-32 GiB. An older
-writer's part (zstd, its rows in the order folded, nothing said of order) and a delta file named as a part (decision 16,
-the delta files' own zstd) still load: decoded, and put in key order, a part at a time in the apply worker.
+writer's part (zstd, its rows in the order folded, nothing said of order) and an older delta file named as a part
+(decision 16, zstd before 0.96.2) still load: decoded, and put in key order, a part at a time in the apply worker. A
+delta file is written so too from 0.96.2 (``delta_files.build_file_table``), so a delta named as a part is uncompressed
+and in key order like any part, and says so when its rows are each key once.
 
 **Fenced by term** (decision 15). Every manifest is named by the writer's term (its write lease's, only ever going up
 across handovers) and a sequence within the term: ``full-<term>-<seq>.json``. Readers take the highest term, then the
@@ -80,6 +82,8 @@ from threetears.core.collections.delta_files import (
     ORDERED_METADATA,
     DeltaFileUnreadableError,
     delta_file_version,
+    in_key_order,
+    one_batch,
     read_volume_file,
     write_volume_file,
 )
@@ -755,11 +759,11 @@ def write_full_part(
     if key is not None:
         rows = _in_key_order(table, scope, rows, tuple(key))
         metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
-    held = _one_batch(rows.replace_schema_metadata(metadata))
+    held = one_batch(rows.replace_schema_metadata(metadata))
 
     # closed by its checksum, as a delta file is: a damaged part is refused, never staged as other rows. Uncompressed:
     # a copy maps it in place (module docstring)
-    _write_renamed(root / file, lambda sink: write_volume_file(sink, held, compression=None))
+    _write_renamed(root / file, lambda sink: write_volume_file(sink, held))
     # its rows' fingerprint, taken here where they are written (the fold's worker process): what a copy compares its
     # own rows of the state with (decision 32)
     return FullPart(scope=scope, file=file, version=version, rows=held.num_rows, fingerprint=rows_fingerprint(rows))
@@ -773,39 +777,14 @@ def _in_key_order(table: str, scope: str | None, rows: Any, key: tuple[str, ...]
     """
     if rows.num_rows < 2:
         return rows
-    if not _strictly_ascending(rows, key):
+    if not in_key_order(rows, key):
         rows = rows.sort_by([(column, "ascending") for column in key])
-        if not _strictly_ascending(rows, key):
+        if not in_key_order(rows, key):
             raise ValueError(
                 f"a full's part of {table} {scope} names a key more than once, or a null in its key {list(key)}: "
                 "a part holds each key once"
             )
     return rows
-
-
-def _strictly_ascending(rows: Any, key: Sequence[str]) -> bool:
-    """whether ``rows`` are in strictly ascending ``key`` order (so each key once): one pass over the key columns, a
-    null never in order. The copy's own check (``shared_copy._ascending``) is the same comparison."""
-    count = rows.num_rows
-    if count < 2:
-        return True
-    before: Any = None
-    for column in reversed(key):
-        values = rows.column(column)
-        this, after = values.slice(0, count - 1), values.slice(1)
-        less = pc.less(this, after)
-        before = less if before is None else pc.or_(less, pc.and_(pc.equal(this, after), before))
-    return bool(pc.all(pc.fill_null(before, False)).as_py())
-
-
-def _one_batch(rows: Any) -> Any:
-    """a part's rows as one record batch, so a copy maps each column as one array: a part of several chunks (the
-    fold's kept rows, then its merged ones) is several batches, which the copy's write joins into its own memory. A
-    column too big for one array (a string column past 2 GiB of text) stays in its chunks."""
-    try:
-        return rows.combine_chunks()
-    except pa.ArrowInvalid:  # NOSILENT: offsets past one array's: written as its chunks, which the copy reads alike
-        return rows
 
 
 def read_full_part(root: Path, part: FullPart) -> Any:
