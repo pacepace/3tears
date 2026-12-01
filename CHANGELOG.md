@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: an OpenRouter error mid-stream raises instead of ending the answer
+
+**Fixed:** OpenRouter reports a failure mid-stream as a chunk whose choice finishes with `"error"`, the failure in a
+top-level `error` object. `langchain-openrouter` (0.2.9) raises only when that chunk has no choices, so with the
+documented shape the stream ended and the caller took the text so far for the whole answer. The factory's model now
+raises `ModelProviderError` (provider `OpenRouter`, `status` the reported code, `detail` its message, `reason` its
+`error_type` when sent) on `stream`, `astream` and an `ainvoke` that streams, or `ModelRateLimitError` for a 429. A
+chunk finishing with `"error"` and no `error` object raises too (`reason="error"`). The no-choices shape still raises
+LangChain's own `ValueError`, as before. (#1311)
+
+**Consumers:** a caller that treated a short streamed answer as complete now gets the error; `is_provider_error`,
+`is_provider_answer` and `is_rate_limit` already classify it.
+
 ### models: a capability override sets prompt-cache prices
 
 **Added:** `CapabilityOverride(cost_per_cache_read_token=..., cost_per_cache_write_token=...)`, applied by

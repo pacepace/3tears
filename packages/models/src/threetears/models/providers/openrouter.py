@@ -72,6 +72,7 @@ from pydantic.fields import FieldInfo
 
 from threetears.models.capabilities import ModelCapabilities, register_capabilities_batch
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
+from threetears.models.errors import ModelProviderError, ModelRateLimitError
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
 
@@ -341,8 +342,44 @@ class _ReplySlot:
 _CALL_REPLY: ContextVar[_ReplySlot | None] = ContextVar("threetears_openrouter_call_reply", default=None)
 
 
+def _raise_stream_error(chunk: Any) -> None:  # noqa: ANN401 -- an SDK ChatStreamChunk
+    """raise the failure a streamed chunk reports, before LangChain reads it as text.
+
+    OpenRouter reports a failure mid-stream as a chunk whose choice finishes with ``"error"``,
+    the failure itself in a top-level ``error`` object (``code``, ``message``). ``langchain-openrouter``
+    (0.2.9) raises only for an ``error`` on a chunk with no choices; with the documented shape it
+    yields the chunk as text and the stream ends, so the caller would take the text so far for the
+    whole answer. A chunk with choices that carries an ``error``, or finishes a choice with
+    ``"error"``, raises here instead. A chunk with no choices is left to LangChain's own check.
+
+    :param chunk: the chunk as the SDK parsed it
+    :ptype chunk: Any
+    :raises ModelRateLimitError: when the reported code is 429
+    :raises ModelProviderError: for any other reported failure
+    """
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+        return
+    error = getattr(chunk, "error", None)
+    if error is None and not any(getattr(choice, "finish_reason", None) == "error" for choice in choices):
+        return
+    if error is None:
+        raise ModelProviderError(
+            "the stream finished with an error and no detail", provider="OpenRouter", reason="error"
+        )
+    code = getattr(error, "code", None)
+    status = code if isinstance(code, int) else None
+    metadata = getattr(error, "metadata", None)
+    error_type = getattr(metadata, "error_type", None)
+    reason = str(error_type) if error_type is not None else None
+    detail = getattr(error, "message", None) or "the stream reported an error with no message"
+    error_class = ModelRateLimitError if status == 429 else ModelProviderError
+    raise error_class(detail, provider="OpenRouter", reason=reason, status=status)
+
+
 class _ObservedStream:
-    """the SDK's sync event stream, each chunk shown to one call's slot as it passes.
+    """the SDK's sync event stream, each chunk shown to one call's slot as it passes, and a
+    reported failure raised (:func:`_raise_stream_error`).
 
     :ivar _inner: the SDK's stream
     :ivar _slot: the call's slot
@@ -357,6 +394,7 @@ class _ObservedStream:
 
     def __next__(self) -> Any:  # noqa: ANN401 -- an SDK ChatStreamChunk
         chunk = next(self._inner)
+        _raise_stream_error(chunk)
         self._slot.observe(chunk)
         return chunk
 
@@ -374,7 +412,8 @@ class _ObservedStream:
 
 
 class _ObservedAsyncStream:
-    """the SDK's async event stream, each chunk shown to one call's slot as it passes.
+    """the SDK's async event stream, each chunk shown to one call's slot as it passes, and a
+    reported failure raised (:func:`_raise_stream_error`).
 
     :ivar _inner: the SDK's stream
     :ivar _slot: the call's slot
@@ -389,6 +428,7 @@ class _ObservedAsyncStream:
 
     async def __anext__(self) -> Any:  # noqa: ANN401 -- an SDK ChatStreamChunk
         chunk = await anext(self._inner)
+        _raise_stream_error(chunk)
         self._slot.observe(chunk)
         return chunk
 
