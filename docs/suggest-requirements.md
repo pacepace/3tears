@@ -178,6 +178,6 @@ host has shipped its own (the issue's order, step 3).
 1. Every implementation passes the recorded cases for the profiles it claims, and a host's own route passes the checker.
 2. A client in a language with no 3tears package is written from the published files alone, by someone who did not write
    them, and passes the cases with no question left to answer. The first draft failed this: 36 points were undetermined.
-3. Hearsay uses text, contract, session and, when built, the listbox (the issue's condition).
+3. Hearsay uses the contract, the session and the picker (the owner, 2026-12-01; the issue asked for the text rule too).
 4. One React picker replaces its copy with no change its users see but the composition fix (the issue's).
 5. One local list, and one resolver with no screen, in different apps, use it.
