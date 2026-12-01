@@ -339,10 +339,10 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
     @pytest.mark.asyncio
     async def test_v002_never_names_a_ledger_table(self) -> None:
         # an install applying v002 before v008 has no ledger tables yet; an ALTER naming one would fail.
-        store = _RecordingStore()
+        store = _BackfillStore({})
         await add_l2_order_columns(store)  # type: ignore[arg-type]
         for schema in LEDGER_TABLE_SCHEMAS:
-            assert not [s for s in store.statements if schema.name in s], f"v002 altered {schema.name}"
+            assert not [s for s, _ in store.statements if schema.name in s], f"v002 altered {schema.name}"
 
     @pytest.mark.asyncio
     async def test_every_expiry_index_is_range_sharded_on_expires_at(self) -> None:

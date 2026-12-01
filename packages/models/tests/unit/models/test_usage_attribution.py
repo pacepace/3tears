@@ -193,7 +193,7 @@ async def test_the_accumulator_totals_a_run() -> None:
 
 
 async def test_the_accumulator_prices_a_turn_as_the_tracker_prices_its_calls() -> None:
-    rates = {
+    rates: dict[str, Any] = {
         "cost_per_input_token": Decimal("0.000003"),
         "cost_per_output_token": Decimal("0.000015"),
         "cost_per_cache_read_token": Decimal("0.0000003"),
@@ -210,7 +210,7 @@ async def test_the_accumulator_prices_a_turn_as_the_tracker_prices_its_calls() -
     accumulator = UsageAccumulator(**rates)
     tracker = UsageTracker()
     recorded: list[UsageRecord] = []
-    tracker.record = recorded.append  # type: ignore[method-assign]
+    tracker.record = recorded.append  # type: ignore[method-assign, assignment]
     model = GenericFakeChatModel(messages=iter([_reply(usage=cached), _reply(usage=cached)])).with_config(
         callbacks=[tracker.make_callback(model_name="fake", provider_name="fake", **rates), accumulator]
     )

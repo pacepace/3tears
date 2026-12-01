@@ -212,7 +212,7 @@ To run it:
 1. Configure the `CollectionRegistry` with both an L2 client and an L3 pool. The ledger raises `ValueError` without
    either: without L2 two processes could admit the same room, and without L3 a broker restart loses every key's
    spend.
-2. Apply the coordination migrations, through v004, which creates `coordination_ledger_accounts` and
+2. Apply the coordination migrations, through v008, which creates `coordination_ledger_accounts` and
    `coordination_documents`: `threetears.core.coordination.migrations.register(runner)`. A pod whose broker refuses
    DDL declares `LEDGER_TABLE_SCHEMAS` from `threetears.core.coordination.tables` in its data section instead.
 3. Give every process that shares the pool the same provider, pool name and ledger `purpose`. A different purpose is

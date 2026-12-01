@@ -23,9 +23,25 @@ _READ = Decimal("0.0000003")
 _WRITE = Decimal("0.00000375")
 
 
-def _capabilities(**costs: Decimal | None) -> ModelCapabilities:
-    """a chat model's capabilities carrying ``costs``."""
-    return ModelCapabilities(model_name="m", model_type=ModelType.CHAT, model_tier=ModelTier.LARGE, **costs)
+def _capabilities(
+    *,
+    cost_per_input_token: Decimal | None = None,
+    cost_per_output_token: Decimal | None = None,
+    cost_per_cache_read_token: Decimal | None = None,
+    cost_per_cache_write_token: Decimal | None = None,
+    cost_per_request: Decimal | None = None,
+) -> ModelCapabilities:
+    """a chat model's capabilities carrying the given costs."""
+    return ModelCapabilities(
+        model_name="m",
+        model_type=ModelType.CHAT,
+        model_tier=ModelTier.LARGE,
+        cost_per_input_token=cost_per_input_token,
+        cost_per_output_token=cost_per_output_token,
+        cost_per_cache_read_token=cost_per_cache_read_token,
+        cost_per_cache_write_token=cost_per_cache_write_token,
+        cost_per_request=cost_per_request,
+    )
 
 
 class TestCostOfUsage:

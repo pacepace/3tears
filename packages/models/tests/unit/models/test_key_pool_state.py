@@ -12,6 +12,7 @@ import pytest
 
 from threetears.models.key_pool import (
     InMemoryKeyPoolStore,
+    KeyPool,
     KeyState,
     MoveReason,
     NoKeyAvailableError,
@@ -42,13 +43,13 @@ from .key_pool_support import (
 )
 
 
-async def _state(pool: object, label: str) -> KeyState:
-    status = await pool.status()  # type: ignore[attr-defined]
+async def _state(pool: KeyPool, label: str) -> KeyState:
+    status = await pool.status()
     return next(key.state for key in status.keys if key.label == label)
 
 
-async def _until(pool: object, label: str) -> datetime | None:
-    status = await pool.status()  # type: ignore[attr-defined]
+async def _until(pool: KeyPool, label: str) -> datetime | None:
+    status = await pool.status()
     return next(key.until for key in status.keys if key.label == label)
 
 

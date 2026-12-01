@@ -6,6 +6,7 @@ probe, so it cannot be the eligibility test.
 
 from __future__ import annotations
 
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -21,11 +22,18 @@ from threetears.models.factory import create_chat_model
 
 
 def _limited() -> Exception:
-    return type("TooManyRequests", (Exception,), {"status_code": 429})()
+    error: Exception = type("TooManyRequests", (Exception,), {"status_code": 429})()
+    return error
 
 
 def _provider_down() -> Exception:
-    return type("ServerError", (Exception,), {"status_code": 502})()
+    error: Exception = type("ServerError", (Exception,), {"status_code": 502})()
+    return error
+
+
+def _state_of(breaker: CircuitBreaker) -> CircuitState:
+    """the breaker's state, read fresh: a call between two reads may move it."""
+    return breaker.state
 
 
 class _Clock:
@@ -39,7 +47,7 @@ class _Clock:
 
 
 def _breaker_callback(registry: CircuitBreakerRegistry, key: str, model_id: str) -> CircuitBreakerCallback:
-    model = create_chat_model(model_id=model_id, api_key=key, provider="openrouter", breaker_registry=registry)
+    model: Any = create_chat_model(model_id=model_id, api_key=key, provider="openrouter", breaker_registry=registry)
     return next(c for c in model.config["callbacks"] if isinstance(c, CircuitBreakerCallback))
 
 
@@ -113,7 +121,7 @@ class TestAReadThatMovesNothing:
         assert breaker.seconds_until_admit() == 0.0
         assert breaker.state is CircuitState.OPEN  # check() would have made it HALF_OPEN and admitted a probe
         breaker.check()  # the probe is still there to be admitted
-        assert breaker.state is CircuitState.HALF_OPEN
+        assert _state_of(breaker) is CircuitState.HALF_OPEN
 
     def test_a_closed_breaker_reports_zero(self) -> None:
         registry = CircuitBreakerRegistry()

@@ -830,7 +830,8 @@ class CircuitBreakerRegistry:
         """
         key = (provider_name, self._fingerprint(credential), model)
         with self._lock:
-            return self._breakers.get(key)
+            held = self._breakers.get(key)
+        return held.breaker if held is not None else None
 
     def _evict_credential_breakers_locked(self, now: float) -> None:
         """drop idle, then least recently used, CLOSED credential breakers. **caller holds the lock.**

@@ -2,7 +2,7 @@
 
 What a fake cannot prove:
 
-- v004's DDL is accepted by Postgres, and the tables it creates are the ones the collections read and
+- v008's DDL is accepted by Postgres, and the tables it creates are the ones the collections read and
   write: money as text, the maps as JSON text, the order columns the persist is fenced on;
 - spend reached L3 before each call returned, so a ledger built after the collections bucket is
   deleted -- what a broker restart on memory storage does -- continues from it;
@@ -53,7 +53,7 @@ def expires() -> datetime:
 
 
 async def _migrated_pool(db_url: str) -> asyncpg.Pool:
-    """a fresh schema carrying the ledger tables, as v004 creates them, and a pool bound to it.
+    """a fresh schema carrying the ledger tables, as v008 creates them, and a pool bound to it.
 
     :param db_url: the container's connection URL
     :ptype db_url: str
