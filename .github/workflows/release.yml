@@ -206,6 +206,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Between tags the unit suite holds the evals statistics certificate to the files that compute a
+      # reading or state a claim. What is published is held to every file it counted (docs/testing.md).
+      - name: The statistics certificate is of this commit's code
+        run: python3 scripts/check-stats-certificate.py "$GITHUB_SHA"
+
       - uses: astral-sh/setup-uv@v8.2.0
         with:
           version: "latest"

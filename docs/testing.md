@@ -345,11 +345,18 @@ are not run on every build. Instead:
   above 99.9% over the engine's 7,800 drained comparisons together. Each end of the primary's interval is certified
   on 4,000 newcomers: a count passes at most 172 misses, so an end that missed 6% of the time (one point past the 5%
   it states) would pass with chance about one in a million.
-- **`test_stats_certificate.py`**, in the unit suite, fails when any file of the closure has changed, joined it or left
-  it since the certificate was written, naming the files, each stale claim and the command; and fails on any claim
-  whose count does not clear its target.
+- **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
+  (`stats_certificate.DECIDES`: the statistics, what a family is made of, and the simulations themselves) has changed
+  since the certificate was written, naming the files, each stale claim and the command; and fails on any claim whose
+  count does not clear its target. A change anywhere else in the closure needs no certification of its own.
+- **A tag is held to the whole closure.** `scripts/check-stats-certificate.py <commit>` refuses a commit where any file
+  the certification imported is not the one it counted, or a claim does not hold. The release workflow runs it on the
+  commit it publishes, and the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is
+  pushed for, a consumer's pin among them; a tag under `archive/` is not checked. **So certify once before tagging**,
+  on the code being tagged, whatever changed. A runner or engine change that skewed a comparison is found there (owner
+  ruling, 2026-12-01: the closure is some 500 files, and most of what made it stale could move no count).
 
-**Re-certify** from the repository's root when that test says the certificate is stale, and commit the certificate it
+**Re-certify** from the repository's root when that test says the certificate is stale, and before every tag, and commit the certificate it
 writes:
 
 ```bash

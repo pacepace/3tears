@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals tooling: the statistics are certified when they change, and before every tag
+
+**Changed:** the statistics certificate goes stale when a file that computes a reading or states a claim changes
+(`stats_certificate.DECIDES`), where it went stale when any of the 515 files the certification imports did. A tag is
+held to all of them: `scripts/check-stats-certificate.py` refuses a commit whose certificate is not of its own code, in
+`release.yml` and in a pre-push hook for every tag but `archive/*`. Contributors run `./scripts/install-hooks.sh` once
+more per clone. Hosts need do nothing.
+
 ### evals: a case conflict is asked again and never reads supported by default, and a support covers every value
 
 **Fixed (#1338):** a world claim whose case evidence both supported and contradicted it read `supported` with
