@@ -176,8 +176,11 @@ async def test_a_lane_s_load_sends_as_many_touch_statements_as_a_default_load(tm
     since = len(db.sent)
     await _load(pool, _file(tmp_path, ["TX", "AZ", "GA"]), stamp, lane=LSF, write_version=version)
     [(_, sql, params)] = db.statements(since)
-    assert params == (stamp, ["*lane:lsf|lsf:state:AZ", "*lane:lsf|lsf:state:GA", "*lane:lsf|lsf:state:TX"], version)
+    marks = ["*lane:lsf|lsf:state:AZ", "*lane:lsf|lsf:state:GA", "*lane:lsf|lsf:state:TX"]
+    # the lane's record, and its marks' key range: the withheld marks read by key, never a filter over the table
+    assert params == (stamp, marks, version, "*lane:lsf", "*lane:lsf|", "*lane:lsf}")
     assert sql.startswith(f"INSERT INTO {_QUOTED} ") and "pending = GREATEST" in sql
+    assert "WHERE scope = $4::text" in sql and '"scope" COLLATE "C" >= $5 AND "scope" COLLATE "C" < $6' in sql
     # the marks locked first, in key order, inside the one statement (two touches of the same marks otherwise
     # deadlock on YugabyteDB: row_epoch.touch_last_epoch_sql says why)
     assert "ORDER BY scope FOR UPDATE) AS locked) >= 0" in sql
