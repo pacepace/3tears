@@ -1261,11 +1261,6 @@ class _FileWait:
         return f"{self.file} of epoch {self.epoch}: {self.why}; {asked}{touched}"
 
 
-#: every scope the stamp names: a waiting table whose held changes' scopes are not known holds them all
-#: (:meth:`CopyFollower._waiting_scopes`); compared by identity
-_EVERY_SCOPE: Final = frozenset({"\x00every scope"})
-
-
 def _states_floor(table: str, entry: FullTable, states: frozenset[str]) -> str:
     """the oldest version of some states in a full: each one's part's, or the table's for a state with no part (it
     holds no rows at it). A reload of those states alone catches up from here (``VolumeFulls.stage`` with ``states``).
@@ -5240,8 +5235,6 @@ class CopyFollower:
         epochs = dict(scoped[0]) if scoped is not None else dict(first.epochs or {})
         before = _scoped(self._status.stamp)
         kept = before[0] if before is not None else {}
-        if waiting is _EVERY_SCOPE:
-            waiting = frozenset(epochs) | frozenset(kept)
         older = held | left | waiting
         for scope in older:
             epochs.pop(scope, None)
@@ -5262,7 +5255,7 @@ class CopyFollower:
         for name in sorted(self._waiting_tables()):
             table = self._tables[name]
             state = self._states[name]
-            if table.scope is None or table.scope_in_key is None or self._held_states(name) is None:
+            if table.scope is None or table.scope_in_key is None:
                 continue
             judged = known.tables.get(name, (frozenset(), frozenset()))[0]
             # a batch parked for a load's wait names only the states the wait holds already (_take)
@@ -5315,13 +5308,19 @@ class CopyFollower:
         Which scopes: each a held key, partition or cleared prefix names; the states a load's wait names
         (:func:`_wait_states`); the states a full waited for reloads (:func:`_reload_states`). A wait whose reach is
         not known (a reset, a lost log, a big commit's file not yet read, a load naming no state, a key whose scope is
-        only in its row) holds every scope (:data:`_EVERY_SCOPE`). A table of no scope is labelled by its own mark,
-        which a waiting table never moves (:meth:`_catch_up`, :meth:`_relabel`).
+        only in its row) holds no scope for what it cannot name: the copy keeps serving the table's rows as it holds
+        them, the table's own mark (its generation, :attr:`_current_marks`) still at the epoch it holds them at, and
+        every other table's scopes stay current. A table of no scope is labelled by its own mark, which a waiting table
+        never moves (:meth:`_catch_up`, :meth:`_relabel`).
+
+        **Why** (Pace, 2026-12-01: stale is OK, missing is a P0): 0.96.1 held every scope for such a wait, so one table
+        whose key names no state (``result_snapshots_by_id``) waiting on the writer held all 1,261 of the reports site's
+        scopes, and every report answered empty (cobalt prod 09:23-09:43 2026-12-01).
 
         :param known: the scopes waiting tables' batches heard name, found ahead in the worker (:meth:`_heard_scopes`):
             each batch it judged is not judged again here
         :ptype known: _HeardScopes
-        :return: the scopes, or :data:`_EVERY_SCOPE`
+        :return: the scopes
         :rtype: frozenset[str]
         """
         scopes: set[str] = set()
@@ -5330,18 +5329,12 @@ class CopyFollower:
             if table.scope is None:
                 continue
             state = self._states[name]
-            waited = self._held_states(name)
-            if waited is None:
-                return _EVERY_SCOPE
-            scopes.update(waited)
+            scopes.update(self._held_states(name))
             at = table.scope_in_key
             column = table.scope[0]
             # a batch parked for a load's wait names only the states the wait holds (_take)
             batches = tuple(batch for batch in state.heard if batch is not state.parked)
-            if at is None:
-                if batches:
-                    return _EVERY_SCOPE
-            else:
+            if at is not None:
                 judged, named = known.tables.get(name, (frozenset(), frozenset()))
                 scopes.update(named)
                 for batch in batches:
@@ -5350,35 +5343,29 @@ class CopyFollower:
                     # one a distinct scope (a state) of the batch, never one a key: under INLINE_KEYS keys in all
                     scopes.update(heard_scopes_of(table.scope[1], batch.column(table.key[at])))
             reached = [*state.partitions, *(p for _, cleared in state.cleared for p in cleared)]
-            if any(column not in prefix for prefix in reached):
-                return _EVERY_SCOPE
-            scopes.update(table.scope_of(prefix[column]) for prefix in reached)
+            # a prefix naming no state holds none (the table's rows serve as held); one naming its state holds it
+            scopes.update(table.scope_of(prefix[column]) for prefix in reached if column in prefix)
         return frozenset(scopes)
 
-    def _held_states(self, name: str) -> frozenset[str] | None:
-        """the states a waiting table's waits hold back, besides those its keys heard name: each load's wait's
-        (:func:`_wait_states`) and the full's it waits for, when that full reloads only some states
-        (:func:`_reload_states`); None when any is not known (every state).
+    def _held_states(self, name: str) -> frozenset[str]:
+        """the states a waiting table's waits name and hold back, besides those its keys heard name: each load's
+        wait's (:func:`_wait_states`) and the full's it waits for, when that full reloads only some states
+        (:func:`_reload_states`). A wait that names none (a reset, a lost log, a record naming no state) adds none: the
+        table's rows serve as the copy holds them (:meth:`_waiting_scopes`' why).
 
         :param name: the table
         :ptype name: str
-        :return: the states, as scopes; or None
-        :rtype: frozenset[str] | None
+        :return: the states, as scopes
+        :rtype: frozenset[str]
         """
         table = self._tables[name]
         state = self._states[name]
         held: set[str] = set()
         after = state.full_after
-        if after is not None:
-            states = None if after.judge is not None else _reload_states(table, after.scopes)
-            if states is None:
-                return None
-            held.update(states)
+        if after is not None and after.judge is None:
+            held.update(_reload_states(table, after.scopes) or ())
         for wait in state.file_waits.values():
-            waited = _wait_states(table, wait)
-            if waited is None:
-                return None
-            held.update(waited)
+            held.update(_wait_states(table, wait) or ())
         return frozenset(held)
 
     def _light_holds(self, name: str) -> frozenset[str] | None:

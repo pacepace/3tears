@@ -986,34 +986,41 @@ async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_
     assert world.l3.statements[_RESET] == 0
 
 
-# --- a waiting table's scopes are labelled at the epochs the copy holds them at ---------------------------------------
+# --- a waiting table whose reach is not named never blanks the site (Pace, 2026-12-01) --------------------------------
+#
+# 0.96.1 held every scope of the label while a table waited for a full it could not name the states of (a reset, a
+# lost log): the reports site's label held all 1,261 scopes and every report answered empty (cobalt prod 09:23-09:43
+# 2026-12-01, ``result_snapshots_by_id`` waiting). Pace's standing rule: stale is OK, missing is a P0. Such a wait now
+# keeps the copy serving the table's rows as it holds them, its own mark where it was, and every other table's scopes
+# labelled current.
 
 
-def _held_at(world: _World, epochs: dict[str, int]) -> None:
-    """the copy's label keeps every scope at ``epochs``: the rows a waiting table holds are not labelled current."""
+def _current_with(world: _World, rows: list[tuple[Any, ...]]) -> None:
+    """the copy's label is the writer's stamp, no scope held, and the waiting table answers ``rows``: its last rows."""
     stamp = world.follower.status().stamp
-    assert isinstance(stamp, PartialStamp), f"labelled {stamp!r} while a table waits"
-    assert {scope: stamp.epoch(scope) for scope in epochs} == epochs
-    assert set(epochs) <= stamp.held
+    assert not isinstance(stamp, PartialStamp), f"labelled {stamp!r}: a waiting table of unnamed reach held scopes"
+    assert stamp.epochs == world.lock.epochs
+    assert world.copy(_RESET) == rows
 
 
-async def test_a_table_waiting_for_its_full_after_a_reset_keeps_every_scope_at_the_epoch_the_copy_holds(
+async def test_a_table_waiting_for_its_full_after_a_reset_keeps_serving_its_rows_and_holds_no_scope(
     _volume: Path,
 ) -> None:
-    """Flips if, while a reset table waits for its full (its rows as the copy held them before the reset), the copy is
-    labelled at the writer's new stamp: a reader would read the replaced rows as current. Once the full is reloaded the
-    label is the writer's stamp again."""
+    """Flips if, while a reset table waits for its full (its reach not named), the copy's label holds every scope
+    (0.96.1: the site blank) or the table's rows stop answering: the copy serves them as it held them, every other
+    table's scopes current. Once the full is reloaded the table is the writer's again."""
     world = _World(_volume)
     await world.started()
-    epochs = dict(world.lock.epochs)
+    before = world.copy(_RESET)
     world.l3.reset(_RESET, _AFTER_RESET)
     reset_at = world.log.reset(_RESET)
     world.lock.commit("state:VA", "state:IL")
     await world.follower.catch_up()
     world.write(_OTHER, [("IL", 9, 9)])
     assert await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
     assert world.same(_OTHER, _PLAIN)
-    _held_at(world, epochs)
+    _current_with(world, before)
     publish_full_manifest(
         _volume,
         term=2,
@@ -1025,18 +1032,19 @@ async def test_a_table_waiting_for_its_full_after_a_reset_keeps_every_scope_at_t
     await world.reloaded(_RESET)
     world.lock.commit("state:IL")
     assert await world.follower.catch_up()
+    assert world.same()
     stamp = world.follower.status().stamp
     assert not isinstance(stamp, PartialStamp) and stamp.epochs == world.lock.epochs
 
 
-async def test_a_table_waiting_for_the_writers_recovery_of_a_lost_log_keeps_every_scope_at_the_epoch_the_copy_holds(
+async def test_a_table_waiting_for_the_writers_recovery_of_a_lost_log_keeps_serving_its_rows_and_holds_no_scope(
     _volume: Path,
 ) -> None:
-    """Flips if, while a table whose log was lost waits for the writer's recovered full (decision 28), the copy is
-    labelled at the writer's new stamp though the change the lost log named is not in its rows."""
+    """Flips if, while a table whose log was lost waits for the writer's recovered full (decision 28; its reach not
+    named), the copy's label holds every scope or the table's last rows stop answering."""
     world = _World(_volume)
     await world.started()
-    epochs = dict(world.lock.epochs)
+    before = world.copy(_RESET)
     world.l3.put(_RESET, [("IL", 2, 222)])
     world.lock.commit("state:IL")
     recovered_at = world.log.lose(_RESET, "new")
@@ -1045,7 +1053,7 @@ async def test_a_table_waiting_for_the_writers_recovery_of_a_lost_log_keeps_ever
     world.write(_OTHER, [("VA", 0, 77)])
     assert await world.follower.catch_up()
     assert world.same(_OTHER, _PLAIN)
-    _held_at(world, epochs)
+    _current_with(world, before)
     publish_full_manifest(
         _volume,
         term=2,

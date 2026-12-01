@@ -8,6 +8,16 @@ packages (bumped in lock-step).
 
 ## v0.96.2 -- 2026-12-01
 
+### core: a table waiting on the writer never blanks the site
+
+**Fixed:** a copy follower's table waiting for its full or a file whose states it could not name (a reset, a lost
+log, a table whose key names no state, as `result_snapshots_by_id`) held every scope of the copy's label, so every
+report answered empty (cobalt prod, 09:23-09:43 2026-12-01). Pace's standing rule: stale is OK, missing is a P0.
+
+- Such a wait now holds no scope for what it cannot name: the copy keeps serving the table's rows as it holds them,
+  the table's own mark where it was, and every other table's scopes labelled current. Scopes a wait does name (a
+  load's states, the states a full reloads, the states its heard keys name) are held as before. This reverses 0.96.1.
+
 ### core: a whole-table republish lands a state at a time and never holds two copies of the table
 
 **Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
