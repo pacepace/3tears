@@ -22,7 +22,7 @@ from pathlib import Path
 
 import yaml
 
-from typecheck.targets import REPO_ROOT, packages
+from typecheck.targets import REPO_ROOT, packages, trees_of_tests
 
 _PYPROJECT = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
 _MANIFEST = tomllib.loads((REPO_ROOT / ".testament.toml").read_text())
@@ -57,12 +57,18 @@ def test_the_suite_checks_every_workspace_member() -> None:
 
 
 def test_a_bare_mypy_reads_the_same_source_trees() -> None:
-    """``[tool.mypy] files`` and ``mypy_path`` name exactly the checked packages' ``src/`` trees."""
+    """``[tool.mypy] files`` names exactly the checked packages' ``src/`` trees, and ``mypy_path`` those and, at most,
+    the base of a tests tree that is no module path."""
     want = {f"{package.path}/src" for package in packages()}
     mypy = _PYPROJECT["tool"]["mypy"]
-    for key in ("files", "mypy_path"):
-        have = set(mypy[key])
-        assert have == want, f"[tool.mypy] {key}: missing {sorted(want - have)}, extra {sorted(have - want)}"
+    have = set(mypy["files"])
+    assert have == want, f"[tool.mypy] files: missing {sorted(want - have)}, extra {sorted(have - want)}"
+    # ``mypy_path`` also lists the base of a tests tree whose path is no module name, where the suite would otherwise
+    # add it itself (scheduled-jobs' is listed: its tests import their conftest relatively)
+    have_path = set(mypy["mypy_path"])
+    bases = {tree.directory for tree in trees_of_tests() if not tree.is_module_path}
+    assert want <= have_path, f"[tool.mypy] mypy_path: missing {sorted(want - have_path)}"
+    assert have_path - want <= bases, f"[tool.mypy] mypy_path: extra {sorted(have_path - want - bases)}"
 
 
 def test_the_typecheck_tests_run_in_their_own_suite_only() -> None:

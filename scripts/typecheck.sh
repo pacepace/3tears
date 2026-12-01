@@ -7,13 +7,17 @@ cd "$REPO_ROOT"
 # shellcheck source=scripts/_tool.sh
 source "$REPO_ROOT/scripts/_tool.sh"
 
-# Strict mypy over every package, or one package, as testament's `typecheck` suite.
-# Usage: ./scripts/typecheck.sh [package] [extra pytest args...]
+# Strict mypy over every package's sources and tests, or one package's, as testament's `typecheck` suite.
+# Usage: ./scripts/typecheck.sh [--src|--tests] [package] [extra pytest args...]
 # Examples:
-#   ./scripts/typecheck.sh                  # every package, then the evals example hosts
-#   ./scripts/typecheck.sh evals            # threetears.evals, then the evals example hosts
-#   ./scripts/typecheck.sh agent/memory     # threetears.agent.memory
+#   ./scripts/typecheck.sh                  # every package's sources, the evals example hosts, every tests tree
+#   ./scripts/typecheck.sh evals            # threetears.evals, the evals example hosts, packages/evals/tests
+#   ./scripts/typecheck.sh agent/memory     # threetears.agent.memory and packages/agent/memory/tests
+#   ./scripts/typecheck.sh --tests core     # only packages/core/tests
+#   ./scripts/typecheck.sh --src            # only the sources (and the evals example hosts)
 #   ./scripts/typecheck.sh core -v
+# Tests are checked with the same strict config as sources (Pace, 2026-11-12: sources and tests, every package,
+# one command, CI runs it): each package's tests/ tree, and the repository's own tests/, is one test.
 # The package name is the one test.sh takes (a directory under packages/). Arguments after it go to
 # pytest, not mypy: the checks are tests (typecheck/test_mypy.py, which says why) and own their mypy flags.
 #
@@ -29,6 +33,12 @@ source "$REPO_ROOT/scripts/_tool.sh"
 #
 # CI, and TESTAMENT=off with a stated reason (TESTAMENT_OFF_REASON), run the same tests here.
 
+PART=all
+case "${1:-}" in
+    --src) PART=src; shift ;;
+    --tests) PART=tests; shift ;;
+esac
+
 PACKAGE=""
 if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
     PACKAGE="${1%/}"
@@ -39,12 +49,30 @@ if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
     fi
 fi
 
-SELECTION=(typecheck/)
+SUITE=typecheck/test_mypy.py
+SELECTION=()
 if [ -n "$PACKAGE" ]; then
-    SELECTION=("typecheck/test_mypy.py::test_package_typechecks[${PACKAGE//\//.}]")
-    if [ "$PACKAGE" = "evals" ]; then
-        SELECTION+=("typecheck/test_mypy.py::test_evals_example_hosts_typecheck")
+    ID="${PACKAGE//\//.}"
+    if [ "$PART" != tests ]; then
+        SELECTION+=("$SUITE::test_package_typechecks[$ID]")
+        if [ "$PACKAGE" = "evals" ]; then
+            SELECTION+=("$SUITE::test_evals_example_hosts_typecheck")
+        fi
     fi
+    # a package with no test file has no test here
+    if [ "$PART" != src ] && [ -n "$(find "packages/$PACKAGE/tests" -name '*.py' -print -quit 2>/dev/null)" ]; then
+        SELECTION+=("$SUITE::test_tests_typecheck[$ID]")
+    fi
+    if [ ${#SELECTION[@]} -eq 0 ]; then
+        echo "typecheck.sh: nothing to check for 'packages/$PACKAGE' with ${1:-this selection}" >&2
+        exit 2
+    fi
+elif [ "$PART" = src ]; then
+    SELECTION=("$SUITE::test_package_typechecks" "$SUITE::test_evals_example_hosts_typecheck")
+elif [ "$PART" = tests ]; then
+    SELECTION=("$SUITE::test_tests_typecheck")
+else
+    SELECTION=(typecheck/)
 fi
 
 if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}" = "off" ]; then

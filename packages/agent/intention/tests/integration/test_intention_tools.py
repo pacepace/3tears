@@ -11,7 +11,7 @@ a pgvector/pg16 container:
   ownership (a foreign user's want reads back not-found), and emits the
   presence event (surfaced on ``asked``, resolved on ``granted`` /
   ``dropped``);
-- ``IntentionsCollection.decay_salience`` sinks an abandoned want.
+- with salience decay on read, an abandoned want ranks below a fresh one.
 """
 
 from __future__ import annotations
@@ -23,8 +23,10 @@ from typing import Any
 from unittest.mock import patch
 
 import asyncpg
+from langchain_core.embeddings import Embeddings
 import pytest
 
+from threetears.core.collections import SalienceDecay
 from threetears.core.exceptions import ConcurrentModificationError
 
 from threetears.agent.intention.events import (
@@ -46,7 +48,7 @@ pytestmark = pytest.mark.integration
 _DIM = 1024
 
 
-class _OneHotEmbedder:
+class _OneHotEmbedder(Embeddings):
     """deterministic embedder: identical text -> identical unit vector.
 
     Gives each distinct text its own axis of a 1024-vector, in the order the
@@ -63,7 +65,13 @@ class _OneHotEmbedder:
     def __init__(self) -> None:
         self._axes: dict[str, int] = {}
 
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed_query(text) for text in texts]
+
     async def aembed_query(self, text: str) -> list[float]:
+        return self.embed_query(text)
+
+    def embed_query(self, text: str) -> list[float]:
         axis = self._axes.setdefault(text, len(self._axes))
         vec = [0.0] * _DIM
         vec[axis] = 1.0
@@ -93,7 +101,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
             )
             out = await log_tool.ainvoke({"content": "learn what the user is building"})
             assert "[intention:" in out
@@ -113,7 +121,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
                 salience_seed=0.5,
                 near_dup_bump=0.05,
             )
@@ -153,7 +161,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
                 on_logged=_record,
             )
             first = await log_tool.ainvoke({"content": "remember to ask about the trip"})
@@ -179,7 +187,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
                 on_logged=_broken,
             )
             out = await log_tool.ainvoke({"content": "learn what the user is building"})
@@ -201,7 +209,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
             )
             await log_tool.ainvoke({"content": "want A"})
             await log_tool.ainvoke({"content": "a totally unrelated want B"})
@@ -222,7 +230,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
             )
             await log_tool.ainvoke({"content": "same want, will re-log"})
 
@@ -230,7 +238,7 @@ class TestIntentionLog:
             async def _boom(entity: Any) -> None:
                 raise ConcurrentModificationError("intentions", "simulated CAS conflict", None)
 
-            coll.save_entity = _boom  # type: ignore[method-assign]
+            coll.save_entity = _boom
             out = await log_tool.ainvoke({"content": "same want, will re-log"})
             assert out == "[TOOL ERROR] intention_log: refresh failed — ConcurrentModificationError"
             assert "simulated CAS conflict" not in out, "the store's own message goes to contain(), not the reply"
@@ -255,7 +263,7 @@ class TestIntentionLog:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
                 context_resolver=lambda: _Ctx(),
             )
             out = await log_tool.ainvoke({"content": "a want tied to this chat"})
@@ -355,7 +363,7 @@ class TestIntentionMarkSurfaced:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
             )
             out = await log_tool.ainvoke({"content": "surface this one"})
             intention_id = out.split("[intention:")[1].split("]")[0]
@@ -399,7 +407,7 @@ class TestIntentionMarkSurfaced:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
             )
             out = await log_tool.ainvoke({"content": "resolve this one"})
             intention_id = out.split("[intention:")[1].split("]")[0]
@@ -432,7 +440,7 @@ class TestIntentionMarkSurfaced:
                 agent_id,
                 customer_id,
                 owner_only_authorizer(),
-                coll,  # type: ignore[arg-type]
+                coll,
             )
             out = await owner_log.ainvoke({"content": "owner's private want"})
             intention_id = out.split("[intention:")[1].split("]")[0]
@@ -470,34 +478,45 @@ class TestIntentionMarkSurfaced:
 
 
 class TestIntentionDecay:
-    async def test_decay_sinks_abandoned_want(self, applied_schema: tuple[str, str]) -> None:
-        """decay_salience ages a want with an old last_decayed_at toward the floor."""
+    async def test_an_abandoned_want_ranks_below_a_fresh_one_with_decay_on_read(
+        self, applied_schema: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """with decay on read, a want stamped 120 days ago (0.9 on a 60-day half-life reads ~0.225) ranks below a
+        fresh 0.5 one, and nothing rewrites its stored salience; off (the default), the ranking is the stored one."""
         url, schema = applied_schema
         pool = await make_pool(url, schema)
         try:
             coll, _l1 = build_collection(pool, _InMemoryNatsBus())
             agent_id, customer_id, user_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-            intention_id = uuid.uuid4()
+            abandoned, fresh = uuid.uuid4(), uuid.uuid4()
             async with pool.acquire() as conn:
-                await conn.execute(
-                    "INSERT INTO intentions (intention_id, agent_id, customer_id, user_id, status, "
-                    "content, salience, last_decayed_at, date_created, date_updated) "
-                    "VALUES ($1,$2,$3,$4,'open','abandoned',0.9, now() - interval '120 days', now(), now())",
-                    intention_id,
-                    agent_id,
-                    customer_id,
-                    user_id,
-                )
-                # a 60-day half-life over 120 days -> ~1/4 of 0.9 = ~0.225
-                decayed = await coll.decay_salience(half_life_days=60.0, floor=0.1)
-                assert decayed >= 1
+                for intention_id, content, salience, age in (
+                    (abandoned, "abandoned", 0.9, "120 days"),
+                    (fresh, "fresh", 0.5, "0 days"),
+                ):
+                    await conn.execute(
+                        "INSERT INTO intentions (intention_id, agent_id, customer_id, user_id, status, "
+                        "content, salience, last_decayed_at, date_created, date_updated) "
+                        f"VALUES ($1,$2,$3,$4,'open',$5,$6, now() - interval '{age}', now(), now())",
+                        intention_id,
+                        agent_id,
+                        customer_id,
+                        user_id,
+                        content,
+                        salience,
+                    )
+            stored = [entity.intention_id for entity in await coll.find_by_user(user_id, agent_id=agent_id)]
+            assert stored == [abandoned, fresh]
+            monkeypatch.setattr(type(coll), "salience_decay", SalienceDecay(half_life=timedelta(days=60), floor=0.1))
+            decayed = [entity.intention_id for entity in await coll.find_by_user(user_id, agent_id=agent_id)]
+            assert decayed == [fresh, abandoned]
+            async with pool.acquire() as conn:
                 sal = await conn.fetchval(
                     "SELECT salience FROM intentions WHERE agent_id = $1 AND intention_id = $2",
                     agent_id,
-                    intention_id,
+                    abandoned,
                 )
-            assert float(sal) < 0.9
-            assert float(sal) >= 0.1  # never below the floor
+            assert abs(float(sal) - 0.9) < 1e-6
         finally:
             await pool.close()
 
@@ -558,7 +577,7 @@ class TestIntentionCacheCoherence:
             await pool.close()
 
     async def test_decay_and_bump_invalidate_cache(self, applied_schema: tuple[str, str]) -> None:
-        """decay_salience + bump_salience each invalidate the affected pks (defense B)."""
+        """bump_salience invalidates the affected pks (defense B)."""
         url, schema = applied_schema
         pool = await make_pool(url, schema)
         try:
@@ -590,13 +609,9 @@ class TestIntentionCacheCoherence:
                 calls.extend(entity_ids)
                 await original_many(entity_ids)
 
-            coll.invalidate_cache = _spy  # type: ignore[method-assign]
-            coll.invalidate_cache_many = _spy_many  # type: ignore[method-assign]
+            coll.invalidate_cache = _spy
+            coll.invalidate_cache_many = _spy_many
 
-            await coll.decay_salience(half_life_days=60.0, floor=0.1)
-            assert (agent_id, wid) in calls
-
-            calls.clear()
             await coll.bump_salience([wid], agent_id=agent_id, access_bump=0.05)
             assert (agent_id, wid) in calls
         finally:

@@ -70,7 +70,7 @@ class TestAddGrant:
                 permission="product.conversations.read",
             )
         finally:
-            McpToolGrantCollection.entity_class = original_property  # type: ignore[assignment]
+            McpToolGrantCollection.entity_class = original_property  # type: ignore[method-assign]
 
         coll.save_entity.assert_awaited_once()
         assert len(captured) == 1
@@ -114,7 +114,7 @@ class TestAddGrant:
                 permission="p",
             )
         finally:
-            McpToolGrantCollection.entity_class = original_property  # type: ignore[assignment]
+            McpToolGrantCollection.entity_class = original_property  # type: ignore[method-assign]
 
         assert captured[0]["grant_id"] != captured[1]["grant_id"]
 
@@ -152,6 +152,33 @@ class TestRemoveGrant:
 
         assert result is False
         coll.delete.assert_not_called()
+
+
+class TestListGrantsPage:
+    """``list_grants_page`` reads one bounded page by ``grant_id``, never the whole table."""
+
+    @pytest.mark.asyncio
+    async def test_a_page_is_read_by_key_after_the_last_with_a_bound(self) -> None:
+        """Flips if an operator's listing reads every grant rather than one page after the last ``grant_id``."""
+        coll, pool = _make_collection()
+        pool.fetch = AsyncMock(return_value=[])
+        after = uuid4()
+        await coll.list_grants_page(after=after, limit=50)
+        sql, *args = pool.fetch.await_args.args
+        # keyset_page's first page: after the last key, in key order, bounded (the page and the one row past it that
+        # says whether another page follows)
+        # its live grants alone (ROW_STAMPED: a revoked grant is marked gone in place)
+        assert 'WHERE (grant_id > $1) AND (NOT t."gone") ORDER BY t."grant_id" ASC LIMIT 51' in sql, sql
+        assert args == [after]
+
+    @pytest.mark.asyncio
+    async def test_the_first_page_starts_below_every_key(self) -> None:
+        """Flips if the first page (no ``after``) passes no lower bound."""
+        coll, pool = _make_collection()
+        pool.fetch = AsyncMock(return_value=[])
+        await coll.list_grants_page()
+        sql, *args = pool.fetch.await_args.args
+        assert args == [UUID(int=0)] and sql.endswith("LIMIT 101"), sql
 
 
 class TestLoadAllGrants:
@@ -197,6 +224,6 @@ class TestLoadAllGrants:
     async def test_load_all_grants_raises_when_l3_pool_unconfigured(self) -> None:
         """unset l3_pool fails closed with a clear RuntimeError."""
         coll = McpToolGrantCollection.__new__(McpToolGrantCollection)
-        coll.l3_pool = None  # type: ignore[assignment]
+        coll.l3_pool = None
         with pytest.raises(RuntimeError, match="L3 pool"):
             await coll.load_all_grants()

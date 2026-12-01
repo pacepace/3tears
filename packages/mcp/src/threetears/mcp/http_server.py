@@ -8,16 +8,16 @@ its wired ``self._sdk_server``; this module only changes how bytes reach
 that server object -- it runs the SAME SDK server over the official MCP
 SDK's Streamable-HTTP transport instead of stdio.
 
-per-request bearer identity: the Streamable-HTTP transport is stateless
-(a fresh transport + server task per request) so each request re-resolves
-the caller. a small ASGI middleware extracts the ``Authorization: Bearer``
-token from the request scope into a request-scoped contextvar; the copy
-that the SDK's per-request server task takes carries that value into
-:meth:`McpServer._dispatch`, where
-:class:`~threetears.mcp.auth.BearerTokenIdentityProvider` reads it back
-via :func:`current_bearer_token`. stateless mode is what makes the
-contextvar-per-request model correct -- a persistent (stateful) session
-task would capture only the first request's token.
+per-message bearer identity: the endpoint reads the ``Authorization: Bearer``
+token of each HTTP request into a request-scoped contextvar, which
+:class:`~threetears.mcp.auth.BearerTokenIdentityProvider` reads back via
+:func:`current_bearer_token`. in stateless mode each request has its own server
+task; in stateful mode the session's task serves every message, and the SDK
+(2.x) runs each message's handler in the contextvars of the HTTP request that
+carried it (it snapshots them as the message is handed to the session), so
+every message is resolved as its own caller in either mode, and a token revoked
+since the session opened is refused on its next message.
+``tests/unit/test_stateful_mode.py`` holds the SDK to that.
 
 logging discipline: like every ``threetears.mcp`` module, this one never
 writes to stdout / stderr; all logging goes through
@@ -27,8 +27,9 @@ writes to stdout / stderr; all logging goes through
 from __future__ import annotations
 
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import Any
 
 import uvicorn
@@ -37,13 +38,16 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import BaseRoute, Route
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 from threetears.observe import get_logger
 
 __all__ = [
     "McpHttpTransport",
+    "on_request_drop",
     "build_mcp_http_app",
     "current_bearer_token",
+    "current_request_streams",
+    "current_transport_pushes",
     "serve_mcp_http",
 ]
 
@@ -60,6 +64,117 @@ private to this module: the transport layer is the only writer, and
 :func:`current_bearer_token` is the public reader. exposing the raw
 contextvar would let callers bind to an implementation detail.
 """
+
+
+_STREAMS_CONTEXT: ContextVar[bool] = ContextVar("threetears_mcp_request_streams", default=True)
+"""whether the current request's response can carry messages ahead of its result.
+
+set by :class:`_BearerTokenAsgiEndpoint` for each request from its transport's ``json_response``;
+the default, ``True``, is every transport that is not this one (stdio sends each message as it goes).
+:func:`current_request_streams` is the public reader.
+"""
+
+
+_PUSHES_CONTEXT: ContextVar[bool] = ContextVar("threetears_mcp_transport_pushes", default=True)
+"""whether the current connection can be sent a notification the server starts (outside any request of its own).
+
+set by :class:`_BearerTokenAsgiEndpoint` for each request from its transport's ``stateless``: a stateful
+session keeps a standalone stream for them, a stateless request has none. the default, ``True``, is every
+transport that is not this one (stdio carries them). :func:`current_transport_pushes` is the public reader.
+"""
+
+
+def current_transport_pushes() -> bool:
+    """whether the connection being served can be sent ``notifications/tools/list_changed`` and the like.
+
+    ``False`` for a request served by a stateless Streamable-HTTP transport on the handshake-era protocols: the
+    request is a connection of its own and ends with its response, so there is nothing to push to later. ``True``
+    for a stateful transport, for stdio, and outside a request. (On 2026-07-28 a client asks for them on a
+    ``subscriptions/listen`` stream instead, which works in either mode.)
+
+    :return: whether the server can push to this connection
+    :rtype: bool
+    """
+    return _PUSHES_CONTEXT.get()
+
+
+class _Drop:
+    """one HTTP request's drop: the callbacks to run if its client goes before its response is complete.
+
+    Fired once, by the endpoint, when the request's ``receive`` answers ``http.disconnect`` or a ``send`` of its
+    response fails before the response's last body; never after the response is complete.
+    """
+
+    __slots__ = ("_callbacks", "complete", "fired")
+
+    def __init__(self) -> None:
+        self._callbacks: Mapping[int, Callable[[], None]] = MappingProxyType({})
+        self.fired = False
+        self.complete = False
+
+    def watch(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """run ``callback`` if the request drops; at once when it has dropped already.
+
+        :param callback: what to run
+        :ptype callback: Callable[[], None]
+        :return: what stops watching
+        :rtype: Callable[[], None]
+        """
+        key = id(callback)
+        if self.fired:
+            callback()
+        else:
+            self._callbacks = MappingProxyType({**self._callbacks, key: callback})
+
+        def stop() -> None:
+            self._callbacks = MappingProxyType({held: each for held, each in self._callbacks.items() if held != key})
+
+        return stop
+
+    def fire(self) -> None:
+        """the request dropped: run every callback watching it, once.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self.fired or self.complete:
+            return
+        self.fired = True
+        callbacks, self._callbacks = self._callbacks, MappingProxyType({})
+        for callback in callbacks.values():
+            callback()
+
+
+_DROP_CONTEXT: ContextVar[_Drop | None] = ContextVar("threetears_mcp_request_drop", default=None)
+"""the drop signal of the HTTP request being served, set by :class:`_BearerTokenAsgiEndpoint`; the SDK runs each
+message's handler in the contextvars of the request that carried it, so a handler reads its own request's.
+:func:`on_request_drop` is the public reader."""
+
+
+def on_request_drop(callback: Callable[[], None]) -> Callable[[], None] | None:
+    """run ``callback`` if the HTTP request carrying the current message drops before its response is complete.
+
+    :param callback: what to run (at once, when the request has dropped already)
+    :ptype callback: Callable[[], None]
+    :return: what stops watching, or None outside an HTTP request (stdio), where nothing drops
+    :rtype: Callable[[], None] | None
+    """
+    drop = _DROP_CONTEXT.get()
+    return None if drop is None else drop.watch(callback)
+
+
+def current_request_streams() -> bool:
+    """whether the current request's response can carry notifications ahead of its result.
+
+    ``False`` for a request served by a Streamable-HTTP transport built with ``json_response=True``:
+    its response is one JSON body, the result, so a progress or log notification sent while the call
+    runs has nowhere to go and the SDK drops it. ``True`` for an SSE-answering transport
+    (``json_response=False``), for stdio, and outside a request.
+
+    :return: whether notifications can reach the client before the result
+    :rtype: bool
+    """
+    return _STREAMS_CONTEXT.get()
 
 
 def current_bearer_token() -> str | None:
@@ -115,17 +230,26 @@ class _BearerTokenAsgiEndpoint:
     :param session_manager: SDK Streamable-HTTP session manager wrapping
         the wired MCP server
     :ptype session_manager: StreamableHTTPSessionManager
+    :param json_response: whether the session manager answers in plain JSON, so a request's
+        notifications cannot reach the client (:func:`current_request_streams`)
+    :ptype json_response: bool
     """
 
-    def __init__(self, session_manager: StreamableHTTPSessionManager) -> None:
-        """capture the session manager.
+    def __init__(self, session_manager: StreamableHTTPSessionManager, *, json_response: bool, stateless: bool) -> None:
+        """capture the session manager and how it answers.
 
         :param session_manager: SDK Streamable-HTTP session manager
         :ptype session_manager: StreamableHTTPSessionManager
+        :param json_response: whether it answers in plain JSON
+        :ptype json_response: bool
+        :param stateless: whether each request is a connection of its own (:func:`current_transport_pushes`)
+        :ptype stateless: bool
         :return: nothing
         :rtype: None
         """
         self._session_manager = session_manager
+        self._json_response = json_response
+        self._stateless = stateless
         # set by McpHttpTransport.lifespan while the session manager runs
         self.running = False
 
@@ -161,9 +285,35 @@ class _BearerTokenAsgiEndpoint:
             return
         token = _extract_bearer_token(scope) if scope.get("type") == "http" else None
         reset = _BEARER_TOKEN_CONTEXT.set(token)
+        reset_streams = _STREAMS_CONTEXT.set(not self._json_response)
+        reset_pushes = _PUSHES_CONTEXT.set(not self._stateless)
+        # the request's drop, which cancels the call it carries (McpServer's dispatch watches it): the SDK cancels a
+        # handler on notifications/cancelled, a DELETE and, stateless, the end of the request's own task, but a stateful
+        # session's handler ran on after its POST's connection dropped (SDK 2.3, 2026-11-26)
+        drop = _Drop()
+        reset_drop = _DROP_CONTEXT.set(drop)
+
+        async def watched_receive() -> Message:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                drop.fire()
+            return message
+
+        async def watched_send(message: Message) -> None:
+            try:
+                await send(message)
+            except OSError:
+                drop.fire()
+                raise
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                drop.complete = True
+
         try:
-            await self._session_manager.handle_request(scope, receive, send)
+            await self._session_manager.handle_request(scope, watched_receive, watched_send)
         finally:
+            _DROP_CONTEXT.reset(reset_drop)
+            _PUSHES_CONTEXT.reset(reset_pushes)
+            _STREAMS_CONTEXT.reset(reset_streams)
             _BEARER_TOKEN_CONTEXT.reset(reset)
 
 
@@ -192,10 +342,12 @@ class McpHttpTransport:
     :ptype sdk_server: mcp.server.Server[Any]
     :param path: URL path :attr:`routes` serves the endpoint at
     :ptype path: str
-    :param stateless: run the transport statelessly (fresh transport + server task per request);
-        required for correct per-request bearer identity
+    :param stateless: run the transport statelessly (fresh transport + server task per request, the
+        default); ``False`` serves stateful sessions, which the server can push notifications to. the
+        bearer is resolved for every message either way
     :ptype stateless: bool
-    :param json_response: return plain JSON responses instead of SSE streams
+    :param json_response: return plain JSON responses instead of SSE streams; a call's progress
+        and log notifications then cannot reach the client (they need an SSE stream)
     :ptype json_response: bool
     """
 
@@ -215,7 +367,8 @@ class McpHttpTransport:
         :ptype path: str
         :param stateless: run the transport statelessly
         :ptype stateless: bool
-        :param json_response: return plain JSON responses instead of SSE streams
+        :param json_response: return plain JSON responses instead of SSE streams; a call's
+            progress and log notifications then cannot reach the client (they need an SSE stream)
         :ptype json_response: bool
         :return: nothing
         :rtype: None
@@ -227,7 +380,9 @@ class McpHttpTransport:
             stateless=stateless,
             json_response=json_response,
         )
-        self._endpoint = _BearerTokenAsgiEndpoint(self._session_manager)
+        self._endpoint = _BearerTokenAsgiEndpoint(
+            self._session_manager, json_response=json_response, stateless=stateless
+        )
 
     @property
     def endpoint(self) -> Any:
@@ -294,11 +449,12 @@ def build_mcp_http_app(
     :param path: URL path the MCP endpoint is served at
     :ptype path: str
     :param stateless: run the transport statelessly (fresh transport +
-        server task per request); required for correct per-request
-        bearer identity
+        server task per request, the default); ``False`` serves stateful
+        sessions. the bearer is resolved for every message either way
     :ptype stateless: bool
     :param json_response: return plain JSON responses instead of SSE
-        streams
+        streams; a call's progress and log notifications then cannot
+        reach the client (they need an SSE stream)
     :ptype json_response: bool
     :return: Starlette ASGI app serving the MCP Streamable-HTTP transport
     :rtype: starlette.applications.Starlette

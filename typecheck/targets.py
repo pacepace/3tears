@@ -1,9 +1,16 @@
-"""What the typecheck suite checks: every workspace package's import roots, and the evals example hosts.
+"""What the typecheck suite checks: every workspace package's import roots and test files, and the evals example hosts.
 
 The roots are read off each package's ``src/threetears/`` tree rather than listed, so a new package is
 checked from its first commit with no entry to add: a directory holding an ``__init__.py`` is a root, and
 one without (``threetears/agent/``) is a namespace that is descended into. CLAUDE.md, "Namespace
 packages", is the rule that makes the walk sound.
+
+Test files are checked too (Pace, 2026-11-12: sources and tests, every package): each package's ``tests/``
+tree, and the repository's own ``tests/``, is one target. A test file's module name is its path from the
+repository root (``packages.core.tests.unit.conftest``), the name pytest imports it by and the one tests
+spell in their own imports, so no two packages' ``tests/unit/conftest.py`` clash. A tree whose path is no
+valid module name (``packages/scheduled-jobs/tests``) is checked from its own ``tests/`` base, the one its
+relative imports resolve from (put on ``MYPYPATH`` by the suite).
 
 ``tests/enforcement/test_typecheck_targets.py`` holds the root pyproject's ``[tool.mypy] files``, which a
 bare ``mypy`` reads, to the same set of source trees.
@@ -11,6 +18,7 @@ bare ``mypy`` reads, to the same set of source trees.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,6 +97,60 @@ def packages(root: Path = REPO_ROOT) -> tuple[Package, ...]:
         roots = tuple(sorted(_roots(src, "threetears")))
         if roots:
             found.append(Package(package, roots))
+    return tuple(found)
+
+
+#: a path that is a valid dotted module name once its slashes are dots; one that is not is checked from its own base
+_MODULE_PATH = re.compile(r"^[A-Za-z_][A-Za-z0-9_/]*$")
+
+
+@dataclass(frozen=True)
+class TestTree:
+    """one ``tests/`` tree the suite checks: a package's, or the repository's own.
+
+    :param test_id: its parameter id in the typecheck suite: the package's ``test_id``, or ``repo``
+    :ptype test_id: str
+    :param directory: the tree relative to the repo root (``packages/core/tests``, ``tests``)
+    :ptype directory: str
+    :param files: every ``.py`` file in it, repo-relative, sorted
+    :ptype files: tuple[str, ...]
+    """
+
+    __test__ = False  # not a pytest class, whatever its name
+
+    test_id: str
+    directory: str
+    files: tuple[str, ...]
+
+    @property
+    def is_module_path(self) -> bool:
+        """whether the tree's path from the repo root is a valid module name, so its files are named by it.
+
+        :return: false for ``packages/scheduled-jobs/tests``
+        :rtype: bool
+        """
+        return _MODULE_PATH.match(self.directory) is not None
+
+
+def trees_of_tests(root: Path = REPO_ROOT) -> tuple[TestTree, ...]:
+    """every ``tests/`` tree to check: each workspace package's, then the repository's own.
+
+    :param root: the repository root
+    :ptype root: Path
+    :return: the trees that hold at least one ``.py`` file
+    :rtype: tuple[TestTree, ...]
+    """
+    candidates = [(package.test_id, f"{package.path}/tests") for package in packages(root)]
+    candidates.append(("repo", "tests"))
+    found: list[TestTree] = []
+    for test_id, directory in candidates:
+        files = tuple(
+            sorted(
+                f.relative_to(root).as_posix() for f in (root / directory).rglob("*.py") if "__pycache__" not in f.parts
+            )
+        )
+        if files:
+            found.append(TestTree(test_id, directory, files))
     return tuple(found)
 
 

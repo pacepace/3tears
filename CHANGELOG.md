@@ -9,7 +9,8 @@ packages (bumped in lock-step).
 ### testing: the typecheck runs on the testament pool, served from its cache
 
 **Changed:** strict mypy is testament's `typecheck` suite (`[suites.typecheck]` in `.testament.toml`):
-`typecheck/test_mypy.py` runs mypy in-process, one test per package plus the evals example hosts, so the pool's
+`typecheck/test_mypy.py` runs mypy in-process, one test per package, one per `tests/` tree (sources and tests, as
+`./scripts/typecheck.sh [--src|--tests]` checks them) plus the evals example hosts, so the pool's
 result cache serves a tree that already passed instead of checking it again. A run of `./scripts/typecheck.sh` and
 CI's run of the same tree (a clean committed checkout) check it once: the suite ships no release tags
 (`[suites.typecheck.git] tags = []`), so a checkout's tags never split its cache key from CI's. **Needs testament
@@ -26,6 +27,3812 @@ CI's typecheck is a job of its own on the unit suite's route (`./scripts/ci-unit
 `./scripts/typecheck.sh` on GitHub's runner as its fallback. `check` needs it and reads its result in a step that runs
 whatever the unit suite did; before, the typecheck was a step after the unit verdict, which a red unit suite skipped.
 `check`'s lint, attribution and floor-suite steps now run after a failed verdict too.
+
+### mcp: a tool can answer bad input in its own shape, and a host can log every call
+
+**Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
+client: a call is not checked against it, so input it refuses reaches the authorizer and the handler (after
+`prepare_arguments`), which answer it in the server's own error envelope. An argument named as the context parameter
+is still refused. **Added:** `McpServer(..., call_observer: CallObserver | None = None)`
+(`CallObserver = Callable[[CallRecord], None]`; `CallRecord(tool_name, identity, code, duration, cancelled, error)`,
+both exported from `threetears.mcp`), told once of every `tools/call` as it ends: a success, each of the server's own
+refusals, the authorizer's, a tool's named failure, a raised error, a cancellation, and a request the SDK refused as
+malformed (`MALFORMED_REQUEST`). A caller refused before the server resolved it is resolved for the record. An
+observer that raises is contained and logged, and the call's answer is unchanged. Defaults leave both as before.
+
+### mcp: the call context names its caller and its request's headers
+
+**Added:** `CallContext.identity` (`Identity | None`), the caller the server resolved and the authorizer allowed for
+the call, and `CallContext.headers` (`Mapping[str, str] | None`), the headers of the HTTP request that carried it
+(read-only, looked up in any case, `Authorization` included; the call's own POST in a stateful session; `None` over
+stdio), both read-only properties and keywords of the constructor defaulting to `None`. `Identity(..., host: Any =
+None)`: the host's own object for the caller, set by its identity provider or resolver and read by its own code
+(authorizer, `tools_for`, handlers); the package never reads it, and it takes no part in equality, hashing or
+`repr`. A host that kept its caller in a context variable of its own reads it from the call's context.
+
+### mcp: each caller's own tools and instructions
+
+**Added:** `McpServer(..., tools_for: CallerToolProvider | None = None)`, in place of `registry=` or `tool_provider=`
+(`CallerToolProvider = Callable[[Identity], Iterable[McpTool] | Awaitable[Iterable[McpTool]]]`, exported from
+`threetears.mcp`). The server resolves the caller, then asks it for that caller's tools on every `tools/list` and
+`tools/call`: a caller is listed only those, and a call naming one it leaves out answers `UNKNOWN_TOOL` word for
+word as a name nobody registered. A caller that cannot be resolved gets a JSON-RPC `IDENTITY_UNAVAILABLE` error on
+`tools/list`, and `IDENTITY_UNAVAILABLE` on `tools/call` before any lookup. `instructions=` also takes a callable of
+the caller (`Identity | None`, `None` when it cannot be resolved), answering the text or `None`, sync or async:
+called for each `initialize` (handshake era) and `server/discover` (2026-07-28) with the caller the carrying request
+names. A stateful session keeps its `initialize`'s instructions. `notify_tools_changed()` still tells every client;
+each lists again as itself. With a string, a `registry=` or a `tool_provider=`, nothing changes.
+
+### registry, agent/tools, nats, core, mcp, tool-contract: a tool's progress and log entries travel over the mesh
+
+**Added:** a caller on the mesh can ask for a tool's updates while it runs, and an MCP face in front of it hands them
+to its own client. `ToolCallClient.call(..., updates=sink)` takes a sink shaped like `threetears.mcp.CallContext`
+(pass the MCP handler's own context): it subscribes `Subjects.tools_updates(caller, call)` and sends
+`ProxyCallRequest.updates` (`threetears.core.tool_wire.CallUpdates`: the subject, the sink's progress token, the least
+severe log level it takes). The registry refuses an updates subject that does not name the verified caller
+(`MALFORMED_REQUEST`), mints `Subjects.tools_progress(pod, call)` per forward, forwards it on `CallRequest.updates`, and
+relays each `CallUpdate` (progress or log entry, numbered by `seq`) from the pod to the caller, bounded per call; the
+relay and the caller drain what is still arriving for a bounded quiet (`UpdateDrain`) before they stop listening. On the
+pod, `ToolServer` passes an `execute` that declares the MCP call context a context whose progress token and log levels
+are the caller's; its reports are queued and sent in order by `threetears.agent.tools.call_updates.CallUpdatePublisher`,
+never blocking the tool, and flushed for at most `UPDATE_FLUSH_SECONDS` before the answer. A call that asks for nothing
+is sent, forwarded and run exactly as before. `threetears.nats` adds the bounds (`POD_UPDATES_PER_SECOND`,
+`RELAY_UPDATES_PER_SECOND`, `MAX_UPDATE_BYTES`, `UpdateBudget`) and the ownership checks
+(`progress_subject_is_owned_by_pod`, `updates_subject_is_owned_by_caller`); `threetears.tool_contract.mcp_face` adds
+`mesh_context_parameter` and `mesh_call_context`; `threetears.mcp.CallContext` gains `log_levels`, and `log` sends
+nothing outside them.
+
+**Grants:** a tool pod publishes `{ns}.tools.progress.{pod}.>` and subscribes `{ns}.tools.updates.{pod}.*`; an agent
+pod publishes `{ns}.tools.progress.{agent}.>` (its in-process server); the registry subscribes `{ns}.tools.progress.>`
+and publishes `{ns}.tools.updates.*.*`. Deploy the registry and the auth callout before callers ask for updates; a
+registry or pod older than the field ignores it and the call runs without updates.
+
+### core (shared Arrow): a let-go no longer holds the serving loop for one free
+
+**Fixed:** letting a mapping's tables go (`MappedTables.close`, `MappedSegment.close`) could hold the event loop for
+one free: the frees' small blocks wait in glibc's fast bins and a later free merged them all at once, inside one
+table's free with the interpreter lock held (25-117 ms for one table of an idle reader's 2237 lent ones). The let-go
+now calls `malloc_trim` (where the C library has it) every 64 tables, through `ctypes`, which lets the lock go:
+measured 1.0-3.3 ms past the host. `MappedTables.close` and `MappedSegment.close` take `loop=`, the loop a let-go on
+another thread hands its turns to, where they had been only offered (a sleep).
+
+### core, agent/acl: the visible-customer set's fixed Python cost, cut
+
+**Changed:** `Joined` copies its mappings read-only when it is built and carries its `shape`, computed once from every field, which a
+walk held by its call's shape (`read_reached` with `depth`) keys each join by: the key was rebuilt from every join's
+mappings on every call, half of the walk's Python. `visible_customers` answers whether a role's stored permissions
+act on a type once a process (bounded at 1,024 pairs), not once a call. On the pool's PostgreSQL runners the set
+measured 1.51-1.63x the reached-CTE it replaced (was 1.63-1.84x, and 2.0x on one busy run, against its bar of 2x),
+YugabyteDB 1.08x (was 1.17x). `test_visible_customers_speed_live` analyzes `roles` too, as a deployment's autovacuum
+does: the walk joins it and the old statement does not.
+
+### tool-contract: a TearsTool served over MCP
+
+**Added:** `threetears.tool_contract.mcp_face.mcp_tool(tool, *, required_permission, name=None, title=None,
+annotations=None)` (the `mcp` extra, `3tears-tool-contract[mcp]`): the `McpTool` that serves a `TearsTool` through
+3tears-mcp's `McpServer`, listed with the tool's description, input and output schema. A successful `ToolResult` is
+its content (and, for a tool with an output schema, its content as `structuredContent`); a failed one is
+`isError` with its content and its code on the protocol result: `error_code`, else `metadata["error_code"]`, else
+`TOOL_ERROR`; a failure of a tool with an output schema carries its JSON object content as `structuredContent` too,
+its text unchanged (the output schema binds successes only: the server and the SDK's clients check no failure against
+it). An `execute` that declares a `CallContext` parameter is passed the call's context, with `run`
+unchanged. A tool whose `face_mcp` is `False` is refused. Arguments are checked against the input schema before
+`run`, so a loose value the schema refuses is `INVALID_ARGUMENTS`, not coerced.
+
+### agent/audit: a failed publish is reported and counted, not only logged
+
+**Added:** `publish_audit` answers `AuditPublishOutcome` (`PUBLISHED`, `SKIPPED`, `FAILED`), and
+`audit_publish_failure_count()` counts the process's failed publishes, also exported as the Prometheus counter
+`threetears_audit_publish_failures_total` by event type where `prometheus_client` is installed. Publishing still
+never raises.
+
+### tool-contract (new package): the TearsTool contract installs without the platform
+
+**Added:** `3tears-tool-contract` (`threetears.tool_contract`): `TearsTool`, `ToolResult`, `MCPToolDefinition`, the
+five result codes and `TOOL_RESULT_ERROR_CODES`, and `coerce_value` / `normalize_kwargs`, moved from
+3tears-agent-tools. Its dependencies are 3tears-observe and 3tears-tool-schema only, so a host serving its tools
+locally installs no NATS client, Postgres driver, LangGraph or LangChain. `TearsTool.face_rest`'s type,
+`RestAffordance`, stays in core and is imported for type checking only.
+
+**Changed:** `threetears.agent.tools.base_tool` and `threetears.agent.tools.coercion` re-export the contract's
+objects (the same classes and functions; every existing import keeps working), and 3tears-agent-tools depends on
+3tears-tool-contract. Two
+effects of the move: the warning `TearsTool.run` logs when its input coercion falls back is logged under
+`threetears.tool_contract.tool`, not `threetears.agent.tools.base_tool`; and patching `normalize_kwargs` on
+`threetears.agent.tools.base_tool` or `.coercion` no longer reaches `TearsTool.run`, which calls the contract's own
+(patch `threetears.tool_contract.tool.normalize_kwargs`).
+
+**Tests:** `tests/enforcement/test_tool_contract_installs_light.py` reads `uv.lock` (`uv export --frozen`) for what
+an install of the contract (with and without its `mcp` extra), of 3tears-mcp's base, of 3tears-tool-schema and of
+3tears-observe pulls, and fails on a NATS client, a Postgres driver, LangGraph or LangChain.
+
+**Release:** the first release with this package needs its PyPI pending trusted publisher registered first
+(`docs/releasing.md`, "A release that adds a package").
+
+### mcp: a tool can prepare its arguments before they are checked
+
+**Added:** `McpTool(..., prepare_arguments: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None)`, and the same
+keyword on `threetears.tool_contract.mcp_face.mcp_tool`. Given a call's arguments read-only before they are checked
+against the input schema, it answers new ones, which the schema checks, a call authorizer sees and the handler is
+called with: a tool keeps accepting a looser form (`"5"` for an integer) without loosening its published schema. A
+hook that raises, or answers something other than a dict, refuses the call as `INVALID_ARGUMENTS`, logged. A tool
+without one is unchanged.
+
+### mcp: a dropped connection cancels the call it carried
+
+**Fixed:** a stateful session's `tools/call` ran on after the client closed the connection carrying it, with no
+`notifications/cancelled` and no DELETE (SDK 2.3 cancels only on those two, and stateless, when the request's task
+ends). The HTTP transport now watches each request (`http.disconnect` on its receive, a failed send before its
+response is complete) and cancels the call that request carried, only that one; the handler sees `CancelledError` and
+`ctx.cancelled` is set, as for `notifications/cancelled`. Tested over uvicorn with a raw client dropping its
+connection, stateless and stateful, on 2025-11-25 and 2026-07-28, with a call that completes and a second call on the
+same session left running. **Added:** `threetears.mcp.http_server.on_request_drop(callback)`, the hook it rests on.
+
+### mcp: an authorizer's refusal can carry the server's own content
+
+**Added:** `Refusal(..., content: Mapping[str, Any] | str | None = None)`. A call refused with `content` is answered as
+`tool_error` answers a tool's failure: `isError`, the content as the text block (and as `structuredContent` when it
+is a mapping), the refusal's code, message and argument under `_meta["threetears.mcp/error"]`. A server whose
+failures keep one envelope for its clients keeps it for refusals too. Without `content`, the refusal answers as
+before. A resource refusal, a JSON-RPC error, does not use it.
+
+### mcp: a server advertises its version and instructions
+
+**Added:** `McpServer(..., version: str = "", instructions: str | None = None)`, passed to the SDK server. On the
+handshake-era protocols both ride the `initialize` result (`serverInfo.version`, `instructions`); on 2026-07-28 the
+instructions ride `server/discover` and the version each result's `serverInfo` stamp. Unset, the version is empty
+and no instructions are sent, as before.
+
+### mcp: resources and tool calls under one gate; the call context read through type aliases
+
+**Added:** `ResourceRequest(uri, variables, required_permission, action)` and the `ResourceAuthorizer` protocol
+(`threetears.mcp.auth`, exported from `threetears.mcp`). An authorizer whose class defines
+`authorize_resource(identity, request) -> bool | Refusal` decides each fixed resource a listing would hold and every
+read, subscription and listen stream naming a resource, with the URI's template variables, as `authorize_call`
+decides a tool call; a refusal carries its own code. A gate written only in `authorize_call` does not reach resources.
+
+**Added:** `threetears.mcp.tool.context_parameter_of(tool_name, handler, input_schema)`: a handler's call-context
+parameter found as `McpTool` finds it, for a host wrapping a callable of its own (the TearsTool MCP face uses it).
+
+**Fixed:** a handler parameter annotated with a PEP 695 alias of the call context (`type Ctx = CallContext | None`)
+was not passed the context, and nothing was logged; an alias is now read as what it stands for.
+
+**Changed:** a connection's `logging/setLevel` level is kept until the connection's own teardown, as the push
+registry keeps a connection, not until its initialize parameters are collected. The once-per-code logs of an
+unregistered error code are bounded.
+
+### mcp: resources
+
+**Added:** `threetears.mcp.resources`: `McpResource`, `McpResourceTemplate` (RFC 6570, read with the URI's
+variables), `ResourceRegistry`, `ResourceProvider`, `ResourceContent`, `RESOURCE_REFUSED`, all exported from
+`threetears.mcp` but the last. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
+`resources/list`, `resources/templates/list` and `resources/read`, each resource and template with a required
+permission: a listing holds what the caller may read. `resources/subscribe` and `resources/unsubscribe` in
+stateful mode, and resource URIs on a 2026-07-28 `subscriptions/listen` stream, which the server now checks
+against the caller's identity and permissions. `McpServer.notify_resource_updated(uri)` and
+`notify_resources_changed()`. A refusal is a JSON-RPC error carrying the error model's detail in `data`. A server
+given no resources declares no `resources` capability, as before.
+
+**Changed:** a `subscriptions/listen` request is served only to a caller whose identity resolves.
+
+### mcp: stateful mode pushes list changes, and resolves the bearer for every message
+
+**Added:** `McpServer.notify_tools_changed()`: `notifications/tools/list_changed` to every handshake-era connection
+that outlives its requests (a stateful Streamable-HTTP session, stdio), kept until it closes, and to every
+2026-07-28 `subscriptions/listen` stream that asked for it (the server now serves `subscriptions/listen`). The
+handshake-era `tools.listChanged` capability is declared where it is delivered: in stateful mode and on stdio,
+not in stateless mode. `threetears.mcp.http_server.current_transport_pushes()` says which.
+
+**Changed:** `stateless=False` is no longer documented as unsafe for bearer identity: each message on a stateful
+session is resolved as the caller its own HTTP request names, so a token revoked while the session is open is
+refused (`IDENTITY_UNAVAILABLE`) on its next message and no tool runs. Tests pin it, with cancellation
+(`notifications/cancelled`, the client deleting its session) reaching the call context in stateful mode.
+
+### mcp: an authorizer that sees the call
+
+**Added:** `ToolCall(tool_name, arguments, required_permission)`, `Refusal(code, message, argument=None)` and the
+`CallAuthorizer` protocol (`threetears.mcp.auth`, exported from `threetears.mcp`). An authorizer whose class
+defines `authorize_call(identity, call) -> bool | Refusal` is given the call, its arguments checked and read-only,
+in place of `allows`, before the handler runs; a `Refusal` answers its own code. An authorizer with `allows` alone
+is called as before.
+
+### mcp: a failed call carries a code of a closed set on its protocol result
+
+**Added:** `threetears.mcp.errors`: `ErrorCode(code, description, retryable)`, `ErrorCodes` (a server's closed code
+set: the built-in codes plus the server's own, `register`, `map_exception`, `get`, `for_exception`, `all`),
+`McpToolError(code, message, argument=...)` for a handler to raise, the built-in codes and `ERROR_META_KEY`.
+`McpServer(error_codes=...)` and `McpServer.error_codes`. Every failed `tools/call` now carries
+`{code, message, retryable, argument?}` under `_meta["threetears.mcp/error"]`, and each framework refusal has its
+own code: an argument-validation failure is `INVALID_ARGUMENTS` naming the argument at fault (it had no code), and
+a returned failure that names none is `TOOL_ERROR`. The built-in set holds the five `ToolResult` codes of
+3tears-agent-tools with their meaning. `tool_error` takes `code=`, `message=` and `argument=`, and text as well as
+a mapping. A failure naming a code the server never registered answers `HANDLER_ERROR` and logs an error once per
+code.
+
+**Changed:** the framework's refusal text gains `retryable` beside `code` and `message` in its `error` object (and
+`argument` when one is named); a client reading only `code` and `message` is unaffected.
+
+### core (git store): an adopted hand edit gets a new version, so a stale copy cannot save over it
+
+**Fixed:** `GitRepo.commit_paths` adopted a hand-edited row file as it was. A person rarely changes
+`date_updated`, so a copy of the row loaded before the edit still held the stored version, passed the
+compare-and-swap on save, and wrote over the edit. The writer now gives every adopted row edit a new version: now,
+or one microsecond past the version HEAD holds when that is later (an edit pasted from an old copy can move it
+back). `commit_files`, which adopts edits made in another tree and sent as bytes, does the same for the row files
+it is sent (a moved file keeps its version and its bytes). Stamping the version decodes the row and encodes it
+again through the layout's codec, so an adopted row file is written in the codec's formatting (a JSON file's
+indentation and spacing; in the person's own working tree for `commit_paths`, in the committed bytes for
+`commit_files`); its content is kept. A row file the codec cannot read (bad JSON, a version that is not an instant,
+or one with no zone at HEAD) refuses the whole call with a `GitStoreError` naming the file, and nothing is committed.
+A file that is not a row, a removal, and a row of a table with no version column are committed as they are; the
+file keeps its mode. A commit made with git itself, outside the store, keeps the version it wrote;
+`docs/adoption/core-git.md` says so.
+
+### core (git store): a write-buffered flush is one commit
+
+**Added:** `GitDurableStore.transaction(message=...)`, a change set over the repository opened the way a database
+store opens a transaction. `flush_pending` takes its batch path for a git-backed table now: every row a flush writes
+lands in one commit, where it was one commit per row. A row changed since it was read, or a hand edit waiting on one
+row's file, refuses the whole set, and the flush falls back to its per-entity path, as for a database transaction
+that failed: the other rows land and the refused one is re-enqueued.
+
+**Added:** a change set a process that is not the writer would forward as one NATS request larger than the broker's
+`max_payload` (1 MB untuned) is refused before it is sent, with `ForwardTooLargeError`, a
+`TransactionTooLargeError` (`threetears.core.backends.protocol`). `flush_pending` answers that error by writing the
+batch per entity, logged at info, not as a failed batch. A forwarded set whose reply times out may already be
+committed by the writer: the flush writes its rows again one by one, which changes nothing on an `update` table and,
+on a `raise` table, has each landed row refused as present, retried and dropped with an error logged (the row is
+stored).
+
+**Tests:** `test_row_hash_live.py` names its table `hashed_results`: the process-wide key registry is by table name,
+and other modules declare a `results` table with other keys, so the test failed whenever one ran first in its worker.
+
+### core: a durable-store collection names its store table, and adopts a row L3 already holds
+
+**Added:** `DurableStoreCollection(..., store_table=...)` and its `store_table` property: the name the durable store
+knows the table by, when it is not the collection's `table_name`. The caches (L1, L2, the cross-pod invalidation)
+key by `table_name`; `fetch_one`, `upsert`, `delete` and `scan` go to `store_table`. Many collections, each cached
+under a name of its own, can stand over one store table (a git layout's bare `scenes`). `None` keeps `table_name`.
+
+**Added:** `BaseCollection.adopt_stored_row(row)`: a row the durable tier already holds, written outside the
+collection (an application that uses the git store writes and stages its own files): every cache drops its copy --
+this process's L1 (fenced, so a read in flight does not cache an older row) and its absent-marker, L2, and every
+peer's L1 by the broadcast -- and the next read takes the row from L3; a switched-on collection advances its write
+generation. The row is never put: a save of the same key may have committed after the caller's write, and an older
+row put over it would stay with nothing to evict it. L3 is not touched. A collection whose record is L2 (its store,
+or `l2_first`) is refused (`ValueError`): dropping its key would read as the row gone. It replaces writing L1, L2 and the broadcast
+through private members. A table maps to one collection in `bind_collections`, so `store_table` collections (one per
+repository over one layout table) are each bound on their own repository.
+
+### core: a git layout format version, deletes in a caller's transaction, and current docstrings
+
+**Added:** `TemplateLayout(format_version=, migrate_format=)`, and the `FormatVersioned` protocol a product's own
+layout satisfies to do the same: a git store's layout names the format its files are written in, recorded in the
+repository (`.threetears/layout-format`). The writer, while it takes the repository over (the lease held, before it
+serves a change), brings one recorded under an older format to the layout's with `await migrate_format(repo,
+from_version)` (the files to write), committed with the new version as ONE commit. A new repository -- no format
+recorded and no row -- is stamped with the layout's format and not migrated. A layout that names no format records
+nothing and behaves as before.
+
+**Added:** `NewerLayoutFormatError` (a `GitStoreError`): a repository recorded under a newer format than the layout
+reads is refused wherever a process meets it -- on opening, on a writer's takeover (the lease is let go), and after a
+clone follows origin onto it (a pull, a sync, a hand commit noticed), after which that clone refuses every read until
+the repository is back at a format it reads. An older repository with no `migrate_format` is refused at takeover.
+
+**Added:** `BaseCollection.delete(key, conn=...)` deletes inside a caller's transaction on every L3 store, the
+SQLite store's connection and a git change set as well as Postgres: `DurableStoreCollection` deletes through its
+store on `conn` (`delete_from_store_on`, by its `store_table`) and reads the row before it goes on `conn`
+(`fetch_from_store_in_transaction`) for its `invalidation_columns`. The joined delete takes the key out of this
+process's L1 and the write buffer at once and is announced once the transaction commits, as before. A collection
+whose direct delete does what a caller's transaction cannot keep is refused with `ValueError` before anything is
+read or written: one that caches absences (as a joined save is), one that deletes its own way (it overrides
+`delete_from_store` below the class whose `delete_from_store_on` it inherits, which a joined delete would skip), and
+one with no `delete_from_store_on` at all (was `NotImplementedError`, after the transaction was joined).
+
+**Changed:** docstrings, tests and the L3-seam migration guide that named a `GitL3Backend` now name the git store's
+class, `GitDurableStore`.
+
+### core: SQLite as an L3, and one L3 contract every store keeps
+
+**Added:** `SqliteL3Backend` (`threetears.core.backends`), an L3 durable store in one SQLite file, for a deployment of
+one process on one machine with no database server and no NATS. It serves `SchemaBackedCollection` and
+`DurableStoreCollection` as Postgres does -- save, read, the compare-and-swap on `cas_column` (and the NULL-safe and
+ordered ones), delete, scans in key pages, many-row writes, truncate, a caller's transaction -- with the statements
+the Postgres store generates (`$N` and `::type` rewritten), so a collection behaves the same on either. The file is
+in WAL mode with every commit synced (a write that returned survives SIGKILL), held by one process (`flock`;
+`SqliteStoreLockedError` for a second), and carries a format version (`SqliteStoreFormatError` for a file of
+another). Registering a schema creates its table -- `NOT NULL` where the schema says so, and its unique indexes and
+unique constraints, so the store admits the rows Postgres admits -- or adds a new nullable or constant-defaulted column to
+the stored one and refuses any other change, naming it (a new column defaulted to `now()` among them: SQLite cannot
+add one in place). A write the constraints refuse
+raises the `asyncpg` exception Postgres raises (`UniqueViolationError` for a duplicate), so a caller's `except`
+holds on either store. A write whose task is cancelled runs its statement to the end before the lock is released,
+so it lands whole or not at all. `health()` answers a readiness probe. Raw SQL written for Postgres alone fails as SQLite
+reports it, so change notes, scope epochs, delta files, Arrow copies and partition loads stay Postgres features.
+
+**Added:** `l3_store(url)`: one setting picks the L3, `sqlite:///<path>` or a `postgresql://` DSN (a pool started the
+platform's way, `init_connection` on each connection), closed when the block ends.
+
+**Added:** `SchemaRegisteringStore` (`threetears.core.backends.protocol`): a schema-backed collection registers its
+schema with any store that takes one, not only `SqlL3Backend`.
+
+**Changed:** the rule choosing a schema-registered upsert's statement (fenced update, NULL-safe compare-and-swap
+upsert, or plain insert) is `schema_sql.build_upsert_statement`, which `SqlL3Backend` and `SqliteL3Backend` both
+call, so the two stores cannot drift apart on it.
+
+**Tests:** `packages/core/tests/l3_contract.py` is the behaviour an L3 owes, run unchanged against Postgres (the
+integration suite), SQLite and the git store: every store keeps the first tier (a row written whole, conflict modes,
+compare-and-swap, deletes, composite keys, scans, many rows, a transaction, and a `DurableStoreCollection` over it
+with L2 and without); Postgres and SQLite keep the schema tier on top. Docs: `docs/adoption/core-sqlite.md` compares
+the three L3s and says when to use each.
+
+**Fixed:** `processes.name_process` returned `Any` where it is declared `bool` (`typecheck.sh core` failed).
+
+**Fixed:** `RowFollower.settled` (epoch) spun for ever on Python 3.14 once its tasks had finished: a gather over tasks
+already done returns without yielding to the loop, so the done callbacks that drop them never ran. It now drops the
+finished tasks itself. `packages/evals/docs/reference.md` is regenerated (it had fallen behind the package).
+
+**Fixed:** `LocalGrantAuthorizer` (mcp) applied each grant change by copying its whole grant cache, twice: one walked
+change cost 2-3 ms over 20,000 grants, ten times the keyed read it makes (its integration speed test failed). The
+cache is now split over 256 read-only shards, so a change copies one shard and leaves the rest shared, and a grant
+read again unchanged rebuilds nothing.
+
+### mcp: the server declares the `logging` capability and serves `logging/setLevel` on the handshake-era protocols
+
+**Added:** on the handshake-era protocols (up to 2025-11-25) `McpServer` declares the `logging` capability in its
+`initialize` result and serves `logging/setLevel` (owner-confirmed 2026-11-25), as the specification has a server
+that sends log entries do. After a connection's `setLevel`, its later calls send `CallContext.log` entries at that
+level and every more severe one; a later `setLevel` replaces it, and another connection keeps every level. A
+connection that sends none gets every level, as before. In stateless mode each request is a connection of its own,
+so a `setLevel` is answered and leaves nothing for a later call. On 2026-07-28 the capability is not declared (the
+protocol removed it and the request) and the per-request opt-in is unchanged. The SDK's deprecation warning for the
+capability is not raised when the server is built.
+
+### mcp: which HTTP transports carry a handler's progress and log entries, and a warning when one cannot
+
+A handler's `CallContext.report_progress` and `CallContext.log` reach the client on the call's own SSE
+stream, before the result, through a transport built with `json_response=False`: in stateless and
+stateful mode, on protocols 2025-11-25 and 2026-07-28. A client that gives up on the call cancels the
+handler and sets `ctx.cancelled`; the SDK client both sends the cancellation and drops the call's
+stream, and the tests do not tell those two apart. The mcp tests now prove each of these with the
+SDK's clients over real connections, the handler waiting after every entry until the client holds it.
+The README says which transport options carry what, and a test pins that over a plain-JSON stateless
+transport a client that stops waiting does not cancel the handler.
+
+**Changed:** `json_response=True` stays the default, and its response is the result alone, so a
+handler's progress or log entry has nowhere to go. The server now logs one warning per server, the
+first time that happens, naming `json_response=False`, in stateless and in stateful mode; before, it
+was dropped without a word.
+
+**Added:** `current_request_streams()` (`threetears.mcp.http_server`) says whether the request being
+served can carry notifications ahead of its result.
+
+### mcp: a tool handler can ask for the call's context
+
+**Added:** `CallContext` (`threetears.mcp`). A handler that declares a parameter annotated `CallContext`
+is passed the call's context in it; the server finds the parameter from the handler's signature when
+the `McpTool` is built. A handler that declares none is called with its arguments only, as before.
+
+- `progress_token`, and `report_progress(progress, total=None, message=None)`, which sends
+  `notifications/progress` for the call when the client sent a token and nothing otherwise. Each value
+  must be finite and greater than the last (the protocol's rule); one that is not raises `ValueError`.
+- `log(level, data, *, logger=None)`, a `notifications/message` entry on the call's own stream. On
+  protocol 2026-07-28 and later it is sent only when the request opted in at that level.
+- `cancelled` and `wait_cancelled()`, set when the call is cancelled, for work the call started outside
+  its own task. The handler itself still sees the cancellation as `CancelledError`.
+- `tool_name` and `request_id`. `McpTool.context_parameter` names the parameter, or is `None`.
+
+**Progress and log entries need `json_response=False`.** They ride the call's SSE stream, and the
+Streamable-HTTP transport's default, `json_response=True` (`McpHttpTransport`, `build_http_app`,
+`serve_http`), answers with one JSON body, so on the default they reach no one. A server whose
+handlers send them builds its transport with `json_response=False`.
+
+The parameter may be annotated `CallContext | None` (or `Optional[CallContext]`); the server passes a
+context either way. A tool whose handler declares two context parameters, a positional-only one, one
+named as an input property, or one that names `CallContext` in any other form is refused with
+`ValueError` when the `McpTool` is built. An annotation that cannot be evaluated (a type imported only
+for type checking) is read by its module's import statements, so an alias of the call context is
+found and `threetears.core`'s own `CallContext` is not taken for it; one that names nothing the module
+imports is logged as a warning, once per tool and parameter. A call that
+passes an argument named as the context (a schema allowing extra properties lets it through) is refused
+as an input validation error before the handler runs. The context holds no MCP SDK type.
+
+### mcp, models, evals: 3tears requires MCP SDK 2.x; mcp 1.x support is dropped
+
+**Changed (breaking):** `3tears-mcp` and the `3tears-models` `claude-cli` extra declare `mcp>=2.0,<3`
+(were `>=1.27,<3`), and the `3tears-evals` `fastmcp` extra declares `fastmcp>=4.0,<5` and
+`fastmcp-slim>=4.0,<5` (were `>=3.4.2,<5`; fastmcp 3 needs mcp 1, fastmcp 4 is the first major on mcp
+2). A consumer still on mcp 1.x or fastmcp 3 stays on the release before this one until it moves to
+2.x; the move is mcp's own (see "For a consumer moving to mcp 2.x" under the entry that added 2.x
+support). The new `scripts/test-mcp-floor.sh` runs the MCP tests of all three packages on exactly the
+declared floors (mcp 2.0.0, fastmcp and fastmcp-slim 4.0.0) in CI's `check` job and in
+`check-all.sh`, so a floor cannot fall behind the code unnoticed; the suite also runs on the locked mcp
+2.3 and fastmcp 4.0.
+
+Consumers were checked before the change (2026-11-25). Of the known applications that install
+3tears-mcp, 3tears-models or the evals `fastmcp` extra, three resolve mcp 2.2 or 2.3 (the one on the
+`fastmcp` extra resolves fastmcp 4.1), which this range covers. Four still resolve mcp 1.x: two are
+pinned to old 3tears releases (0.49 and 0.76), and two are on 3tears 0.93 with mcp 1.28. Each moves
+to mcp 2.x before it takes this release or any later one. None resolves fastmcp 3.
+
+- `McpServer` registers its handlers only through 2.x's `Server(on_list_tools=, on_call_tool=)`. The
+  runtime switch on the installed SDK and the 1.x decorator path are gone. What it does on top of the
+  SDK is unchanged: it checks arguments against the tool's `inputSchema`, passes a call with no
+  arguments as `{}`, returns every success as a `CallToolResult`, and a bug that escapes dispatch
+  reaches the client as a JSON-RPC error.
+- The CLI pool (`threetears.models.claude_cli_pool`) gives each borrower's copy of an in-process tool
+  server its own handler table only the 2.x way; the 1.x branch, which rebound the public
+  `request_handlers` dict, is gone. Behaviour on 2.x is unchanged.
+- `scripts/test-mcp-v1.sh` and its CI step are removed: nothing in 3tears runs on mcp 1.x any more.
+  The tests' 1.x shims (reading SDK models by wire name, the fastmcp 3 `initialize_result` fallback,
+  the 1.x handler lookups) are gone, with every assertion kept.
+
+### testing: the host's idle-loop ticker says it is ticking only once it has ticked
+
+**Fixed:** `HostTicker` announced itself before its first tick, so on a loaded runner the first ticks a caller took
+after entering could come before any host tick, and `added_lateness` refused them ("no host baseline at that
+moment"), which `trusted()` does not catch. Seen in a port of this helper on another project's CI runners. The ticker
+now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
+`test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
+runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.0 -- 2026-11-30
+
+### core: the 0.95.0 roll's legacy whole-record reads stay until 0.97.0
+
+**Changed:** `CopyFollower`'s reads of a whole table for a writer older than 0.95.0 (`rolling_upgrade`, Pace
+2026-11-12) were due to go at 0.96.0. 0.96.0 is an unplanned minor (public API added by this release's fixes), so
+their deadline moves to 0.97.0 (Pace, 2026-11-30); their removal is its own release. Hosts need do nothing.
+The write-mark contract step (`WRITE_MARKS_CONTRACT_RELEASE`: dropping the empty `collection_write_marks` and
+retiring `WriteBackstop.drop_leftover_write_mark_triggers`) moves to 0.97.0 with it.
+
+### interfaces: a YugabyteDB page past a cursor finds a set of keys' rows by the cursor's key
+
+**Fixed:** on YugabyteDB, a page past the first of a read by a set of keys (`by={"group_id": AnyOf(...)}`) tied the
+cursor's key in each leg as a closed range (`group_id >= $2 AND group_id <= $2`), which an index led by that key as
+its HASH column cannot take as its condition: `RoleAssignmentCollection.load_for_groups` past its first page (a caller
+holding over ~1,000 grants) scanned 2,511 of 2,980 `role_assignments` rows on cobalt dev, growing with the table, and
+`GroupMemberCollection` reads by a set of groups or members read the same way. A sort column `by` binds to a set of
+keys is now tied by an equality (`group_id = $2`), the rows unchanged; every other tied column keeps its closed
+range (3tears #86). PostgreSQL's pages, which step by the row comparison, are unchanged. Hosts need do nothing.
+
+### core: the use-the-helper proof holds a read since paged through `keyset_rows`
+
+**Added:** a rewrite manifest entry can record a read whose `read_by` call was later paged through `keyset_rows`
+(shape `rows`). The generated equivalence test holds it to the statement it replaced: every row the call reads page
+after page, in several statements past each other's places, against the statement's rows. A column the call reads
+beyond the statement's must be a sort column. `threetears.core.testing.rewrites.record_paged` writes such an entry
+from the call the module now makes; `python -m threetears.enforcement.no_whole_reads.rewrite repaged` re-records
+every manifest entry whose call was paged that way and lists any it cannot. Repos whose manifests record no paged
+read need do nothing.
+
+### agent-acl: an agent pod's caller visibility reads the walk's ids as UUIDs
+
+**Fixed:** `visible_customers` compared the caller (a `UUID`) with the walk's ids as the pool answered them. The NATS
+proxy an agent pod reads L3 through answers a uuid column as its text, so the cross-customer wall reached no group,
+every grant counted for nothing, and `visible_rows` saw platform rows alone: on 0.95.0 no customer playbook entry or
+concept reached any agent turn (cobalt dev and prod), while the hub's own listings, on a direct pool, were right.
+Each id of the walk is now read as a `UUID` before it is compared. Hosts need do nothing but take the release.
+
+### agent-acl: a caller whose groups hold more than 1,000 grants is authorized again
+
+**Fixed:** `RoleAssignmentCollection.load_for_groups` read every grant of a caller's groups in one statement. Through
+the NATS proxy (an agent pod, the registry) an answer stops at 1,000 rows and a cut one is refused, so every tool call
+of such a caller was denied ("authorization ... could not be decided ... L3AnswerCutError"; 0.95.0, cobalt prod). It
+now reads them a page at a time under the cap (`keyset_rows`), as do the evaluator's other reads that grow with a
+tenant: the memberships naming a caller or a level of groups, a set of groups' members, roles, groups and namespaces by
+id, a role's and a scope type's grants, and a group delete's grants (whose pages asked 1,001 rows). A read of fewer
+rows is still one statement. Hosts need do nothing but take the release.
+
+### agent-acl: each group's grants are read once a process, not once a tool
+
+**Fixed:** the evaluator cached a group's grants per (group, namespace), so each tool's first check in a process read
+every grant of the caller's whole group set again (cobalt prod: 65 groups, ~1,120 grants, ~18 report tools, so ~18
+paged reads a person a process). `AclCache` now holds each group's grants whole, with their roles and the group's
+row (`get_group_grants`/`put_group_grants`): a check on any namespace reads only the groups it has never read, so a
+later tool check, or another caller sharing the groups, reads none, and `access_footprint` reads through the same
+layer. Eviction is per group and exact, as before: a grant, a `groups` row or a role it binds evicts that group alone.
+**Added (public API, hence the minor):** `threetears.agent.acl.cache.GroupGrantsEntry` (a group's grants, their roles
+and its row); `AclCache.get_group_grants(group_ids)`, `AclCache.put_group_grants(entries, fence=)` and the
+`AclCache.group_grants_size` property; `threetears.agent.acl.evaluator.read_group_grants(group_ids, cache)`, the
+layer read through (the evaluator and `access_footprint` both call it). Hosts need do nothing but take the release.
+
+### agent-acl: an agent pod lists knowledge for a caller reaching more than 1,000 grants through nested groups
+
+**Fixed:** `visible_customers` read the caller's groups and their grants as one recursive walk answering a row a
+grant. A caller reaching more than 1,000 grants through nested groups (cobalt prod: a bundle nesting 51 state groups
+of 18 grants each) had that answer cut and refused by the NATS proxy, so every agent knowledge listing of theirs failed
+(0.95.0). The walk's statement now answers at most 999 rows (`read_reached` takes a `limit`); a caller reaching more
+is read a page at a time instead: the walk's membership edges alone, then the reached groups' grants (`keyset_rows`,
+in `idx_role_assignments_group_scope`'s order), then their roles, groups and namespaces by id, each statement under
+the cap and each grant read once. The set is the same either way; a caller under the cap is still one statement,
+and the switch to pages is logged once a call (`visible customers: the caller's walk passed the L3 rail's cap`).
+**Added (public API, hence the minor):** `threetears.core.keyed.read_reached(..., limit=)`: the walk's statement
+answers at most `limit` rows (`LIMIT`, in no promised order), only with `depth`; every row when None, as before.
+agent-acl needs core 0.96.0 for it, so the family moves a minor. `threetears.agent.acl.rail_paging`: `RAIL_PAGE` (the
+rows a paged access read keeps a statement, the rail's cap less two) and `GRANTS_OF_GROUP_ORDER` (a group set's
+grants' page order), shared by the evaluator's reads and the walk. Hosts need do nothing but take the release.
+
+### ci: the release's unit gate runs on the testament pool
+
+**Fixed:** `release.yml`'s `unit` job ran the GitHub shards, which had not passed on a GitHub runner since the 0.95
+line began (v0.95.0's run: loop_timing bounds missed on the shared runner, and a long serial session's transaction
+too old). It now runs `ci-unit-pool.sh run` and `run loop_timing` on the pool, as CI does, and fails when either
+suite failed or got no verdict: a release never falls back to a shared runner. Hosts need do nothing.
+
+### ci: the unit shards run on ubuntu-24.04, where the locked playwright can install Chromium
+
+**Fixed:** GitHub moved `ubuntu-latest` to ubuntu-26.04 on 2026-11-25, and the locked playwright (1.60.0, held
+below 1.61 by `3tears-scrape` for camoufox) cannot install `chromium-headless-shell` there, so every evals shard
+failed at its browser install in about 30 seconds. The `unit` job in `ci.yml` and in `release.yml` now names
+`ubuntu-24.04`. Every other job stays on `ubuntu-latest`. Hosts need do nothing.
+
+## v0.95.0 -- 2026-11-29
+
+- epoch: `RowFollower(key_reads=...)` hands a composite-key table's row read its WHOLE primary key (`tuple(message.ids)`, in the key's declared order), so a cache keyed by `(customer_id, id)` applies one row by its full key instead of re-reading its tenant; `reads` keep getting the key's first column, and a table takes one of the two.
+
+- core testing: `assert_same_results` compares rows holding arrays, decoded jsonb objects and nested ones: each value is normalised to a hashable form (a list as a tuple, a mapping as its items in key order, recursively) before the rows are counted, where it raised `unhashable type`.
+
+### core.keyed: pages step by the row comparison on PostgreSQL; changes past marks, inline DuckDB, scoped differences, sort expressions, bounded looks
+
+**Fixed (speed):** `keyset_page` past its cursor and `keyset_rows` past their first page step by `(c1, c2) > ($1, $2)` on PostgreSQL for a one-direction sort with no nullable column, which it seeks its index by; the leading bound and expansion made it plan a bitmap scan and a sort (a 1,001-row page: 2.3 ms against 0.28 ms; the 6,000-row drain went from 2.43x to 1.28x its hand-written loop). YugabyteDB keeps the bound and expansion. `backends.dialect.known_on_yugabyte` tells which with no round trip for an asyncpg connection (its startup `server_version`), once for any other reader. `keyset_rows` keeps the lookahead row (each statement `page + 1` rows, all kept). Columns `by=` pins to one value lead the page's `ORDER BY` and its row comparison (`(kind, name, id) > ($1, $2, $3)`), so PostgreSQL reads one range of the index they lead, not a unique index of the sort's columns filtered (43 rows read for 21).
+**Added:** `read_keyed(records=True)` answers the rows as the connection answers them (asyncpg `Record`s), with no dict copy of each (2,000 rows: 0.45 ms); default unchanged. An array statement's text is rendered once a shape (relation, columns, key columns and types, `by`'s conditions, lock, filters, which columns bind natively, whether bounded) and kept (at most 4,096 shapes), each batch binding its arrays to it; key columns' native binding is judged by their values' distinct types. 2,000 uuid keys, direct connection, records: 1.07x / 1.04x the hand-written `id = ANY($1::uuid[])` on PostgreSQL / YugabyteDB (500,000 rows, read by the key; budget 1.1x), where the dict path was 1.24x.
+**Fixed (speed):** `keyset_page` / `keyset_rows` on PostgreSQL bind the columns `by` pins by equality beside the row comparison of the sort's columns (`kind = $1 AND (name, id) > ($2, $3)`), never inside it (`(kind, name, id) > ($1, $2, $3)`): inside, only an index the pinned columns lead takes the comparison as its condition, and PostgreSQL may read another (a unique index of the next column) from its start, filtering (the hub's datasource page: 2,041 rows for 21). ORDER BY unchanged; YugabyteDB's expansion unchanged. The 200-row cursor page budget: 1.03x on PostgreSQL (was 1.88x), 0.57x on YugabyteDB.
+**Fixed (rule):** no_whole_reads judges `apply_stage` calls by the stage they hand (read whole, as it is read: a registered chunk or change relation passes, a data table is the whole read it is), and inside a 3tears keyed helper a parameter declared `change_relation(<parameter>)` (`apply_stage`'s stage) is a change set, so its `INSERT .. SELECT FROM {stage}` is not flagged; `change_relation` of a parameter in any other function is no change set.
+**Added:** `counts_by_relations(since=, group=, max_of=, fresh=)`: each relation's rows past its saved marks (stamps compared as timestamps, a missing mark the floor `NO_MARK_FLOOR`) grouped in ONE statement, as `MarkedCount` groups; `packed_as=` names the packed column. **Fixed:** a packed count kept a NULL group (a NULL in the `||` had nulled its text, dropping the group).
+**Added:** `copy_keyed(conn, table, columns=, by=, order=, where=, force_quote=)`: every row a prefix names, in its order, as PostgreSQL `COPY` CSV text (asyncpg `copy_from_query`), for a pass that parses the text in a worker; judged by no_whole_reads as `keyset_rows` is (a copy with no prefix is the whole read it is).
+**Added:** relational steps over change relations (`threetears.core.keyed.steps`, exported from `core.keyed`): one helper per shape a load computes by, rendered once for DuckDB and PostgreSQL and composable (a step reads a step, parameters renumbered): `semi` / `anti` (`Match` pairs, null-safe per column, `also=` conditions), `scan`, `distinct`, `grouped` (`largest` / `smallest` with cast and default, `row_count`, `xor_hash`), `latest_per_key` (`ties=True` keeps every row tied first), `windowed` (rows kept by a window's value), `except_rows`, `union(keep_all=)`; run by `read_step`, `read_step_arrow(types=)`, `count_step`; `delete_matching` (a table's rows a change relation's keys name), `first_difference`; `change_relation(name)` declares the relation. `update_from(source=)` takes a `Step` with its parameters, and `key=["rowid"]` on DuckDB. Each proven against the hand-written statement it replaces (`assert_same_results`, 14 cases).
+**Added:** `InlineDuckDB` / `run_inline`: the helpers' statements on the caller's own DuckDB connection, in its transaction, seeing its registered relations, with no event loop (`executemany`, `transaction()`). `InlineDuckDB.fetch_arrow` / `ThreadedDuckDB.fetch_arrow(query, *params, types=)`: DuckDB's own Arrow answer, columns in `types`' order and cast to them, so `read_keyed_arrow` runs inline (or on a thread) with no row a Python object.
+**Added:** `apply_stage(mode="difference", by=, where=)`: the scope holds exactly the stage afterwards (its held rows of keys the stage lacks are deleted); refused for other modes.
+**Added:** `Sort(expression=...)`: a page ordered by an expression (`lower(t."name")`) an expression index answers, selected under the sort's name. `any_rows(conn, table, columns, limit=, by=, where=)`: at most `limit` (1 to 1,000) rows in no order, for operator commands.
+
+### core: collated index columns; the fence's prefix clear
+
+**Added:** `IndexDef.collate` / `Index(..., collate={"signal": "C"})` (`signal COLLATE "C" ASC`); `IndexDef.purpose` takes a tuple of reads. `coordination.source_token.clear_signals(conn, table, signal=, prefix=)` and the fence's `<name>_by_signal_c` index it reads by (a consumer's table version picks it up).
+
+### enforcement: no_whole_reads judges keyset_rows, any_rows, prefix deletes, visible customers and sort expressions
+
+`keyset_rows` is judged as `keyset_page`; `any_rows` by its required `limit`; `delete_keyed(prefix=)` on a literal table as a page of its range; `visible=[customers.fragment('t."col"')]` narrows the page to `col = ANY(...)` (missing, a cross-customer listing is flagged); a sort expression is judged against an index on that expression; `purpose=("a::f", "b::g")` is read as several reads, each of which must use the index.
+
+### enforcement: use-the-helper, every data table read and written through 3tears' helpers
+
+**Added:** SQL written by hand over a change relation (rows a module registers, a stage, a declared `change_relation`, a transient producer's return) is a finding, `use-the-helper <shape> change:<name>`: its home is `core.keyed`'s steps. no_whole_reads judges each step call (imported from `threetears.core.keyed`) by the relations it names, each read whole, so a step over a change relation passes and one over a data table is the whole read it is; `delete_matching` is judged as the keyed delete by its `Match` columns; a step bound to a local name once, or a change relation bound to a module constant, is followed; `change_relation(<a declared table>)` is flagged where written (`change-relation-is-a-table`) and never makes the table a change set.
+
+**Added:** `threetears.enforcement.no_whole_reads.use_the_helper_findings(config)`, the `use-the-helper` rule: every
+SQL statement a module writes as text (`SELECT`, `WITH ... SELECT`, `UPDATE`, `DELETE`, `MERGE`, `INSERT ... SELECT`)
+against a data table (a declared one, or one named at run time) outside the helper modules (`threetears.core.keyed`,
+`core.keyset`, `epoch.row_follower`, the migration and DDL runners, plus a repo's reviewed
+`NoWholeReadsConfig.helper_modules`) is a finding, named with its shape (`point`, `list`, `count`, `join`, `write`).
+The one way out is `_use_the_helper_exemptions.txt` (`<path> :: <function> :: <statements> :: <reason>`, the count
+pinned). `use_the_helper_counts(config)` gives the backlog by shape. 3tears' own gate is
+`tests/enforcement/test_use_the_helper.py`, red until each statement goes through a helper; the hub, the SDK and
+reports run it with their no-whole-reads configs.
+
+### datasources: a reply the hub cut by its bytes never ends a read
+
+**Fixed:** `read_keyed` / `read_keyed_arrow` (and so `read_changed`'s phase 2) read a key batch the transport cut (`L3AnswerCutError`: the rail's row cap, or a datasource reply cut at the hub's bytes) again in halves, and send the rest of the read's batches at the size that fit; one key wider than a reply is still refused. `DatasourceAnswerCut` is now an `L3AnswerCutError`. A backfill of wide rows (every key wanted) raised at the first cut batch.
+
+**Added:** `read_all`, `read_parts`, `read_partitions`, `export_select`, `export_part` and `export_partitions` take a `Selected` column beside the plain ones (a row's hash: `row_hash_selected(..., alias=None)`), so a full or cold read stores each row's hash as it loads; every fingerprint covers the columns read as written (the hash is computed from them), and a read of expressions alone is refused.
+
+**Fixed (P0, missing data):** with the hub's byte cap on, a page sized past it came back cut (`truncated`, short of
+its sentinel), and `read_all`, `read_counted`, `read_parts` and `read_partitions` took it as the relation's end and
+returned a prefix as the whole. Every keyset pager now reads a cut reply as "more rows follow": it keeps the rows up
+to the reply's last whole key group and reads on from there (a reply of one key group is kept when one keyed count
+says the part holds no more of it, else the read raises `IncompleteReadError`); `read_partitions`' page starts and
+each of its pages read on the same way. `DatasourceQueryResult` carries `max_reply_bytes` from the reply.
+**Fixed (speed):** under a byte-capping hub a page is sized at the width the hub cuts by (pydantic's compact JSON, in
+UTF-8 bytes, as the broker's `reply_rows` measures), filling 95% of the cap (was 80%, at a different width); and a read
+on a client the hub has answered under its cap sizes its FIRST page from what one reply carried, not the asked-for
+size (a hub that has since dropped the cap is read again at the asked size).
+
+### core.keyed: apply_stage appends
+
+**Added:** `apply_stage(mode=StageMode.APPEND)`: `INSERT INTO target (cols) SELECT cols FROM stage`, nothing deleted,
+duplicates kept (a key staged again, or already held, is written again); `key=` may be empty. PostgreSQL, DuckDB,
+SQLite and `InlineDuckDB`.
+
+### core.keyed: a difference writes its stage as a set
+
+**Added:** `apply_stage(mode=difference, distinct=True)`: the stage's rows written once each however often staged
+(`SELECT DISTINCT`), as the set difference it replaces (`INSERT ... SELECT ... FROM stage EXCEPT SELECT ... FROM
+target`) writes them; the default is unchanged, and any other mode refuses it.
+
+### core.keyed: changed rows by hash
+
+**Added:** `read_changed(conn, relation, *, key, columns, held, hash_columns, by=, where=)` -> `ChangedRows(rows,
+gone_keys)`: phase 1 reads the scope's keys and each row's hash only, paged by the key; phase 2 reads in full, by key
+(`read_keyed`), only the keys whose hash differs from `held` (a `None` held hash always) or that `held` lacks;
+`gone_keys` are the held keys the scope no longer holds. `row_hash_sql(columns, dialect)` / `row_hash_selected(...)`:
+one MD5 over a canonical typed text of `HashColumn`s (`TEXT`, `INTEGER`, `NUMERIC` at a scale, `BOOLEAN`, `DATE`,
+`TIMESTAMP`), each value length-prefixed and a NULL marked apart, identical on PostgreSQL/YugabyteDB, DuckDB and
+Redshift for the same values, so a full read stores it beside each row and it is never computed in Python.
+`dialect_of(conn)`: the caller never names the dialect (a reader's `sql_dialect`, DuckDB in process, else
+PostgreSQL/YugabyteDB as `known_on_yugabyte` learns it); `Dialect.REDSHIFT`. 124,000 wide rows (77 columns, 2.8 KB
+each) in scope with 3,000 changed: 6 statements, 5.0% of a full read's bytes.
+**Added (datasources):** `DatasourceReader(engine=DataSourceType...)` names its dialect; `DatasourceReader.read_scope`
+and `query_client.read_scope_pages`: a keyed helper's scope read through `read_all`'s pager (sized from the hub's
+announced reply cap, reading on past a cut reply), so `read_changed`'s phase 1 over a datasource never stops at a cut.
+`keyset_page` / `keyset_rows` columns take `Selected` expressions.
+
+### enforcement: no_whole_reads credits the index a keyed read uses, not the first its bound columns lead
+
+Of several purposed indexes the bound columns key (`(kind, name, id)`, `(kind, status, id)` with `kind` pinned), the
+one credited is the longest bound prefix, then the one whose next column the read orders or ranges by, then the first
+declared, where the first declared was credited for every read and the others were `index-purpose-unused`.
+
+### enforcement: no_whole_reads judges a helper's order picked from a module mapping
+
+A keyset helper whose `order=` is one entry of a module mapping of literal sort lists (`order=DATASOURCE_ORDERS[field]`,
+or a local bound once to that pick) is judged once per entry against its index, and each entry's index is credited to
+the calling function's purpose, where it was `unknown-predicate keyset_page(order)`. One unindexed entry flags the call.
+
+### enforcement: no_whole_reads judges a prefix write on a table its caller names
+
+`delete_keyed(prefix=)` and now `update_keyed(prefix=)` on a table the caller names (a fence's, `clear_signals(conn,
+table)`) are judged against the module's template (`TableSchema(name=<parameter>)`), as a generic `FROM {table}` read
+is, where they passed unjudged; with no template they are judged against no key (a finding). An index a template names
+from its table (`f"{name}_by_signal_c"`) is the template's, and each of its purposes must name a read that uses it
+(`index-purpose-unused`), where it was skipped.
+
+### core.keyed: a direct connection reads its keys in one statement
+
+**Fixed (speed):** `read_keyed`, `read_keyed_arrow` and `read_joined` name `key_batch_for(conn)` keys a statement when
+the caller gives no `batch=`: `DIRECT_KEY_BATCH` (10,000) on a connection that binds arrays natively (asyncpg's, to
+PostgreSQL or YugabyteDB: each key column one array parameter), `DEFAULT_KEY_BATCH` (1,000) through the L3 rail or a
+datasource, whose JSON parameters and reply caps bound it. 2,000 keys were two statements, 0.5-0.65 ms more than one.
+
+### core: one equivalence harness for every conversion to a helper
+
+**Added:** `threetears.core.testing.same_results.assert_same_results(conn, *, table, row, old_sql, params, helper,
+columns=None, order_by=None, ordered=None, page_size=5)`: seeds the table for each case (empty, one row, many rows,
+NULLs, ties in the sort order, a tenant boundary, a page boundary and one past it; each in a transaction rolled back),
+runs the hand-written statement and the helper call on the same rows, and fails naming each case whose rows differ:
+compared as multisets, and in order when the old statement has an `ORDER BY` (by `order_by`'s columns, so ties may
+come either way). The row factory gets a `Seeded` (index, tenant, null, tie). Any asyncpg-shaped connection:
+PostgreSQL and YugabyteDB alike.
+
+### core, enforcement: an index that serves a range or an order from its first column is declared range-sharded
+
+**Added (core):** `IndexDef.asc` / `Index(..., asc="expires_at")`: the column rendered `ASC` in so many words.
+Postgres reads it as its default; YugabyteDB range-shards an index whose first column is declared `ASC` (or `DESC`)
+and hashes it otherwise, and a hashed first column seeks no range and answers no order, so a page past a bound with
+nothing bound before it (`read_after`, `delete_before` with an empty `by`, an ordered listing) read every row.
+**Added (enforcement):** `index-hashed-range`: a purposed index a keyed read ranges or orders through from its first
+column, nothing bound before it, whose first column is not declared `ASC`/`DESC` (`asc=`/`desc=`, `col ASC` in its
+`CREATE INDEX`, a table list's `asc`/`desc`). A read on a local backend (`execute_query`, `execute_arrow`), of a copy
+relation or of a change set is exempt: nothing there is hashed.
+
+### agent-acl: the visible-customer set of one namespace type
+
+**Added:** `caller_visible_customers_query(scope_namespace_type=...)`, keyword-only: its `type_customer` arm adds a
+grant's customer only when the grant is on that namespace type (binds the caller, then the type), the set a listing
+of one type pages by (`keyset_page(visible=...)`); it admits exactly the rows `caller_visible_customer_clause` admits
+for the type (an integration test per scope arm). Without it the statement is unchanged byte for byte (the RLS GUC's
+set).
+
+**Added:** `VisibleCustomers` / `visible_customers(pool, user_id=, namespace_type=)`: that set read once, by the
+caller's memberships, as a value a listing binds (`bound`: the customers, None for a platform-wide grant; `sees_none`;
+`fragment(column, platform_rows=)`: the `= ANY` fragment `keyset_page(visible=...)` takes). `visible_rows(conn, table,
+columns=, user_id=, namespace_type=, customer_column=, order=, user_column=, where=, page=VISIBLE_LIST_PAGE)`: a whole
+visible listing read by key a page a statement, on those customers; platform rows (no customer) seen by every caller,
+and with `user_column` another user's rows by none (`three_scope_visibility_clause`'s rule; without it,
+`customer_scope_visibility_clause`'s). The rule's one definition, beside the per-row clauses, for the listings that page
+from the caller's grants.
+
+### core: a whole read of a table whose key's lead YugabyteDB hashes reads each page from its bucket
+
+**Fixed:** on YugabyteDB a key's first column is hashed, and the keyset cursor's leading bound cannot seek a hashed
+column, so every page of a whole-table read past its cursor scanned and sorted the whole table (a 200,000-row table:
+200,000 rows scanned a page; a cold start of a 1,000,000-row copy read the table a thousand times, about 5.5 minutes).
+`keyset_pages`, `keyset_arrow_pages` and `read_keyset_pages` take `lead_array` (the lead's SQL array type), named by a
+reader whose declaration leaves the lead hashed; on YugabyteDB such a read walks the lead: its values from
+`SELECT DISTINCT` (answered from the bucket heads), then each value's rows with the rest of the key past the cursor (a
+seek inside the bucket), small values grouped `= ANY` a page at a time. Rows come in key order; `after=` resumes
+inside a value. Postgres, an older hub, and a read whose filter pins the lead keep the cursor's form.
+`CopyFollower`'s cold start, `SqlL3Backend.scan` of a whole table and a schema-backed collection's L3 pages name it;
+`read_l3_rows`, `l3_row_pages` and `read_l3_arrow` pass it through. **Added:** `threetears.core.backends.dialect
+.l3_on_yugabyte` (a pool by `version()`; the rail's proxy by its broker's `hub_capabilities`, `dialect:yugabyte`), and
+`schema_backed.sql_cast` / `TableSchema.hashed_lead_array`.
+
+### core: the whole-table copies are removed (BREAKING)
+
+Each read its table whole on every refresh (and fingerprinted it whole to prove the copy); a copy now follows its
+table's changes by key. Removed, with what replaces each:
+
+- `threetears.core.collections.complete_copy.CompleteCopy`, `BufferedCopies`, `WholeTableL1`, `CopyProof`,
+  `CopyGeneration`: follow the table with `threetears.core.collections.copy_follower.CopyFollower` (a true no-data
+  cold start loads it once; every later change is applied by key from its change notes).
+- `complete_copy.copy_table`: read the rows a change names with `read_l3_rows` / `l3_row_pages` / `read_l3_arrow`
+  (still in `complete_copy`), narrowed by the key prefix (`where`, `where_any`), or follow the table with
+  `CopyFollower`.
+- `complete_copy.l3_fingerprint`: none. A copy is trusted by its epochs and change notes; no verification scan.
+- `DuckDBBackend.replace_all`: in tests, `threetears.core.testing.duckdb_fill.fill_table(backend, table, rows, primary_key)`;
+  a load writes by key (`upsert_many`, or `CopyFollower`). Reports' tests switch to `fill_table` this release.
+- `DuckDBBackend.stored_keys`: read the keys a change names by key (`threetears.core.keyed.read_keyed`); a whole
+  key listing has no replacement.
+
+### agent/acl: listings page by key; the whole listings are removed (BREAKING)
+
+- Removed: `GroupCollection.list_by_customer` and `list_all`, `GroupMemberCollection.list_by_group`,
+  `RoleCollection.list_builtin`, `NamespaceCollection.list_all_ids`. Each read its table whole.
+- Added, each a keyset page with a cursor (`EntityPage`, `LISTING_PAGE` rows by default):
+  `GroupCollection.page_by_customer` (ordered by **name** through `uq_groups_customer_name`, no longer by
+  `date_created`), `GroupCollection.page_all` (by `group_id`), `GroupMemberCollection.page_by_group` (by `id`, the
+  order members were added), `NamespaceCollection.page_ids` (by `namespace_id`, returns `(ids, cursor)`).
+- A built-in role is found by name: `RoleCollection.find_platform_by_name`. agent-memory and conversations call it
+  only; a role collection without it is no longer supported.
+- `membership_would_cycle` walks up through the members index; a group delete reads its members a page at a time.
+- v003: `idx_namespaces_owner_agent_id`, `idx_namespaces_customer_type`, `idx_namespaces_owner_namespace`,
+  `idx_namespaces_schema_name`, each serving the namespace lookup that read the table whole.
+- `NamespaceCollection.list_ids_under_name` reads the node and the byte range of names beneath it
+  (`name COLLATE "C"` from `node + "."` to `node + "/"`) through v003's new `idx_namespaces_name_c`
+  (`(name COLLATE "C")`), whatever the database's collation; new on the hub's schema too.
+
+### agent/memory: every read names its key; `find_by_scope` reads one user
+
+- **Migrating: `MemoriesCollection.find_by_scope` requires `user_id` (contract change).** It reads one user's
+  memories (with `customer_id` or without) through the owner's index. A call with `agent_id` alone, or with only
+  `customer_id`, read a whole agent or customer and now raises `ValueError` before any SQL. No caller in the hub,
+  the SDK, reports, admin or DIPP made one; a caller that needs them names the user.
+- **The owner scope is written into each statement.** The hybrid, semantic, keyword, tag, listing and consolidation
+  reads write `agent_id`/`customer_id`/`user_id` in their own text (`_OWNER_SCOPE`, one statement per scope grain
+  for the consolidation load) instead of building them at run time; the narrowing filters follow. Same SQL, same
+  parameters.
+- **Migrating: `MemoryRefsCollection.find_by_conversation(conversation_id, agent_id)` requires `agent_id`
+  (contract change).** It reads the newest `limit` (default `MEMORY_REFS_PAGE`, 50: the surfaced-refs FIFO's
+  capacity) refs one agent surfaced in a conversation, returned oldest first, as one page of the new
+  `idx_conv_mem_refs_conversation_agent_date`. A read of every agent's refs was a manager built without its agent;
+  `ToolContextManager` with a memory refs collection now refuses a missing `agent_id`.
+- **Migration v034** creates `idx_conv_mem_refs_conversation_agent_date (conversation_id, agent_id, date_created)` and
+  drops `idx_conv_mem_refs_conversation_date_created`, which no read uses any more.
+- **Migration v033** drops the legacy index names v018 and v028 already removed (`idx_mem_agent`, `idx_mem_user`,
+  `idx_media_memory_id`, `idx_chunks_memory_id`, `idx_chunks_user`, ...), in literal `DROP INDEX IF EXISTS`
+  statements: a no-op on a migrated schema.
+
+### core: `ScopedSnapshot` and `SharedSnapshot` are removed
+
+**Removed (core):** `threetears.core.collections.scoped_snapshot` (`ScopedSnapshot`, its `SnapshotTable`,
+`VersionedRead`, `StagedPartitions`, `CatchUpOutcome`, `CatchUpResult`, `ScopeLag`, `L3ReadProgress`,
+`open_tool_pod_snapshot`) and `threetears.core.collections.shared_snapshot` (`SharedSnapshot`). A pod that needs its
+tables whole follows them with `CopyFollower` (reads only what each epoch changed, checkpoints in its own Object
+Store); the shared-memory store (`threetears.core.shared_arrow`) publishes from any DuckDB cursor. Their allowlist
+and waiver entries go with them, and `docs/design-scoped-snapshot.md`'s NATS residual moves to
+`docs/design-durable-coordination.md`. The `snapshot` extra stays (pyarrow beside duckdb, which the copy follower
+reads with).
+
+### core: a copy's rows cross the L3 rail as Arrow
+
+- **`l3.tx.copy` as Arrow (core).** To a hub whose `tx.begin` reply says `copy_arrow`, `copy_records_to_table`
+  sends the rows as one Arrow IPC stream behind the request's JSON envelope (`threetears.core.backends.arrow_copy`:
+  the magic `L3COPYA1`, the envelope's length, the envelope, the stream). Text, 64-bit integers, floats and booleans
+  are laid out by Arrow; a UUID, datetime, Decimal or bytes column is converted as the JSON request converts it
+  and sent as text; any other column (arrays, objects, mixed kinds, integers past 64 bits) as each value's JSON
+  text. The envelope names the stream's SHA-256 (`rows_sha256`), so a proof over the envelope covers the rows.
+  Built on a thread. A 12 MB copy's rows: 210 ms of JSON -> 40 ms of Arrow. A hub that does not announce it,
+  rows that as Arrow pass the request's budget, and a process without pyarrow are sent JSON as before.
+
+### core: an Arrow reply's page is sized by the bytes the hub's cap measured it by (`rows_bytes`)
+
+A hub that builds an `l3.query` Arrow reply from the records (never through JSON) cuts it by its IPC bytes and says so
+as `rows_bytes`. The client reads `rows_bytes`, else `rows_json_bytes` (a hub before, which measures by JSON bytes), so
+the keyset pager sizes each next page by what the cap cut by. The hub sends both names for one release (expand).
+
+### core: an index YugabyteDB cannot build is refused where it is declared
+
+YugabyteDB 2026.1 refuses an index of more than 32 columns, its `INCLUDE` columns counted ("cannot use more than 32
+columns in an index", 2026.1.0.0-b118), and a primary key is an index. `IndexDef` (`Index(...)`), `TableSchema`'s
+primary key and `threetears.core.data.schema.IndexDef` now refuse more than `MAX_INDEX_COLUMNS` (32) when declared, so a
+covering index over a wide table fails in the author's tests rather than mid-upgrade on the database.
+
+### enforcement, core: no load path reads a whole table (`no_whole_reads`), statically and at run time
+
+**Added (enforcement):** `threetears.enforcement.no_whole_reads`, the gate the epoch-discipline rules did not hold:
+on election night whole reads went through keyset pagers (`keyset_arrow_pages` over a bare `SELECT ... FROM t`),
+`read_l3_rows` with no `where`, SQL built in helpers and run by a datasource client, and calls into functions that
+did one -- none of them a `fetch` of literal SQL, and several allowlisted. The new walk judges every SQL statement
+where it is written (no `WHERE` with a bound key, a whole `COUNT`/`GROUP BY`/`DISTINCT`/fingerprint, `TRUNCATE`,
+`DELETE`/`UPDATE` without `WHERE`, `ANALYZE`), every pager or fingerprint helper called without a narrowing keyword
+(or narrowed only by a loop over every key of a constant set), every flag or set that sends a table to be read
+whole, every whole/rebuild/warm call whose target reaches one through the call graph, and every call into a
+function that reads whole. In the code a repo names as load code, even one key's count or fingerprint is a
+verification scan. There is no allowlist of violations: the one way out is `_no_whole_reads_exemptions.txt`, a
+true cold start or schema change with the test proving it is reached only then. 3tears runs it
+(`tests/enforcement/test_no_whole_reads.py`), red until the paths it names are fixed.
+A repo names the functions whose returned relation is a change set being applied
+(`NoWholeReadsConfig.transient_producers`, `Class.method` or a function: reports' `Stages._stage`, `_Work.put`), so
+a statement over one reads no data table. A keyed helper called with a parameter every call site fills with a literal
+or a module constant is judged as each of those tables; any other value stays `unknown-predicate`. So is one bound
+by a loop over a module tuple (`for name in NAMES`; `table.name` for `for table in TABLES` when the tuple holds
+declared objects with a constant `name`; a tuple splicing another, `*FEEDS`; a loop over `() if behind else
+TABLES`; a lookup in a dict built over one, `BY_NAME[name]`), and a parameter its callers hand on from their own
+parameters, followed up to six calls (a caller spreading `**kwargs` leaves only the parameters it does not name
+unknown; a protocol's stub is no second definition; a call on an imported module, `keyed.holds_any`, is never the
+repo's method of that name, and a call on an object's attribute, `self._store.holds_any`, is the repo's method, judged
+in its body). A `by` keyed by a constant (`{STATE_COLUMN: state}`) reads as that column. An entry-only operator mark counts a method call as its caller only on a receiver known to be the
+marked class. A view column that renames a plain column (`p.race AS office_key`) passes the key through; a computed
+one does not. A relation in a schema of its own (`report.<view>`) is judged by the copy relation declared for it
+before an L3 table sharing its bare name. A repo names the functions that build a view under a name they are handed
+(`NoWholeReadsConfig.view_producers`, onto the key every such view declares), and their `CREATE VIEW {}` is judged by
+those keys: a view passes when it passes any one of them, and the declaration wins over a copy key its run-time name
+happens to match (a producer declared keyless may build `SELECT * EXCLUDE (state)`). A select list of interpolations
+around literal key columns (`SELECT {before}l.state{after}`) reads the text between them as items of its own; a body
+joined from one statement per table (`" UNION ALL ".join(f"SELECT ..." for t in held)`) is that statement, a part of
+the view rather than a read; a name each branch of an `if`/`else` binds is judged as each branch writes it.
+
+**Added (core):** `threetears.core.testing.plans.WholeScanGuard` and `whole_scans`, the runtime half: a load-path
+test wraps its connection, and a statement whose plan scans a table past `threshold_rows` whole (a sequential scan,
+an index scan with no condition), a `TRUNCATE`, or keyed pages adding up to most of a table fails it.
+
+### core, epoch, nats: load paths that grew with the table now grow with the change
+
+Each fix ships a plan check (`threetears.core.testing.plans`: rows scanned against rows returned, and large
+sequential scans inside nested loops, from `EXPLAIN ANALYZE` in a rolled-back transaction; YugabyteDB's storage
+counts) and/or a real-size budget calibrated in the test (`threetears.core.testing.calibrate`: twice the
+database's own time for the bare operation on the same rows), shown failing on the old code. Numbers are
+YugabyteDB 2026.1 (b118) on a laptop.
+
+- **Keyset reads in an index's order (core).** `TableSchema.keyset_order` pages a filtered read in the order of
+  the index its filters lead (declare the key as that index's tail); the cursor adds a leading bound and the
+  row comparison's expansion, which YugabyteDB seeks by. An index can `include` columns. Pages size to the
+  reply cap a broker announces (`max_reply_bytes`, `L3Page`). Texas-size read: 4.3 s, 34x rows scanned ->
+  168 ms, 1.07x.
+- **Change notes (core).** Each ring table gains `(table_name, noted_at) INCLUDE (...)` and two partial indexes
+  (whole-table notes; notes written without a slot); `noted_rows_since` is one statement, reading the previous
+  table only until the last switch's fence has passed (1,278 ms -> 2.56 ms at 1M notes, 1.6x the same index read alone); the scrub's looks are distinct index scans (205 rows for 205); the emptying walks the key's
+  hash (or id), never re-reading its own tombstones. A copy of 10,000 rows or more is noted whole
+  (`WHOLE_COPY_ROWS`), as a file load is: the row trigger's `WHEN` skips every row of a whole-marked
+  transaction and a statement trigger (`threetears_change_note_whole_write`) writes its one note (a 50,000-row
+  copy on YugabyteDB: 47,464 ms -> 233 ms, 1.45x a plain `COPY`).
+- **Bulk writes (core).** `delete_rows` deletes and reads the rows its messages name in one `DELETE ...
+  RETURNING` a batch of keys (`ReturningDeletingStore.delete_many_returning`; 5,000 rows on YugabyteDB: 1,947 ms
+  -> 157 ms, 1.9x one keyed delete), its keys enrolled first and restated in one pass
+  (`CallerTransaction.restate_many`); a delete that fails first is settled by key alone and counted
+  (`threetears_collection_deletes_settled_by_key_total`). A direct load of a reload's rows is analysed after its last request (`AnalyzingStore`; a
+  state's geography read planned blind: 157 ms -> 0.4 ms). A collection's copy is cut by what its connection
+  carries (`copy_bounds`): one `COPY` on a direct connection; on the rail, requests sized to the cap the hub
+  announces (`max_request_bytes`, else `max_reply_bytes`; at most 12 MiB), or 1,000-row batches when it announces
+  none.
+- **Write marks (core).** Coordination migration v004 indexes `collection_write_marks (table_name, id)`.
+- **DuckDB (core), checked.** Adding rows to one scope of a key-less table was measured flat in the table's size
+  (1M and 6M rows alike); nothing changed, and a test holds it flat.
+- **Invalidations (core), expand step.** `CacheInvalidationMessage.more_rows` names further rows of one write;
+  every receiver of this release hears it as one message a row. Sending it (`CollectionRegistry.batch_invalidations`)
+  stays off until every process reads it (5,000 rows: 330 ms -> 22 ms, unlocked).
+- **L2-first saver (core, nats): a dormant path.** No consumer runs `run_l2_first_worker` today. The saver now
+  saves a window of epochs in the collection's many-row save (`save_many_to_store`), reading the window's
+  settled marks in one listing; 1,000 epochs, L3 on YugabyteDB, L2 in memory: 3,744 ms -> 46 ms, 3.5x a
+  one-statement upsert of 1,000 rows (12-13 ms). `NatsKvBucket.get_latest_many(batched=True)` reads keys in batched
+  direct gets (NATS 2.11+; about 16 ms per 1,000 keys against 103 ms single gets), only on a connection granted
+  the body-carried direct get, which pods never are: the worker turns it on (its runner is an infrastructure
+  identity), a library caller does not, and an unanswered batch is probed for a second and the bucket read a
+  key at a time after. Its receiver declares the new `request-reply` sender posture
+  (`threetears.enforcement.sender_posture`: a fresh `new_inbox()` subject, replying to the request sent beside it,
+  ended with it), which holds because no principal's grants reach another connection's inbox
+  (`tests/enforcement/test_inbox_prefixes_are_private.py`).
+
+### core, epoch: `CopyFollower`, a whole DuckDB copy kept current by the keys each epoch changed
+
+**Added (core):** `threetears.core.collections.copy_follower.CopyFollower` keeps a pod's DuckDB copy of whole
+collection tables current through the standard epoch path. It hears each changed key through the registry
+(`register_derived_cache`), reads exactly those keys' rows from L3, stages them beside the copy and applies them in
+one DuckDB transaction at one settled stamp of the writer's seqlock, so a change costs its keys, not the table. A
+stamp that moves keeps the stage for the next pass; an epoch the log cannot give leaves the copy as it was and the
+follower behind (`status().behind`); a whole-table record reads that table again beside the copy. It takes any
+`FollowerBackend` (the stage, apply and read-snapshot calls it makes); `DuckDBBackend` conforms through
+`stage_rows`, `stage_keys`, `apply_staged`, `drop_stage`, `staged_stages` and `staged_mark`, and readers' stamps
+commit with the change.
+
+**Added (core):** `CopyCheckpoints` writes the copy at a stamp to the pod's own Object Store (memory, R3) as
+immutable Arrow parts under a write claim, moves one pointer by CAS to a manifest, and retires only parts neither
+the new checkpoint nor the one before it names. A checkpoint is due by rows applied since the last, never a timer.
+Each table loads on its own: from the newest checkpoint whose digest of that table matches, else the previous one;
+a table neither holds is read whole alone (`StagedCheckpoint.missing`: `cold_start`, `schema_change`). A write
+rewrites only the (table, scope) parts changed since the last (`applied(rows, touched)`) and keeps the rest by name;
+a failed write gives back what it took (`copy_checkpoint_writes_total{kind,outcome}`).
+
+**Changed (core, epoch, nats): nothing reads more than a change.** The only whole read is a true cold start or an
+operator's reset.
+
+- A whole-table epoch names its reach: `EpochChange.prefixes` (a set of primary-key prefixes, a load's or a
+  clear's) or `EpochChange.reason="reset"` (`RESET_REASON`), carried through `advance_for_write`,
+  `advance_recording` and `advance_with_change(prefixes=, reason=)`. One prefix is also named as the older
+  `partition`; a reader built before them reads the record as the whole table.
+- `SchemaBackedCollection.truncate()` is refused on a table whose epochs are recorded; `reset()` is the operator's
+  whole-table change. `load_files(prefixes=)` names the key prefixes its rows fall in (or the one its constants
+  lead the key with) and is refused naming neither; the rail's `l3.load_files` names them (`key_prefixes`) and
+  `l3.truncate` its `reason`. `clear_partition(prefixes, conn=)` deletes key prefixes by key on a caller's
+  transaction.
+- A change note keeps that reach, so a log put back from the notes does too. A whole-table write names it in
+  `threetears.core.ddl.change_notes.NOTE_REACH_SETTING` (`note_reach_text(prefixes=, reason=)`), and its
+  whole-table note keeps it as its `columns`. The keeper folds a table's whole notes into one restored record that
+  names every load's prefixes (`NotedChange.prefixes`), or a reset (`NotedChange.reason`); only notes naming no
+  reach come back as the plain whole table. Rows beside a load's prefixes are restored by name. The SQL store sets
+  it on a direct pool and now hands `reason` and `key_prefixes` on to the rail. A broker sets it in its own
+  `l3.load_files` transactions and around its `l3.truncate`.
+- A registry tells a derived cache each prefix (`drop_partitions`) and a reset (`on_table_reset=`), counts every
+  whole drop by why (`collection_whole_table_drops_total`), and catches a table it is behind on up from its change
+  notes since it was last current (`resolve_behind_from_notes`; a whole-table note leaves it behind, `notes_whole`).
+- `CopyFollower` applies every scope a long write does not hold (`FollowedTable.scope`, `PartialStamp`), reads key
+  prefixes as key ranges a batch of values a statement, re-reads a reset table alone, counts every whole read by why
+  (`copy_follower_whole_reads_total`; `GATED_WHOLE_READ_WHYS` are those a replay must keep at zero), and resolves
+  BEHIND from the notes, never by a warm.
+- A `CopyFollower` checkpoint records a table only at the mark the copy holds every key of: a table whose keys a write
+  in progress holds keeps the mark it was last current at, so a start from that checkpoint hears those keys again.
+- `CopyFollower(stamp_table=)` names the table the writer's stamp is kept in (derived from `settled` when that is a
+  `ScopeEpochs.settled`; `ScopeEpochs.table_name`), whose row messages ask a pass: another replica's commit of a held
+  write wakes the follower. A follower none of whose tables has a scope hears none; one with a scoped table and
+  no stamp table named or derivable is refused at construction.
+- `ScopeEpochs.settled()` reads only what changed after its first read: one statement for the writer's row, every
+  pending scope and every scope past the last version it read, merged into a cached snapshot; it reads whole again
+  only when the record cannot be trusted (`scope_epochs_whole_reads_total{table,why}`).
+
+### core: a table switched on by its write-mark trigger alone advances, and the hub says it does
+
+**Added (core):** a tool pod's own tables are declared by classes the hub never imports, so the broker advanced
+none of them. `tables_switched_by_trigger(pool, schema, tables)` reads the switch off the catalogue (only a
+migration under the DDL lock installs the trigger), and is the broker's predicate. `advance_for_write(...,
+tenancy=)` lets a writer that knows a table's tenancy otherwise than by an imported class key its records by it.
+`WriteMarkReconciler` puts an undeclared table's rowless record under each pod schema holding it; one in the
+platform schema stays on `_all`.
+
+**Added (core):** every `l3.query` reply names the broker's capabilities (`HUB_CAPABILITIES_FIELD`; none from an
+older hub) and `NatsProxyL3Backend.hub_capabilities` asks with a read that touches no table.
+`require_generation_by_trigger` raises `HubCapabilityMissingError` naming `GENERATION_BY_TRIGGER` before a copy
+follower serves through a hub without it: such a copy would never hear a change, so the pod stays not ready.
+
+### core: `l3.query` replies in Arrow, client side
+
+**Added (core):** `NatsProxyL3Backend.fetch_arrow` and `fetch_arrow_page` send `reply_format: "arrow"` and the
+schema of their types (`arrow_schema`); no other read or write sends them. A reply starting `L3ARROW1` (envelope
+length, the JSON envelope without rows, then the rows as an Arrow IPC stream) is read in place on a thread
+(`arrow_reply.read_reply`), and a table whose schema is not the types asked for is refused. Anything else is a JSON
+reply, read as before: an older hub, a refusal, rows the hub could not make Arrow. No announcement is needed. An
+Arrow page reports the bytes its JSON reply would take (`rows_json_bytes`), so the keyset pager sizes against the
+broker's JSON cap as before; without it (a hub mid-roll) the next page keeps this page's rows. `keyset_arrow_pages`
+and the copy follower's L3 reads go through these two methods.
+
+### core: shared Arrow: pyarrow alone for the store and pool, merged parts, and a publish that costs what it changes
+
+**Changed (core):** `SharedArrowStore` and `SharedArrowPool` need pyarrow alone (the hub offloads its broker's work
+through them and carries no duckdb); `MappedTables.connect`, `SharedArrowStore.reader` and `publish_query` raise
+"needs duckdb and pyarrow" without duckdb.
+
+**Added (core):** `merge_parts(store, version, table, names, into)` returns the parts to publish with a named run of
+neighbouring parts merged into one, writing the group's bytes once; `merged_rows` opens the group's rows as one
+reader under the version's shared lock. A group that is not a run of neighbours, or a merged name that would sort
+past another part, is refused, so readers see the same rows in the same order.
+
+**Changed (core), on-disk layout:** a version's directory holds a `MANIFEST` naming its files and its lock file; the
+files live in `parts/<one directory per publish>` and are never written again, so a publish writes only its changed
+parts and one manifest, not a hard link per unchanged part. A publish returns once the version is current; telling
+readers, retiring and removing run after it on one store thread, coalesced (`settle()` waits for it). A publish
+short of room sweeps first, so it is refused only after a sweep. A store started over the older layout removes its
+versions when nobody holds them, and otherwise reads, republishes and removes them in turn. `version_files(root,
+version)` reaches a version's files. Enforced: a publish's file calls count the same at 200 and 2000 parts, and
+2000 parts publish within 1.5x of 200 and within 2x a bare write of the changed parts.
+
+### tests: the event loop's wall-clock tests run in their own testament suite
+
+`.testament.toml` (manifest 3) has two suites: `default`, every unit test but `loop_timing`, and `loop_timing`, the
+event loop's wall-clock tests, one batch a runner (`max_batches_per_runner = 1`), as CI's `ci-unit-tests.sh` runs
+them apart. A bare `testament run` runs both; `scripts/test.sh <package>` runs the package's `loop_timing` tests as
+a second request. Bounds stay calibrated against the load beside them:
+`threetears.core.testing.calibrate.bare_loop_lateness` measures, in the test, how late the same ticker wakes beside
+as many GIL-free busy threads, and the versioned-answers tests take up to three paired (late, floor) runs.
+
+### core: the write-mark install backstop serves its declaring schema only
+
+**Changed (core), a requirement change:** `install_write_mark_triggers` and `WriteMarkReconciler.install_triggers`
+gave the write-mark trigger to every switched-on table name *in every schema*. The new contract is: they give it in
+the declaring schema only (`table_schema=`, `tables_schema=`; default the queue's own schema, the hub's platform
+schema). The reason is a cross-schema name collision. A tool pod's own table with the same name as a hub-declared
+switched-on table (the reports pod's `coordination_redemptions`) got the hub's trigger whatever the pod's own flag
+said, and got it back after the pod switched it off. Each schema's tables now get their trigger from that schema's
+own migration runs: `give_switched_tables_their_trigger` runs at the end of every run there, a table that predates
+the trigger included (tested live). A same-named table without the trigger in another schema is reported and never
+installed: a log line and the `collection_write_marks_missing_elsewhere` gauge. `tables_missing_the_trigger` takes
+`schema=` to read one schema.
+
+### core: `switch_off`, the inverse of the runner's two trigger hooks
+
+**Added (core):** `threetears.core.data.migrations.write_generation_switch.switch_off(store, table_name)` takes the
+write-mark trigger, the change-note triggers and the note function off one table of the session's schema, each
+`IF EXISTS`. It is safe to run twice and after the table is dropped. `write_generation_triggers_on` names the
+triggers a table carries. Moved from the hub's `write_generation_triggers.py`.
+
+### core, epoch, nats: a too-large commit's keys are read back from its change notes
+
+**Added (core, nats):** a keys-unknown epoch record that carries its commit's notes bracket
+(`EpochChange.noted_between`) is resolved from the change notes: `CollectionRegistry.catch_up_generation` asks a
+`NotedKeysReader` (`set_noted_keys_reader`; `configure(l3_pool=)` wires the pod's `NatsProxyL3Backend`, whose
+`noted_keys` asks the hub's `{ns}.l3.noted_keys` door, `Subjects.l3_noted_keys`) for the keys a page at a time and
+applies each as its row message would be. Notes the ring no longer covers, or a hub with no door, leave the table
+behind with its reason (`BEHIND_REASONS` `notes_not_covered`, `notes_unavailable`; `CopyFollower.status().behind`),
+asked again every pass, never dropped. Agent and tool pods are granted publish on the subject, the hub subscribe.
+`noted_keys_page` takes a connection and reads each page in one read-only transaction told to keep the
+`(table_name, noted_at)` index's order: every page is an index range scan of its own notes, both ends of the bracket
+in the index condition (a large commit's pages read 1.0x the notes they name, where they read 10.5x).
+`NotedKeysPage.columns` carries each key's invalidation columns; a page's limit and bytes hold over the previous and
+current table together.
+
+**Changed (core):** a `timestamptz` key or invalidation column is noted: the trigger writes it in UTC, to the
+microsecond, in ISO form (`2026-11-09T10:22:10.082658+00:00`) whatever the session's `TimeZone` and `DateStyle`,
+and `key_text` (`threetears.core.collections.epoch_change`) names an aware `datetime` the same way in every change
+record, row message, L2 key and fence key, so a note, its record and a key read back from the notes name one instant
+in one spelling and bind to its row. Other types stay refused (`inexact_note_columns`). A `datetime`-keyed
+collection's L2 keys change spelling once (an old key is read by no new process).
+
+**Fixed (core):** the SQLite and DuckDB L1s keep a timestamp column in that same spelling
+(`threetears.core.cache.base.stored_instant`; `isoformat()` dropped `.000000` from a whole second and kept the value's
+own offset) and bind a key named by text in any ISO form as it (`stored_instant_text`) on every read, delete, staged
+key, Arrow and Parquet load, so a row message or change record naming a whole-second or other-offset key by its
+text evicts the L1 row instead of missing it and leaving the pod serving the stale value. Both L1s live in process
+memory only, so no row kept in the old spelling survives the upgrade's restart.
+
+**Changed (core) -- requirement:** `ChangeNoteKeeper.install_triggers` gives note triggers only in the keeper's own
+schema (the platform schema its process's classes declare). A table of a noted name in another schema (a pod's
+table, keyed and tenanted by its own declaration) gets its triggers from its schema's migration run
+(`give_noted_tables_their_note_trigger`, at every run start, a table from before the hook included); one without
+them is logged once and counted (`threetears_change_notes_untriggered_tables`), never given the keeper's.
+
+### core, epoch, nats: the epoch change log keyed by tenant
+
+**Changed (epoch, core, nats):** every change record is keyed `{tenant}.{table}.e`
+(`threetears.core.tenancy`), so a pod reads only its tenants' records, and `ChangedRow.value` is readable only
+within its tenant. A table declares its tenancy (`BaseCollection.tenancy` / `TableSchema.tenancy`:
+`TENANT_BY_SCHEMA`, `tenant_column(...)`, `no_tenant(reason)`); a tenant column joins the invalidation columns;
+an undeclared table, a whole-table change and a keys-unknown change go on `_all`, which every follower reads.
+`ChangedRow.tenant` names a row's tenant (not stored in the record; the key carries it). The writer appends
+each tenant's rows under its key; `EpochGenerationReader(tenants=PodTenants(...))` reads each table under the keys its declared tenancy names, merged by
+the log's sequence, through named consumers filtered on the keys (`NatsChangeLog.records_after`) and direct
+gets by subject, never a message get by sequence; a reader with no tenants reads every tenant by wildcard.
+Detection is unchanged per key: first sequence and incarnation, one mark per table. The change notes carry
+the tenant (the trigger takes it from the row's schema or its tenant column, by the same token rule), and the
+restore and the write-mark reconciler key by it. `build_permissions(epoch_change_grants=[EpochChangeGrant(...)])`
+narrows an agent or tool pod's read to its own schema and, per platform table its role reads, its customer and
+`_all`; `None` keeps the whole-log read (the expand step). The collection census reports each class's tenancy.
+
+**Changed (agent-acl, core):** the access machinery (groups, group_members, roles, role_assignments,
+namespaces) is `no_tenant`: every pod's access evaluator reads it across customers by id, so its records go on
+`_all` and every follower evicts every customer's changed row. `build_agent_schema_name(agent_id)`
+(`threetears.core.namespaces`) is the one spelling of an agent's schema, `agent_<hex>`.
+
+**Changed (epoch, core):** a pod reads by each table's declared tenancy. `EpochGenerationReader(tenants=...)`
+takes a pod's `PodTenants(schema=..., customer=...)` only (a list is refused): a schema table is read under
+`s-{schema}` alone, a platform table with a tenant column under `v-{customer}` and `_all`, any other under
+`_all`, exactly the keys its grant names. An agent-schema table's whole-table and keys-unknown changes go under
+its schema, never `_all`: `advance_with_change(..., tenant=...)` / `advance_recording(..., tenant=...)` name it,
+the truncate and file-load notes carry it (each table's own trigger function now runs its `TRUNCATE` trigger,
+`threetears_change_note_truncate_table`; the install drops the old shared one), the restore puts whole-table
+notes back per tenant, and the write-mark reconciler advances such a table under each schema holding it when
+the notes cannot say. `tenancy_of_table(table)` answers a table's declaration. A schema-table record that names
+no schema is said and counted (`threetears_epoch_change_schema_record_untenanted_total{table}`).
+`FakeChangeLog.granted_reads` refuses a read outside a test's grant, and `read_keys` lists what was read.
+
+**Changed (core):** every write a process records itself names its tenant. An L2-first commit's record goes under
+its row's tenant like any other. An in-process write to a `TENANT_BY_SCHEMA` table goes under the schema its
+registry names (`CollectionRegistry.set_l3_schema`); a registry whose source keeps the change log and names no
+schema refuses to build such a collection, and an advance with no schema raises `SchemaTenantUnknownError`, never
+puts the record on `_all`. `announce_unheard_writes(..., schema=)` and the delete cascade take the same schema.
+A process that writes L3 directly with a recording source must call `set_l3_schema` (the hub, identity-core).
+
+**Changed (core):** the L2-first saver's and refiller's operations on a collection are one collaborator,
+`BaseCollection.l2_first_support` (`L2FirstSupport`), not nine public methods on every collection; a collection
+over a SQL table overrides `_l3_pages`.
+
+**Added (enforcement, core):** tenancy is declared, never guessed. The collection census fails on any concrete
+collection class with no tenancy declaration (the framework's own and a consumer's, through the shared
+`find_census_problems`), and on `no_tenant` without a reason; every framework class now declares one. At runtime
+an undeclared table keeps `_all`, logging one WARNING per table and counting each record in
+`threetears_collection_tenancy_undeclared_records_total{table}`.
+
+### core, epoch: the keeper streams its restore, the reconciler names rows, writers follow a restored log
+
+**Changed (core):** the write-mark reconciler records a row-level epoch for a missed write: it reads the marked
+table's change notes since its oldest mark (`noted_rows_since`) and names their keys and invalidation columns, so
+followers evict those rows instead of dropping the table. A whole-table note (a truncate, a load) is recorded as the
+whole table under its own tenant, and covers that tenant's rows only: another schema's missed rows in the same
+window are still named under theirs. When the notes cannot say (not covered, no notes, more than 10 000 rows, no
+ring) the advance is keys unknown (every follower behind on the table, never told to drop it), under each schema
+holding an agent-schema table, said at WARNING and counted (`collection_write_marks_keys_unknown_total{reason}`).
+
+**Changed (core):** the keeper's restore sizes the coverage in the database and streams its notes a page at a time
+(at most 5000 rows of one table held), and the ring also switches when the current table holds its switch size over
+64 bytes in notes (`switch_notes`), so a bulk raw-SQL write with one small epoch cannot pile up notes. A mark's time
+is the database's clock read before the log's state. `threetears_change_notes_keeper_last_pass_timestamp_seconds`
+and `threetears_l2_first_worker_last_pass_timestamp_seconds` say when each last passed, for a liveness alert.
+
+**Fixed (epoch):** a writer whose cached log was put back by another process stamped the lost incarnation on every
+later token. `advance_with_change` reads the log's state after its append and names the incarnation the append
+landed in. `restore_from_notes` is removed: the keeper's restore is `begin_restore`, the notes, `finish_restore`.
+
+**Changed (core):** a collection's ERROR on falling behind names the reason and what ends it, from one list
+(`BEHIND_REASONS`) that `collection_epoch_behind_total`'s description is built from too.
+
+**Fixed (core):** `collection_for_schema` gives the built class whichever `write_generation` its schema declares
+(`NoWriteGeneration` with its reason too, not only `WRITE_GENERATION`), and says the class (and its entity) is
+defined in the calling module (or `module=`), so a collection census of a consumer's modules counts it.
+
+### core, epoch, nats: a restored change log is labelled only once it is whole
+
+**Fixed (epoch, core):** a restore wrote "continues the lost log" when it declared the new log, before any record
+was appended, so a restore that stopped part-way (a full log, a NATS error, a lost lease) was taken as complete and
+a carried-over follower walked a partial log as current. Now the keeper declares the new log first, marked as being
+restored (`ChangeLogState.restoring`; writers waiting for the log append to it at once), reads and sizes the notes,
+appends them, and only then labels it (`NatsChangeLog.label_restored`). Until then followers of the lost log are
+behind. An unlabelled restore is done again in full by the next pass under fresh append ids
+(`EpochGenerationSource.begin_restore` / `finish_restore`). A restore that would
+take the log past 75 % of `max_bytes` (`RESTORE_BUDGET_RATIO`) puts back its newest part that fits: the notes since
+a mark of the log's position (`threetears_change_note_marks`, every fence / 20), with that position as
+`covered_from`, said at ERROR and counted (`threetears_change_notes_restore_truncated_total`); followers older than
+it are behind. Only when not even the part after the newest mark fits is it refused (`RestoreTooLargeError`,
+`threetears_change_notes_restores_refused_total`).
+
+**Changed (core):** the ring switches at half the restore budget (`max_bytes` × 75 % / 2) instead of a whole log's
+worth, so the current and previous tables fit a restore whole on a day the switch is not held up.
+
+**Changed (core):** the scrub runs on its own interval (`scrub_every`, a tenth of the fence), reads the log 64
+records at a time, and looks notes up through a new `(key_text, table_name)` index on each note table. A noted
+table whose key or invalidation column is not uuid, text, varchar or an integer gets no note trigger, with an ERROR.
+
+### core: no save reads the change-note ring row, and the keeper empties by batched deletes
+
+**Changed (core):** the note trigger no longer reads the one-row ring table on every statement (one hot tablet
+every writer hit: on YugabyteDB the note's cost grew with writers). A writing process keeps a cached copy of the
+current slot, `threetears.core.utils.ChangeNoteSlot`, read at most every quarter of the fence the ring tells
+writers (`fence_seconds`, new in the ring row) and never used past half of it. Each pool connection carries it
+as the session setting `threetears.change_note_slot` (`"<slot>:<valid until>"` on the database's clock), sent
+only when it changed: `change_note_slot_connection_class(slot)`, or
+`session_settings_connection_class(..., note_slot=slot)`. The trigger uses the setting while the database's
+clock is before its `valid until` and reads the ring row only otherwise; such a note is flagged (`ring_read`)
+and counted per table at each switch (`threetears_change_notes_ring_reads_total{table}`). Safety: the ring
+switches at most once per wait (`wait_seconds`, at least the fence told now and the one told before), and a
+table is emptied only a full wait after it stopped being current, so every copy naming it has expired.
+
+**Changed (core):** the keeper empties the idle note table with batched deletes (`empty_batch`, `empty_pause`,
+`empty_budget`), each batch its own short transaction, spread over passes; never `TRUNCATE` (an exclusive lock
+and a catalog version bump that replans every writer's note function). The emptying is done in one function,
+`ChangeNoteKeeper._empty_slot`. `emptied` in the ring row is set only once a read finds the table empty, and the
+switch's update requires it: a due switch into a table still being emptied waits, logged once and counted
+(`threetears_change_notes_switch_waits_total`).
+
+### registry: the rbac pool proves its token at the hub's l3 door
+
+**Added (registry):** the hub's `l3` door requires a proof of possession from 2027-01-05, and the registry's
+rbac pool sent its identity token alone. `build_registry_rbac_stack(pop_key=...)` hands the key the token binds
+to its `NatsProxyL3Backend`, so every L3 request carries a proof over its body for the operation its subject
+names. `RegistryServer.pop_key_provider()` supplies it from a host identity that holds its key
+(`ProvingRegistryIdentity`: `RegistryIdentity` plus `pop_key()`); the entry point's rbac factory wires it.
+Compatible with today's hub: an identity without `pop_key()` hands nothing, and the pool sends the token alone,
+as before, which the door accepts until its window closes. The hub's `RegistryIdentitySession` gains
+`pop_key()` (its handshake's `pop_private_key`, as a `PopKey`) on its re-pin to 0.95.0.
+
+### core, epoch: every write leaves a change note in L3, so a lost change log comes back for every table
+
+**Added (core):** `threetears.core.collections.change_notes`. Every noted table (`noted_tables()`: each table a
+class declares a write generation, absence caching or `l2_first` for) carries a row trigger, and a `TRUNCATE`
+trigger, that writes one change note per changed row -- table, key, declared invalidation columns, never row data --
+in the same transaction as the row: a write and its note commit together or not at all. Notes are insert-only rows
+with a random uuid key, hash-sharded: no counter, no sequence, no index on a rising value, no constraint across
+writers. A file load (`SqlL3Backend.load_files`) marks each of its transactions whole (`NOTE_WHOLE_SETTING`), so it
+leaves one whole-table note per transaction rather than one per row. The NATS change log stays the only clock and
+the only catch-up path; followers never read the notes.
+
+**Added (core):** `ChangeNoteKeeper` and `run_change_note_keeper`, the one keeper (under a lease) of a ring of three
+note tables (`threetears_change_notes_0..2`, ring row `threetears_change_note_ring`): current, previous, and one
+emptied and waiting. It switches the ring when the current table has taken one change log's worth (the log's
+`max_bytes`, measured from the log as bytes per sequence times sequences since the switch, never by counting in
+L3), never within its fence (10 min) of the last switch, and empties the idle table after a switch (batched deletes,
+see the entry above): the table emptied was current two switches back, at least a fence ago, and no write can still
+reach it. The fence's log position becomes
+the coverage's floor at the next switch: every epoch after it has its note in the current or previous table.
+
+**Added (core):** a regular scrub in each keeper pass checks that every epoch the log holds after the floor has its
+note where the coverage needs it; a miss is logged at ERROR and counted on `threetears_change_notes_missing_total`.
+It never writes a note or repairs anything.
+
+**Changed (epoch):** a lost change log is put back from the notes, for every table, not only L2-first ones.
+`EpochGenerationSource.begin_restore` / `finish_restore` declare a new incarnation that names the lost one and the floor
+(`ChangeLogState.continues`, `covered_from`) and appends one record per table: each distinct noted key once, or one
+whole-table record for a truncate or load. A follower whose mark is at or past the floor carries it to the start of
+the restored log and walks every record, so it catches up with no `record_lost`; an older mark is behind
+(`record_lost`). `restore_epochs`, the restore filler and its `record_lost` walk are gone: a non-L2-first table's records come
+back after a NATS loss too. `EpochGenerationSource.log_state`, `epoch_at`
+and `EpochGenerationReader.newest_epochs` are added; `ChangeLogState.continues_through` is replaced by
+`covered_from`, and `max_age` is added.
+
+**Removed (core):** the per-table rising-key L3 epoch log: `EpochLogStore`, `SqlEpochLogStore`,
+`threetears_epoch_log`, `CollectionRegistry.set_epoch_log`/`epoch_log`, `L2FirstTableStatus.l3_logged`, the `log=`
+argument of `L3Saver`, `L2Refiller` and `l2_first_status`, and `L2FirstEpochs.restore_epochs`/`start_log`. An
+L2-first table's L3 writes leave notes like any other's, and the keeper restores its log. The ring bounds the notes by size. `BaseCollection.delete_l2_entry` is now a no-op on
+an L2-first collection, whose L2 entry is the row, never a cache of it.
+
+**Added (epoch):** a quiet table never ages out. `quiet_marks_tick` reads only the change log (its state and every
+followed table's newest epoch, in one pass per registry, never L3), moves each quiet table's mark to the log's head,
+and walks and applies any table the log holds an unapplied epoch of. `TableFollower` runs it every
+`quiet_pass_interval()`, a quarter of the log's own retention, and counts moves on
+`collection_epoch_quiet_marks_moved_total`.
+
+**Measured:** `scripts/measure-epoch-write-cost.py` gains a `declared+notes` variant, run with the keeper switching
+and emptying the ring mid-run (`docs/runbook-epoch-write-cost.md`).
+
+Operations: [docs/l2-first-operations.md](docs/l2-first-operations.md).
+
+### enforcement: five epoch-discipline gates, each with a list that only shrinks
+
+**Added (enforcement):** `threetears.enforcement.epoch_discipline`, five static gates that hold every collection to
+epochs (an epoch is its change set: the writer names the rows it changed). `whole-drop`: nothing drops, clears or
+reloads a whole table, scope or L1 copy outside the whole-table epoch apply. `l2-swallow`: an `except` catching a
+KV, object-store or JetStream error re-raises or calls `degrade_l2`. `ttl-safety-net`: no `ttl`/`max_age` on a cache
+or bucket stands in for an epoch; an expiry that is the data's own lifetime takes a waiver with its reason.
+`epoch-bypass`: no raw `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`COPY`, backend bulk write or collection L2 put outside
+the collection write path, a `bypassing_write` block or an `announce_change`. `whole-reread`: no whole-table
+`SELECT` from L3, and no L3 read in a function named for rebuilding, recovering, reloading or warming.
+`epoch_discipline_findings(config, rule)` runs one gate against a repo's per-rule allowlist, each line pinned by
+count and tagged with its fix, and its waiver file: a new site fails, and so does a line whose site shrank or went.
+`epoch_violation_counts(config)` measures a repo before it adopts the gates. 3tears runs all five
+(`tests/enforcement/test_epoch_discipline.py`) with today's violations listed.
+
+### core, epoch: an L2-first collection commits its writes in NATS, and L3 is saved from there
+
+**Added (core):** `BaseCollection.l2_first`. A collection that declares `L2_FIRST` (or
+`L2First(wait_for_l3=False, refetchable_from=...)`) commits a save or delete as one epoch record carrying the row
+(`ChangedRow.value`), the revision of its key the writer read (`ChangedRow.l2_revision`) and `l3_pending`; the row
+is applied to L2 after, at that revision. By default the caller then waits for L3: an L3 refusal is the caller's
+error, and the write is withdrawn by one more epoch carrying the prior value. A collection that does not wait returns
+after the L2 apply. Pods never read L3 for it: a miss is an absence while L2 holds the table complete, and
+`L2LostError` while it does not. Without an L2 client the same collection writes straight to L3. Declared, not yet
+the default: the default changes once every writing principal holds the epoch grants and a worker runs.
+
+**Added (core):** `threetears.core.collections.l2_first`: `L3Saver` (walks each table's epochs after its saved
+position, applies to L2 any committed row its writer died before applying, then makes L3 match L2; idempotent; an L3
+refusal of a write that did not wait is an ERROR counted on `threetears_l2_first_l3_refused_total`), `L2Refiller`
+(once the change-note keeper has put a lost change log back, puts the rows back, so pods catch up through the
+normal epoch path), `run_l2_first_worker`, `l2_first_status`, `CollectionRegistry.registered_tables`, `SchemaBackedCollection.l3_pages`, and `tables_written_l2_first`. The write-mark reconciler
+deletes a mark on an L2-first table without a whole-table advance, and the trigger install skips such tables.
+
+**Added (epoch):** `EPOCH_CHANGES_FILL_WARN_RATIO` (0.75), at which `observe_change_log_fill` warns.
+
+**Added (epoch):** a lost change log has one owner. `EpochGenerationSource(restored_from_l3=True, restore_wait=...)`,
+for every process of a deployment that runs the change-note keeper, never declares a log: while it is absent a
+write waits for the keeper (then fails, logged), and `current()` raises so its caller asks L3. The keeper restores
+it from the change notes, or starts it (`start_log`) when its ring has never seen one. Without the flag a lost log
+is declared again under a new incarnation, as before.
+
+Operations: [docs/l2-first-operations.md](docs/l2-first-operations.md).
+
+### core, nats: an L2 failure a collection falls through on is counted by reason, and a full bucket says so
+
+**Added (nats):** `KvFullError` (a bucket's `max_bytes`, or the account's storage limit: JetStream 10077 "maximum
+bytes exceeded", 10047, 10028, 10002), `KvStoreExhaustedError` (the server out of storage: 10023) and
+`KvValueTooLargeError` (the broker's `max_payload`, or the stream's `max_msg_size`: 10054), each a `KvError`, raised
+from every KV operation. Before, all of them were a plain `KvError`, and a full bucket read like a broker outage.
+None of them is retried through a re-open any more: the server answers the same after one. `KvError` also carries
+`server_error_code`, the JetStream code when the server answered with the refusal, `None` when it did not answer.
+
+**Added (core):** `threetears.core.collections.l2_degrade.degrade_l2`, which every L2 fall-through in
+`BaseCollection` now calls: the reads, the writes, the deletes, the seed from L3, the reads before a save or a
+reload, and the read after a compare-and-swap. It counts each failure on
+`threetears_l2_degraded_total{table, op, reason}` (`reason` one of `full`, `exhausted`, `too_large`, `transport`,
+`other`), logs at most one WARNING a minute per table, operation and reason (with how many it held back), and
+raises where L2 is the collection's only store (`l2_is_the_store`). Before, each site wrote its own WARNING per
+failure and nothing counted them.
+
+**Added (core):** every collection key read is counted on `threetears_tier_reads_total{table, tier}`, beside the
+once-a-minute INFO line, so a table whose reads keep reaching L2 or L3 can be alerted on.
+
+### core, epoch, nats: the epoch is the change log's sequence -- no counter, so concurrent writers never contend
+
+**Changed (epoch, nats):** an epoch is now the sequence the change log's stream gives its record. The log,
+`{ns}-epoch-changes` (`EPOCH_CHANGES_BUCKET`), is one memory stream shaped as a KV bucket (so a pod's bucket grant
+reads it) whose every key keeps its history: `threetears.nats.NatsChangeLog`, bound by `NatsClient.change_log`. An
+advance appends ONE record under the table's key with a `Nats-Msg-Id`, so a retried append records once. The
+per-table counter key in `{ns}-epochs` and its compare-and-swap are gone: at 32 concurrent writers the bench
+(`scripts/measure-epoch-write-cost.py`, PR #1122) measured 3.6 lost compare-and-swaps per write and saves committed
+without an advance; with the log there is nothing to lose. A token is `{incarnation}:{sequence}`, the incarnation the
+log's own (stream metadata). A restored log is a new incarnation continuing the lost one from the change notes'
+floor (`ChangeLogState.continues`, `covered_from`; `NatsChangeLog.declare(continues=...)`): a follower's mark at or
+past the floor is carried to the restored log's start (`GenerationMarks.continue_under`) and walks every restored
+record; an older one is behind (`record_lost`).
+
+**Changed (core):** a table's sequences are not one apart, so a follower catches up by walking the table's records
+after its mark (`EpochChangeReader.changes_after`, returning an `EpochWalk`) rather than by counting. A walk the log
+cannot vouch for -- its oldest record is newer than the mark, or the log is absent or of another incarnation -- leaves
+the follower behind. `GenerationMarks.heard_in_full` and `advance_to` replace `unaccounted`; a derived cache that
+stamps with the registry's mark is told when it moves (`register_derived_cache(on_caught_up=...)`).
+
+**Added (epoch):** `EpochGenerationSource.advance_continuing` (an L2-first commit: never declares the log, raises
+`threetears.core.exceptions.L2LostError` when it is absent), `begin_restore` / `finish_restore` (the change-note keeper's
+put-back, above), and
+`observe_change_log_fill` (`threetears_epoch_changes_fill_ratio`, WARNING from 0.75). `ChangedRow.value` carries a
+row's stored bytes for a record that is the commit. `follow_l2_kept_tables` follows `L2_WRITE_GENERATION` tables by
+their generation keys (`BaseCollection.watch_l2_write_generation`); the registry's timed "no catch-up pass" warning
+(`L2_CATCH_UP_OVERDUE`) is removed. `TableTemplateCollection` declares a write generation.
+
+### core, epoch: an epoch is its change set, and a missed broadcast corrects only the rows it missed
+
+**Changed (core, epoch):** a pod that misses a cache-invalidation broadcast no longer drops the table. Each advance
+of a table's write generation now stores the rows it covered as the epoch's change record (`EpochChange`,
+`threetears.core.collections.epoch_change`), in the epoch change log (`EPOCH_CHANGES_BUCKET`, kept per
+`EpochChangeRetention`), or beside the generation in L2 for a table kept there. A
+follower that judges an epoch it did not hear in full (`CollectionRegistry.catch_up_generation`, run by
+`generation_catchup_tick`, `follow_generation_key` and `TableFollower`) reads that epoch's record and evicts exactly
+its rows; every other row stays cached. A first sight takes the mark and drops nothing, a derived cache included
+(it re-bases its own marks through `register_derived_cache(on_first_sight=...)`, else `on_caught_up`).
+
+**Changed (core, epoch):** a record the log does not hold, or a generation from a replaced store, leaves the pod
+behind on the table (`CollectionRegistry.behind_on`), never a drop: it serves what it holds, derived caches
+included, logs at error once, and counts `collection_epoch_behind_total` and `collection_epoch_tables_behind` until
+the next judgement applies the epoch. The log refuses a record
+past its `max_bytes` (`discard: new`) and the write that advanced raises `GenerationUnavailableError`, counted as
+`collection_epoch_change_refused_total`; it never evicts a record a pod may still need.
+
+**Changed (core):** a write whose reach is the whole table (a truncate, a file load, `announce_unheard_writes`, the
+write-mark reconciler) records the whole table as its change, and a follower applies it as a table invalidation,
+because that is the change. Nothing else does: a commit whose rows would make a record past 256 KiB is recorded as
+several consecutive keyed records (`changed_row_runs`), its epoch the last, and one row alone past the bound is
+refused with `GenerationUnavailableError`. Records are built and checked by `epoch_change_record` and
+`read_epoch_change`, kept for `EPOCH_CHANGE_MAX_AGE` (24h) wherever they are kept. A first sight of a table takes
+the head as its mark and re-reads nothing, and a table first seen with no generation follows the first incarnation
+minted after it. `CollectionRegistry.settle_generation` is replaced by the async `catch_up_generation`.
+
+**Added (nats):** every principal granted the epoch bucket is granted `{ns}-epoch-changes` with the same
+capability: pods and the registry read it, the hub and the gateway write it.
+
+**Added (core):** a change record has a third form, `EpochChange.keys_unknown`, for an advance whose writer named no
+rows and did not change the whole table. `advance_with_change`, `advance_recording` and `epoch_change_record` take
+a keyword-only `keys_unknown=True` (with `rows=None`; anything else raises `ValueError` before anything advances). A
+follower that missed such an epoch is behind on the table for it, said apart from a lost record:
+`collection_epoch_behind_total` carries a `reason` label (`record_missing`, `keys_unknown`, `record_unreadable`,
+`replaced`, `record_lost`, `aged_out`), as does the log line.
+
+**Changed (core, epoch):** a gap past retention is behind, never current (owner, 2026-11-08). A follower that
+judges a table the log holds nothing of after its mark moves the mark with the log (`EpochLogExtent.quiet_after`),
+staying inside retention; one whose mark the log no longer reaches is behind as `aged_out`, serving and dropping
+nothing.
+
+**Changed (core):** a delete's foreign-key action on a table this registry holds no collection for is announced as
+a keyed epoch, by the primary key the table's collection class declares (`primary_key_of_table`); never as the
+whole table. With no class declaring it, the epoch's keys are unknown and its followers are behind.
+
+**Added (core):** a pod's collection write names the rows it changes on the request that commits it,
+`CHANGED_ROWS_FIELD` (`"changed_rows"`, `{table: [ChangedRow]}`, `threetears.core.backends.broker_generation`), sent
+by `NatsProxyL3Backend` on `l3.query`, `l3.batch` and `l3.tx.commit` for writes made inside `naming_changed_rows`:
+a save, a delete, a won compare-and-swap's persist, a flushed row. The broker stores them as the epoch's change
+record; a write that names none (raw SQL, `bypassing_write`) sends no field.
+
+### core: a follower's stages backend keeps left-out keys by key and moves a stage by name; ``copy_stage`` goes (2026-11-29)
+
+**Changed:** the follower's stage interface (``threetears.core.collections.copy_follower.FollowerStages``, which
+``FollowerBackend`` extends) no longer has ``copy_stage(source, into)``. Every backend implements
+``copy_stage_keys(source, into, table, key, keys, others) -> int`` (make ``into`` hold ``source``'s rows of ``keys``
+alone, ``others`` being ``source``'s other keys; ``into`` dropped when ``source`` is not held; answers the keys given)
+and ``move_stage(source, into)`` (``source`` becomes ``into`` by name, no row read; ``into`` dropped when ``source`` is
+not held). ``DuckDBBackend`` copies only the kept keys and moves by ``ALTER TABLE ... RENAME``;
+``copy_stages.SharedCopyStages`` copies the stage's page references plus a leave page of ``others`` and moves by
+renaming its entry; ``testing.published_copy.PublishedCopy`` forwards both. Why: ``copy_stage`` copied a stage whole
+(in DuckDB ``CREATE TABLE AS SELECT *``, a whole read the ``no_whole_reads`` gate named). Consumers: a product with its
+own stages backend replaces ``copy_stage`` with these two methods; callers of the shipped backends change nothing.
+
+### core: ``epoch_change.EpochChangesReader`` is private; read many epochs through ``read_changes`` (2026-11-29)
+
+**Changed:** ``threetears.core.collections.epoch_change.EpochChangesReader`` is now ``_EpochChangesReader`` and out of
+``__all__``: nothing outside ``read_changes`` used it. Consumers: call ``read_changes(reader, table_name, tokens)``,
+which reads the epochs together when the reader has ``changes_of`` (as ``threetears.epoch.EpochGenerationReader``
+does) and one at a time otherwise; a reader of one's own needs no change, its ``changes_of`` is still found.
+
+### core: a copy packs small scopes only when given a size; ``copy_parts.PACK_BELOW_BYTES`` goes (2026-11-29)
+
+**Removed:** ``threetears.core.collections.copy_parts.PACK_BELOW_BYTES``. ``SharedCopyBackend``'s ``pack_below``
+defaults to 0 (packs none, so a change rewrites only its own scopes' rows) and nothing in production passes it; the
+measured size to give, 1 MiB (``1 << 20``), and why, are now in ``pack_below``'s documentation. Tests that pack pass
+``threetears.core.testing.published_copy.TEST_PACK_BELOW_BYTES`` (1 MiB). Consumers: an import of
+``PACK_BELOW_BYTES`` goes; a copy that wants packs passes ``pack_below=1 << 20`` itself.
+
+### core: a per-run table's tiers a scope are bounded, whatever its merge policy (2026-11-29)
+
+**Changed:** ``threetears.core.collections.shared_copy``'s per-run tables (``PartRule.run_column``) hold at most
+``copy_parts.TIER_LIMIT`` (24) tiers a scope value. A whole change (a start, a reload) lands a scope in what its
+``MergePolicy``'s merges leave, or, where they would leave ``TIER_MERGE_AT`` (20) or more (or take more than 8 merges
+to say), in tiers of about ``TIER_BYTES`` (2 MiB), ``TIER_TARGET`` (8) at most, the newest run a part of its own. A
+change lands a scope's new runs in one part a gap between its held tiers (a single new run its own level-0 part, as
+before), never one a run; at the limit, in the tier before the gap (the newest, for runs newer than every held one),
+renamed to cover them: the change rewrites that tier alone. ``SharedCopyBackend.merge`` first brings every scope at
+``TIER_MERGE_AT`` back to ``TIER_TARGET`` (the neighbouring tiers holding the fewest bytes, as one publish), before the
+policy's merges. New names: ``copy_parts.TIER_LIMIT``, ``TIER_MERGE_AT``, ``TIER_TARGET``, ``TIER_BYTES``.
+Why: bounded by its policy alone, a scope held a part a run wherever the policy merged none (reports' merge by age,
+inside its window): at election night's 2,009 LSF runs over 51 states a whole load was 34,154 files and 23 s against
+0.6 s held whole (25x; ~1,100 files and 4.5x with merges by count), one new run's change 2.2 s, and a change of 1,005
+runs 17,630 files (reports: 7,362 for 400); the pool ran out of file descriptors at that count. Now the load is 103
+files and 0.33 s against 0.26-0.28 s held whole (1.2-1.3x, ``test_copy_tier_bound``), one new run 0.02 s, the 1,005
+runs one part a state (0.2-0.3 s). Consumers: a whole load's tier names change (fewer, larger tiers), and a held tier
+may be renamed by a change (a part dropped and one written in the same publish); nothing to call differently.
+
+### core: a gone shared Arrow store's piece server is woken off the thread that freed it (2026-11-29)
+
+**Fixed:** ``SharedArrowStore``'s finalizer (``shared_arrow._stop_serving``) opened its multiprocessing socket client to
+wake the piece server on whichever thread the store was freed on: a collection on a serving process's event loop ran
+the connect and handshake there and held the loop 0.268 s. The wake now runs on a thread of its own
+(``_wake_server``); on the server's own thread the listener is still closed instead. Nothing to change for callers.
+
+### core: a per-run table is cut in tiers from ``copy_parts.TIER_FLOOR_BYTES``, a part a scope under it (2026-11-28)
+
+**Added:** ``threetears.core.collections.copy_parts.TIER_FLOOR_BYTES`` (16 MiB, Arrow ``nbytes``). A per-run table
+(``PartRule.run_column``) holding at least that is cut by scope and run, in tiers; under it, a part a scope with all
+its runs, and once tiered it stays tiered down to half the floor. ``part_rules`` takes ``sizes``, ``held`` and
+``floor`` (default ``TIER_FLOOR_BYTES``), and ``SharedCopyBackend`` takes ``declared`` again: it sizes its tables after
+each publish, a change that takes a table over the floor is cut in tiers itself, and a table tiered after a reload
+landed it is re-cut by a merge of its own. Why: cut in tiers at every size, reports' change-cost night held ~9,600 files
+a version and its replica started 4-5x slower (357-443 s against ~79 s). Consumers: a product declaring its per-run
+tables passes the floor from this name (reports' ``followed_tables.part_declaration`` does).
+
+### core: a scoped copied table is cut a part per scope at every size; ``copy_parts.SPLIT_FLOOR_BYTES`` goes (2026-11-28)
+
+**Removed:** ``threetears.core.collections.copy_parts.SPLIT_FLOOR_BYTES``. ``part_rules`` cuts every scoped table by its
+scope from its first row: no size floor, no re-cut as it grows. A split table's
+locator is published a part a scope, so a change rewrites its own scopes' locator alone. Small scopes are packed only
+by a copy that passes ``pack_below`` (the default became 0 here), and the version file bound makes a merge due only
+for such a copy. Why: a scoped table under the 16 MiB floor was held whole, so one state's change rewrote every
+state's rows of it on election night's hot path (reports' change-cost test: 17k rows for a one-state AP upload).
+Consumers: an import of ``SPLIT_FLOOR_BYTES`` goes; the earlier entry "a copied table's parts follow its declared
+scope, above a measured size floor" no longer holds for the floor. A version holds more, smaller parts.
+
+### core: every path that asks L3 or binds values where a faster form could have served is a slow path (2026-11-28)
+
+**Added:** seven more sites on ``threetears.observe.slow_path`` (``threetears_slow_path_total{site}`` and
+``threetears_slow_path_rows_total{site}``, the counters a replay fails on), each with a WARNING naming why:
+
+- ``base.no_generation_l3_read``: a miss read from L3 because the table's write generation could not be read (L2 down,
+  or a change log the pod may not read), so no recorded absence may answer it; once a read.
+- ``base.non_finite_numeric_l3_read``: a row holding a ``NaN`` or infinite ``NUMERIC``, which an exact L1 cannot hold,
+  served from L3 with no L1 copy; once a read (and once a write of such a row).
+- ``schema_backed.partitions_dropped``: a key-prefix change of a table with no delta file, its prefixes dropped here
+  for every replica's copy to read back from L3; units are the prefixes.
+- ``schema_backed.table_dropped``: a whole-table change dropping the table here (a reset, a local drop), beside
+  ``collection_whole_table_drops_total``; once a drop.
+- ``copy_follower.partition_l3_read``: a copy reading such a key-prefix change back from L3; once a table a pass, with
+  the rows L3 answered.
+- ``copy_follower.delta_file_fallback``: keys of a table that opts in to delta files read from L3 by key, beside
+  ``copy_follower_delta_file_fallback_keys_total``; with the keys.
+- ``duckdb.values_bound``: a DuckDB bulk write's values bound through ``unnest(?)`` or value by value because they do
+  not type as one Arrow table (or pyarrow is missing); with the rows.
+
+Counting only: no read, write or fallback changed. Why: each does a fast path's job a slower way and still answers
+correctly, so nothing above it could tell; the replay's gate now sees them.
+
+### core: an L3 rail request's caller-side time, in parts (2026-11-28)
+
+**Added:** ``threetears.core.backends.request_timing``: ``timing_requests()`` opens a ``RequestTimings`` that every L3
+rail request the task sends adds its caller-side parts to: ``encode_s`` (the request built for the wire: a copy's rows
+laid out as Arrow and written as IPC, a statement's parameters, the JSON envelope and proof, on a thread or the loop),
+``encode_wait_s`` (an offloaded build waiting for its thread: the one copy build thread, or the default executor),
+``round_trip_s`` and ``round_trips`` (each attempt sent to answered or failed). Timings nest: a timing inside another
+adds to both. Why: a pod's page writes ran at 0.43 s per 1k rows during a load, six times the database's COPY wire speed,
+and its line said only each request's whole time. Timings only: no request, statement or read added or changed; read
+on their own ``perf_counter`` clock, never the proxy's deadline clock. The broker's parts are inside the round trip (its
+replies carry no timing; the hub logs them for a slow request).
+
+### core, epoch: the writer keeps a quiet table's full at the epoch log's head (2026-11-28)
+
+**Fixed:** a full's versions are where a copy loading it walks the epoch log from, and a table nothing writes kept the
+version it was published at: once the log's 24 h retention passed it, every copy started after (a restart, a new
+replica, a rollout) was judged ``aged_out`` and waited for ever, even with the stamp fix above. The writer's quiet pass
+(``DeltaFolds``) reads the log's state and each folded table's newest epoch (NATS, by key) and moves to the log's head
+every table the log holds no epoch of after its oldest version and with no change open in the writer (a file queued or
+in a share not folded, waiting to be confirmed, or saved by a write not yet committed, of any lane): the manifest alone,
+republished at the writer's term, every part file as it was; old manifests deleted, never a part. A write not yet in the
+log lands past that head and is walked as usual. A full the log already aged past is recovered by key and published at a
+position the log vouches for (this replaces the start's own check). The pass runs once each burst of fold rounds ends
+(after the writer's start and after each round) and every quiet pass interval, the follower's
+(``quiet_pass_interval``, now in ``threetears.core.collections.epoch_change`` and re-exported from
+``threetears.epoch``): a quarter of the log's declared retention, so a writer whose loads write nothing keeps its fulls
+inside the retention too. Cost a pass: one log state read and one newest-epoch read a folded table (NATS), one manifest
+read in the fold's worker, and one manifest written only when a version moves; no L3 read, no rows. Counted as
+``delta_fold_quiet_rounds_total{outcome}`` and ``delta_fold_quiet_fulls_moved_total{table}``.
+
+### core, epoch: a full is stamped where the epoch log can vouch from, never before its oldest record (2026-11-28)
+
+**Fixed:** a table whose every epoch aged out of the epoch log's 24 h retention read ``incarnation:0``, like one never
+written, and the writer's rebuild of its full stamped it there. Every copy loading that full judged it ``aged_out`` (the
+log can no longer say what came after ``:0``) and waited for ever for a recovered full that no rebuild made, since a
+rebuild stamped ``:0`` again (local replay: three static geography tables, 6,853 rows each, unsettled after a pod start
+more than 24 h after their last write; any restart, new replica or rollout that long after a static table's last write).
+A rebuilt or recovered full is now stamped at a position the log vouches for: the table's newest epoch, or, when the log
+holds none of it, the log's newest sequence, read before the rows (``vouched_generation``; the epoch reader's
+``read_vouched``, the source's ``current_vouched``). ``read``'s compare-only ``:0`` is unchanged, so other tables'
+writes never move a table's token. A writer's start that finds a full whose floor the log aged past recovers it by key
+(its leftover delta files' keys; none for a table nothing wrote, so no L3 read) and publishes it at the vouched
+position, so a full left stamped ``:0`` on a volume heals at the next writer start. Same L3 statements per cold start;
+the start reads one more NATS state and newest per table its full holds quiet.
+
+### nats: a create racing its key's expiry is the key absent, not a transport error (2026-11-28)
+
+**Fixed:** ``NatsKvBucket.create`` re-opened a healthy bucket and logged "KV operation failed on a transport error"
+when nats-py's create (2.16) raised ``KeyNotFoundError``: its write expecting no message is refused, it reads the key to
+tell a deleted key from a live one, and the key's last message expired between the two (a lease's TTL; 53 times in 20
+minutes on ``aibots-leases`` locally). The create now retries once, directly, expecting no message, with no re-open and
+no warning; a refusal then is a key written since, the lost create (``None``) as before. And a ``KeyNotFoundError`` or
+``KeyDeletedError`` is never self-healed as a transport failure in any operation: one that expects it passes it
+through, one that does not raises it as its ``KvError`` without the re-open. Swept every KV operation: only create
+could meet it unexpected (the reads pass it through; delete and the TTL writes pass every ``APIError``).
+
+### core: the log keeper reads a log's marks past one page (2026-11-28)
+
+**Fixed:** ``LogKeeper.marks_past`` (a restore's and the scrub's read of a log's marks) cast the place past a full page
+as text against the marks' ``seq BIGINT`` and ``id UUID``: every page after the first 500 marks failed with
+``operator does not exist: bigint >= text`` (asyncpg ``UndefinedFunctionError``), on PostgreSQL and YugabyteDB. A keeper
+marks every 30 s, so every scrub on a hub up past ~4 hours failed, and a restore of such a log would have. Its sort now
+casts to the columns' types. Swept every ``Sort`` that pages past a bound (``keyset_rows``, ``keyset_page`` with a
+cursor): no other binds a non-text column as text.
+
+### core, nats: a bulk load under a writer lane touches the lane's marks (2026-11-28)
+
+**Added:** ``lane=`` on ``SchemaBackedCollection.load_files`` (with its ``write_version``), ``SqlL3Backend.load_files``,
+``NatsProxyL3Backend.load_files`` and ``LoadingStore.load_files``. A versioned table's load under a lane touches each
+file's scopes on the lane's marks (``*lane:<name>|<scope>``), pending by the write, ``last_epoch`` raised to the load's
+stamp (``ddl.row_epoch.touch_lane_marks``), never on the scopes' own rows: the lane's commit moves every scope the load
+wrote (one with no row yet too) and folds its stamp into ``*``. Before, a lane's commit never moved a loaded scope it
+did not name, nor heard its stamp. Same statements per load as a default-lane load: one per 500-scope batch per file.
+``delta.replaces``' delete transaction takes the lane's turn. The default lane's requests and statements are unchanged.
+
+**Wire (expand):** a lane's load goes on a new subject, ``{ns}.l3.load_lane_files`` (``Subjects.l3_load_lane_files``,
+granted to agent and tool pods, answered by the hub), carrying ``lane`` and ``write_version``
+(``LOAD_LANE_FIELD``, ``LOAD_WRITE_VERSION_FIELD``). A hub before it serves and grants no such subject, so a lane's load
+to it is refused (no responder), never stamped as the default lane's; default loads stay on ``l3.load_files``. The hub
+answers the new subject as ``l3.load_files``, touching with ``touch_lane_marks``. ``ddl.row_epoch`` now declares the
+lanes' row names (``LANE_PREFIX``, ``LANE_MARK_SEPARATOR``, ``lane_record``, ``lane_mark``).
+
+### core: writer lanes in ``ScopeEpochs``: two kinds of write by one writer commit on their own (2026-11-28)
+
+**Added:** ``ScopeEpochs(..., lanes=("ap", "lsf"), writers={lane: WriterLease})`` and ``lane=`` on ``begin``, ``touch``
+and ``commit``. Each lane has its own write in progress on the one version sequence: a lane's ``begin`` supersedes, and
+is refused behind, its own lane alone; its ``touch`` fences on its own record (``*lane:<name>``) and marks its own
+scopes (``*lane:<name>|<scope>``); its ``commit`` moves only the scopes its marks name. One lane never waits on the
+other's write or data transactions (the 2026-11-28 local replay: a 15k-row AP upload waited ~60 s for an LSF load's
+commit). Readers declare nothing: a scope a lane holds stays pending at its last committed epoch until that lane
+commits it, ``EpochSnapshot.writing`` is the oldest write of any lane (``writes``, ``lanes`` and ``holders`` name each),
+and a lane whose lease is free is abandoned alone. Every interleaving is read by its change: one statement a read, no
+whole read but a cold start (tests per interleaving count them).
+
+**Changed:** ``ScopeEpochs.commit`` answers the commit epoch (was None): the write's version unless another lane began
+since, then the next number, so epochs and the data's version only move forward whatever order lanes commit in. Pass it
+as a delta fold's term, and ``ScopeEpochs.in_flight_from`` (the oldest write this process has open, of any lane) as its
+``in_flight_from``. ``changed_scopes`` reads a lane's mark as the scope it holds. A transaction's stamps in a lane land
+on its marks (``CallerTransaction.take_lane``), never on a scope's row the other lane's commit moves. Scopes led by
+``*lane:`` are refused (reserved). The default lane of a writer declaring no lanes sends exactly the statements it did.
+
+**Migration (expand/contract):** new nullable column ``scope_epochs.issued`` (the lanes' counter, on ``*`` alone),
+declared by ``scope_epochs_schema``; the owner's declared tables add it (``ADD COLUMN IF NOT EXISTS issued BIGINT``).
+Writers and readers declaring no lanes never name it; a lane on a table without it is refused with how to add it
+(a ``RuntimeError`` naming the column). Roll readers first (they read lanes' rows; an older reader would take a lane-held scope as
+settled), then turn lanes on in the writer.
+
+### datasources: ``read_counted_arrow`` is ``read_counted`` answering one Arrow table (2026-11-28)
+
+**Added:** ``threetears.datasources.query_client.read_counted_arrow(client, datasource_name, *, columns, relation, key,
+rows, types, where=None, where_in=None, not_null=(), page_size=..., max_pages=10_000) -> pyarrow.Table``. The same
+pages, the same check against ``rows`` (the same ``IncompleteReadError`` text) and the same ``not_null`` as
+``read_counted``, each page asked by ``query_arrow`` with ``types`` as ``read_all_arrow``'s are, so no row is a Python
+object; an empty part is an empty table of ``types``. ``read_counted`` and it are one private read, so the count check
+lives once. The reports pod's LSF rail read (``LsfWarehouse.read_part``) is its caller. The no-whole-reads walk judges
+it as it judges ``read_counted``.
+
+### core: a copy's held rows are typed for the rail in ``copy_rail.rail_typed`` (2026-11-28)
+
+**Changed:** the delta-file merge's typing of held rows as the L3 rail answers them moved from ``copy_follower`` into
+its own module, ``threetears.core.collections.copy_rail``, whose one public entry, ``rail_typed``, is what the copy
+follower calls and what its tests drive (no test reaches a private name). Its per-value fallback is counted under the
+slow-path site ``copy_rail._rail_column`` (was ``copy_follower._rail_column``, never released).
+
+### core: ``ScopeEpochs.snapshot`` shares one L3 read among the callers queued behind a read in flight (2026-11-28)
+
+**Changed:** every caller arriving while a snapshot read is in flight now takes the answer of the one read queued
+behind it, instead of sending its own behind ``_reading`` (the 2026-11-28 local replay: the copy follower's
+``settled()``, replica checks and per-state readers finished one L3 round trip after another, 0.1-0.45 s apart). A
+caller only ever takes a read that started after it called, so no answer predates a commit it made or heard of; an
+error reaches every caller sharing the read and the next call reads again. ``settled()`` shares through it.
+
+### observe: ``slow_path`` counts every fallback from a fast data path to a slow one (Pace 2026-11-28)
+
+**Added:** ``threetears.observe.slow_path(site, rows, why)``. A data path that cannot take its fast form (Arrow end to
+end) and runs a slow one (values made Python one by one, rows written as dicts, a request sent as JSON, a whole read)
+calls it in that branch: it counts ``threetears_slow_path_total{site}`` and ``threetears_slow_path_rows_total{site}``
+and logs ``slow path taken`` at WARNING with the site, why and rows, at most once per site a minute. An audit
+(2026-11-28) found eleven such fallbacks in 3tears, the hub and the reports pod that nothing counted; the hub's COPY
+encoder took one on every write for weeks behind a ``# NOSILENT`` marker. 3tears now counts its own: ``save_arrow``
+written through ``save_rows`` (``schema_backed.save_arrow``), a copy sent as JSON (``nats_proxy.copy_json``), a copy
+column converted value by value or sent as JSON text (``arrow_copy.converted_column``, ``arrow_copy.json_column``),
+the DuckDB cache storing a column value by value (``duckdb.column_by_value``, ``duckdb.decimals_by_value``,
+``duckdb.instants_by_value``) or binding keys as lists (``duckdb_binds.values_by_value``,
+``duckdb_binds.keys_unnested``), a checkpoint table that did not load (``copy_checkpoint.stage_failed``), an answer
+rewritten for a non-finite float (``versioned_answers.non_finite_json``) and a shared-Arrow serving fallback
+(``shared_arrow.serving.<what>``; ``serving_fallback_counted`` takes an optional ``rows``).
+
+**Enforced:** ``NoSilentSwallowConfig`` gains ``data_path_modules``, ``slow_calls``, ``slow_path_counters`` and
+``slow_by_design``. In a data-path module, an ``except`` that runs a slow call or whose comment says it falls back
+(value by value, as JSON, ...), and a fast path's ``None``/``False`` branch that runs a slow call, must call
+``slow_path`` there; a ``# NOSILENT`` marker alone is refused. A path slow by design is listed with its reason.
+
+**What a consumer must do:** call ``slow_path`` in each fallback of its own (the hub's COPY encoder, the reports pod's),
+and set ``data_path_modules`` in its ``test_no_silent_swallow.py`` to its data-path modules.
+
+### agent-tools: ``prepare_image_for_vision`` is async, its resize in a worker process (Pace 2026-11-26)
+
+**Changed:** ``threetears.agent.tools.builtin.image_prep.prepare_image_for_vision(data, mime_type)`` is now a coroutine
+function. An image past the size threshold or in a format a vision model does not take is decoded, resized and
+re-encoded in a worker process (``threetears.agent.tools.image_resize``), never on the event loop: on the loop a
+corrupt 19-byte HEIC held it 0.267 s. Its results and errors are as before: ``(bytes, mime_type)``, and
+``ImagePrepError`` when the image needed processing and it failed (Pillow missing, refused before any job).
+
+**What a consumer must do:** ``await`` it: ``data, mime = await prepare_image_for_vision(raw, mime_type)``. A caller
+that called it bare now gets a coroutine, not the tuple. A synchronous caller runs it on a loop of its own
+(``asyncio.run(...)``) or moves into async code.
+
+### core: the ring takedown (``drop_ring_on``) clears every schema's change-note triggers before any note function (Pace 2026-11-27)
+
+**Fixed:** hub v193 failed on a database carrying data from before 0.95 (the local stack, 2026-11-27): ``cannot drop
+function threetears_note_... because other objects depend on it``, from the triggers on
+``ns_*.result_snapshots_by_id``. A noted table's note function lives in the ring's schema (the platform schema), its
+three change-note triggers on the table, in the table's own schema: every agent schema's (``ns_*``) noted tables. The
+takedown went a schema at a time, so the platform schema's functions were dropped before a later agent schema's
+triggers. ``threetears.core.data.migrations.ring_cutover.drop_ring_on`` now drops, each across the whole database read
+from the catalog: every ring trigger in every schema (by the ring's trigger names, or by its function being a note
+function whatever its name), then every note function, then the ring's tables. Still never ``CASCADE``, never a
+``TRUNCATE``; the keeper's marks are kept. Each statement commits on its own (the migration run holds no transaction
+around a body, on PostgreSQL or YugabyteDB), so a run that failed part way left what it dropped dropped; a rerun reads
+what is left and finishes the job: a hub whose v193 failed passes it on its next start with this 3tears.
+
+**What a consumer must do:** nothing beyond taking this 3tears. The hub's v193 and identity-core's start call
+``drop_ring_on`` as before; the takedown now clears the per-namespace triggers itself.
+
+### datasources: many relations' column types in one catalogue statement (``warehouse_arrow_types_of``) (Pace 2026-11-27)
+
+**Added:** ``threetears.datasources.arrow_rows.warehouse_arrow_types_of(client, datasource, relations, *, dialect,
+extra=None)`` answers ``relation -> {column: Arrow type}`` for many relations from ONE catalogue statement
+(``svv_columns`` on Redshift, ``information_schema.columns`` elsewhere; their schemas and names as two IN lists,
+only the relations asked kept: the same relations' pairs ORed took 153.3 s on Redshift, as IN lists 16.2 s). Each
+relation's answer is exactly ``warehouse_arrow_types(..., relation, None, ...)``'s: the same Arrow types, the
+catalogue's order, ``extra`` after them, a column of no one JSON form left out, a relation the catalogue lacks
+answering ``extra`` alone. Two names of one relation (a bare ``orders`` and ``public.orders``) each get its answer,
+from one ask of the pair. A batch splits only past the wire protocol's 32767 parameters (16383 relations a statement).
+``warehouse_arrow_types`` is now a batch of one: its statement selects ``table_schema`` and ``table_name`` too and orders
+by them, then ``ordinal_position``. ``relation_columns_sql`` is unchanged.
+
+**Why:** Redshift's leader answers each catalogue statement in about 5-50 s whatever its scope (the ots warehouse,
+2026-11-27: one relation's ``svv_columns`` read 26.6 s; 46 relations one by one, median 23.9 s each; all 46 in one
+statement, 16.2 s). A pod reading its report tables one statement each paid ~25 s a table at every cold start.
+
+**What a consumer must do:** reports' ``DatasourceWarehouse`` (``src/aibots_reports/pod/loader.py``) asks every
+relation it reads through ``warehouse_arrow_types_of`` at cold start, keeping its per-relation answers and re-asks; it
+does on ``work/reports-fold``. A stand-in answering the catalogue (reports' ``redshift_stand_in``, any test double)
+must answer ``table_schema`` and ``table_name`` with ``column_name`` and ``data_type``, for every relation of a schema
+in the statement's first IN list and a name in its second (the parameters: the schemas, then the names).
+
+### core: every collection L2 entry carries a shape tag; no release needs a cache clear again (Pace 2026-11-26)
+
+**Added:** every entry a collection writes to the shared collections bucket opens with its shape tag
+(``threetears.core.collections.l2_shape``): a NUL, ``shape:``, and an 8-byte digest of what the entry is, as hex. A read
+compares that prefix; an entry whose tag is not the reader's is a miss: the row is read from L3, the entry replaced at
+the revision read (or removed where L3 holds no row), and the mismatch counted on
+``threetears_collection_l2_shape_mismatches_total{table}``. It never raises. A ``TableSchema``'s tag covers its columns'
+names, types (a vector's width) and order, its key and stored key, its row epoch kind (plain, stamped, versioned) and
+move columns, and the codec version; never indexes, nullability, defaults, foreign keys, tenancy or eviction. A
+collection with no ``TableSchema`` tags by its key, its ``datetime_columns``, its ``l2_shape_columns`` where declared
+(dynamic collections declare their table definition's), and ``BaseCollection.l2_shape_version``, which a class with its
+own ``serialize`` raises when that codec changes. ``BaseCollection.encode_l2_entry`` / ``decode_l2_entry`` are the
+entry's codec: a tool or test that puts a row into L2 by hand writes ``encode_l2_entry``, never ``serialize``'s bytes.
+
+**What consumers get:** no more cache clears at a release, and a rolling deploy across a shape change is safe: old and
+new pods each ignore the other's entries. **Every entry written before 0.95.0 carries no tag and is ignored at its first
+read** (one L3 read a key, then cached again), so the hub's one-off "clear the collection bucket at first start" step is
+no longer needed. Where L2 is the only store (presence, pod heartbeats), an older entry reads as absent until its next
+write. Where L2 is a table's record (``l2_first``), an entry of another shape is still the committed row: it is counted
+and decoded as before, never read as "no row", which the saver would turn into a delete from L3.
+
+### What a consumer must do at this release (agent-acl's migrations, cleanup records, the retry helper, the replay)
+
+**The hub repeats agent-acl v007-v011 in its own migrations.** A deployment whose own migrations create the access
+tables (the hub) runs no agent-acl migration, so it takes each step itself. A deployment with no hub runs agent-acl's
+migrations and has nothing to do. The hub's chain on ``work/hub-line`` already takes every step:
+
+| agent-acl | what it does | the hub's step |
+| --- | --- | --- |
+| v007 | ``namespaces`` keyed by ``namespace_id`` alone, ``row_scope`` moveable, ``threetears_tenant_moves`` | v187 (the moves table), v190 (stamps ``NAMESPACES``, the table as v007 leaves it; step 3 ``rekey_namespaces``) |
+| v008 | group and role names hold live rows only | v191 (``LIVE_UNIQUE_INDEXES``) |
+| v009 | the grant indexes take the hub's shape and names | none: 3tears takes the hub's own indexes (its v163, v1001) |
+| v010 | live pages read live-only indexes | v195 step 3 (``THREETEARS_LIVE_INDEXES``) |
+| v011 | ``owner_namespace_id``, backfilled; ``idx_namespaces_owner_namespace`` dropped | v199 (``ADD_OWNER_ID_SQL``, ``backfill_owner_namespace_ids``) |
+
+**The hub's broker holds its sessions to the cleanup rules.** A copy now marks a cleanup-floor record applied without
+reading it (``CollectionRegistry.catch_up_generation``). That is safe only while every write such a record names is
+quiet-time cleanup's delete alone. The pod holds its own writes to it: a ``CallerTransaction`` mixing cleanup's delete
+with another write raises the new public ``CleanupMixedWriteError`` (``cleanup_mix_refusal``), and a cleanup-marked
+request that writes by anything but a delete is refused (``cleanup_write_refusal``). The hub's broker must hold its
+sessions to both. It does on ``work/hub-line``: ``aibots.hub.broker.proxy._refuse_cleanup_mix`` calls
+``cleanup_mix_refusal`` and ``_refuse_cleanup_non_delete`` calls ``cleanup_write_refusal``. Do not run a hub without
+them beside pods of this release.
+
+**``retry_serialization_conflicts`` retries deadlocks (40P01) as well as conflicts (40001), for every caller.** Each
+of today's callers (role-assignment ensure, namespace ensure, ``testing.schemas``' ``DROP SCHEMA``) re-runs a whole
+unit on the pool, so a retry is safe. Never call it inside a ``CallerTransaction``: an aborted transaction's statement
+cannot be retried.
+
+**A replay fails on a recovery reload.** It reads the pod's ``whole_reloads`` (``collection_whole_reloads_total``)
+against ``WHOLE_RELOADS.gated``, imported rather than copied. Reports' replay does this on ``work/reports-fold``
+(``replay_night``).
+
+**Reports drops its ``CountedCopyBackend`` wrapper.** The shared copy counts what its hooks let go
+(``shared_copy_let_go_rows_total{table}``, ``SharedCopyBackend.let_go``).
+
+**The hub stamps the knowledge tables and makes the datasource names live-only with 3tears' own steps.**
+3tears-agent-knowledge runs no migration (the hub owns ``concepts`` and ``playbook_entries``), so the hub calls
+``knowledge_tables_carry_their_epoch`` to stamp them (hub v192). 3tears-datasources' ``datasource_names_hold_live_rows_only``
+makes its natural-name unique indexes hold live rows only (hub v191, beside the hub's own list). Both go through the
+shared ``make_unique_index_live_only``, which raises ``LiveUniqueRefusedError`` for an index that must stay whole: a
+foreign key's target, the primary key, an index that is not unique, or a table with no ``gone`` column. An
+``ON CONFLICT (cols)`` naming such an index's columns must say ``WHERE NOT gone`` too. A whole index satisfies that
+clause as well, so the code may ship before the migration.
+
+**mcp v004 builds ``mcp_tool_grants_live_by_id``**, the live-only index a page of tool grants reads. It is always
+attached and only adds. The hub runs 3tears-mcp's own migrations, so it has nothing to do (its v195 leaves this index
+out for that reason).
+
+**``stamp_existing_table`` stamps a table in a second schema of the same database** (``StampingTable(schema=)``; the
+hub's v187 uses it for its audit table in ``<platform>_audit``). A table with no schema is stamped as before, so a
+caller has nothing to do.
+
+**Also changed:** a versioned table's new version keeps the ``date_created`` its row carries; a keyed read with a live
+guard is hinted to the live-only index over a whole one of the same lead (hub v198 made such pairs); a stream key
+listing reads with a fixed set of readers, never one task a subject.
+
+### core (testing): a process-mode YugabyteDB takes 584 tablet replicas, not 292
+
+`threetears.core.testing.services`' one-node cluster (`THREETEARS_TEST_SERVICES=process`, the pool's YugabyteDB
+suites) holds 20% of its tablet server's 2 GiB for tablets' overheads (`--tablet_overhead_size_percentage=20`) where
+the release's recommended share was 10%: a ceiling of 584 tablet replicas instead of 292, in the same memory limit. The
+root integration suite's one migrated schema (every package's tables, a tablet each and one an index) passed 292 this
+release (measured: 299, 286 of them the schema's), and every YugabyteDB rewrite proof errored creating
+`datasource_columns`. No consumer action.
+
+### core: a process can ask whether its declared collections were loaded
+
+`declared_collections_loaded()` (exported from `threetears.core.collections`) is True once
+`load_declared_collections()` has run in this process. A server whose own start runs the load before its event loop
+can refuse to start when it was launched some other way, instead of answering every table lookup from the fallback.
+The hub's lifespan uses it. No consumer action beyond that.
+
+### core: the cleanup floor of a change log nothing was ever written to
+
+`held_window_floor` (under `log_window_floor`) read a stream with `first_seq=0, last_seq=0` as holding a record and
+asked NATS for sequence 0, which answers 400. The keeper publishes the floor when it starts, so a hub starting on a
+fresh change log (a new environment, or one recreated empty) failed to start. A window now holds a record only from
+`first_seq` 1 up, and such a log has no floor (None), as an empty one always had. No consumer action.
+
+### agent-acl, core: racing revives of a gone namespace; a statement form for a declared whole read
+
+**Fixed:** ``NamespaceCollection.ensure_namespace`` raised "a unique value it carries ... is already taken by a row
+with another id" in every replica but one when several re-ensured a namespace a delete had marked gone. One replica's
+revive made the row live, and every other replica's revive (``UPDATE ... WHERE gone``) matched nothing, so it skipped
+the read-back. The row is now read back whatever the revive returned, and refused only if it is still missing
+(``test_racing_revives_of_a_gone_namespace_never_raise``, PostgreSQL and YugabyteDB).
+
+**Added:** ``threetears.core.declared.whole_read_block``, the statement form of ``whole_read``. Its ``with`` body is the
+declared read and it takes the same arguments, so a statement returning nothing (``whole.add(table)``) is declared
+without handing ``None`` through an expression and a ``# type: ignore[func-returns-value]``. Both gates read it
+(no_whole_reads, epoch_discipline). ``SharedCopyStages.apply_staged`` and ``lost_writes._changes_of`` use it.
+
+### enforcement, core: two gate facts (Pace 2026-11-26): a migration's stamped write is heard; a reload's call is covered by what it reaches
+
+**Changed (epoch-bypass):** a keyed update (``update_keyed`` / ``update_before``) in a module the migration runner runs
+(``EpochDisciplineConfig.migration_modules``; 3tears names ``packages/*/migrations/v*.py``) that sets ``epoch`` from the
+shared stamp (``CallerTransaction.stamp_for``, ``next_epoch``, or ``rising_stamp`` of one) is not a bypass: the runner
+(``MigrationRunner(announcer=...)``) announces every row stamped within its run's window. An unstamped write in a
+migration, a stamped one outside a migration, and a write stamping other columns but not ``epoch`` are each still
+flagged. agent-acl v011's ``backfill_owner_namespace_ids`` passes on this. The waiver of
+``stamp_tables.backfill_epochs`` stays: it is a shared helper in the runner's own package, no migration module, so
+nothing the gate can see holds it to running inside a run.
+
+**Changed (no_whole_reads):** a declared ``whole-call`` into a function with no hit of its own is covered when every
+function its chain reaches (``WholeReadHit.reached``) holds no undeclared hit and each declared one is declared under
+kinds including the call's; a callee with reads of its own keeps the exact rule. ``recovery`` admits ``whole-delete``
+only as a bare ``DELETE`` of a relation no declared L3 table is (``DECLARED_L1_DELETE_KINDS``). The copy's reload from
+the volume is declared ``recovery`` at its call (``CopyFollower._reload_when_published``'s ``looked``); the reload
+stages its whole change as ``recovery`` (``VolumeFulls.stage(whole_kind=)``, ``WholeKind`` gains it), and
+``DuckDBBackend.apply_staged`` and ``SharedCopyStages.apply_staged`` declare its apply under ``recovery``, proven by
+the reload's proof test (which now also holds that only the reload applies a recovery's whole change) and its speed
+test at 100,000 rows. The gate is at zero.
+
+### core, enforcement: a recovery is a declared whole-read kind; three of the gate's four findings declared
+
+**Added:** ``whole_read(kind="recovery")`` (Pace 2026-11-26: recovery reloads stay, but are never silent): its call
+into a reload from the writer's full, or the change it marks whole; never an L3 read. The lost-write backstop's whole
+changes of a lost window are declared under it (``lost_writes._changes_of``). The shared copy's apply marks a table
+whole under the kind that staged its change, as the in-process copy's apply empties it (``SharedCopyStages
+.apply_staged``: ``cold_start``, ``schema_change`` and ``rolling_upgrade`` now admit ``marks-whole``). The whole settle
+after a start not wholly from a checkpoint is a ``cold_start`` (``shared_copy._settle_whole_job``; Pace 2026-11-26: a
+pod start from the volume counts as a cold start), with its proof and a speed test at 100,000 rows.
+
+### core: every whole reload is counted by why, and a recovery reload is said at WARNING
+
+**Added:** ``collection_whole_reloads_total{table,why}`` (``threetears.core.collections.whole_reloads.WHOLE_RELOADS``)
+counts every table reloaded whole with no L3 read (Pace's ruling of 2026-11-26: recovery reloads stay, but are never
+silent). A copy starting from the delta-files volume counts each opted-in table it loads (``cold_start``); a copy
+waiting for the writer's full counts the reload as the wait begins, once a reload, by why: ``reset``,
+``schema_change``, ``lost_log`` (its epoch log replaced, a record gone, aged out), ``lost_file`` (a delta file lost,
+or swept by a fold because the full covers it), ``held_past_cap`` and ``partition_refused``. The lost-write
+backstop counts each whole change of a dead writer's window it records again (``lost_writes``); a migration run's own
+window is not counted. Every why but ``cold_start``, ``reset`` and ``schema_change`` is logged at WARNING with the
+table and is in ``WHOLE_RELOADS.gated``, which a replay holds at zero. ``WholeReads`` takes the log line it says
+(``said=``, ``read whole`` by default).
+
+### core: an idle worker lets a superseded shared Arrow version go as the next is published
+
+**Changed:** a pool worker's kept mapping (``read_version``) is moved onto each newer version as soon as the store
+publishes it, on a thread of the worker's own: the files the two versions share are taken over as they are, only the
+changed ones mapped, and the superseded version is let go by every process and retired. Before, an idle worker kept it
+until its next job or until the store ran short of room, so every pod held one superseded version more than it read.
+A worker busy on a version as it is superseded moves on as its job ends, before the job's lease goes. The
+least-recently-used eviction is gone (there is nothing kept to choose among); a write short of room now waits for a
+let-go still in flight before it is refused. ``threetears_cache_evictions_total`` counts those waits, and
+``threetears_cache_evicted_age_seconds`` reports how long the version had been superseded. ``SharedArrowStore.settle``
+also waits for the let-gos its sweep started.
+
+### core, epoch, nats: a pod learns the cleanup floor from the change log's state
+
+**Added:** the change log's owner publishes the restore window's cleanup floor F in the log's stream metadata
+(``threetears_cleanup_floor``, ``<incarnation>:<F>``), and ``ChangeLogState.cleanup_floor`` reads it back for the log's
+own incarnation (``None`` when absent, malformed, or another incarnation's). ``LogKeeper`` publishes it at each mark where
+F moved, and only under ``keeps_log=True`` (the hub's keeper): one read of the oldest record by sequence a mark, one
+stream update only when F moved (``NatsChangeLog.label_cleanup_floor``, ``EpochGenerationSource.label_cleanup_floor``;
+the fake log too). ``quiet_cleanup.log_window_floor`` now takes any reader of the log's state
+(``ChangeLogStateReading``): a ``ChangeLogWindow`` (the hub) still reads F by sequence (``held_window_floor``); any
+other reader (a pod's ``EpochGenerationReader``, which is not granted ``ChangeLog.at``) takes the published F. No new
+grant. Rolling: a log no owner published a floor in (an older hub) gives a pod ``None``, and its cleanup removes nothing;
+the hub's broker still bounds every cleanup delete by its own live F. ``ChangeLogLike`` gains
+``label_cleanup_floor``; a keeper's log (``_ChangeLogKeeping``) does too.
+
+### core: a keyed update of a stamped table writes its live rows alone
+
+**Changed (breaking):** ``update_keyed``, ``update_from`` and ``update_keyed_statements`` add a stamped L3 table's live
+guard (``NOT "gone"``) beside ``where``, as every shared keyed read does: an update by key never changes, counts or
+revives a row a delete marked gone (its count is 0 for it). A guard the caller already states is sent once. An update
+meant for gone rows says so with ``with_gone=True``: a revive (acl ``_revive_gone_grant``, ``_revive_gone_namespace``),
+``repoint_user_rows`` (a merge moves the user's gone rows too, their flag left set) and a migration's ``backfill_pages``
+(the page reads the table as stored). An update setting the gone flag false without ``with_gone`` is refused
+(``ValueError``) before anything is sent, never a revive that finds nothing. A local copy and a table no stamped
+declaration names are written as before; a versioned table's in-place update stays refused, ``with_gone`` or not.
+``update_keyed_statements`` takes ``l3=`` (True by default) for a writer that knows its statements do not go to L3.
+Keyed writes carry no index hint, so no hint changes; on PostgreSQL a live-only partial index (``WHERE NOT gone``) can
+now serve such an update, as it serves the reads.
+
+### core: the source-token fence carries its epoch
+
+**Changed (breaking):** ``source_tokens_schema()`` declares ``ROW_STAMPED``: the fence table gains ``epoch``, ``gone``
+and the ``(epoch_bucket, epoch)`` restore index. ``SourceTokenFence.advancing`` writes ``epoch = GREATEST(epoch + 1,
+<stamp>)`` and ``gone = false``, its stamp drawn from the caller's ``CallerTransaction`` and the statement sent stamped
+(``stamping_write``); a cleared (gone) row stands for no token, so any token is accepted over it and revives it.
+``clear_signals`` marks its rows gone in place, never a ``DELETE``; the fence reads its live row alone. An owner
+declares the table stamped at its next table-list version; the hub stamps the existing table where it stands with the
+shared steps (``stamp_existing_tables`` over ``stamping_table_of(source_tokens_schema())``), its rows kept.
+
+**Added:** ``threetears.core.collections.gone_marks.mark_gone_keyed(conn, table, by=, keys=, prefix=, where=,
+returning=)``: a stamped table's keyed delete as its gone mark (one keyed ``UPDATE`` a batch, the epoch risen past a
+stamp from the caller's transaction, a row already gone left as it is), taking what ``delete_keyed`` takes, a key
+prefix included (a ``COLLATE "C"`` range). ``DeclaredTableCollection.mark_gone_in_store`` and a stamped child's
+foreign-key action send it; the hub's ``common/stamped_gone.mark_gone`` can move onto it. The epoch-discipline,
+no-whole-reads and partition-column gates judge its calls as ``update_keyed``'s.
+
+### core: quiet-time cleanup runs on every database and never trips a foreign key
+
+**Added:** ``LoadGate.from_change_log(on_record, quiet_after=QUIET_AFTER_SECONDS)``: a load gate for a database with no
+scope epochs (the hub's), fed by the change log's own records as this process hears them. A record heard stirs it at
+once (cleanup stops before its next batch, no L3 read), and quiet is ONE timer, cancelled and armed again on each
+record (30 s by default, ``quiet_cleanup.QUIET_AFTER_SECONDS``): when it fires cleanup resumes from where it stopped.
+Nothing polls L3. ``LoadGate(epochs)`` (reports) is the same gate fed by ``ScopeEpochs``, unchanged.
+``LoadGate.names_scopes`` says whether a quiet look names scopes; ``QuietCleanup`` refuses a versioned table with a gate
+that names none (``ValueError``).
+
+**Fixed:** a change-log gate heard the records of cleanup's own deletes as a load, so on the hub cleanup paused after
+every batch. A record now says it is cleanup's: ``EpochChange.cleanup_floor`` (stored as ``cleanup_floor``, after
+``s_min``; a reader built before it ignores it), the floor of the cleanup delete that wrote it. ``advance_recording``,
+``advance_for_write`` and ``EpochGenerationSource.advance_with_change`` take ``cleanup_floor=``: the broker passes the
+floor the request named (``CLEANUP_FLOOR_FIELD``); a direct pool's advance inside ``cleanup_deleting`` takes that
+block's floor. The change-log gate skips such a record; every other record still pauses cleanup.
+
+**Changed (breaking):** ``LoadGate.look()`` answers the scopes to clean (a ``frozenset``, empty from the change log) or None while
+loading, where it answered the ``EpochSnapshot``.
+
+**Fixed:** a stamped parent's delete marked the parent gone, then its declared cascades, so each child carried a newer
+epoch than its parent: cleanup could reach the parent below the floor while a child was above it, and under a
+``NO ACTION`` foreign key the parent's ``DELETE`` failed and ``clear_stamped_gone`` raised. ``BaseCollection.delete``
+now takes the cascades first, deepest first (``apply_delete_cascade(..., conn=)``), then marks the parent
+(``BaseCollection.mark_gone_in_store(entity_id, conn=)``, new; the datasources' stamped collections use it), all in one
+``CallerTransaction``, whose ``s_min`` (new property) the delete's advances name. Every child's epoch is at most its
+parent's. And cleanup is FK-correct whatever it meets: when the database refuses a page's ``DELETE`` for a foreign key,
+its rows go a key at a time, each still referenced is left, counted (``threetears_quiet_cleanup_referenced_total`` by
+table; ``StampedSweep.referenced``) and never raised, and the pass is not recorded finished, so a later one removes it.
+
+**Fixed:** a table's reset markers (``TABLE_RESET_SCOPE``, empty prefix) were never removed: cleanup read run markers
+by real scope values alone. Cleanup now removes each one below the floor by its key, after the table's scopes, its
+progress under ``(table_name, TABLE_RESET_SCOPE)`` so a round whose floor has not moved reads none
+(``threetears_quiet_cleanup_removed_total{kind="reset_marker"}``).
+
+### core: a restore from the tables is as exact as the ring: every invalidation column, every reset
+
+The change-note ring's notes carried a row's key and every declared invalidation column, and a ``TRUNCATE`` left a
+whole-table note naming the reset. The reads that replaced it (``table_restore``, ``epoch_reads``, the writers'
+backstop in ``lost_writes``) now do the same.
+
+**Added:** ``TableSchema(invalidation_columns=...)``: a table's invalidation columns beyond the key, declared where its
+DDL can name them. The collection class reads them from the schema, as it reads ``tenancy``. A table's restore
+declaration (``row_epoch.restore_declaration``, ``stamped_restore_declaration``, both taking ``columns=``) names them as
+``"columns"`` when they hold a column the tenancy does not; a table without one keeps its comment byte for byte.
+``row_epoch.invalidation_columns_of`` reads them back. A restore's records, ``epoch_reads.range_rows`` (the backstop) and
+``epoch_keys_page`` (a keys-unknown page) carry every one; a stamped row whose moveable columns a write changed since X
+comes back once more with each value it left, under the tenant it left (``table_restore.moved_since``), and the tenant it
+left pages it back.
+
+**Added:** a table reset is one row of the run-marker table: ``run_markers.TABLE_RESET_SCOPE`` (chr(30)), an empty
+prefix, the reset's epoch (``table_reset_marker_sql``). ``run_markers.record_table_reset(conn, table, epoch)`` writes it
+before the ``TRUNCATE``, on the same connection, for a table that carries a restore declaration;
+``SqlL3Backend.truncate`` calls it under the DDL lock. ``table_restore.table_resets`` reads it by the key
+``(table_name, scope)``: a restore appends the table whole as a reset, the backstop records it
+(``epoch_reads.whole_changes``, stamped tables included), and a keys-unknown page answers ``whole_table`` for every
+tenant of a column-tenancy table. ``StampedTable`` gains ``run_markers``.
+
+**Changed (breaking):** a collection class over a table that carries an epoch (``row_epoch``) declaring an
+``invalidation_columns`` column its ``TableSchema`` does not is refused at class definition (``TypeError``): move it to
+the schema. A reset of a table carrying an epoch in a schema with no run-marker table raises
+``run_markers.TableResetUnrecordedError`` before anything is emptied: create ``RUN_MARKERS_SCHEMA`` there.
+``StampedTable.moved_tenant`` is ``moved_columns``. The hub's broker (``l3.truncate``) and its data-space truncate
+must call ``record_table_reset`` before their ``TRUNCATE``, as ``note_table_resets`` wrote the ring's reset note.
+
+### core: the change-note ring retires; the log keeper restores from the tables
+
+Append-only L3 chunk 7 (``design-append-only-l3.md`` decision 3: the ring is retired entirely). Nothing writes or reads
+change notes; every table a restore puts back carries its epoch.
+
+**Changed (renamed):** ``threetears.core.collections.change_note_keeper`` is ``threetears.core.collections.log_keeper``:
+``ChangeNoteKeeper(pool, notes_schema=, log=, fence=, switch_bytes=, ...)`` is ``LogKeeper(pool, schema=, log=,
+mark_every=, scrub_every=, scrub_batch=, keeps_log=)``; ``ChangeNoteKeeping`` is ``LogKeeping`` (no
+``install_triggers``); ``run_change_note_keeper`` is ``run_log_keeper``; ``CHANGE_NOTE_KEEPER_CLAIM_EVERY`` is
+``LOG_KEEPER_CLAIM_EVERY``. ``KeeperPass`` keeps ``started``, ``restored``, ``adopted``, ``put_back`` and ``scrub``, and
+gains ``marked``; ``NoteRingState`` and ``ring()`` go. The keeper keeps the marks table
+(``threetears.core.ddl.keeper_marks``, the same ``threetears_change_note_marks``) for the log's window, and knows the log
+its newest mark names: no ring row. A lost log is put back from the tables (``table_restore``) since the lost log's
+oldest mark, sized first against the restore budget and cut at a later mark when it does not fit; a keeper beside
+(``keeps_log=False``) marks its own database and puts its own tables back. The scrub reports a record of a table a
+restore cannot read back (no epoch) on ``threetears_change_notes_missing_total{table}``, and margin violations as before.
+``threetears.core.data.migrations.change_notes`` is ``epoch_refusals`` (its two refusals);
+``session_settings_connection_class`` takes no ``note_slot``.
+
+**Metrics kept** (the dashboards and alerts read them): ``threetears_change_notes_keeper_last_pass_timestamp_seconds``,
+``_missing_total`` (now: a record of a table carrying no epoch), ``_restores_total``, ``_restores_refused_total``,
+``_restore_truncated_total``, ``_put_backs_total``, ``_put_back_short_total``, ``_scrub_behind``,
+``threetears_change_log_marks_dropped_total``, ``threetears_restore_unvouched_total``,
+``threetears_restore_margin_violations_total``. **Removed:** ``threetears_change_notes_switches_total``,
+``_emptied_total``, ``_empty_timeouts_total``, ``_emptied_rows_total``, ``_switch_waits_total``,
+``_switch_held_since_timestamp_seconds``, ``_current_bytes``, ``_switch_at_bytes``, ``_ring_reads_total``,
+``_untriggered_tables``, ``_current_count_seconds``, ``_current_count_notes``,
+``threetears_change_note_slot_refreshes_total``.
+
+**Removed:** ``threetears.core.ddl.change_notes`` (the ring's DDL, functions and per-row triggers, the note buffer,
+``NOTE_WHOLE_SETTING``, ``NOTE_REACH_SETTING``, ``WHOLE_COPY_ROWS``, ``note_buffer_open_sql``, ``note_flush_sql``);
+``noted_rows_since``, ``NotedRows`` and ``whole_noted_change``; ``threetears.core.testing.note_ring``;
+``threetears.core.utils.change_note_slot`` (``ChangeNoteSlot``, ``change_note_slot_connection_class``); the note settings
+``SqlL3Backend`` set around a copy, a file load and a truncate; ``generation.NotedTable``, ``noted_tables`` and
+``switched_tables_not_noted``; ``give_noted_tables_their_note_trigger`` and ``switched_tables_without_notes``;
+``switch_off``'s note triggers and function (it drops the write-mark trigger alone); the census's
+``unnoted_switched_tables`` and ``find_unnoted_switched_tables``; the no-whole-reads ``ring_empty`` and ``restore`` kinds;
+``docs/writing-to-l3-on-yugabytedb.md``. ``ring_cutover.drop_ring_on`` stays: the cutover's step.
+
+**Held:** ``REFUSE_TABLES_WITHOUT_EPOCH`` stays ``False`` (``work/0950-stamp-own-tables`` has not landed); its TODO test
+fails until it does.
+
+### core: the ring's readers read the tables' own epoch ranges; prefix marks and the checkpoint notes rule go
+
+Append-only L3 chunk 7, the readers (``design-append-only-l3.md`` decision 3). No new mechanism: each reader that read
+the change-note ring reads what a table changed in a bracket with the restore's own read, narrowed to the bracket's
+epoch range (``threetears.core.collections.epoch_reads``): a versioned table's changed scopes, each one range of its
+``(scope, epoch, key...)`` index; a stamped table's 16 ``(epoch_bucket, epoch)`` ranges; run markers by their key.
+
+**Changed:** ``lost_writes.announce_window`` (the writers' backstop) announces a dead writer's window from the rows
+stamped in it, for every table carrying an epoch (a versioned table carries no trigger, so its lost advances were never
+announced before). ``noted_keys_page`` (the hub's ``l3.noted_keys`` door, ``PoolNotedKeysReader``, ``DeltaFolds``'
+lost-file recovery) pages a bracket's keys from the same read; ``NotedKeysCursor`` is ``(slot, schema, scope, after)``,
+on the wire ``{slot, schema, scope, after}``. ``tables_switched_by_trigger`` is ``tables_switched_by_epoch`` (the epoch
+alone); ``require_generation_by_trigger``/``GENERATION_BY_TRIGGER`` are ``require_generation_by_epoch``/
+``GENERATION_BY_EPOCH`` (``"generation_by_epoch"`` on the wire). ``keyset_page`` takes ``with_gone``.
+
+**Removed:** ``delete_prefixes``' prefix write marks and no-row delete (``build_no_row_delete_sql``); the copy
+checkpoint's notes-due rule (``note_fence``, ``applied(noted=)``, ``noted_due_in``,
+``copy_checkpoint_notes_unsaved_age_seconds``); the migration run's note-trigger step.
+
+**Added (held):** ``epoch_catalog.refuse_tables_without_epoch`` refuses a switched-on table without an epoch at its
+migration run, held by ``REFUSE_TABLES_WITHOUT_EPOCH = False`` until ``work/0950-stamp-own-tables`` merges; its TODO
+test fails until then.
+
+### core: versioned tables carry no per-row trigger; marks kept for the log's window; the cutover's ring step
+
+Append-only L3 chunk 7, the parts not held for a decision (`design-append-only-l3.md`, decisions 3 and 4).
+
+**Changed:** a versioned (page-written) table is given no change-note trigger: `noted_tables()` leaves it out
+(`generation.is_versioned_class`), and the migration run's note step and the keeper's trigger install skip any table
+the catalog says is versioned (its `(scope, epoch)` index's restore declaration). The scrub judges a versioned table's
+records by their `s_min` alone, never as a missing note. `lost_writes.tables_switched_by_trigger` also answers the
+tables carrying an epoch (`epoch BIGINT NOT NULL`), so the broker advances a versioned table with no trigger.
+
+**Added (refusal):** a per-row trigger on any versioned table is refused, with how to fix
+(`threetears.core.ddl.epoch_catalog.PerRowTriggerError`): at the end of every migration run (its schema) and at the
+keeper's install (every schema). The static half is the enforcement rule `threetears.enforcement.row_triggers`
+(`tests/enforcement/test_no_row_trigger_on_versioned_tables.py`); a consumer runs it over its own tree.
+
+**Fixed:** a ring switch no longer drops the keeper's marks. On a slow day the switch dropped the mark the window's
+oldest record needed, before a restore read the tables from it. `ChangeNoteKeeper.keep_window_marks`, after each mark,
+drops only marks older than the newest mark before the log's oldest record. Never by age. Counted in
+`threetears_change_log_marks_dropped_total`.
+
+**Added:** `threetears.core.data.migrations.ring_cutover.drop_ring_on`, the cutover's step, run on the boot
+migration's own session (the hub's v193, identity-core's start). It drops every ring trigger, note function and ring
+table under the DDL lock, by `DROP` only, never `TRUNCATE` or `DELETE`, and keeps the marks table.
+
+### core, agent-acl, mcp, datasources: 3tears' own switched-on tables carry their epoch (ROW_STAMPED)
+
+**Changed (append-only L3, decision 3):** the ten tables 3tears declares that are switched on, whose change-note ring
+was their only restore path, are declared `row_epoch=ROW_STAMPED` (one row a key, its last write's epoch, a delete a
+gone mark in place): `coordination_revocations`; `namespaces`, `groups`, `group_members`, `roles`, `role_assignments`;
+`mcp_tool_grants`; `datasources`, `datasource_tables`, `table_templates`. Stamped, not versioned, each: written in place,
+or written once and deleted, by no writer that takes a scope's turn (`ScopeEpochs`); one row a key either way.
+
+**Added:** `threetears.core.data.migrations.stamp_tables` stamps a table an earlier migration created: the epoch added
+nullable, the gone flag, the epoch backfilled a page of keys a keyed `UPDATE` (`keyset_pages`, then `update_keyed`;
+never a whole-table statement), `NOT NULL`, the stored `epoch_bucket`, its `(epoch_bucket ASC, epoch)` index (`SPLIT
+AT` on YugabyteDB) and its `COMMENT ON INDEX` declaration. Idempotent, never truncating, for the outage-window cutover.
+Migrations: coordination v007, mcp v003 (always attached), agent_acl v006. The hub owns the DDL of the datasource
+tables, and of the access tables in its database: its migration stamps them with
+`threetears.datasources.stamp_tables.STAMPED_TABLES` and agent_acl v006's `STAMPED_TABLES`. Also
+`TableSchema.bucket_hash_kind`, and `threetears.core.testing.stamped_tables` (what each stamped table's tests hold it
+to).
+
+**Changed:** a stamped table's delete is a gone mark everywhere: `SchemaBackedCollection.delete_from_store` (one keyed
+`UPDATE`, its epoch risen), the datasource tables' own deletes, a revoke of grants (`delete_by_group_and_scope`), the
+revocation list's expiry sweep. Every raw write stamps (the builtin role, a namespace's and a grant's ensure; keyed
+updates through `stamped_values`). A namespace or grant ensured again after its delete is made live in place, its gone
+row still holding the key. The raw reads of these tables read live rows alone (the visibility clause, the grants' cold
+fill, knowledge's origin read).
+
+**Changed:** a stamped parent's delete runs no foreign-key action in the database, so 3tears takes each declared one
+itself (`delete_cascade.apply_delete_cascade`, refused before the gone mark when a child has no collection here): a
+`CASCADE` marks the child rows gone, a `SET NULL` sets the column NULL by key, its epoch risen. A group's delete marks
+its memberships and grants gone.
+
+**Changed:** a walk in one statement (`read_reached(depth=)`) and a ranked read joining in one statement guard a stamped
+table in place (`NOT "gone"` on each level and each join) instead of refusing it: the visible-customer walk reads the
+stamped access tables. A link chain still refuses one.
+
+### core: a copy follower keeps a versioned table one row a logical key
+
+**Added** (append-only L3, chunk 4): `FollowedTable` refuses a versioned L3 table (`TableSchema(row_epoch=row_versions(...))`)
+keyed by anything but its logical key: L3 stores a version of a key a write (its primary key the key, then the
+epoch), and the copy one row a key. `FollowedTable.of(schema)` already took the logical key (`schema.primary_key`); a
+table built by hand with L3's `stored_key` would have held a row a version, and now fails at its declaration.
+
+**Pinned** (`test_copy_follower_versions.py`): every L3 read the follower makes (the noted keys' `read_keyed_arrow`, a
+prefix's or a run's pages, a cold start's or a reset's whole read, all passing `table=`) answers each key's newest
+live version, so a newest "gone" marker reaches the copy as a delete (the key's delete stages, no row comes back), a
+run marker newer than a key's version deletes every key under its prefix (its record names the prefix, as a restore
+from the tables rebuilds it), a noted key that reads back empty leaves the copy, a rewrite replaces the copy's row
+(newest by epoch, never by arrival) with no second row, and a cold start over five versions a key holds one row a key.
+No row the copy holds is a marker. Each fails with the newest reads switched off.
+
+### core: the copy's apply worker keeps column tokens, and reads an unsplit part by scope
+
+**Fixed:** `shared_copy` wrote every part unstamped, so `shared_arrow.file_tokens` gave none and a product's memo
+(reports' `build_memo`) ran every statement again on each change. Each part the apply worker writes (a change's, a
+derived table's, a let-go's, a whole settle's, a pack's) is now stamped against the base version's same part
+(`shared_arrow.stamped`): a vote-only change keeps every static column's token and moves the counts'. A tier merge
+and a packing stamp the parts they write too, so the next change to them keeps tokens. `stamped` takes a
+`RecordBatchReader` and stamps it fresh. A reload's staged parts are stamped fresh (staged over no version).
+
+**Fixed:** `AppliedTables.table(name, scopes=)` read nothing of a table over the split floor still held as one part
+(`all`, re-cut on its next change). That part is now read like a pack: mapped, filtered to the asked scopes by its
+scope column.
+
+### core: a copy's whole settle is a step of its apply lane
+
+**Fixed:** `SharedCopyStages.settle_whole` called `SharedCopyBackend.settle_whole` directly, past the `ApplyLane`: a
+tier merge it made due waited for the next change's, and its order against queued changes rested on the backend's
+apply lock alone. It now runs as `ApplyLane.settle_whole`, an ordered step of the lane: after the changes given before
+it and before those given after it, a merge it makes due run before the next change as a change's is, a dead apply
+worker given it once more, and a failure heard by its caller (the follower's pass) with no change behind it failed.
+`LaneStatus.settles` counts them.
+
+### core: a follower on the worker backend settles its copy whole after a start that read L3 whole
+
+**Added:** the whole settle wired into `CopyFollower`'s start (R-1 of `design-copy-worker-backend.md`; reports'
+`followed_copy` did it beside its own backend). A start not wholly from a checkpoint tells a backend that settles whole
+(`SharedCopyStages.defer_settles_until_whole`, over `SharedCopyBackend.defer_hooks_until_whole`) that its changes apply
+with nothing derived; the first pass that labels the copy with a stamp then asks `SharedCopyStages.settle_whole`
+(`SharedCopyBackend.settle_whole`): every scope derived at once in the apply worker, one publish. A failed whole settle
+fails the pass (counted, retried after the pass's wait); a backend whose hooks derive nothing whole is asked for none.
+`SharedCopyBackend.derives_whole`; `testing.published_copy.SharedCopy(derived=, hooks=, preload=)`.
+
+### core: a copy follower runs on the copy's worker backend
+
+**Added:** `threetears.core.collections.copy_stages.SharedCopyStages`, the step the 3T-2 entry left for later
+(`design-copy-worker-backend.md`): a `CopyFollower`'s backend (`FollowerBackend`, `PreparesStaged`, and
+`copy_checkpoint.CheckpointCopy`) over `SharedCopyBackend`. A stage is its pages, held as the follower gave them (no
+row copied, cast or filtered in the serving process); an apply hands a change's pages to the apply worker through an
+`ApplyLane` in the order staged (each change's keys stage, then its rows stage, as the in-process copy deleted then
+inserted), published as one version with the change's mark. A reload from the volume (`prepare_staged`) stages in a
+`ReloadLane` worker beside every other table's changes and publishes only when the follower's swap applies it, with the
+swap's mark, any change given to its table meanwhile applied over it (decision 52); a reload not staged raises
+`LookupError` at the swap, so the follower reads it again. `start()` publishes an empty first version for the
+follower's reads. `testing.published_copy.SharedCopy` builds one for a test with its query pool, and `copy_rows` reads
+what a store's current version holds (Arrow, no DuckDB); `test_copy_follower.py` and three reload tests of
+`test_copy_follower_reset_from_volume.py` run on it.
+
+**Added:** `shared_copy.LEAVE`, a page of keys a change leaves as the copy holds them (a follower's `unstage_keys`),
+settled in the apply worker; `ChangePage.places`, so neighbouring pages joined by kind cross to the worker as one file
+and are sliced back into the order staged there (a commit of 25,000 keys in pages of 50 was some 1,900 hand-off files,
+past the process's open files). `SharedCopyBackend.schemas`. `ReloadLane.reload(held=True)` with `Reload.publish(mark)`:
+a reload that stages now and publishes when its caller says, its mark given then.
+
+**Changed (breaking for a product's own backend):** `FollowerBackend.apply_staged` and `PreparesStaged.prepare_staged`
+are coroutines the follower awaits on its event loop; the staging methods stay calls on a thread. Why: the apply is
+the apply worker's, reached through the lane on the loop, and a thread parked on it would hold one of the loop's
+threads while the lane's own publish needs one. `PublishedCopy.apply_staged` awaits the DuckDB's apply on a thread.
+
+### core: a keyed read of the copy compares a key by its type's value
+
+**Fixed:** `CopyQueries.lookup` (and the follower's keyed reads of its copy, `QueriedReads.rows_of_keys`) matched a key
+column the copy holds as text exactly, where the copy's old SQL read cast both sides to the column's type: a `NUMERIC`
+key held as `1.50` missed a change record's `1.5`, and a UUID missed in another case. `lookup(casts=)` names each key
+column's SQL type (`FollowedTable.key_cast`); in the query worker a `NUMERIC` held as text is compared by
+`arrow_keys.numeric_texts` (its value's one spelling) on both sides, a UUID lower-cased, an instant's asked text in the
+copy's stored spelling, and a typed column by the asked keys cast to its type, all in Arrow's kernels. The row comes
+back as the copy holds it. The instants' respelling moved from a serving-process thread into the worker.
+
+### core: no engine slots: every read of the copy is a query worker's
+
+**Removed** (step 3T-8 of `design-copy-worker-backend.md`, decision 4): the serving process's DuckDB reads of the shared
+copy on its own threads, the "engine slots": `shared_arrow.SharedArrowReader`, `SharedRead`, `ReadSlot`, `held_slot`,
+`riding`, `_Admission` and `SharedArrowStore.reader()`. The in-process DuckDB is no longer a copy follower's backend:
+`copy_reads.CursorReads` and `CopyFollower.reading()` (a cursor and its stamp) are gone, and `FollowerBackend` has no
+read (`read_snapshot`, `staged_mark`). Read the copy through `CopyQueries` (`lookup`, `run_job`, `current`); pin one
+state with its stamp through `CopyFollower.current()`. `volume_fulls.fingerprint_ipc` went with `CursorReads`.
+
+**Changed:** `CopyFollower(queries=)` is required. `CopyCheckpoints(backend=)` takes a `CheckpointCopy` (its stages and
+each table's schema digest), no longer a `DuckDBBackend`, so a pod's own backend needs no cast.
+
+**Enforced:** `tests/enforcement/test_no_cursor_read_of_the_copy.py`: no serving module imports a cursor read of the
+copy, nor the in-process DuckDB into the copy's own modules.
+
+**Testing:** `threetears.core.testing.published_copy.PublishedCopy` drives a follower over a DuckDB L1 that publishes each
+applied state as shared Arrow, with its query pool.
+
+### core: the copy's keyed lookups, and a dead query worker costs its own query alone
+
+**Added:** `CopyQueries.lookup(table, keys, key)`, step 3T-6 of `design-copy-worker-backend.md`: a table's rows by key
+in Arrow's hash kernels (`arrow_keys.rows_named`), never DuckDB, no Python object a key. A lookup of fewer than
+`INLINE_LOOKUP_KEYS` keys is answered in the serving process (on a thread: the version leased, its parts mapped and
+probed together), else in a query worker, its keys handed as shared Arrow. `INLINE_LOOKUP_KEYS` is 1, measured
+(`scripts/measure-copy-lookup-cutoff.py`): a probe reads every row of the table whatever the keys, and mapping its
+parts per lookup cost more than a worker's round trip at every size and key count measured.
+
+**Fixed:** each query worker is a pool of its own, so a worker's death fails only the query it ran; one process pool
+of N workers failed every query its siblings were running too.
+
+### core: queries over the copy run in query worker processes, answered in shared Arrow
+
+**Added:** `threetears.core.collections.copy_queries.CopyQueries`, step 3T-5 of `design-copy-worker-backend.md`
+(decisions 4 and 5). A query over the copy (SQL with scalar `?` binds, `run`; or a declared module-level query by
+name, `run_named`) runs DuckDB in a worker of its own `SharedArrowPool` (`copy-query`) over a published version mapped
+read-only, with the tables handed to it (`tables=`, shared Arrow) and the copy's `prepare` hook; its answer is written
+into a result slot in pieces and mapped back zero-copy (`QueryAnswer`), never pickled. A query reads the version it
+names, or the one current when it is submitted, leased until its answer is mapped, so a publish meanwhile never
+changes it. At most `workers + max_waiting` queries are admitted (callers past it wait in the order they came;
+`wait=False` refuses with `QueryPoolFull`), and they reach the workers in call order. A timeout (`QueryTimeout`) or a
+cancel marks the query on a shared cancel board; its worker interrupts DuckDB at once, or refuses it at its start. A
+dead worker fails its query with `QueryWorkerDied` and is replaced. `query_workers()` sizes the pool from the pod's CPU
+allowance less the serving process, the apply worker and the reload worker (6 CPUs: 3 workers). Not wired yet: the
+engine slots stay until 3T-8, and no caller uses it until 3T-7 / R-3.
+
+### core: the copy's reload lane: a reload stages in a worker of its own and publishes in order
+
+**Added:** `threetears.core.collections.copy_reload.ReloadLane`, step 3T-4 of `design-copy-worker-backend.md`
+(decision 3; reports' decision 52, moved from its `shared_backend` reload lane). A whole-table reload, or a per-scope
+one (`ReloadScope`: a state's rows), stages in one reload worker process (`copy-reload`, its own `SharedArrowPool`),
+never the apply worker, so the apply lane applies every other change meanwhile. The staged parts are held in the store
+(`StagedReload`) and published through the apply lane in order (`ApplyLane.submit_reload`,
+`SharedCopyBackend.publish_reload`): linked in place of the table's (whole, or its scope's parts; a table held as one
+part has its scope's rows replaced), with the changes given to its tables since the reload (`ApplyLane.watch`,
+`ChangeWatch`, Arrow, bounded) applied over them in the same version, and a newer change's mark kept. Bounded
+(`max_reloads`, `max_bytes`, `max_replay_bytes`: past it `ReloadOverrun`); a dead reload worker fails its reload
+(`ReloadWorkerDied`) and is replaced for the next; `Reload.cancel()` before the publish's turn publishes nothing
+(`ReloadCancelled`). A reload's failure fails no change behind it. `SharedArrowPool.run` lets the caller's handed
+tables go once they are in the store, so the serving process holds none of a reload's rows while it stages.
+
+### core: the copy's apply lane, and a copied table's instants, whole per-run changes and part names
+
+**Added:** `threetears.core.collections.copy_lane.ApplyLane`, step 3T-3 of `design-copy-worker-backend.md`, moved from
+reports' `shared_backend` (its `_applying` lock, `_merge_soon`, `_replace_broken`). Every change reaches a
+`SharedCopyBackend` through it, one change or tier merge at a time, in the order given: `submit` waits for room when
+the lane holds `max_changes` changes or `max_bytes` of pages (back-pressure; never unbounded, nothing dropped),
+`submit_nowait` refuses with `ApplyLaneFull`; a change's failure reaches its caller and fails the changes queued
+behind it (`EarlierChangeFailed`); a change making a per-run table's merge due gets one merge before the next change,
+and merges run on while nothing is queued; a dead apply worker is replaced and its change given once more, a second
+death failing it with `ApplyWorkerDied`. `ApplyLane.status()` counts applies, failures, merges, restarts and waits.
+
+**Added:** `arrow_keys.stored_instants`: a text column of instants in any ISO 8601 spelling as `stored_instant_text`
+keeps each, in Arrow's kernels (moved from reports' `follower_parts.stored_instants`, whose values without an offset
+were read one by one in Python). `SharedCopyBackend(instants=)` keeps a table's instant key columns in that spelling.
+
+**Changed:** a whole change of a per-run table lands in the tiers its `MergePolicy` would merge it into, not a part a
+run (reports' `_whole_tiers`); `ApplyPlan` carries `merges` and `instants`. A scope value that is no plain store name
+(a space, an apostrophe, non-ASCII, `all`, a tier-like name, over 96 characters) names its part escaped (`e.` and
+`.XX` bytes) or hashed (`h.`), never failing at publish: `copy_parts.part_name` and `scope_of_part`.
+
+### core: a mark counts an advance's rows without copying every advance waiting behind a gap
+
+**Fixed:** `GenerationMarks` keeps the advances heard past its mark in a `logged()` map (`threetears.core.frozen_state`),
+still immutable to its readers, so a count sets one advance and copies a key about log2(n) times over its life, where a
+frozen `dict` copied whole on every count made hearing W waiting advances O(W^2). A mark already full (it stopped
+recording) is no longer rebuilt on each advance more, and moving past advances unsets only those passed. 20,000 advances
+heard behind one gap in one turn: 0.52 s of the loop before, 0.062 s now; counting each one's last rows 0.88 s before,
+0.060 s now (macOS arm64, Python 3.14). The marks left are the same.
+
+### core: a follower stopped while it writes a checkpoint makes no reference cycle
+
+**Fixed:** `CopyFollower` lets go of its checkpoint's write once the write is done. Cancelled by `stop()`, the write's
+task kept the `CancelledError` that left its coroutine, whose traceback held the write's frame, which held the follower:
+follower -> task -> error -> traceback -> frame -> follower. A stopped follower, with its copy and the version it held
+mapped, was freed only by a full collection, which reports' pod never runs.
+
+### observe, core: a kept failure and the shared Arrow store make no reference cycle
+
+**Added:** `threetears.observe.frames_released(exc)`: an exception to be kept past its `except` block (on a result, in a
+list, on a future) let go of the frames its traceback holds, its cause's and context's too; where each was raised stays
+with it as a note. Kept with its traceback, such a failure is a reference cycle through the catching frame (object ->
+exception -> traceback -> frame -> object), and every local of every frame in it -- a state's rows, say -- is kept until
+a full collection. Reports' pod runs none (2026-11-25: one walked the whole heap with the interpreter lock held, up to
+0.94 s of the serving loop), so it frees only what reference counting frees.
+
+**Changed:** `SharedArrowStore`'s held-files tally calls the store back through a weak reference, not a bound method:
+the two were a reference cycle, so a store let go kept itself and its tally until a full collection.
+
+### core: a write of many rows is one invalidation broadcast, its keys packed as Arrow (one cutover)
+
+**Changed (wire, one cutover: every process on the bus must run this release):** a write of many rows
+(`invalidate_cache_many`: a settled transaction, a `bypassing_write`, a bulk write; and a flush's `announce_flushed`)
+is broadcast as one `CacheInvalidationMessage` naming every row in its new `rows` field (`InvalidatedRows`, in the new
+module `threetears.core.collections.invalidation_rows`), not one message a row. Each key column is packed as Arrow lays
+out a text column (its values' UTF-8 bytes end to end and int32 offsets, base64 in JSON), so a receiver with pyarrow
+hands a copy (`on_keys`) one Arrow batch made from the wire's buffers with no Python object a key, and one without
+pyarrow (an agent pod) reads it with the standard library. A message carries at most 512 KiB of
+packed values: a page of 5,000 keys is one message. A receiver that applies rows one at a time (it holds the table as a
+collection, or a cache of it takes rows) still hears each row, in order, counted as before; one whose only cache of the
+table is a copy builds no message a row. A write of one row is the one-row message it always was. Measured
+(2026-11-25, macOS arm64, Python 3.14): decoding a batched message and handing its keys to the copy takes 0.08 ms for
+2,000 keys, 0.15 ms for 5,000 and 2.8 ms for 200,000 (8 messages), where one message a row cost ~0.8 ms of the loop per
+2,000 and ~80 ms per 200,000 in the copy's conversion alone.
+
+**Removed:** `CollectionRegistry.batch_invalidations` (batching is the only form), `CacheInvalidationMessage.more_rows`
+and `InvalidatedRow` (replaced by `rows` / `InvalidatedRows`), and `BaseCollection._announces_rows_as_built`.
+`CollectionRegistry.publish_invalidations` now takes the batches (`invalidation_batches`) and is the bus half alone;
+`GenerationMarks.hear` takes `rows=` to count a batch's rows at once.
+
+### core: the copy's apply runs in a worker process and rewrites only the parts a change lands in
+
+**Added:** `threetears.core.collections.shared_copy`, step 3T-2 of `design-copy-worker-backend.md`, moved from reports'
+`follower_parts` and `shared_backend`. `SharedCopyBackend(store, schemas, rules)` applies a change (`ChangePage`s of
+rows to upsert and keys to delete, in the order staged, a key's last page winning) in one worker process of a
+`SharedArrowPool`: the pages cross through the store's hand-off, never pickled; the worker maps the current version,
+rewrites each part the change lands in (its held rows less the keys named, plus the change's rows, in key order, in
+place when the change replaces rows one for one) into a result slot in pieces; the serving process publishes it on
+that version, each rewritten part's file linked and every other part kept as the base's own file, with the change's
+mark (`MARK_TABLE`). A table whose held parts are not its rule's shape (it crossed the size floor) is rewritten whole
+in its new shape; a split table keyed without its scope column keeps its locator in the version
+(`LOCATED_PREFIX`). Per-run tables (`PartRule.run_column`, `part_rules(runs=)`) are cut in tiers (`tier_part`,
+`tier_of`) and merged by `SharedCopyBackend.merge` as a publish of their own (`ByCount`, ten neighbours of a level).
+Product behaviour plugs in through `ApplyHooks.derive` (derived tables' changes, applied into the same publish) and
+`MergePolicy`, both run in the worker. Not wired into `CopyFollower` yet, and reports does not use it yet.
+
+### core: a copied table's parts follow its declared scope, above a measured size floor
+
+**Added:** `threetears.core.collections.copy_parts`, the part rule of the copy's worker backend
+(`design-copy-worker-backend.md`, decision 2). `part_rules(tables, sizes, locators=, held=)` cuts a table a part per
+value of its declared scope column (`FollowedTable.scope`) once it holds `SPLIT_FLOOR_BYTES` (16 MiB), and holds it as
+one part (`WHOLE_PART`) below that or when it declares no scope; a table split stays split down to half the floor, so
+a table near it does not flip shape. `split_parts` cuts rows into their parts in Arrow (one stable sort, one run-end
+encoding, each part a slice). A table keyed without its scope column names a locator (a key column naming one scope
+value): `Locator` holds each value's part as an Arrow table, newest wins, and `parts_of_keys` finds each key's part
+through it. The floor's numbers (1k to 1M rows: a change's rebuild whole against one part of 51, and a read's cost of
+51 chunks against one) are at the constant, from `scripts/measure-copy-part-floor.py`. Not wired in yet: the
+follower's apply and reports adopt it in later steps of the same design.
+
+### observe: the loop watchdog, from the SDK
+
+**Added:** `threetears.observe.loop_watchdog.LoopWatchdog`, moved unchanged from the 14th AI bots SDK
+(`aibots_agents.runtime.loop_watchdog`, which now re-exports it) so the hub runs the same one every pod runs: a
+heartbeat on the loop, a watchdog thread that logs each stall past 50 ms with the loop thread's stack and every other
+thread's, the collections that overlapped it and, on Linux, the loop's stack dumped while it was held. Imported by
+module name, not from `threetears.observe` (importing it registers an exit hook that turns the wall-clock alarm off).
+New beside the move, for tests through the front door: `looked=` (called after each look), `last_beat`, `running`, and
+`format_held_stacks` (was `_held_stacks`). `sys._current_frames` is read through the new confinement module
+`threetears.observe._cpython_internals`. Its tests time out on a thread (`pytest.mark.timeout(method="thread")`): a
+SIGALRM timeout would leave the watchdog no alarm for its dump.
+
+### core: every process knows every declared collection table
+
+**Added:** an entry-point group, `threetears.collections`: each package lists the modules defining its collection
+classes in its pyproject (`[project.entry-points."threetears.collections"]`; an entry needing an extra names it, as
+`threetears.mcp.rbac [grants]`). `threetears.core.collections.load_declared_collections()` imports every listed module
+once (BuildOnce) and records their tables; the tool-pod bootstrap and the registry server call it at start, before
+serving, and consumers call it at theirs. The tenancy, write-generation and L2-first registries were complete only
+for the classes a process happened to import: the hub never imported `MemoriesCollection`, so `memories` answered
+undeclared and a user merge's record went out under `_all`. Listed here: core, agent-acl, agent-memory, agent-skills,
+agent-tools, agent-wake, channels, conversations, datasources, mcp, registry, scheduled-jobs, scrape.
+
+**Fixed:** the loader read a listed module's collection classes off its attributes, so a factory's classes (named
+for the module, held in a dict) declared nothing: reports' `pod.tables` recorded none of its 27 tables. It now reads
+them off the class tree by `__module__`.
+
+**Changed:** a registry lookup for a table no listed module declares (`tenancy_of_table`, the new per-table
+`has_write_generation` and `written_l2_first`) keeps its fallback this release, but logs at ERROR once per table and
+lookup and counts `threetears_undeclared_table_total{table, lookup}`. Next release it is refused
+(`test_an_undeclared_table_is_refused`, strict xfail until then). `tables_written_l2_first` is now private;
+`written_l2_first(table)` is the lookup.
+
+### agent/acl: one object per equal access shape
+
+**Added:** `AccessShapeInterner` (`threetears.agent.acl`), beside `AccessShape`: `intern(shape)` hands back the one
+canonical object for every equal shape. Its shapes are immutable chunks replaced whole (a hit is a plain read; a new
+shape appends a chunk and merges equal-sized ones, O(log shapes) chunks): 50k distinct shapes add in 0.2 s, where one
+whole snapshot per new shape took 30 s. The hub's per-person shapes use it: 50k people over 500 shapes hold 10.2 MB
+interned against 57.3 MB not.
+
+**Changed:** `ShapeActors` kept its shapes in an `OrderedDict` changed in place on every read. It now holds two
+generations of the same immutable chunks, replaced whole: a shape named or read is young, and when the young
+generation holds half of `max_shapes` it turns old and the old one is dropped whole, so the least recently used still
+go first. A young read is a plain read.
+
+### core: the L1 fence holds no state a key
+
+**Changed:** the L1 fence (`_L1Fence`) kept a mutable activity record a key in flight, shared by every ticket on the
+key: per-key Python objects and mutable shared state (Pace, 2026-11-23: redesign, never waive). It now holds immutable
+values it replaces whole: a count of changes, its writes in flight as one packed batch
+(`threetears.core.packed_keys`, stdlib only, shared: one string a batch of keys, `NUL text NUL ...`; core imports no
+Arrow), the held tickets' keys as one more batch, and
+the changes recorded while a ticket is held as eras of at most 64 changes, each dropped whole once no ticket needs it.
+A write or eviction of one key no ticket holds is only counted, so a held read's check after 1,000 writes of other
+keys costs 0.2 us (a speed-budget test holds it under 2 us). A 33,786-key eviction is one recorded change, its batch
+made on the thread. Who may cache is unchanged;
+`_L1Fence.changed_many` takes the packed batch and its count.
+
+### core: the write buffer holds no dict or set a key, and the dict_state rule has no exceptions
+
+**Changed:** `WriteBuffer` kept a dict of pending writes and a set of claimed keys. It now holds a tuple of immutable
+runs sorted by key (keys one packed string, states one `bytes`), merged logarithmically, a key found by bisection, a
+claim the entry's state byte, an ack or removal a copy of its run's state bytes; each change replaces the tuple whole
+under the buffer's lock. What a drain claims, its
+order, and the claim's version guard are unchanged. The dict_state rule's two known-violation lists are deleted: it
+passes with no exception.
+
+### core: a folded table whose columns changed in place starts fresh; a reset record is a fresh start, not a lost log
+
+**Fixed:** a newer table list that adds (or drops) a column in place, with no recreate and no reset record, left the
+volume's full over the old columns: the writer kept folding onto it and copies took it. Now `DeltaFolds`' start starts
+such a table fresh (`why="schema_change"`, one read from L3) when its parts' fingerprints name other columns
+(`other_columns_parts`, `columns_hash`), and a copy's start from the volume waits for that fresh full, reading no L3
+(`volume_fulls_other_columns_total`, logged once per reason). A restarted writer meeting a reset record in the epoch
+log starts the table fresh (`why="reset"`) instead of recovering it by key as a lost log.
+
+### core: a load's intent record names its file unconfirmed before its first commit, beside its loading writer
+
+**Changed (Pace's ruling, 2026-11-23):** a hub that crashed after a load's commit and before any record left rows no
+record named. The broker now names the file unconfirmed before the load's first COMMIT, beside its writer beat's key
+(new optional field `unconfirmed_writer`, `EpochChange.unconfirmed_writer`; `advance_for_write(unconfirmed_writer=,
+repair=)`). The writer's `DeltaRecreator(writers=, generations=)` confirms such a record only once a later record of the
+table names the same file (answered `superseded`: the copy ends that wait with nothing heard and applies the later
+record alone, once) or the named beat is gone (`lost_writes.WriterBeats`: deleted by a clean stop or by the recovery
+that declared the writer dead); never by elapsed time; `pending` meanwhile, copies waiting with no L3 read. A copy's
+wait for an unconfirmed file has its own why, `file_unconfirmed` (it reused `key_not_in_file`), and moves to a later
+record naming the same file. A restarted writer's fold judges a file by its newest record. A tool pod opted in to delta
+files may read the `write-ledger.` beat keys of `{ns}-leases` (read-only, `WRITER_BEAT_KEY_SCOPE`). Mixed roll: a reader
+built before the field ignores it (a 0.95.0 pod reads a load naming no file, as before decision 43).
+
+### core: keyed reads of several key columns are read by their keys alone on YugabyteDB
+
+**Changed:** `read_keyed` and `read_keyed_arrow` no longer bound a batch of several key columns to each column's
+distinct values (`t."a" = ANY(...)` beside the keys) on YugabyteDB: there the bounds joined the batched nested loop's
+index condition and cost ~50 ms of YSQL CPU a 1,000 keys (50,000 composite keys: 2.4 s, now 0.21 s on the test pool;
+1,000 prefixes naming 30,000 rows: 1,020 ms, now 37 ms). PostgreSQL keeps them (its prefix reads' index condition).
+Full keys, prefixes, locked reads and the null-safe split alike; `read_keyed_statements(..., yugabyte=True)` writes
+the YugabyteDB form for a reader with no 3tears core.
+
+### core: a failed load request's delta file is named unconfirmed; copies wait for the writer to confirm it from L3
+
+**Changed (ruling C, 2026-11-23):** a `load_files` request of a table that opts in to delta files that fails after
+committing some rows (a transaction per 50k) is recorded with its file named unconfirmed: a new stored field,
+`unconfirmed_delta_file`, read as `EpochChange.delta_file` with `delta_file_unconfirmed` set. A reader built before it
+ignores the field and reads the record as a load naming no file, so it never applies the file. A copy never applies
+an unconfirmed file nor reads L3 for it: it waits, as for a lost file (decision 29), and asks the writer, whose
+`DeltaRecreator` reads that request's keys (from the file, Arrow) from L3 by key, once, writes the file again under its
+name holding exactly what L3 holds (a key L3 lacks a delete marker), marked confirmed (`DeltaKeys.confirmed`,
+`DeltaTable.confirmed`), and tells its fold (`DeltaFolds.confirmed`), so the fold holds the rows that committed; a
+restarted writer folds a confirmed one from the log. A direct pool names the file unconfirmed itself; a pod writes no
+record of its own for a failed request (its broker owns it: `threetears_load_requests_failed_total{owner}`), a cancel
+with no answer none at all. A copy of an opted-in table refuses a record naming no file (an older writer's or broker's)
+instead of reading its prefix from L3: counted in `copy_follower_partition_refused_total`, logged, and it waits for the
+writer's full when it loads the table from the volume.
+
+### core: a table the copy loads from the volume never makes a checkpoint due from the change notes
+
+**Fixed:** an epoch a `CopyFollower` took from the change notes on a table in its `fulls=` made a checkpoint due a
+quarter note fence later and set `copy_checkpoint_notes_unsaved_age_seconds`, though no checkpoint holds that table
+and a start loads it from the volume's full, never its notes. Only the tables the checkpoint holds keep that trigger.
+
+### core: the writer rebuilds and recovers a table with NUMERIC or enum columns
+
+**Fixed:** `DeltaFolds.start` and its rebuild and recovery of a full refused any table with a `NUMERIC(p, s)`, enum or
+vector column ("column_type=NUMERIC_TYPE requires both precision and scale"): they built a `Column` from the type tag
+alone. They now type the columns from the tag without making a `Column` (all the rail's Arrow types read), so the
+writer's start publishes the full (decision 14). The values round-trip exactly through fold, rebuild and recovery.
+
+### core: delta files' save, fold, volume and check metrics
+
+**Added:** metrics for the delta files' dashboard row: `delta_file_save_seconds{where}` (a write's save, observed as it
+completes), `delta_fold_round_seconds{outcome}` (each writer fold round), `delta_files_volume_bytes{table}` (the current
+full's parts plus the deltas the fold holds unfolded, from the sizes its worker already measured: no directory walk),
+`volume_fulls_fingerprint_check_seconds{outcome}` (a copy's check of a part against the full's fingerprint, counted in
+`copy_follower_drift_checks_total`), `volume_fulls_part_checks_total{outcome}` and `volume_fulls_part_check_seconds`
+(a copy's checksum and row-count check of each part it loads: ok, unreadable, missing, rows_differ) and
+`delta_files_start_checks_total{outcome}` (the start check of the directory: usable, unset, not_absolute, missing,
+not_directory, not_writable).
+
+### epoch: a follower's partition reads made from its row reads by the key's lead
+
+**Added:** `threetears.epoch.lead_slice_reads(reads, leads)`: per table, the partition read `RowFollower` requires
+(decision 33) for a follower whose row read takes its key's lead: a slice is read by the prefix's lead value, and a
+prefix without it is refused. The hub's six followers build theirs with it.
+
+### core: the writer rebuilds a missing or reset full from L3, and is told each commit's generations
+
+**Added:** `CallerTransaction.committed_generations`: the generation token the commit wrote per table, once it has
+landed: through the L3 broker the tokens the `l3.tx.commit` reply named, on a direct pool those the advances its
+settling made (`broker_generation.collecting_advanced_generations`); empty for a rollback or a failed commit. A writer
+calls `DeltaFolds.committed(tx.delta_files, tx.committed_generations, version=)`.
+
+**Added:** `DeltaFolds.start(l3, generations, version=)`, called at the writer's start under its write lease: each
+folded table the current full on the volume lacks (no full: a lost volume, a new environment; or a full without the
+table) is read from L3 once (declared `cold_start`), written beside the full as it is read, split into a part a state
+with the keep rule applied and published at the writer's term in a worker process; its delta files saved before the
+read that no manifest in use names are dropped. The generation is read before the rows. A table with no generation yet
+is rebuilt before the round its first commit starts. `DeltaFolds.start_fresh(table, why="reset" | "schema_change")`
+starts a reset or recreated table fresh the same way (`schema_change` declared as such), its old deltas and parts
+dropped and never folded meanwhile. A writer below the current term reads and publishes nothing; one whose lease is
+taken during its read is refused at the publish and deletes only its own files. Counted in
+`delta_fold_rebuilds_total{table, why, outcome}`. `FoldedTable.kinds` carries the column types it reads by.
+
+### core: a commit too big to list its rows is applied from its whole delta file
+
+**Changed:** a keys-unknown epoch record that names its delta file has its keys named from the file
+(`read_delta_file_keys`, its key columns alone read), each applied stamped with the epoch, instead of from the change
+notes; a copy follower of the table stages every row and delete marker of the file onto its own rows, reading neither
+the notes nor L3. A follower restarted from a checkpoint older than the notes' coverage now catches up instead of
+staying behind as `notes_not_covered`. A record naming no file, or a file the volume does not hold (logged at
+WARNING), is named from the notes as before. A key heard at several records of one commit (each names its one file)
+is applied from the file once, and a file is read once a pass.
+
+### core: a delta file never guesses what the database decides
+
+**Added:** a column whose `server_default` is a fixed literal of its own type has that value written into a delta
+row that leaves it out (`TableSchema.delta_file_defaults`); applied, a new row takes it and a held row keeps its own,
+as the database does. `check_delta_file` is public, for a broker to check a commit's delta file names.
+
+**Changed:** `TableSchema(delta_files=True)` is refused at declaration for a default the database computes (an
+expression, a function, a sequence, a type-changing cast, a timestamp literal), a tsvector column, a `cas_column`, or
+L2 order columns: a delta file is written before the commit and cannot know the database's answer.
+
+### core: the writer folds each state's delta files into the full
+
+**Added:** `DeltaFolds(root, [FoldedTable.of(schema, scope=...)])` (`threetears.core.collections.delta_fold`). The
+writing load calls `committed(tx.delta_files, generations, version=)` after each commit of its opted-in tables; it
+never waits and never raises for a fold. A round runs in a worker process (`ProcessWorkers`): each delta file's bytes
+are shared among its states by rows, and a state whose bytes since its last fold reach half its part's size (at its
+first delta, with no part) gets a new part: the old part plus each delta's rows of the state merged as L3 merged them
+(`apply_delta_row`), newest per key, then the table's keep rule. A delta holding only the state that the fold keeps
+exactly is named as the part, no row copied. The round publishes a manifest at the write's version (`ScopeEpochs.begin`'s,
+the writer's term), deletes covered deltas and the files `deletable_full_files` lists, and sweeps orphans of its tables
+saved since it started. A round that fails is logged and counted (`delta_fold_rounds_total{outcome}`) and its files
+are folded by the next commit's round; a table no full holds yet is left for the writer's rebuild. `TableSchema.delta_keep`
+declares the keep rule, a `DeltaKeepRule` subclass (`threetears.core.collections.delta_keep`). `sweep_orphan_delta_files`
+takes `since=` and `tables=`.
+
+### core: a copy follower applies an opted-in table's changes from its delta files
+
+**Added:** `FollowedTable.delta_files` (`FollowedTable.of` takes it from `TableSchema.delta_files`). A `CopyFollower`
+keeps the epoch each key of such a table was heard at, reads the epoch's record for the delta file it names, and
+stages the key's row as the copy holds it with each of its epochs' changes applied in order (`apply_delta_row`): no
+statement reaches L3. A key left out of a change (its scope moved while the pass read) keeps its epochs and is staged
+again from its files. A key whose file cannot be had is read from L3 by key as before, counted in
+`copy_follower_delta_file_fallback_keys_total{table, why}` (`file_missing`, `key_not_in_file` and `record_missing`
+logged at WARNING; `no_file_named` and `no_epoch` at INFO). A table that does not opt in is unchanged.
+
+### core: an epoch record names its commit's delta file
+
+**Added:** `EpochChange.delta_file` (optional; `epoch_change_body(delta_file=)`) names the commit's delta file of the
+table, `<table>/<write id>.arrow` under the delta files' directory; a name of any other shape is refused. Every record
+of the commit names it, the runs of a commit too large for one record included. A `CallerTransaction` whose commit
+landed names its files (`broker_generation.naming_delta_files`): a pod's `l3.tx.commit` carries them as
+`DELTA_FILES_FIELD` (`{table: name}`), for the hub's broker to write into the records, and an advance a process records
+itself (`advance_for_write`, the epoch log's `advance_with_change(delta_file=)`) names them. A commit that did not land
+names none. Expand-then-contract: an older reader ignores the field, an older broker ignores the request field, and
+a record naming none is stored byte for byte as before.
+
+### core: a table can opt in to delta files, saved before each commit that writes it
+
+**Added:** `TableSchema(delta_files=True)` opts a table in: every `CallerTransaction` commit that writes it saves the
+rows written and a delete marker per key deleted as one Arrow IPC file per table (zstd inside), under
+`THREETEARS_DELTA_FILES_DIR` (the shared volume), BEFORE the commit, written under a temporary name, flushed and renamed
+(`threetears.core.collections.delta_files`). The commit refuses (`DeltaFileRefusedError`, rolled back) when a key it
+enrolled has no row or marker recorded, when it deletes key prefixes of the table, or when no directory is configured;
+writes that cannot record their rows (`load_files`, `bypassing_write`, a store write outside a caller's transaction)
+are refused on an opted-in table. `CallerTransaction.delta_files` names the files saved, for the commit's epoch record.
+Off by default: a table not opted in writes as before. `rail_arrow_types` now lives in `schema_backed` (still imported
+from `complete_copy`).
+Each row of a file names the columns its write set (`_3tears_written`, an index into the column sets the file's
+metadata lists), the `DO UPDATE SET` list 3tears generated for it (`schema_sql.upsert_set_columns`, the bulk statement's
+`bulk_update_columns`); `delta_files.apply_delta_row` merges a file's row into the row held as L3 merged the upsert: a
+column the write left out keeps its value, `date_created` keeps the held row's.
+
+### core: a full on the delta-files volume, and a copy that starts from it
+
+**Added:** `threetears.core.collections.volume_fulls`: a full of the tables that opt in to delta files is one Arrow IPC
+part (zstd) per (table, state) plus a manifest naming each part's file and the version it is current to, under
+`THREETEARS_DELTA_FILES_DIR/.fulls/`. Manifests are named by the writer's term and a sequence
+(`full-<term>-<seq>.json`); readers take the highest term, then the newest sequence, so a stale writer's later manifest
+is ignored. `publish_full_manifest` writes under a temporary name, flushes and renames, never overwriting, and refuses
+a term below the current one (`StaleTermError`); a delta file may be named as a part. `deletable_full_files` lists what
+the writer may delete: never the current or the previous manifest's files. `CopyFollower(fulls=VolumeFulls(...))`
+starts the opted-in tables from the current full (each part's version reported in `StagedFull.versions`); with none
+published it waits, its status `waiting for the full`, and never reads L3. Tables not opted in start from the NATS
+checkpoint as before (`CopyCheckpoints.table_names` may not overlap the fulls').
+
+### core: a copy follower checkpoints an epoch taken from the change notes before its notes can go
+
+**Fixed:** a reports pod restarted after a busy night stayed behind for good (`notes_not_covered`): a commit too large
+to record its keys reaches the copy from the change notes, but its few rows never made a checkpoint due, so a restart
+loaded the checkpoint from before it and found the notes emptied. `CopyCheckpoints.due()` is now also true once the
+oldest epoch the follower applied from the notes since the last checkpoint is a quarter note fence old (the notes
+answer for at least half a fence from a bracket's start); the follower asks again at that time when nothing else is
+applied. `CollectionRegistry.take_notes_resolved` hands the follower each table's oldest such bracket.
+`BEHIND_REASONS["notes_not_covered"]` now says what ends it for a follower started from a checkpoint.
+
+**Added:** `copy_checkpoint_notes_unsaved_age_seconds{base}`: seconds since the oldest epoch taken from the notes that
+no checkpoint holds yet, 0 when none. `CopyCheckpoints(note_fence=)` (default `DEFAULT_NOTE_FENCE`).
+
+### core: a lost epoch advance is announced by its writer's backstop; the write marks are gone
+
+**Removed:** the write-mark queue's trigger, function, reader and reconciler (`threetears.core.collections.write_marks`,
+`WriteMarkReconciler`, `install_write_mark_triggers`, `own_write_marks_sql`, `CollectionRegistry.set_write_marks_schema`,
+`give_switched_tables_their_trigger`). Every write to a switched table paid a per-row trigger (on YugabyteDB about three
+times an upsert, its batched existence check defeated), a mark inserted and later deleted, and a read and clear after
+each commit; and the reconciler raced writers, re-advanced their commits and re-recorded an old operator reset, so every
+follower read the table whole (2026-11-22). Coordination migration v006 drops every mark trigger and the function;
+`collection_write_marks` stays, empty, for older replicas mid-roll, until 0.96.0.
+
+**Added:** `threetears.core.utils.write_ledger` (`WriteLedger`, `process_write_ledger`,
+`write_ledger_connection_class`): each process keeps, in memory, the start of every open L3 write and of each one
+ended in the last 60 s; its watermark bounds the notes of any write that may lack its advance. `advance_recording`
+hands an advance that fails after its commit to the ledger. `threetears.core.collections.lost_writes.WriteBackstop`
+retries those until they land, publishes the watermark to the `leases` bucket every 5 s, and, under a lease,
+announces a writer stale for 30 s from the change notes of its window (named rows, or keys unknown with the window as
+the bracket; a whole-table note re-recorded only when inside the window), then deletes its key. `MigrationRunner(announcer=)`
+announces each run's window the same way. `tables_switched_by_trigger` now reads the change-note trigger, and the
+runner refuses a declared switched table left without one. Zero L3 writes a commit for the backstop.
+
+**Fixed:** `noted_rows_since` dropped every whole-table note on its named-rows path since 6a31e38aa (it compared the
+answered row's `noted` column, which is TRUE, with a time); the window's bound is now in the statement, and it takes
+`until=`.
+
+### agent-acl: a role assignment ensure that meets YugabyteDB's conflict answers the winner
+
+**Fixed:** `RoleAssignmentCollection.ensure_group_role_assignment` let YugabyteDB's `SerializationError` out when its
+insert met a concurrent ensure's commit ("query layer retry isn't possible, READ COMMITTED transaction was aborted and
+some data was already sent to the user", kConflict on the natural-key index): about one race in three of twelve
+ensures on the integration YugabyteDB, and every hub replica runs the ensure at once at deploy. The insert is now
+tried again (up to 5 times, 5 ms doubling): the conflict aborted it, and the winner has committed, so the next try is
+absorbed and answers the winner, `created=False`. PostgreSQL never raises it there. **Added:**
+`threetears.core.utils.retry_serialization_conflicts`, the one retry of a re-runnable unit on SQLSTATE 40001
+(`threetears.core.testing.drop_schema` now uses it).
+
+### core, agent-acl: the visible-customer set within twice the statement it replaced again
+
+**Fixed:** `visible_customers` cost 2.0-2.4x the reached-CTE it replaced on the exclusive runner (bar 2x): of a 149 us
+call, writing the walk's statement took 16 us and the Python over its six rows 27 us, against the old statement's
+72 us. `read_reached` with `depth` now writes a walk's statement once a call shape (every argument as given, the first
+rows' bound pins by their shape), each call binding its own pins; `visible_customers` decodes a role once a call and
+walks the wall once for every customer no membership edge names. Now 1.60-1.67x; the set it answers is unchanged.
+
+### core: a bulk writer's change notes reach the ring in one insert at its commit
+
+**Added:** `note_buffer_open_sql` and `note_flush_sql` (`threetears.core.ddl.change_notes`), and
+the ring's functions behind them. A writer that opens the buffer in its transaction has each row's note written by the
+table's own trigger into its connection's buffer (a temp table) instead of the ring, and moves them into the ring with
+one insert just before its COMMIT. A flagged COMMIT without the flush fails on the buffer's guard
+(a deferred foreign key), so no row commits without its note. With no flag the trigger writes into
+the ring row by row, as before. WHY: on YugabyteDB a note inserted into the ring a row is a distributed write a row:
+a 1000-row copy of a pod's 34-column table 471 ms against 29 ms bare, 103 ms buffered; an upsert moving an
+invalidation column 1402 / 203 / 684 ms (YugabyteDB 2026.1, median of 5). The notes are the trigger's own, note for
+note, so followers' keyed catch-up, a lost write's recovery and a restore after a NATS loss read what they read
+before. Rollout: the trigger body gains the buffer's branch under the same names; an older body notes a flagged write
+straight into the ring and the flush moves nothing, so each row is noted once whichever body a table has.
+`docs/writing-to-l3-on-yugabytedb.md` holds the measurements and the rules.
+
+### core: an operator can forget tables in a copy follower's checkpoint
+
+**Added:** `CopyCheckpoints.forget(names)`, an operator's reset (`@operator_reset`, never automatic). It drops the named
+tables from the newest and the previous checkpoint (the pointer moves by compare-and-set under the writer's lock) and
+retires the parts only they named, so the next start reads each whole as its cold start, its mark taken at the log's
+head, and loads every other table from the checkpoint. WHY: a follower behind on a table (`keys_unknown`: an epoch
+recorded with no notes bracket by a broker before the fix; or `aged_out`) applies nothing and writes no checkpoint,
+and a restart from the checkpoint walks the log from the same stale mark and is behind again. A reset that truncates
+the table does not help: the mark stays at the hole. When every replica of a pod is behind, only a start that sees
+the table for the first time comes back. Returns None when there is no checkpoint, or another replica holds the
+writer's lock or moved the pointer meanwhile; refuses a table the copy does not hold.
+
+### datasources: a partitioned read of named parts can be bounded by conditions, held to the caller's counts
+
+**Added:** `where` on `read_partitions` and `read_partitions_arrow`: trusted conditions (`threetears.core.keyed.Fragment`,
+each written from `$1`) in every statement of the read (the page starts, the pages, a cut page's count, the
+part-by-part fallback), so only the rows they name are read and held to `counts`. For named parts only, without
+`prove` (the fingerprints name no condition); refused otherwise. WHY: a count taken before the read holds the rows
+as they were; the whole part read later holds the rows appended since too, and the read was refused. On the
+election replay of 2026-11-21 every cold start of the AP snapshots was refused so, all night. Bounded by the newest
+stamp the count saw, the read holds exactly the counted rows; the rows appended after are past the load's mark.
+
+### core: a transaction whose caller is cancelled during `l3.tx.begin` leaves no session open
+
+**Fixed:** the hub opens a session when it reads `l3.tx.begin`; a caller cancelled before the answer arrived never
+learned the `tx_id`, so nothing ended the session and the hub held it, with its pooled connection, until its idle
+sweep rolled it back a minute later. On the election replay of 2026-11-21 nearly every failed load left one so: the
+load's failure cancelled its other states, one of them waiting on a begin (the hub's `idle>60s` rollbacks, each
+session's id stamped within milliseconds of the failure). `_ProxyTransaction.__aenter__` now shields the begin: on
+cancellation the begin runs to its answer and the session it opened is sent `l3.tx.rollback`; the caller's
+`CancelledError` is raised as before.
+
+### core: an Arrow upsert or delete sends at most `BULK_MAX_ROWS` rows a request
+
+**Fixed:** `save_arrow` and `delete_arrow` cut their requests by bytes alone, so a 5,000-row page went to the hub as
+one request, which the hub merges as one statement under the transaction's statement timeout (the rail's five
+seconds). A staged upsert costs ~1.16 ms a row on YugabyteDB at 179 columns (the hub's own measure), so that
+statement ran ~5.8 s and was cancelled (`QueryCanceledError`) on the election replay. An upsert's or a delete's
+request now carries at most `BULK_MAX_ROWS` (1,000) rows, as `save_rows` and `delete_rows` bound a statement. A copy
+is still cut by its bytes alone, as `save_rows` cuts a copy on the rail.
+
+**Added:** `max_rows` on `save_arrow`, `delete_arrow`, `ArrowWritingStore.write_arrow` and
+`_ProxyConnection.write_arrow_rows`: the most rows one request carries, at least one.
+
+### models: the current OpenAI and Anthropic models are registered with their prices
+
+**Added:** capability entries for `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna` (OpenAI) and
+`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` (Anthropic), registered on `threetears.models`' import
+path, so `get_capabilities(<id>)` prices their calls: USD per 1M tokens, input/output, from OpenRouter's catalogue of
+2026-11-20: sol 2/10, astra 8/40, terra 1/5, luna 0.10/0.50, opus 4/20, sonnet 2/10, haiku 0.10/0.50. Each declares
+`accepts_temperature=False`: all seven refused a temperature on the live APIs that day. `gpt-6.2-sol` also refuses
+`max_tokens` (it takes `max_completion_tokens` only); no capability field carries that yet, so it is recorded in a
+comment at the entry. Context windows, output caps, vision and reasoning settings were not verified, so they stay
+`None`.
+
+### core, epoch, nats: a change-log read a pod's tenants cannot make is a wiring error, said at ERROR
+
+**Changed:** a pod's change-log reader that names no key for a table (a pod of no schema asked for a schema table), or
+whose key the broker refused (the pod's schema is not the one its host grants), raised `GenerationUnavailableError`,
+which a collection treated as an outage: a rate-limited warning, and a refused read waited to the broker's deadline
+every time. It now raises `threetears.core.exceptions.ChangeLogKeyRefusedError` (a `GenerationUnavailableError`,
+naming the table, the keys and the tenants), remembers the table, and answers later reads of it at once while the
+client still holds the refusal (a reconnect or a renewal's successor clears it, since a new credential may name the
+key; a pod whose tenants name no key for the table is refused for the reader's life). A
+collection logs it at ERROR once per table with the keys, the tenants and the fix, and counts each read it answers
+from L3 (`threetears_collection_change_log_refused_reads_total{table}`). A real outage keeps the warning.
+
+**Added:** `threetears.nats.KvReadRefusedError` (a `KvError`), raised by the change log for a read the server refused:
+the request went unanswered and the client heard the permissions violation on its subject. `NatsClient` records each
+subject the server refused a publish on (`NatsClient.publish_refused_since(fragment, since)`), the only place a
+refusal is visible, and clears the record when a new credential takes over. `FakeChangeLog` raises it for a key outside `granted_reads`.
+
+### core: every table schema an owner declares among its own tables declares `TENANT_BY_SCHEMA`
+
+**Fixed:** `scope_epochs_schema()` declared no tenancy, so a pod's change-log reader read `scope_epochs` as
+undeclared, under `_all.scope_epochs.e`. A tool pod of a provider space (`PodTenants(schema="ns_<hex>")`) is granted
+`s-ns_<hex>.>` and the access tables' `_all` keys, so that read was refused; and the hub's broker writes the table's
+changes under `s-ns_<hex>`, so an `_all` reader would have missed them anyway. It now declares
+`tenancy=TENANT_BY_SCHEMA`, as `source_tokens_schema()` already did, and the reader asks for
+`s-ns_<hex>.scope_epochs.e`. The four coordination tables' schemas (`COORDINATION_TABLE_SCHEMAS`) declare it on the
+schema too, where an owner declaring them reads it; their classes read it from there (they declared it on the class
+before, so their tenancy, and the change-note trigger their migration renders, are unchanged).
+
+**Enforced:** `tests/enforcement/test_owner_tables_declare_tenancy.py` walks every `TableSchema(...)` in a package's
+source and fails on one that declares no tenancy, unless it is the schema of a class that declares one, or is listed
+with why no owner declares it (the L1-only tables of `VersionedAnswers` and `AccessShapeAnswers`, and the hub's
+`datasource_customers`).
+
+### agent-tools: a tool pod reads the epoch change log under its own tenants, never the `*` wildcard
+
+**Changed (breaking for a direct caller of `build_tool_pod_collection_stack`):** a tool pod's generation source read
+the change log as a platform service, through `*.<table>.e`. The hub now grants each pod only its own change-log keys,
+and NATS matches the literal subject, so a per-tenant grant can never admit that wildcard: the read would wait to its
+deadline. `build_tool_pod_collection_stack` takes a required `tenants: PodTenants`, and the pod's reader asks for exactly
+the keys its grant names: `s-ns_<hex>.<table>.e` for a table in its own provider space, `_all.<table>.e` for the
+access machinery (groups, group_members, roles, role_assignments, namespaces). `None` (every tenant) is refused with a
+`TypeError`. Pass `tenants=PodTenants()` for a pod that owns no space, `PodTenants(schema=<its ns_<hex>>)` for one
+that does.
+
+`ToolServerBootstrap.install_collection_stack`'s connected callback awaits a new hook,
+`ToolServerBootstrap.collection_tenants(server, nats_client) -> PodTenants`, then wires the stack once
+(`wire_collection_stack`). The default is `PodTenants()`: `_all` keys only, and a schema table is refused
+(`ChangeLogKeyRefusedError`) rather than read through the wildcard. A host whose pod owns a provider space overrides
+the hook, never `install_collection_stack`, so the in-process-pod check and its `ToolPodConfigError` stay in the base
+class: the SDK's `ProviderToolPod` runs its hub handshake in the hook and returns `PodTenants(schema=<the schema the
+reply names>)`, which needs hub `d10d71d36` or later. A pod that owns two or more spaces runs as `PodTenants()` (a
+documented limit). Work that needs the built registry goes on a connected callback registered after
+`super().install_collection_stack(server)`; callbacks run in order.
+
+**Consumers that must move:** the geography pod (`14-eng-ai-bot-geography`, `GeographyToolPod`) and the client-delivery
+pod (`bl-eng-client-delivery`, `EvdToolPod`) own provider spaces but subclass `ToolServerBootstrap` directly, not the
+SDK's `ProviderToolPod`, so the SDK's hook does not reach them: on this release they read as `PodTenants()`, and every
+generation read of their own tables is refused and logged at ERROR (their reads were already refused by the hub's
+per-tenant grants, so this names the gap rather than opening it). Each moves its handshake into a
+`collection_tenants` override returning `PodTenants(schema=<the reply's schema_name>)`, or moves onto
+`ProviderToolPod`.
+
+**Added:** `threetears.core.namespaces.build_namespace_schema_name(namespace_id)`, the hub's spelling of a non-agent
+space's schema (`ns_<hex>`), beside `build_agent_schema_name`, so the hub, its auth callout and a pod share one.
+
+### enforcement: no-whole-reads counts an interpolated conjunct beside a key only in its own parentheses
+
+**Fixed (closes a gap in the gate):** a statement written as SQL was keyed by what the walk could see, whatever text
+was interpolated beside it, so `WHERE u.id = $1 AND {extra}` and a keyset page `WHERE {extra} AND (u.at, u.id) > ($1,
+$2) ... LIMIT 50` passed. But text interpolated bare may hold a top-level `OR`, which unbinds every predicate beside it
+and reads the table whole. Pace's ruling 2026-11-21: an interpolated conjunct the walk cannot see counts beside what it
+sees only as a whole conjunct in its own parentheses, `AND ({extra})` (or `NOT ({extra})`). Written bare (`AND
+{extra}`, `NOT {extra}`), inside parentheses it shares (`(a = $2 AND {extra})`), or as one branch of an `OR`
+(`({extra}) OR x`), it makes the read `unknown-predicate`, for reads, updates and deletes alike. So does one fused into
+a predicate rather than standing as all of one side of its comparison: `WHERE id = $1 {and_clause}`, `{extra} IS
+TRUE`, `NOT NOT {extra}`, `{a}{b}`. An interpolated column, value or name (`{col} = $1`, `k = {value}`, `t.{col}`) is
+no predicate and is judged as before. The fix at each site is the parentheses, or for a fused suffix, writing the
+interpolated conjunct as its own `AND ({it})`.
+
+The same reasoning closes the visible form: a level holding a top-level `OR` is now one disjunction, since SQL binds
+`AND` first. `WHERE k = $1 AND x = $2 OR flag = $3` reads `(k AND x) OR flag`, and is keyed only when every branch is
+(`k = $1 AND x = $2 OR k = $3 AND y = $4`); before, the `k = $1` in one branch keyed it, and `... AND id = $2 OR TRUE`
+passed. An `OR` in its own parentheses (`k = $1 AND (x = $2 OR y = $3)`) narrows as before.
+
+A read inside `source_change_read(unit="table")` is whole by its mark, so text it interpolates bare cannot widen it and
+it is admitted as before (`WHERE {cond}`, `WHERE x = 1 AND {cond}`). A read by the ids a source's runs record
+(`source_change_read(ids=...)`) beside a bare interpolation is not: those ids key nothing then.
+
+A keyset pager (`keyset_pages`) writes each `conditions` fragment in its own parentheses, and the walk now synthesizes
+its page the same way, so a fragment the walk cannot read no longer makes its purposed index read as unused.
+`holds_bare_interpolation` judges its predicate cleaned, as `judge_sql` does, so a parenthesis inside a literal or a
+comment neither hides nor fakes the parentheses an interpolation stands in.
+
+Unchanged: a visible non-key filter beside a key, the reviewed acl clause, the key generic code names (`{pk}`),
+sets spread into a 3tears filter builder (`**part.filters`, each its own `col IN (...)`), and keyed helpers' `where=`
+fragments. A helper ANDs each fragment inside its own parentheses, so a fragment holding bare text the walk cannot see
+is judged as one narrowing it cannot see: its own pins key nothing, the helper's `by` still does.
+
+**Added:** `threetears.enforcement.no_whole_reads.sql.holds_bare_interpolation`.
+
+**Changed:** the two sites in 3tears it named.
+- The change notes' page read (`_noted_keys_sql`) now writes its tenant and planner-restore conditions as `AND
+  ({tenant}) AND ({restored})`. Each is a fixed predicate the module builds, so the statement is unchanged.
+- A partitioned read's page (`threetears.datasources.partitioned_read`) wrote its key bounds fused, `AND
+  {lower}{upper}`. The statement now writes each bound in its own parentheses, and `_bound` answers the bare condition.
+  The text sent is unchanged.
+
+**Tests:** in `test_rewrite`, the `either` fixture's top-level `OR` is now keyed in each branch, so it still reaches
+the rewrite planner's own refusal rather than being refused first as the whole read it now is. In `test_walker`, the
+ok-runs arm of `_counted` (`status = '{_OK}'{role}`) is now `unknown-predicate` rather than `non-key-where`, since its
+role text is fused.
+
+### enforcement: no-whole-reads trusts an acl visibility clause only when it is tied to `threetears.agent.acl`
+
+**Fixed (closes a gap in the gate):** in a keyed read's `visible=`, the no-whole-reads walk trusted any `.fragment(...)`
+call and any call whose name was one of the caller-visibility builders, by name alone. A consumer's own class with a
+`fragment()` method, or its own function or method named `caller_visible_customer_clause`, passed unreviewed,
+whatever predicate it built. The hub had one such class, an OR across two columns over every customer's groups,
+which no longer exists.
+
+`visible=` now trusts two clauses, and only when the walk ties the call statically to `threetears.agent.acl`:
+
+- `<name>.fragment(...)` on `VisibleCustomers`. The name is a parameter annotated with the class exactly
+  (`VisibleCustomers`, `VisibleCustomers | None`, `acl.VisibleCustomers`, or a string spelling one). Or every
+  assignment of it is a call of `visible_customers(...)`, of the class, or of a module function annotated to return the
+  class exactly. The function binds the name no other way. A keyword column (`fragment(column=COLUMN)`) resolves as a
+  positional one does.
+- `caller_visible_customer_clause`, `customer_scope_visibility_clause` or `three_scope_visibility_clause`, alone or in
+  `Fragment.of(...)`, with its callee imported from the package.
+
+A name counts as the package's when it is imported from the package at module top level or under
+`if TYPE_CHECKING:`, reached through the package imported as a module, or defined by a module of the package itself.
+Anything else in `visible=` is an `unknown-predicate`. That covers:
+
+- a look-alike class, an unannotated parameter;
+- a union with another class or another module's `VisibleCustomers`;
+- a name rebound by assignment, loop, unpacking or walrus;
+- a local class or builder of the same name, or a builder method on any object.
+
+The hub's `test_no_whole_reads` passes under the new walker.
+
+Known-rejected (flagged, legitimate): a declaration assigned later, a method returning one, a helper handed a built
+clause.
+
+Accepted limits (coordinator ruling 2026-11-21): rebinding an imported name after the import, and shadowing a name
+in a comprehension, `lambda`, `except ... as`, `match` or `nonlocal` / `global`, are not caught.
+
+**Added:** `threetears.enforcement.no_whole_reads.helpers.REVIEWED_VISIBLE_RECEIVER` and `REVIEWED_ACL_MODULE`, the
+names the walk writes a tied clause onto. A source spelling either is itself a finding (`reserved-name`).
+
+The same tie now governs a builder's clause interpolated into raw SQL, bound (`clause, params =
+caller_visible_customer_clause(...)`, then `WHERE {clause}`) or written in place. Tied to the package, it reads as the
+reviewed keyed fragment. A consumer's own function or a method of the same name reads as the interpolation it is, an
+`unknown-predicate`. It was trusted by the builder's name.
+
+**Removed:** `threetears.enforcement.no_whole_reads.helpers.is_keyed_fragment`, the name test that path used. It has no
+caller left, in 3tears or its consumers.
+
+### agent-acl: a grant opens a customer's lists only through an action of the bound type's own
+
+**Fixed (security, narrows access):** `visible_customers` and `caller_visible_customer_clause` (and so
+`customer_scope_visibility_clause`, `three_scope_visibility_clause` and `visible_rows`) counted a grant whenever its
+role's bucket for the bound type was non-empty, whichever action the bucket held. A role holding only
+`{"customer": ["group.read"]}`, bound on a customer's `customers.<hex>` namespace, handed its holder that customer in
+every listing (agents, api keys, channels, groups, knowledge, ...) and every row of it through the clause, where a
+principal of the same customer with no grant saw nothing. A grant now counts only through an action of the type's
+OWN: one named `<type>.` (`customer.read`, `tool.call`), or a verb naming no type (`read`, `call`,
+`read_file_matching:**/*.yaml`), which acts on whatever type its bucket is. On every arm: a fleet-wide grant through
+an action of the listed type, a `type_customer` grant through one of its own type, a namespace grant through one of
+the namespace's type; `namespace_type=None` needs an action of its own type somewhere (a wildcard bucket's any
+action). Every role the hub and 3tears seed keeps the visibility it had (CustomerAdmin, CustomerMember, the datasource,
+channel, api-key, tool, model, memory, shared-agent and workspace roles, the storage and agent-data roles,
+PlatformBuiltinToolUser). What narrows: a role whose bucket holds only another type's actions -- the hub's
+GroupReader (`{"system": ["group.read"]}`) bound at scope `all` no longer opens every customer for a listing of no
+one type. The evaluator is unchanged: it still authorizes `group.read` on a namespace whose bucket holds it; only
+which customers' rows a grant lists narrows. **Added:** `threetears.agent.acl.types.action_acts_on_sql` (the rule's
+SQL spelling, held equal to the Python one on PostgreSQL and YugabyteDB) and `ACTION_ARGUMENT_SEPARATOR` (moved from
+`catalog`, where it was not exported). **Changed:** `permissions_act_on` counts an action only on its own type; it
+and `action_acts_on_sql` share the one definition in `types`.
+
+### agent-acl: a grant crossing customers opens no list the evaluator would not authorize
+
+**Fixed (security, narrows access):** `visible_customers` and `caller_visible_customer_clause` now apply the
+evaluator's cross-customer wall, on every scope: a grant counts on customer X's rows only when every
+membership edge from the caller to the granting group, the granting group and the role name no customer or X (the
+evaluator's `_filter_memberships` and `_walk_assignments`). Before, a customer-B group holding SharedAgentInvoker on
+customer A's `shared_agent` namespace showed B's users every list of A, though the evaluator refuses that grant; and a
+fleet-wide grant reached through a customer's rows opened every customer, where the evaluator lets it reach that
+customer alone (it now opens that one). A platform group with platform membership rows, the one shape the hub admits
+for a cross-customer shared-agent grant, is unchanged. `visible_customers`' statement reads each membership edge's
+customer, the granting group's and the role's; the clause joins `groups` (alias `vis_group`).
+
+### agent-acl: a grant whose group has no row opens no list
+
+**Fixed (security, narrows access):** `visible_customers` and `caller_visible_customer_clause` no longer count a
+grant whose group row is absent. The evaluator skips such a grant (an unresolved group, `_walk_assignments`); both
+readers left-joined the group, so its customer read as None and the grant counted as a platform group's. The schema's
+foreign keys from `role_assignments` and `group_members` to `groups` forbid the state in a migrated database; the
+readers now agree with the evaluator without leaning on them. The clause inner-joins `groups`; `visible_customers`'
+statement reads the group's id beside its customer (`group_row_id`), and a consumer's double of that read answers it
+too. The edges into such a group still carry the membership walk, as the evaluator's walk reads no group row.
+
+### datasources: a catalog read leaves out a table in a schema its login cannot use
+
+`list_tables`, `list_columns` and `table_hashes` keep only the tables the datasource's login can
+SELECT. On Redshift, `has_table_privilege` raises `42501 permission denied for schema` for a table
+in a schema the login has no USAGE on, and `SVV_TABLES` lists such tables anyway, so one schema
+failed the whole read (the `ots` login and `geospatial_data`, 2026-11-19). The table check now runs
+only inside a `CASE` on the schema's USAGE, and those tables are logged as left out. On
+PostgreSQL and YugabyteDB the same table was listed as readable, since its grant answers true while
+every read of it fails; the check there now requires the schema's USAGE as well.
+
+### datasources: `warehouse_arrow_types` reads a Redshift late-binding view's columns (breaking)
+
+**Fixed:** `warehouse_arrow_types` read a relation's columns from `information_schema.columns`, which on Redshift
+holds none of a late-binding view's (`WITH NO SCHEMA BINDING`, what dbt's `+bind: false` makes of every view): over
+such a view it found no column, and a reader refused every load of it. On Redshift it now reads `SVV_COLUMNS`, which
+holds a table's, a bound view's and a late-binding view's columns alike. Every column both catalogues held for the
+ots login on 2026-11-19 had one spelling in both; a table's `time with time zone` column, which `SVV_COLUMNS` spells
+`timetz`, is text as before. A live read-only test reads the warehouse's own late-binding views and compares a table
+of each column type the login may read across both catalogues. PostgreSQL, YugabyteDB and DuckDB read
+`information_schema.columns` by the same statement as before.
+
+**Added:** `relation_columns_sql(relation, *, dialect)`, public: the same catalogue statement with the relation's
+schema and name written in as quoted literals, in one pass (a `$2` inside a schema name stays that name), for a caller
+whose query binds nothing, such as an operator's check holding one login's fetch. A name holding a backslash or a NUL
+is refused with a `ValueError` naming the relation. Callers move onto it at their re-pin.
+
+**Fixed:** a bare relation name on DuckDB is looked up in `main`, DuckDB's own default schema, not `public` (both
+`warehouse_arrow_types` and `relation_columns_sql`).
+
+**Changed (breaking):** `warehouse_arrow_types` takes `dialect`, keyword-only and required: the dialect the
+datasource's statements are spelled in (a `threetears.core.keyed.Dialect` member; `dialect_of` over the datasource's
+`DatasourceReader` gives it), which names the catalogue it reads. The engine is the datasource's declared one, never
+learned by a statement failing; a plain string (`"redshift"`) is refused before any ask.
+
+### core: a shared Arrow reader lets go of a superseded version, and of files it kept to lend, without holding the event loop
+
+**Fixed:** a `SharedArrowStore` reader freed what a publish superseded all at once: one cascade of deallocations in
+C, during which no other thread can take the interpreter lock until the last array is freed. Two places did it.
+`MappedTables.close` dropped every mapped table of the version a reader let go of (and of a worker's version, and of
+a claimed result). An idle reader's files kept to lend its next read were dropped whole, under the reader's lock,
+when a publish left the current version naming none of them (and on its next read and its close). Cobalt dev's two
+reports pods stalled their idle event loops for 134 ms and 160 ms in the first (2026-11-19, 15:49Z), reached from
+`publish -> _tell_readers -> refresh`. Both now free one table at a time, a joined table before the parts it joins
+and out of the reader's lock, so the loop takes its turn between two. At the pod's size (2240 files of 200 columns, a
+publish replacing every part) the loop ran past the host's own idle loop by 62.7 ms letting a held version go and
+53.1 ms letting lent files go before, and by 11.6-11.7 ms and 11.7-14.0 ms after (`test_shared_arrow_let_go_loop.py`,
+a `loop_timing` budget of 20 ms).
+
+### enforcement: the no-whole-reads rule replays migrations in number order
+
+**Fixed:** `collect_schema` replayed a repo's migration files in their paths' text order, so `v1001_*` came before
+`v118_*`, and a v1001 drop of an index v118 creates left the index declared. Files are now replayed in natural order,
+each run of digits compared as a number (`v118` < `v185` < `v1001`).
+
+### agent-audit: a username's digest is an identifying audit detail
+
+**Changed:** `old_username_digest`, `new_username_digest`, `typed_username_digest` and `stored_username_digest` join
+`IDENTIFYING_DETAIL_KEYS` (and `PERSONAL_DETAIL_KEYS`): a username's keyed digest names its person (confirmable by
+guessing the name), and audit rows hold ids only. `publish_audit` and `persist_audit_event` refuse an event carrying
+one, at any depth, and `anonymize_details` masks one in a row written before. Producers at the consumers' release
+tips: identity only (`identity_core/auth/service.py` `typed_username_digest`, `stored_username_digest`;
+`principals/usernames.py` `old_username_digest`, `new_username_digest`), which drops them from its rows.
+
+### datasources: a `%` reaches Redshift's driver as the driver reads it
+
+**Fixed:** `translate_placeholders(sql, "pyformat")` (every Redshift statement) wrote each `$n` as `%s` and left every
+`%` as it was. Redshift's driver (`redshift_connector`), sent parameters, reads a `%` outside a quoted literal, a quoted
+name or a comment as its own: a lone one (a modulo, `g % 2`) was refused ("Only %s and %% are supported in the
+query"). Such a `%` is now written `%%`, and one inside a literal, a quoted name or a comment is left as it is, as the
+driver leaves it (`'Proposition: 40%'` reaches the warehouse unchanged); a dollar-quoted body, which the driver does not
+know as quoted, has its `%` doubled. A statement naming no placeholder is sent with no parameters, which the driver
+does not read for `%`: it is left whole. Read a token at a time as the keyed builders read it (`SQL_TOKEN`, now also
+from `threetears.core.keyed`).
+
+### enforcement: a `$1` or a `%` inside a literal is no parameter to the whole-read rules
+
+**Fixed:** the whole-read rewriter and checks found a statement's placeholders with a bare `$n` regex, so a `$1` inside
+a string literal, a quoted name, a comment or a dollar-quoted body (`'over $1 billion'`) was counted, renumbered and
+bound as a parameter: a fragment's literal came back rewritten, a read's next placeholder was numbered past it, and a
+guard's parameter could be paired with a column named inside a literal (`'geo = $1'`).
+Every reader (`rewrite`, `helpers`, `index_purposes`, `sql`) now reads a token at a time through the keyed builders'
+`SQL_TOKEN`, as `each_placeholder` does, and leaves such text, and any `%` in it, as written.
+
+### agent-tools, core: the resolvers and JWKS provider a `ToolServer` provisions ask the hub in its namespace
+
+**Fixed:** the object resolver, the engagement-scope resolver and the Hub JWKS provider a `ToolServer` provisions over
+its connection built their hub subjects (`hub.object.resolve`, `hub.engagement.scope`, `hub.jwks`) from the process's
+default namespace, so with two servers in one process the one not matching the default asked a namespace no hub
+answered (the hub's `hub.jwks` had no responder: the same class as the server's own subjects, fixed in this release).
+Each takes `namespace=` (the default when None) and the server gives them its own. **Added:** `Subjects.hub_jwks`,
+`hub_object_resolve` and `hub_engagement_scope` take `namespace=`.
+
+### core: a restore holds the event loop under 1 ms a turn on a slower host
+
+**Fixed:** a change-log restore appended the `COPY`'s chunks to one buffer bounded at 4 MiB, and the buffer's growth
+toward it (reallocated, its new pages touched) ran inside asyncpg's COPY-out turn: on brooks-5950x that turn held
+the loop 1.50-1.82 ms (PostgreSQL) and up to 1.43 ms (YugabyteDB), over the 1 ms bar the restore's loop test holds
+(it had passed on the faster runner it was measured on). The buffer is bounded at one page (1 MiB): every turn
+0.27-0.38 ms, and the restore's whole time unchanged (PostgreSQL 446-448 ms against 445-449; YugabyteDB 456-467 ms
+against 544-553).
+
+### core: `read_joined` answers its joined rows read-only, as the connection answers them (breaking)
+
+**Changed (breaking):** `threetears.core.keyed.read_joined` answers `dict[tuple, list[Mapping[str, Any]]]`: each joined
+row as the connection answers it (an asyncpg `Record` on a direct connection: read by name, `row["col"]`, `row.get`,
+`keys()`, never written), no longer copied into a `dict`. Why: on brooks-5950x (exclusive), 6,000 joined rows, the bare
+statement took 3.54 ms and the helper's own statement 3.32 ms, but a `dict` of each row 2.25 ms more: the read sat at
+2.0-2.1x its 2.0x bar. A caller that writes a joined row, or needs a real `dict` (`isinstance(row, dict)`, `**row`
+into a model, `json.dumps`), converts it there: `dict(row)`. `read_by_joined` still answers dicts (it builds each
+widened row itself), as do 3tears' own callers. Consumers: no call of `read_joined` in the hub, SDK, identity, admin,
+survey or reports release tips; the hub's `read_by_joined` calls are unchanged.
+
+### observe: `HealthServer.bound_port` is the port the listener bound
+
+**Added:** `HealthServer.bound_port` answers the port the server's listener bound while it runs (None before `start()`
+and after `stop()`), so a server configured on port 0 says which port the OS picked; `port` stays the configured one.
+A caller no longer binds a free port, closes it and hands the number over, a gap in which another process's connection
+could take it (the SDK's `test_health_server`, EADDRINUSE 1 run in 30). The start's log line names the bound port.
+
+### nats: an owner that reads a bucket mid-recreate by another owner declares it instead of failing
+
+**Fixed:** two owners declaring one bucket at once (two replicas of the declaring service) could fail one of them.
+Both found the stale bucket live on file storage; one deleted it to recreate it on memory, and the other's read of
+the live configuration landed between that delete and that create. The read answered not-found, which
+`reconcile_kv_stream` did not handle, so the declaration raised `KvBucketNotFoundError` (the integration suite's
+`test_two_owners_recreating_at_once_both_succeed`, in some runs). An owner whose read finds the bucket gone now
+creates it with the declared configuration, or, when the other owner's create lands first, reads that bucket and
+reconciles it. A declarer that does not own the bucket still raises. Pinned by
+`test_an_owner_reading_the_bucket_mid_recreate_of_another_owner_succeeds`, which puts the read in that window
+against a real broker.
+
+### agent-tools, nats: a `ToolServer` builds its subjects from its own namespace and never writes the process's
+
+**Fixed:** `ToolServer.serve` and every `publish_registration` called `set_default_namespace(self._namespace)`, and
+the server's other subjects read the process's default back. With two tool servers in one process on namespaces A
+and B, whichever registered last won it, and every subject built after without a namespace landed in that one (the
+hub met it as `NoRespondersError` on `intg_*.tools.discover`: a pod left over from an earlier test rebinding the global
+under a later one). The server now names its namespace on every subject it builds or checks (its call, probe,
+heartbeat, registration and discovery subjects, the result subject a caller hands it, and the hub subjects of the
+resolvers and JWKS provider it provisions, below) and neither reads nor writes the default. `NatsClient.connect` still binds the
+process default: one connection is one deployment's namespace. **Added:** `Subjects.tools_register`, `tools_discover`,
+`tools_heartbeat`, `tools_internal` and `tools_probe` take `namespace=` (the default when omitted), as
+`Subjects.audit_event` does, and `Subjects.tools_result_pod_wildcard`, `result_subject_prefix_for_pod` and
+`result_subject_is_owned_by_pod` take `namespace=` too.
+
+### agent-acl: `visible_customers` counts a grant only through a role that acts where its scope needs one
+
+**Fixed (security):** `threetears.agent.acl.visible_customers` read every grant without the role it binds: `is_all`
+came from `scope_type='all'` alone, and its `type_customer` and `namespace` grants had no role check. Any assignment
+at scope `all` -- a one-action system role, or a role with no action at all -- made every listing paging through it
+(the hub's group, membership and knowledge listings) fleet-wide: the leak #1276 closed in
+`caller_visible_customer_clause`, open still in this independent reading of the same set. The walk now reads each
+grant's role by its key (`roles` joined on `role_id`, and the bound namespace's `namespace_type`) and decides by the
+evaluator's own rule: a fleet-wide grant counts when its role acts on the listed type, a `type_customer` grant on the
+type when its role acts on it, a namespace grant when its role acts on that namespace's own type (a customer admin's
+grant on the customer namespace still opens that customer). `namespace_type=None`: a fleet-wide grant counts when its
+role grants any action at all, a `type_customer` grant when its role acts on the grant's own type. **Added:**
+`threetears.agent.acl.types.permissions_act_on` (`Role.actions_for`'s rule, which it and the method share,
+non-empty; any action anywhere for no type) and `decode_role_permissions` (how `RoleCollection` and `visible_customers`
+read a stored `permissions`; a double-encoded value decodes with or without the JSONB codec, as the SQL clause reads
+it). Held equal to the per-row clause over every scope and role shape on a real database
+(`test_query_visibility_roles.py`). A fixture seeding roles with no action (`'[]'`, `'{}'`) now sees nothing through
+them, as production does: the acl suites' fixtures seed a reader (`{"*": ["read"]}`).
+
+### core: a pool's workers name themselves (`process_name=`, `name_process`)
+
+**Added:** `ProcessWorkers(..., process_name=)` and `SharedArrowPool(..., process_name=)`: each worker names itself so
+as it starts, as `ps`, `top` and `/proc/<pid>/comm` say it on Linux (`prctl(PR_SET_NAME)`, cut to 15 bytes); None
+keeps the fork server's name, as before. Every worker the fork server forks has the server's command line, so the
+name is what tells one pool's workers from another's (an operator's fault aimed at one pool:
+`aibots cluster fault kill-process --name`). `threetears.core.processes.name_process(name) -> bool` names the calling
+process (a pool's own initializer, a consumer's own process); nothing off Linux, answering False.
+Moved from reports' `pod/workers.name_process`, which can call it at its re-pin.
+
+### interfaces, core, datasources: a `$1` inside a literal, a quoted name or a comment is not a placeholder
+
+**Fixed:** `renumbered` (every keyed helper moving a fragment's or a `Derived`'s placeholders past its own, through
+`ranked_order` among them) read any `$n` in the text as a placeholder, so a relation naming reports' California race
+'Proposition: 40 - Impose one-time wealth tax over $1 billion' as a literal was refused ("a fragment names $1 but
+binds 0 parameters"), and one binding parameters would have had the literal's text renumbered. A statement is now
+read a token at a time as SQL reads it (`threetears.interfaces.keyed.filters.SQL_TOKEN`): a quoted literal (with `''`,
+an `E'...'` with its escapes, `$$...$$` or `$tag$...$tag$`), a quoted name or a comment holds no placeholder. The same
+reading moves to every other site that moves or fills placeholders: `one_use_each`, `sqlite_numbered`,
+`literal_select`'s literals, `Pin.expr` and `Selected` (which refuse an expression naming a placeholder),
+`threetears.core.cache.duckdb_binds`, `threetears.datasources.drivers.sql_fragments.translate_placeholders` (which
+now also leaves a dollar-quoted body and a comment alone) and the no_whole_reads rewriter's SET expressions and guards. **Added:** `SQL_TOKEN` and `each_placeholder(sql, replace)`
+(also from `threetears.core.keyed`). **Removed:** `threetears.interfaces.keyed.PLACEHOLDER` (new in this release:
+read alone it is the bug), its one caller on `each_placeholder`.
+
+### core, nats: a copy's checkpoint asks for its whole room before its first part
+
+**Fixed:** `CopyCheckpoints.write` put its parts one by one, each asking the Object Store for its own room, so a
+checkpoint too big for the store was refused part way, after some of its parts were written, and those parts were then
+retired; the next write met the same. A write now reads and encodes all its new parts before it puts the first,
+holding them encoded (zstd Arrow IPC) until put, and asks `NatsObjectStore.require_room` once for them all:
+`ObjectStoreFullError` up front, nothing written. The copy is still read once a write (read twice, once to measure and
+once to put, every write would read and encode its rows twice); the cost is the new parts held at once, a whole
+write's (a cold start's) the size the checkpoint adds to the store: measured cold at the reports pod's copy size
+(2.89 GiB in the process, 15 M rows), 0.308 GiB encoded and the write's peak 0.115 GiB over the copy, under 2% of the
+pod's 16 GiB limit. **Added:**
+`NatsObjectStore.require_room(objects: Sequence[tuple[str, int]]) -> int` refuses several puts the store has no room
+for together (one `STREAM.INFO`) and answers the bytes they add as the server counts them. The store a
+`CopyCheckpoints` is given must answer `require_room` (a test's in-memory store too: reports'
+`tests/pod/snapshot_doubles.Store` at its re-pin). **Removed:** `threetears.nats.object_store.stored_bytes_of_put`
+is private (`_stored_bytes_of_put`): no consumer called it (reports never puts an export of its own; the ledger entry
+saying it would was stale), and `require_room` is its front door.
+
+### core: Arrow rows matched by a key without Acero (`threetears.core.arrow_keys`)
+
+**Added:** `threetears.core.arrow_keys` -- `key_codes`, `rows_named` (a left semi join's rows), `rows_not_named`
+(a left anti join's), `distinct_keys` (a `group_by`'s keys) and `last_rows` (the last row of each key) -- matches
+Arrow rows by a key of several columns in Arrow's hash kernels: each column dictionary-encoded, the codes combined
+into one int64 a key, then `is_in` or `np.unique`. Moved from reports (`aibots_reports.pod.arrow_keys`, SG1
+2026-11-18). Why: `Table.join`, `Table.group_by` and `Table.filter` given an expression each run an Acero plan whose
+answer is `DeclarationToTable`'s, which can be a null table with an OK status (Arrow 25.0.1); pyarrow's `Table` over
+it segfaults on first use (reports' loop_timing run of 2026-11-18 04:40). `rows_named` on a 28k-row part against
+382 keys of six columns: 0.53 ms on the calling thread (Acero's join 0.48 ms on Arrow's pool). Needs the `arrow`
+extra. **Fixed:** `DuckDBBackend.storage_arrow` keeps the last row of each key by `last_rows`, no longer a
+`group_by`. **Enforcement:** `tests/enforcement/test_no_acero_tables.py` refuses an Acero plan for a table in any
+package's source (`Table.join` with `keys=`/`join_type=`, `join_asof`, `group_by`, `pc.field`, `pyarrow.acero`).
+
+### nats, core, agent-audit: `NatsClientLike.ping`; `request_audit_anonymization` takes a `RawRequester`
+
+**Added:** `NatsClientLike` carries `ping(*, timeout=2.0) -> bool`, the health probe's round trip `NatsClient` already
+answers, and `threetears.core.testing.kv.FakeNatsClient` answers it (`answers_ping`, True until a test sets it False),
+so a holder of the whole client typed by `NatsClientLike` (survey's registry) runs its health probe with no cast.
+**Changed:** `threetears.agent.audit.request_audit_anonymization` is typed by `threetears.nats.capabilities.RawRequester`
+(it only sends `request_raw` through `ask_hub`), so a `NatsClientLike` holder or a scripted double passes with no
+ignore. Nothing changes at run time.
+
+### core: `exit_with_parent` watches the process that started the worker, not the parent it finds later
+
+**Fixed:** `threetears.core.processes.exit_with_parent` read the worker's parent when it ran, after the start had
+imported the worker's modules (1.6 s in the hub's read worker). A parent killed in that window left the worker adopted
+by init, which the watch then took for its parent: the worker never exited (the hub's
+`test_workers_exit_with_their_parent`, red 4 of 4 alone; hub 580f6e079 worked around it). Given no `serving`, the
+watch now names the process that started the worker by the pid multiprocessing handed over at the start
+(`multiprocessing.parent_process()`): the parent of a spawned worker, the serving process of one the fork server forked
+(which watched the server before, and so outlived a killed serving process unless `serving` was passed). A process
+multiprocessing did not start watches its parent, as before. The hub's own `serving=` workaround can stay or go.
+
+### core: `SchemaBackedCollection.delete_prefixes` deletes whole key prefixes at a cost the rows held do not set
+
+**Added:** `SchemaBackedCollection.delete_prefixes(prefixes, *, conn) -> int` deletes every row of some key prefixes
+(each the key's leading columns and their values, e.g. `{"state": "PA", "run_id": 7}`) on a `CallerTransaction`, and
+answers the rows deleted. No row is read back: the store sends one key-led `DELETE` a group of prefixes that differ
+only in their last column (`... WHERE state = $1 AND run_id = ANY($2)`), the same statements for 1,000 rows or
+100,000. The delete leaves ONE change note for the table naming the prefixes (the transaction's other writes are noted
+as before). When the transaction ends, the table is settled by the prefixes, as `load_files` settles a load's: this
+process drops it from L1 and its cached scans, a `CopyFollower` reads each prefix again as a key range, and the write
+generation advances once, its epoch naming the prefixes, so every following process does the same. A transaction
+that deletes a table's prefixes writes no row of that table by key (refused either way round: one epoch names rows
+or prefixes). Seams: `threetears.core.backends.protocol.PrefixDeletingStore`, `SqlL3Backend.delete_prefixes`,
+`CallerTransaction.enroll_prefixes`, `SchemaBackedCollection.settle_prefixes`,
+`threetears.core.ddl.change_notes.prefix_write_mark_sql` / `prefix_write_restore_sql`,
+`schema_sql.build_prefix_delete_sql`. On the L3 rail the pod sends `l3.tx.delete_prefixes` (new op of
+`Subjects.l3_tx`: the table and the prefixes, no SQL), which the hub's broker must answer: until it does, the call
+fails on the rail. The epoch-bypass rule counts a store's `delete_prefixes` called outside the collection.
+For reports' gone LSF runs (794 s on the 2026-11-02 replay: 23 runs read back and deleted row by row).
+
+### backup: `stream_stdout` and `pipe_through` answer an `AsyncGenerator`
+
+`threetears.backup.stream_stdout` and `pipe_through` are typed `AsyncGenerator[bytes]` (they always were async
+generators), so a caller that stops early can `aclose()` one, the call that kills the child, with no ignore. Nothing
+changes at run time.
+
+### registry: `CallProxy.start` takes a `CallProxyTransport`, `ToolCallClient` a `ProxyCallRequester`
+
+`CallProxy.start(nc)` takes `threetears.registry.proxy.CallProxyTransport` (the call subscription, `request_raw`,
+`publish_reply`, `jetstream_publish`, `jetstream_result_waiter`, whose waiter is a `ProxyResultWaiter`) and
+`ToolCallClient(nats_client, ...)` takes `threetears.registry.client.ProxyCallRequester` (its one typed `request`),
+instead of the whole `NatsClient`, which satisfies both. In-memory doubles now type-check with no ignore. Nothing
+changes at run time.
+
+### epoch: `EpochClient` takes a `KvPublisher`, `EpochListener` a `TypedSubscriber`
+
+`EpochClient(pool, nats_client)` takes a `threetears.nats.KvPublisher` (it opens the epoch KV bucket and publishes
+bumps) and `EpochListener(nats_client, epoch_client)` a `threetears.nats.TypedSubscriber` (it subscribes typed
+callbacks), instead of the whole `NatsClient`, which satisfies both. The in-memory `FakeNatsClient` now type-checks
+as either with no ignore. Nothing changes at run time.
+
+### core: a claimed result maps its files without a drive flush per file on macOS
+
+`SharedArrowStore.claim` (and every `pin=True` mapping, `MappedSegment`) maps each file through Arrow
+(`pa.memory_map`), its buffers resting on the map and the directory's pin together, in place of CPython's
+`mmap.mmap`, which on macOS calls `fcntl(F_FULLFSYNC)` on every file it maps (bpo-11277). A reports full start's claim
+of one result (2240 files, 1.98 GB) took 8.45-11.2 s that way, 0.49-0.51 s now. The pin is kept exactly as before:
+the directory's lock goes when the segment is closed and the last buffer over its files is freed. Linux (`/dev/shm`)
+flushed nothing on a map, so nothing changes there. Held by `test_shared_arrow_claim_cost.py`: a claim makes no
+Python `mmap` (counted), and a claim of 200 files of 0.9 MB, with another process writing beside it, takes within
+twice mapping them bare (`loop_timing`; 81.6-148x before on macOS, 1.11-1.21x now).
+
+### core: pool workers forked by a fork server, exiting with the serving process; readers first
+
+**Added:** `threetears.core.processes.start_worker_server(preload=())` starts multiprocessing's fork server and the
+resource tracker once and returns the `forkserver` context; `exit_with_parent(interval, serving=None)` also watches
+the serving process's pid. `SharedArrowPool(..., preload=())` and `SharedArrowPool.run(..., reader=False)`.
+**Changed:** `SharedArrowPool` starts the fork server as it is made, and every worker, first and replacement, is
+forked by it, never by the serving process (a spawn was a `fork_exec` of the whole process under the interpreter
+lock: 40-77 ms loop stalls mid-load, reports FR3). Each worker exits when the serving process dies, and the server
+after its last worker. At most `workers` jobs are given to the workers at once; a `reader=True` job takes the next free
+worker ahead of every background job waiting, first come first served within each, and `read=True` now leases the
+version current when the job gets its worker, not at submission. `ProcessWorkers` starts its workers through the same
+server and each exits with the serving process.
+**Consumers:** make a `SharedArrowPool` as the pod starts or on a thread (its first make starts the server); mark the
+jobs a client waits on `reader=True`. Reports can drop its own fork-server start (`pod/workers.WORKER_START`,
+`start_worker_server`, `cpu_limit.size_worker(serving=)`) for these.
+
+### registry: a call no endpoint took answers `TOOL_RESTARTING`, a code of its own
+
+**Changed:** when every endpoint the caller may use failed to take a call (a pod restarting: no responders, the
+connection closed, the durable result waiter could not open, no acknowledgement inside the accept window) the
+registry answers `TOOL_RESTARTING` instead of `TOOL_NOT_READY`. The call never ran, so a retry is safe, as before;
+the hub serves it as 503 with `Retry-After`. Its own code lets a timed caller retry it in seconds (the hub's
+scheduled tool calls) while still waiting out `TOOL_NOT_READY`, a tool that is loading for minutes. A pending
+endpoint still answers `TOOL_NOT_READY`; a tool with nothing to route to still answers `TOOL_UNAVAILABLE`.
+**Consumers:** a caller that branched on `TOOL_NOT_READY` for this case must take `TOOL_RESTARTING` too, and the
+hub needs its face for it (`error_faces`) before this registry runs.
+
+### models: the live Claude CLI test judges each `<q>...</q>` on its own
+
+The pool test's quote reader (`packages/models/tests/live/quotes.py`, unit-tested without the CLI) reads every
+quote alone, so commentary between two empty quotes is no longer failed as a leak (release run 41441569060).
+
+### core: CPU-clock timing helpers in `threetears.core.testing.calibrate`
+
+**Added:** `thread_cpu_seconds`, `CpuStopwatch` and `best_cpu_seconds` (the fastest of five awaits, each
+from a collected heap, the warm-up discarded; by default on the whole process's CPU clock), beside the wall-clock
+`best_seconds_interleaved`: a bound on an operation's own cost is a bound on CPU, not on how busy the machine is.
+Moved from survey's `tests/support/cpu_budget.py`.
+
+### datasources: `read_partitions` reads a batch again when a page holds more rows than it asked for
+
+A page of a part that comes back over-full (rows written between the batch's page starts and its pages) no longer
+fails the read at once: its batch is read again from fresh page starts, up to `CHANGED_READ_ATTEMPTS` reads, with or
+without `prove` (the loop a moved fingerprint already took). Still over-full on the last read, it raises
+`IncompleteReadError` as before. Callers that retried a part themselves on that message can drop the retry.
+
+### nats: the hub requests take a `RawRequester`
+
+`ask_hub`, `report_cache_index_moved`, `declare_pod_object_store` and `retire_pod_objects` take a
+`threetears.nats.RawRequester` (`request_raw`, the one call they make) instead of the whole `NatsClient`, which
+satisfies it, so a scripted hub double type-checks with no ignore. Nothing changes at run time.
+
+### models: `make_callback` answers its concrete callback; `attach_callbacks` takes a `RunnableBinding`
+
+`CircuitBreaker.make_callback` returns a `CircuitBreakerCallback` and `UsageTracker.make_callback` a
+`UsageTrackingCallback` (both `BaseCallbackHandler`s, as before), so a caller sees their optional `run_id`.
+`attach_callbacks(model)` is typed `BaseChatModel | RunnableBinding`, the binding it always handled. Nothing changes
+at run time.
+
+### nats: `PipeTransport` hands back a `SubscriptionHandle`; `PipeOwnerTransport`, what `serve_pipe` uses
+
+`PipeTransport.subscribe` returns, and `unsubscribe` takes, a `threetears.nats.SubscriptionHandle` rather than the
+client's concrete `Subscription`, as `ForwardTransport`'s do. `threetears.nats.PipeOwnerTransport` is
+`ForwardTransport` plus `PipeTransport`: what `serve_pipe` and scrape's `serve_display` use of a client.
+`attach_pipe` and `forward` take a `RawRequester`, the only call either makes. `NatsClient` satisfies all of them, so an in-memory bus double
+type-checks with no ignore. Nothing changes at run time.
+
+### nats: `ForwardTransport`, what `forward` and `serve_owner` use of a client
+
+`threetears.nats.ForwardTransport` (`subscribe`, `unsubscribe`, `flush`, `publish_raw_reply`, `request_raw`) is the
+surface owner-routed forwarding reaches. `NatsClient` satisfies it. `forward`, `serve_owner` and scrape's operator
+control (`serve_session`, `open_tab`, `complete_tab`, `close_session`, `read_state`) take it instead of the whole
+client, so an in-memory bus double type-checks with no ignore. Nothing changes at run time.
+
+### epoch: `GenerationReader`; mcp's `LocalGrantAuthorizer` takes it
+
+`threetears.epoch.GenerationReader` is a `GenerationWatcher` that also `read`s a table's generation once: what a holder
+that marks a generation and then follows it uses of `EpochGenerationReader`, which satisfies it.
+`LocalGrantAuthorizer(generation_reader=)` is typed by it, so a test's reader double type-checks. Nothing changes at
+run time.
+
+### core: `TokenBucketLike` and `WindowedCounterLike`; scrape's circuit and robots gate take them
+
+`threetears.core.coordination.TokenBucketLike` (`claim`, `refund`) and `WindowedCounterLike` (`record_attempt`,
+`count`, `state`, `clear`, `is_over_threshold`) are what a caller uses of a `TokenBucket` or a `WindowedCounter`.
+Both classes satisfy them. `TargetCircuit(probe_pacer=, blocked_attempts=)` and `RobotsGate(delay_pacer=)` are typed
+by them instead of the concrete classes, so a test's pacer or counter type-checks with no cast or ignore. Nothing
+changes at run time.
+
+### core: `threetears.core.testing.statement_pool.StatementPool`, a raw L3 pool double
+
+`StatementPool` is a `RawL3Pool` with no table behind it: a test subclasses it and overrides the statements it answers
+(`fetch` / `fetchrow` / `execute`), and any other statement, or `acquire`, raises `NotImplementedError` naming it. A
+registry's `configure(l3_pool=...)` and a collection's `l3_pool` take it where they take an asyncpg pool, so a test's
+recording pool type-checks without a cast. The agent/memory and agent/skills unit tests' hand-made pools are built on it.
+
+### datasources: `export_partitions` is typed as the generator it is; the column hash takes any column rows
+
+`threetears.datasources.partitioned_export.export_partitions` is annotated `AsyncGenerator` (was `AsyncIterator`), so a
+caller can `aclose()` it, which deletes the export, without a cast. `introspection.compute_column_hash` and
+`column_hash_payload` take `Sequence[Mapping[str, Any]]`, so a driver's `ColumnRow` list is accepted as it is. Nothing
+changes at run time.
+
+### core: `NatsProxyL3Backend` takes a `BoundedRequester`, the two things it uses of its client
+
+`threetears.nats.BoundedRequester` is a `RawRequester` (`request_raw`) with the client's `max_payload`: the two things
+`NatsProxyL3Backend` uses of the client it is given. Its
+`nats_client` parameter takes a `BoundedRequester` instead of the whole `NatsClient`, which satisfies it, so a test bus
+implementing those two type-checks as one. A caller passing a `NatsClient` is unchanged; nothing changes at run time.
+
+### agent/workspace: the workspace tools and the pin functions take a `PinContext`
+
+`threetears.agent.workspace.pin.PinContext` is the slice of a conversation's context manager a workspace pin is
+kept in: `get_item_by_type_and_key`, `save_item_by_type_and_key` and `delete_item_by_type_and_key`. `set_pin`,
+`get_pin`, `clear_pin`, `tools.helpers.resolve_workspace` and every workspace tool's `context_provider` take it
+instead of the whole `ToolContextManager`, which satisfies it; a caller passing a `ToolContextManager` is unchanged.
+Nothing changes at run time.
+
+### core: a registry and a collection's `l3_pool` say what they accept: `L3PoolLike`
+
+`CollectionRegistry.configure`, `register` and `bind_table` and a collection's `l3_pool` take
+`threetears.core.backends.protocol.L3PoolLike`: a `DurableStore` (a `SqlL3Backend`, or a non-SQL store such as a git
+backend), held as given, or a raw asyncpg-shaped pool (`RawL3Pool`: asyncpg's `Pool`, `NatsProxyL3Backend`), wrapped
+in a `SqlL3Backend`. That is what they always accepted at run time; they were typed `L3Backend` only, so a type checker
+refused a `DurableStore` or a raw pool handed to them. `l3_pool` is now a property whose setter takes `L3PoolLike` and
+holds it unchanged; reading it still answers the raw-SQL surface. Nothing
+changes at run time.
+
+### nats: `NatsClientLike`, what a holder of the whole client types it by; `FakeNatsClient` is one
+
+`threetears.nats.kv.NatsClientLike` is the client's surface a consumer holding one client uses: declaring and opening
+KV buckets, a typed or raw publish, a typed subscription, a JetStream publish, a change log, `namespace`, and the
+reconnect hook. `NatsClient` satisfies it, and so does `threetears.core.testing.kv.FakeNatsClient`, so a registry or
+holder typed by it takes the fake in a test with no cast or ignore. The fake gains what that needed: `namespace`
+(a `namespace=` argument, default `"test"`), `publish_raw` (delivered to typed subscribers, as the raw positional
+`publish` is) and `jetstream_publish` (kept in `jetstream_published`).
+
+### evals: a completion client's `model_name` is read-only to the engine
+
+`BoundCompletionClient`, `PricedCompletion` and `VariationLLM` declare `model_name` as a read-only property instead of
+a settable attribute, and so does the report writer's `TurnModel` (a frozen dataclass holding it did not satisfy it). The engine only reads it, and a client answering it from a property (the shipped
+`threetears.evals.testing.RecordedCompletions`, whose replayed model is the recording's) did not satisfy the protocol
+under a type checker. A client holding it as a plain attribute satisfies it as before; nothing changes at run time.
+
+### iam: `EXPIRES_INDEX_DDL` is range-sharded on YugabyteDB
+
+The purge index is now `(expires_at ASC)`. On YugabyteDB an index's first column is hashed unless it says otherwise,
+and a hashed `expires_at` answers neither the purge page's range nor its order: each purge page scanned the whole
+table (2026.1.0.0-b118, a Seq Scan of 20,000 rows for a page of 100). On PostgreSQL the index is unchanged. The DDL
+says `IF NOT EXISTS`, so a consumer whose table already holds the hashed index drops it in a migration of its own and
+creates this one.
+
+### core: a `DataStore` table's vector column reads on a raw pool on YugabyteDB
+
+A dynamic collection's point read casts each `vector` column `::text`, as its write binds it. On a pool without
+`init_connection`'s vector codec, YugabyteDB's built-in `vector` (OID 8078) failed every read ("unhandled standard
+data type"); PostgreSQL's extension type read as text already.
+
+### core: `testing.services.running_yugabyte`, and the pool runs the integration suite on YugabyteDB too
+
+`running_yugabyte()` starts a one-node YugabyteDB cluster (2026.1.0.0-b118, the release production runs) as child
+processes under `THREETEARS_TEST_SERVICES=process`: master and tablet server on a loopback address of the cluster's own,
+with the settings `yugabyted` gives a local cluster (one tablet per table, read committed, `yb_enable_cbo=on`). Under
+`THREETEARS_TEST_ENGINE=yugabyte` with no `THREETEARS_TEST_POSTGRES_URL`, `db_container` yields one. The testament image
+carries the install tree, and `.testament.toml` adds `integration_yugabyte` and `integration_yugabyte_timing`, which
+`scripts/test-integration.sh` (and so `check-all.sh`) runs after the PostgreSQL suites: the `yugabyte_only` tests now
+run on every gate. A run on YugabyteDB leaves out integration tests that never reach `db_container` and the new
+`postgres_only` marker's. `test-integration.sh` now reports a red of any suite ahead of another's no verdict.
+
+### core, interfaces: `keyed.read_row_beside(..., first=)` answers the row's columns once
+
+`read_row_beside` (and `read_row_beside_statement`) take `first`, the name of a column TRUE on one answered row: the
+table's row's columns come back on that row alone (and on the row alone when the step holds none), NULL on the rest,
+rather than repeated on every step row. `noted_rows_since` reads the ring row so: at 500 notes on YugabyteDB the
+statement sends 2,500 values fewer, its best 1.58 -> 1.33 ms and its median 2.08 -> 1.64 ms. Rows answered with
+`first` come in no particular order; without it the SQL is unchanged.
+
+### nats: a request's token is one CSPRNG read
+
+`CsprngNuid.next` (the token every nats-py request, KV get and inbox is named by) drew its 22 digits with
+`secrets.choice`, one CSPRNG read each: about 17 us a token, a third of the CPU a follower spent on one walked grant
+change. It now draws 32 bytes once and keeps each byte below 248 as its digit mod 62 (`bytes.translate`): every digit
+still equally likely, about 1 us a token.
+
+### core: `loop_turns.emptied` frees sets and dicts too
+
+`emptied` and `emptied_off_loop` (`threetears.core.loop_turns`) took lists only; they now take any mix of lists, sets
+and dicts. A set or dict is emptied an item at a time (`pop` / `popitem`), its turn with the loop looked at every
+`STEP_ITEMS` items, as a list is a slice at a time: a large set of keys dropped by its last reference is one
+deallocation that holds the event loop throughout. Consumers drop their own set-and-dict copies (the reports pod's
+`emptied_unordered`).
+
+### core: `keyed.distinct(..., fenced=True)` keeps a reader's costly conditions above the distinct rows
+
+`distinct` takes `fenced`, which ends its select `OFFSET 0`: a statement reading the distinct rows keeps its conditions
+above them, so a costly one (a call into Python) runs once a distinct row. Unfenced, DuckDB pushed such a condition
+below the `DISTINCT` into the scan: 30,003 calls' values over 30,000 rows of three values, 6 fenced; 30 ms of a 37 ms
+statement on a reports Overview page, 15 ms fenced. Off by default; an unfenced step's SQL is unchanged.
+
+### epoch, core: a change-log record names the database it was written in
+
+The hub's platform database and identity-core's share one change log, which names a record's table by its bare name,
+and both note `coordination_revocations` (3tears' coordination table, migrated into each one's schema). So a hub
+truncate of it dropped identity's whole cache, a hub key evicted identity's row of that key, a hub keys-unknown record
+was paged from identity's ring (behind until a restart once its bracket was older than that ring's coverage), and each
+ring's scrub read the other's every write of it as a missing note. Now `EpochGenerationSource(database=...)` names its
+database (its change-note ring's schema) on every record it appends, a restore's included (`EpochChange.database`);
+`EpochGenerationReader(database=...)` walks past a record naming another database
+(`threetears_epoch_change_other_database_records_total{table}`); and each ring's scrub judges a record naming a
+database as its own exactly when it names its ring's, an unnamed record by its table as before. `ChangeNoteKeeper`
+takes the name from its log, refuses one other than its ring's schema, and a `keeps_log=False` ring refuses to start
+naming none. Rolling upgrade: the field is optional; an older reader ignores it and every reader walks an unnamed
+record as before. Consumers: the hub builds every source and platform reader with `database=<platform schema>`;
+identity-core its source and follower reader with `database=<its schema>`.
+
+### core: a ring beside the change log's owner scrubs its own tables
+
+The owner's scrub skips another database's epochs, so a missing note on one of identity-core's tables was reported by
+no one. A `ChangeNoteKeeper(keeps_log=False)` ring now runs the same scrub on its own interval and reports on the same
+metric and log line (`threetears_change_notes_missing_total{table}`), so one alert covers every ring. It judges only
+tables whose note trigger writes into its ring, never a plain table of its schema: the log names a record's table by
+its bare name, and identity-core's schema holds an `api_keys` table while the hub's `api_keys` is on epochs. It still
+never declares, labels or marks the log.
+
+### core: a ring beside the change log's owner puts its own notes back after a loss, and the owner's scrub judges only its own tables
+
+A lost change log was put back from the owner's ring alone (the hub's), so the epochs of identity-core's tables since
+the floor were not in it and a follower of them continued past them silently. Now a `ChangeNoteKeeper(keeps_log=False)`
+ring, once the log is a restore of the one it last saw (being restored or labelled), folds its own coverage and appends
+it into that log (`EpochGenerationSource.put_back`, the same budget as `finish_restore`), then takes the new log; the
+owner still declares, labels, marks and scrubs the log alone. A record appended after the label reaches a carried-over
+follower as any write's does. Where the ring's floor is after the label's `covered_from`, or its coverage does not fit,
+it is said at ERROR and counted (`threetears_change_notes_put_back_short_total{reason}`); each put-back is counted
+(`threetears_change_notes_put_backs_total`, `KeeperPass.put_back`). A ring beside no longer stalls behind a restore the
+owner refused (that log stays marked restoring). The scrub judges only epochs of tables its database notes into its
+ring (a table whose note trigger runs a function of the ring's schema, or any table of that schema); another
+database's epochs are skipped (`ScrubPass.others`) instead of each raising `threetears_change_notes_missing_total`.
+
+### core: a second database keeps its own change-note ring beside the log the hub's keeper owns
+
+`ChangeNoteKeeper(keeps_log=False)` keeps a ring (install, switch, fence, empty) in a database whose writers advance
+through a change log another keeper owns, and never declares, restores, marks or scrubs that log: two keepers restoring
+one log from two rings would each put back only their own notes, and the scrub would read every other database's
+epochs as missing notes. identity-core runs one over its own database, so its write-mark reconciler names a lost
+write's rows from the notes (no longer `notes_unavailable`) and its followers page a bracket's keys from them.
+`ChangeNoteKeeping` (the same module) is the hub's lease-held keeping, moved here so every keeping process shares it:
+`start()` once, `claim_and_keep(holder)` every `CHANGE_NOTE_KEEPER_CLAIM_EVERY`, `install_triggers()` beside it; the
+lease name is per ring, and `key_scope` / `create_if_missing=False` serve a process granted only its own keys of the
+shared `leases` bucket. A lost log is put back from the owner's notes alone: the other database's epochs since the
+floor are not in it.
+
+### core: a follower on a direct L3 pool reads a keys-unknown epoch's keys from the change notes
+
+`PoolNotedKeysReader` (`threetears.core.collections.change_notes`) is a noted-keys reader over a direct L3 pool: it
+pages a keys-unknown record's bracket from the ring (`noted_keys_page`), of one tenant or of every tenant. A platform
+process wires it on each registry that follows generations on its own pool
+(`registry.set_noted_keys_reader(PoolNotedKeysReader(pool, notes_schema=..., every_tenant=True))`); before, such a
+registry stayed behind on a table at any bracketed keys-unknown record until it restarted. A role that may not read the
+ring is answered `notes_unavailable` (behind, said at WARNING), never a failed catch-up pass.
+
+### core: a truncate or load among more rows than one record names is still recorded whole
+
+`noted_rows_since` answered `"too_many_rows"` past its cap and named none of the whole-table notes in the window, so a
+truncate or load whose own advance was lost too was recorded only as the bracket's keys, and a follower applying them
+kept every row the truncate removed. Past the cap it now answers `NotedRows(too_many_rows=True)`, naming no row and
+every whole-table change (read alone, through the whole-table notes' partial index), and the write-mark reconciler
+records each whole change beside the bracket. **Contract change:** `noted_rows_since` no longer answers the string
+`"too_many_rows"`; check `NotedRows.too_many_rows`.
+
+### enforcement: every switched-on table is noted
+
+The collection census reports `unnoted_switched_tables` (`switched_tables_not_noted()` in
+`threetears.core.collections.generation`): every table with a write generation that no change-note trigger notes (two
+classes naming it with different keys, or no readable key), whose lost writes the reconciler could only answer
+`no_notes`. `find_unnoted_switched_tables(census)` turns it into findings; 3tears' own census runs it.
+
+### core: a reconciled write of more rows than one record names reaches every follower from its notes
+
+When the write-mark reconciler applied a lost advance whose change notes named more rows than one epoch record holds
+(`too_many_rows`, over 10,000), it recorded the epoch as keys unknown with no notes bracket. Every follower then fell
+behind on the table (`keys_unknown`) on every catch-up pass until it restarted, and the rows that write changed stayed
+stale in it. The record now carries the notes' bracket (the oldest mark's time to the database clock at the drain, plus
+60 s for node skew), and a follower with a noted-keys reader (a pod's broker transport) reads the keys from the notes a
+page at a time and evicts exactly those rows, as it does for a commit too large to record. Nothing is dropped and no
+table is read whole. A follower with no noted-keys reader (a registry on a direct L3 pool) is still behind on such a
+record, as on any keys-unknown one. When the notes cannot name the rows at all (no ring, `no_notes`, `not_covered`), the record is
+keys unknown with no bracket, as before, and followers stay behind on the table until they restart.
+
+### nats, core: the collections bucket's old delete markers are purged, a page at a time
+
+Every delete in `{ns}-collections` left a marker the bucket kept forever: on cobalt on 2026-11-16 markers were
+113,348 of 119,598 keys on dev and 168,066 of 179,878 on prod (about 16 MB and 23 MB, in the 14 days since the bucket
+was created), and the bucket refuses new keys at its bound. `NatsKvBucket.purge_aged_removal_markers(before=...,
+from_sequence=..., max_messages=...)` walks the bucket's stream by sequence, one `DIRECT.GET` of the next message at
+a time (no `STREAM.INFO` subject listing, which at 180,000 keys is two 9 MB answers of about 40 ms of `json.loads`
+each on the event loop), stops at the first message stored at or after the cutoff, and purges each marker below its
+own sequence plus one, so a write that lands after the walk read it is kept. It answers `AgedMarkerPurge`, whose
+`next_sequence` the next page starts at.
+
+`threetears.core.collections.marker_purge.RemovalMarkerPurger` runs it for a bucket's owner: one pass at a time
+across replicas under a `KVLease`, resuming at the sequence the last pass stopped at, at most 50,000 messages a pass,
+and over again from the first message when the stream was created again. A marker is purged once it is older than
+`L2_MARKER_PURGE_AGE` (24 hours): a marker is a revision the L2 fences on (a read seeds its L3 row at the revision it
+took before its query; a save and an L2-first commit write at the one they read), and purging one inside such a
+window lets an older row land at revision 0. The longest bounded window is the hub pool's 30 s `command_timeout`; a
+day covers any stalled process short of a day, and costs a day of markers (1.1-1.7 MB at the 2026-11-16 rates).
+Metrics: `threetears_kv_marker_purge_passes_total{bucket,outcome}`, `threetears_kv_markers_purged_total{bucket}`,
+`threetears_kv_marker_purge_pass_seconds{bucket}`, `threetears_kv_marker_oldest_age_seconds{bucket}`.
+
+### core: an L2 refill's pages are read-coerced and freed off the event loop
+
+`L2FirstSupport.refill_from_l3` reads its table a keyset page at a time (`SchemaBackedCollection`'s L3 pages,
+read-coerced as `fetch_from_store` reads a row). At the production reply cap a page of a 49-column table is about 10,000
+rows, and each was coerced on the loop in one stretch (55-59 ms), its rows as read freed there as the pager read the next
+page (3 ms), and the coerced rows freed as the refill took the next page (6.5 ms): one state's 33,786 rows held the loop
+70-75 ms a turn. A page of more than 4,096 values is now coerced on a worker thread taking turns with the loop and its
+rows as read emptied there; the refill empties a page of more than 1,000 rows off the loop once its rows are put. The
+longest turn is 0.3-0.4 ms (a 10-core Apple host, 2026-11-16). A loop_timing budget at 33,786 rows refilled at the
+production cap (5 ms; the old refill held it 46.5 ms past the host's idle loop) and counted checks that the loop runs
+between stretches of rows coerced and that a long page's rows are freed off it.
+
+`keyset_pages` reads nothing of a page after handing it over, so a reader may empty it: the set-pinned read took its
+cursor off its first page once the reader had it, and now takes it before. `loop_turns.emptied_off_loop(lists)` empties
+lists on a worker thread taking turns with the loop, for a reader done with rows it alone holds (33,786 rows of
+`read_l3_rows` held the loop 17-22 ms as their reader dropped them).
+
+### core: a read's long reply is decoded and its rows read off the event loop
+
+`fetch`, `fetchrow` and `fetch_page` on the L3 rail (`NatsProxyL3Backend`) decoded each reply's JSON and read its rows
+(`deserialize_row`) on the serving loop. A keyed read of one state's 33,786 candidate rows at the production reply cap
+(12 MiB) is five statements of up to 10 MB, and held the loop 130 ms (a pool runner) to over 200 ms a reply; the
+decoded rows were freed on the loop too (5 ms for 10,000 rows). They now share a transaction's reader
+(`_read_rows_reply`, from the returning delete's change): a reply over 64 KiB is decoded and read on a worker thread
+taking turns with the loop, its decoded rows freed there; `fetchrow` reads only its first row. A keyset read
+(`keyset_pages`) keeps a page's rows as `fetch_page` answers them, dicts of their own, instead of copying each on the
+loop (11 ms for a 10,000-row page). A loop_timing budget at 33,786 rows read at the production cap (5 ms; the old
+reads held it 130.5 ms, the new 0.6-1.3 ms on a quiet host) and a counted check that the loop runs between stretches of rows read.
+
+### core: an L1 file's finalizer no longer deadlocks the thread that opens another
+
+A `SQLiteBackend` dropped without `reset()` gave its file back from a `weakref.finalize`, which took `l1_file`'s lock.
+A collection runs its finalizers on whichever thread set it off, so one that ran inside `l1_file.acquire`'s own hold
+of that lock waited on its own thread for ever: a unit run's `test_a_pod_following_the_table_drops_it_at_its_next_catch_up`
+sat 600 s in `initialize()` until pytest-timeout's alarm was raised inside the finalizer and swallowed there, and the
+test went on to pass. The finalizer now only tries the lock (`l1_file.collected`); when it is held the file is queued
+and given back by the next `acquire` or `release`, or at exit. `reset()` releases as before. Pinned by a subprocess
+test that collects a dropped backend inside an open's hold of the lock (it hung on the old code).
+
+Three more finalizers waited on something their collecting thread could hold, each now pinned by a subprocess test
+that hung on the old code:
+
+- `SQLiteBackend`'s connection pool lock is re-entrant: a collected `FeatureCache`'s R-Tree drop (geo) makes its
+  thread's connection under it, and a collection inside `reset()`'s close of every connection, on a thread with none,
+  waited on the reset's own hold.
+- A compressed `DuckDBBackend`'s checkpointer is woken through a `queue.SimpleQueue` (whose `put` takes no lock), not
+  an Event: the backend's finalizer set the Event, whose plain lock the checkpointer thread holds in its own wait and
+  clear. Requests still coalesce into one queued wake.
+- A shared Arrow store freed on its own piece server's thread (the server's answer held it last) closes the server's
+  listener there instead of connecting to it, which waited for the server's own handshake for ever.
+
+`shared_arrow`'s other finalizers (`_Pin`, a mapped file's pin, `_close_all`) only close descriptors; `evals`' reader
+close and `redshift_driver`'s cache drain take no lock of ours.
+
+### core: a delete returning its rows holds the event loop a few milliseconds at most
+
+`delete_rows` of 33,786 keys on a collection that declares `invalidation_columns` (its delete returns the rows it
+removes, `DELETE ... RETURNING`, through the hub) held the serving loop 32-36 ms: each statement's reply (1,000 rows of
+49 columns, a megabyte) decoded and its rows rehydrated on the loop, its rows' keys bound and values coerced there
+(`SqlL3Backend.delete_many_returning`), and every key enrolled and restated with its row in one stretch each. All of it
+now runs on worker threads taking turns with the loop (`threetears.core.loop_turns`): 1.1-3.0 ms. A transaction's
+`fetch` decodes a reply over 64 KiB on a thread, its turns taken between the objects decoded (an `object_hook` that
+returns each unchanged) and between the rows read. `CallerTransaction.restate_many` takes a thread's turns. A
+loop_timing budget at 33,786 keys, red on the old code (32.1 ms against 5 ms), plus a counted check that the loop runs
+between stretches of returned rows (34 stretches, one a statement, on the old code).
+
+### enforcement: a consumer's in-checkout environment is read as 3tears, the dependency
+
+`no_whole_reads` reads the installed 3tears sources for the indexes and keys a consumer's table list copies from it, and
+skipped every tree inside the repo root, so a consumer whose `.venv` sits in its checkout (`uv sync`, CI and laptops
+alike) read none: each 3tears index its table list copies (`scope_epochs_pending`, `source_tokens_by_signal_c`, ...)
+was judged as its own and refused for naming no purpose. A tree under `site-packages` / `dist-packages` is now the
+dependency's wherever it sits; only 3tears' own source trees are skipped in its own repo.
+
+### core: a bulk delete and a listened collection's write hold the event loop a few milliseconds at most
+
+`delete_rows` of 33,786 keys (seven key columns, a hub answering at once) held the serving loop 250 ms: every key made
+a tuple, checked for its width and enrolled on the loop, and the store's `delete_many` bound every key value and
+grouped the keys into statements by a JSON text a key a key column there. Both now run on worker threads that take
+turns with the loop (`threetears.core.loop_turns`): 2.0-2.4 ms. A collection with L1 change listeners (a scope
+snapshot's holders) heard every key of a 33,786-row write in one stretch on the loop, as the write evicted it and again
+as the commit settled it: 5.2-5.7 ms with two holders. The listeners still run on the loop, a key at a time and in
+order, but the loop's other work runs between half-millisecond stretches of them (`called_in_turns`, new): 1.5-2.0 ms.
+A commit's grouping of its enrollments on a thread takes the same turns. `loop_turns.HOLD_SECONDS` is private now
+(`_HOLD_SECONDS`): nothing outside the module reads it. loop_timing budgets at 33,786 keys for both, red on the old
+code (250 ms and 5.6 ms against 5 ms bounds), and a counted check that the loop runs between stretches of keys heard.
+
+### core: a bulk write of many rows holds the event loop a few milliseconds at most
+
+A 33,786-row write (179 columns, a hub answering at once) held the serving loop, before its commit, 6-7 ms through
+`save_arrow` and 87-103 ms through `save_rows` with the collector held and a 1 ms switch interval (a serving pod's
+settings), and 55 ms and 134-156 ms with them at CPython's defaults: every key read, checked for a twin, enrolled and
+fenced on the loop a call a key; every row checked, stamped and keyed there; each statement's text and flattened
+parameters built there (7-8 ms a statement, 187 statements); the statements' parameters freed there as the write
+returned; and the thread work beside it (the keys' fence forms, each statement's parameters converted and measured,
+the settled rows freed) held the interpreter lock a whole switch interval at a time. All of it now runs on worker
+threads that hand the loop a turn every half millisecond: 0.7-1.7 ms (`save_arrow`) and 2.8-3.3 ms (`save_rows`) with
+the pod's settings; the commit 1.6-3.3 ms (was 3-15). `delete_arrow`'s keys are read and enrolled the same way.
+**Added:** `threetears.core.loop_turns` (`LoopTurns`, `stepped`, `emptied`: work on a thread that takes turns with the
+caller's loop, moved out of the Arrow copy's build), `CallerTransaction.enrollments` / `enroll_all` (many enrollments
+made on a thread, recorded at once), `_L1Fence.changed_many`. loop_timing budget at 33,786 rows for both paths, red
+on the old code (11.6 ms against a 5 ms bound, 48.5 ms against 11.7 ms).
+
+### core: a caller transaction of many rows settles them off the event loop
+
+`CallerTransaction`'s settle grouped its enrollments and built a change record a key on the loop, for every table,
+and freed the rows its enrollments held there: a 33,786-row commit (179 columns) held the loop 39-51 ms (save_rows)
+and 39-49 ms (save_arrow). From 64 rows the grouping runs on a worker thread and the rows are freed there a slice at a
+time; a change record is built only for a table more than one instance wrote and one of them advances (the shared
+advance), and `invalidate_cache_many` builds a switched-on collection's records on a thread too. The same commit now
+holds the loop 13-17 ms. Settlement is unchanged: the same calls, in the order written, with the same shared advance.
+**Added:** `BaseCollection.advances_write_generation` (whether a commit of the collection's rows advances its table's
+write generation, by a source or in L2).
+
+### agent-tools: every tool pod allocates Arrow from the system pool from its boot
+
+`ToolServerBootstrap.run` makes the system allocator Arrow's default memory pool right after logging, before the
+pod builds anything (`threetears.core.arrow_pool.use_system_pool_if_installed`, new: the serving-process switch for a
+start that may run without pyarrow, which logs and returns None there). Every tool pod's `main` passes through `run`
+(3tears' own server, pentest, the SDK's hub and provider tool pods, datasource_probe), so none needs its own call.
+mimalloc stalled the serving thread 5-15 ms in about a quarter of Arrow builds and kept freed pages in per-thread
+heaps; spawned workers keep mimalloc as before.
+The registry (`python -m threetears.registry`) makes the same switch at its start, after logging.
+
+### core: `SchemaBackedCollection.save_arrow` / `delete_arrow` -- an Arrow table written through the hub's Arrow write door
+
+**Added:** `save_arrow(rows, conn=, copy=False)` and `delete_arrow(keys, conn=)` write a `pyarrow.Table` on a caller's
+transaction as `save_rows` / `delete_rows` would (same checks, stamps, columns, conflict clause, L1 eviction and
+settlement; a key twice refused client-side), but send the rows as Arrow: only the key columns (and declared
+`invalidation_columns`) become Python. To a hub whose `tx.begin` announces `write_arrow` the rows go as an Arrow
+`l3.tx.copy` naming `on_conflict`/`conflict_columns`/`update_columns` (upsert) or `delete`, typed columns cast to the
+door's types (`write_type`), cut by Arrow slices against the copy budget, the Arrow work on threads. Without the
+announcement, on a direct connection, or for rows the door cannot carry (jsonb/vector columns, `uint64`, `timestamp[ns]`,
+binary, a `raise` conflict clause), they fall back to `save_rows(rows.to_pylist())` / `delete_rows` (read a slice at a
+time on a thread). New store seam `ArrowWritingStore` (`SqlL3Backend.arrow_write_plan`, `write_arrow`);
+`_ProxyConnection.write_arrow_rows`; `schema_sql.bulk_update_columns`.
+
+### core: a replay guard sizes its bucket -- `ReplayGuard(max_bytes=)`; `pop_nonces` bounded at 1 MiB
+
+`ReplayGuard` takes `max_bytes`, passed to its owning declaration (`ensure_kv_bucket(owns_bucket=True)` reconciles
+`max_bytes` onto a live bucket in place), so a nonce bucket is bounded by bytes as well as by its TTL. A full bucket
+refuses the next nonce (`discard: new`): `record_unique` raises `KvError` and the caller denies, failing closed on that
+one bucket instead of filling the NATS servers' shared memory store. A bind-only guard refuses a `max_bytes` (the
+declarer sizes the bucket); a non-positive one is refused. `None` (the default) declares no bound, as before.
+The registry's `pop_nonces` declares 1 MiB: about 155 bytes a nonce, kept 120 s, at cobalt prod's busiest measured
+rate (5,601 a day) it holds about 1.2 KB, and 1 MiB holds 56 calls a second sustained (NATS2's reads, 2026-11-16).
+
+### core: pyarrow stays optional -- the change-note keeper moves to its own module, behind the new `arrow` extra
+
+**Changed (import path):** `ChangeNoteKeeper`, `run_change_note_keeper`, `KeeperPass`, `ScrubPass` and
+`NoteRingState` move from `threetears.core.collections.change_notes` to `threetears.core.collections.change_note_keeper`.
+A lost change log's restore folds its notes as Arrow in a worker (`threetears.core.change_note_fold`), so the keeper
+imports pyarrow and NumPy at module top; the readers every epoch follower imports (`NotedChange`, `noted_rows_since`,
+`noted_keys_page`, `RESTORE_BUDGET_RATIO`) stay in `change_notes` and import no Arrow. The process that runs the
+keeper (the hub) installs **`3tears[arrow]`** (pyarrow + NumPy, no DuckDB); `3tears[snapshot]` is unchanged and
+carries them too. pyarrow is no longer a base dependency of `3tears` (it never was in a release).
+`NOTE_KEY_SEPARATOR` (`threetears.core.ddl.change_notes`) and `whole_noted_change` (`change_notes`) are the two pieces
+the keeper and the readers share. `tests/enforcement/test_core_imports_without_arrow.py` installs core from the lock
+without the Arrow extras in a fresh venv and imports every core module but the listed Arrow ones.
+
+### core: the L2 (NATS) on the cache family -- every bucket declares its eviction policy, and its sizes are gauges
+
+- `threetears.core.l2_sizes`: every bucket a 3tears package names declares EVICTABLE or KEEP with its reason
+  (`L2Kind`; only `collections` is a cache), `kind_of(stream, namespace=)` names a live stream's kind (its name
+  without the `KV_`/`OBJ_` prefix, the namespace and a pod's scope; an agent's own coordination bucket is
+  `agent-coordination`), and `L2Sizes` reads every stream once a minute (`STREAM.LIST`) into
+  `threetears_cache_held_bytes`/`_held_entries`/`_budget_bytes{tier="l2"}` per kind and policy, the tier's budget
+  (NATS's own: `max_memory_store x servers / replicas`), and `threetears_cache_sizing_failures_total` when what must
+  be kept reaches a bucket's bound or the tier's budget. A product runs it from the one process that may list every
+  stream (the hub) and declares its own kinds the same way.
+- A collection's L2 read counts `threetears_cache_hits_total`/`_misses_total{tier="l2", name="collections"}`, and a
+  write refused for room (`full`, `exhausted`) `threetears_cache_refusals_total{tier="l2"}`.
+
+### interfaces / agent-memory: a text-ranked read evaluates its columns on the rows it keeps
+
+**Changed:** `read_nearest_statement` given a `TextRank` and a column list ranks only the table's declared primary
+key (with the rank) under its order and `LIMIT`, then reads each kept row again by that key (`CROSS JOIN LATERAL`)
+for its columns, `Selected` expressions included, re-sorted by the rank with the same ties. A relation with no
+declared primary key ranks its rows whole in a derived table instead. Same rows, same order. Before, the columns were
+read and evaluated for every row the pins and the match left. Memory's hybrid keyword arms (memories, file contents,
+chunks) select `embedding::text`. For a 20,000-memory owner whose rows all match the query, the ambient arm took
+357 ms on PostgreSQL (330 of them casting embeddings to text) and 662-699 ms on YugabyteDB (fetching every
+embedding). A `Selected` expression names the row `t`, as before.
+**Added:** `threetears.interfaces.keyed.keys.primary_key(table)`, a registered table's primary key columns.
+
+### core: shared memory evicts what is only cached before it refuses; one eviction vocabulary; shared-memory autosize
+
+**Added:** `threetears.core.eviction`, the one vocabulary of the cache tiers (L1, shared memory, L2): `Policy`
+(`EVICTABLE` / `KEEP`), `Declared(policy, why)` (a reason, never empty), `declare(tier, kinds, policies)` (a kind with
+no policy fails the import: no default), `policies_declared(tier)`, `policy_lookup(tier, kind)`, `Tier`, and the metric family
+`threetears_cache_*{tier,name}`: `budget_bytes`, `held_bytes{policy}`, `held_entries{policy}`, `hits_total`, `misses_total`, `evictions_total`, `evicted_bytes_total`,
+`evicted_age_seconds`, `refusals_total`, `sizing_failures_total`.
+**Changed:** a `SharedArrowStore` short of room for a publish, a slot, a piece or a hand-off first evicts, least
+recently used first, the superseded versions held only by idle workers for their next read; it refuses
+(`SharedArrowFullError`) only when what it must keep alone does not fit. Every kind of entry declares its policy
+(`policies_declared(Tier.SHARED)`). A reader of another process racing an eviction gets the version
+whole or a clean miss. `SharedArrowStore(..., name=)` names the store in its metrics (tier `shared`); `status()` adds
+`evictable_bytes`, `kept_bytes`, `evictions` and `evicted_bytes`. `MappedVersion.park()` / `unpark()` move a kept
+mapping between its read lock and its cached lock. `serving_fallback_counted(what)` counts a consumer's serving-process
+fallbacks (`threetears_cache_serving_fallbacks_total`).
+**Added:** `threetears.core.shm_autosize`, off by default: `ShmAutosize(AutosizeSettings(enabled=, threshold=0.75,
+limit_bytes=16 GiB, product=), actuator)` samples the pod's shared-memory volume, its memory and its stores' kept bytes
+on a thread, exports `threetears_cache_volume_used_bytes`, `volume_size_bytes`, `rss_bytes`, `memory_limit_bytes`,
+`requested_bytes` and `autosize_limit_bytes`, and at the threshold hands a `SizeRequest` (the volume doubled per step,
+one id per need) to the consumer's `Actuator`; enabled with no actuator it refuses at startup. 3tears ships no actuator.
+
+### scheduled-jobs: the operator's listing pages by key; its count is bounded
+
+**Changed:** `ScheduledJobCollection.list_jobs(..., cursor=None)` returns a `JobPage` (its `jobs` and `next_cursor`),
+each page read by key from the last one's cursor (`keyset_page`), not by `OFFSET`; `offset` is gone. A cursor it did not
+issue raises `CursorError`. `count_jobs(..., at_most=JOB_COUNT_CAP)` returns a `BoundedCount`, walking the listing's
+index in its order: counted up to 1,000 by default, `more` set past it ("1,000 or more"), never a `count(*)` of every
+schedule. The filters keep their meaning (`None` every kind or status, an empty list nothing).
+**Migrations:** scheduled-jobs v007 builds `idx_scheduled_jobs_kind_name_key` (`kind, name NULLS LAST, job_id`, then
+`status`): the listing's order, so a page walks the index from its cursor and the count stops one past its cap.
+
+### acl, skills: their raw reads move onto the keyed helpers; a ranked read's ties order by `TextRank(then=...)`
+
+**Removed:** `threetears.agent.acl.caller_visible_customers_query` (and its written-out `CALLER_VISIBLE_CUSTOMERS*_SQL`):
+no consumer called it; `visible_customers(pool, user_id=..., namespace_type=...)` reads the same set in one statement
+of keyed lookups (`read_reached` capped at the configured nesting, each reached group's grants and a namespace grant's
+namespace joined beside it). `namespace_type` may now be `None` (a `type_customer` grant on any type).
+**Added:** `read_reached(..., depth=n, joins=[Joined(...)])`: the walk capped at `n` levels as ONE recursive statement,
+each reached row looked up in each joined table by key (`LEFT JOIN LATERAL`, fenced); without `depth`, a keyed read a
+level as before (joins need a depth). The no-whole-reads walk judges each join by the columns it is joined on.
+**Removed:** acl's `NAMESPACE_IDS_UNDER_NAME_SQL`, `TOOL_ELIGIBLE_NAMESPACES_SQL`, `SKILL_ELIGIBLE_NAMESPACES_SQL`:
+their methods read through `read_by`.
+**Added:** `TextRank(..., then=(Sort(...), ...))`: rows tied on the rank come in that order (a listing's recency, its
+key last), as `ORDER BY <rank> DESC, <then>` read them; the no-whole-reads walk judges the read under that order.
+**Changed:** skills `AgentSkillCollection.list_for_user` reads the first `limit` skills (its `offset` is gone: its one
+caller never asked past the first page); `AgentSkillInvocationCollection.list_for_skill(..., cursor=None)` returns an
+`InvocationPage` (its rows and `next_cursor`) paged by key, not by `OFFSET`; `count_for_skill_at_most` bounds the
+history's count. The `skill_history` tool takes the `cursor=` its last page gave instead of `offset=`, and says a total
+past 1,000 uses as "1,000 or more". `record_outcome` is one transaction (the use's row locked as it is read) instead of
+one CTE statement.
+**Migrations:** skills v007 (expand) builds `idx_skill_invocations_skill_time_key` (`agent_id, skill_id, invoked_at
+DESC, invocation_id DESC`) and drops v002's `idx_skill_invocations_skill_time`, which it covers; the held contract step
+is now v008.
+
+### epoch: `StandingRows` and follow-since -- a standing set read cold once, followed from its cold read
+
+**Added:** `threetears.epoch.StandingRows` / `Standing`: a table's standing rows held by key, read cold once through
+the caller's declared cold read, then kept by each changed row read by its whole key (`RowFollower`); `keys`, `count`,
+`held`, and `read` (by key, a page a statement, each row judged again). A failed row read is read again before the next
+answer; a reset reads cold at the next question.
+**Added:** follow-since: `cold_read_generations(reader, tables)` reads each table's generation just before a cold read,
+and `RowFollower.follow(..., since=...)` (or `follow_since(registry, since)` beside several followers) starts each
+table's mark there, so a row written between a cold read and its follow is read by key, not missed until a restart.
+**Added:** `StandingRows(..., on_change=...)`: told `(key, before, after)` for each followed change to what is held, as
+a task once the set holds it (the hub's rbac readers re-enroll a principal whose membership was deleted, at once).
+
+### tooling: `typecheck.sh` checks every package's tests as well as its sources
+
+**Changed:** `./scripts/typecheck.sh` (what CI runs) now runs strict mypy over every git-tracked test file too, each
+named by its path from the repository root (the name pytest imports it by), so two packages' `tests/unit/conftest.py`
+no longer clash. `--src` / `--tests` run one half; a package argument checks that package's sources and tests.
+
+### core: `SchemaBackedCollection.truncate()` removed -- an operator's `reset()` is the one whole-table empty
+
+**Removed:** `truncate()` (no caller in any consumer; reports resets with `reset()`). A load clears by key prefix
+(`clear_partition`) or deletes rows by key (`delete_rows`); `reset()` empties the table with `TRUNCATE` and its epoch
+names the reset. The store's `TRUNCATE` is declared `whole_read(kind="operator_reset")`.
+
+### core: an Arrow copy's build hands each turn to the caller's event loop
+
+**Changed:** `copy_rows_arrow(columns, records, *, loop=None)`: given the caller's loop, the build schedules each turn
+on it and waits until the loop ran it (50 ms ceiling), instead of offering a 0.2 ms sleep the loop's thread could miss
+on a loaded host. `NatsProxyL3Backend` passes its loop; without one the turn is the sleep, as before.
+The build now holds the interpreter lock under 1 ms of its own CPU between turns (0.5 ms, then one slice of 128
+values or 64 KiB), where it held 1 ms and more. Its Arrow buffers come from the system allocator, not pyarrow's
+default pool (mimalloc), which held one stretch of 5-15 ms in about a quarter of builds; and pyarrow's first
+conversion of each column kind runs at import, not in a process's first build.
+
+### nats: a large publish or request no longer copies its payload on the event loop
+
+**Changed:** from 64 KiB (`UNJOINED_FROM_BYTES`), `NatsClient`'s publish, reply and request paths queue the `PUB`
+line, the payload and CRLF as three pending items instead of nats-py's one concatenated `bytes` (a 12 MB copy request
+held the loop 4.6-7.2 ms for the copy). Same checks, stats, flushes and response mux as nats-py; below 64 KiB nats-py
+publishes as before.
+
+### core: shared Arrow column tokens -- which columns a write moved, from a file's footer
+
+**Added:** `threetears.core.shared_arrow.stamped(table, base)` puts a token per column and one for the row count in a
+table's schema metadata (`COLUMN_TOKENS_KEY`): a column keeps the token of `base`'s same-named column only when `base`
+holds tokens, as many rows, and the column equal to it position by position with the same type; every other token is
+fresh. `stamping(write, base_of)` stamps every table a slot's write step is given (readers, openers, files and `Parts`
+are written without tokens). `file_tokens(path)` reads a file's tokens from its footer once per process (kept by path,
+inode, size and modified time, 65,536 files), and `column_print(path, columns)` prints the columns a read takes (a file
+without tokens prints as its identity). A memo over a version reruns a query only when a column it reads moved, with no
+row read again. Guide: docs/shared-arrow.md, "Know which columns a write moved".
+
+### ci: workflows pin every action to a commit and run release steps uncached
+
+**Changed:** every `uses:` in `.github/workflows/` names a full commit SHA, with the release tag in a trailing
+comment, so a moved or hijacked tag cannot change what a job runs; that includes the PyPI publish action, which
+tracked the `release/v1` branch. `.github/dependabot.yml` proposes pin updates weekly into `develop`, grouped,
+once a release is two weeks old.
+
+**Hardened:** `ci.yml` declares a read-only token instead of inheriting the repository default. Every checkout
+sets `persist-credentials: false`, so the token is not left in `.git/config` for later steps. In `release.yml`
+the uv and npm caches are off, so nothing a cache restores feeds a published artifact, and the sidecar image's
+version reaches its shell through the environment rather than being expanded into the script. No workflow uses
+`pull_request_target`, `issue_comment` or `workflow_run`. `zizmor` reports nothing beyond the release unit job's
+Playwright cache, which holds only the test browser and carries an inline ignore saying so.
 
 ### agent-acl: a list shows a row only through a grant whose role acts where its scope needs it to
 
@@ -130,8 +3937,13 @@ the epoch-bypass allowlist with the same fix. The customer is reconciled against
 `threetears.langgraph.CheckpointPruneResult` (rows deleted per table, namespaces held) where
 LangGraph's returns `None`; an unknown strategy raises `ValueError`. Also added:
 `ThreeTierCheckpointSaver.scope`, and in `threetears.langgraph.checkpoint`
-`DELTA_COUNTERS_METADATA_KEY` and `keep_latest_survivors_sql()`, the one predicate the prune and
-the report below share.
+`DELTA_COUNTERS_METADATA_KEY`, `keep_latest_counts()` / `KeepLatestCounts` (what `keep_latest` would
+remove from some threads) and `CHECKPOINT_BLOB_BYTES` / `WRITE_BLOB_BYTES`. The prune and the report share one
+guard per row ("its namespace's newest checkpoint is newer and carries no delta marker"), and every read and delete is
+keyed by thread: the writes and checkpoints are deleted through `delete_keyed`, a batch of threads a statement, each
+row's namespace decided when the statement runs; the report and the maintenance walks read a keyset page of threads
+at a time, never the whole table in one statement. The walks are `@operator_command`s reached only from the
+command line.
 
 **Added:** `threetears.langgraph.checkpoint_maintenance`, generic to any app running the saver:
 `checkpoint_usage(executor, *, owned_threads_sql=None)` (table and heap sizes, live rows and dead
@@ -149,6 +3961,21 @@ bundles stay in the app's NATS KV bucket: `NatsCheckpointL2Cache` opens the buck
 expire only if the app declared the bucket with one; an erasure deletes those keys too, or runs
 `aprune(..., strategy="delete")` through the app's own saver.
 
+### enforcement: a module's `if __name__ == "__main__":` block is an operator command's entry
+
+**Changed:** no-whole-reads: a call in a module's `if __name__ == "__main__":` block (a `python -m` command line) is
+the entry an `@operator_command` / `@operator_reset` chain ends at, not an unmarked caller of the marked `main`. A call
+of it anywhere else at module level still is.
+
+### enforcement: the underscore-access scan parses each module once
+
+**Changed:** `threetears.enforcement.underscore_access` shapes A, C, D, E, F and I read each module's
+facts (private imports, module surface, `__all__` entries, class members and state, shape F's
+findings) from one parse, instead of each shape parsing the workspace again past the 8 MiB parse
+cache. The facts are a few kilobytes a module and current against a hash of its bytes, so a rewrite
+that keeps size, modification time and inode is still seen. On this repo the full scan went from
+97 s and 701 MiB peak RSS to 18 s and 93 MiB on one machine. Verdicts are unchanged.
+
 ### enforcement: an epoch-discipline allowlist is debt pinned by count, not a list that only shrinks
 
 **Changed:** the wording of the five `tests/enforcement/_epoch_*_allowlist.txt` headers, the
@@ -158,6 +3985,423 @@ lowered or deleted. A new line is allowed only when the code genuinely needs the
 is not feasible now, and its fix text names what would remove it; the easy way out is never a reason.
 A false positive goes in `_epoch_waivers.txt`, not an allowlist. The gate's behaviour is unchanged: it
 already passed a new site listed at its count and failed an unlisted one.
+
+### evals: a definitions reset fills the presentation names a template it leaves current lacks
+
+**Added:** `reset_definitions` runs the definition seed's fill-only presentation-name pass after its writes, on every
+corpus template reading `current` after the reset, named in the call or not. A template the reset left current that
+lacked a name the corpus declares (`goal_check_names`, `stratum_names`) got it only at the next boot's seed; it gets it
+from the reset now. The pass is the seed's own (`run.definition_seed.fill_presentation_names`): an entry the stored
+template holds is never overwritten, a name it gives another entry is not given twice, `updated_at` is unchanged, and a
+second reset writes nothing. The template write is not conditional, so an `update_template` landing between the
+reset's read and its write can be lost, as between two `update_template` calls. `DefinitionReset.render()` prints a
+line for each template given names and each whose write the store refused.
+
+**For hosts:** `DefinitionReset` gains `presentation_named: dict[str, dict[str, list[str]]]` and
+`presentation_fill_failed: dict[str, dict[str, str]]`, both defaulting to empty, with the same shapes and meaning as on
+`SeedOutcome`: keyed by doc type (`eval_template`), then template name, to the entries written (`goal check <check>`,
+`stratum <id>`) or the store's reason for refusing the write. Nothing to change; a host that reads the reset's outcome
+can report them.
+
+### evals: a page states each interval level once (#1128)
+
+**Changed:** a page of several interval charts printed "95% intervals" over every one. It now states each level once
+(owner ruling, 2026-11-14): the level most of its charts draw (the first met on a tie) heads the first chart that draws
+it and no later one, and a chart at any other level is marked on every chart at it, its head naming the main level's
+figure it is not (`98.3% intervals, not 95%`) or keeping the gloss that sets it apart (`95% intervals (adjusted for 11
+comparisons)`, `95% unpaired intervals`). An aspect's page, a campaign's own charts, each aspect fold of a campaign page
+and a written report's evidence are each one page. A figure's values table keeps its level in its interval column's
+head, and a chart carries its level as before.
+
+**Added:** `level_head` on the kit's `bars`, `diverging_bars`, `forest`, `lines`, `scatter_frontier`, `gate_scatter` and
+`dot_interval` data and on a cost/quality `ChartBlock`: what the chart's head prints of its level, empty for nothing;
+left out, the head is the level's own. The kit reads it (`kHead`), as the static page's drawings do
+(`charts.drawn_head`); `analysis.report.chart_levels.levels_said` sets it over a page's charts in reading order.
+
+### evals: a change chart of one row is refused (#1124)
+
+**Changed:** a forest, diverging bars or a dot strip of changes that would draw a single change is refused, naming
+where the change belongs: in the prose, whose key prints the change with its interval, or in a table (owner ruling,
+2026-11-14), or a `compare` chart of the two arms, which draws one difference; it suggests selecting more rows only
+where the source holds another change of the measure. A chart of one row compares the change with nothing. A writer
+whose draft asks for one is bounced and revises; the analyst skill's charts guide states the rule.
+
+### evals: report polish (#1117, #1127, #1136, #1059)
+
+**Fixed:** a label that `str.capitalize` capitalised (an interval column's head, a verdict's words, a design line's
+kind, a heat cell's tip) keeps the rest of its letters as written, through the one label rule (`GPT tone`, never
+`Gpt tone`). An aspect fold's heading in words opens on a capital; one that is a single token or opens on an
+identifier keeps its case. Every arm by measure reads an arm's dash by one rule on a one-aspect and a several-aspect
+page: `— (not recorded)` where another arm shows a figure in that place, a bare dash where none does. On an HTML page
+the control's mark stays on its name's line (`▸&nbsp;`), so a narrowed column never sets the mark alone above its
+name. A note of three runs or more may break after its first run, where its longer line is shortest, on the static
+page and in the kit alike. The static page reads a chart's data as the page serves it to the kit, every float to
+twelve significant figures, so a heat cell on a boundary takes the same shade and ink in both.
+
+### evals: a value and its interval print to the precision the interval justifies (#1127, #1024)
+
+**Changed:** a measure's figures read at two significant figures of the width of its narrowest headline interval
+(owner ruling, 2026-11-14), where they read at the half-width's first figure, or its second when that was a 1 or a 2.
+A measure whose narrowest interval is 6 to 10 units wide now reads one decimal more: Kairo's pass rate reads `85.3%`,
+`-7.6 pts` and `-12.9 to -1.8 pts` where it read `85%`, `-8 pts` and `-13 to -2 pts`, and its failed-reply notices
+`0.0022` where they read `0.002`. A measure still reads at one precision across its campaign, and a rate at most one
+decimal. A figure and interval no measure's set holds (a glyph drawn with no table) read at two figures of their own
+interval's width through one function, so they no longer print at two precisions (`-4.2 to +2.0`, never `-4.2 to
++2`); the rows of a chart a host built with no decided texts are one measure's, so its table reads every row at the
+one precision its narrowest interval sets. A confidence level printed as text reads its distance from 100% to two
+significant figures (`99.69%`, `98.3%` for 98.33%), in a head, a cell and the prose alike, an aspect page's contrast
+family heads and guardrail interval header included, and a chance under 50% printed the same way (a miss rate) reads
+two significant figures of itself (`2.5%`, `7.5%`, never `2%`); the level a figure holds stays exact. The kit's r4 and
+r5 reference pages read their measures by the same rule. No recording was re-recorded with this change.
+
+### evals: the run and campaign listings read a page at a time (#1145)
+
+**Changed:** `runs_list` and `campaigns_list` (the operations and their actions) read one page, newest first by
+`(created_at, id)`, 100 rows unless `limit` names another (1 to 1000 from Python, 1 to 200 through an action), where
+they read and hydrated every run or campaign of the scope on every call. Each answer carries `next`, the cursor for
+the page after, `None` on the last page; pass it back as `cursor`. The cursor is the package's own opaque string
+(`threetears.evals.kernel.list_pages`), bound to the filters it was read with: one that does not decode, came
+from the other listing, or is read back with other filters (`status`, `label`, `include_archived`; `campaigns_list`'s
+archive filter) is refused as caller input, naming them; `limit` may change between pages. `runs_list` puts the status
+filter in the store's read (one status by equality, the `cancelled` listing by `field_in` over the statuses a lapsed
+run settles from), and the archive filter too, so a default page is full however many recent runs are archived. Only
+its label filter runs over the page, so a labelled page can list fewer runs than `limit` while `next` is set, and the
+new `filtered` says how many it left out. `unreadable` now counts the page's unreadable rows, narrowed by their stored
+archive flag as well as their status. In both listings a document stored without `archived`, or with it null, is
+active, as its model reads it. `campaigns_list` reads what an exploratory campaign feeds with its own query
+(`EvalStorage.declared_campaigns_holding`), among every campaign of the scope, so a declared campaign on another page
+is still named; the archive filter is in the read, so its pages are full but the last. New provisional reads:
+`EvalStorage.query_eval_runs_page`, `EvalStorage.list_campaigns_page`, `list_runs_page` (`threetears.evals.run`).
+**For hosts:** `LIST_PAGE_SIZE` (100) and `LIST_PAGE_MAX` (1000), a page's default and its most rows from Python, are
+exported from `threetears.evals.ops`, so a host's own listing surface states its `limit` from them rather than
+restating the numbers. Four names a host binds are declared, and the declared surface's ceiling moves from 499 to 503
+(owner rule: the ceiling gives way for a genuinely necessary host name): `LIST_PAGE_SIZE` and `LIST_PAGE_MAX` are
+stable; `threetears.evals.schema.check_after`, which a store declaring `after` calls, and
+`threetears.evals.run.UnpricedCall`, which the host-contract `LaunchableKind.price_subject_call_floor` and
+`price_largest_call` return, join the host contract.
+
+**For hosts (a caller of the listings):** a caller that expected every run or campaign gets the first 100 and a
+`next`. To read them all, loop: `page = runs_list(host, scope)`, then while `page.next` is not `None`,
+`page = runs_list(host, scope, cursor=page.next)`, keeping each page's `runs` (`campaigns_list` alike, its
+`campaigns`). Through the actions, call `runs_list` / `campaigns_list` again with `cursor` set to the last `next`.
+Pass the same filters with each cursor. Do not stop at a short `runs_list` page: stop when `next` is `None`.
+
+**Changed, for hosts (a `DocumentStore` adapter):** `DocumentStore.by_doc_type` (and `AsyncDocumentStore`'s) takes
+`after=(order_by value, id)`, the last document of the page before, and returns only documents strictly past it; a
+store that declares `after` breaks every ordered read's ties by `id` in the sort direction. At run time an adapter
+written before it keeps working: the engine never hands `after` to a `by_doc_type` that does not declare it by name
+(`takes_after`), and pages it with `page_by_doc_type`, which reads the whole match and orders and slices it in Python
+(`order_and_page`); the async bridge and the routed store do the same for a store beneath them, ordering every
+ordered read above it. Until it declares `after`, every listing call still reads the scope's whole match. **A host
+whose adapter is type-checked against the port has a change to make:** mypy reads a `by_doc_type` without `after` as
+not matching `DocumentStore`. Declaring the parameter is not enough; the adapter must honour it. The least change is
+to declare it, call `check_after(after, order_by)`, and return `order_and_page(rows, order_by=..., descending=...,
+after=after, limit=limit)` over the adapter's own unlimited read; the keyset query in the guide pages in the backend.
+An adapter that declares `after` and drops it would hand back the first page again, and a caller reading until `next`
+is `None` would never stop: `page_by_doc_type` checks the first document of every page past a place and raises
+`PageNotPastAfter` (in `threetears.evals.schema`, provisional), naming the adapter, instead. The store conformance kit
+gains `page.walk_reads_each_once` (oldest-first and newest-first walks, one ending on a null `created_at`),
+`page.holds_predicates_and_projection`, `page.after_is_honoured` and `page.after_refusals`, which read through
+`page_by_doc_type` or ask only a store that declares `after`, so an adapter predating `after` passes them; `docs/adopting-a-host.md` ("`by_doc_type` pages with `after`") gives the
+Postgres keyset condition and ordering (`DESC NULLS LAST`, ties by id, one collation). The in-memory and SQLite
+stores page natively, and now break ties of an ordered read by `id` where they kept insertion order. New provisional
+names in `threetears.evals.schema`: `PageNotPastAfter`, `check_after`, `order_and_page`, `page_by_doc_type`,
+`takes_after`.
+
+### evals: a resumed run is proved under today's goal-check proof rules, and each holding names its rules (#920; core v15.17)
+
+**Changed:** a run taken up across a goal-check proof-rules change, whose checks the current rules prove as its own
+proofs say, now moves its `goal_check_proof_rules` forward to the current rules (owner ruling). A `proven` its launch
+recorded reads as proven again, where it read as unproven under the older rules. Each holding records the rules its
+checks were proved under, in `RunLifetime.goal_check_proof_rules` (core v15.17, new, optional, left out of the
+document when unset, in no identity, key or digest). The first holding carries the launch's rules, and each holding a
+take-up began carries the rules it re-proved under. A holding stored before the field reads as before, its rules not
+recorded. A check proved otherwise still refuses. An edit to a template's `variation_axes`, `tools_required` or
+`universal` still refuses a take-up (owner ruling), and the refusal now says why: such an edit changes what the run
+measures, so the cells left to run would not measure what its stored ones did.
+
+**For hosts:** nothing to change. A host that reads `EvalRun.lifetimes` can show which proof rules proved a run's
+checks in each holding. A host that matched the template refusal's exact text matches the new wording, which still
+opens `its measured content changed since the run started`.
+
+### evals: a call its replay does not hold fails the run, named, never dropped (#1162)
+
+**Fixed:** a replayed judge whose recording held no call for a prompt read the miss as a failed call, its text
+withheld, and judged on the calls it still found. The judge's recordings are keyed on the pages it reads, so a change
+to a page's text moved the writer eval's replayed preference from 61/39 to 54/46 with no recorded judgment changed.
+`run_judge_llm` now raises the replay's `RecordingRefused` (any `ApparatusError`) instead. A writer's pairwise pass
+fails at the miss and the eval exits 1. A run's scoring judge that misses fails the run, as a judge completion that
+breaks the protocol does (owner ruling): the cell is recorded `apparatus_failed` naming the call, and the run raises
+the miss. So does a judge kind's run whose judge under test misses on any one trial: that cell is recorded
+`apparatus_failed`, naming the call, and the run raises the miss, where the trial was graded `no_reply` and charged to
+the judge under test, so a campaign never finishes on fewer trials. A candidate's replay miss fails the run the
+same way (owner ruling: any miss fails the run), where its cell was excluded and the run went on. `ReplayMiss` (new,
+`threetears.evals.kernel.host`) is a recording that cannot serve this run: a call it does not hold or holds fewer
+times than asked, a file missing, unreadable or corrupt, a format this build does not read, a call already served to
+another eval's run, or a call refused while recording. `RecordingRefused`, `CassetteMiss`, `CassetteExhausted`,
+`CassetteCorrupt` and the quick world's `ToolRecordingMiss` subclass it, and each message keeps its cause's own
+remedy. A recording run (`RECORD=1`) whose recorder refuses a call fails the run the same way, extending the #1162
+ruling to recording runs: a recording missing that call would fail its first replay anyway, and every cell after the
+refusal is spend it cannot keep. A live run with no recording is unaffected. Every other `ApparatusError` still
+excludes its one cell. A miss now names
+the prompt's key and where it parts from the recorded prompts: how many hold the same user message or open on the same
+80 characters, or the nearest recorded key and the character it parts at. Rung 5's recordings README says what to do
+when page text moves.
+
+**For hosts:** `ReplayMiss` is in the host-contract tier (owner ruling; the declared ceiling goes from 498 to 499). A
+host's own replay raises it, or a subclass, when its recording cannot serve a call, so the run fails naming the call;
+any other `ApparatusError` still excludes only its cell. A host test that read a partial miss as a completed run on
+fewer cells now sees the run fail.
+
+### evals: a request whose connection broke before any response began is sent again once, and counted (#1137; core v15.16)
+
+**Fixed:** a first send whose connection broke before any response began (`httpx.RemoteProtocolError`, "Server
+disconnected without sending a response") was raised unretried, and one such drop ended a live writer run 34 turns
+in. `Model` now sends it again once, after the first backoff wait, for a completion and a tool turn alike (owner
+ruling). The first send is read streamed, so a response that began and was cut short while its body was read, which
+was served and billed, is raised as before and never sent again. The provider may have served and billed the dropped
+send, so the resend says so, with the error's own text, and counts it: a turn's `resent_after` and new
+`maybe_billed_sends` (kept in a turn recording only when set), and a completion's new `resent_after` and
+`maybe_billed_sends`. A usage row counts those sends as `RoleUsage.maybe_billed_sends` (new, optional, left out while
+none is counted), beside `call_count` and never in its cost; the report writer's candidate row counts its turns'. A
+run's cost cap counts each at its row's price per call (`kernel.usage_capture.maybe_billed_usd`, carried on
+`CellSummary.maybe_billed_usd`) on every path: as a cell lands, when a run is taken up again (its starting spend and
+the spend a replaced row moves onto the row written over it), in a witnessed run's judge cap (a judgement a
+protocol defect stopped included), in a stop's totals, and in a batched writer eval's spend per arm, which the next
+batch's cap is what is left of. So a run never ends past its cap by what no row states.
+
+### evals: a replayed completion names the upstream its recording kept (#1161)
+
+**Fixed:** a recording keeps a completion's `served_provider` under `extra`, and a replay did not hand it back, so a
+replayed call's usage row named no upstream. `ReplayedCompletion.served_provider` now reads it from `extra`. A
+background delivery can name the upstream that served its calls: `AsyncDelivery.served_provider` (core v15.16, new,
+optional, never on a substituted entry), which the host fills and the engine folds into the `inner_agent` usage row
+(`RoleUsage.served_provider`, a key of the row); left unset it reads as not recorded.
+
+### evals: a new template borrows its launch price from its siblings, and a resume crosses a proof-rules change (#948, #920, #921)
+
+**Added:** `launch_estimate` and every launch priced by `history_launch_pricer` price an arm whose template has no
+priced history (its own or an earlier revision's) from sibling templates. A sibling has the same candidate kind, and
+only its runs on the same subject, model, cassette mode, judges, simulator, apparatus and overlays are drawn on. Its
+template must also leave what a run spends as the arm's does: judged dimensions and judge pins, conversation shape,
+world seed, allowed tools and kind spec. The price's `method_id` is `borrowed-history`
+(`threetears.evals.analysis.BORROWED_PREDICTION_METHOD`). Its basis names each sibling and its result count, and says
+the band holds only if the arm's cases cost as the siblings' do. The band is never narrower than a direct estimate's
+from the same results: it runs to the outer ends of the band over the observations and the band over each case's
+mean cost, never nearer its centre than 3% either side, and needs results over at least three cases
+(`compute_borrowed_cost`). A borrowed figure budgets a launch only. An arm still unpriced says what its own history
+lacks and what its siblings lack, naming a sibling that differs in a launch condition, its subject or its template.
+`ArmQuote` gains `overlays` (default empty), which the engine fills from the launch.
+
+**Changed:** `job_resume` takes up a run whose goal-check proof rules moved since it launched when the current rules
+prove the run's own goal checks as its stored proofs say. A check proved otherwise still refuses, and the refusal names
+both rule versions. The run then reads as proved under the current rules (#920, above).
+
+**Changed, for callers of `threetears.evals.run.resume`:** the run, launch and sweep take-ups go through one `TakeUp`.
+`take_up_arms` returns a `TakeUp` (its `arms` by label) in place of a dict, and `read_job_to_take_up` reads and
+refuses a sweep's or a launch's record. `start_take_up` and `write_taken_up` are gone, replaced by `TakeUp.start` and
+`TakeUp.reopen`; `refuse_a_job_not_taken_up` is private. None of these was re-exported from `threetears.evals.run`.
+
+### evals: store reads (#1020, #1052, #1053, #1057, #1058, #1059)
+
+**Changed, for hosts (a store offering `ResultReadings`):** the readings conformance kit holds four rules it did not
+before; `docs/adopting-a-host.md` ("Narrowed and grouped reads are optional") says what each asks of an adapter.
+`grouped.sum_int` sums integers past a signed 64-bit range and accepts only the exact sum or a `TypeError`: a Postgres
+adapter summing through `bigint` raises a driver error (`bigint out of range`) and goes red, so sum through `numeric`
+and return an `int`, or raise `TypeError`. `grouped.values_exact` reads integers of 2**63 and wider, which `values`
+returns whole, as your own reads do. `grouped.values_narrowed_in_items` is new; it reads a `grouped` that does not
+declare `exclude_in_items` without it and narrows the values after (`grouped_narrowed`), so an adapter written before
+the parameter passes it and keeps working, only shipping whole items, though mypy reads it as not matching
+`ResultReadings` until it declares the parameter. `reads.copied_out` is new: a narrowed row or a grouped value handed
+out must not share the stored document. A narrowed read the engine abandons is closed (`close()`, or `aclose()` through
+the bridge): release the cursor there.
+
+**Changed:** `fold_groups` folds each row into its group as it arrives and lets it go, so a fold holds its groups'
+answers, never the rows; a measure refuses a value when the fold reaches it. The engine's grouping of a store without
+`ResultReadings` (`EvalStorage.result_groups`) now hands it each page of rows as the page is read, so a spend read on
+such a store holds one page of rows at a time where it held every row (#1057). `SPEND_READ_BUDGET` is not re-measured
+here.
+
+**Added (provisional):** `check_grouping(by, measures)` in `threetears.evals.schema` is the one statement of which
+groupings `grouped` defines. `fold_groups`, the SQLite store and `result_groups` all refuse through it, and
+`result_groups` refuses before it asks the store anything, on either path, where the engine's path used to read every
+page first (#1059 item 2).
+
+**Changed:** `InMemoryDocumentStore` copies each object and list a caller writes or is handed, and shares strings,
+numbers, booleans and nulls, where it deep-copied every value of every row on each read and write: about a third of
+the copy time, which inflated every profile run on it. The store conformance kit's `write.copied_in_and_out` now
+checks every read and `merge_fields`, at every depth, inside objects and list items, and the readings kit gains
+`reads.copied_out` (a narrowed row, a grouped value); a host store that hands out what it holds fails them. The
+copy is `copy_json` in `threetears.evals.schema` (provisional), which `fold_groups` copies each `values` value with too
+(#1052).
+
+**Changed, for hosts:** the port states that a `sum_int` past 64 bits is exact or refused with `TypeError`, never
+wrapped, rounded or failed as a backend error, and the readings kit's `grouped.sum_int` and `grouped.values_exact`
+check it (see the first paragraph). The SQLite store's `grouped` now sums `sum_int` exactly at any width, in its one
+statement: a sum past a signed 64-bit integer raised SQLite's `integer overflow`, and an integer wider than 64 bits was
+summed as a rounded real. Its `values` hand such an integer back whole, as its own reads do, closing the gap the
+docstrings stated (#1059 item 1).
+
+**Fixed:** a read abandoned part way closes the store's rows when it is closed, not when it is collected.
+`ReadingsRead` (what `EvalStorage.iter_result_readings` returns) has `close()` and is a context manager, and a walk of
+it closes the store's rows however it ends; the launch estimate's planning read holds its read in a `with` block.
+`bridge_async_store` closes an abandoned narrowed read's async iterator whenever it has `aclose`, where it closed only
+an async generator, so a driver's cursor class kept its cursor open (#1059 item 3).
+
+**Added (provisional):** `EvalStorage.query_eval_result_keys_by_runs(run_ids, scope_id)` reads several runs' result
+keys in one call: one `by_doc_type` with the runs as a `field_in` predicate, the fields a key read leaves out left
+out, and each row checked as the one-run key read checks it. A host store needs nothing new. `campaign_arms` reads its
+runs' keys through it, one store call where it made one per run (`CampaignStore` gains the method) (#1053 item 2).
+
+**Fixed:** `analyses_list` marks a `doc` analysis whose report document was written from a snapshot that is gone:
+its line leads with the one regenerate line, says the snapshot is gone and counts no findings, as `report_read` renders
+it, where `needs_regeneration` stayed `None`. **Added (provisional):** `EvalStorage.report_snapshot_stored(snapshot_id,
+scope_id)`, the cheap existence read the listing makes: one `get_many` keeping the snapshot's `id` alone, so its report
+input is never shipped. A snapshot stored but no longer reading is still left to the report read (#1020 item 1).
+
+**Changed:** `analysis_report` lays a `doc` analysis out as its stored report document's page on the document's own
+snapshot (`basis="analysis"`), as `campaign_report` lays out the campaign's reported one, where it laid out the
+interim code-only page whose first screen said "This page is the code-only page over the same evidence". Where this
+version no longer reads the document (its record, its snapshot, or its snapshot's bundle), the page is code's over the
+bundles frozen with the analysis, never the campaign's evidence now; its first screen carries the regenerate line
+naming the analysis (`unread_analysis_id`), and `needs_regeneration` adds why and that the page lays out the evidence
+frozen with the analysis. Over frozen bundles this build no longer reads, it is refused as before. That interim line
+(`DOC_WRITTEN`) and `report_doc_blocks` are removed, and so is the `report_doc_id` parameter of the provisional
+`build_campaign_report` and `build_campaign_report_in_aspect_forms`, which printed it and which nothing passed.
+**For hosts:**
+`analysis_report` takes an `AnalysisReportStore`: `AnalysisStore` and the new `ReportDocReads` (`load_report_doc`,
+`load_report_snapshot`), both in `threetears.evals.analysis` (provisional), so a host typing what it passes names it.
+`EvalStorage` satisfies both, so a host passing its `EvalStorage` changes nothing; a host passing its own
+`AnalysisStore` adds the two reads. `read_report_doc` and `stored_headline` take `ReportDocReads`
+(#1020 item 2).
+
+**Added (provisional):** `ResultReadings.grouped` (and `AsyncResultReadings.grouped`) takes `exclude_in_items`, with
+`iter_narrowed`'s meaning, applied to every `values` value: the spend lenses' grouped read leaves each re-judge's
+`cannot_tell` and `errors` prose out, where it shipped every re-judge whole although they read only its `cost_usd`
+(#1058). The in-memory, SQLite and routed stores and `bridge_async_store` take it, and the readings kit gains
+`grouped.values_narrowed_in_items`. A host store whose `grouped` predates the parameter keeps working: the engine
+asks it without the parameter and narrows the values itself (`grouped_narrowed`, `narrow_groups` in
+`threetears.evals.schema`), so it ships the items whole until it declares `exclude_in_items`. Whether a `grouped`
+declares it is decided by one rule, `takes_exclude_in_items` (provisional): by name, never through `**kwargs`.
+`EvalStorage.result_groups` and `LensStore.result_groups` take `exclude_in_items` too.
+
+### evals: export, seed and carry follow-ups
+
+**Added:** the definition seed gives a stored template the corpus's presentation names it lacks (`goal_check_names`,
+`stratum_names`) on its current revision, fill-only: an entry the seed reads on the stored template is never overwritten, a
+name the stored template gives another entry is not given twice, and `updated_at` is unchanged, so a second boot
+writes nothing. The template write is not conditional, so an `update_template` landing between the seed's read and
+its write can be lost, as between two `update_template` calls.
+`SeedOutcome.presentation_named` reports what was filled and `SeedOutcome.presentation_fill_failed` a write the store
+refused. A host's own boot pass filling these names through `update_template` can be dropped.
+
+**Fixed:** `python -m threetears.evals.harness export` removes its partial directory when interrupted too, not only
+when a write fails, and the directory it writes takes the mode the process's umask gives a new directory rather than
+the owner-only mode of a temporary one, so a mint run as another user can read it. The `campaign_closure` docstring
+says what `closure_keys_digest` detects: a document added, removed or replaced, not one edited in place under its id.
+
+**Changed:** `DefinitionReset.render()` prints each live case a carry copied as `carried <source> -> <copy>`. A reset
+refused for live cases beside a corpus case reading `unknown` (a store seeded before `.30`) names the host's
+`seeded_digests` with the carry, so the first remedy is the call that succeeds, and the carry's own refusal names them
+ahead of the overwrite. A refusal of a template's own case says "its template", not "its judge template"; a host
+matching that text must update the match. A store failing part-way through a carry raises a `StorageError` naming each
+live case not yet carried, which stays only on the archived revision, since a retried reset does not carry it.
+
+### evals: the cost cap's edge cases hold, and its count of unjudged cells survives another stop (#1161)
+
+**Fixed:** a run the account's refusal or the unserved-model circuit stopped first, whose running cell's judging the
+cost cap then set aside, lost the cap's record, so its count of the cells left unjudged was gone. That run still ends
+`exhausted`, and now also carries the cap's record in `EvalRun.budget_stops` (`AccountExhaustedError.stops`,
+`ModelUnservedError.stops`). Its error says how many cells the cap left unjudged, and its job status is that error.
+
+**Changed, for hosts:** `budget_stops` is no longer written only with `budget_stopped`. On an `exhausted` run (and on
+the lifetime entry, `RunLifetime.budget_stops`, of a holding that ended so) it is the cap's count beside the stop,
+never the stop, so read `status` to know what stopped a run. Such a run's summary has `stopped_because` (and
+`stopped_text`) `None`, where it used to be `None` because no record was kept: the refusal is in its `errors` and its
+results line counts the cells not judged.
+
+**Fixed:** a cell whose deadline strikes while its judging waits for the cap's room is still set aside, but it no
+longer stops the run as cost-capped, and the cap's record no longer counts it (`cells_not_judged`): the phase waited on
+a hold that might have billed less, so the cap's shortage was never established. Its own mark counts it, as the
+summary's `n_not_judged` does. In a judge phase that cannot be priced, a cell the judge had already
+failed on one dimension when the cap kept the next one unasked is now excluded as the judge's fault, which a re-judge
+recovers. It is no longer filed under `cost_cap`, and the stop record no longer counts it as set aside.
+
+### evals: the analyst cites a contrast under one key; a campaign's arms and its scorecard read less
+
+**Fixed:** `dominance` cited a separating contrast's delta under `aspects.<aspect>.contrast.<arm>.<measure>` wherever
+the contrast named an aspect, while `contrasts_list` and the editor's facts cite it as `contrast.<arm>.<measure>`
+unless the input holds that arm and measure twice. The analyst saw one figure under two keys; a survivor's standing
+now cites it by the listing's key (#1021).
+
+**Changed:** `aspect_pass_rate` reads the trials' pass rate alone rather than every floor reading, and the scorecard
+reads each row's pass rate once. `campaign_arms` loads each member run once and reads every run's first result in one
+call by id, where it loaded each run twice and read each first result on its own; it reads every run's result keys in
+one call too (`query_eval_result_keys_by_runs`, under "store reads" above) (#1053). `editor_rubric` keeps at most 64 editor texts read (#1117). Output is unchanged.
+
+### evals: a page's forms, arm names and gate checks are worked out once per report input
+
+**Changed:** `PageForms.of`, `page_arm_names` and a `gate_check` read off any page (no `forms`) keep their results per
+report input (`threetears.evals.analysis.report.per_input`), where the figure-key resolver's cache now lives too. An
+analyst tool that cites each figure without forms of its own rebuilt every measure's form for every figure: 123,267
+times in one writer calibration. `key_form` reads a family's group from an index built once at import rather than
+regrouping every family per key, so a family in no group now fails the import. Output is unchanged; each
+`PageForms.of` call still returns forms with a ledger of their own, and a gate check on a page's forms still records
+its reasons there. On the test pool, the 16 slowest evals test files ran in 163 s against 416 s before, and their
+slowest test in 159 s against 407 s.
+
+### evals: the modules that print a report page live under `analysis/report/`
+
+**Changed:** nine flat report modules move under `threetears.evals.analysis.report`, unchanged in behaviour:
+`report_rows`, `report_gates` and `report_input_build` become `report.rows`, `report.gates` and `report.input_build`;
+`report_arms` becomes `report.fact_arms`; `report_decision` becomes `report.call`; and `report_doc_prose`,
+`report_doc_checks`, `report_doc_facts` and `report_doc_store` become `report.doc_page.prose`, `.checks`, `.facts` and
+`.store`. No public root changes. The flat `report_input`, `report_margins` and `reporting` never import the page, and a
+test holds that direction. `MIGRATIONS.toml` lists each move.
+
+The figure-key grammar's code moves out of `report.figure_keys` into the package `report.keys`, one module per part
+(`figure`, `vocabulary`, `names`, `reads`, `weakest`, `counts`, `prices`, `separation`, `settle`, `levers`, `families`,
+`resolve` and `grammar`), each reading only the parts before it. `report.figure_keys` still exports every name its
+`__all__` lists; the public names it did not list are importable from their new modules, which `MIGRATIONS.toml` names.
+
+A page's number forms move the same way: the parts `report.forms.PageForms` decides with move out of `report.forms`
+into the package `report.number_forms`, one module per part (`kinds`, `policy`, `intervals`, `sets`, `printed`,
+`written` and `code_page`), each reading only the parts before it. `PageForms` stays whole in `report.forms`, which
+still exports every name its `__all__` lists; the public names it did not list are importable from their new modules,
+which `MIGRATIONS.toml` names.
+
+An aspect's page moves the same way: the parts `report.build` lays the page out from move into the package
+`report.aspect`, one module per part (`common`, `guardrails`, `contrasts`, `readings`, `scoreboard`, `head`, `method`,
+`trials` and `question`), each reading only the parts before it. `report.build` keeps the entry points and still exports
+every name its `__all__` lists; `FLOORS_WARN_ONLY`, which it did not list, is importable from `report.aspect.question`,
+which `MIGRATIONS.toml` names.
+
+A page's look (`report.parts.look.PageLook`) no longer carries a recommended arm or an order of its own: every page drew
+with neither, so a scatter labels only the stressed point past eight and a difference heatmap that names no arm
+compares the input's first candidate, as every page already did. `page_look` takes the arms and the reader names alone.
+
+### evals: a negative value on a measure declared non-negative is named
+
+**Added:** `AnalysisContextBundle.negative_values` (a list of `NegativeValues`: measure, arm, the number of results, and
+up to `NEGATIVE_VALUE_IDS_SHOWN` result ids), written only when a result recorded a value below zero on a measure
+declared `nonnegative`. A page's methods says so in one line per measure and arm ("Parcels sent, alpha: 3 results
+recorded a negative value on a measure declared non-negative (a host bug); they are drawn at 0."), the report input
+carries the same line in `caveats.unreported`, and assembly logs a WARNING naming the measure and the first ids. The
+clamp is unchanged: a negative value is still drawn at 0, and nothing is refused at store time.
+
+The bundle shape stays 66 and the campaign bundle's 4. A bundle with no such result is byte for byte what it was, so no
+stored analysis is staled; one with such a result fingerprints differently, since the count is evidence it read.
+
+### evals: one arm states one cost on a page
+
+**Changed:** an arm whose cost measure holds no figure but whose scoreboard row holds a cost per reply now states that
+cost in the full results' arms-by-measure table, in the writer's `cost_per_1k.<arm>` key and in every figure that reads
+the page's cost, as the options table already did; before, the full results table showed a dash and the key did not
+exist for that arm. One function in `figure_keys` now owns the rule, and both tables read it. The money form still
+differs on purpose: full results prints a partly priced arm's priced share beside its cost. The writer's cost tally sums
+turn costs with `math.fsum`, as the ledger does. Only an input with such an arm renders differently.
+
+**Added:** `figure_keys.cost_in_measure_unit`.
 
 ### tests wait for events, not fixed sleeps; four production changes came with it
 
@@ -193,6 +4437,25 @@ minutes. `--here` runs only the tests marked `docker` (they drive a Docker daemo
 credential) on this machine. `check-all.sh` runs the integration suite where the pool is reachable, and where it
 cannot (no testament installed, `CI` set, or `TESTAMENT=off`) it fails at the end saying the integration suite was
 not run, exit 2. CI's `integration` job is unchanged and keeps its own service containers.
+
+### core: a shared Arrow pool whose worker died between jobs recovers (#1158)
+
+**Fixed:** a `SharedArrowPool` worker that died with no job pending on it (killed between jobs, or by another
+caller's job before that job's future failed) left the executor refusing every later submission with
+`BrokenProcessPool` until the process restarted. The refused job is now given once more, to a fresh pool, and the
+broken pool is said once, reaped and swept as a failed job's pool is. Every replaced pool, broken or past its
+workers' private memory, is now shut down once, waited for and swept by a reaper thread, never also without waiting by
+the submission that replaces it; a pool replaced for its memory whose worker died between jobs is said too. Each pool
+has its own shutdown lock, so one finishing a long job holds up no other's, and `close()` also waits for the pools
+still being retired.
+
+### backup: a dump or restore stopped early no longer waits forever on its killed child (#1168)
+
+**Fixed:** `stream_stdout` and `pipe_through` kill the child when their consumer stops before the end, then wait on
+it. When that wait began before the event loop had seen the kill land, asyncio returned it only once every one of the
+child's pipes had closed, and the stopped consumer had left stdout's reader paused on a full buffer, so the wait never
+returned. Both now read the killed child's stdout to its end, dropping it, before they wait. A loaded test runner hit
+it as a 5 s timeout closing a `stream_stdout` that had read one chunk.
 
 ### core: a shared Arrow worker that dies leaves nothing behind (#1140)
 
@@ -252,6 +4515,146 @@ a page still loading a font after 15 s fails that render, naming the fonts. It l
 **Added:** `scripts/check-fallback-fonts.sh` fails unless `sans-serif`, `system-ui`, `serif` and `monospace` resolve to
 DejaVu, the faces the package's pages draw in on the dev box. The testament image runs it at build and CI's evals
 shards before their tests.
+
+### evals: a run's judging is admitted against what its cost cap has left (core v15.14, v15.15) (#1111)
+
+**Fixed:** a run's cost cap was read only between cells, so a cell already running when spend crossed the cap went
+on to judge, and a run under a $2.67 cap ended at $7.04. The engine now admits each cell's judge phase against the cap
+before paying for any of its calls: the phase's price ceiling, every attempt included, must fit what the run has spent
+(its recorded cells and its running ones) beside what the phases already admitted hold. A phase that does not fit
+waits while another holds, and is set aside once none does. A judge that cannot price its calls is asked one call at a
+time while the run is within its cap. So judging stays within the cap wherever its price ceiling bounds what its calls
+are billed, and passes it by one call at most when the judge cannot price. A candidate's own calls are still never
+refused inside a cell. A judged run also starts no new cell once what has landed, what its running cells have spent
+and the judging they hold reach the cap, reaching it exactly included, since such a cell would pay for its candidate
+and have its judging set aside.
+
+A cell whose judging was set aside asks the judge nothing and is never scored low. It is marked
+(`EvalResult.judging_set_aside`, core v15.15) and left out of the judged readings (its dimensions, pass^k and the
+composite) under its own exclusion cause, `cost_cap`, which a report's loss table names "cost cap" with its remedy:
+re-judge it, or give the next launch a higher cap. Its measures, checks and cost count as measured, so Report finished
+counts a set-aside writer case that wrote its report as finished. A cell whose deadline struck while its judging waited
+for the cap's room is set aside the same way, not charged to the judge. A re-judge (`regrade`, or the `result_regrade`
+action, with `apply`) takes the cell up from the evidence it stored and clears the mark; a resume counts it done. The
+first such cell stops the run (`budget_stopped`, no new cell starts), and the stop record counts the cells
+(`BudgetStop.cells_not_judged`, core v15.14). The stop line ends "N cells not judged, as the cap had too little left
+for their judging". A run's summary counts those results apart from the scored ones (`n_not_judged`), reads each such
+case as not judged with the line naming the cap and the remedy, and its judging state as set aside. A run the cap
+stopped keeps its stop record even when some of its cells met a model the provider no longer serves: it ends
+`budget_stopped` and names those cells beside the stop, and a take-up runs them again.
+
+A launch's refusal of an arm whose one call is priced above its whole cap says what the run would do: make a
+candidate's or a simulated user's call and pass the cap, or set every cell's judging aside.
+
+In a batched writer eval, the reservation (each report at `budget_usd`, its judging at the judge's floor) still decides
+whether a batch launches. A launched batch's run now runs under all its arm's part has left, not under the
+reservation: a page's judging is priced in full only once the page is written, so a run capped at a floor-priced
+reservation would set aside judging the arm could afford. An arm's runs run one after another, each under what the
+ones before it left, so its judging stays within its part wherever the ceiling bounds the bill; its reports are never
+refused. The batched launch loop logs each batch it launches, what it reserved and the cap each run got
+(`eval.writer_batch_launch`), what each run spent and how it ended (`eval.writer_batch_ran`), and a stop at the spend
+cap (`eval.writer_batch_cap_stop`).
+
+### evals: no field is markup in a report's Markdown (#973)
+
+**Fixed:** a report's Markdown escaped HTML only where a line began, so a `<script>`, `<img onerror=...>` or `<link>` in a
+field (model-written prose, an arm or stratum name, an excerpt, a title) passed through to any host that renders
+Markdown with raw HTML on. Every string a field supplies is now escaped wherever it sits: the `# title` line, a
+heading, a bold lead-in or verdict, a `<summary>`, a fold's name, a table or chart cell and a goal check's name and
+aspect, in the campaign page, an aspect's report, a report document's page and its evidence record, and in
+`pairwise.md` and the writer result's tables. A `<` that opens a tag, a closing tag, a comment or an autolink, and an
+`&` that begins an entity, become `&lt;` and `&amp;`; a renderer shows the same text, and a `<` before a space or a
+digit (`p < 0.001`) is left as it was. A trial's stored-result id is a code span. The package's own `<details>`,
+`<summary>` and anchors stay. One function, `md_parts.escaped`, does it for every writer.
+
+**Changed:** a table cell or line that carries a tag or an entity in its text reads as its escaped source in the raw
+Markdown file (`&lt;b>`), which every renderer shows as `<b>`. The text an editor reads of a report document
+(`doc_page_text`) is not Markdown for a renderer and is unchanged.
+
+### evals: a batch run that wrote no report counts as a failure to finish (#1115)
+
+**Fixed:** a judged run whose results nothing scored read the judge's served model, temperature, sent settings and
+configs as unknown, since they are read off scores, so its observations sat in a test setup of their own beside its
+arm's. A writer eval therefore kept a batch run that stored no page out of the campaign, and a whole batch of unwritten
+reports escaped Report finished while scattered ones counted. Now a rig dimension read off results that none of a
+run's results exercised takes the level its arm's runs read, or, where nothing of its arm was scored, the level every
+scored run shares; where those runs read two levels the run stays apart, as before. Runs whose results were scored
+group as they did. The writer eval files every batch run into the campaign, so Report finished counts an unwritten
+report against its arm, the judged readings find no score of it and leave it out, and the pass reads a missing page as
+losing its pair. Its disclosure names each arm by the cases its pageless runs launched, so a run that stored no result
+at all is still named and counted. `writer_pairwise` takes no `outside` runs; a report stored earlier still names them
+in `outside_run_ids`, which the promotion read honours.
+
+### evals: launch admission reads prices and the provider's model list before it admits an arm (#950, #1147)
+
+**Fixed:** a launch, an estimate or a resume in a process that had not read the price catalogue yet priced each
+arm's largest call as unknown, and under a cost cap skipped the "largest call above the cap" refusal with only a
+WARNING logged. Admission now awaits each client's `refresh_prices` before it prices a call, and under a cap an arm
+whose largest call still cannot be priced is refused, naming the call and why (`UnpricedCall`, on
+`ArmPlan.call_unpriced`). With no cap there is nothing to check a ceiling against, and the arm is admitted as before.
+`price_subject_call_floor` and the judge kind's pricer refresh first, and answer an `UnpricedCall` where they
+answered `None`.
+
+**Added:** the served-model check. Admission asks the host's client factory what the provider's own model list, read
+now, says of each arm's candidate, judge and simulator models (`ModelListing`, `ServedCheck`,
+`ArmPlan.served_checks`). `Clients.model_listing` reads OpenRouter's list, which is the price catalogue, so one read
+serves both checks. A model the list does not name is refused whatever the cap, naming the model and the provider. A
+list that cannot be read lets the launch go ahead, and the caller is told the check was skipped and why:
+`ArmEstimate.served_check_skipped` (and the estimate's text), `AdmittedLaunch.notices`, and `JobsStarted.notices` on
+the answer of `run_launch`, `sweep_launch`, `sweep_resume` and `job_resume` (a run's, a launch's or a sweep's). A
+model going to Anthropic or OpenAI directly, and every model of a factory without `model_listing`, is not checked. A
+candidate the host calls through its own route is checked only when the host's factory answers for it; otherwise its
+check is reported skipped. A kind that calls its candidate through the factory names the role in one line
+(`LaunchableKind.candidate_role`; the judge kind's is `judge`, and `launchable_report_writer_kind(...,
+candidate_role="analyst")` declares a writer the host builds on its analyst client), and the skip notice names that
+fix and the factory-side one.
+`Model.price_ceiling_refusal()` says why a ceiling is unknown, and `unpriced_because` words it for a refusal.
+**For hosts:** a host that wraps `Model` (a forwarding proxy or a decorator, such as a timing wrapper) forwards
+`price_ceiling_refusal()` to the model it wraps; a wrapper that does not loses the reason, and its capped refusals say
+the model gave none.
+
+**Docs:** the host guide names the boot step, `await clients.load_prices()` before a host offers launches or
+resumes, and the launch docstrings no longer say a run refuses a call inside a cell.
+
+### evals: a cost names the upstream that served it (#1010; core v15.12)
+
+**Fixed:** an LLM call routed through OpenRouter recorded no upstream provider, so the "served by" beside each arm's
+cost on the report was always empty for model calls. A usage row now records the upstream the reply named
+(`RoleUsage.served_provider`, beside `served_model`), and calls served by two upstreams are two rows. Each arm's
+pricing names those providers in the options table and in the writer's cost fact. Where only some replies named one,
+both say the rest were not recorded. Where none did, the writer's cost fact says the provider was not recorded and the
+options table names none, as before, so a page built over earlier calls reads unchanged. A row stored before the field
+reads as not recorded. The field is left out of a row that names none, so stored rows and
+fingerprints do not move.
+
+### evals: a candidate model the provider no longer serves is lost to the setup, never judged, and stops its arm (core v15.13)
+
+**Fixed:** a run whose candidate model the provider had retired ended `completed`, and every trial was judged on an
+empty transcript and scored as a fail. One production arm paid for 180 judge calls on a model that never answered.
+
+**Added:**
+- `FailureOwner` gains `unserved`: the provider does not serve the model the call named. The package's client reads
+  it off each provider's answer: Anthropic's 404 `not_found_error` and OpenAI's `model_not_found`, and OpenRouter's
+  404 for a model it has retired ("is no longer available") and its 400 for a model id it does not know. OpenRouter's
+  body carries no code for these, so its two are read narrowly off the message; its other 404s (no endpoint takes the
+  request: tool use, data policy, parameters, allowed providers) stay charged to the candidate. A host's own
+  describer may return it. One that never does keeps working, and a retired model's calls are then charged to the
+  candidate as before.
+- `CandidateOutput.model_unserved`, set by `failed_call_output` for that owner (its new optional `unserved=` names
+  the call). `failed_call_output` is now exported from `threetears.evals.kernel` as host contract: a host's own
+  candidate kind routes a failed model call through it, which is what makes "model not served" skip the judge and
+  trip the circuit. The declared surface's limit rises from 497 to 498 for it (owner ruling, 2026-11-13); no other
+  name changes tier, so `AuthoredVerdict` and `WorldOutcome` stay `stable`. The cell is excluded with its own cause,
+  `model_unserved`, and its error quotes the provider. The runner never judges it, whatever the kind's output
+  holds, so a conversing kind that recorded turns with no reply is not judged either. Reports word the cause and its remedy.
+- A circuit: when three cells in a row find the model not served, the run stops with `ModelUnservedError`. A run
+  whose matrix runs out holding any such cell raises it after its last cell, so a run never ends `completed` holding
+  one. The job manager files it `exhausted` with the new
+  `EvalRun.exhausted_because` set to `model_unserved` (`account_refused` for the account's stop). Its
+  `error_details` entry names the model and quotes the provider. The launch's other arms run on. Taken up once the
+  model is served, the run runs its unserved cells again (`EvalResult.model_unserved`).
+
+Other candidate errors (a 5xx, a context overflow, a refusal) stay charged to the arm.
 
 ### evals: a seed reads each template revision's cases once (#1148)
 
@@ -2327,6 +6730,7 @@ point labels did not avoid it: at phone width a point near the origin put its la
 which the render check reported as an overlap. The kit (`kit.js`, in the package and in `docs/eval-report-kit`, byte
 for byte) and the static SVG port now both leave the title's box to the label placer. The five reference pages in
 `docs/eval-report-kit/references/` are rebuilt with `scripts/build.py`, which inlines the kit: only that kit line moves.
+
 ### evals: after round 1, only a carried-over finding or a must_fix sends a report back; the editor marks what each finding continues
 
 **Changed:** owner ruling 2026-10-29 (option 3), after the re-recorded acceptance runs showed each later review
@@ -2408,6 +6812,7 @@ the campaign bundle frozen with the analysis, the stored campaign's title where 
 line of a campaign's page, of an aspect's own page, and the `<title>` of a planned page and of a report document's
 page is the title, in place of the campaign's name (or, on an aspect's page, the name with the question it asks);
 nothing else on a page moves.
+
 ### evals: a model's providers are its model rows', and a cost is the provider routing's: an analyst rule, an editor's must_fix and fact
 
 **Fixed:** an arm's pricing (`ArmPricing`, copied to the report input's `Pricing`) named a tool the model called as a
@@ -2429,6 +6834,7 @@ names none, or that the input states no pricing, and its tool spend apart. Which
 with it; the recorded prototype5 replays still pass. The shipped reasoning notes (Kairo, r1, r3, r4) and their index
 no longer state a cost as the model's: each cost comparison is this run's routing's, and since no note's snapshot
 names a provider, each says the routing is unknown; their reasoning is unchanged.
+
 ### evals: a static report page draws its charts as inline SVG
 
 **Changed:** the static page (`report_read(..., static=True)`, `report_html(report, static=True)`,
@@ -2442,6 +6848,7 @@ width, with each mark's tooltip as its `<title>`, and no script, event attribute
 stays under it. A chart the kit lays out as HTML (a gate matrix, a lattice, example cards) and a report's interval
 rows say in one line that they are shown as their table, as does a chart given no row (a forest or dot interval chart
 with `rows: []`), and a small multiple given none is a card saying so. The default page is unchanged, byte for byte.
+
 ### evals: five rendering defects on a production report page: examples read as fields, the worst case on the corrected interval, a recorded scale, one printed name, no blank cost
 
 **Fixed:** the examples table's Details column no longer prints a case's input as truncated JSON: an input or expectation
@@ -2465,6 +6872,7 @@ lacks but the scoreboard prices per reply shows that cost in the column's form, 
 **Fingerprints:** no stored document, bundle or report input changes. Rendered text moves where a margin is read on the
 corrected interval: the Kairo fixtures' weakest margin (-10.8 to -12.6, gap 4.2 to 2.4), s1's weakest margin (now v4's
 billing reading, which its Watch names), and one scored run plan's R7 quote.
+
 ### evals: report pages stay inside a phone's width, and a chart's values table keeps every panel's columns
 
 **Fixed:** a report page no longer scrolls sideways at 390 px. Prose (a list item, paragraph, figure caption or fold
@@ -2475,6 +6883,7 @@ table now holds every panel's columns, the widest panel's first, each panel's ce
 empty: a forest panel with a Note column beside one without gave rows longer than the header (the r4 reference's
 "aspects" chart), and a bars panel with a Note column beside one with an interval column was refused (the r2 plan's
 "Calls per task"). Layout only; no page's words move.
+
 ### evals: the report writer revises until its editor's review is clean, and a report stored with findings open is a draft
 
 **Changed:** a review clears a report only when it passes on its scores with no finding open: a `should_fix` now sends
@@ -3594,6 +8003,7 @@ beside `trials_needed` and `repeats`. A binomial spread is read only on a share 
 pass/fail, a plain `accuracy` or `match`, or a pass/fail judged dimension; a mean of shares graded by class label under
 another name (a balanced accuracy) reads none, so no interval or settle size is computed on it. A count is cited as
 the whole number it is.
+
 ### evals: a criterion reads its own aspect's figures; a gate with no figure is unknown, not a fail; the analyst chooses how bars read
 
 **Fixed:** a bar declared on one aspect read the lead aspect's figure in every reader of criteria. On a campaign with a
@@ -4076,133 +8486,6 @@ name wins over the arm's label and over the short name a page computes from what
 arm declaring none takes the computed one. `campaign_create` takes `short_name` on each arm, adoption carries it, and
 `campaign_update` takes `arm_short_names`, which stays editable once runs have joined. No identity, digest or
 fingerprint moves. See `packages/evals/MIGRATIONS.toml`.
-
-## v0.95.0 -- 2026-11-07
-
-### enforcement: five epoch-discipline gates, each with a list that only shrinks
-
-**Added (enforcement):** `threetears.enforcement.epoch_discipline`, five static gates that hold every collection to
-epochs (an epoch is its change set: the writer names the rows it changed). `whole-drop`: nothing drops, clears or
-reloads a whole table, scope or L1 copy outside the whole-table epoch apply. `l2-swallow`: an `except` catching a
-KV, object-store or JetStream error re-raises or calls `degrade_l2`. `ttl-safety-net`: no `ttl`/`max_age` on a cache
-or bucket stands in for an epoch; an expiry that is the data's own lifetime takes a waiver with its reason.
-`epoch-bypass`: no raw `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`COPY`, backend bulk write or collection L2 put outside
-the collection write path, a `bypassing_write` block or an `announce_change`. `whole-reread`: no whole-table
-`SELECT` from L3, and no L3 read in a function named for rebuilding, recovering, reloading or warming.
-`epoch_discipline_findings(config, rule)` runs one gate against a repo's per-rule allowlist, each line pinned by
-count and tagged with its fix, and its waiver file: a new site fails, and so does a line whose site shrank or went.
-`epoch_violation_counts(config)` measures a repo before it adopts the gates. 3tears runs all five
-(`tests/enforcement/test_epoch_discipline.py`) with today's violations listed.
-
-### core, epoch: an L2-first collection commits its writes in NATS, and L3 is saved from there
-
-**Added (core):** `BaseCollection.l2_first`. A collection that declares `L2_FIRST` (or
-`L2First(wait_for_l3=False, refetchable_from=...)`) commits a save or delete as one epoch record carrying the row
-(`ChangedRow.value`), the revision of its key the writer read (`ChangedRow.l2_revision`) and `l3_pending`; the row
-is applied to L2 after, at that revision. By default the caller then waits for L3: an L3 refusal is the caller's
-error, and the write is withdrawn by one more epoch carrying the prior value. A collection that does not wait returns
-after the L2 apply. Pods never read L3 for it: a miss is an absence while L2 holds the table complete, and
-`L2LostError` while it does not. Without an L2 client the same collection writes straight to L3. Declared, not yet
-the default: the default changes once every writing principal holds the epoch grants and a worker runs.
-
-**Added (core):** `threetears.core.collections.l2_first`: `L3Saver` (walks each table's epochs after its saved
-position, applies to L2 any committed row its writer died before applying, then makes L3 match L2; idempotent; an L3
-refusal of a write that did not wait is an ERROR counted on `threetears_l2_first_l3_refused_total`), `L2Refiller`
-(after NATS loses the change log, puts every table's newest records back in one `restore_epochs` at their old
-sequences, then the rows, so pods catch up through the normal epoch path), `run_l2_first_worker`,
-`l2_first_status`, the L3 epoch log (`EpochLogStore`, `SqlEpochLogStore`), `CollectionRegistry.set_epoch_log` and
-`registered_tables`, `SchemaBackedCollection.l3_pages`, and `tables_written_l2_first`. The write-mark reconciler
-deletes a mark on an L2-first table without a whole-table advance, and the trigger install skips such tables.
-
-**Added (epoch):** `EPOCH_CHANGES_FILL_WARN_RATIO` (0.75), at which `observe_change_log_fill` warns.
-
-Operations: [docs/l2-first-operations.md](docs/l2-first-operations.md).
-
-### core, nats: an L2 failure a collection falls through on is counted by reason, and a full bucket says so
-
-**Added (nats):** `KvFullError` (a bucket's `max_bytes`, or the account's storage limit: JetStream 10077 "maximum
-bytes exceeded", 10047, 10028, 10002), `KvStoreExhaustedError` (the server out of storage: 10023) and
-`KvValueTooLargeError` (the broker's `max_payload`, or the stream's `max_msg_size`: 10054), each a `KvError`, raised
-from every KV operation. Before, all of them were a plain `KvError`, and a full bucket read like a broker outage.
-None of them is retried through a re-open any more: the server answers the same after one. `KvError` also carries
-`server_error_code`, the JetStream code when the server answered with the refusal, `None` when it did not answer.
-
-**Added (core):** `threetears.core.collections.l2_degrade.degrade_l2`, which every L2 fall-through in
-`BaseCollection` now calls: the reads, the writes, the deletes, the seed from L3, the reads before a save or a
-reload, and the read after a compare-and-swap. It counts each failure on
-`threetears_l2_degraded_total{table, op, reason}` (`reason` one of `full`, `exhausted`, `too_large`, `transport`,
-`other`), logs at most one WARNING a minute per table, operation and reason (with how many it held back), and
-raises where L2 is the collection's only store (`l2_is_the_store`). Before, each site wrote its own WARNING per
-failure and nothing counted them.
-
-**Added (core):** every collection key read is counted on `threetears_tier_reads_total{table, tier}`, beside the
-once-a-minute INFO line, so a table whose reads keep reaching L2 or L3 can be alerted on.
-
-### core, epoch, nats: the epoch is the change log's sequence -- no counter, so concurrent writers never contend
-
-**Changed (epoch, nats):** an epoch is now the sequence the change log's stream gives its record. The log,
-`{ns}-epoch-changes` (`EPOCH_CHANGES_BUCKET`), is one memory stream shaped as a KV bucket (so a pod's bucket grant
-reads it) whose every key keeps its history: `threetears.nats.NatsChangeLog`, bound by `NatsClient.change_log`. An
-advance appends ONE record under the table's key with a `Nats-Msg-Id`, so a retried append records once. The
-per-table counter key in `{ns}-epochs` and its compare-and-swap are gone: at 32 concurrent writers the bench
-(`scripts/measure-epoch-write-cost.py`, PR #1122) measured 3.6 lost compare-and-swaps per write and saves committed
-without an advance; with the log there is nothing to lose. A token is `{incarnation}:{sequence}`, the incarnation the
-log's own (stream metadata), kept when the log is restored.
-
-**Changed (core):** a table's sequences are not one apart, so a follower catches up by walking the table's records
-after its mark (`EpochChangeReader.changes_after`, returning an `EpochWalk`) rather than by counting. A walk the log
-cannot vouch for -- its oldest record is newer than the mark, or the log is absent or of another incarnation -- leaves
-the follower behind. `GenerationMarks.heard_in_full` and `advance_to` replace `unaccounted`; a derived cache that
-stamps with the registry's mark is told when it moves (`register_derived_cache(on_caught_up=...)`).
-
-**Added (epoch):** `EpochGenerationSource.advance_continuing` (an L2-first commit: never declares the log, raises
-`threetears.core.exceptions.L2LostError` when it is absent), `restore_epochs` (the refiller's put-back: the log is
-created at the oldest record's sequence under its incarnation and every record keeps its number), and
-`observe_change_log_fill` (`threetears_epoch_changes_fill_ratio`, WARNING from 0.8). `ChangedRow.value` carries a
-row's stored bytes for a record that is the commit. `follow_l2_kept_tables` follows `L2_WRITE_GENERATION` tables by
-their generation keys (`BaseCollection.watch_l2_write_generation`); the registry's timed "no catch-up pass" warning
-(`L2_CATCH_UP_OVERDUE`) is removed. `TableTemplateCollection` declares a write generation.
-
-### core, epoch: an epoch is its change set, and a missed broadcast corrects only the rows it missed
-
-**Changed (core, epoch):** a pod that misses a cache-invalidation broadcast no longer drops the table. Each advance
-of a table's write generation now stores the rows it covered as the epoch's change record (`EpochChange`,
-`threetears.core.collections.epoch_change`), in a memory, replicated bucket beside the epoch bucket
-(`EPOCH_CHANGES_BUCKET`, kept per `EpochChangeRetention`), or beside the generation in L2 for a table kept there. A
-follower that judges an epoch it did not hear in full (`CollectionRegistry.catch_up_generation`, run by
-`generation_catchup_tick`, `follow_generation_key` and `TableFollower`) reads that epoch's record and evicts exactly
-its rows; every other row stays cached. A first sight takes the mark and drops nothing.
-
-**Changed (core, epoch):** a record the log does not hold, or a generation from a replaced store, leaves the pod
-behind on the table (`CollectionRegistry.behind_on`), never a drop: it serves what it holds, derived caches
-included, logs at error once, and counts `collection_epoch_behind_total` and `collection_epoch_tables_behind` until
-the next judgement applies the epoch. The log refuses a record
-past its `max_bytes` (`discard: new`) and the write that advanced raises `GenerationUnavailableError`, counted as
-`collection_epoch_change_refused_total`; it never evicts a record a pod may still need.
-
-**Changed (core):** a write whose reach is the whole table (a truncate, a file load, `announce_unheard_writes`, the
-write-mark reconciler) records the whole table as its change, and a follower applies it as a table invalidation,
-because that is the change, and so is a commit whose rows would make a record past
-256 KiB. Records are built and checked by `epoch_change_record` and
-`read_epoch_change`, kept for `EPOCH_CHANGE_MAX_AGE` (24h) wherever they are kept. A first sight of a table takes
-the head as its mark and re-reads nothing, and a table first seen with no generation follows the first incarnation
-minted after it. `CollectionRegistry.settle_generation` is replaced by the async `catch_up_generation`.
-
-**Added (nats):** every principal granted the epoch bucket is granted `{ns}-epoch-changes` with the same
-capability: pods and the registry read it, the hub and the gateway write it.
-
-**Added (core):** a change record has a third form, `EpochChange.keys_unknown`, for an advance whose writer named no
-rows and did not change the whole table. `advance_with_change`, `advance_recording` and `epoch_change_record` take
-a keyword-only `keys_unknown=True` (with `rows=None`; anything else raises `ValueError` before anything advances). A
-follower that missed such an epoch is behind on the table for it, said apart from a lost record:
-`collection_epoch_behind_total` carries a `reason` label (`record_missing`, `keys_unknown`, `record_unreadable`,
-`replaced`), as does the log line.
-
-**Added (core):** a pod's collection write names the rows it changes on the request that commits it,
-`CHANGED_ROWS_FIELD` (`"changed_rows"`, `{table: [ChangedRow]}`, `threetears.core.backends.broker_generation`), sent
-by `NatsProxyL3Backend` on `l3.query`, `l3.batch` and `l3.tx.commit` for writes made inside `naming_changed_rows`:
-a save, a delete, a won compare-and-swap's persist, a flushed row. The broker stores them as the epoch's change
-record; a write that names none (raw SQL, `bypassing_write`) sends no field.
 
 ## v0.94.0 -- 2026-11-07
 

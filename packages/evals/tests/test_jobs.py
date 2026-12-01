@@ -12,23 +12,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
-
 from threetears.evals.kernel import EvalJobTimeout, default_job_timeout
 from threetears.evals.kernel.errors import ConflictError
-from threetears.evals.schema.models import EvalRun
 from threetears.evals.kernel.scoring import CellSummary
-from threetears.evals.run.lifecycle import record_completeness
 from threetears.evals.run.jobs import (
     JOB_TIMEOUT_CAP_S,
     JOB_TIMEOUT_FLOOR_S,
     EvalJobManager,
     adaptive_job_timeout_s,
 )
+from threetears.evals.run.lifecycle import record_completeness
+from threetears.evals.schema.models import EvalRun
+
 from packages.evals.tests.factories import make_eval_result, make_eval_run
 from packages.evals.tests.job_support import InMemoryRunStore, blocked_work, cancelled, settled, start_tracked
 
@@ -212,10 +212,10 @@ async def test_a_terminal_branch_other_than_cancel_records_the_empty_matrix() ->
     """
 
     class _RaisingTimeout:
-        async def __aenter__(self):
+        async def __aenter__(self) -> None:
             raise EvalJobTimeout(budget_s=1.0, elapsed_s=1.0)
 
-        async def __aexit__(self, *exc):
+        async def __aexit__(self, *exc: object) -> bool:
             return False
 
     storage = InMemoryRunStore()
@@ -406,7 +406,7 @@ async def test_a_terminal_status_write_that_loses_one_race_still_lands() -> None
             raise ConflictError("lost the race", remedy="try again")
         real_save(saving, if_match=if_match)
 
-    storage.save_eval_run = _refuse_the_first_terminal_write  # type: ignore[method-assign]
+    setattr(storage, "save_eval_run", _refuse_the_first_terminal_write)
 
     async def fast_work(progress: Any) -> None:
         return None
@@ -476,6 +476,47 @@ async def test_an_exhausted_account_is_its_own_terminal_status_with_its_reason_a
     [reason] = persisted.error_details
     assert "2/5" in reason and "$0.0321 spent" in reason and "refused (payment)" in reason
     assert persisted.budget_stop_reason is None
+
+
+@pytest.mark.parametrize("stopped_by", ["account_refused", "model_unserved"])
+async def test_an_exhausted_run_keeps_the_cost_caps_record_of_the_cells_it_set_aside(stopped_by: str) -> None:
+    """The account's refusal or the unserved-model circuit stopped the run first, and the cost cap then set a running
+    cell's judging aside: the run ends ``exhausted`` for what gave out, and the cap's record, with its count of the
+    cells it left unjudged, is kept on the run beside it, never lost with the stop it lost the race to."""
+    from threetears.evals.run.budget import AccountExhaustedError, ModelUnservedError
+    from threetears.evals.schema.models import BudgetStop
+
+    storage = InMemoryRunStore()
+    manager = EvalJobManager(storage)
+    run = make_eval_run()
+    cap = BudgetStop(
+        currency="cost_usd",
+        ceiling=0.6,
+        landed_at_stop=0.25,
+        landed_final=0.5,
+        cells_in_flight=1,
+        cells_not_started=0,
+        cells_not_judged=1,
+    )
+
+    async def work(progress: Any) -> None:
+        if stopped_by == "account_refused":
+            raise AccountExhaustedError(
+                1, 2, accumulated_usd=0.5, unpriced_results=0, detail="apparatus: refused (payment)", stops=[cap]
+            )
+        raise ModelUnservedError(
+            1, 2, model="m", accumulated_usd=0.5, unpriced_results=0, detail="apparatus: retired", stops=[cap]
+        )
+
+    await manager.start_group([(run, work, None)])
+    await settled(manager, run.id, timeout=2)
+
+    persisted = storage.runs[run.id]
+    assert (persisted.status, persisted.exhausted_because) == ("exhausted", stopped_by)
+    assert persisted.budget_stops == [cap]
+    [reason] = persisted.error_details
+    assert "the cost cap had too little left to judge 1 cell(s)" in reason
+    assert persisted.budget_stop_reason is None, "the cap did not end the run; what gave out did"
 
 
 async def test_a_genuine_failure_still_lands_among_the_errors() -> None:
@@ -570,7 +611,7 @@ async def test_the_manager_hands_each_job_its_own_resolved_budget() -> None:
     seen: list[float] = []
 
     @asynccontextmanager
-    async def recording_timeout(budget_s: float):
+    async def recording_timeout(budget_s: float) -> AsyncIterator[float]:
         seen.append(budget_s)
         yield budget_s
 
@@ -859,7 +900,7 @@ async def test_a_refused_progress_write_is_logged_with_the_figure_it_lost(caplog
             raise ConflictError("lost the race", remedy="try again")
         real_save(saving, if_match=if_match)
 
-    storage.save_eval_run = _refuse_progress_writes  # type: ignore[method-assign]
+    setattr(storage, "save_eval_run", _refuse_progress_writes)
 
     async def work(progress: Any) -> None:
         await progress({"completed": 7, "total": 11})
@@ -1009,7 +1050,7 @@ class TestShutdownSaysWhatItCouldNotSettle:
             await asyncio.sleep(0.01)
         raise AssertionError(f"{run_id} never started")
 
-    async def test_every_job_settled_reports_none(self, caplog):
+    async def test_every_job_settled_reports_none(self, caplog: pytest.LogCaptureFixture) -> None:
         storage = InMemoryRunStore()
         manager = EvalJobManager(storage)
 
@@ -1024,7 +1065,7 @@ class TestShutdownSaysWhatItCouldNotSettle:
         assert storage.runs["run-quick"].status == "cancelled"
         assert not [r for r in caplog.records if "eval.shutdown gave up" in r.getMessage()]
 
-    async def test_a_job_outlasting_the_wait_is_returned_and_named(self, caplog):
+    async def test_a_job_outlasting_the_wait_is_returned_and_named(self, caplog: pytest.LogCaptureFixture) -> None:
         storage = InMemoryRunStore()
         manager = EvalJobManager(storage)
         release = asyncio.Event()

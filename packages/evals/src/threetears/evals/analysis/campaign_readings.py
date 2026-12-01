@@ -60,6 +60,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from statistics import NormalDist, variance
+from types import MappingProxyType
 from typing import Final, Literal, Self
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
@@ -750,19 +751,20 @@ class _Floors:
     """
 
     def __init__(self) -> None:
-        self._read: dict[tuple[int, str, str], tuple[AnalysisContextBundle, FloorReadings]] = {}
+        # One entry per (bundle, arm pair) a campaign reads: tens, so a frozen map rebuilt whole on a new one.
+        self._read: Mapping[tuple[int, str, str], tuple[AnalysisContextBundle, FloorReadings]] = MappingProxyType({})
 
     def readings(self, bundle: AnalysisContextBundle, control: str, candidate: str) -> FloorReadings:
         """:func:`~threetears.evals.analysis.report.decision.floor_readings` at its defaults, read once."""
         key = (id(bundle), control, candidate)
         if key not in self._read:
-            self._read[key] = (bundle, floor_readings(bundle, control, candidate))
+            self._read = MappingProxyType({**self._read, key: (bundle, floor_readings(bundle, control, candidate))})
         return self._read[key][1]
 
     def pass_rate(self, bundle: AnalysisContextBundle, control: str, candidate: str) -> RateReading | None:
-        """:func:`~threetears.evals.analysis.report.decision.aspect_pass_rate` at its defaults: the overall rate of
-        :meth:`readings`, the one carrying no measure."""
-        return next((rate for rate in self.readings(bundle, control, candidate).rates if rate.measure is None), None)
+        """:func:`~threetears.evals.analysis.report.decision.aspect_pass_rate` at its defaults: :meth:`readings`'
+        overall rate (:meth:`~threetears.evals.analysis.report.decision.FloorReadings.pass_rate`)."""
+        return self.readings(bundle, control, candidate).pass_rate()
 
 
 @dataclass
@@ -1060,7 +1062,7 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
     if bundle.aspect != reading.aspect or control_key is None:
         raise ValueError(f"the bundle of aspect {bundle.aspect!r} holds no row of aspect {reading.aspect!r}")
     base = floor_readings(bundle, control_key, reading.arm)
-    rate = next((rate for rate in base.rates if rate.measure is None), None)
+    rate = base.pass_rate()
     if rate is None:
         raise ValueError(f"the bundle of aspect {bundle.aspect!r} holds no pass rate for {reading.arm_label}")
     row = _Row(

@@ -10,7 +10,7 @@ Running an app on more than one pod scatters its state: caches drift, and keepin
 
 - **L1** is SQLite, in the process: reads are local and synchronous.
 - **L2** is NATS KV, shared by every pod: it keeps the pods' caches coherent.
-- **L3** is PostgreSQL, or a git working tree: the durable source of truth.
+- **L3** is PostgreSQL, a git working tree, or one SQLite file (one process on one machine): the durable source of truth.
 
 The agent packages (memory, tools, RBAC, identity, skills and more) build on the same tiers, so an agent spread across pods is built the same way as one on a laptop. Each package installs on its own: take the whole family, or one package and only what it depends on.
 
@@ -27,7 +27,7 @@ pip install 3tears                 # the core: three-tier entities and collectio
 pip install 3tears-agent-memory    # or any package from the tables below
 ```
 
-The core needs an L3: PostgreSQL, or a git working tree. On one pod with PostgreSQL, NATS (L2) is optional. More than one pod, or a git L3, needs NATS and `pip install "3tears[nats]"`.
+The core needs an L3: PostgreSQL, a git working tree, or one SQLite file ([when to choose each](docs/adoption/core-sqlite.md#choosing-an-l3); a SQLite L3 runs one process with no NATS). On one pod with PostgreSQL, NATS (L2) is optional. More than one pod, or a git L3, needs NATS and `pip install "3tears[nats]"`.
 
 ## Quick start
 
@@ -54,7 +54,7 @@ Browser/frontend packages live in [`web/`](web/): JavaScript, published to npm a
 
 | Package | Import | What it does |
 |---|---|---|
-| [`3tears`](packages/core/) | `threetears.core` | Three-tier entities and collections (L1 SQLite, L2 NATS KV, L3 PostgreSQL or a git working tree), `DataStore` for dynamic tables, and `MigrationRunner` for versioned schema migrations |
+| [`3tears`](packages/core/) | `threetears.core` | Three-tier entities and collections (L1 SQLite, L2 NATS KV, L3 PostgreSQL, a git working tree or a SQLite file), `DataStore` for dynamic tables, and `MigrationRunner` for versioned schema migrations |
 
 ### Agent framework
 
@@ -89,6 +89,7 @@ Browser/frontend packages live in [`web/`](web/): JavaScript, published to npm a
 | [`3tears-scheduled-jobs`](packages/scheduled-jobs/) | `threetears.scheduled_jobs` | Multi-pod-safe scheduled jobs: a cross-pod-locked tick loop, reschedule math, and store protocols |
 | [`3tears-langgraph`](packages/langgraph/) | `threetears.langgraph` | A three-tier LangGraph checkpoint saver, agent middleware (prompt caching, summarizing, tool-result offload, tool-loop budgets), and streaming |
 | [`3tears-mcp`](packages/mcp/) | `threetears.mcp` | Model Context Protocol framework: an RBAC-gated `McpServer`, `McpTool`, and an auth-aware HTTP client |
+| [`3tears-tool-contract`](packages/tool-contract/) | `threetears.tool_contract` | The `TearsTool` contract (`TearsTool`, `ToolResult`, `MCPToolDefinition`) without the platform's dependencies, and its MCP face (`[mcp]`) |
 | [`3tears-tool-schema`](packages/tool-schema/) | `threetears.tool_schema` | Dependency-free helpers that make a tool's JSON Schema self-contained for models and validators |
 | [`3tears-models`](packages/models/) | `threetears.models` | LangChain-native model adapters (Anthropic, OpenAI, OpenRouter, VoyageAI, Whisper, image providers, and Claude through the Claude CLI) with capability metadata, circuit breakers and usage tracking |
 | [`3tears-channels`](packages/channels/) | `threetears.channels` | One message protocol with Slack, Discord and WebSocket adapters, plus email sending and an HTTP webhook receiver |
@@ -153,12 +154,12 @@ Use the scripts; never run `pytest`, `ruff` or `mypy` directly. Extra arguments 
 
 | Script | What it runs |
 |---|---|
-| `./scripts/check-all.sh` | Lint, typecheck, the unit and integration suites, the mcp-1.x and OpenTelemetry-floor suites CI's `check` job runs, and the sidecar tests |
+| `./scripts/check-all.sh` | Lint, typecheck, the unit and integration suites, the MCP-floor and OpenTelemetry-floor suites CI's `check` job runs, and the sidecar tests |
 | `./scripts/test.sh [package]` | The unit tests, for every package or one: `./scripts/test.sh core` |
 | `./scripts/test-integration.sh` | The integration tests, against real Postgres, NATS and S3, on the testament pool; `--here` runs the ones that need Docker or a credential on this machine |
 | `./scripts/test-sidecar.sh` | The scrape package's nodriver sidecar tests |
 | `./scripts/lint.sh` | `ruff check` and the format check; `--fix` fixes |
-| `./scripts/typecheck.sh [package]` | Strict `mypy`, one test per package, on the testament pool; a tree that already passed is served from its cache |
+| `./scripts/typecheck.sh [--src\|--tests] [package]` | Strict `mypy`, sources and tests, one test per package, on the testament pool; a tree that already passed is served from its cache |
 
 Cross-pod behaviour is tested only in the integration tests. `check-all.sh` runs them on the pool. When a change touches scrape, search or a package that reads a credential, also run `./scripts/test-integration.sh --here -rs` and account for every skip, since a skip reads like a pass. [docs/testing.md](docs/testing.md) has the details, including building the sidecar image first and what to run when the pool is down.
 

@@ -1,0 +1,579 @@
+"""The parts a copied table is held in: one per value of its declared scope column, at every size; one for a table
+with no scope column.
+
+**Why parts.** A copy publishes each version of a table as files, and a change rewrites the files its rows land in
+and links every other from the version before. Cut by the scope its table already declares (``delta_state_scope``,
+the copy's :attr:`~threetears.core.collections.copy_follower.FollowedTable.scope`: the state, for reports), a change
+to one state rewrites that state's rows, not the table's.
+
+**At every size** (Pace, 2026-11-29). A scoped table under a size floor was held whole, so one state's change rewrote
+every state's rows of it: on election night's hot path, the copy's one serial apply worker, every small table and
+every table the copy derives was rewritten whole a change (reports' change-cost test: 17k rows of a one-state AP
+upload, 8,765 of them a 442-row state's geography; ~170k for one 87-row LSF run). A table is now cut by its scope
+from its first row, never held whole and re-cut as it grows, so a change costs its scopes' rows at every size. What
+the floor bought (``scripts/measure-copy-part-floor.py``, 2026-11-25): a read of a table as 51 chunks is 0.9-1.9 ms
+slower than as one, flat with size, against a rebuild of a whole small table per change. The apply worker is the
+one every page waits on; the reads spread over the query workers.
+
+**A per-run table's tiers start at a floor** (Pace, 2026-11-29). A per-run table (``PartRule.run_column``) holding
+:data:`TIER_FLOOR_BYTES` or more is cut by scope and run, in tiers; under it, a part per scope, all its runs in it.
+WHY: cut in tiers at every size, reports' change-cost night (49 states, 2026-11-28) held ~1,200 files a per-run LSF
+table and ~9,600 a version, and its replica started in 357-443 s against ~79 s; a part a state is the unit a change
+costs (Pace), and a small table's state part is small. A table crossing the floor is cut in tiers from the next change
+to it (``shared_copy.SharedCopyBackend``'s ``declared``), once, and stays tiered down to half the floor.
+
+**A scope's tiers are bounded** (Pace, 2026-11-29), whatever the copy's merge policy: :data:`TIER_LIMIT` at most. A
+whole change (a start, a reload) lands a scope in what its policy's merges leave, or, where they would leave
+:data:`TIER_MERGE_AT` or more, in tiers of about :data:`TIER_BYTES`, :data:`TIER_TARGET` at most; a change lands a
+scope's new runs in one part of their own (one a gap between its held tiers, never one a run), or, at the limit, in
+its newest tier; and the copy's own merge (``shared_copy``'s, on its clock, never a change's apply) brings a scope at
+:data:`TIER_MERGE_AT` back to :data:`TIER_TARGET`. WHY: bounded by its policy alone, a scope held a part a run where
+the policy merged none: election night's 2,009 LSF runs were 34,154 files of one table.
+
+**A key without the scope column.** A table keyed without its scope column (a result row keyed by its race) names,
+for a deleted key, no row that says its part. Such a table declares a locator: a key column naming one scope value
+(the race names one state). :class:`Locator` holds each locator value's part, from the rows the copy held, and
+:func:`parts_of_keys` finds each key's part through it, never by a scan of the parts.
+
+**A part's name** is its scope value's text when that is a plain store name (:func:`part_name`), else the value
+escaped (``e.`` and each other byte as ``.XX``), or for a value too long even so a hash of it (``h.``): any scope
+value names a part the store takes, and a part's name gives its value back (:func:`scope_of_part`; a hashed one's
+value is its rows' scope column).
+
+**Small scopes may be packed** (``design-copy-worker-backend.md``, decision 2b), by a copy that asks for it
+(``shared_copy.SharedCopyBackend``'s ``pack_below``, where the size and its measure are; none by default): a split
+table's scope values holding under it then share a pack (:func:`pack_name`), filled to :data:`PACK_TARGET_BYTES`, so a version
+holds fewer files. A change to one packed scope rewrites its whole pack, every other scope of it with it, so a copy
+whose changes must cost their own scopes' rows (reports') packs none. The shared copy (``shared_copy``) cuts, routes
+and merges the packs; a scope value is in one pack or in parts of its own, never both.
+
+**Arrow end to end.** Rows are split by one sort and one run-end encoding of the scope column, each part a slice of
+the sorted rows; a locator is a two-column Arrow table, matched by Arrow's hash kernels (``index_in``, ``is_in``),
+never Acero (``tests/enforcement/test_no_acero_tables.py``). Python objects here are one a table or one a part, never
+one a row or a key.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Protocol
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from threetears.core.frozen_state import EMPTY, frozen
+
+__all__ = [
+    "DeclaredTable",
+    "TableShape",
+    "PACK_TARGET_BYTES",
+    "TIER_BYTES",
+    "TIER_FLOOR_BYTES",
+    "TIER_LIMIT",
+    "TIER_MERGE_AT",
+    "TIER_TARGET",
+    "WHOLE_PART",
+    "is_pack",
+    "pack_name",
+    "Locator",
+    "PartDeclaration",
+    "PartRule",
+    "part_rules",
+    "part_name",
+    "parts_of_keys",
+    "scope_of_part",
+    "tier_of",
+    "tier_part",
+]
+
+#: the one part a table with no scope column is held as
+WHOLE_PART: Final = "all"
+
+#: a per-run table holding at least this many bytes (Arrow ``nbytes``) is cut by scope and run, in tiers; under it, a
+#: part per scope (the module's docstring: why). 16 MiB is the old split floor's (measured 2026-11-25,
+#: ``scripts/measure-copy-part-floor.py``: at 16 MiB a whole rebuild saves a change ~40 ms against a part's), now
+#: applied to a scope's runs, not to its states
+TIER_FLOOR_BYTES: Final = 16 << 20
+
+#: a table tiered stays tiered until it holds under the floor divided by this: a table near the floor (a retention
+#: letting runs go, the next run adding them) would otherwise flip shape, and each flip rewrites it whole
+_STAY_TIERED_DIVISOR: Final = 2
+
+#: the most tiers a tiered per-run table holds of one scope value, whatever its merge policy: a change bringing runs
+#: to a scope holding this many lands them in a tier it holds (the newest, for a run newer than every held one),
+#: never a part of their own. A version then holds at most ``TIER_LIMIT`` files a scope value of such a table.
+#:
+#: **Why** (Pace, 2026-11-29). Bounded only by its ``shared_copy.MergePolicy``, a scope held a part a run whenever the
+#: policy merged none (reports' merge by age keeps every run inside its window a part of its own): election night's
+#: ~2,009 LSF runs were ~34,000 files of one table, a whole load of them 23 s where held whole it was 0.6 s, and a
+#: change appending runs wrote a part a (state, run) (7,362 files for 400 runs in reports; measured 2026-11-29,
+#: ``test_copy_tier_bound``). 24 is about what merges by count leave a scope of 2,000 runs (``FAN_OUT *
+#: log10(runs)``, ~22), the tiering's own design.
+TIER_LIMIT: Final = 24
+
+#: a scope holding this many tiers or more makes a merge due on the copy's own clock (``shared_copy``'s merge, never a
+#: change's apply), which leaves it :data:`TIER_TARGET`: the room between is what the night's new runs take, each a
+#: part of its own, before a merge is due again, so a scope is merged once in ``TIER_MERGE_AT - TIER_TARGET`` runs,
+#: not every run
+TIER_MERGE_AT: Final = 20
+
+#: the tiers a merge on the copy's clock leaves a scope, and the most a whole change (a start, a reload) lands a scope
+#: in where its merge policy would leave :data:`TIER_MERGE_AT` or more (or takes more than a few merges to say): the
+#: scope's runs are then cut by :data:`TIER_BYTES`, into this many tiers at most, the newest run a part of its own.
+#: **Why 8**: a change to any held run then rewrites at most about a seventh of its scope's rows, and a merge leaves
+#: room for ``TIER_MERGE_AT - TIER_TARGET`` new runs, each a part of its own, before the next is due
+TIER_TARGET: Final = 8
+
+#: a whole change's tiers of a scope, past what its merge policy leaves (:data:`TIER_TARGET`), each hold about this
+#: many bytes (Arrow ``nbytes``), the newest run aside. **Why 2 MiB**: a tier's rewrite is the cost of a change to any
+#: of its runs on the copy's one apply worker, ~3-6 ms at 2 MiB (``PACK_TARGET_BYTES``' measure: 1.5 MB 3.23 ms, 3.8
+#: MB 7.59 ms); and a start writes a file a tier, ~0.6 ms each on macOS (written, linked, mapped; 2026-11-29), so a
+#: start of 2,009 runs over 51 states (50 MiB) writes ~100 files, not 408, and is held to 1.5 times the start of the
+#: table held whole (``test_copy_tier_bound``)
+TIER_BYTES: Final = 2 << 20
+
+#: a pack is filled with small scope values (in their parts' name order) until it holds this many bytes, then closed:
+#: a pack holds under ``PACK_TARGET_BYTES`` plus the copy's ``pack_below``, and a change to one of its scopes rebuilds
+#: it whole.
+#:
+#: **Why 2 MiB.** The rebuild of a pack lands on the copy's one serial apply worker, which every change waits on (the
+#: hot path on election night): at most 3 MiB rebuilt
+#: is ~3-6 ms (1.5 MB 3.23 ms, 3.8 MB 7.59 ms measured), against ~0.3 ms for one small scope alone, and only for a
+#: change landing in a small scope. In return a table's small scopes are ``bytes / 2 MiB`` files, not one a scope: the
+#: 17 MiB table of 52 states is 9 packs at most, not 52 parts. A change replacing held rows one for one writes in place
+#: (``shared_copy._in_place``) and pays less.
+PACK_TARGET_BYTES: Final = 2 << 20
+
+#: a pack's name: this and the part name of the first scope value it was filled with. The scope's part names never
+#: hold this (a plain name holds no ``.``; an escaped one starts ``e.``, a hashed one ``h.``), so a pack's name is no
+#: scope value's, and at 98 characters at most it is a name the store takes
+_PACK_MARK: Final = "k."
+
+#: between a scope value and its runs in a per-run part's name: ``VA-r000000005001-000000005010-1`` (scope value, first
+#: run, last run, level), so a scope's parts sort by their runs and a merged part sorts into its group's place (the
+#: store's ``merge_parts`` requires both). Moved from reports (``aibots_reports.pod.follower_parts``)
+_TIER_MARK: Final = "-r"
+
+#: a tier's name as :func:`tier_part` writes it: each run zero-padded to 12 digits AT LEAST. WHY "12 or more": a real
+#: LSF run id has 14 digits (17937446339260), and a pattern of exactly 12 read no such name as a tier, so every whole
+#: change of a per-run table failed its apply ("a merge takes tiers alone", replay of 2026-11-03, run 2026-11-27)
+_TIER: Final = re.compile(r"^(?P<scope>.+)-r(?P<first>\d{12,})-(?P<last>\d{12,})-(?P<level>\d+)$")
+
+#: the longest a scope value's part name may be: the store takes a part name of 128 at most
+#: (``shared_arrow.plain_name``), and a per-run part adds its runs and level to it (:func:`tier_part`, 30 more for
+#: levels under 100)
+_PART_NAME_MAX: Final = 96
+
+#: a scope value named as it is: the store's name characters but ``.``, which marks an escaped or hashed name, so the
+#: three never collide
+_PLAIN_PART: Final = re.compile(r"[A-Za-z0-9_-]{1,96}")
+#: the same, for Arrow's regex kernels (RE2)
+_PLAIN_PART_RE2: Final = r"^[A-Za-z0-9_-]{1,96}$"
+#: the characters an escaped name keeps as they are; ``-`` is escaped there, so no escaped name reads as a tier
+_ESCAPE_KEEPS: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_ESCAPED: Final = "e."
+_HASHED: Final = "h."
+
+#: a :class:`Locator`'s columns: a locator value and its part, both as text
+_VALUE: Final = "value"
+_PART: Final = "part"
+_LOCATED: Final = pa.schema(
+    [pa.field(_VALUE, pa.string(), nullable=False), pa.field(_PART, pa.string(), nullable=False)]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PartRule:
+    """how one table is cut into parts.
+
+    :ivar table: the table
+    :ivar key: its key's columns
+    :ivar scope_column: the column a part per value is cut by; None for a table held as one part (:data:`WHOLE_PART`)
+    :ivar locator: a key column naming one scope value, for a split table whose key holds no ``scope_column``
+    :ivar run_column: with ``scope_column``, a key column of runs (an integer): a split table's rows are cut by scope
+        value and run, in tiers (:func:`tier_part`): a new run is a level-0 part of its own, merged later with its
+        neighbours into parts of higher levels (``shared_copy.merge_due``), so a change to the newest run rewrites
+        that run's rows alone; a scope holds :data:`TIER_LIMIT` tiers at most, whatever the merges
+    """
+
+    table: str
+    key: tuple[str, ...]
+    scope_column: str | None = None
+    locator: str | None = None
+    run_column: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.run_column is not None and self.scope_column is None:
+            raise ValueError(
+                f"{self.table}: a per-run table is cut by its scope too, and a table held as one part has none"
+            )
+        if self.run_column is not None and self.run_column not in self.key:
+            raise ValueError(f"{self.table}: the run column {self.run_column!r} is not a key column {list(self.key)}")
+        if self.locator is not None and self.scope_column is None:
+            raise ValueError(f"{self.table}: a locator names a scope, and a table held as one part has none")
+        if self.locator is not None and self.locator not in self.key:
+            raise ValueError(f"{self.table}: the locator {self.locator!r} is not a key column {list(self.key)}")
+        if self.scope_column is not None and self.scope_column not in self.key and self.locator is None:
+            raise ValueError(
+                f"{self.table}: a key without its scope column {self.scope_column!r} needs a locator: a key column "
+                f"naming one scope value, so a deleted key finds its part"
+            )
+
+    @property
+    def split(self) -> bool:
+        """whether the table is cut a part per scope value.
+
+        :return: True when cut by :attr:`scope_column`
+        :rtype: bool
+        """
+        return self.scope_column is not None
+
+
+class TableShape(Protocol):
+    """what :func:`part_rules` reads of a table: its name, its key and its declared scope. A followed table
+    (``copy_follower.FollowedTable``) is one; a product's derived table, which L3 does not hold, is declared as a
+    :class:`DeclaredTable`."""
+
+    @property
+    def name(self) -> str:
+        """the table."""
+        ...
+
+    @property
+    def key(self) -> Sequence[str]:
+        """its key's columns."""
+        ...
+
+    @property
+    def scope(self) -> tuple[str, str] | None:
+        """its scope: ``(column, prefix)``, a row's scope being ``prefix + str(row[column])``; None for none."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredTable:
+    """a table declared by its shape alone (:class:`TableShape`): a product's derived table, which the copy holds and
+    L3 does not, so it has no L3 columns to follow.
+
+    :ivar name: the table
+    :ivar key: its key's columns
+    :ivar scope: its scope, ``(column, prefix)``; None for none (one part at every size)
+    """
+
+    name: str
+    key: tuple[str, ...]
+    scope: tuple[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "key", tuple(self.key))
+        if not self.key:
+            raise ValueError(f"{self.name}: a declared table needs a key")
+
+
+def part_rules(
+    tables: Sequence[TableShape],
+    sizes: Mapping[str, int] = EMPTY,
+    *,
+    locators: Mapping[str, str] = EMPTY,
+    runs: Mapping[str, str] = EMPTY,
+    held: Mapping[str, PartRule] = EMPTY,
+    floor: int = TIER_FLOOR_BYTES,
+) -> Mapping[str, PartRule]:
+    """each table's parts: by its declared scope column, at every size (the module's docstring: why); a per-run table
+    by its run too, in tiers, once it holds ``floor`` bytes; a table with no scope column is one part.
+
+    :param tables: the copied tables, each with its declared scope (:class:`TableShape`: ``FollowedTable.scope``, a
+        :class:`DeclaredTable`'s)
+    :ptype tables: Sequence[TableShape]
+    :param locators: each table keyed without its scope column, and the key column naming its scope value
+    :ptype locators: Mapping[str, str]
+    :param sizes: each table's bytes as the copy holds it (Arrow ``nbytes``); a table not named holds none
+    :ptype sizes: Mapping[str, int]
+    :param runs: each per-run table and its run column: at ``floor`` bytes or more it is cut by scope value and run,
+        in tiers (:attr:`PartRule.run_column`); under it, a part per scope value
+    :ptype runs: Mapping[str, str]
+    :param held: the rules the copy holds its tables by now: a tiered table stays tiered down to half the floor
+    :ptype held: Mapping[str, PartRule]
+    :param floor: the bytes a per-run table is tiered at (:data:`TIER_FLOOR_BYTES`)
+    :ptype floor: int
+    :return: table -> its rule, read-only
+    :rtype: Mapping[str, PartRule]
+    :raises ValueError: for a scoped table keyed without its scope and no locator, or a locator or run column for a
+        table not given or not scoped
+    """
+    named = frozenset(table.name for table in tables)
+    stray = sorted((set(locators) | set(runs)) - named)
+    if stray:
+        raise ValueError(f"locators or run columns for tables not copied: {stray}")
+    rules: list[tuple[str, PartRule]] = []
+    for table in tables:
+        key = tuple(table.key)
+        locator = locators.get(table.name)
+        if table.scope is None:
+            if locator is not None or table.name in runs:
+                raise ValueError(
+                    f"{table.name}: a locator or a run column cuts by a scope, and the table declares none"
+                )
+            rules.append((table.name, PartRule(table.name, key)))
+            continue
+        # the declaration is checked at every size: a run column that is no key column is refused now
+        run = runs.get(table.name)
+        tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=run)
+        if run is not None:
+            was = table.name in held and held[table.name].run_column is not None
+            if int(sizes.get(table.name, 0)) < (floor // _STAY_TIERED_DIVISOR if was else floor):
+                tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator)
+        rules.append((table.name, tiered))
+    return frozen(rules)
+
+
+@dataclass(frozen=True, slots=True)
+class PartDeclaration:
+    """what a copy's tables declare about their parts (:meth:`rules`): no table list is written by hand, a table is
+    cut by the scope it declares (``FollowedTable.scope``, ``delta_state_scope``) from its first row, and a per-run
+    table by its runs too once it holds ``floor`` bytes: the copy sizes its tables after each publish and asks again
+    (``shared_copy.SharedCopyBackend``'s ``declared``).
+
+    :ivar tables: the copied tables and a product's derived tables, each by its shape (:class:`TableShape`: a name, a
+        key, a scope; a derived table a :class:`DeclaredTable`)
+    :ivar locators: each table keyed without its scope column, and the key column naming its scope value
+    :ivar runs: each per-run table and its run column
+    :ivar floor: the bytes a per-run table is tiered at
+    """
+
+    tables: tuple[TableShape, ...]
+    locators: Mapping[str, str] = EMPTY
+    runs: Mapping[str, str] = EMPTY
+    floor: int = TIER_FLOOR_BYTES
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tables", tuple(self.tables))
+        object.__setattr__(self, "locators", frozen(self.locators))
+        object.__setattr__(self, "runs", frozen(self.runs))
+
+    def rules(self, sizes: Mapping[str, int] = EMPTY, held: Mapping[str, PartRule] = EMPTY) -> Mapping[str, PartRule]:
+        """each declared table's rule at these sizes (:func:`part_rules`); a table with no size holds nothing yet.
+
+        :param sizes: each table's bytes as the copy holds it
+        :ptype sizes: Mapping[str, int]
+        :param held: the rules the copy holds its tables by now (a tiered table stays tiered down to half the floor)
+        :ptype held: Mapping[str, PartRule]
+        :return: table -> its rule, read-only
+        :rtype: Mapping[str, PartRule]
+        """
+        return part_rules(self.tables, sizes, locators=self.locators, runs=self.runs, held=held, floor=self.floor)
+
+
+def tier_part(scope: str, level: int, first: int, last: int) -> str:
+    """a per-run part's name (:attr:`PartRule.run_column`).
+
+    :param scope: the scope value, as text
+    :ptype scope: str
+    :param level: its tier: 0 for one run
+    :ptype level: int
+    :param first: its first run
+    :ptype first: int
+    :param last: its last run
+    :ptype last: int
+    :return: the name
+    :rtype: str
+    """
+    return f"{scope}{_TIER_MARK}{first:012d}-{last:012d}-{level}"
+
+
+def tier_of(part: str) -> tuple[str, int, int, int] | None:
+    """a per-run part's scope value, level, first and last run; None for any other part.
+
+    :param part: the part's name
+    :ptype part: str
+    :return: ``(scope, level, first, last)``, or None
+    :rtype: tuple[str, int, int, int] | None
+    """
+    found = _TIER.match(part)
+    return None if found is None else (found["scope"], int(found["level"]), int(found["first"]), int(found["last"]))
+
+
+def part_name(value: str) -> str:
+    """the part a scope value's text names: the text itself when it is a plain store name (``[A-Za-z0-9_-]``, 96 at
+    most, neither :data:`WHOLE_PART` nor a tier's name), else ``e.`` and the text with every byte but ``[A-Za-z0-9_]``
+    as ``.XX`` (its UTF-8 in hex), else (still over 96) ``h.`` and 32 hex digits of its SHA-256.
+
+    **Why.** A scope value is any text (a race's name, a county with a space or an apostrophe), and the store refuses a
+    part name of other characters at publish: such a value's change failed there, after its whole apply. Escaped, the
+    name is the value's, read back by :func:`scope_of_part`; the three forms never collide (a plain name holds no
+    ``.``; an escaped one no ``-``, so never reads as a tier's).
+
+    :param value: the scope value's text
+    :ptype value: str
+    :return: its part's name, a name the store takes
+    :rtype: str
+    """
+    if _PLAIN_PART.fullmatch(value) and value != WHOLE_PART and _TIER.match(value) is None:
+        return value
+    escaped = _ESCAPED + "".join(
+        char if char in _ESCAPE_KEEPS else "".join(f".{byte:02X}" for byte in char.encode()) for char in value
+    )
+    if len(escaped) <= _PART_NAME_MAX:
+        return escaped
+    return _HASHED + hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+def pack_name(scope: str) -> str:
+    """the name of a pack filled first with ``scope`` (a scope value's part name, :func:`part_name`).
+
+    :param scope: the first scope value's part name
+    :ptype scope: str
+    :return: the pack's name
+    :rtype: str
+    """
+    return f"{_PACK_MARK}{scope}"
+
+
+def is_pack(part: str) -> bool:
+    """whether a part is a pack of several scope values (:func:`pack_name`).
+
+    :param part: the part's name
+    :ptype part: str
+    :return: True for a pack
+    :rtype: bool
+    """
+    return part.startswith(_PACK_MARK)
+
+
+def scope_of_part(name: str) -> str | None:
+    """the scope value's text a part's name (:func:`part_name`, or a tier's scope, :func:`tier_of`) names; None for a
+    hashed name (its value is its rows' scope column) and for a pack (:func:`pack_name`: its values are its rows').
+
+    :param name: the part's name
+    :ptype name: str
+    :return: the value's text, or None
+    :rtype: str | None
+    """
+    if name.startswith(_HASHED) or is_pack(name):
+        return None
+    if not name.startswith(_ESCAPED):
+        return name
+    text = name[len(_ESCAPED) :]
+    raw = bytearray()
+    at = 0
+    while at < len(text):
+        if text[at] == ".":
+            raw += bytes.fromhex(text[at + 1 : at + 3])
+            at += 3
+        else:
+            raw += text[at].encode()
+            at += 1
+    return raw.decode()
+
+
+def _part_names(texts: pa.Array) -> pa.Array:
+    """each scope value's part name (:func:`part_name`), in Arrow: a column of plain names is itself; else each
+    distinct other value is named once (one Python object a part, never a row) and every row takes its value's.
+
+    The names are judged a distinct value, never a row: one hash of the column, then the two patterns over its few
+    values (a 1M-row per-run table's whole change spent 40 ms a call matching every row, 2026-11-29)."""
+    values: pa.Array = pc.unique(texts)
+    plain = pc.and_(
+        pc.match_substring_regex(values, _PLAIN_PART_RE2),
+        pc.and_(pc.not_equal(values, WHOLE_PART), pc.invert(pc.match_substring_regex(values, _TIER.pattern))),
+    )
+    if pc.all(plain).as_py() is not False:
+        return texts
+    named = pa.array([part_name(value) for value in values.to_pylist()], pa.string())
+    found: pa.Array = named.take(pc.index_in(texts, value_set=values))
+    return found
+
+
+def _scope_text(rule: PartRule, column: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """a scope column's values as part names (:func:`part_name`), refusing a null: a row of no scope has no part."""
+    values = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    if values.null_count:
+        raise ValueError(f"{rule.table}: {values.null_count} rows hold no {rule.scope_column}, so no part")
+    return _part_names(pc.cast(values, pa.string()))
+
+
+@dataclass(frozen=True, slots=True)
+class Locator:
+    """each locator value's part, as the rows the copy held named them: a two-column Arrow table (the value and its
+    part, both text), each value once. Replaced whole, never changed in place (:meth:`extended`).
+
+    :ivar located: the pairs
+    """
+
+    located: pa.Table = field(default_factory=_LOCATED.empty_table)
+
+    def extended(self, rule: PartRule, rows: pa.Table) -> Locator:
+        """this locator with each locator value ``rows`` hold placed in its row's part; a value's newest part wins.
+
+        :param rule: the table's rule, split and keyed without its scope column
+        :ptype rule: PartRule
+        :param rows: rows the copy now holds of the table (its scope column and locator column at least)
+        :ptype rows: pa.Table
+        :return: the locator after them
+        :rtype: Locator
+        :raises ValueError: for a rule with no locator, or rows naming one locator value in two parts
+        """
+        if rule.locator is None or rule.scope_column is None:
+            raise ValueError(f"{rule.table}: only a split table keyed without its scope column is located")
+        if not rows.num_rows:
+            return self
+        values = rows[rule.locator].combine_chunks()
+        if values.null_count:
+            raise ValueError(f"{rule.table}: {values.null_count} rows hold no {rule.locator}, so locate nothing")
+        texts: pa.Array = pc.cast(values, pa.string())
+        parts = _scope_text(rule, rows[rule.scope_column])
+        # each value once with the part of a row naming it, then every row's part held to its value's: two hash
+        # lookups, no sort and no NumPy
+        named: pa.Array = pc.unique(texts)
+        part_of: pa.Array = parts.take(pc.index_in(named, value_set=texts))
+        if not pc.all(pc.equal(part_of.take(pc.index_in(texts, value_set=named)), parts)).as_py():
+            raise ValueError(f"{rule.table}: rows name one {rule.locator} in two {rule.scope_column} values")
+        kept = self.located.filter(pc.invert(pc.is_in(self.located[_VALUE], value_set=named)))
+        pairs = pa.Table.from_arrays([named, part_of], schema=_LOCATED)
+        return Locator(pa.concat_tables([kept, pairs]).combine_chunks())
+
+    def overlaid(self, newer: Locator) -> Locator:
+        """this locator with every value ``newer`` places placed as it places it (a per-scope reload's locator over the
+        copy's): one hash lookup, no row read.
+
+        :param newer: the pairs that win
+        :ptype newer: Locator
+        :return: the locator after them
+        :rtype: Locator
+        """
+        if not newer.located.num_rows:
+            return self
+        values = newer.located[_VALUE].combine_chunks()
+        kept = self.located.filter(pc.invert(pc.is_in(self.located[_VALUE], value_set=values)))
+        return Locator(pa.concat_tables([kept, newer.located.cast(_LOCATED)]).combine_chunks())
+
+
+def parts_of_keys(rule: PartRule, keys: pa.Table, locator: Locator | None = None) -> pa.Array:
+    """each key's part: :data:`WHOLE_PART` for a table held as one part, its scope column's value for a key holding
+    it, else its locator value's part (null for a value the copy never held, so a key no part holds).
+
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param keys: the keys (the key's columns; others are not read)
+    :ptype keys: pa.Table
+    :param locator: the table's locator, for a split table keyed without its scope column
+    :ptype locator: Locator | None
+    :return: each key's part, a key's at its row number
+    :rtype: pa.Array
+    :raises ValueError: for a split table keyed without its scope column and no locator given
+    """
+    found: pa.Array
+    if rule.scope_column is None:
+        found = pa.repeat(pa.scalar(WHOLE_PART, pa.string()), keys.num_rows)
+    elif rule.scope_column in keys.column_names:
+        found = _scope_text(rule, keys[rule.scope_column])
+    else:
+        if locator is None or rule.locator is None:
+            raise ValueError(f"{rule.table}: a key without {rule.scope_column} is found through its locator")
+        values = pc.cast(keys[rule.locator].combine_chunks(), pa.string())
+        at = pc.index_in(values, value_set=locator.located[_VALUE].combine_chunks())
+        found = locator.located[_PART].combine_chunks().take(at)
+    return found

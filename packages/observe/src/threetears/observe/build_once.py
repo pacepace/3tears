@@ -20,10 +20,14 @@ on nothing, so any package may hold its lazily built objects here without a new 
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Hashable
+import weakref
+from collections.abc import Callable, Hashable, Mapping
+from types import MappingProxyType
 from typing import cast
 
-__all__ = ["BuildOnce"]
+from threetears.observe.frozen_weak import FrozenWeakKeys
+
+__all__ = ["BuildOnce", "WeakBuildOnce"]
 
 #: marks "no value stored" apart from a stored value that happens to be ``None`` or ``False``.
 _MISSING: object = object()
@@ -86,8 +90,10 @@ class BuildOnce[K: Hashable, V]:
             raise ValueError("BuildOnce bounds by cost and max_cost together: give both or neither")
         if max_cost is not None and max_cost < 0:
             raise ValueError(f"BuildOnce max_cost must be 0 or more, got {max_cost}")
-        self._values: dict[K, V] = {}
-        self._costs: dict[K, int] = {}
+        # read-only snapshots, replaced whole under the lock: get() reads without the lock, so a reader
+        # always holds one whole snapshot, never one a build is changing
+        self._values: Mapping[K, V] = MappingProxyType({})
+        self._costs: Mapping[K, int] = MappingProxyType({})
         self._total_cost = 0
         self._lock = threading.Lock()
         self._is_current = is_current
@@ -140,13 +146,13 @@ class BuildOnce[K: Hashable, V]:
         :ptype value: V
         """
         if self._cost is None or self._max_cost is None:
-            self._values[key] = value
+            self._values = MappingProxyType({**self._values, key: value})
             return
         self._drop(key)
         price = self._cost(value)
         if self._total_cost + price <= self._max_cost:
-            self._values[key] = value
-            self._costs[key] = price
+            self._values = MappingProxyType({**self._values, key: value})
+            self._costs = MappingProxyType({**self._costs, key: price})
             self._total_cost += price
 
     def _drop(self, key: K) -> object:
@@ -157,8 +163,13 @@ class BuildOnce[K: Hashable, V]:
         :return: the value that was stored, or the missing marker
         :rtype: object
         """
-        self._total_cost -= self._costs.pop(key, 0)
-        return self._values.pop(key, _MISSING)
+        self._total_cost -= self._costs.get(key, 0)
+        found: object = self._values.get(key, _MISSING)
+        if key in self._costs:
+            self._costs = MappingProxyType({held: price for held, price in self._costs.items() if held != key})
+        if found is not _MISSING:
+            self._values = MappingProxyType({held: value for held, value in self._values.items() if held != key})
+        return found
 
     def peek(self, key: K) -> V | None:
         """the value stored for *key*, current or not, without building one.
@@ -201,6 +212,78 @@ class BuildOnce[K: Hashable, V]:
             if dispose is not None:
                 for value in self._values.values():
                     dispose(value)
-            self._values.clear()
-            self._costs.clear()
+            self._values = MappingProxyType({})
+            self._costs = MappingProxyType({})
             self._total_cost = 0
+
+
+class WeakBuildOnce[K, V]:
+    """:class:`BuildOnce` keyed weakly: a value built at most once per key object, however many threads ask first,
+    and gone with its key (held in a :class:`~threetears.observe.frozen_weak.FrozenWeakKeys`, replaced whole under
+    the lock), so a cache keyed by a connection, a pool or a reader never keeps one alive.
+
+    A key must be hashable and weakly referable; a build for one that is not would be kept nowhere, so :meth:`get`
+    refuses it with ``TypeError`` before building.
+
+    :param is_current: whether a stored value may still be handed out; ``None`` means always
+    :ptype is_current: Callable[[V], bool] | None
+    """
+
+    def __init__(self, *, is_current: Callable[[V], bool] | None = None) -> None:
+        """
+        prepares an empty cache.
+
+        :param is_current: whether a stored value may still be handed out; ``None`` means always
+        :ptype is_current: Callable[[V], bool] | None
+        """
+        # read without the lock, replaced whole under it
+        self._values: FrozenWeakKeys[K, V] = FrozenWeakKeys()
+        self._lock = threading.Lock()
+        self._is_current = is_current
+
+    def _usable(self, value: object) -> bool:
+        """whether *value*, as read from storage, may be handed out.
+
+        :param value: a stored value, or the missing marker
+        :ptype value: object
+        :return: ``True`` when it is present and current
+        :rtype: bool
+        """
+        usable = value is not _MISSING
+        if usable and self._is_current is not None:
+            usable = self._is_current(cast("V", value))
+        return usable
+
+    def get(self, key: K, build: Callable[[], V]) -> V:
+        """the value for *key*, built by *build* when there is none or it is no longer current.
+
+        *build* runs while this instance's lock is held, so it must not call back into this same instance.
+
+        :param key: which value (held weakly)
+        :ptype key: K
+        :param build: makes the value; called at most once per missing or stale key
+        :ptype build: Callable[[], V]
+        :return: the one value for *key*
+        :rtype: V
+        :raises TypeError: *key* cannot be held weakly
+        """
+        weakref.ref(key)
+        found: object = self._values.get(key, cast("V", _MISSING))
+        if not self._usable(found):
+            with self._lock:
+                found = self._values.get(key, cast("V", _MISSING))
+                if not self._usable(found):
+                    built = build()
+                    self._values = self._values.with_entry(key, built)
+                    found = built
+        return cast("V", found)
+
+    def peek(self, key: object) -> V | None:
+        """the value stored for *key*, current or not, without building one.
+
+        :param key: which value
+        :ptype key: object
+        :return: the stored value, or ``None`` when there is none (or *key* cannot be held weakly)
+        :rtype: V | None
+        """
+        return self._values.get(key)

@@ -63,7 +63,7 @@ class _Run:
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    """A miniature repo: the script and its helper, and three packages with ``src/threetears`` trees.
+    """A miniature repo: the script and its helper, and three packages with ``src/threetears`` trees, two of them with a test file.
 
     :param tmp_path: pytest's per-test directory
     :ptype tmp_path: Path
@@ -78,6 +78,10 @@ def repo(tmp_path: Path) -> Path:
         module = root / "packages" / package / "src" / "threetears" / leaf
         module.mkdir(parents=True)
         (module / "__init__.py").write_text("")
+    # core and evals have a test file; agent/memory has none, so it has no tests test
+    for package in ("core", "evals"):
+        (root / "packages" / package / "tests").mkdir()
+        (root / "packages" / package / "tests" / "test_x.py").write_text("")
     return root
 
 
@@ -143,7 +147,14 @@ class TestThePool:
     @pytest.mark.parametrize(
         ("package", "selection"),
         [
-            pytest.param("core", ["typecheck/test_mypy.py::test_package_typechecks[core]"], id="core"),
+            pytest.param(
+                "core",
+                [
+                    "typecheck/test_mypy.py::test_package_typechecks[core]",
+                    "typecheck/test_mypy.py::test_tests_typecheck[core]",
+                ],
+                id="core",
+            ),
             pytest.param(
                 "agent/memory", ["typecheck/test_mypy.py::test_package_typechecks[agent.memory]"], id="agent-memory"
             ),
@@ -152,6 +163,7 @@ class TestThePool:
                 [
                     "typecheck/test_mypy.py::test_package_typechecks[evals]",
                     "typecheck/test_mypy.py::test_evals_example_hosts_typecheck",
+                    "typecheck/test_mypy.py::test_tests_typecheck[evals]",
                 ],
                 id="evals-and-its-example-hosts",
             ),
@@ -174,7 +186,65 @@ class TestThePool:
 
     def test_the_arguments_after_a_package_go_to_pytest(self, repo: Path) -> None:
         run = _run(repo, ["core", "-v"])
-        assert run.of("testament") == [[*_POOL, "typecheck/test_mypy.py::test_package_typechecks[core]", "-v"]]
+        assert run.of("testament") == [
+            [
+                *_POOL,
+                "typecheck/test_mypy.py::test_package_typechecks[core]",
+                "typecheck/test_mypy.py::test_tests_typecheck[core]",
+                "-v",
+            ]
+        ]
+
+    @pytest.mark.parametrize(
+        ("args", "selection"),
+        [
+            pytest.param(
+                ["--src"],
+                [
+                    "typecheck/test_mypy.py::test_package_typechecks",
+                    "typecheck/test_mypy.py::test_evals_example_hosts_typecheck",
+                ],
+                id="every-source",
+            ),
+            pytest.param(["--tests"], ["typecheck/test_mypy.py::test_tests_typecheck"], id="every-tests-tree"),
+            pytest.param(
+                ["--src", "evals"],
+                [
+                    "typecheck/test_mypy.py::test_package_typechecks[evals]",
+                    "typecheck/test_mypy.py::test_evals_example_hosts_typecheck",
+                ],
+                id="a-packages-source",
+            ),
+            pytest.param(
+                ["--tests", "core"], ["typecheck/test_mypy.py::test_tests_typecheck[core]"], id="a-packages-tests"
+            ),
+            pytest.param(
+                ["agent/memory"],
+                ["typecheck/test_mypy.py::test_package_typechecks[agent.memory]"],
+                id="a-package-with-no-test-file-has-no-tests-test",
+            ),
+        ],
+    )
+    def test_src_and_tests_select_one_half(self, repo: Path, args: list[str], selection: list[str]) -> None:
+        """``--src`` and ``--tests`` select the sources' tests or the tests trees', for every package or one.
+
+        :param repo: the miniature repo
+        :ptype repo: Path
+        :param args: the script's arguments
+        :ptype args: list[str]
+        :param selection: the node ids the run must select
+        :ptype selection: list[str]
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, args)
+        assert run.of("testament") == [[*_POOL, *selection]], run.stderr
+
+    def test_a_package_with_no_test_file_has_nothing_to_check_under_tests(self, repo: Path) -> None:
+        run = _run(repo, ["--tests", "agent/memory"])
+        assert run.returncode == 2
+        assert "nothing to check" in run.stderr
+        assert run.of("testament") == []
 
     def test_an_unknown_package_is_refused(self, repo: Path) -> None:
         run = _run(repo, ["nosuch"])

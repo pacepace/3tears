@@ -6,9 +6,10 @@ record the runner WROTE wrongly, so a hand-built result could not have shown any
 
 * A judge reply whose ``reasoning`` is not a string is a judge-reply defect for that dim, with its
   spend kept — never a run failure.
-* An apparatus fault — a replay miss, any :class:`ApparatusError` — out of a kind's ``prepare`` or
+* An apparatus fault — any :class:`ApparatusError` but a :class:`ReplayMiss` — out of a kind's ``prepare`` or
   ``invoke`` excludes THAT cell with what it had spent, and the run goes on; a run whose every cell
-  the rig excluded measured nothing and fails.
+  the rig excluded measured nothing and fails. A recording that cannot serve the run (a ``ReplayMiss``, a host's own
+  among them, and a refusal while recording) records its cell the same way and fails the run.
 * A deadline in the judge phase keeps the cell's evidence and the scores that came back, names each
   dim that did not finish, and leaves the cell one a re-judge can recover.
 * A cancel that lands mid-cell records the cell's spend before the cancel ends the run.
@@ -19,10 +20,12 @@ record the runner WROTE wrongly, so a hand-built result could not have shown any
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -37,7 +40,7 @@ from threetears.evals.kernel.candidate_kind import (
     CellSpanWindow,
     VariantConfig,
 )
-from threetears.evals.kernel.host import ApparatusError, EvalHost, WorldRegistry
+from threetears.evals.kernel.host import ApparatusError, EvalHost, ReplayMiss, WorldRegistry
 from threetears.evals.schema import SubjectSnapshot
 from threetears.evals.schema.models import (
     DEFAULT_JUDGE_TEMPERATURE,
@@ -69,6 +72,7 @@ from threetears.evals.run.runner import (
     execute_run,
     grade_goal_checks,
 )
+from packages.evals.tests.bound_client_support import ClientDouble
 from packages.evals.tests.job_support import InMemoryRunStore, settled
 from packages.evals.tests.factories import make_eval_result, make_eval_run, make_campaign
 from packages.evals.tests.scripted_table import ScriptedTable, actor
@@ -93,6 +97,7 @@ from packages.evals.tests.fixtures.toyhost.kind import (
 )
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_run, toyhost_template, toyhost_test_cases
 from packages.evals.tests.off_loop import off_loop
+from threetears.evals.testing import RecordedCompletions, RecordingRefused
 
 # =============================================================================
 # The drive: one toy run through the real runner, as small as the case needs
@@ -245,7 +250,7 @@ def _dim_of(system: str) -> str:
 
 
 @dataclass
-class _ScriptedJudge:
+class _ScriptedJudge(ClientDouble):
     """A judge client answering each dim with its scripted reply, priced the way a provider prices it.
 
     A dim named in ``hangs`` never answers — the call waits until the cell's deadline cancels it.
@@ -263,6 +268,19 @@ class _ScriptedJudge:
     then_hang: bool = False
     #: The dims whose call raises, as a provider that is down does.
     raises: set[str] = field(default_factory=set)
+    #: What it prices each call at before it is made; ``None`` is a judge that cannot say, as one with no
+    #: ``price_ceiling`` at all. Under an enforcing cap a priced phase runs its calls side by side, and an unpriced one
+    #: one call at a time.
+    ceiling_usd: float | None = None
+
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, str] | None = None) -> float | None:
+        """The scripted ceiling, whatever the prompt.
+
+        :return: :attr:`ceiling_usd`.
+        :rtype: float | None
+        """
+        del system, user, response_format
+        return self.ceiling_usd
 
     async def generate(
         self, *, system: str, user: str, response_format: dict[str, str] | None = None
@@ -325,7 +343,7 @@ def _scored(dim: str, score: int = 4) -> dict[str, Any]:
 # =============================================================================
 
 
-async def test_a_cannot_tell_whose_reasoning_is_not_a_string_is_a_judge_defect_not_a_failed_run():
+async def test_a_cannot_tell_whose_reasoning_is_not_a_string_is_a_judge_defect_not_a_failed_run() -> None:
     judge = _ScriptedJudge(
         default={"reasoning": {"missing": "the totals"}, "criteria_scores": {FAITHFULNESS_DIM: CANNOT_TELL}}
     )
@@ -343,7 +361,7 @@ async def test_a_cannot_tell_whose_reasoning_is_not_a_string_is_a_judge_defect_n
 
 
 # =============================================================================
-# An apparatus fault excludes its cell, never the run
+# An apparatus fault excludes its cell, never the run; a replay miss fails the run
 # =============================================================================
 
 #: What the kind below had billed before the rig broke under it.
@@ -351,15 +369,17 @@ _SPENT_BEFORE_THE_FAULT = 0.0031
 
 
 class _RigBreaksUnderKind(ToyExtractorKind):
-    """A toy extractor whose tool boundary re-raises a replay miss, as the cassette seam tells it to.
+    """A toy extractor whose tool boundary re-raises a rig fault, as the cassette seam tells it to.
 
     It breaks on the documents named in ``breaks_on``, after a first call it has already paid for
-    and reported through the sink; every other cell runs as the shipped kind does.
+    and reported through the sink; every other cell runs as the shipped kind does. The fault is a seeded payload that
+    no longer rebuilds, which excludes its one cell, or with ``misses`` a replay miss, which fails the run.
     """
 
-    def __init__(self, *args: Any, breaks_on: frozenset[str], **kwargs: Any) -> None:
+    def __init__(self, *args: Any, breaks_on: frozenset[str], misses: bool = False, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.breaks_on = breaks_on
+        self.misses = misses
 
     async def invoke(self, instance: ToyExtractorInstance, test_case: EvalTestCase, sink: CellSink) -> CandidateOutput:
         if test_case.variation_params[DOCUMENT_PARAM] not in self.breaks_on:
@@ -382,6 +402,9 @@ class _RigBreaksUnderKind(ToyExtractorKind):
                 ),
             )
         )
+        if not self.misses:
+            raise ApparatusError("the ledger's seeded payload no longer rebuilds as the type its seam declares")
+        assert test_case.template_id is not None
         raise CassetteMiss(
             CassetteKey(
                 corpus_id="capture-run",
@@ -395,13 +418,17 @@ class _RigBreaksUnderKind(ToyExtractorKind):
         )
 
 
-def _breaking_on(*documents: str) -> KindFor:
+def _breaking_on(*documents: str, misses: bool = False) -> KindFor:
     return lambda world: _RigBreaksUnderKind(
-        client=ScriptedExtractionClient(), world=world, breaks_on=frozenset(documents), goal_checks=_TOY_CHECKS
+        client=ScriptedExtractionClient(),
+        world=world,
+        breaks_on=frozenset(documents),
+        misses=misses,
+        goal_checks=_TOY_CHECKS,
     )
 
 
-async def test_an_apparatus_fault_mid_cell_excludes_that_cell_with_its_spend_and_the_run_goes_on():
+async def test_an_apparatus_fault_mid_cell_excludes_that_cell_with_its_spend_and_the_run_goes_on() -> None:
     first = toyhost_test_cases(toyhost_template())[0]
 
     drive = await _driven(_breaking_on(first.variation_params[DOCUMENT_PARAM]), n_cases=3)
@@ -409,7 +436,7 @@ async def test_an_apparatus_fault_mid_cell_excludes_that_cell_with_its_spend_and
     assert len(drive.results) == 3, "the fault ended one cell, not the run"
     faulted = drive.result_for(first)
     assert faulted.termination == "apparatus_failed"
-    assert faulted.infra_error is not None and faulted.infra_error.startswith("apparatus: CassetteMiss")
+    assert faulted.infra_error is not None and faulted.infra_error.startswith("apparatus: ApparatusError: ")
     assert faulted.candidate_error is None
     assert classify_result(faulted) is ResultOutcome.INFRA_EXCLUDE
     (row,) = faulted.usage
@@ -419,6 +446,27 @@ async def test_an_apparatus_fault_mid_cell_excludes_that_cell_with_its_spend_and
     assert trace is not None and trace.trace == [{"turn": "asked the ledger for the vendor"}]
     others = [result for result in drive.results if result.id != faulted.id]
     assert [result.termination for result in others] == ["completed", "completed"]
+
+
+async def test_a_candidate_s_replay_miss_on_one_cell_fails_the_run_naming_the_call_with_its_spend() -> None:
+    """One cell of three asks its cassettes what the corpus never recorded. That cell was once excluded and the run
+    completed on the other two, so a replay read on fewer cells in silence. The next cell reads the same corpus, so a
+    miss fails the run (owner ruling, #1162): the cell is recorded apparatus_failed naming the call, with what it
+    had spent, and the run raises the miss."""
+    first = toyhost_test_cases(toyhost_template())[0]
+    drive, go = off_loop(_drive, _breaking_on(first.variation_params[DOCUMENT_PARAM], misses=True), n_cases=3)
+
+    with pytest.raises(CassetteMiss, match="the corpus never recorded tool='ledger' action='lookup'"):
+        await go()
+
+    faulted = drive.result_for(first)
+    assert faulted.termination == "apparatus_failed"
+    assert faulted.infra_error is not None and faulted.infra_error.startswith("apparatus: CassetteMiss: ")
+    assert "tool='ledger' action='lookup'" in faulted.infra_error
+    assert faulted.candidate_error is None
+    assert faulted.cost_usd == _SPENT_BEFORE_THE_FAULT
+    others = [result for result in drive.results if result.id != faulted.id]
+    assert all(result.termination == "completed" for result in others)
 
 
 class _DeclinedAfterBillingKind(ToyExtractorKind):
@@ -472,11 +520,12 @@ async def test_a_run_its_cost_cap_stopped_is_budget_stopped_even_when_every_cell
 
 
 class _RigFailsToPrepareKind(ToyExtractorKind):
-    """A toy extractor whose preparation meets a corrupt recording on its first cell only."""
+    """A toy extractor whose preparation meets a rig fault on its first cell only: a broken corpus, or ``fault``."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, fault: ApparatusError | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.prepared = 0
+        self.fault = fault or ApparatusError("the delivery corpus for this case does not rebuild")
 
     async def prepare(
         self,
@@ -490,7 +539,7 @@ class _RigFailsToPrepareKind(ToyExtractorKind):
     ) -> ToyExtractorInstance:
         self.prepared += 1
         if self.prepared == 1:
-            raise ApparatusError("the delivery corpus for this case does not rebuild")
+            raise self.fault
         return await super().prepare(
             subject_snapshot=subject_snapshot,
             variant_config=variant_config,
@@ -501,7 +550,7 @@ class _RigFailsToPrepareKind(ToyExtractorKind):
         )
 
 
-async def test_an_apparatus_fault_in_prepare_excludes_that_cell_and_the_run_goes_on():
+async def test_an_apparatus_fault_in_prepare_excludes_that_cell_and_the_run_goes_on() -> None:
     drive = await _driven(
         lambda world: _RigFailsToPrepareKind(client=ScriptedExtractionClient(), world=world, goal_checks=_TOY_CHECKS),
         n_cases=2,
@@ -514,7 +563,96 @@ async def test_an_apparatus_fault_in_prepare_excludes_that_cell_and_the_run_goes
     assert classify_result(faulted) is ResultOutcome.INFRA_EXCLUDE
 
 
-async def test_a_run_whose_every_cell_the_rig_excluded_fails_after_recording_them_all():
+class _HostReplayMiss(ReplayMiss):
+    """A host's own replay, which raises the engine's ``ReplayMiss`` for a call its recording does not hold."""
+
+
+async def test_a_host_s_own_replay_miss_out_of_prepare_fails_the_run_naming_the_call() -> None:
+    """A miss met while the cell is prepared (a host's own replay, seeding its candidate) is a recording that cannot
+    serve the run, as one out of ``invoke`` is: the cell is recorded apparatus_failed naming the call, never excluded
+    alone, and the run raises the miss rather than going on to the next cell."""
+    miss = _HostReplayMiss("the host's replay holds no seed call for case doc-01 (call 0, key 0123456789ab)")
+    drive, go = off_loop(
+        _drive,
+        lambda world: _RigFailsToPrepareKind(
+            client=ScriptedExtractionClient(), world=world, goal_checks=_TOY_CHECKS, fault=miss
+        ),
+        n_cases=2,
+    )
+
+    with pytest.raises(_HostReplayMiss, match="holds no seed call for case doc-01"):
+        await go()
+
+    (faulted,) = drive.results
+    assert faulted.termination == "apparatus_failed"
+    assert faulted.infra_error == f"apparatus: _HostReplayMiss: {miss}"
+    assert faulted.usage == []
+
+
+#: The lookup the kind below asks, in the words the scripted judge answers by.
+_LOOKUP_SYSTEM = f'Look up the vendor: the single key "{FAITHFULNESS_DIM}".'
+
+
+class _OtherModelJudge(_ScriptedJudge):
+    """Answers every call as a model other than the one a recording already holds."""
+
+    async def generate(
+        self, *, system: str, user: str, response_format: dict[str, str] | None = None
+    ) -> ToyJudgeCompletion:
+        reply = await super().generate(system=system, user=user, response_format=response_format)
+        return dataclasses.replace(reply, model="toy/another-model")
+
+
+class _RecordsALookupKind(ToyExtractorKind):
+    """A toy extractor that, before it extracts, asks a model a lookup through a recording client in record mode
+    (what ``RECORD=1`` runs), after a first call it has already paid for and reported through the sink."""
+
+    def __init__(self, *args: Any, recorder: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.recorder = recorder
+
+    async def invoke(self, instance: ToyExtractorInstance, test_case: EvalTestCase, sink: CellSink) -> CandidateOutput:
+        sink.report_progress(
+            lambda: CandidateOutput(
+                telemetry=CandidateTelemetry(
+                    usage=[RoleUsage(role="candidate", cost_usd=_SPENT_BEFORE_THE_FAULT, call_count=1)]
+                ),
+            )
+        )
+        await self.recorder.generate(system=_LOOKUP_SYSTEM, user=test_case.id)
+        return await super().invoke(instance, test_case, sink)
+
+
+async def test_a_refusal_while_recording_fails_the_run_with_its_cell_and_spend_recorded(tmp_path: Path) -> None:
+    """A recording run (``RECORD=1``) whose recording refuses a call it was sent (here: the file holds another
+    model's calls) fails at the refusal, as a replay miss does (the #1162 ruling, extended to recording runs): a
+    recording missing that call would fail its first replay anyway, and every cell after the refusal would be spend
+    the recording cannot keep. The cell is recorded apparatus_failed naming the refusal, with what it had spent."""
+    recording = tmp_path / "lookups.jsonl"
+    async with RecordedCompletions.record(
+        _ScriptedJudge(default=_scored(FAITHFULNESS_DIM)), recording, settings=None
+    ) as recorder:
+        await recorder.generate(system=_LOOKUP_SYSTEM, user="an earlier case")
+    onto = RecordedCompletions.record(_OtherModelJudge(default=_scored(FAITHFULNESS_DIM)), recording, settings=None)
+    drive, go = off_loop(
+        _drive,
+        lambda world: _RecordsALookupKind(
+            client=ScriptedExtractionClient(), world=world, goal_checks=_TOY_CHECKS, recorder=onto
+        ),
+        n_cases=2,
+    )
+
+    with pytest.raises(RecordingRefused, match="a recording holds one model at one temperature"):
+        await go()
+
+    (faulted,) = drive.results
+    assert faulted.termination == "apparatus_failed"
+    assert faulted.infra_error is not None and faulted.infra_error.startswith("apparatus: RecordingRefused: recording ")
+    assert "toy/another-model" in faulted.infra_error
+    assert faulted.cost_usd == _SPENT_BEFORE_THE_FAULT
+
+
+async def test_a_run_whose_every_cell_the_rig_excluded_fails_after_recording_them_all() -> None:
     """Every cell is still recorded; then the run fails, because it measured nothing."""
     documents = [case.variation_params[DOCUMENT_PARAM] for case in toyhost_test_cases(toyhost_template())]
     drive, go = off_loop(_drive, _breaking_on(*documents), n_cases=2)
@@ -523,7 +661,7 @@ async def test_a_run_whose_every_cell_the_rig_excluded_fails_after_recording_the
         await go()
 
     assert raised.value.total == 2
-    assert "CassetteMiss" in str(raised.value)
+    assert "seeded payload no longer rebuilds" in str(raised.value)
     assert [result.termination for result in drive.results] == ["apparatus_failed", "apparatus_failed"]
 
 
@@ -551,7 +689,7 @@ def _two_dim_template() -> EvalTemplate:
     )
 
 
-async def test_a_deadline_in_the_judge_phase_keeps_the_evidence_and_the_scores_that_came_back():
+async def test_a_deadline_in_the_judge_phase_keeps_the_evidence_and_the_scores_that_came_back() -> None:
     judge = _ScriptedJudge(replies={FAITHFULNESS_DIM: _scored(FAITHFULNESS_DIM, 5)}, hangs={_SECOND_DIM})
 
     drive = await _driven(judge=judge, template=_two_dim_template(), cell_timeout_s=0.3)
@@ -573,7 +711,7 @@ async def test_a_deadline_in_the_judge_phase_keeps_the_evidence_and_the_scores_t
     assert trace.judged_artifact is JudgedArtifact.DOCUMENT
 
 
-async def test_a_cell_whose_judging_the_deadline_cut_is_recovered_by_a_rejudge_of_the_unfinished_dim():
+async def test_a_cell_whose_judging_the_deadline_cut_is_recovered_by_a_rejudge_of_the_unfinished_dim() -> None:
     judge = _ScriptedJudge(replies={FAITHFULNESS_DIM: _scored(FAITHFULNESS_DIM, 5)}, hangs={_SECOND_DIM})
     drive = await _driven(judge=judge, template=_two_dim_template(), cell_timeout_s=0.3)
     (result,) = drive.results
@@ -594,9 +732,10 @@ async def test_a_cell_whose_judging_the_deadline_cut_is_recovered_by_a_rejudge_o
 # =============================================================================
 
 
-async def test_a_judge_completion_carrying_no_temperature_fails_the_run_naming_the_conformance_check():
-    """Not an error on the dim: every call through the host's client returns the same type, so every cell would."""
-    judge = _ScriptedJudge(default=_scored(FAITHFULNESS_DIM), temperatureless=1, then_hang=True)
+async def test_a_judge_completion_carrying_no_temperature_fails_the_run_naming_the_conformance_check() -> None:
+    """Not an error on the dim: every call through the host's client returns the same type, so every cell would. The
+    judge prices its calls, so the phase is admitted whole under the cap and its two calls go out side by side."""
+    judge = _ScriptedJudge(default=_scored(FAITHFULNESS_DIM), temperatureless=1, then_hang=True, ceiling_usd=0.001)
     cap = EvalRunCostCap("toy-run", 100.0, enabled=True)
     drive, go = off_loop(_drive, judge=judge, template=_two_dim_template(), cell_timeout_s=30, cap=cap)
 
@@ -614,12 +753,30 @@ async def test_a_judge_completion_carrying_no_temperature_fails_the_run_naming_t
     assert result.termination == "apparatus_failed"
     assert result.infra_error is not None and "CompletionProtocolDefect" in result.infra_error
     (judge_row,) = [row for row in result.usage if row.role == "judge"]
-    assert (judge_row.call_count, judge_row.cost_usd) == (1, pytest.approx(0.0004))
+    assert judge_row.call_count == 1 and judge_row.cost_usd == pytest.approx(0.0004)
     assert any(row.role == "candidate" for row in result.usage)
     assert result.cost_usd is not None and cap.accumulated_usd == pytest.approx(result.cost_usd)
 
 
-async def test_a_running_cell_beside_the_defect_ends_as_a_run_stopping_cell_s_siblings_do():
+async def test_an_unpriced_judge_s_defective_completion_fails_the_run_before_its_next_call_is_sent() -> None:
+    """The same defect from a judge that cannot price its calls, under an enforcing cap: its phase is asked one call at
+    a time, so the defect fails the run before the sibling dim's call is sent. One call is paid for, and counted."""
+    judge = _ScriptedJudge(default=_scored(FAITHFULNESS_DIM), temperatureless=1, then_hang=True)
+    cap = EvalRunCostCap("toy-run", 100.0, enabled=True)
+    drive, go = off_loop(_drive, judge=judge, template=_two_dim_template(), cell_timeout_s=30, cap=cap)
+
+    with pytest.raises(CompletionProtocolDefect, match="check_completion_conformance"):
+        await go()
+
+    assert len(judge.calls) == 1, "the sibling dim's call was never sent"
+    (result,) = drive.results
+    assert result.termination == "apparatus_failed"
+    (judge_row,) = [row for row in result.usage if row.role == "judge"]
+    assert judge_row.call_count == 1 and judge_row.cost_usd == pytest.approx(0.0004)
+    assert result.cost_usd is not None and cap.accumulated_usd == pytest.approx(result.cost_usd)
+
+
+async def test_a_running_cell_beside_the_defect_ends_as_a_run_stopping_cell_s_siblings_do() -> None:
     judge = _ScriptedJudge(default=_scored(FAITHFULNESS_DIM), temperatureless=1, then_hang=True)
     drive, go = off_loop(_drive, judge=judge, n_cases=2, max_concurrent_cells=2, cell_timeout_s=30)
 
@@ -631,6 +788,63 @@ async def test_a_running_cell_beside_the_defect_ends_as_a_run_stopping_cell_s_si
     assert sorted(result.termination for result in drive.results) == ["apparatus_failed", "cancelled"]
 
 
+async def test_a_replayed_scoring_judge_whose_recording_misses_fails_the_run_naming_the_call(tmp_path: Path) -> None:
+    """The judge replays a recording that holds none of the prompts this run asks, as after the page it reads moved.
+
+    It once failed the dim with the miss's text withheld, excluding the result, so a replay read on fewer judgments in
+    silence. A judge the rig cannot serve now fails the run, as a protocol defect does (owner ruling, #1162): the
+    cell is recorded excluded, naming the call, and the run raises the miss."""
+    recording = tmp_path / "judge.jsonl"
+    async with RecordedCompletions.record(
+        _ScriptedJudge(default=_scored(FAITHFULNESS_DIM)), recording, settings=None
+    ) as recorder:
+        await recorder.generate(system=f'A prompt this run never asks: the single key "{FAITHFULNESS_DIM}".', user="x")
+    replay = RecordedCompletions.replay(recording, settings=None)
+    drive, go = off_loop(_drive, judge=replay, template=_two_dim_template(), cell_timeout_s=30)
+
+    with pytest.raises(RecordingRefused, match=r"no call is recorded for the prompt .+ \(call 0, key [0-9a-f]{12}\)"):
+        await go()
+
+    (result,) = drive.results
+    assert result.termination == "apparatus_failed"
+    assert result.infra_error is not None and "RecordingRefused" in result.infra_error
+    assert "no call is recorded for the prompt" in result.infra_error and str(recording) in result.infra_error
+
+
+@dataclass(frozen=True)
+class _ResentCompletion(ToyJudgeCompletion):
+    """A judge reply whose first send broke before any response began and was sent again, as the shipped client
+    counts it: the provider may have billed that send too."""
+
+    maybe_billed_sends: int = 1
+
+
+@dataclass
+class _ResendingJudge(_ScriptedJudge):
+    """Every call's first send dropped before a response, then answered: each reply counts the dropped send."""
+
+    async def generate(
+        self, *, system: str, user: str, response_format: dict[str, str] | None = None
+    ) -> ToyJudgeCompletion:
+        reply = await super().generate(system=system, user=user, response_format=response_format)
+        return _ResentCompletion(**dataclasses.asdict(reply))
+
+
+async def test_a_judge_send_that_may_have_been_billed_twice_is_on_its_row_and_in_the_cap() -> None:
+    """The row's cost holds the answered call alone and counts the dropped send beside it; the cap counts the dropped
+    send at its call's own price, so a run never ends past its cap by what no row could state."""
+    cap = EvalRunCostCap("toy-run", 100.0, enabled=True)
+    drive = await _driven(judge=_ResendingJudge(default=_scored(FAITHFULNESS_DIM), ceiling_usd=0.001), cap=cap)
+
+    (result,) = drive.results
+    judge_rows = [row for row in result.usage if row.role == "judge"]
+    assert judge_rows and all(row.maybe_billed_sends == row.call_count for row in judge_rows)
+    assert all(row.maybe_billed_sends is None for row in result.usage if row.role != "judge")
+    judged = sum(row.cost_usd or 0.0 for row in judge_rows)
+    assert result.cost_usd is not None and judged > 0
+    assert cap.accumulated_usd == pytest.approx(result.cost_usd + judged)
+
+
 class _EvidencelessKind(ToyExtractorKind):
     """A judged toy extractor that bills its candidate call and then hands back its output with no judge evidence."""
 
@@ -639,7 +853,7 @@ class _EvidencelessKind(ToyExtractorKind):
         return answered.model_copy(update={"judge_evidence": None})
 
 
-async def test_a_run_failed_by_a_kind_s_defect_still_counts_what_the_cell_was_billed():
+async def test_a_run_failed_by_a_kind_s_defect_still_counts_what_the_cell_was_billed() -> None:
     judge = _ScriptedJudge(default=_scored(FAITHFULNESS_DIM))
     cap = EvalRunCostCap("toy-run", 100.0, enabled=True)
     drive, go = off_loop(
@@ -667,7 +881,7 @@ async def test_a_run_failed_by_a_kind_s_defect_still_counts_what_the_cell_was_bi
     TypeError,
     why="the test drives a judge completion with no temperature: the job fails on CompletionProtocolDefect, a TypeError, which it asserts",
 )
-async def test_a_run_failed_by_a_judge_completion_s_defect_says_so_where_an_operator_reads_it():
+async def test_a_run_failed_by_a_judge_completion_s_defect_says_so_where_an_operator_reads_it() -> None:
     judge = _ScriptedJudge(default=_scored(FAITHFULNESS_DIM), temperatureless=1)
     _, go = off_loop(_drive, judge=judge)
     storage = InMemoryRunStore()
@@ -686,7 +900,7 @@ async def test_a_run_failed_by_a_judge_completion_s_defect_says_so_where_an_oper
     await manager.shutdown()
 
 
-async def test_a_provider_error_on_a_judge_call_stays_that_dim_s_error_and_the_run_completes():
+async def test_a_provider_error_on_a_judge_call_stays_that_dim_s_error_and_the_run_completes() -> None:
     """The counterpart: a provider's failure is a judging outcome, recorded on the dim it struck.
 
     The run's one cell is excluded for it, and the run still completes: a judge call's error alone is recovered by a
@@ -735,7 +949,7 @@ class _StillWorkingKind(ToyExtractorKind):
         raise AssertionError("unreachable: the run is cancelled during this wait")
 
 
-async def test_a_cancel_mid_cell_records_the_cells_spend_before_ending_the_run():
+async def test_a_cancel_mid_cell_records_the_cells_spend_before_ending_the_run() -> None:
     kinds: list[_StillWorkingKind] = []
 
     def kind_for(world: WorldRegistry) -> ToyExtractorKind:
@@ -795,7 +1009,7 @@ def _partly_unpriced(world: WorldRegistry) -> ToyExtractorKind:
     return _PartlyUnpricedKind(client=ScriptedExtractionClient(), world=world, goal_checks=_TOY_CHECKS)
 
 
-async def test_a_cell_whose_model_call_went_unpriced_costs_unknown_not_its_priced_part():
+async def test_a_cell_whose_model_call_went_unpriced_costs_unknown_not_its_priced_part() -> None:
     drive = await _driven(_partly_unpriced)
 
     (result,) = drive.results
@@ -805,7 +1019,7 @@ async def test_a_cell_whose_model_call_went_unpriced_costs_unknown_not_its_price
     assert result.cost_usd is None
 
 
-async def test_an_unpriced_judge_makes_the_cells_cost_unknown_while_its_candidate_stays_priced():
+async def test_an_unpriced_judge_makes_the_cells_cost_unknown_while_its_candidate_stays_priced() -> None:
     drive = await _driven(judge=_ScriptedJudge(default=_scored(FAITHFULNESS_DIM), cost_usd=None))
 
     (result,) = drive.results
@@ -815,7 +1029,7 @@ async def test_an_unpriced_judge_makes_the_cells_cost_unknown_while_its_candidat
     assert result.cost_usd is None
 
 
-async def test_a_priced_cell_still_sums_its_rows():
+async def test_a_priced_cell_still_sums_its_rows() -> None:
     """The accepting side: every call priced, the cell's cost is their sum."""
     drive = await _driven(judge=_ScriptedJudge(default=_scored(FAITHFULNESS_DIM)))
 
@@ -825,7 +1039,7 @@ async def test_a_priced_cell_still_sums_its_rows():
     assert all(row.cost_usd is not None for row in result.usage)
 
 
-async def test_a_capped_run_stops_on_its_first_unpriced_cell_however_far_below_its_ceiling():
+async def test_a_capped_run_stops_on_its_first_unpriced_cell_however_far_below_its_ceiling() -> None:
     cap = EvalRunCostCap("toy-run", 100.0, enabled=True)
     drive, go = off_loop(_drive, _partly_unpriced, n_cases=3, cap=cap)
 
@@ -833,11 +1047,11 @@ async def test_a_capped_run_stops_on_its_first_unpriced_cell_however_far_below_i
         await go()
 
     assert stopped.value.completed == 1
-    assert stopped.value.breach.unpriced_results == 1
+    assert stopped.value.breach is not None and stopped.value.breach.unpriced_results == 1
     assert len(drive.results) == 1, "the cell that went unpriced is kept, and no further cell was launched"
 
 
-async def test_an_uncapped_run_carries_on_through_unpriced_cells_and_counts_them():
+async def test_an_uncapped_run_carries_on_through_unpriced_cells_and_counts_them() -> None:
     cap = EvalRunCostCap("toy-run", 100.0, enabled=False)
     drive = await _driven(_partly_unpriced, n_cases=3, cap=cap)
 
@@ -905,7 +1119,7 @@ def _no_goal_checks() -> EvalTemplate:
     return toyhost_template().model_copy(update={"goal_state_checks": []})
 
 
-async def test_a_conversation_runs_whole_past_the_runs_cap_and_the_run_stops_before_its_next_cell():
+async def test_a_conversation_runs_whole_past_the_runs_cap_and_the_run_stops_before_its_next_cell() -> None:
     """Two and a half calls' worth of cap: the first cell crosses it and is not cut short; no second cell starts."""
     cap = EvalRunCostCap("toy-run", 2.5 * _SIMULATOR_CALL_USD, enabled=True)
     drive, go = off_loop(_drive, _conversing, n_cases=3, cap=cap, template=_no_goal_checks())
@@ -928,7 +1142,7 @@ async def test_a_conversation_runs_whole_past_the_runs_cap_and_the_run_stops_bef
     assert row.cost_usd == pytest.approx(5 * _SIMULATOR_CALL_USD)
 
 
-async def test_the_cap_reached_in_the_last_cell_ends_the_run_completed():
+async def test_the_cap_reached_in_the_last_cell_ends_the_run_completed() -> None:
     """No cell is left to keep from starting, so nothing is stopped: the run is whole, past its cap."""
     cap = EvalRunCostCap("toy-run", 2.5 * _SIMULATOR_CALL_USD, enabled=True)
     drive = await _driven(_conversing, n_cases=1, cap=cap, template=_no_goal_checks())
@@ -937,7 +1151,7 @@ async def test_the_cap_reached_in_the_last_cell_ends_the_run_completed():
     assert classify_result(result) is ResultOutcome.OK
 
 
-async def test_a_cell_under_a_perturbation_schedule_reaches_its_first_turn_whatever_the_cap_holds():
+async def test_a_cell_under_a_perturbation_schedule_reaches_its_first_turn_whatever_the_cap_holds() -> None:
     """Half a call's worth of cap: the first utterance crosses it, and the candidate still answers and is perturbed."""
     template = _no_goal_checks()
     template = template.model_copy(
@@ -960,7 +1174,7 @@ async def test_a_cell_under_a_perturbation_schedule_reaches_its_first_turn_whate
     assert [event.turn for event in result.world_events or [] if event.kind == "ambient"] == [1]
 
 
-async def test_an_announcing_conversation_under_a_schedule_is_perturbed_before_its_first_answer():
+async def test_an_announcing_conversation_under_a_schedule_is_perturbed_before_its_first_answer() -> None:
     """The accepting side of the test above: uncapped, the same kind reaches turn 1 and the perturbation applies."""
     template = _no_goal_checks()
     template = template.model_copy(
@@ -977,7 +1191,7 @@ async def test_an_announcing_conversation_under_a_schedule_is_perturbed_before_i
     assert [event.turn for event in result.world_events or [] if event.kind == "ambient"] == [1]
 
 
-async def test_an_unpriced_simulator_call_does_not_cut_a_capped_conversation_short_and_stops_the_run_after_it():
+async def test_an_unpriced_simulator_call_does_not_cut_a_capped_conversation_short_and_stops_the_run_after_it() -> None:
     kinds: list[_ConversingKind] = []
 
     def unpriced(world: WorldRegistry) -> ToyExtractorKind:
@@ -998,7 +1212,7 @@ async def test_an_unpriced_simulator_call_does_not_cut_a_capped_conversation_sho
     assert (stop.unpriced_results, stop.cells_not_started) == (1, 1)
 
 
-async def test_an_uncapped_conversation_runs_to_its_turn_budget():
+async def test_an_uncapped_conversation_runs_to_its_turn_budget() -> None:
     """The accepting side: with enforcement off the same conversation is bounded by its structure alone."""
     cap = EvalRunCostCap("toy-run", 2.5 * _SIMULATOR_CALL_USD, enabled=False)
     drive = await _driven(_conversing, n_cases=1, cap=cap, template=_no_goal_checks())
@@ -1010,7 +1224,7 @@ async def test_an_uncapped_conversation_runs_to_its_turn_budget():
     assert row.call_count == 5
 
 
-def test_the_program_budget_leaves_unpriced_spend_out_of_its_dollars_and_counts_it():
+def test_the_program_budget_leaves_unpriced_spend_out_of_its_dollars_and_counts_it() -> None:
     run = make_eval_run(status="completed")
     results = [
         make_eval_result(eval_run_id=run.id, cost_usd=0.10),
@@ -1022,10 +1236,10 @@ def test_the_program_budget_leaves_unpriced_spend_out_of_its_dollars_and_counts_
     assert budget.total_cost_usd == pytest.approx(0.10)
     assert budget.n_unpriced == 1
     (row,) = budget.runs
-    assert (row.cost_usd, row.n_results, row.n_unpriced) == (pytest.approx(0.10), 2, 1)
+    assert (row.n_results, row.n_unpriced) == (2, 1) and row.cost_usd == pytest.approx(0.10)
 
 
-def test_an_orphaned_runs_unpriced_spend_is_counted_beside_its_dollars():
+def test_an_orphaned_runs_unpriced_spend_is_counted_beside_its_dollars() -> None:
     run = make_eval_run(status="completed")
     results = [make_eval_result(eval_run_id=run.id, cost_usd=0.10), make_eval_result(eval_run_id=run.id, cost_usd=None)]
 
@@ -1036,7 +1250,7 @@ def test_an_orphaned_runs_unpriced_spend_is_counted_beside_its_dollars():
     assert orphans.orphaned_runs[0].n_unpriced == 1
 
 
-def test_a_cost_estimate_draws_on_priced_history_and_counts_what_it_left_out():
+def test_a_cost_estimate_draws_on_priced_history_and_counts_what_it_left_out() -> None:
     run = make_eval_run(status="completed", candidate_model="sonnet")
     results = [
         make_eval_result(eval_run_id=run.id, scope_id=run.scope_id, model="sonnet", cost_usd=0.20),
@@ -1052,7 +1266,7 @@ def test_a_cost_estimate_draws_on_priced_history_and_counts_what_it_left_out():
     assert cell.n_unpriced_historical == 1
 
 
-def test_the_analysis_bundle_counts_unpriced_results_and_never_reads_their_rows_as_their_cost():
+def test_the_analysis_bundle_counts_unpriced_results_and_never_reads_their_rows_as_their_cost() -> None:
     """The rows decompose a cost; with the cost unknown, their priced part must not stand in for it."""
     from threetears.evals.schema.models import RoleUsage as Row
 
@@ -1086,7 +1300,7 @@ def test_the_analysis_bundle_counts_unpriced_results_and_never_reads_their_rows_
     assert "cost_usd" not in {measure.name for measure in bundle.telemetry.measures.measures}
 
 
-def test_a_judged_cell_states_what_the_arm_costs_apart_from_what_measuring_it_cost():
+def test_a_judged_cell_states_what_the_arm_costs_apart_from_what_measuring_it_cost() -> None:
     """$0.02 of candidate and $0.05 of judge a result: the arm costs $0.02 a reply, and the scoreboard says so."""
     from threetears.evals.analysis.bundle.surface import bundle_decision_surface
     from threetears.evals.schema.models import RoleUsage as Row
@@ -1129,7 +1343,7 @@ def test_a_judged_cell_states_what_the_arm_costs_apart_from_what_measuring_it_co
     assert board.test_cost_usd == pytest.approx(0.21), "what running the test cost, every role"
 
 
-def test_a_judge_kind_campaign_states_each_arms_cost_per_reply_from_the_judge_under_tests_spend():
+def test_a_judge_kind_campaign_states_each_arms_cost_per_reply_from_the_judge_under_tests_spend() -> None:
     """#828: a judge campaign's subject is the judge, metered under the judge role with no candidate row, so its
     spend is what the arm costs a reply. The scoreboard read it as apparatus and printed a dash on every arm while
     the bundle handed the writer the same spend as ``cost_usd``; it now prints each arm's cost per 1,000 replies."""
@@ -1179,4 +1393,6 @@ def test_a_judge_kind_campaign_states_each_arms_cost_per_reply_from_the_judge_un
     (scoreboard,) = [block for block in report.blocks if isinstance(block, TableBlock) and block.name == "scoreboard"]
     (cost,) = [column for column in scoreboard.columns if column.key == "cost"]
     assert cost.header == "Cost per 1,000 replies"
-    assert sorted(row["cost"] for row in scoreboard.values()) == [pytest.approx(0.17), pytest.approx(0.67)]
+    cells = [row["cost"] for row in scoreboard.values()]
+    costs = sorted(cell for cell in cells if isinstance(cell, int | float))
+    assert len(costs) == len(cells) and costs == [pytest.approx(0.17), pytest.approx(0.67)]

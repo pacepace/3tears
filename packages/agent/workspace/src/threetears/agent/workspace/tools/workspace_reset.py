@@ -27,9 +27,7 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
 )
-from threetears.agent.tools.context import ToolContextManager
-from threetears.observe import contain, get_logger
-
+from threetears.agent.workspace.pin import PinContext
 from threetears.agent.workspace import pin
 from threetears.agent.workspace.authorize import (
     WorkspaceAccessDenied,
@@ -40,8 +38,8 @@ from threetears.agent.workspace.collections import (
     WorkspaceFileVersionCollection,
 )
 from threetears.agent.workspace.config import ValidatorEntry
-from threetears.agent.workspace.tool_registry import register_tool_builder
 from threetears.agent.workspace.sandbox import WorkspaceSandbox
+from threetears.agent.workspace.tool_registry import register_tool_builder
 from threetears.agent.workspace.tools.helpers import (
     _resolve_validators,
     authorize_workspace,
@@ -52,6 +50,8 @@ from threetears.agent.workspace.validators import (
     WorkspaceValidationError,
     dispatch_validators,
 )
+from threetears.core.keyed import delete_keyed, update_keyed
+from threetears.observe import contain, get_logger
 
 __all__ = [
     "WorkspaceResetTool",
@@ -84,7 +84,6 @@ ON CONFLICT (workspace_id, relative_path) DO UPDATE SET
     date_updated = EXCLUDED.date_updated
 """
 
-_DELETE_WORKSPACE_FILE_BY_PATH_SQL = "DELETE FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2"
 
 _INSERT_WORKSPACE_FILE_VERSION_SQL = """
 INSERT INTO workspace_file_versions (
@@ -92,10 +91,6 @@ INSERT INTO workspace_file_versions (
     sha256, action, label, actor_id, correlation_id, date_created
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 """
-
-_UPDATE_WORKSPACE_VERSION_SQL = (
-    "UPDATE workspaces SET current_version = $1, date_updated = $2 WHERE workspace_id = $3 AND agent_id = $4"
-)
 
 
 class WorkspaceResetTool(TearsTool):
@@ -113,7 +108,7 @@ class WorkspaceResetTool(TearsTool):
         workspace_file_collection: WorkspaceFileCollection,
         workspace_file_version_collection: WorkspaceFileVersionCollection,
         sandbox: WorkspaceSandbox,
-        context_provider: Callable[[], ToolContextManager],
+        context_provider: Callable[[], PinContext],
         agent_id: UUID,
         db_pool: Any,
         acl_cache: AclCache,
@@ -134,7 +129,7 @@ class WorkspaceResetTool(TearsTool):
         :param sandbox: workspace sandbox enforcing template-read constraints
         :ptype sandbox: WorkspaceSandbox
         :param context_provider: zero-arg callable returning conversation context
-        :ptype context_provider: Callable[[], ToolContextManager]
+        :ptype context_provider: Callable[[], PinContext]
         :param agent_id: identifier of agent owning the workspace
         :ptype agent_id: UUID
         :param db_pool: asyncpg pool supplying acquire+transaction
@@ -413,7 +408,9 @@ class WorkspaceResetTool(TearsTool):
                         correlation_id,
                     )
                 for relative in sorted(delete_paths):
-                    await conn.execute(_DELETE_WORKSPACE_FILE_BY_PATH_SQL, workspace_id, relative)
+                    await delete_keyed(
+                        conn, "workspace_files", by={"workspace_id": workspace_id, "relative_path": relative}
+                    )
                     await self._insert_journal(
                         conn,
                         workspace_id,
@@ -439,12 +436,11 @@ class WorkspaceResetTool(TearsTool):
                         now,
                         correlation_id,
                     )
-                await conn.execute(
-                    _UPDATE_WORKSPACE_VERSION_SQL,
-                    new_version,
-                    now,
-                    workspace_id,
-                    self._agent_id,
+                await update_keyed(
+                    conn,
+                    "workspaces",
+                    values={"current_version": new_version, "date_updated": now},
+                    by={"workspace_id": workspace_id, "agent_id": self._agent_id},
                 )
         return n_changed
 

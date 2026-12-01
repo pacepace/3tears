@@ -1,4 +1,4 @@
-"""strict mypy over every workspace package, one test per package, as testament's ``typecheck`` suite.
+"""strict mypy over every workspace package's sources and tests, one test per package and one per tests tree, as testament's ``typecheck`` suite.
 
 These are tests so that testament can serve their results from its cache: a tree that passed here once,
 from a laptop or from CI, is not checked again. Its cache serves only a result its recorder judged
@@ -34,9 +34,10 @@ from pathlib import Path
 import pytest
 from mypy import api
 
-from typecheck.targets import EXAMPLE_HOSTS, REPO_ROOT, Package, packages
+from typecheck.targets import EXAMPLE_HOSTS, REPO_ROOT, Package, TestTree, packages, trees_of_tests
 
 _PACKAGES = packages()
+_TEST_TREES = trees_of_tests()
 
 #: the stub directory mypy appends to its search path on every POSIX run (``modulefinder.default_lib_path``)
 _FALLBACK_STUBS = "/usr/local/lib/mypy"
@@ -104,6 +105,28 @@ def test_package_typechecks(package: Package, mypy_cache: Path, monkeypatch: pyt
     """
     roots = [arg for root in package.roots for arg in ("-p", root)]
     _mypy(["--explicit-package-bases", *roots], mypy_cache, monkeypatch)
+
+
+@pytest.mark.parametrize("tree", _TEST_TREES, ids=[t.test_id for t in _TEST_TREES])
+def test_tests_typecheck(tree: TestTree, mypy_cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """a ``tests/`` tree passes the same strict mypy as the sources.
+
+    The files are named, each by its path from the repo root, which is the module name pytest imports it by.
+    A tree whose path is no module name (``packages/scheduled-jobs/tests``, ``packages/object-store/tests``) is
+    checked from its own ``tests/`` base, put on ``MYPYPATH``: the base its relative imports resolve from.
+
+    :param tree: the tests tree
+    :ptype tree: TestTree
+    :param mypy_cache: the session's mypy cache directory
+    :ptype mypy_cache: Path
+    :param monkeypatch: the test's monkeypatch
+    :ptype monkeypatch: pytest.MonkeyPatch
+    :return: nothing
+    :rtype: None
+    """
+    if not tree.is_module_path:
+        monkeypatch.setenv("MYPYPATH", str(REPO_ROOT / tree.directory))
+    _mypy(["--explicit-package-bases", *tree.files], mypy_cache, monkeypatch)
 
 
 def test_evals_example_hosts_typecheck(mypy_cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
