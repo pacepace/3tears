@@ -1054,7 +1054,7 @@ def _keys_distinct(events: Sequence[pa.Table], key: Sequence[str]) -> bool:
     :rtype: bool
     """
     keys = pa.concat_tables([event.select(list(key)) for event in events])
-    return len(last_rows(keys, key)) == keys.num_rows
+    return bool(len(last_rows(keys, key)) == keys.num_rows)
 
 
 def _settled_by_scope(
@@ -1872,13 +1872,13 @@ def _apply_table(
     touched = _touched(rule, change.rows, named, locator)
     if table in tables.whole and rule.split:
         # a whole change of a split table: cut and written a scope value at a time (_whole_by_scope)
-        after, fresh_index = _whole_by_scope(tables, table, change.rows, result)
-        for part in sorted(set(held) - set(after)):
+        cut_whole, fresh_index = _whole_by_scope(tables, table, change.rows, result)
+        for part in sorted(set(held) - set(cut_whole)):
             result.drop(table, part)
         _write_index(result, packed, fresh_index)
         fresh = Locator() if rule.locator is None else Locator().extended(rule, change.rows)
         _write_locator(result, table, located, Locator(), fresh, whole=True)
-        return _TableApplied(after, _concat(schema, gone), touched)
+        return _TableApplied(cut_whole, _concat(schema, gone), touched)
     if table in tables.whole or _misshapen(rule, held):
         # the table in its rule's shape now: its rows (the change's alone, for a whole change) cut afresh, every part
         # held before dropped or rewritten

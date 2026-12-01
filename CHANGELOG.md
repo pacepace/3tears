@@ -42,6 +42,46 @@ epoch the copy holds it at, as a write in progress's states are held, and the ne
 never split, so a pass stages at most the bound or its largest state. A copy keeping up (some 175,000 rows a load)
 still applies one pass a change. Hosts need do nothing but take the release.
 
+### core: a whole-table change applies a state at a time in the copy's apply worker
+
+**Fixed:** a whole-table apply of `lsf_projections` (9,040,089 rows) took the `copy-apply` worker to 5.9-6.1 GB of
+private memory at the job's end and 9.1 GiB sampled during it, against its 2 GiB bound (cobalt prod, 2026-12-01); with
+the serving process and the shared copy, both reports pods hit their 24 GiB limit. The apply held three private copies
+of the table at once. `SharedCopyBackend` now settles a whole change of a table split by a key column a scope at a time
+(a scope staged each key once is its pages' own rows, never taken again), and cuts, key-orders, writes and maps back
+each scope's parts before the next. The hooks see every part as written, mapped from the result. Measured at
+9,000,000 rows of its shape on the test pool: the worker's peak 4.53 GiB and 16.5 s before, 0.45 GiB and 12.4 s now.
+
+- `SharedArrowPool` judges a worker by its peak private memory while a job runs, sampled every 20 ms (Linux `RssAnon`),
+  said at WARNING as a job crosses the pool's bound, and replaces it after the job as before. `SharedArrowPool.last_private`
+  and `SharedCopyBackend.worker_private_peak` (new) read the last job's peak; the apply's log line says
+  `worker_private_peak`.
+- `shared_arrow.WriteStep` (new) is what a result slot's `writing()` yields: called as before, and `mapped(name)` maps a
+  table it wrote back, read-only.
+- `ProcessWorkers` takes `private_bytes` (new): a worker past it after a job is replaced before the next. The copy
+  follower's `3t-copy` worker is bounded at 1 GiB (it sat at 3.7-4.0 GiB anon at rest in prod, never retired).
+
+Hosts need do nothing but take the release.
+
+### core: a start whose full is swept part way applies each table once
+
+**Fixed:** the restarted reports pod (cobalt prod, 2026-12-01) applied the same seven tables three times,
+`lsf_projections`' 9,040,089 rows each, 30-72 s and ~6 GiB of the apply worker a time. A start applies the volume's
+full table by table; a part a newer full had swept meanwhile (the writer's folds publish while it applies, and only the
+current manifest and its previous keep their parts) sent it back to the first table. The next look now applies only the
+tables not yet applied (`VolumeFulls.stage`'s `loaded`, new), each applied one held at the full it was loaded from and
+caught up from its own floor. Hosts need do nothing but take the release.
+
+### core: a copy past its held cap on a table whose states it cannot name asks the writer for every state
+
+**Fixed:** at 09:23 (cobalt prod, 2026-12-01) `result_snapshots_by_id`, past its held cap after a 1,076,850-row load,
+waited for a full the writer never published, and with every scope held every report answered empty for over ten
+minutes. The copy asked the writer for named states alone (`CopyFollower`'s ask), so a table whose key names no state
+asked for nothing; the writer's loads had nothing new, its fold folds a state only on the half rule, and its `full`
+answer rebuilds only a table the full lacks. The copy now asks the writer to fold every state of the table now
+(`epoch_change.EVERY_STATE`, new: the quiet fold's own marker, which `DeltaFolds.fold_states` already folds). Writer and
+copy are the same release; an older writer folds nothing for it and the copy asks again.
+
 ## v0.96.1 -- 2026-11-30
 
 ### core: a copy's start from the volume's full stages and applies one table at a time
