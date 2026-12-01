@@ -634,11 +634,20 @@ _MESSAGES_PER_TURN: Final = 2000
 _TAKEN_INLINE_KEYS: Final = 500
 
 
+#: the copy's worker's private memory past which it is replaced after a job (``ProcessWorkers``' ``private_bytes``),
+#: as the apply worker is past its own (``shared_copy._APPLY_PRIVATE_BYTES``). Why (0.96.2, cobalt prod 2026-12-01):
+#: the ``3t-copy`` worker sat at 3.7-4.0 GiB anon at rest after a catch-up, and nothing ever retired it; its jobs (a
+#: pass's keys, a state's keys, a drift check) hold one pass's keys at most, and a fresh worker starts at ~0.3 GiB
+_COPY_PRIVATE_BYTES: Final = 1 << 30
+
 #: the one worker process every copy follower of this process shares (a pod has one copy): its drift checks and its
 #: passes' key work (:mod:`~threetears.core.collections.copy_key_work`). Made at its first job and joined at the
 #: interpreter's exit, as delta_save's: never one a follower, which leaked a pool and its threads for every follower that
 #: never ran to its end (a test's: "can't start new thread" on the pool host monad-1, 2026-11-25)
-_COPY_WORKERS: Final = ProcessWorkers(workers=1, name="copy follower", process_name="3t-copy")
+#: A worker past :data:`_COPY_PRIVATE_BYTES` after a job is replaced before the next, as the apply worker is.
+_COPY_WORKERS: Final = ProcessWorkers(
+    workers=1, name="copy follower", process_name="3t-copy", private_bytes=_COPY_PRIVATE_BYTES
+)
 
 
 #: a row message's table, key values and epoch, read by Arrow off a run of them (:meth:`CopyFollower._flush_rows`)
