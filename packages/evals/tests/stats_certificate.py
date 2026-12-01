@@ -816,12 +816,18 @@ async def run_product(shard: Shard) -> dict[str, int]:
             tally["held"] += 1
         return tally
     if shard.job == "claim-loss":
-        withheld = [
-            claim_loss.withheld(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
-        ]
+        withheld = await asyncio.to_thread(
+            lambda: [
+                claim_loss.withheld(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
+            ]
+        )
         return _counts(len(withheld), sum(withheld))
     if shard.job == "claim-read":
-        outcomes = [claim_read.one(args["row"], index) for index in range(args["start"], args["start"] + args["count"])]
+        outcomes = await asyncio.to_thread(
+            lambda: [
+                claim_read.one(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
+            ]
+        )
         return _counts(
             len(outcomes),
             sum(outcome.leaned for outcome in outcomes),
@@ -878,7 +884,7 @@ async def _equivalence(flow: str, null: quick.Null | None, tags: Sequence[str]) 
 async def run(shard: Shard) -> dict[str, int]:
     """Run one shard, restated or through the product, inside a running event loop: the pool's test of each shard."""
     if shard.through == "restated":
-        return run_restated(shard)
+        return await asyncio.to_thread(run_restated, shard)
     return await run_product(shard)
 
 
