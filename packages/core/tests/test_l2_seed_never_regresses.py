@@ -29,12 +29,14 @@ from typing import Any, ClassVar
 import pytest
 from sqlalchemy import Column, DateTime, MetaData, String, Table
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.base import BaseCollection
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _SCOPE = "seed-principal"
 _TABLE = "profiles"
@@ -51,6 +53,7 @@ def _metadata() -> MetaData:
         Column("name", String(255)),
         Column("date_created", DateTime(timezone=True)),
         Column("date_updated", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -130,7 +133,7 @@ def _replica(nats: FakeNatsClient, store: _Store) -> _Profiles:
 async def _l2_name(nats: FakeNatsClient) -> str | None:
     bucket: FakeKvBucket = await nats.kv_bucket(name="collections")
     raw = await bucket.get(key=_KEY)
-    return None if raw is None else str(json.loads(raw)["name"])
+    return None if raw is None else str(json.loads(without_shape_header(raw))["name"])
 
 
 async def _rename(writer: _Profiles, name: str) -> None:

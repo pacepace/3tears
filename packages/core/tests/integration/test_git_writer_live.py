@@ -15,6 +15,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import os
 import subprocess
 import uuid
@@ -36,15 +37,23 @@ from threetears.core.backends.git import (
     GitRepo,
     GitRepoConfig,
     FileConflictError,
+    ForwardTooLargeError,
     GitStoreError,
     HandEditPendingError,
+    JsonCodec,
     NotTheWriterError,
     OpLogTail,
     RowChange,
+    TableLayout,
     TemplateLayout,
     committed_seq_from,
     new_signing_seed,
 )
+from threetears.core.collections.durable_store import DurableStoreCollection
+from threetears.core.collections.flush import WriteBuffer, flush_pending
+from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.config import DefaultCoreConfig
+from threetears.core.entities.base import BaseEntity
 from threetears.nats import NatsClient, set_default_namespace
 from threetears.nats.forward import ForwardedHandlerError
 from threetears.nats.kv import KvTimings
@@ -55,13 +64,15 @@ pytestmark = pytest.mark.integration
 T0 = datetime(2026, 10, 17, 9, 0, tzinfo=UTC)
 
 #: quick timings, so a handover takes seconds rather than the production half minute.
+#: the deployment's forward seal (envelope.py): the same in every process of the test's deployment
+FORWARD_SEED = new_signing_seed()
+
 FAST = {
     "lease_ttl": timedelta(seconds=2),
     "lease_renew": timedelta(milliseconds=500),
     "watch_interval": timedelta(milliseconds=200),
     "forward_timeout": timedelta(seconds=10),
-    # the deployment's forward seal (envelope.py): the same in every process of the test's deployment
-    "forward_signing_seed": new_signing_seed(),
+    "forward_signing_seed": FORWARD_SEED,
 }
 
 
@@ -126,7 +137,7 @@ async def connect(nats_container: str, namespace: str) -> AsyncIterator[Callable
     for client in clients:
         # a client cut off by the proxy may not close cleanly; that is the point of its test
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(client.close(), timeout=5)
+            await asyncio.wait_for(client.shutdown(), timeout=5)
 
 
 @pytest.fixture()
@@ -301,7 +312,7 @@ async def test_a_sealed_request_replayed_is_refused_and_the_first_ones_after_a_f
     lease_key = writer.config.lease_key
     sealer = ForwardEnvelope(
         nats,
-        seed=FAST["forward_signing_seed"],
+        seed=FORWARD_SEED,
         audience=lease_key,
         bucket="unused-by-a-sender",
         anchor=GitDirReplayAnchor(tmp_path / "sender-anchor"),
@@ -419,7 +430,7 @@ async def test_saved_edits_survive_the_writer_and_the_next_one_commits_them(
     await tail_a.save(a, payload=line("first"), op_id="op-1")
     committed = await b.commit_intent("stories/one", "edit")  # forwarded to the writer
     assert committed.sha is not None and committed.pushed
-    assert committed_seq_from(a.git.last_commit()[2]) == 1  # type: ignore[index]
+    assert committed_seq_from(a.git.last_commit()[2]) == 1
 
     await tail_a.save(a, payload=line("second"), op_id="op-2")  # saved, never committed
     assert origin_head(origin) == committed.sha
@@ -432,7 +443,7 @@ async def test_saved_edits_survive_the_writer_and_the_next_one_commits_them(
 
     result = await b.commit_intent("stories/one", "edit")
     assert result.sha is not None and result.pushed and origin_head(origin) == result.sha
-    assert committed_seq_from(b.git.last_commit()[2]) == 2  # type: ignore[index]
+    assert committed_seq_from(b.git.last_commit()[2]) == 2
 
 
 async def test_a_products_own_operation_runs_on_the_writer_or_here_when_nobody_is(
@@ -515,7 +526,7 @@ async def test_the_writer_checks_what_it_is_sent_and_runs_only_operations_it_has
     lease_key = writer.config.lease_key
     sealer = ForwardEnvelope(
         nats,
-        seed=FAST["forward_signing_seed"],
+        seed=FORWARD_SEED,
         audience=lease_key,
         bucket="unused-by-a-sender",
         anchor=GitDirReplayAnchor(tmp_path / "sender-anchor"),
@@ -545,3 +556,128 @@ async def test_the_writer_checks_what_it_is_sent_and_runs_only_operations_it_has
             decode_reply(await send(ForwardedRequest(op=op, message="m\n", files={} if op == "commit_files" else None)))
         except GitStoreError as exc:
             assert "does not run" not in str(exc), op
+
+
+class _Recipe(BaseEntity):
+    primary_key_field = "character"
+
+
+class _Recipes(DurableStoreCollection[_Recipe]):
+    primary_key_column = "character"
+
+    @property
+    def table_name(self) -> str:
+        return "recipes"
+
+    @property
+    def entity_class(self) -> type[_Recipe]:
+        return _Recipe
+
+
+def _commits(repo: GitRepo) -> int:
+    return len(repo.git.log(limit=1000))
+
+
+async def _flush_through(repo: GitRepo, rows: Sequence[dict[str, Any]]) -> int:
+    """buffer ``rows`` for the recipes table over ``repo``'s store and flush them; the rows flushed."""
+    store = GitDurableStore(repo)
+    registry = CollectionRegistry()
+    registry.configure(l3_pool=store)
+    _Recipes(registry, DefaultCoreConfig(), store, nats_client=None)
+    buffer = WriteBuffer()
+    for row in rows:
+        await buffer.add("recipes", row["character"], row)
+    return await flush_pending(buffer, registry)
+
+
+async def test_a_flush_from_a_clone_that_is_not_the_writer_is_one_forwarded_commit(
+    tmp_path: Path, origin: Path, connect: Any, opened: Any
+) -> None:
+    writer = await opened(await connect("writer"), work_tree=tmp_path / "a", remote_url=str(origin), clone="own")
+    other = await opened(await connect("other"), work_tree=tmp_path / "b", remote_url=str(origin), clone="own")
+    assert writer.is_writer and not other.is_writer
+    before = _commits(writer)
+    rows = [{"character": name, "steps": 3, "date_updated": T0} for name in ("aria", "bran", "cora")]
+    assert await _flush_through(other, rows) == 3
+    assert _commits(writer) == before + 1
+    for name in ("aria", "bran", "cora"):
+        assert (tmp_path / f"a/{name}/recipe.json").is_file()
+
+
+async def test_a_change_set_over_the_brokers_payload_is_refused_unsent_and_a_flush_writes_it_per_row(
+    tmp_path: Path, origin: Path, connect: Any, opened: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    writer = await opened(await connect("writer"), work_tree=tmp_path / "a", remote_url=str(origin), clone="own")
+    other = await opened(await connect("other"), work_tree=tmp_path / "b", remote_url=str(origin), clone="own")
+    # six rows of 250 KB: each forwards alone, together they are over an untuned broker's 1 MB
+    rows = [{"character": f"c{n}", "notes": "x" * 250_000, "date_updated": T0} for n in range(6)]
+    before = _commits(writer)
+    store = GitDurableStore(other)
+    with pytest.raises(ForwardTooLargeError) as raised:
+        async with store.transaction() as change_set:
+            for row in rows:
+                await store.upsert("recipes", row, conn=change_set)
+    assert raised.value.size > raised.value.limit
+    assert _commits(writer) == before, "nothing was sent, so nothing was committed"
+
+    caplog.set_level(logging.INFO)
+    assert await _flush_through(other, rows) == 6
+    assert _commits(writer) == before + 6, "written per row, each its own forwarded commit"
+    assert not [r for r in caplog.records if "Atomic batch flush failed" in r.getMessage()]
+    assert [r for r in caplog.records if "Batch too large for one transaction" in r.getMessage()]
+
+
+def _fast_config(**settings: Any) -> GitRepoConfig:
+    """a repository's settings with the quick timings.
+
+    :param settings: the rest of its settings
+    :ptype settings: Any
+    :return: the config
+    :rtype: GitRepoConfig
+    """
+    merged: dict[str, Any] = {**FAST, **settings}
+    return GitRepoConfig(**merged)
+
+
+async def test_a_writer_holding_the_lease_migrates_an_older_layout_format_on_taking_over(
+    tmp_path: Path, origin: Path, connect: Any
+) -> None:
+    """the migration commits while takeover runs, before the process counts as the writer: the lease is held."""
+    tables = [
+        TableLayout("keepers", "{character}/keepers/{batch}/{tile}.json", ("character", "batch", "tile"), JsonCodec())
+    ]
+    layout = TemplateLayout(tables)
+    old = GitRepo(
+        _fast_config(key="characters", work_tree=tmp_path / "old", remote_url=str(origin)),
+        layout,
+        nats=await connect("old"),
+    )
+    await old.open()
+    try:
+        assert await GitDurableStore(old).upsert("keepers", keeper("1", verdict="keep")) == 1
+    finally:
+        await old.aclose()  # gives the lease up
+
+    async def verdict_to_decision(repo: Any, from_version: int) -> dict[str, bytes | None]:
+        files: dict[str, bytes | None] = {}
+        for path in sorted(repo.config.work_tree.glob("*/keepers/*/*.json")):
+            data = json.loads(path.read_text())
+            data["decision"] = data.pop("verdict")
+            files[str(path.relative_to(repo.config.work_tree))] = (json.dumps(data, indent=2) + "\n").encode()
+        return files
+
+    newer_layout = TemplateLayout(tables, format_version=1, migrate_format=verdict_to_decision)
+    newer = GitRepo(
+        _fast_config(key="characters", work_tree=tmp_path / "newer", remote_url=str(origin), clone="own"),
+        newer_layout,
+        nats=await connect("newer"),
+    )
+    await newer.open()
+    try:
+        await eventually(lambda: newer.is_writer)
+        assert (tmp_path / "newer/.threetears/layout-format").read_text().strip() == "1"
+        row = await GitDurableStore(newer).fetch_one("keepers", key("1"))
+        assert row is not None and row.get("decision") == "keep" and "verdict" not in row
+        assert origin_head(origin) == newer.git.head()  # the migration was pushed
+    finally:
+        await newer.aclose()

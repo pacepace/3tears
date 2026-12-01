@@ -42,6 +42,9 @@ from threetears.core.data.collection_factory import create_dynamic_collection
 from threetears.core.data.schema import ColumnDef, TableDef
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import CorruptCacheEntry
+from threetears.core.testing.l1_tables import TEST_L1_KEEP
+
+from packages.core.tests.optional_support import present
 
 _ROW_ID = uuid.UUID("01926f3a-0000-7000-8000-000000000001")
 _WHEN = datetime(2026, 10, 1, 12, 30, tzinfo=UTC)
@@ -63,6 +66,7 @@ class _TypedRows(SchemaBackedCollection[_Entity]):
             Column("blob", BYTES_TYPE, nullable=True),
             Column("doc", JSONB_TYPE, nullable=True),
         ],
+        l1_eviction=TEST_L1_KEEP,
     )
 
     @property
@@ -131,6 +135,12 @@ class _RecordingPool:
         self.args.append(args)
         return "INSERT 0 1"
 
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        raise AssertionError(f"a flush writes; it read {sql!r}")
+
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+        raise AssertionError(f"a flush writes; it read {sql!r}")
+
 
 def _wired() -> tuple[CollectionRegistry, _RecordingPool]:
     pool = _RecordingPool()
@@ -154,10 +164,14 @@ def _bound(pool: _RecordingPool) -> list[Any]:
 async def test_a_write_recovered_after_a_restart_binds_its_typed_values() -> None:
     db_name = f"wb_typed_{uuid.uuid4().hex}"
     row = {"id": _ROW_ID, "date_created": _WHEN, "cost": Decimal("2.50"), "blob": b"\x00\x01", "doc": {"k": 1}}
-    await WriteBuffer(l1_backend=SQLiteBackend(db_name=db_name)).add("typed_rows", _ROW_ID, row)
+    # the durable store is the L1 database by name; it outlives the buffer that wrote to it. Held here, since an
+    # L1 file goes when its last backend is collected (threetears.core.cache.l1_file), as a memdb database went
+    # with its last connection: the old test leaned on the first backend's collection coming late
+    store = SQLiteBackend(db_name=db_name)
+    await WriteBuffer(l1_backend=store).add("typed_rows", _ROW_ID, row)
     registry, pool = _wired()
 
-    # the process that buffered it is gone; a new one drains the same durable store
+    # the buffer that wrote it is gone; a new one drains the same durable store
     flushed = await flush_pending(WriteBuffer(l1_backend=SQLiteBackend(db_name=db_name)), registry)
 
     assert flushed == 1
@@ -235,7 +249,7 @@ class _RecordingDurableStore:
         table: str,
         row: Mapping[str, Any],
         *,
-        pk: Sequence[str],
+        pk: Sequence[str] | None = None,
         on_conflict: str = "update",
         cas: datetime | None = None,
         conn: Any = None,
@@ -318,7 +332,9 @@ async def _recovered(table_name: str, row: dict[str, Any], registry: CollectionR
     :rtype: int
     """
     db_name = f"wb_typed_{uuid.uuid4().hex}"
-    await WriteBuffer(l1_backend=SQLiteBackend(db_name=db_name)).add(table_name, row["id"], row)
+    # the store outlives the buffer that wrote to it (see test_a_write_recovered_after_a_restart_binds_its_typed_values)
+    store = SQLiteBackend(db_name=db_name)
+    await WriteBuffer(l1_backend=store).add(table_name, row["id"], row)
     return await flush_pending(WriteBuffer(l1_backend=SQLiteBackend(db_name=db_name)), registry)
 
 
@@ -439,7 +455,29 @@ async def test_a_buffered_row_whose_instant_will_not_parse_still_drains() -> Non
     )
 
     pending = await WriteBuffer(l1_backend=SQLiteBackend(db_name=db_name)).drain(
-        decode=lambda table, text: registry.get_collection(table).decode_row(text.encode("utf-8"))
+        decode=lambda table, text: present(registry.get_collection(table)).decode_row(text.encode("utf-8"))
     )
 
     assert [write.data for write in pending] == [{"id": "h1", "date_created": "not a time"}]
+
+
+async def test_drain_reads_only_the_process_local_write_buffer() -> None:
+    """the proof of WriteBuffer.drain's and flush_pending's whole_read(drain) declarations: the one whole read a flush
+    makes is of the process's own L1 write buffer, through WriteBuffer.drain, and no other relation is read whole."""
+
+    class _Recording(SQLiteBackend):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.queries: list[str] = []
+
+        def execute_query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            self.queries.append(" ".join(sql.split()))
+            return super().execute_query(sql, params)
+
+    l1 = _Recording(db_name=f"wb_drain_{uuid.uuid4().hex}")
+    buffer = WriteBuffer(l1_backend=l1)
+    await buffer.add("unregistered", "u1", {"id": "u1"})
+    l1.queries.clear()
+    await flush_pending(buffer, CollectionRegistry())
+    whole = [query for query in l1.queries if query.upper().startswith("SELECT") and " WHERE " not in query.upper()]
+    assert whole == ["SELECT * FROM write_buffer"], l1.queries

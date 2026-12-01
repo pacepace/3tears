@@ -15,7 +15,8 @@ schemas that include every package's tables in one coherent step.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from types import MappingProxyType
 from typing import Any, TYPE_CHECKING
 
 from threetears.core.collections.generation import WriteGeneration
@@ -85,11 +86,12 @@ class PackageMigrations:
         self._name = name
         self._scope = scope
         self._depends_on = tuple(depends_on)
-        self._versions: dict[int, MigrationFunc] = {}
-        self._descriptions: dict[int, str] = {}
-        self._step_names: set[str] = set()
-        self._downgrades: dict[int, MigrationFunc] = {}
-        self._write_generation_tables: list[str] = []
+        #: each replaced whole as migrations register
+        self._versions: Mapping[int, MigrationFunc] = MappingProxyType({})
+        self._descriptions: Mapping[int, str] = MappingProxyType({})
+        self._step_names: frozenset[str] = frozenset()
+        self._downgrades: Mapping[int, MigrationFunc] = MappingProxyType({})
+        self._write_generation_tables: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
@@ -104,9 +106,9 @@ class PackageMigrations:
     def mark_write_generation(self, *tables: Any) -> None:
         """declare tables this package creates whose writes advance a write generation.
 
-        The runner gives each its write-mark trigger at the end of every run, under the run's DDL
-        lock, so a switched-on table carries its trigger from the run that creates it
-        (``threetears.core.collections.write_marks``). Each is the table's ``TableSchema`` with
+        The runner gives each its change-note triggers at the end of every run, under the run's DDL
+        lock, so a switched-on table carries them from the run that creates it, and refuses one it cannot give them
+        (``threetears.core.collections.lost_writes``). Each is the table's ``TableSchema`` with
         ``write_generation=WRITE_GENERATION`` -- the declaration the collection class reads too -- or, for a
         collection with no ``TableSchema``, its table name.
 
@@ -118,14 +120,14 @@ class PackageMigrations:
         """
         for table in tables:
             if isinstance(table, str):
-                self._write_generation_tables.append(table)
+                self._write_generation_tables = (*self._write_generation_tables, table)
                 continue
             if not isinstance(getattr(table, "write_generation", None), WriteGeneration):
                 raise ValueError(
                     f"{getattr(table, 'name', table)!r} is marked by package {self._name!r} but its schema does "
                     "not declare write_generation=True; the class and the migration would disagree"
                 )
-            self._write_generation_tables.append(str(table.name))
+            self._write_generation_tables = (*self._write_generation_tables, str(table.name))
 
     @property
     def write_generation_tables(self) -> tuple[str, ...]:
@@ -134,7 +136,7 @@ class PackageMigrations:
         :return: the table names, as declared
         :rtype: tuple[str, ...]
         """
-        return tuple(self._write_generation_tables)
+        return self._write_generation_tables
 
     @property
     def scope(self) -> MigrationScope:
@@ -263,7 +265,7 @@ class PackageMigrations:
                 msg = f"package {self._name!r}: step name {name!r} already registered"
                 raise DuplicateVersionError(msg)
             self._register(n, func, name)
-            self._step_names.add(name)
+            self._step_names = self._step_names | {name}
             return func
 
         return decorator
@@ -283,8 +285,8 @@ class PackageMigrations:
         if n in self._versions:
             msg = f"package {self._name!r}: migration version {n} already registered"
             raise DuplicateVersionError(msg)
-        self._versions[n] = func
-        self._descriptions[n] = description
+        self._versions = MappingProxyType({**self._versions, n: func})
+        self._descriptions = MappingProxyType({**self._descriptions, n: description})
 
     def downgrade(self, n: int) -> Callable[[MigrationFunc], MigrationFunc]:
         """
@@ -316,7 +318,7 @@ class PackageMigrations:
             if n in self._downgrades:
                 msg = f"package {self._name!r}: downgrade for version {n} already registered"
                 raise DuplicateVersionError(msg)
-            self._downgrades[n] = func
+            self._downgrades = MappingProxyType({**self._downgrades, n: func})
             return func
 
         return decorator

@@ -9,13 +9,17 @@ NATS request-reply.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import warnings
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID, uuid7
 
+from threetears.core.frozen_state import frozen, with_entry
+from threetears.core.task_registry import KeyedTaskRegistry
 from threetears.core.wire import TolerantWireModel
 from pydantic import (
     BaseModel,
@@ -25,7 +29,7 @@ from pydantic import (
     model_validator,
 )
 
-from threetears.core.tool_wire import CallAccepted, CallContext, CallRequest, bind_log_context
+from threetears.core.tool_wire import CallAccepted, CallContext, CallRequest, CallUpdate, CallUpdates, bind_log_context
 from threetears.core.tool_wire import CallResponse as ProxyCallResponse
 from threetears.core.security.freshness import DEFAULT_PROOF_MAX_AGE, ISSUE_TIME_FUTURE_TOLERANCE
 from threetears.core.security.identity_token import (
@@ -42,18 +46,26 @@ from threetears.core.security.identity_token import (
 from threetears.core.security.pop import access_token_hash, verify_pop_proof
 from threetears.core.security.proxy_assertion import TOOL_POP_LEDGER_UNAVAILABLE, TOOL_POP_LEDGER_UNAVAILABLE_MESSAGE
 from threetears.nats import (
+    MAX_UPDATE_BYTES,
+    RELAY_UPDATE_BURST,
+    RELAY_UPDATES_PER_SECOND,
     RESULT_ACK_TIMEOUT_SECONDS,
     IncomingMessage,
     NatsClientError,
     PublishError,
     RequestError,
+    RawMessageCallback,
     RequestTimeoutError,
     Subject,
     Subjects,
+    SubscriptionHandle,
+    UpdateBudget,
+    UpdateDrain,
     reply_subject_is_owned_by_agent,
     reply_subject_prefix_for_agent,
     requires_async_result,
     result_stream_name,
+    updates_subject_is_owned_by_caller,
 )
 from threetears.observe import InflightRequestsGauge, clear_context, contain, counter, get_logger
 from threetears.registry.auth import AgentToolAuthorizer, EndpointUsageEmitter, LimitGuard
@@ -80,9 +92,8 @@ _RESULT_DELIVERY_ATTEMPTS = 3
 _RESULT_DELIVERY_RETRY_SECONDS = 2.0
 
 if TYPE_CHECKING:
-    from threetears.core.coordination.replay_guard import ReplayGuard
+    from threetears.core.coordination.replay_guard import ReplayLedger
     from threetears.core.security import DelegatedTokenSigner, ProxyAssertionSigner
-    from threetears.nats import NatsClient, Subscription
 
 __all__ = [
     "CallProxy",
@@ -114,11 +125,10 @@ _LEGACY_FLAT_IDENTITY_FIELDS: frozenset[str] = frozenset(
     {"conversation_id", "user_id", "customer_id", "correlation_id", "agent_id"}
 )
 
-#: the optional ``ProxyCallRequest`` fields a registry older than the field refuses outright,
-#: because the model forbids unknown keys and an unknown ``null`` is as fatal as an unknown value.
-#: the model omits each of them from its serialized form when unset, so no sender -- whichever
-#: serializer it calls -- can put one on the wire as an explicit null.
-_OMITTED_WHEN_UNSET: tuple[str, ...] = ("deadline_seconds", "input_schema_digest")
+#: the optional ``ProxyCallRequest`` fields the model omits from its serialized form when unset, so no sender --
+#: whichever serializer it calls -- puts one on the wire as an explicit null. A registry released while the model still
+#: forbade unknown keys refused a call carrying one outright; a tolerant reader ignores it.
+_OMITTED_WHEN_UNSET: tuple[str, ...] = ("deadline_seconds", "input_schema_digest", "updates")
 
 
 class ProxyCallRequest(TolerantWireModel):
@@ -189,6 +199,12 @@ class ProxyCallRequest(TolerantWireModel):
         A registry older than this field ignores it, so the call routes as discovery would
         show. The model omits it from every serialized form when unset
     :ptype input_schema_digest: str | None
+    :param updates: the caller's request for the call's updates (progress and log entries) while it runs: its OWN
+        updates subject (:meth:`threetears.nats.Subjects.tools_updates`, named with its verified id; any other is
+        refused) and what it takes. The proxy relays the pod's updates there, bounded per call. ``None`` asks for
+        none. A registry older than the field ignores it and the call runs with no updates; the model omits it from
+        every serialized form when unset
+    :ptype updates: CallUpdates | None
     """
 
     tool_name: str
@@ -199,6 +215,7 @@ class ProxyCallRequest(TolerantWireModel):
     result_subject: str | None = None
     deadline_seconds: float | None = None
     input_schema_digest: str | None = None
+    updates: CallUpdates | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_rollout_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -289,6 +306,64 @@ class _CallRoute:
         self.context: CallContext | None = None
 
 
+class ProxyResultWaiter(Protocol):
+    """what the proxy uses of a durable result waiter: one answer awaited, then closed.
+
+    :class:`~threetears.nats.JetStreamResultWaiter` is one.
+    """
+
+    async def wait(self, *, timeout: timedelta) -> bytes:
+        """the one answer, within ``timeout``."""
+        ...
+
+    async def close(self) -> None:
+        """give up the waiter's consumer."""
+        ...
+
+
+class CallProxyTransport(Protocol):
+    """what :class:`CallProxy` uses of its NATS client: the call subscription, the forward to a tool pod, the
+    replies, and the durable result path. :class:`~threetears.nats.NatsClient` satisfies it, and so does an
+    in-memory test double.
+    """
+
+    async def subscribe(
+        self,
+        *,
+        subject: Subject | str | None = None,
+        cb: RawMessageCallback | None = None,
+        queue: str | None = None,
+    ) -> SubscriptionHandle:
+        """subscribe ``cb`` to ``subject`` in ``queue``."""
+        ...
+
+    async def unsubscribe(self, sub: SubscriptionHandle) -> None:
+        """end a subscription."""
+        ...
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta) -> bytes:
+        """send raw bytes and await the raw reply."""
+        ...
+
+    async def publish_reply(self, *, reply_subject: str, message: BaseModel) -> None:
+        """answer a request's reply subject with a model."""
+        ...
+
+    async def publish_raw(self, *, subject: Subject, payload: bytes) -> None:
+        """publish raw bytes: a pod's update relayed to its caller."""
+        ...
+
+    async def jetstream_publish(self, *, subject: Subject, payload: bytes) -> None:
+        """publish a durable result."""
+        ...
+
+    async def jetstream_result_waiter(
+        self, *, subject: Subject, stream: str, wait_budget: timedelta
+    ) -> ProxyResultWaiter:
+        """open a waiter for the one answer on ``subject``."""
+        ...
+
+
 class CallProxy:
     """proxies tool calls from callers -- agents, tool pods, the hub -- to tool pods.
 
@@ -302,7 +377,7 @@ class CallProxy:
         self,
         catalog: ToolCatalog,
         authorizer: AgentToolAuthorizer,
-        pop_replay_guard: "ReplayGuard",
+        pop_replay_guard: "ReplayLedger",
         limit_guard: LimitGuard,
         namespace: str = "3tears",
         timeout: float | None = None,
@@ -336,7 +411,7 @@ class CallProxy:
             sized for a verifier future tolerance of at least
             :data:`~threetears.core.security.ISSUE_TIME_FUTURE_TOLERANCE`, which is how far ahead
             of its clock the proxy accepts a pop ``iat``
-        :ptype pop_replay_guard: ReplayGuard
+        :ptype pop_replay_guard: ReplayLedger
         :param limit_guard: pre-call spend gate; REQUIRED. every tool dispatch is
             gated through the limit guard after the pop check and before catalog
             routing -- no silent-bypass path, same discipline as ``authorizer``. the
@@ -427,9 +502,10 @@ class CallProxy:
         pop_replay_guard.require_covers(ISSUE_TIME_FUTURE_TOLERANCE)
         self._pop_replay_guard = pop_replay_guard
         self._inflight_gauge = inflight_gauge or InflightRequestsGauge("threetears_registry_inflight_requests")
-        self._nc: "NatsClient | None" = None
-        self._sub: "Subscription | None" = None
-        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._nc: CallProxyTransport | None = None
+        self._sub: SubscriptionHandle | None = None
+        # one strong reference per in-flight call (asyncio holds tasks weakly), keyed by a uuid per call
+        self._active_tasks = KeyedTaskRegistry()
 
     @property
     def subscription_active(self) -> bool:
@@ -447,7 +523,7 @@ class CallProxy:
         """
         return self._sub is not None
 
-    async def start(self, nc: "NatsClient") -> None:
+    async def start(self, nc: CallProxyTransport) -> None:
         """start listening for tool call requests.
 
         DQ-B7 queue-group note: ``queue="registry"`` makes
@@ -462,8 +538,8 @@ class CallProxy:
         call, that call creates it and is refused as a replay it is not. binding here puts the
         creation time before any proof this replica can receive.
 
-        :param nc: connected canonical NATS wrapper client
-        :ptype nc: NatsClient
+        :param nc: connected canonical NATS wrapper client, or anything with the surface the proxy uses
+        :ptype nc: CallProxyTransport
         :return: nothing
         :rtype: None
         :raises threetears.nats.KvError: when the pop nonce bucket cannot be opened
@@ -492,8 +568,7 @@ class CallProxy:
                 "draining in-flight tool call tasks",
                 extra={"extra_data": {"count": len(self._active_tasks)}},
             )
-            await asyncio.gather(*self._active_tasks, return_exceptions=True)
-            self._active_tasks.clear()
+            await self._active_tasks.drain()
         log.info("call proxy stopped")
 
     async def handle_call(self, msg: IncomingMessage) -> None:
@@ -511,11 +586,12 @@ class CallProxy:
         :param msg: incoming wrapper envelope containing call request
         :ptype msg: IncomingMessage
         """
+        key = uuid7()
         task = asyncio.create_task(self._process_call(msg))
-        self._active_tasks.add(task)
-        task.add_done_callback(self._call_finished)
+        self._active_tasks.register(key, task)
+        task.add_done_callback(functools.partial(self._call_finished, key))
 
-    def _call_finished(self, task: "asyncio.Task[None]") -> None:
+    def _call_finished(self, key: UUID, task: "asyncio.Task[None]") -> None:
         """forget a finished call task.
 
         a fault that ended it was recorded by :meth:`_process_call`, with the call's identity, before
@@ -523,10 +599,12 @@ class CallProxy:
         rather than reported a second time, without that identity, as asyncio's "exception was never
         retrieved".
 
+        :param key: the call's key in the in-flight registry
+        :ptype key: UUID
         :param task: the finished call task
         :ptype task: asyncio.Task[None]
         """
-        self._active_tasks.discard(task)
+        self._active_tasks.discard(key, task)
         if not task.cancelled():
             task.exception()
 
@@ -1093,6 +1171,14 @@ class CallProxy:
         # a two-token wildcard publish grant on the reply family (one connection fronts every agent,
         # so there is no per-connection list of literals to mint from); this refusal is what stops
         # that wildcard from being a way to redirect one agent's result onto a peer's in-flight call.
+        # The same containment for the subject this call's updates are relayed to, and checked first, so a refusal is
+        # answered on the inbox in the shape the caller is waiting for there.
+        if request.updates is not None and not updates_subject_is_owned_by_caller(
+            request.updates.subject, caller_id=agent_id_log
+        ):
+            await self._refuse_updates_subject(msg, request, agent_id_log)
+            return
+
         delivery_subject: Subject | None = None
         if request.result_subject is not None:
             if not reply_subject_is_owned_by_agent(request.result_subject, agent_id=agent_id_log):
@@ -1462,11 +1548,13 @@ class CallProxy:
                         }
                     },
                 )
-                # TOOL_NOT_READY, not TOOL_UNAVAILABLE: the tool exists and has an endpoint, which
+                # TOOL_RESTARTING, not TOOL_UNAVAILABLE: the tool exists and has an endpoint, which
                 # did not take this call -- a pod restarting, or too busy to acknowledge inside the
                 # accept window. The call never started, so retrying it is safe, and the caller
                 # must be told to retry rather than that the tool does not exist (the hub answers
-                # TOOL_UNAVAILABLE with 404, and TOOL_NOT_READY with 503).
+                # TOOL_UNAVAILABLE with 404, and TOOL_RESTARTING with 503). A code of its own, not
+                # TOOL_NOT_READY (a tool still loading, for minutes): a timed caller retries this in
+                # seconds and waits out that (the hub's scheduled tool calls, RETRIED_CODES).
                 response = ProxyCallResponse(
                     success=False,
                     content="",
@@ -1474,7 +1562,7 @@ class CallProxy:
                         f"tool {full_name} did not take the call and no other endpoint can; "
                         f"the call did not run, retry shortly: {response.error}"
                     ),
-                    error_code="TOOL_NOT_READY",
+                    error_code="TOOL_RESTARTING",
                     context=request.context,
                 )
                 break
@@ -1566,6 +1654,107 @@ class CallProxy:
                 )
                 await asyncio.sleep(_RESULT_DELIVERY_RETRY_SECONDS)
 
+    async def _refuse_updates_subject(self, msg: IncomingMessage, request: ProxyCallRequest, caller_id: str) -> None:
+        """refuse a call whose updates subject does not name its verified caller, before anything runs.
+
+        answered on the inbox: as a :class:`ProxyCallAccepted` refusal when the call asked for durable delivery (the
+        first thing such a caller reads there), else as a ``MALFORMED_REQUEST`` response.
+
+        :param msg: the inbound envelope
+        :ptype msg: IncomingMessage
+        :param request: the identity-verified request
+        :ptype request: ProxyCallRequest
+        :param caller_id: the verified caller's id
+        :ptype caller_id: str
+        :return: nothing
+        :rtype: None
+        """
+        assert self._nc is not None and request.updates is not None  # held by the caller
+        expected = str(Subjects.tools_updates_caller_subtree(caller_id)).removesuffix("*")
+        reason = (
+            f"updates subject {request.updates.subject!r} does not belong to the verified caller; "
+            f"expected one token under {expected!r}"
+        )
+        log.warning(
+            "rejecting an updates subject that does not name the verified caller",
+            extra={
+                "extra_data": {
+                    "requested_subject": request.updates.subject,
+                    "expected_prefix": expected,
+                    "agent_id": caller_id,
+                    "tool_name": request.tool_name,
+                    "correlation_id": _correlation_id_str(request),
+                }
+            },
+        )
+        if msg.reply_subject is None:
+            return
+        refusal: BaseModel
+        if request.result_subject is not None:
+            refusal = ProxyCallAccepted(accepted=False, result_subject=request.result_subject, error=reason)
+        else:
+            refusal = ProxyCallResponse(
+                success=False, content="", error=reason, error_code="MALFORMED_REQUEST", context=request.context
+            )
+        await self._nc.publish_reply(reply_subject=msg.reply_subject, message=refusal)
+
+    @asynccontextmanager
+    async def _relaying_updates(self, request: ProxyCallRequest, pod_id: str) -> AsyncIterator[CallUpdates | None]:
+        """relay one forward's updates from the pod to the caller while the forward runs.
+
+        yields what the forward asks the pod for -- the pod's own progress subject, minted for this forward, and what
+        the caller takes -- or ``None`` when the caller asked for nothing, or the subscription could not be made (the
+        call then runs without updates, which are best effort). A fresh subject per forward keeps a pod that failed
+        over from pushing late updates into the call.
+
+        :param request: the identity-verified request
+        :ptype request: ProxyCallRequest
+        :param pod_id: the pod this forward goes to
+        :ptype pod_id: str
+        :return: the pod's updates request, or ``None``
+        :rtype: AsyncIterator[CallUpdates | None]
+        """
+        assert self._nc is not None  # guarded by the caller
+        if request.updates is None or not request.updates.wants_any():
+            yield None
+            return
+        pod_subject = Subjects.tools_progress(pod_id, uuid7())
+        relay = _UpdateRelay(
+            self._nc,
+            caller_subject=Subject.raw(request.updates.subject),
+            tool_name=request.tool_name,
+            correlation_id=_correlation_id_str(request),
+        )
+        try:
+            # sender-posture: unauthenticated open N1 -- only the pod is granted the subject, whose per-forward id
+            # only the pod and this proxy hold; the relay checks shape, size and rate, and an update acts on nothing
+            handle = await self._nc.subscribe(subject=pod_subject, cb=relay.relay)
+        except NatsClientError as exc:
+            contain(
+                exc,
+                log=log,
+                what="the call's updates could not be subscribed; it runs without them",
+                extra={"pod_id": pod_id, "tool_name": request.tool_name, "subject": pod_subject.path},
+            )
+            yield None
+            return
+        try:
+            yield request.updates.model_copy(update={"subject": pod_subject.path})
+        finally:
+            # the pod sent its updates before its answer, but they are dispatched apart from it: relay what is still
+            # on its way, within a bound, before the call answers
+            await relay.settled()
+            try:
+                await self._nc.unsubscribe(handle)
+            except NatsClientError as exc:
+                contain(
+                    exc,
+                    log=log,
+                    what="the call's updates subscription could not be ended",
+                    extra={"pod_id": pod_id, "subject": pod_subject.path},
+                )
+            relay.finish()
+
     def _resolve_timeout(self, definition: ToolDefinition) -> float:
         """resolve the effective timeout for a call routed to one copy.
 
@@ -1615,12 +1804,41 @@ class CallProxy:
             raise RuntimeError("_forward_call invoked before NATS connected")
         effective_timeout = self._resolve_timeout(definition)
         if requires_async_result(effective_timeout):
-            return await self._forward_call_durable(request, pod_id, effective_timeout, principal)
+            async with self._relaying_updates(request, pod_id) as updates:
+                return await self._forward_call_durable(request, pod_id, effective_timeout, principal, updates)
+        async with self._relaying_updates(request, pod_id) as updates:
+            return await self._forward_call_sync(request, pod_id, principal, effective_timeout, updates)
+
+    async def _forward_call_sync(
+        self,
+        request: ProxyCallRequest,
+        pod_id: str,
+        principal: VerifiedPrincipal,
+        effective_timeout: float,
+        updates: CallUpdates | None,
+    ) -> ProxyCallResponse:
+        """forward a SHORT call on the request/reply path and read the pod's answer.
+
+        :param request: the identity-verified call request
+        :ptype request: ProxyCallRequest
+        :param pod_id: identifier of target tool pod
+        :ptype pod_id: str
+        :param principal: the principal the verified token named, for the proxy assertion
+        :ptype principal: VerifiedPrincipal
+        :param effective_timeout: how long the tool is allowed to take
+        :ptype effective_timeout: float
+        :param updates: the pod's updates request for this forward, or ``None``
+        :ptype updates: CallUpdates | None
+        :return: response from tool pod or error response on timeout
+        :rtype: ProxyCallResponse
+        """
+        assert self._nc is not None  # guarded by the caller
         internal_subject = Subjects.tools_internal(pod_id)
         internal_payload = _build_internal_payload(
             self._with_delegation(request, pod_id, principal, effective_timeout),
             self._mint_proxy_assertion(request, pod_id, principal),
             effective_timeout=effective_timeout,
+            updates=updates,
         )
         correlation_id_log = _correlation_id_str(request)
 
@@ -1733,6 +1951,7 @@ class CallProxy:
         pod_id: str,
         effective_timeout: float,
         principal: VerifiedPrincipal,
+        updates: CallUpdates | None = None,
     ) -> ProxyCallResponse:
         """forward a LONG call: subscribe, dispatch, and collect the answer off a durable subject.
 
@@ -1756,6 +1975,8 @@ class CallProxy:
         :ptype effective_timeout: float
         :param principal: the principal the verified token named, for the proxy assertion
         :ptype principal: VerifiedPrincipal
+        :param updates: the pod's updates request for this forward, or ``None``
+        :ptype updates: CallUpdates | None
         :return: the pod's answer, or a well-typed error response
         :rtype: ProxyCallResponse
         """
@@ -1767,6 +1988,7 @@ class CallProxy:
             self._mint_proxy_assertion(request, pod_id, principal),
             result_subject=result_subject.path,
             effective_timeout=effective_timeout,
+            updates=updates,
         )
         try:
             # sender-posture: own-consumer -- the waiter takes a result only with its own consumer's ack reply
@@ -2071,6 +2293,125 @@ class CallProxy:
         return result
 
 
+class _UpdateRelay:
+    """relays one forward's updates from the pod to the caller, bounded, never raising.
+
+    each update is checked (its size, that it parses) and spent against the call's relay budget before it is
+    relayed as the pod sent it, so a newer pod's fields reach a newer caller. What is over the budget, too large or
+    unreadable is dropped and counted; :meth:`finish` logs the count once. A pod is a tenant's code, so its own bound
+    is not taken on trust.
+
+    :param nc: the proxy's transport
+    :ptype nc: CallProxyTransport
+    :param caller_subject: the caller's verified updates subject
+    :ptype caller_subject: Subject
+    :param tool_name: the call's tool, for the log
+    :ptype tool_name: str
+    :param correlation_id: the call's correlation id, for the log
+    :ptype correlation_id: str
+    """
+
+    def __init__(self, nc: CallProxyTransport, *, caller_subject: Subject, tool_name: str, correlation_id: str) -> None:
+        """bind the relay to one call.
+
+        :param nc: the proxy's transport
+        :ptype nc: CallProxyTransport
+        :param caller_subject: where updates are relayed
+        :ptype caller_subject: Subject
+        :param tool_name: the call's tool
+        :ptype tool_name: str
+        :param correlation_id: the call's correlation id
+        :ptype correlation_id: str
+        :return: nothing
+        :rtype: None
+        """
+        self._nc = nc
+        self._caller_subject = caller_subject
+        self._tool_name = tool_name
+        self._correlation_id = correlation_id
+        self._budget = UpdateBudget(rate=RELAY_UPDATES_PER_SECOND, burst=RELAY_UPDATE_BURST)
+        self._dropped: Mapping[str, int] = frozen()
+        self._relayed = 0
+        self._drain = UpdateDrain()
+
+    def _drop(self, why: str) -> None:
+        """count one update not relayed, by why.
+
+        :param why: the reason
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        self._dropped = with_entry(self._dropped, why, self._dropped.get(why, 0) + 1)
+
+    async def relay(self, msg: IncomingMessage) -> None:
+        """relay one update, or count why not.
+
+        :param msg: the pod's update
+        :ptype msg: IncomingMessage
+        :return: nothing
+        :rtype: None
+        """
+        with self._drain:
+            await self._relay(msg)
+
+    async def settled(self) -> None:
+        """wait, within a bound, until the updates still on their way have been relayed.
+
+        :return: nothing
+        :rtype: None
+        """
+        if not await self._drain.settled():
+            self._drop("still_arriving_at_answer")
+
+    async def _relay(self, msg: IncomingMessage) -> None:
+        """relay one update, or count why not.
+
+        :param msg: the pod's update
+        :ptype msg: IncomingMessage
+        :return: nothing
+        :rtype: None
+        """
+        if len(msg.data) > MAX_UPDATE_BYTES:
+            self._drop("too_large")
+            return
+        try:
+            CallUpdate.model_validate_json(msg.data)
+        except ValidationError:
+            # NOSILENT: counted, and the count is logged by finish(); an update is best effort
+            self._drop("unreadable")
+            return
+        if not self._budget.take():
+            self._drop("over_rate")
+            return
+        try:
+            await self._nc.publish_raw(subject=self._caller_subject, payload=msg.data)
+        except PublishError:
+            # NOSILENT: counted, and the count is logged by finish(); a lost update loses only itself
+            self._drop("publish_failed")
+            return
+        self._relayed += 1
+
+    def finish(self) -> None:
+        """log what was not relayed, once, when anything was not.
+
+        :return: nothing
+        :rtype: None
+        """
+        if self._dropped:
+            log.warning(
+                "some of a call's updates were not relayed to its caller",
+                extra={
+                    "extra_data": {
+                        "tool_name": self._tool_name,
+                        "correlation_id": self._correlation_id,
+                        "relayed": self._relayed,
+                        "dropped": dict(self._dropped),
+                    }
+                },
+            )
+
+
 def _published_kids(jwks: Mapping[str, Any]) -> set[str]:
     """the key ids a JWKS publishes.
 
@@ -2166,6 +2507,7 @@ def _build_internal_payload(
     *,
     result_subject: str | None = None,
     effective_timeout: float,
+    updates: CallUpdates | None = None,
 ) -> bytes:
     """build internal NATS payload for forwarding to tool pod.
 
@@ -2190,6 +2532,9 @@ def _build_internal_payload(
     :param effective_timeout: how long THIS proxy will wait for the pod, used as the ceiling the
         caller's deadline is clamped to
     :ptype effective_timeout: float
+    :param updates: the pod's own updates request for this forward (never the caller's, whose subject the pod holds
+        no grant on), or ``None``
+    :ptype updates: CallUpdates | None
     :return: serialized internal call request bytes
     :rtype: bytes
     """
@@ -2201,6 +2546,7 @@ def _build_internal_payload(
         proxy_assertion=proxy_assertion,
         result_subject=result_subject,
         deadline_seconds=_forwarded_deadline(request.deadline_seconds, effective_timeout),
+        updates=updates,
     )
     # Dropping unset TOP-LEVEL optionals keeps the envelope to what the caller set.
     # :class:`CallRequest` is a tolerant reader, so a pod predating a field ignores it; a pod

@@ -29,8 +29,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 import pytest
+from pydantic import BaseModel
 from sqlalchemy import Column, DateTime, MetaData, String, Table
 
+from threetears.core.collections.l2_shape import without_shape_header
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.base import BaseCollection
 from threetears.core.collections.registry import CollectionRegistry
@@ -39,6 +41,7 @@ from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.nats import KvError
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _SCOPE = "test-principal"
 _OTHER_SCOPE = "other-principal"
@@ -58,6 +61,7 @@ def _metadata() -> MetaData:
             Column("expires_at", DateTime(timezone=True)),
             Column("date_created", DateTime(timezone=True)),
             Column("date_updated", DateTime(timezone=True)),
+            info={L1_EVICTION_INFO: TEST_L1_TABLE},
         )
     return metadata
 
@@ -195,10 +199,10 @@ class _HookedBucket(FakeKvBucket):
             raise KvError("simulated L2 write failure")
         return await super().put(key=key, value=value, ttl=ttl)
 
-    async def delete(self, *, key: str, revision: int | None = None) -> bool:
+    async def delete(self, *, key: str, revision: int | None = None, marker_ttl: timedelta | None = None) -> bool:
         if self.fail_delete:
             raise KvError("simulated L2 delete failure")
-        return await super().delete(key=key, revision=revision)
+        return await super().delete(key=key, revision=revision, marker_ttl=marker_ttl)
 
 
 class _HookedNats(FakeNatsClient):
@@ -209,7 +213,9 @@ class _HookedNats(FakeNatsClient):
         self.bucket = _HookedBucket("collections")
         self.published: list[Any] = []
 
-    async def publish(self, *, subject: Any, message: Any, reply_to: Any = None) -> None:
+    async def publish(
+        self, *args: Any, subject: Any = None, message: BaseModel | None = None, reply_to: Any = None
+    ) -> None:
         """record the invalidation broadcast every write sends; no replica here subscribes."""
         self.published.append(message)
 
@@ -217,10 +223,12 @@ class _HookedNats(FakeNatsClient):
         self,
         *,
         name: str,
-        ttl: object | None = None,
+        ttl: timedelta | None = None,
         storage: str = "memory",
         create_if_missing: bool = True,
         history: int = 1,
+        direct: bool | None = None,
+        replicas: int | None = None,
     ) -> _HookedBucket:
         return self.bucket
 
@@ -460,14 +468,14 @@ class TestNegativeCaching:
         )
         await coll.l2_cas_mutate("k", lambda row: ("upsert", {"id": "k", "reason": "set"}))
         raw = await nats.bucket.get(key=f"{_SCOPE}.{_TABLE}.k")
-        assert raw is not None and json.loads(raw)["reason"] == "set"
+        assert raw is not None and json.loads(without_shape_header(raw))["reason"] == "set"
 
     @pytest.mark.asyncio
     async def test_an_undecodable_l2_entry_is_removed(self) -> None:
         nats, store, gens = _wire()
         coll = _replica(_NegativeCaching, nats, store, gens)
         key = f"{_SCOPE}.{_TABLE}.k"
-        await nats.bucket.put(key=key, value=b'{"id": "k", "date_created": "not-a-time"}')
+        await nats.bucket.put(key=key, value=coll.encode_l2_entry({"id": "k", "date_created": "not-a-time"}))
         assert await coll.get("k") is None
         assert await nats.bucket.get(key=key) is None, "the poisoned entry was left in L2"
 

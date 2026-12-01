@@ -73,9 +73,12 @@ try:
 except ImportError:  # NOSILENT: the tracing extra is optional; the drivers record no metric without it
     _OTEL_METRICS = False
 
+from threetears.core.declared import whole_read
 from threetears.core.sql_fragments import FilterValue, quote_identifier
 
+from threetears.datasources.bounded_rows import DEFAULT_PAGE_ROWS, BoundedRows, start_budget
 from threetears.datasources.export import DriverExportUnsupportedError, ExportConfig, ExportResult
+from threetears.datasources.reply_arrow import BoundedArrow, records_table, start_arrow_budget
 
 __all__ = [
     "DriverFingerprintGroupsUnsupportedError",
@@ -219,7 +222,17 @@ def _build_coverage_sql(schema: str, table: str, columns: list[str]) -> str:
     qualified = f"{quote_identifier(schema)}.{quote_identifier(table)}"
     selects = ["COUNT(*) AS total_rows"]
     selects.extend(f"COUNT(NULLIF({quote_identifier(col)}, 0)) AS nz_{i}" for i, col in enumerate(columns))
-    return f"SELECT {', '.join(selects)} FROM {qualified}"
+    # the warehouse reads the client's relation whole and answers one row: that aggregate IS the coverage (whether a
+    # column was ever loaded is seen only by counting every row). The relation is a datasource's (the hub's coverage
+    # reconcile names it), never one of our L3 tables: no change record of ours narrows it, and our speed bar is our
+    # own side, not the warehouse's
+    return whole_read(
+        f"SELECT {', '.join(selects)} FROM {qualified}",
+        kind="unbounded_by_warehouse",
+        reason="a datasource relation's column coverage: one aggregate the warehouse answers in one row, over the client's relation, which keeps no change record of ours",
+        ruling="Pace 2026-11-12: unbounded_by_warehouse; coordinator 2026-11-15 (D8 brief): a read over a client warehouse relation may declare it, with the why at the code",
+        proof="packages/datasources/tests/unit/test_coverage_reach.py::test_coverage_is_read_only_by_a_driver_over_its_datasources_relation",
+    )
 
 
 def _build_coverage_by_dimension_sql(
@@ -252,7 +265,17 @@ def _build_coverage_by_dimension_sql(
     dimension = quote_identifier(dimension_column)
     selects = [f"{dimension} AS dim_value", "COUNT(*) AS total_rows"]
     selects.extend(f"COUNT(NULLIF({quote_identifier(col)}, 0)) AS nz_{i}" for i, col in enumerate(columns))
-    return f"SELECT {', '.join(selects)} FROM {qualified} GROUP BY {dimension}"
+    # the warehouse reads the client's relation whole and answers a row a dimension value: that aggregate IS the
+    # coverage (a column loaded for some states and all zero for others is seen only by counting every row of each).
+    # The relation is a datasource's (the hub's coverage reconcile names it), never one of our L3 tables: no change
+    # record of ours narrows it, and our speed bar is our own side, not the warehouse's
+    return whole_read(
+        f"SELECT {', '.join(selects)} FROM {qualified} GROUP BY {dimension}",
+        kind="unbounded_by_warehouse",
+        reason="a datasource relation's column coverage per dimension value: one grouped aggregate the warehouse answers a row a value, over the client's relation, which keeps no change record of ours",
+        ruling="Pace 2026-11-12: unbounded_by_warehouse; coordinator 2026-11-15 (D8 brief): a read over a client warehouse relation may declare it, with the why at the code",
+        proof="packages/datasources/tests/unit/test_coverage_reach.py::test_coverage_is_read_only_by_a_driver_over_its_datasources_relation",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +444,7 @@ def observed(driver_type: str) -> Callable[[F], F]:
 TransactionFetchHook: TypeAlias = Callable[[str, tuple[Any, ...], "int | None"], Awaitable[list[dict[str, Any]]]]
 
 #: signature of the driver-supplied execute hook.
-TransactionExecuteHook: TypeAlias = Callable[[str, tuple[Any, ...], "int | None"], Awaitable[None]]
+TransactionExecuteHook: TypeAlias = Callable[[str, tuple[Any, ...], "int | None"], Awaitable["int | None"]]
 
 #: signature of the driver-supplied finish hook. the bool is True for
 #: commit, False for rollback. the hook owns ending the backend
@@ -473,7 +496,7 @@ class Transaction(ABC):
         """
 
     @abstractmethod
-    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> None:
+    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> int | None:
         """run a DML / DDL statement on this transaction's pinned session.
 
         :param sql: SQL text with ``$1``-style placeholders
@@ -484,8 +507,9 @@ class Transaction(ABC):
             seconds; transaction-local. None leaves the connection's
             configured ceiling in force
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement reported writing (``INSERT``, ``UPDATE``, ``DELETE``, ``CREATE TABLE AS``),
+            the warehouse's own record of the statement; ``None`` when it reports none (a DDL statement)
+        :rtype: int | None
         :raises RuntimeError: if the transaction already finished
         """
 
@@ -579,7 +603,7 @@ class CallbackTransaction(Transaction):
         self._reject_when_finished()
         return await self._on_fetch(sql, params, timeout_seconds)
 
-    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> None:
+    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> int | None:
         """run a DML / DDL statement on the pinned session.
 
         :param sql: SQL text with ``$1``-style placeholders
@@ -588,12 +612,13 @@ class CallbackTransaction(Transaction):
         :ptype params: Any
         :param timeout_seconds: transaction-local timeout override
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement reported writing (``INSERT``, ``UPDATE``, ``DELETE``, ``CREATE TABLE AS``),
+            the warehouse's own record of the statement; ``None`` when it reports none (a DDL statement)
+        :rtype: int | None
         :raises RuntimeError: if the transaction already finished
         """
         self._reject_when_finished()
-        await self._on_execute(sql, params, timeout_seconds)
+        return await self._on_execute(sql, params, timeout_seconds)
 
     async def commit(self) -> None:
         """commit and release the pinned session.
@@ -937,8 +962,130 @@ class Driver(ABC):
         rows = await self.fetch(sql, *params, timeout_seconds=timeout_seconds)
         return rows[:max_rows]
 
+    async def fetch_within(
+        self,
+        sql: str,
+        *params: Any,
+        max_bytes: int,
+        encode: Callable[[list[dict[str, Any]]], bytes],
+        max_rows: int | None = None,
+        page_rows: int = DEFAULT_PAGE_ROWS,
+        timeout_seconds: int | None = None,
+    ) -> BoundedRows:
+        """run a SELECT and keep the rows whose encodings, as one JSON array, fit ``max_bytes``.
+
+        For a caller whose reply is capped by its bytes rather than its rows. The rows are encoded a page at a time
+        with ``encode`` (the caller's own encoder: its reply splices :meth:`BoundedRows.json_array`, never a
+        second encode of the rows); the first row that does not fit ends the read
+        (:class:`~threetears.datasources.bounded_rows.RowBudget`). A driver that reads in pages (a
+        server-side cursor) overrides this so the rows past the cut are never read, ``page_rows`` at a time,
+        with the encoder off the event loop; this default reads through :meth:`fetch_at_most` (``max_rows`` + 1)
+        or, with no row bound, :meth:`fetch`, and cuts what it keeps: it bounds what is kept, not what is read.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param max_bytes: the most bytes the kept rows' JSON array may take, at least 2; the first row is kept
+            whatever its size
+        :ptype max_bytes: int
+        :param encode: rows to their JSON array, as the caller's reply will carry them
+        :ptype encode: Callable[[list[dict[str, Any]]], bytes]
+        :param max_rows: the most rows kept, at least 1; None for no row bound
+        :ptype max_rows: int | None
+        :param page_rows: the rows a paging driver reads at a time, at least 1
+        :ptype page_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the rows kept, their encodings, and whether the result had more
+        :rtype: BoundedRows
+        :raises ValueError: if ``max_bytes`` is below 2, or ``max_rows`` or ``page_rows`` below 1
+        """
+        budget = start_budget(max_bytes=max_bytes, encode=encode, max_rows=max_rows, page_rows=page_rows)
+        if max_rows is None:
+            rows = await self.fetch(sql, *params, timeout_seconds=timeout_seconds)
+        else:
+            rows = await self.fetch_at_most(sql, *params, max_rows=max_rows + 1, timeout_seconds=timeout_seconds)
+        budget.take(rows)
+        return budget.result()
+
+    async def fetch_arrow_at_most(
+        self, sql: str, *params: Any, schema: Any, max_rows: int, timeout_seconds: int | None = None
+    ) -> Any:
+        """:meth:`fetch_at_most`, its rows one Arrow table typed by ``schema``, as the datasource rail's JSON reply of
+        them read (:mod:`threetears.datasources.reply_arrow`).
+
+        A driver that reads rows as sequences (a DB-API cursor, asyncpg's records) overrides this, so its rows become
+        columns in C and never a dict a row; this default makes the dicts :meth:`fetch_at_most` answers a table on a
+        thread.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param schema: each column asked for and its Arrow type, in order
+        :ptype schema: pyarrow.Schema
+        :param max_rows: the most rows to read; at least 1
+        :ptype max_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: at most ``max_rows`` rows
+        :rtype: pyarrow.Table
+        :raises ValueError: if ``max_rows`` is below 1
+        :raises ReplyNotArrowError: when a column's values are not of its type
+        """
+        rows = await self.fetch_at_most(sql, *params, max_rows=max_rows, timeout_seconds=timeout_seconds)
+        return await asyncio.to_thread(records_table, rows, schema)
+
+    async def fetch_arrow_within(
+        self,
+        sql: str,
+        *params: Any,
+        schema: Any,
+        max_bytes: int,
+        max_rows: int | None = None,
+        page_rows: int = DEFAULT_PAGE_ROWS,
+        timeout_seconds: int | None = None,
+    ) -> BoundedArrow:
+        """:meth:`fetch_within` as Arrow: the rows whose Arrow buffers fit ``max_bytes``, one table typed by ``schema``
+        (:class:`~threetears.datasources.reply_arrow.ArrowBudget`).
+
+        A paging driver overrides this, so the rows past the cut are never read and each page becomes Arrow on the
+        thread it was read on; this default reads through :meth:`fetch_arrow_at_most` (``max_rows`` + 1) or, with no
+        row bound, :meth:`fetch`, and cuts what it keeps.
+
+        :param sql: SQL text with ``$1``-style placeholders
+        :ptype sql: str
+        :param params: positional placeholder values
+        :ptype params: Any
+        :param schema: each column asked for and its Arrow type, in order
+        :ptype schema: pyarrow.Schema
+        :param max_bytes: the most bytes the kept rows may take, at least 1; the first row is kept whatever its size
+        :ptype max_bytes: int
+        :param max_rows: the most rows kept, at least 1; None for no row bound
+        :ptype max_rows: int | None
+        :param page_rows: the rows a paging driver reads at a time, at least 1
+        :ptype page_rows: int
+        :param timeout_seconds: per-statement timeout override, as :meth:`fetch` takes it
+        :ptype timeout_seconds: int | None
+        :return: the rows kept, whether the result had more, and their bytes
+        :rtype: BoundedArrow
+        :raises ValueError: if a bound is out of range
+        :raises ReplyNotArrowError: when a column's values are not of its type
+        """
+        budget = start_arrow_budget(schema=schema, max_bytes=max_bytes, max_rows=max_rows, page_rows=page_rows)
+        if max_rows is None:
+            rows = await self.fetch(sql, *params, timeout_seconds=timeout_seconds)
+            table = await asyncio.to_thread(records_table, rows, schema)
+        else:
+            table = await self.fetch_arrow_at_most(
+                sql, *params, schema=schema, max_rows=max_rows + 1, timeout_seconds=timeout_seconds
+            )
+        budget.take(table)
+        return budget.result()
+
     @abstractmethod
-    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> None:
+    async def execute(self, sql: str, *params: Any, timeout_seconds: int | None = None) -> int | None:
         """run an arbitrary DML / DDL statement; discard any returned rows.
 
         :param sql: SQL text with ``$1``-style placeholders
@@ -949,8 +1096,9 @@ class Driver(ABC):
             seconds; see :meth:`fetch`. None leaves the connection's
             configured ceiling in force
         :ptype timeout_seconds: int | None
-        :return: nothing
-        :rtype: None
+        :return: the rows the statement reported writing (``INSERT``, ``UPDATE``, ``DELETE``, ``CREATE TABLE AS``),
+            the warehouse's own record of the statement; ``None`` when it reports none (a DDL statement)
+        :rtype: int | None
         :raises asyncio.CancelledError: propagated after best-effort
             backend cancellation
         :raises RuntimeError: if the driver was previously closed

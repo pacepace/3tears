@@ -25,7 +25,8 @@ cd "$REPO_ROOT"
 #
 # The suite runs on the testament pool: the paths in .testament.toml's [suites.integration]
 # `default_selection`, through `./scripts/test.sh --suite integration`, against Postgres, NATS and S3
-# started as child processes inside the pool's container. test.sh's rules hold: its exit 2 (no verdict),
+# started as child processes inside the pool's container. Its speed tests (`loop_timing`) then run over the
+# same paths in [suites.integration_timing], each batch alone on a quiet runner. test.sh's rules hold: its exit 2 (no verdict),
 # and its refusal of flags that need one local process (-x, --pdb, ...). Nothing runs on this machine.
 #
 # `--here` runs the rest, on this machine: HERE_FILES, the tests marked `docker` (they drive a Docker
@@ -44,7 +45,9 @@ cd "$REPO_ROOT"
 # machine with room: one package at a time on a laptop.
 HERE_FILES=(
     packages/datasources/tests/integration/test_redshift_driver_live.py
+    packages/datasources/tests/integration/test_redshift_fetch_within_live.py
     packages/datasources/tests/integration/test_transaction_redshift_live.py
+    packages/datasources/tests/integration/test_warehouse_arrow_types_redshift_live.py
     packages/models/tests/live/test_claude_cli_structured_output_live.py
     packages/nats/tests/integration/test_lame_duck_handover_live.py
     packages/scrape/tests/integration/test_operator_pipe_sidecar.py
@@ -121,6 +124,28 @@ for path in suites.get("integration", {}).get("default_selection", []):
 ')"
 while IFS= read -r path; do
     [ -n "$path" ] && SUITE_PATHS+=("$path")
+done <<<"$listed"
+# the suites run after the integration suite over the same paths, each when the manifest declares it: its speed tests
+# (`loop_timing`, each batch alone on a quiet runner: [suites.integration_timing]), then both again on YugabyteDB
+# ([suites.integration_yugabyte] and [suites.integration_yugabyte_timing]), one line each: the suite and its label
+FOLLOW_SUITES=()
+FOLLOW_LABELS=()
+listed="$(python3 -I -c '
+import tomllib
+with open(".testament.toml", "rb") as manifest:
+    declared = tomllib.load(manifest).get("suites", {})
+for name, label in (
+    ("integration_timing", "timing"),
+    ("integration_yugabyte", "yugabyte"),
+    ("integration_yugabyte_timing", "yugabyte timing"),
+):
+    if name in declared:
+        print(f"{name}\t{label}")
+')"
+while IFS=$'\t' read -r name label; do
+    [ -n "$name" ] || continue
+    FOLLOW_SUITES+=("$name")
+    FOLLOW_LABELS+=("$label")
 done <<<"$listed"
 
 # whether $1 is $2 or lies under it
@@ -218,11 +243,58 @@ else
     LABEL="here"
 fi
 
+# the integration suite's command (CMD, on the pool route), sent to suite $1
+follow_cmd() {
+    FOLLOW_CMD=()
+    [ ${#GATES[@]} -eq 0 ] || FOLLOW_CMD+=(env "${GATES[@]}")
+    FOLLOW_CMD+=(./scripts/test.sh --suite "$1" "${SELECTION[@]}" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"})
+}
+
 if [ -n "$DRY_RUN" ]; then
     echo "${LABEL}: $(shell_words "${CMD[@]}")"
+    if [ -n "$pool_route" ]; then
+        for index in ${FOLLOW_SUITES+"${!FOLLOW_SUITES[@]}"}; do
+            follow_cmd "${FOLLOW_SUITES[$index]}"
+            echo "${LABEL}, ${FOLLOW_LABELS[$index]}: $(shell_words "${FOLLOW_CMD[@]}")"
+        done
+    fi
     exit 0
 fi
 if [ -z "$pool_route" ]; then
     echo "test-integration.sh: the integration suite, here, through testcontainers: ${LOCAL[*]}" >&2
 fi
-exec "${CMD[@]}"
+if [ -z "$pool_route" ] || [ ${#FOLLOW_SUITES[@]} -eq 0 ]; then
+    exec "${CMD[@]}"
+fi
+# on the pool: the suite, then each follow-up suite over the same paths. A suite's 5 is pytest's "no tests collected":
+# paths holding only speed tests leave the suite nothing, paths holding none leave the timing suites nothing, and paths
+# whose tests never reach the database leave the YugabyteDB ones nothing; the run is 5 only when every suite found
+# none. Otherwise a red (any other non-zero status but 2) is the run's, the first one; a red outranks a 2 (test.sh's
+# no verdict: the pool could not take a suite, or no quiet runner came for a timing one, which test.sh has already
+# said), since check-all.sh reads a 2 as "not run" and goes on. With no red, a 2 is the run's.
+statuses=()
+red=""
+none=""
+nothing=1
+for name in integration "${FOLLOW_SUITES[@]}"; do
+    follow_cmd "$name"
+    code=0
+    "${FOLLOW_CMD[@]}" || code=$?
+    statuses+=("${name} ${code}")
+    [ "$code" -eq 5 ] || nothing=""
+    if [ "$code" -eq 2 ]; then
+        none=2
+    elif [ "$code" -ne 0 ] && [ "$code" -ne 5 ] && [ -z "$red" ]; then
+        red=$code
+    fi
+done
+if [ -n "$nothing" ]; then
+    exit 5
+fi
+if [ -n "$red" ] || [ -n "$none" ]; then
+    echo "test-integration.sh: suite exits: ${statuses[*]}" >&2
+fi
+if [ -n "$red" ]; then
+    exit "$red"
+fi
+exit "${none:-0}"

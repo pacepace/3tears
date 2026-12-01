@@ -25,7 +25,9 @@ predicate cannot apply to it by construction.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, get_args
 from uuid import UUID
@@ -40,15 +42,31 @@ from threetears.core.collections.schema_backed import (
     Column,
     TableSchema,
 )
+from threetears.core.keyed import (
+    AnyOf,
+    BoundedCount,
+    Fragment,
+    Sort,
+    TableKey,
+    delete_keyed,
+    keyset_page,
+    read_by,
+    read_row,
+    register_table_keys,
+    update_keyed,
+)
+from threetears.core.tenancy import no_tenant
 from threetears.observe import get_logger
-
 from threetears.scheduled_jobs.entities import JobFireEntity, ScheduledJobEntity
 from threetears.scheduled_jobs.reschedule import compute_next_fire_at
 from threetears.scheduled_jobs.types import ScheduleStatus
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
+    "JOB_COUNT_CAP",
     "REAPED_DISPATCH_ERROR",
     "JobFireCollection",
+    "JobPage",
     "ScheduledJobCollection",
 ]
 
@@ -59,6 +77,26 @@ log = get_logger(__name__)
 # Derived from the Literal rather than restated, so a status added to the
 # vocabulary cannot be silently rejected by the validation in front of it.
 _SCHEDULE_STATUSES: frozenset[str] = frozenset(get_args(ScheduleStatus))
+
+
+#: the most jobs :meth:`ScheduledJobCollection.count_jobs` counts by default: past it the answer is "1,000 or more".
+#: The same cap a binding validation's count stops at (the hub's ``BINDING_COUNT_CAP``): enough to tell an operator
+#: "a few" from "a lot", never a count of the whole table.
+JOB_COUNT_CAP: int = 1_000
+
+
+@dataclass(frozen=True)
+class JobPage:
+    """one page of :meth:`ScheduledJobCollection.list_jobs`.
+
+    :param jobs: the page's jobs, in the listing's order
+    :ptype jobs: list[ScheduledJobEntity]
+    :param next_cursor: the cursor of the page after it; ``None`` on the last page
+    :ptype next_cursor: str | None
+    """
+
+    jobs: list[ScheduledJobEntity]
+    next_cursor: str | None
 
 
 #: ``scheduled_jobs`` as the v001 migration leaves it. ``date_created`` is
@@ -81,6 +119,7 @@ _SCHEDULED_JOBS_SCHEMA = TableSchema(
         Column("date_created", DATETIMETZ_TYPE, server_default="now()", immutable=True),
         Column("date_updated", DATETIMETZ_TYPE, server_default="now()"),
     ],
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
 
 
@@ -102,33 +141,8 @@ _JOB_FIRES_SCHEMA = TableSchema(
         Column("error", STRING_TYPE, nullable=True),
         Column("date_created", DATETIMETZ_TYPE, server_default="now()", immutable=True),
     ],
+    l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
 )
-
-
-#: every ``scheduled_jobs`` column, as the reads select them
-_SCHEDULED_JOBS_SELECT_COLUMNS = ", ".join(column.name for column in _SCHEDULED_JOBS_SCHEMA.columns)
-
-
-#: every ``job_fires`` column, as the reads select them
-_JOB_FIRES_SELECT_COLUMNS = ", ".join(column.name for column in _JOB_FIRES_SCHEMA.columns)
-
-
-_SCHEDULED_JOBS_FETCH_SQL = (
-    f"SELECT {_SCHEDULED_JOBS_SELECT_COLUMNS} "  # noqa: S608 - declared column names, no user input
-    "FROM scheduled_jobs WHERE partition_key = $1 AND job_id = $2"
-)
-
-
-_SCHEDULED_JOBS_DELETE_SQL = "DELETE FROM scheduled_jobs WHERE partition_key = $1 AND job_id = $2"
-
-
-_JOB_FIRES_FETCH_SQL = (
-    f"SELECT {_JOB_FIRES_SELECT_COLUMNS} "  # noqa: S608 - declared column names, no user input
-    "FROM job_fires WHERE partition_key = $1 AND fire_id = $2"
-)
-
-
-_JOB_FIRES_DELETE_SQL = "DELETE FROM job_fires WHERE partition_key = $1 AND fire_id = $2"
 
 
 # Terminal error text stamped onto a fire row the reaper reclaims. Names
@@ -145,6 +159,8 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
     ``partition_key``. Standalone ``UNIQUE (job_id)`` lets
     ``job_fires.job_id`` reference the bare id.
     """
+
+    tenancy = no_tenant("the platform job scheduler; jobs carry no customer column")
 
     schema: ClassVar[TableSchema] = _SCHEDULED_JOBS_SCHEMA
 
@@ -198,7 +214,27 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         :rtype: dict[str, Any] | None
         """
         partition_key, job_id = self.normalize_pk(entity_id)
-        row = await target.fetchrow(_SCHEDULED_JOBS_FETCH_SQL, partition_key, job_id)
+        row = await read_row(
+            target,
+            "scheduled_jobs",
+            by={"partition_key": partition_key, "job_id": job_id},
+            columns=(
+                "partition_key",
+                "job_id",
+                "kind",
+                "payload",
+                "schedule_type",
+                "schedule_config",
+                "status",
+                "next_fire_at",
+                "last_fired_at",
+                "missed_fire_policy",
+                "name",
+                "date_created",
+                "date_updated",
+            ),
+            records=True,
+        )
         if row is None:
             return None
         return dict(row)
@@ -247,7 +283,7 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         if self.l3_pool is None:
             return None
         partition_key, job_id = self.normalize_pk(entity_id)
-        await self.l3_pool.execute(_SCHEDULED_JOBS_DELETE_SQL, partition_key, job_id)
+        await delete_keyed(self.l3_pool, "scheduled_jobs", by={"partition_key": partition_key, "job_id": job_id})
         return None
 
     # --- ScheduleStore protocol methods ---
@@ -293,18 +329,32 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         # partition-column enforcement walker sees ``partition_key`` as a
         # static literal -- mirroring agent-wake's scan, where the gate
         # is satisfied by the partition column appearing in the SELECT.
-        rows = await self.l3_pool.fetch(
-            "SELECT partition_key, job_id, kind, payload, schedule_type, "
-            "schedule_config, status, next_fire_at, last_fired_at, "
-            "missed_fire_policy, name, date_created, date_updated "
-            "FROM scheduled_jobs "
-            "WHERE status = 'active' AND next_fire_at IS NOT NULL AND next_fire_at <= $1 "
-            "AND kind = ANY($2) "
-            "ORDER BY next_fire_at ASC LIMIT $3",
-            now,
-            list(kinds),
-            limit,
-        )
+        rows = (
+            await keyset_page(
+                self.l3_pool,
+                "scheduled_jobs",
+                columns=(
+                    "partition_key",
+                    "job_id",
+                    "kind",
+                    "payload",
+                    "schedule_type",
+                    "schedule_config",
+                    "status",
+                    "next_fire_at",
+                    "last_fired_at",
+                    "missed_fire_policy",
+                    "name",
+                    "date_created",
+                    "date_updated",
+                ),
+                by={"status": "active", "kind": AnyOf(list(kinds), cast=None)},
+                where=[Fragment("next_fire_at IS NOT NULL", ()), Fragment("next_fire_at <= $1", (now,))],
+                order=[Sort("next_fire_at"), Sort("job_id")],
+                limit=limit,
+                records=True,
+            )
+        ).rows
         return [ScheduledJobEntity(dict(row), is_new=False, collection=self) for row in rows]
 
     async def list_for_partition(self, partition_key: UUID) -> list[ScheduledJobEntity]:
@@ -322,11 +372,27 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
             return []
         # cache-bypass: multi-row scan by partition_key is not pk-
         # addressable; L1 row cache cannot serve.
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_SCHEDULED_JOBS_SELECT_COLUMNS} "  # noqa: S608 - trusted column-list constant, no user input
-            "FROM scheduled_jobs WHERE partition_key = $1 "
-            "ORDER BY date_created DESC",
-            partition_key,
+        rows = await read_by(
+            self.l3_pool,
+            "scheduled_jobs",
+            by={"partition_key": partition_key},
+            columns=(
+                "partition_key",
+                "job_id",
+                "kind",
+                "payload",
+                "schedule_type",
+                "schedule_config",
+                "status",
+                "next_fire_at",
+                "last_fired_at",
+                "missed_fire_policy",
+                "name",
+                "date_created",
+                "date_updated",
+            ),
+            records=True,
+            order=[Sort("date_created", descending=True)],
         )
         return [ScheduledJobEntity(dict(row), is_new=False, collection=self) for row in rows]
 
@@ -336,9 +402,9 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         kinds: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
         limit: int = 200,
-        offset: int = 0,
-    ) -> list[ScheduledJobEntity]:
-        """Return jobs across every partition, for an operator-facing view.
+        cursor: str | None = None,
+    ) -> JobPage:
+        """Return one page of jobs across every partition, for an operator-facing view.
 
         Distinct from :meth:`list_due_for_tick`, which the engine uses and
         which admits ``status='active'`` and a reached ``next_fire_at``
@@ -357,45 +423,100 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         caller that computed zero kinds into one operating on the whole
         deployment.
 
-        Ordering is total (``kind``, then ``name``, then ``job_id``) so
-        paging with ``offset`` cannot repeat or skip a row.
+        Ordering is total (``kind``, then ``name`` with unnamed jobs last,
+        then ``job_id``), and a page is read by key from the previous
+        page's cursor, so paging cannot repeat or skip a row.
 
         :param kinds: restrict to these kinds, or ``None`` for every kind
         :ptype kinds: Sequence[str] | None
         :param statuses: restrict to these statuses, or ``None`` for every
             status
         :ptype statuses: Sequence[str] | None
-        :param limit: page size
+        :param limit: page size, at least one
         :ptype limit: int
-        :param offset: rows to skip, for paging
-        :ptype offset: int
-        :return: matching jobs, ordered deterministically
-        :rtype: list[ScheduledJobEntity]
+        :param cursor: the previous page's ``next_cursor``; the first page
+            when ``None``
+        :ptype cursor: str | None
+        :return: the page's jobs in order, and the cursor of the page after
+            it (``None`` on the last page)
+        :rtype: JobPage
+        :raises CursorError: when ``cursor`` is not one this listing issued
         """
-        result: list[ScheduledJobEntity] = []
+        result = JobPage(jobs=[], next_cursor=None)
+        # __SPANS_PARTITIONS__: an admin view enumerates a deployment,
+        # and each job may hold its own partition, so the partition
+        # predicate cannot apply here by construction -- the same
+        # exemption list_due_for_tick carries, for the same reason.
+        # The column list is written out literally (not interpolated)
+        # so the partition-column enforcement walker sees
+        # ``partition_key`` as a static literal.
+        #
+        # WHY by key (2026-11-15): this read was LIMIT/OFFSET over the whole table with an
+        # ORDER BY no index held, so every page read and sorted every schedule, and a page deep in the list
+        # read every row before it as well. idx_scheduled_jobs_kind_name_key (v007) holds the order, so a
+        # page walks the index from its cursor: about a page of entries read (plan test
+        # test_index_plans.py::test_scheduled_jobs_kind_name). A kind filter is a range of that index; a
+        # status filter is checked on the entry (status rides last in the index).
+        # Every status when unfiltered: the table's CHECK holds status to that vocabulary, so pinning all of
+        # it keeps every row, and the read states its filters the same way whether narrowed or not.
         if self.l3_pool is not None and kinds != [] and statuses != []:
-            # __SPANS_PARTITIONS__: an admin view enumerates a deployment,
-            # and each job may hold its own partition, so the partition
-            # predicate cannot apply here by construction -- the same
-            # exemption list_due_for_tick carries, for the same reason.
-            # The column list is written out literally (not interpolated)
-            # so the partition-column enforcement walker sees
-            # ``partition_key`` as a static literal.
-            rows = await self.l3_pool.fetch(
-                "SELECT partition_key, job_id, kind, payload, schedule_type, "
-                "schedule_config, status, next_fire_at, last_fired_at, "
-                "missed_fire_policy, name, date_created, date_updated "
-                "FROM scheduled_jobs "
-                "WHERE ($1::text[] IS NULL OR kind = ANY($1)) "
-                "AND ($2::text[] IS NULL OR status = ANY($2)) "
-                "ORDER BY kind ASC, name ASC NULLS LAST, job_id ASC "
-                "LIMIT $3 OFFSET $4",
-                list(kinds) if kinds is not None else None,
-                list(statuses) if statuses is not None else None,
-                limit,
-                offset,
+            states = AnyOf(sorted(_SCHEDULE_STATUSES) if statuses is None else list(statuses), cast=None)
+            # Two calls, not one with a built ``by``: each states its pins as a literal the no-whole-reads walk
+            # reads (a pin map built at run time is a predicate it cannot see).
+            if kinds is None:
+                page = await keyset_page(
+                    self.l3_pool,
+                    "scheduled_jobs",
+                    columns=(
+                        "partition_key",
+                        "job_id",
+                        "kind",
+                        "payload",
+                        "schedule_type",
+                        "schedule_config",
+                        "status",
+                        "next_fire_at",
+                        "last_fired_at",
+                        "missed_fire_policy",
+                        "name",
+                        "date_created",
+                        "date_updated",
+                    ),
+                    by={"status": states},
+                    order=[Sort("kind"), Sort("name", nullable=True), Sort("job_id", cast="uuid")],
+                    limit=limit,
+                    cursor=cursor,
+                    records=True,
+                )
+            else:
+                page = await keyset_page(
+                    self.l3_pool,
+                    "scheduled_jobs",
+                    columns=(
+                        "partition_key",
+                        "job_id",
+                        "kind",
+                        "payload",
+                        "schedule_type",
+                        "schedule_config",
+                        "status",
+                        "next_fire_at",
+                        "last_fired_at",
+                        "missed_fire_policy",
+                        "name",
+                        "date_created",
+                        "date_updated",
+                    ),
+                    by={"kind": AnyOf(list(kinds), cast=None), "status": states},
+                    order=[Sort("kind"), Sort("name", nullable=True), Sort("job_id", cast="uuid")],
+                    limit=limit,
+                    cursor=cursor,
+                    records=True,
+                )
+            result = JobPage(
+                jobs=[ScheduledJobEntity(dict(row), is_new=False, collection=self) for row in page.rows],
+                next_cursor=page.next_cursor,
             )
-            result = [ScheduledJobEntity(dict(row), is_new=False, collection=self) for row in rows]
         return result
 
     async def get_by_job_id(self, job_id: UUID) -> ScheduledJobEntity | None:
@@ -424,12 +545,26 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
             # UNIQUE constraint. The column list is written out literally so
             # the partition-column enforcement walker sees ``partition_key``
             # as a static literal.
-            row = await self.l3_pool.fetchrow(
-                "SELECT partition_key, job_id, kind, payload, schedule_type, "
-                "schedule_config, status, next_fire_at, last_fired_at, "
-                "missed_fire_policy, name, date_created, date_updated "
-                "FROM scheduled_jobs WHERE job_id = $1",
-                job_id,
+            row = await read_row(
+                self.l3_pool,
+                "scheduled_jobs",
+                by={"job_id": job_id},
+                columns=(
+                    "partition_key",
+                    "job_id",
+                    "kind",
+                    "payload",
+                    "schedule_type",
+                    "schedule_config",
+                    "status",
+                    "next_fire_at",
+                    "last_fired_at",
+                    "missed_fire_policy",
+                    "name",
+                    "date_created",
+                    "date_updated",
+                ),
+                records=True,
             )
             if row is not None:
                 result = ScheduledJobEntity(dict(row), is_new=False, collection=self)
@@ -440,34 +575,63 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         *,
         kinds: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
-    ) -> int:
-        """Count jobs matching the same filters :meth:`list_jobs` applies.
+        at_most: int = JOB_COUNT_CAP,
+    ) -> BoundedCount:
+        """Count jobs matching the same filters :meth:`list_jobs` applies, up to ``at_most``.
 
         Exists so a paging caller can size the result set without
         fetching it. The filter semantics are deliberately identical:
         a count computed under different rules than the listing would
         mis-page whoever trusted it.
 
+        The count stops at ``at_most``: past it the answer is "``at_most``
+        or more" (``more`` set), never the exact number, the rule a
+        binding validation's count follows. An operator reads a few dozen
+        schedules; counting a deployment's every row to print a number
+        nobody pages to the end of is a whole read.
+
         :param kinds: restrict to these kinds, or ``None`` for every kind
         :ptype kinds: Sequence[str] | None
         :param statuses: restrict to these statuses, or ``None`` for every
             status
         :ptype statuses: Sequence[str] | None
-        :return: number of matching jobs
-        :rtype: int
+        :param at_most: the most jobs counted, at least one
+        :ptype at_most: int
+        :return: the jobs counted (never more than ``at_most``), and whether
+            more match
+        :rtype: BoundedCount
         """
-        total = 0
+        total = BoundedCount(count=0, more=False)
+        # __SPANS_PARTITIONS__: counts what list_jobs would return, so
+        # it carries the same cross-partition exemption.
+        #
+        # WHY bounded (2026-11-15): this was count(*) over every schedule. It now walks the listing's own
+        # index (idx_scheduled_jobs_kind_name_key, v007) in its order and stops after at_most + 1 entries: the
+        # hub answers past the cap as "N or more" (JOB_COUNT_CAP, 1,000, the binding validation's cap). Read as
+        # one keyset page of the sort columns, not count_at_most: count_at_most's pins are a leading part of an
+        # index, and a status filter is checked on the entry, after the order, exactly as the listing's page
+        # checks it, so the count and the listing cannot apply different rules.
         if self.l3_pool is not None and kinds != [] and statuses != []:
-            # __SPANS_PARTITIONS__: counts what list_jobs would return, so
-            # it carries the same cross-partition exemption.
-            counted = await self.l3_pool.fetchval(
-                "SELECT count(*) FROM scheduled_jobs "
-                "WHERE ($1::text[] IS NULL OR kind = ANY($1)) "
-                "AND ($2::text[] IS NULL OR status = ANY($2))",
-                list(kinds) if kinds is not None else None,
-                list(statuses) if statuses is not None else None,
-            )
-            total = int(counted or 0)
+            states = AnyOf(sorted(_SCHEDULE_STATUSES) if statuses is None else list(statuses), cast=None)
+            if kinds is None:
+                walked = await keyset_page(
+                    self.l3_pool,
+                    "scheduled_jobs",
+                    columns=("kind", "name", "job_id"),
+                    by={"status": states},
+                    order=[Sort("kind"), Sort("name", nullable=True), Sort("job_id", cast="uuid")],
+                    limit=at_most,
+                )
+            else:
+                walked = await keyset_page(
+                    self.l3_pool,
+                    "scheduled_jobs",
+                    columns=("kind", "name", "job_id"),
+                    by={"kind": AnyOf(list(kinds), cast=None), "status": states},
+                    order=[Sort("kind"), Sort("name", nullable=True), Sort("job_id", cast="uuid")],
+                    limit=at_most,
+                )
+            total = BoundedCount(count=len(walked.rows), more=walked.next_cursor is not None)
         return total
 
     async def set_status(
@@ -511,15 +675,15 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         if self.l3_pool is not None:
             # cache-bypass: targeted UPDATE; the row is evicted from every tier once it lands.
             async with self.bypassing_write((partition_key, job_id)) as write:
-                changed = await self.l3_pool.fetchval(
-                    "UPDATE scheduled_jobs SET status = $1, date_updated = $2 "
-                    "WHERE partition_key = $3 AND job_id = $4 "
-                    "RETURNING job_id",
-                    status,
-                    now,
-                    partition_key,
-                    job_id,
-                )
+                changed = (
+                    await update_keyed(
+                        self.l3_pool,
+                        "scheduled_jobs",
+                        values={"status": status, "date_updated": now},
+                        by={"partition_key": partition_key, "job_id": job_id},
+                        returning=("job_id",),
+                    )
+                ).value
                 if changed is None:
                     write.unchanged()
         return changed is not None
@@ -566,11 +730,12 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
             # cache-bypass: reads the discriminators the recompute needs
             # before a targeted UPDATE; the row cache cannot answer the
             # read-then-write as one operation.
-            row = await self.l3_pool.fetchrow(
-                "SELECT schedule_type, missed_fire_policy, last_fired_at "
-                "FROM scheduled_jobs WHERE partition_key = $1 AND job_id = $2",
-                partition_key,
-                job_id,
+            row = await read_row(
+                self.l3_pool,
+                "scheduled_jobs",
+                by={"partition_key": partition_key, "job_id": job_id},
+                columns=("schedule_type", "missed_fire_policy", "last_fired_at"),
+                records=True,
             )
             if row is not None:
                 next_fire_at = compute_next_fire_at(
@@ -582,17 +747,19 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
                 )
                 # cache-bypass: targeted UPDATE; the row is evicted from every tier once it lands.
                 async with self.bypassing_write((partition_key, job_id)) as write:
-                    changed = await self.l3_pool.fetchval(
-                        "UPDATE scheduled_jobs "
-                        "SET schedule_config = $1, next_fire_at = $2, date_updated = $3 "
-                        "WHERE partition_key = $4 AND job_id = $5 "
-                        "RETURNING job_id",
-                        schedule_config,
-                        next_fire_at,
-                        now,
-                        partition_key,
-                        job_id,
-                    )
+                    changed = (
+                        await update_keyed(
+                            self.l3_pool,
+                            "scheduled_jobs",
+                            values={
+                                "schedule_config": schedule_config,
+                                "next_fire_at": next_fire_at,
+                                "date_updated": now,
+                            },
+                            by={"partition_key": partition_key, "job_id": job_id},
+                            returning=("job_id",),
+                        )
+                    ).value
                     if changed is None:
                         write.unchanged()
                 updated = changed is not None
@@ -631,14 +798,15 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
             # cache-bypass: targeted UPDATE guarded on status; the row is evicted from every tier
             # once it lands, unless the guard matched nothing.
             async with self.bypassing_write((partition_key, job_id)) as write:
-                requested = await self.l3_pool.fetchval(
-                    "UPDATE scheduled_jobs SET next_fire_at = $1, date_updated = $1 "
-                    "WHERE partition_key = $2 AND job_id = $3 AND status = 'active' "
-                    "RETURNING job_id",
-                    now,
-                    partition_key,
-                    job_id,
-                )
+                requested = (
+                    await update_keyed(
+                        self.l3_pool,
+                        "scheduled_jobs",
+                        values={"next_fire_at": now, "date_updated": now},
+                        by={"partition_key": partition_key, "job_id": job_id, "status": "active"},
+                        returning=("job_id",),
+                    )
+                ).value
                 if requested is None:
                     write.unchanged()
         return requested is not None
@@ -689,21 +857,22 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
             # cache-bypass: atomic CAS UPDATE; the row is evicted from every tier once it lands, and
             # an undo the row has moved past changed nothing and evicts nothing.
             async with self.bypassing_write((partition_key, job_id)) as write:
-                undone = await self.l3_pool.fetchval(
-                    "UPDATE scheduled_jobs "
-                    "SET next_fire_at = $1, status = 'active', date_updated = $2 "
-                    "WHERE partition_key = $3 AND job_id = $4 AND status = $5 "
-                    "AND next_fire_at IS NOT DISTINCT FROM $6::timestamptz "
-                    "AND last_fired_at = $7 AND date_updated = $7 "
-                    "RETURNING job_id",
-                    scheduled_fire_at,
-                    now,
-                    partition_key,
-                    job_id,
-                    claimed_status,
-                    claimed_next_fire_at,
-                    claimed_at,
-                )
+                undone = (
+                    await update_keyed(
+                        self.l3_pool,
+                        "scheduled_jobs",
+                        values={"next_fire_at": scheduled_fire_at, "status": "active", "date_updated": now},
+                        by={
+                            "partition_key": partition_key,
+                            "job_id": job_id,
+                            "status": claimed_status,
+                            "last_fired_at": claimed_at,
+                            "date_updated": claimed_at,
+                        },
+                        where=[Fragment("next_fire_at IS NOT DISTINCT FROM $1::timestamptz", (claimed_next_fire_at,))],
+                        returning=("job_id",),
+                    )
+                ).value
                 if undone is None:
                     write.unchanged()
         return undone is not None
@@ -748,18 +917,20 @@ class ScheduledJobCollection(DeclaredTableCollection[ScheduledJobEntity]):
         # cache-bypass: atomic CAS UPDATE; the row is evicted from every tier once it lands, and
         # a claim that lost changed nothing and evicts nothing.
         async with self.bypassing_write((partition_key, job_id)) as write:
-            claimed = await self.l3_pool.fetchval(
-                "UPDATE scheduled_jobs "
-                "SET next_fire_at = $1, last_fired_at = $2, date_updated = $2, status = $3 "
-                "WHERE partition_key = $4 AND job_id = $5 AND next_fire_at = $6 "
-                "RETURNING job_id",
-                computed_next_fire,
-                now,
-                new_status,
-                partition_key,
-                job_id,
-                expected_next_fire,
-            )
+            claimed = (
+                await update_keyed(
+                    self.l3_pool,
+                    "scheduled_jobs",
+                    values={
+                        "next_fire_at": computed_next_fire,
+                        "last_fired_at": now,
+                        "date_updated": now,
+                        "status": new_status,
+                    },
+                    by={"partition_key": partition_key, "job_id": job_id, "next_fire_at": expected_next_fire},
+                    returning=("job_id",),
+                )
+            ).value
             if claimed is None:
                 write.unchanged()
         return claimed is not None
@@ -774,6 +945,8 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
     ``status='dispatching'``, then a finalize overwrites the terminal
     status.
     """
+
+    tenancy = no_tenant("the platform job scheduler's fires; jobs carry no customer column")
 
     schema: ClassVar[TableSchema] = _JOB_FIRES_SCHEMA
 
@@ -821,7 +994,24 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         :rtype: dict[str, Any] | None
         """
         partition_key, fire_id = self.normalize_pk(entity_id)
-        row = await target.fetchrow(_JOB_FIRES_FETCH_SQL, partition_key, fire_id)
+        row = await read_row(
+            target,
+            "job_fires",
+            by={"partition_key": partition_key, "fire_id": fire_id},
+            columns=(
+                "partition_key",
+                "fire_id",
+                "job_id",
+                "scheduled_fire_at",
+                "actual_fired_at",
+                "status",
+                "output",
+                "latency_ms",
+                "error",
+                "date_created",
+            ),
+            records=True,
+        )
         if row is None:
             return None
         return dict(row)
@@ -855,7 +1045,7 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         if self.l3_pool is None:
             return None
         partition_key, fire_id = self.normalize_pk(entity_id)
-        await self.l3_pool.execute(_JOB_FIRES_DELETE_SQL, partition_key, fire_id)
+        await delete_keyed(self.l3_pool, "job_fires", by={"partition_key": partition_key, "fire_id": fire_id})
         return None
 
     # --- FireStore protocol methods ---
@@ -941,14 +1131,11 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         # cache-bypass: targeted UPDATE on the terminal-state columns; the row is evicted from
         # every tier once it lands.
         async with self.bypassing_write((partition_key, fire_id)):
-            await self.l3_pool.execute(
-                "UPDATE job_fires SET status = $1, output = $2, latency_ms = $3 "
-                "WHERE partition_key = $4 AND fire_id = $5",
-                status,
-                output,
-                latency_ms,
-                partition_key,
-                fire_id,
+            await update_keyed(
+                self.l3_pool,
+                "job_fires",
+                values={"status": status, "output": output, "latency_ms": latency_ms},
+                by={"partition_key": partition_key, "fire_id": fire_id},
             )
         return None
 
@@ -986,15 +1173,16 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         # cache-bypass: targeted UPDATE on the failure columns; the row is evicted from every
         # tier once it lands.
         async with self.bypassing_write((partition_key, fire_id)):
-            await self.l3_pool.execute(
-                "UPDATE job_fires SET status = 'failed', error = $1, latency_ms = $2, "
-                "output = COALESCE($5::jsonb, output) "
-                "WHERE partition_key = $3 AND fire_id = $4",
-                error,
-                latency_ms,
-                partition_key,
-                fire_id,
-                output,
+            await update_keyed(
+                self.l3_pool,
+                "job_fires",
+                values={
+                    "status": "failed",
+                    "error": error,
+                    "latency_ms": latency_ms,
+                    "output": Fragment("COALESCE($1::jsonb, output)", (output,)),
+                },
+                by={"partition_key": partition_key, "fire_id": fire_id},
             )
         return None
 
@@ -1002,11 +1190,11 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         self,
         job_ids: Sequence[UUID],
     ) -> dict[UUID, JobFireEntity]:
-        """Return the newest fire for each of ``job_ids``, in ONE query.
+        """Return the newest fire for each of ``job_ids``: one keyed page of one row a job, the pages run together.
 
-        An admin listing shows N jobs each with its last verdict, and
-        calling :meth:`list_for_job` per row makes that N+1 round trips
-        against a table that grows with every tick of every schedule.
+        An admin listing shows N jobs each with its last verdict, against a
+        table that grows with every tick of every schedule: each job's read
+        is its newest fire through its own index, never its history.
 
         A job that has never fired is ABSENT from the result rather than
         mapped to ``None``: absence is already the caller's signal, and a
@@ -1019,24 +1207,46 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
             that have never fired
         :rtype: dict[UUID, JobFireEntity]
         """
-        result: dict[UUID, JobFireEntity] = {}
-        if self.l3_pool is not None and job_ids:
-            # __SPANS_PARTITIONS__: the jobs an admin view lists may each
-            # hold their own partition, so the partition predicate cannot
-            # apply; the query is bounded by an explicit job-id list
-            # instead. The column list is written out literally so the
-            # partition-column enforcement walker sees ``partition_key``
-            # as a static literal.
-            rows = await self.l3_pool.fetch(
-                "SELECT DISTINCT ON (job_id) "
-                "partition_key, fire_id, job_id, scheduled_fire_at, "
-                "actual_fired_at, status, output, latency_ms, error, date_created "
-                "FROM job_fires WHERE job_id = ANY($1) "
-                "ORDER BY job_id, actual_fired_at DESC",
-                list(job_ids),
+        if self.l3_pool is None or not job_ids:
+            return {}
+        # __SPANS_PARTITIONS__: the jobs an admin view lists may each hold their own partition, so the partition
+        # predicate cannot apply; each read is bounded by its job instead. ``partition_key`` is among the columns
+        # read, so the partition-column enforcement walker sees it as a static literal.
+        # One keyed page of one row a job, through idx_job_fires_job_time_key (job_id, actual_fired_at DESC, fire_id
+        # DESC): each reads the job's newest fire and the one after it, however long the job's history. The one
+        # statement this replaced (DISTINCT ON over job_id = ANY) read every fire of every listed job to keep one
+        # each, a cost that grows with every tick of every schedule. The pages run together, one round trip's wait.
+        # cache-bypass: the newest fire, read at the moment the listing is drawn.
+        pages = await asyncio.gather(
+            *(
+                keyset_page(
+                    self.l3_pool,
+                    "job_fires",
+                    columns=(
+                        "partition_key",
+                        "fire_id",
+                        "job_id",
+                        "scheduled_fire_at",
+                        "actual_fired_at",
+                        "status",
+                        "output",
+                        "latency_ms",
+                        "error",
+                        "date_created",
+                    ),
+                    by={"job_id": job_id},
+                    order=[Sort("actual_fired_at", descending=True), Sort("fire_id", descending=True)],
+                    limit=1,
+                    records=True,
+                )
+                for job_id in dict.fromkeys(job_ids)
             )
-            result = {row["job_id"]: JobFireEntity(dict(row), is_new=False, collection=self) for row in rows}
-        return result
+        )
+        return {
+            page.rows[0]["job_id"]: JobFireEntity(dict(page.rows[0]), is_new=False, collection=self)
+            for page in pages
+            if page.rows
+        }
 
     async def reap_stale_dispatching(
         self,
@@ -1078,20 +1288,32 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         # __SPANS_PARTITIONS__: reclaiming abandoned in-flight fires is a
         # global sweep across every partition; the partition predicate
         # cannot apply by construction. ``partition_key`` is named in the
-        # RETURNING clause so the partition-column enforcement walker sees
+        # returned columns so the partition-column enforcement walker sees
         # it as a static literal (same technique as list_due_for_tick).
+        # The rows are the fires in flight (idx_job_fires_dispatching, WHERE
+        # status = 'dispatching', ``status`` written as its literal), older
+        # than the cutoff, whose job is of one of the caller's kinds: a keyed
+        # EXISTS on the job's own UNIQUE job_id.
         # cache-bypass: bulk terminal-state UPDATE across partitions; the rows it reaped are
         # named by its RETURNING and evicted from every tier once it lands.
         async with self.bypassing_write() as write:
-            rows = await self.l3_pool.fetch(
-                "UPDATE job_fires SET status = 'failed', error = $1 "
-                "WHERE status = 'dispatching' AND actual_fired_at < $2 "
-                "AND job_id IN (SELECT job_id FROM scheduled_jobs WHERE kind = ANY($3)) "
-                "RETURNING partition_key, fire_id",
-                REAPED_DISPATCH_ERROR,
-                cutoff,
-                list(kinds),
-            )
+            rows = (
+                await update_keyed(
+                    self.l3_pool,
+                    "job_fires",
+                    values={"status": "failed", "error": REAPED_DISPATCH_ERROR},
+                    by={"status": "dispatching"},
+                    where=[
+                        Fragment('"actual_fired_at" < $1', (cutoff,)),
+                        Fragment(
+                            "EXISTS (SELECT 1 FROM scheduled_jobs j"
+                            ' WHERE j.job_id = "job_fires"."job_id" AND j.kind = ANY($1::text[]))',
+                            (list(kinds),),
+                        ),
+                    ],
+                    returning=("partition_key", "fire_id"),
+                )
+            ).rows
             write.touches(*((row["partition_key"], row["fire_id"]) for row in rows))
         return len(rows)
 
@@ -1112,17 +1334,19 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         if self.l3_pool is None or not fire_ids:
             return []
         # __SPANS_PARTITIONS__: the caller names fires across partitions;
-        # ``partition_key`` is named in the RETURNING clause so the
-        # partition-column enforcement walker sees it as a static literal.
+        # ``partition_key`` is among the returned columns, so each reaped
+        # fire's full key is settled below.
         # cache-bypass: see reap_stale_dispatching.
         async with self.bypassing_write() as write:
-            rows = await self.l3_pool.fetch(
-                "UPDATE job_fires SET status = 'failed', error = $1 "
-                "WHERE status = 'dispatching' AND fire_id = ANY($2::uuid[]) "
-                "RETURNING partition_key, fire_id",
-                REAPED_DISPATCH_ERROR,
-                list(fire_ids),
-            )
+            rows = (
+                await update_keyed(
+                    self.l3_pool,
+                    "job_fires",
+                    values={"status": "failed", "error": REAPED_DISPATCH_ERROR},
+                    by={"status": "dispatching", "fire_id": AnyOf(list(fire_ids), cast="uuid")},
+                    returning=("partition_key", "fire_id"),
+                )
+            ).rows
             write.touches(*((row["partition_key"], row["fire_id"]) for row in rows))
         return [row["fire_id"] for row in rows]
 
@@ -1147,13 +1371,42 @@ class JobFireCollection(DeclaredTableCollection[JobFireEntity]):
         if self.l3_pool is None:
             return []
         # cache-bypass: per-job history scan.
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_JOB_FIRES_SELECT_COLUMNS} "  # noqa: S608 - declared column names, no user input
-            "FROM job_fires "
-            "WHERE partition_key = $1 AND job_id = $2 "
-            "ORDER BY actual_fired_at DESC LIMIT $3",
-            partition_key,
-            job_id,
-            limit,
-        )
+        rows = (
+            await keyset_page(
+                self.l3_pool,
+                "job_fires",
+                columns=(
+                    "partition_key",
+                    "fire_id",
+                    "job_id",
+                    "scheduled_fire_at",
+                    "actual_fired_at",
+                    "status",
+                    "output",
+                    "latency_ms",
+                    "error",
+                    "date_created",
+                ),
+                by={"partition_key": partition_key, "job_id": job_id},
+                order=[Sort("actual_fired_at", descending=True), Sort("fire_id", descending=True)],
+                limit=limit,
+                records=True,
+            )
+        ).rows
         return [JobFireEntity(dict(row), is_new=False, collection=self) for row in rows]
+
+
+#: the scheduled-jobs migration's UNIQUE (job_id): the keys a keyset read of ``scheduled_jobs`` may end its order with (run-time refusal,
+#: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
+register_table_keys(
+    "scheduled_jobs",
+    (TableKey(("job_id",)),),
+)
+
+
+#: the scheduled-jobs migration's UNIQUE (fire_id): the keys a keyset read of ``job_fires`` may end its order with (run-time refusal,
+#: :func:`threetears.interfaces.keyed.keys.refuse_non_unique_order`), as the database holds them
+register_table_keys(
+    "job_fires",
+    (TableKey(("fire_id",)),),
+)
