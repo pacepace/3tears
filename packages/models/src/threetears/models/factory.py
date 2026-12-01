@@ -320,7 +320,7 @@ def create_chat_model(
             breaker=breaker,
             breaker_registry=breaker_registry,
             extra_callbacks=extra_callbacks,
-            provider_kwargs=provider_kwargs,
+            provider_kwargs={**provider_kwargs, "recover_written_tool_calls": recover_written_tool_calls},
         )
     # exactly one of the two was given, so with no pool there is a key
     api_key = cast("str", api_key)
@@ -393,7 +393,9 @@ def _pooled_chat_model(
     :ptype breaker_registry: CircuitBreakerRegistry | None
     :param extra_callbacks: callbacks every key's model runs
     :ptype extra_callbacks: list[BaseCallbackHandler] | None
-    :param provider_kwargs: provider settings every key's model is built with
+    :param provider_kwargs: provider settings every key's model is built with,
+        ``recover_written_tool_calls`` included, so each key's model recovers a written tool call as
+        an ``api_key=`` model does
     :ptype provider_kwargs: dict[str, Any]
     :return: the pooled model
     :rtype: BaseChatModel

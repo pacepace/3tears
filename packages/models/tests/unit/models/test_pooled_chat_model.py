@@ -354,6 +354,24 @@ class TestBuilding:
         with pytest.raises(ValueError, match="unretried_key_errors"):
             create_chat_model(MODEL_ID, key_pool=make_pool(spec("a")), unretried_key_errors=False)
 
+    async def test_a_written_tool_call_is_recovered_when_asked_for(self) -> None:
+        """``recover_written_tool_calls`` reaches every key's model, as it reaches an ``api_key=`` one."""
+        written = 'Working it out.\n\n<invoke name="write_file">\n<parameter name="path">a.txt</parameter>\n'
+        for recover in (True, False):
+            pool = make_pool(spec("a"))
+            wire = KeyedWire("a")
+            wire.script("a", reply(written))
+            with wire.serve() as url:
+                model = pooled_model(pool, url, recover_written_tool_calls=recover)
+                answer = await model.bind_tools([_Write()]).ainvoke("write it")
+            if recover:
+                assert [(call["name"], call["args"]) for call in answer.tool_calls] == [
+                    ("write_file", {"path": "a.txt"})
+                ]
+            else:
+                assert answer.tool_calls == []
+                assert answer.content == written
+
     def test_its_repr_names_no_secret(self) -> None:
         model = create_chat_model(MODEL_ID, key_pool=make_pool(spec("a")))
         assert secret_for("a") not in repr(model)
