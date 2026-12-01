@@ -26,7 +26,7 @@ PART ONE: THE CONTRACT
   member it does not know. A body that is not UTF-8, begins with a byte order mark, or holds the words NaN, Infinity or
   -Infinity as a value is not JSON. A number too large for a double is a value that is not whole. A surrogate on its own in a
   body is one code point. Of a member written twice the last counts. A body nested more than 64 deep may be read as not
-  JSON. A body of more than 262144 bytes is not read: it is a failure, code
+  JSON (`[]` is one deep). A number too large for a double, in what is kept as it is, is what the reader's language makes it. A body of more than 262144 bytes is not read: it is a failure, code
   `too_large`, whatever its status and whatever it holds.
 
   Suggest question   {"v": 1, "ask": "suggest", "text": TEXT, "limit": N, "context": OBJECT}
@@ -34,7 +34,9 @@ PART ONE: THE CONTRACT
   Failure            {"error": {"code": STRING, "message": STRING, "retry_after_ms": N}}
 
   `limit` is whole, 1 to 100; absent it is 10. `kinds` is an array of strings; absent, it is left out. `context` is an
-  object; absent it is an empty one. A question is made of the members it has above and nothing else. `context`, as ECMAScript's JSON.stringify writes it and in UTF-8, is at most 4096
+  object; absent it is an empty one. A question is made of the members it has above and nothing else. A `context` holds no
+  number that is not finite (a number too large for a double is one), and as ECMAScript's JSON.stringify writes it, in
+  UTF-8, it is at most 4096
   bytes. What may not be a question is refused, and the refusal is the first of these that is so: `invalid`, a
   text that is broken or is not a string; `too_long`, a text of more than 256 code points; `limit`; `context`; `kinds`. A refusal holds that word
   and never the text. A sender of an answer keeps the pieces of a label, and of a `via`, to 512 code points together, and the
@@ -63,7 +65,7 @@ PART ONE: THE CONTRACT
 
 3. What a client reads of a resolve answer
 
-  - The body is a JSON object whose `v` is 1; anything else is a failure. `rows`, where present, is read as in section 2,
+  - The body is a JSON object whose `v` is 1, whatever else it holds, an `error` too; anything else is a failure. `rows`, where present, is read as in section 2,
     and a row that is wrong makes the answer a failure. Absent, it is no rows.
   - `outcome`: `one`, `several`, `none` or `unsure`. Anything else, or absent, is `unsure`.
   - `one` without exactly one row is `unsure`. `several` with fewer than two rows is `unsure`.
@@ -132,55 +134,61 @@ PART TWO: THE SESSION
 
 8. Events
 
+  Said once. An event that names a source the session does not have does nothing. To cancel a number out is the effect
+  `cancel`, and it is out no longer. To drop what a source has is to leave it no rows, nothing said and not old. To skip a
+  source with a reason is to drop what it has, and it then says `searched` `skipped`, `more` `unknown` and that reason. An
+  `ask` that changes the question is one whose three are not all the question's, or the first, whatever comes of it: refused,
+  skipped, answered from what is remembered or sent.
+
   ask(text, context, limit)
-      If it is the same three as the question, a `stop` since or not, nothing changes. Contexts are the same when
-      they are the same JSON value. Otherwise it is the question. Then, for each source in order:
-        - a number out is cancelled (effect `cancel`) and cleared, and what was due is cleared;
-        - rows and what was said stay, the rows marked old, only where the source keeps them, it has rows (an array of none
-          is rows), and the context is the same as it was; otherwise both go. The failure code goes;
-        - if the question would be refused (section 1) the source is not asked: its rows and what was said go, and what
-          it says is `searched` `skipped`, `more` `unknown` and the `reason` `too_long` for that refusal, `invalid` for
-          any other;
-        - if the trimmed text is empty and `empty` is false, or it is not empty and has fewer code points than `least`,
-          the source is not asked: its rows and what was said go, and what it says is `searched` `skipped`, `more`
-          `unknown` and the `reason` `too_short`;
-        - if it remembers an answer to this text and limit, the last one, and now is before the time until which that is fresh,
-          its rows and what it said are the source's, not old, and nothing is asked;
-        - otherwise it is due at the later of now + `wait` and the time not to ask before; where the source has a `quiet`, and
-          there was no `ask` that changed anything before this one or it was `quiet` milliseconds ago or more, now is in
-          place of now + `wait`.
-      Before any of that, where the context is not the same as it was, every source forgets every answer it remembers.
+      Absent, the context is an empty object and the limit 10. Contexts are the same when they are the same JSON value. An
+      `ask` that does not change the question does nothing, a `stop` since or not. One that does:
+        1. Where the context is not the same as it was, every source forgets every answer it remembers.
+        2. The three are the question. Then for each source in order, 3 to 8:
+        3. A number out is cancelled, it is due no longer, and the failure code goes.
+        4. Where the source keeps rows, it has rows (an array of none is rows) and the context is the same as it was, they
+           and what was said stay and the rows are old. Otherwise what it has is dropped.
+        5. If the question would be refused (section 1), the source is skipped, and the next rules are not for it: the reason
+           is `too_long` for that refusal and `invalid` for any other.
+        6. If the trimmed text is empty and `empty` is false, or is not empty and has fewer code points than `least`, the
+           source is skipped with the reason `too_short`, and the next rules are not for it.
+        7. If it remembers an answer to this text and limit, and now is before the time until which the last such is fresh,
+           that answer's rows and what it said are the source's, not old, and the next rule is not for it.
+        8. It is due at the later of two times: the time not to ask before, and now + `wait`, or now itself where the source
+           has a `quiet` and either this is the first `ask` that changed the question or the one before was `quiet`
+           milliseconds ago or more.
   wake
-      For each source in order: if it is due and now is that time or later, the session's number goes up by one, the
-      source's number out is that number, it is due no longer, it is given up at now + `give_up`, and the effect
-      is `send`, the source, the number and the question. Otherwise, if it has a number out that is given up at now or
-      before, the effect is `cancel`, the number out is cleared, its rows and what was said go, and its failure code
-      is `gave_up`. A number may be answered after that time and before the wake that sees it, and is then answered.
+      For each source in order. If it is due, and now is that time or later: the session's number goes up by one and is the
+      source's number out, it is due no longer, it is given up at now + `give_up`, and the effect is `send`, the source, the
+      number and the question. Otherwise, if it has a number out that is given up now or before now: the number is
+      cancelled, what the source has is dropped and its failure code is `gave_up`. A number may be answered after that time
+      and before the wake that sees it, and is then answered.
   answered(source, number, answer)
-      If that number is not out for that source, nothing happens. Otherwise it is cleared, and the answer's rows and all it
-      said are the source's, not old. Where the source remembers and the answer does not say `skipped`, the answer is
-      remembered last, fresh until now + `fresh`, and while there are more than `remember` the first is forgotten. The
-      answer is one section 2 has read.
+      If that number is not out for that source, nothing happens. Otherwise it is out no longer, and the answer's rows and
+      all it said are the source's, not old. Where the source remembers, the answer does not say `skipped`, and there was no
+      `forget` since the number was sent, the answer is one more that it remembers, the last, with the text and limit it
+      answered, fresh until now + `fresh`; while there are more than `remember`, the first is forgotten. The answer is one
+      that section 2 has read.
   failed(source, number, code, retry_after_ms)
-      With a `retry_after_ms` that is whole and more than 0, the source's time not to ask before is the later of what it was and now +
-      that time, whatever became of the number and whether it was ever sent, and a source that is due is due no sooner. If the
-      number is out for that source it is cleared, the rows and what was said go, and the failure code is that code.
-      Otherwise nothing else happens.
+      First, whether or not the number is out or was ever sent: with a `retry_after_ms` that is whole and more than 0, the
+      source's time not to ask before is the later of what it was and now + that many, and a source that is due is due no
+      sooner than that time. Then, if the number is out for that source, it is out no longer, what the source has is dropped
+      and its failure code is the code, or `unavailable` where that is not a string.
   retry(source)
-      As for every event of a source, one that names no source of the session does nothing. If the source has a failure code, no number out and is not due, the failure code goes and it is due at the later of
-      now and the time not to ask before. Otherwise nothing.
+      If it has a failure code, no number out and is not due: the failure code goes, and it is due at the later of now and
+      the time not to ask before.
   open
-      If there is a question, each source that has no number out, is not due and has no rows (an array of none is rows) goes
-      through the last four rules of `ask`, with now in place of now + `wait`. Its failure code goes.
+      If there is a question: for each source in order that has no number out, is not due and has no rows (an array of none
+      is rows), the failure code goes, and rules 5 to 8 of `ask` are for it, with now itself in rule 8.
   stop
-      Every number out is cancelled. Nothing is due, and every source's rows, what was said and failure code go. The question
-      stays, so the same three asked again is nothing; `open` asks them anyway. The time not
-      to ask before stays, and so does what is remembered.
+      Every number out is cancelled, nothing is due, and what every source has is dropped and its failure code goes. The
+      question, the times not to ask before and what is remembered stay.
   forget
-      Every source forgets every answer it remembers. Nothing that is shown changes.
+      Every source forgets every answer it remembers, and will not remember one to a number that is out now. What is shown,
+      due and out stays as it is.
   close
-      Every number out is cancelled, nothing is due, nothing is remembered, and rows and the rest stay as they were. No event changes anything or
-      has an effect from then on.
+      Every number out is cancelled, nothing is due and nothing is remembered; the rest stays as it was. No event changes
+      anything or has an effect from then on.
 
 9. Effects
 
@@ -198,7 +206,7 @@ PART TWO: THE SESSION
 
   A snapshot, and what an effect carries, are the caller's own: changing them changes no state.
 
-  `text`, the question's or null. `sources`, for each in order: `name`, `asking`, `rows` (an array, empty where it has none),
+  `text`, the question's, or null where there is none or it is not a string. `sources`, for each in order: `name`, `asking`, `rows` (an array, empty where it has none),
   `old`, `failed` (a code or null), and of what its answer said, `searched` and `more`, and `reason`, `as_of`, `data` and
   `total` where they were there; none of the six where nothing was said. What is said of a source goes with the rows it
   describes. The session reports facts and nothing that a person reads.

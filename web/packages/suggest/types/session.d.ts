@@ -49,6 +49,7 @@ export type Held = {
     old: boolean;
     failed: string | null;
     remembered: Remembered[];
+    forgets: boolean;
 };
 export type State = {
     sources: Source[];

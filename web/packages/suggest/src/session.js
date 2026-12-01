@@ -13,7 +13,7 @@ import { codePoints, refusal, suggestQuestion, trimmed } from "./contract.js";
 /** @typedef {{text: string, limit: number, answer: Suggested, until: number}} Remembered */
 /**
  * @typedef {{due: number | null, out: number | null, ends: number | null, not_before: number | null, rows: Suggested["rows"] | null,
- *   said: Omit<Suggested, "rows"> | null, old: boolean, failed: string | null, remembered: Remembered[]}} Held
+ *   said: Omit<Suggested, "rows"> | null, old: boolean, failed: string | null, remembered: Remembered[], forgets: boolean}} Held
  */
 /**
  * @typedef {{sources: Source[], held: Held[], question: {text: string, context: object, limit: number} | null, number: number,
@@ -26,7 +26,7 @@ import { codePoints, refusal, suggestQuestion, trimmed } from "./contract.js";
  *   | {type: "failed", source: string, number: number, code: string, retry_after_ms?: number} | {type: "retry", source: string}} Event
  */
 
-const NOTHING = { due: null, out: null, ends: null, not_before: null, rows: null, said: null, old: false, failed: null, /** @type {Remembered[]} */ remembered: [] };
+const NOTHING = { due: null, out: null, ends: null, not_before: null, rows: null, said: null, old: false, failed: null, /** @type {Remembered[]} */ remembered: [], forgets: false };
 
 /** @param {Source[]} sources @returns {State} */
 export const createState = (sources) => ({
@@ -103,7 +103,7 @@ export function step(state, event, time) {
       s.held.forEach((h, i) => {
         if (h.due !== null && now >= h.due) {
           const q = /** @type {NonNullable<State["question"]>} */ (s.question);
-          s.number += 1; h.out = s.number; h.due = null; h.ends = now + s.sources[i].give_up;
+          s.number += 1; h.out = s.number; h.due = null; h.ends = now + s.sources[i].give_up; h.forgets = false;
           sends.push({ do: "send", source: s.sources[i].name, number: s.number, question: suggestQuestion(q.text, { limit: q.limit, context: structuredClone(q.context) }) });
         } else if (h.out !== null && h.ends !== null && now >= h.ends) { cancel(i); drop(i); h.failed = "gave_up"; }
       });
@@ -122,10 +122,10 @@ export function step(state, event, time) {
       if (event.type === "answered") {
         const answer = structuredClone(event.answer), q = s.question, { remember = 0, fresh = 0 } = s.sources[i];
         answered(h, answer);
-        if (q !== null && remember > 0 && answer.searched !== "skipped") {
+        if (q !== null && remember > 0 && !h.forgets && answer.searched !== "skipped") {
           h.remembered = [...h.remembered, { text: q.text, limit: q.limit, answer, until: now + fresh }].slice(-remember);
         }
-      } else { drop(i); h.failed = event.code; }
+      } else { drop(i); h.failed = typeof event.code === "string" ? event.code : "unavailable"; }
       break;
     }
     case "retry": {
@@ -142,7 +142,7 @@ export function step(state, event, time) {
       s.held.forEach((h, i) => { cancel(i); h.due = null; drop(i); h.failed = null; });
       break;
     case "forget":
-      s.held.forEach((h) => { h.remembered = []; });
+      s.held.forEach((h) => { h.remembered = []; h.forgets = h.out !== null; });
       break;
     case "close":
       s.held.forEach((h, i) => { cancel(i); h.due = null; h.remembered = []; });
@@ -159,7 +159,7 @@ export function step(state, event, time) {
 /** @param {State} state */
 export function snapshot(state) {
   return structuredClone({
-    text: state.question === null ? null : state.question.text,
+    text: typeof state.question?.text === "string" ? state.question.text : null,
     sources: state.sources.map((source, i) => {
       const h = state.held[i];
       return { name: source.name, asking: h.due !== null || h.out !== null, rows: h.rows ?? [], old: h.old, failed: h.failed, ...(h.said ?? {}) };

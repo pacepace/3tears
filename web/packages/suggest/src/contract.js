@@ -37,12 +37,15 @@ const isObject = (x) => typeof x === "object" && x !== null && !Array.isArray(x)
 /** @param {unknown} x @returns {x is number} */
 const isCount = (x) => typeof x === "number" && Number.isInteger(x) && x >= 0;
 
+/** Whether every number in it is finite. @param {unknown} x @returns {boolean} */
+const finite = (x) => (typeof x === "number" ? Number.isFinite(x) : typeof x !== "object" || x === null || Object.values(x).every(finite));
+
 /** Why these may not be a question, or null: the first that is so. @param {string} text @param {unknown} limit @param {unknown} context */
 export function refusal(text, limit = 10, context = {}) {
   if (typeof text !== "string" || isBroken(text)) return "invalid";
   if (codePoints(text) > MAX_TEXT) return "too_long";
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) return "limit";
-  return isObject(context) && bytes(JSON.stringify(context)) <= MAX_CONTEXT_BYTES ? null : "context";
+  return isObject(context) && finite(context) && bytes(JSON.stringify(context)) <= MAX_CONTEXT_BYTES ? null : "context";
 }
 
 /**
