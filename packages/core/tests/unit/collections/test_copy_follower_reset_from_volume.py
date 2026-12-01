@@ -2322,3 +2322,52 @@ async def test_a_start_waits_for_no_load_intent_the_full_it_loaded_covers(_volum
     assert not world.follower.status().waiting_for_file
     assert world.same(_RESET)
     assert world.l3.statements[_RESET] == 0
+
+
+# --- a pass over a backlog stages a bounded part of it at a time (0.96.2) ---------------------------------------------
+
+
+async def test_a_pass_over_a_large_backlog_never_stages_more_than_its_bound_at_once(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if one pass stages a whole backlog beside the copy: cobalt prod 2026-12-01, a start's catch-up staged
+    1,276,014 rows (2,229,178 keys) at once, the serving process peaked at 10.0 GB and the pod hit its 24 GiB limit.
+    A pass takes whole states up to its bound and holds the rest at the epoch the copy holds them at (a reader is never
+    told a held state is current); the next pass takes the next, and the copy ends equal to L3, reading nothing of the
+    opted-in table from L3."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5, raising=False)
+    world = _World(_volume)
+    await world.started()
+    staged_now = 0
+    peak = 0
+    stage_rows, apply_staged = world.published.stage_rows, world.published.apply_staged
+
+    def counted_stage(stage: str, table: str, rows: Any, key: Sequence[str], **kwargs: Any) -> int:
+        nonlocal staged_now
+        staged_now += rows.num_rows
+        return int(stage_rows(stage, table, rows, key, **kwargs))
+
+    async def counted_apply(changes: Any, *, mark: int | None = None) -> int:
+        nonlocal staged_now, peak
+        peak = max(peak, staged_now)
+        applied = int(await apply_staged(changes, mark=mark))
+        staged_now = 0
+        return applied
+
+    monkeypatch.setattr(world.published, "stage_rows", counted_stage)
+    monkeypatch.setattr(world.published, "apply_staged", counted_apply)
+    for state in ("IL", "TX", "VA"):
+        world.write(_RESET, [(state, 100 + geo, geo) for geo in range(4)])
+
+    passes = 0
+    while passes < 10:
+        passes += 1
+        assert await world.follower.catch_up()
+        stamp = world.follower.status().stamp
+        if not isinstance(stamp, PartialStamp):
+            break
+        assert stamp.held, "a pass that held nothing back is the writer's stamp itself"
+    assert peak <= 5, f"{peak} rows staged at once; the bound is 5"
+    assert passes >= 3, f"one state a pass: {passes} passes"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0

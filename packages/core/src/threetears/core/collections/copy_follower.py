@@ -130,6 +130,7 @@ from threetears.core.collections.copy_key_work import (
     heard_job,
     heard_of,
     heard_schema,
+    heard_scope_counts,
     heard_scopes_job,
     heard_scopes_of,
     held_by_full,
@@ -445,6 +446,15 @@ HELD_WHILE_WAITING_CAP: Final = 500_000
 #: reports replay (2026-11-28) left 97k and 76k keys of two LSF tables out pass after pass while each load committed
 #: ~175k rows; 1,000,000 is some six such loads a scope may stay moving before its keys are read again
 KEPT_STAGE_ROWS: Final = 1_000_000
+
+#: the most keys one pass stages beside the copy (with what earlier passes left staged), counted as keys heard: past it
+#: the pass takes whole scopes (states) up to it and holds every other scope at the epoch the copy holds it at, as a
+#: write in progress's scopes are held (:meth:`CopyFollower._deferred_scopes`); the next pass, poked at once, takes the
+#: next. A scope is never split (one state of every table), so a pass stages at most this or its largest scope. Why
+#: (0.96.2, cobalt prod 2026-12-01): a start's one catch-up pass staged 1,276,014 rows (2,229,178 keys) at once; the
+#: serving process peaked at 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A load commits
+#: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change
+PASS_STAGE_KEYS: Final = 250_000
 
 #: the suffix of the stage that holds, through an apply, the keys of scopes left out of it (:meth:`CopyFollower._leave_out`)
 _KEPT_STAGE_SUFFIX: Final = "__kept"
@@ -4715,6 +4725,10 @@ class CopyFollower:
                 return True
             if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
+            # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS)
+            deferred = await self._deferred_scopes(held)
+            if deferred:
+                held = held | deferred
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
             # marks below cover them too
             while True:
@@ -4893,6 +4907,13 @@ class CopyFollower:
             self._status.applied += 1
             self._status.last_apply_seconds = time.monotonic() - began
             self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+            if deferred:
+                # the scopes held back for the bound: the next pass takes them, at once
+                log.info(
+                    "copy follower pass took part of a backlog past its bound; the next pass takes the rest",
+                    extra={"extra_data": {"mark": mark, "deferred": len(deferred), "bound": PASS_STAGE_KEYS}},
+                )
+                self._poked.set()
             for listener in tuple(self._listeners):
                 listener(label)
             # the copy is labelled and the pass's state let go: the wait for the keys made distinct holds nothing
@@ -5408,6 +5429,49 @@ class CopyFollower:
             and name not in self._staged_whole
             and not self._partitions_staged.get(name)
         )
+
+    async def _deferred_scopes(self, held: frozenset[str]) -> frozenset[str]:
+        """the scopes this pass holds back so it stages at most :data:`PASS_STAGE_KEYS` keys with what earlier passes
+        left staged: whole scopes, in order, taken while they fit (the first always, when nothing is staged, so every
+        pass moves), every other one held as a write in progress's scope is (its keys stay heard, its label at the
+        epoch the copy holds it at), for the next pass. A scope already staged is always taken with its new keys. Empty
+        when the backlog fits.
+
+        Counted from the keys heard of each table whose key names its state, one count a scope, on a thread (Arrow,
+        :func:`~threetears.core.collections.copy_key_work.heard_scope_counts`); a table of no scope, or one whose
+        state is only in its rows, is taken as before. Why: :data:`PASS_STAGE_KEYS`.
+
+        :param held: the scopes a write in progress holds
+        :ptype held: frozenset[str]
+        :return: the scopes held back
+        :rtype: frozenset[str]
+        """
+        staged = sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs)
+        columns: list[tuple[str, Any]] = []  # function-local: a batch's state column each, references
+        for name, table in self._tables.items():
+            state = self._states[name]
+            if table.scope is None or table.scope_in_key is None or state.full_after is not None:
+                continue
+            if state.whole is not None or (state.file_waits and self._light_holds(name) is None):
+                continue
+            column = table.key[table.scope_in_key]
+            columns.extend((table.scope[1], batch.column(column)) for batch in state.heard)
+        if staged + sum(len(column) for _, column in columns) <= PASS_STAGE_KEYS:
+            return frozenset()
+        counts = await asyncio.to_thread(heard_scope_counts, columns)
+        already = frozenset(scope for scopes in self._staged_scopes.values() for scope in scopes if scope is not None)
+        room = PASS_STAGE_KEYS - staged
+        took = staged > 0
+        deferred: set[str] = set()  # function-local: one a scope
+        for scope, keys in counts:
+            if scope in held or scope in already:
+                continue
+            if keys <= room or not took:
+                room -= keys
+                took = True
+            else:
+                deferred.add(scope)
+        return frozenset(deferred)
 
     def _take(
         self, held: frozenset[str], *, writing: bool
