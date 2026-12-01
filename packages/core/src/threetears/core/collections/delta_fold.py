@@ -556,7 +556,16 @@ class _Quiet:
     the log's head (:meth:`DeltaFolds._advance_quiet`) though no commit was told."""
 
 
-_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet
+@dataclass(frozen=True, slots=True)
+class _FoldNow:
+    """a copy past its held cap asked for some states of a table (:meth:`DeltaFolds.fold_states`): the next round folds
+    them whatever their share of their parts, and marks their parts current."""
+
+    table: str
+    states: frozenset[str]
+
+
+_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow
 
 
 @dataclass(frozen=True, slots=True)
@@ -803,6 +812,9 @@ class DeltaFolds:
         self._quiet_due = False
         #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
         self._quiet_task: asyncio.Task[None] | None = None
+        #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
+        #: snapshot replaced whole by the owner
+        self._forced: Mapping[str, frozenset[str]] = MappingProxyType({})
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -1379,6 +1391,32 @@ class DeltaFolds:
             )
         return True
 
+    def fold_states(self, table: str, states: frozenset[str]) -> bool:
+        """a copy's ask for some states of ``table`` (0.96.1): its next round folds their changes whatever their share
+        of their parts (decision 10's half is waived for them) and marks their parts current to the table's version
+        once nothing of them is left unfolded and no file of the table is outside the round (:func:`_current_parts`).
+        Never waits, never reads L3: the copy looks for the full and asks again until it holds them.
+
+        Why: a copy past its held cap forgets what it held and waits for these states' parts at or past the newest
+        change it heard (``CopyFollower._held_past_cap``). The fold folds a state only once its changes reach half its
+        part, and moves only the parts it folds, so that full never came: cobalt prod, 2026-12-01, lsf_county_projections
+        from 03:54 on, every scope of the reports site held.
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states, as scopes
+        :ptype states: frozenset[str]
+        :return: whether a round folds them (False: the fold has no commit told yet; the writer's start rebuilds)
+        :rtype: bool
+        :raises KeyError: when the writer does not fold the table
+        """
+        if table not in self.tables:
+            raise KeyError(table)
+        if not states:
+            return False
+        self._post(_FoldNow(table=table, states=frozenset(states)))
+        return self._term is not None or any(isinstance(command, _Told) for command in self._inbox)
+
     def confirmed(self, table: str, *, file: str, epoch: str) -> None:
         """a failed load request's file, its record naming it unconfirmed, written again by the writer from L3 and
         marked confirmed (``delta_recreate.DeltaRecreator`` tells it, ruling C of
@@ -1478,6 +1516,10 @@ class DeltaFolds:
                 self._recheck = True
             elif isinstance(command, _Quiet):
                 self._quiet_due = True
+            elif isinstance(command, _FoldNow):
+                self._forced = with_entry(
+                    self._forced, command.table, self._forced.get(command.table, frozenset()) | command.states
+                )
             else:
                 self._apply_lost(command)
         if commands:
@@ -1648,7 +1690,7 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
-            if not self._queued:
+            if not self._queued and not (self._forced and self._term is not None):
                 if self._marked and self._reader is not None:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
@@ -1658,6 +1700,7 @@ class DeltaFolds:
                     continue
                 return
             taken, self._queued = self._queued, ()
+            forced, self._forced = self._forced, MappingProxyType({})
             self._taken = tuple(taken)
             pending = self._pending
             term = self._term
@@ -1679,10 +1722,14 @@ class DeltaFolds:
                     self.retention,
                     self._folded_below(),
                     tuple((name, tuple(sorted(self._outside_round(name)))) for name in sorted(self.tables)),
+                    tuple((name, tuple(sorted(states))) for name, states in sorted(forced.items())),
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried at the next commit
                 self._queued = (*taken, *self._queued)
                 self._taken = ()
+                # a copy's ask is kept with the files: the copy asks again too, and the asks join
+                for name, states in forced.items():
+                    self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | states)
                 if isinstance(error, asyncio.CancelledError):
                     raise
                 _ROUNDS.labels(outcome="failed").inc()
@@ -4151,9 +4198,14 @@ def fold_round(
     retention: DeltaRetention,
     below: int | None,
     outside: tuple[tuple[str, tuple[str, ...]], ...],
+    forced: tuple[tuple[str, tuple[str, ...]], ...] = (),
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
+
+    A state a copy asked for (``forced``, :meth:`DeltaFolds.fold_states`) is folded whatever its share of its part, and
+    its part is marked current to the table's version once nothing of it is left unfolded and no file of the table is
+    outside the round (:func:`_current_parts`).
 
     Plain data in and out (:mod:`~threetears.core.process_workers`): names, versions and counts, never rows.
 
@@ -4185,6 +4237,8 @@ def fold_round(
     :param outside: each table's open files no round carries (:meth:`DeltaFolds._outside_round`); the shares left
         unfolded after this round are open too
     :ptype outside: tuple
+    :param forced: each table's states a copy asked to be folded now (:meth:`DeltaFolds.fold_states`), as scopes
+    :ptype forced: tuple
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -4260,6 +4314,7 @@ def fold_round(
             by_state.setdefault((share[0], share[1]), []).append(share)
     tables_now = dict(current.tables)
     outside_of = dict(outside)
+    forced_of = {table: frozenset(scopes) for table, scopes in forced}
     folded: list[tuple[str, str | None, str, int]] = []
     folded_shares: set[_Share] = set()
     named_parts: list[str] = []
@@ -4267,7 +4322,8 @@ def fold_round(
         entry = tables_now[table]
         part = next((p for p in entry.parts if p.scope == scope), None)
         held_bytes = (base / part.file).stat().st_size if part is not None else 0
-        if sum(share[4] for share in state_shares) * _DUE_OF < held_bytes * _DUE_AT:
+        due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
+        if not due and scope not in forced_of.get(table, frozenset()):
             continue
         new_part, how = _fold_state(base, config[table], scope, part, state_shares)
         if how == "reused":
@@ -4278,7 +4334,9 @@ def fold_round(
         )
         folded.append((table, scope, how, new_part.rows))
         folded_shares.update(state_shares)
-    if not folded:
+    unfolded = [share for share in shares if share not in folded_shares]
+    moved = _current_parts(tables_now, forced_of, shares, unfolded, outside_of, skip={*fresh, *renewed})
+    if not folded and not moved:
         # an orphan is no file a share, a part or the full names: swept by name, as after a publish
         unnamed = {share[2] for share in shares} | set(reused) | set(doomed) | current.files()
         return answer(
@@ -4286,7 +4344,6 @@ def fold_round(
             current.name,
             swept=sweep_orphan_delta_files(base, orphans=orphans, named=unnamed, retention=retention),
         )
-    unfolded = [share for share in shares if share not in folded_shares]
     # each table's coverage (decision 53): every file below ``below`` folded but the shares left and the files no round
     # carries. A table owed a rebuild or a recovery keeps the coverage it had: its files are not folded, and its
     # recovery reads by that coverage
@@ -4327,6 +4384,67 @@ def fold_round(
     # the folded tables' new fulls: the parts it wrote and kept, sized once each here in the worker
     full_bytes.update(_full_bytes(base, published, {table for table, _, _, _ in folded}))
     return answer("folded", published.name, folded=folded, deleted=len(deleted), swept=swept)
+
+
+def _current_parts(
+    tables: dict[str, FullTable],
+    forced: Mapping[str, frozenset[str]],
+    shares: Sequence[_Share],
+    unfolded: Sequence[_Share],
+    outside: Mapping[str, Sequence[str]],
+    *,
+    skip: Collection[str],
+) -> int:
+    """mark each part a copy asked for (``forced``) current to the newest change of its table the fold was told, in
+    ``tables`` (function-local to the round): a state with no share left unfolded holds every change of it told up to
+    then, every other state's change told being of another state. Never for a table with a file outside the round (a
+    commit not yet ended, a file waiting to be confirmed): its states are not known here, and the copy asks again at
+    its next look.
+
+    Why (0.96.1, cobalt prod 2026-12-01): a part keeps the version of its state's newest change folded, so a state no
+    load wrote lately kept lsf_county_projections' oldest version below the bar of a copy past its held cap, and its
+    wait for the full never ended (``CopyFollower._held_past_cap``).
+
+    :param tables: each table's entry, edited in place
+    :ptype tables: dict[str, FullTable]
+    :param forced: each table's states asked for
+    :ptype forced: Mapping[str, frozenset[str]]
+    :param shares: every share the round carried, folded or not: the changes told
+    :ptype shares: Sequence
+    :param unfolded: the shares left after the round
+    :ptype unfolded: Sequence
+    :param outside: each table's files no round carries
+    :ptype outside: Mapping[str, Sequence[str]]
+    :param skip: tables owed a rebuild or a recovery: left as they are
+    :ptype skip: Collection[str]
+    :return: how many parts moved
+    :rtype: int
+    """
+    moved = 0
+    for table, states in forced.items():
+        entry = tables.get(table)
+        if entry is None or table in skip or outside.get(table):
+            continue
+        left = {share[1] for share in unfolded if share[0] == table}
+        told = _newest(table, [entry.version, *(share[3] for share in shares if share[0] == table)])
+        head = split_generation_token(told)
+        parts: list[FullPart] = []
+        for part in entry.parts:
+            at = split_generation_token(part.version)
+            if (
+                part.scope in states
+                and part.scope not in left
+                and head is not None
+                and at is not None
+                and at[0] == head[0]
+                and at[1] < head[1]
+            ):
+                parts.append(replace(part, version=told))
+                moved += 1
+            else:
+                parts.append(part)
+        tables[table] = replace(entry, parts=tuple(parts))
+    return moved
 
 
 def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> tuple[tuple[str, int], ...]:

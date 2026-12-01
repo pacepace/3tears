@@ -59,6 +59,16 @@ it, with no write begun; the copy reads nothing from L3 and waits for that full.
 (the copy asks again). An older writer refuses the request too (it names no file): the copy asks again, and the newer
 writer answers it.
 
+**Some states now** (0.96.1). A copy past its held cap waits for the full of only the states the changes it forgot
+touched, at or past the newest change it heard (``CopyFollower._held_past_cap``), and asks the writer for them through
+the same request, ``{"table": ..., "want": "full", "states": [...], "at": ...}``
+(:meth:`DeltaRecreateRequester.full_of_states`). The writer's fold folds those states in its next round whatever their
+share of their parts, and marks their parts current to the table's version
+(:meth:`~threetears.core.collections.delta_fold.DeltaFolds.fold_states`); answered ``recovering``. Never L3. A writer
+older than 0.96.1 reads it as an ask for the table's full and answers ``present``; the copy asks again. Why: the fold
+folds a state only once its changes reach half its part, so the full such a copy waited for never came (cobalt prod,
+2026-12-01: lsf_county_projections past the cap at 539,090 held changes, the reports site held from 03:54 on).
+
 Counted (``delta_file_recreations_total`` by outcome, ``delta_file_recreate_keys_read_total``,
 ``delta_full_requests_total``) and logged at WARNING.
 """
@@ -204,12 +214,17 @@ class _Request:
     :ivar file: the file's name under the delta files' directory, as the epoch's record names it; empty for a full
     :ivar epoch: the epoch whose record names it; empty for a full
     :ivar full: whether the copy asks for the table's full (module docstring, "No full at all")
+    :ivar states: for a full, the states the copy asks to be folded now (module docstring, "Some states now"); empty
+        for the table's full as before. A writer older than 0.96.1 ignores it and answers for the table's full
+    :ivar at: beside ``states``, the generation the copy needs their parts current to (for the log)
     """
 
     table: str
     file: str
     epoch: str
     full: bool = False
+    states: tuple[str, ...] = ()
+    at: str = ""
 
     def encode(self) -> bytes:
         """the request's body: JSON.
@@ -217,6 +232,9 @@ class _Request:
         :return: the bytes
         :rtype: bytes
         """
+        if self.full and self.states:
+            body = {"table": self.table, "want": _WANT_FULL, "states": list(self.states), "at": self.at}
+            return json.dumps(body).encode()
         if self.full:
             return json.dumps({"table": self.table, "want": _WANT_FULL}).encode()
         return json.dumps({"table": self.table, "file": self.file, "epoch": self.epoch}).encode()
@@ -239,7 +257,14 @@ class _Request:
             table = body.get("table")
             if not isinstance(table, str) or not table:
                 raise ValueError(f"a request for a full names a table, as text: got {body!r}")
-            return cls(table=table, file="", epoch="", full=True)
+            states, at = body.get("states", []), body.get("at", "")
+            if (
+                not isinstance(states, list)
+                or not all(isinstance(s, str) and s for s in states)
+                or not isinstance(at, str)
+            ):
+                raise ValueError(f"a request for a full's states names them, and the generation, as text: got {body!r}")
+            return cls(table=table, file="", epoch="", full=True, states=tuple(sorted(set(states))), at=at)
         fields = [body.get(name) if isinstance(body, dict) else None for name in ("table", "file", "epoch")]
         if not all(isinstance(value, str) and value for value in fields):
             raise ValueError(f"a recreate request names a table, a file and an epoch, as text: got {body!r}")
@@ -333,6 +358,25 @@ class _ConfirmedFolds(Protocol):
 
 
 @runtime_checkable
+class _StatesFolds(Protocol):
+    """the writer's fold, asked to fold some states of a table now (0.96.1, module docstring "Some states now"):
+    :meth:`~threetears.core.collections.delta_fold.DeltaFolds.fold_states` is the fold's own.
+    """
+
+    def fold_states(self, table: str, states: frozenset[str]) -> bool:
+        """set the next round to fold the states and mark their parts current; never waits.
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states, as scopes
+        :ptype states: frozenset[str]
+        :return: whether a round folds them
+        :rtype: bool
+        """
+        ...
+
+
+@runtime_checkable
 class _WriterLiveness(Protocol):
     """whether a loading writer is gone, by its beat's key: :class:`~threetears.core.collections.lost_writes
     .WriterBeats` is the one the platform keeps.
@@ -421,6 +465,8 @@ class DeltaRecreator:
         :raises Exception: what the recreation raised (framed back likewise)
         """
         request = _Request.decode(payload)
+        if request.full and request.states:
+            return (await self.full_of_states(request.table, frozenset(request.states), at=request.at)).encode()
         if request.full:
             return (await self.full(request.table)).encode()
         return (await self.recreate(request.table, request.file, request.epoch)).encode()
@@ -455,6 +501,32 @@ class DeltaRecreator:
         # the outcome word, then the rebuild's step on a line of its own (_PROGRESS_SEPARATOR): the copy says it in its
         # waiting status (DeltaRecreateRequester._asked)
         return outcome.value if progress is None else f"{outcome.value}{_PROGRESS_SEPARATOR}{progress}"
+
+    async def full_of_states(self, table: str, states: frozenset[str], *, at: str = "") -> str:
+        """a copy's ask for some states of ``table`` (module docstring, "Some states now"): the fold is set to fold them
+        now and mark their parts current; never waits for that publish, never reads L3. A fold that cannot is answered
+        as a full of the whole table is (:meth:`full`).
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states, as scopes
+        :ptype states: frozenset[str]
+        :param at: the generation the copy needs them current to, for the log
+        :ptype at: str
+        :return: ``recovering`` (the fold folds them; the copy waits for them), or :meth:`full`'s answer
+        :rtype: str
+        :raises ValueError: when the ask is refused (:meth:`full`)
+        """
+        folds = self._folds if isinstance(self._folds, _StatesFolds) else self._recovery
+        if table not in self._tables or not isinstance(folds, _StatesFolds) or not folds.fold_states(table, states):
+            return await self.full(table)
+        _FULL_ASKS.labels(table=table, outcome=_Outcome.RECOVERING.value).inc()
+        log.warning(
+            "a copy past its held cap asked for some states of a table: the writer's fold folds them now and marks "
+            "their parts current, with no L3 read",
+            extra={"extra_data": {"table": table, "states": len(states), "at": at}},
+        )
+        return _Outcome.RECOVERING.value
 
     async def recreate(self, table: str, file: str, epoch: str) -> str:
         """recreate one epoch's file once: a request for it while it is being recreated waits for that recreation.
@@ -932,6 +1004,23 @@ class DeltaRecreateRequester:
         :rtype: str
         """
         return await self._asked(_Request(table=table, file="", epoch="", full=True))
+
+    async def full_of_states(self, table: str, states: frozenset[str], at: str) -> str:
+        """ask once that the writer fold some states of ``table`` now and mark their parts current (module docstring,
+        "Some states now"); a writer older than 0.96.1 answers as for the table's full.
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states, as scopes
+        :ptype states: frozenset[str]
+        :param at: the generation the copy needs their parts current to
+        :ptype at: str
+        :return: ``recovering``, ``present``, ``no_writer`` or ``failed``
+        :rtype: str
+        """
+        return await self._asked(
+            _Request(table=table, file="", epoch="", full=True, states=tuple(sorted(states)), at=at)
+        )
 
     async def _asked(self, request: _Request) -> str:
         """send one request and read the writer's answer.
