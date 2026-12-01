@@ -361,6 +361,50 @@ async def test_a_state_a_copy_asks_for_folds_now_and_its_part_is_current_to_the_
     await writer.folds.close()
 
 
+async def _tails_open(tmp_path: Path, workers: ProcessWorkers) -> tuple[_Writer, FullPart, FullPart]:
+    """a writer whose two states each hold a part and a small change since, neither due (decision 10): the full a
+    copy would start from has both tails open. The two parts, as folded."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))
+    tx, va = _part(tmp_path, "votes", "state:TX"), _part(tmp_path, "votes", "state:VA")
+    assert tx is not None and va is not None
+    await writer.commit(_votes("TX", range(1), 99))
+    await writer.commit(_votes("VA", range(1), 99))
+    assert _part(tmp_path, "votes", "state:TX") == tx and _part(tmp_path, "votes", "state:VA") == va
+    assert len(writer.folds.unfolded) == 2, "both small changes are open"
+    return writer, tx, va
+
+
+def _current_to_the_head(tmp_path: Path, writer: _Writer) -> None:
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    versions = {part.scope: part.version for part in manifest.tables["votes"].parts}
+    head = f"inc:{len(writer.files)}"
+    assert versions == {"state:TX": head, "state:VA": head}, f"a start would apply deltas: {versions}"
+    assert not writer.folds.unfolded, "no delta is left open"
+    for state in ("TX", "VA"):
+        part = _part(tmp_path, "votes", f"state:{state}")
+        assert part is not None
+        assert {"state": state, "geo_id": 0, "votes": 99, "note": "n"} in _part_rows(tmp_path, part)
+
+
+async def test_a_writer_letting_go_of_the_lease_folds_every_open_delta_so_a_start_applies_none(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer that stops writing leaves its states' tails open (decision 10's half rule): the next copy's
+    start then walks and stages every open delta. Cobalt prod 2026-12-01: data updates frozen at 04:56, 21 deltas open,
+    lsf_projections' parts at 10520-11106 against the head 11304, and a start staged 2,229,178 keys (343 s + 168 s)
+    before its copy was current. The quiet fold at the writer's let-go leaves every part current to the head."""
+    writer, _tx, _va = await _tails_open(tmp_path, workers)
+
+    assert await writer.folds.fold_open()
+
+    _current_to_the_head(tmp_path, writer)
+    await writer.folds.close()
+
+
 def _unfolded(metric: str, table: str = "votes") -> float | None:
     return REGISTRY.get_sample_value(f"delta_fold_unfolded_{metric}", {"table": table})
 

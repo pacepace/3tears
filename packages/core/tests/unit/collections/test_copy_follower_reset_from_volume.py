@@ -2188,3 +2188,137 @@ async def test_a_start_from_the_full_stages_and_applies_one_table_at_a_time(
     assert world.same()
     assert world.l3.statements[_RESET] == 0 and world.l3.statements[_OTHER] == 0
     assert peak == len(reset_rows), f"{peak} rows staged at once; the largest table is {len(reset_rows)}"
+
+
+# --- a load's unconfirmed file with no writer to ask (0.96.2) ---------------------------------------------------------
+
+
+class _NoWriter:
+    """the copy's ask to recreate a file while no writer holds the lease (data updates frozen): every ask answered
+    ``no_writer``, each kept."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str, str]] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        self.asked.append((table, file, epoch))
+        return "no_writer"
+
+
+def _committed_load(world: _World, state: str, rows: list[tuple[str, int, int]]) -> str:
+    """a load that committed: its intent record (:func:`_intent`), L3 changed as its file says (the state's rows
+    replaced), then the hub's confirmed record naming the same file. Its file."""
+    _intent(world, _RESET, state, rows)
+    file = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert file is not None
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", [state])  # noqa: S608
+    world.l3.put(_RESET, rows)
+    world.log.clear(_RESET, [{"state": state}], file)
+    world.lock.commit(f"state:{state}")
+    return file
+
+
+async def _no_file_waits(world: _World) -> None:
+    for _ in range(500):
+        if not world.follower.status().waiting_for_file:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"still waiting: {world.follower.status().waiting_for_file}")
+
+
+async def test_a_start_with_no_writer_applies_committed_loads_from_their_later_records_with_no_ask_and_no_cap(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a start's catch-up waits for the writer to confirm a load's intent whose file a later record of the
+    same walk names. Cobalt prod 2026-12-01: a reports pod started while data updates were frozen (no lease holder)
+    asked 6,761 times over 1,627 such files, every answer no_writer, until 500,000 held changes tripped the cap: 17.5
+    minutes to Ready. The later record applies the file alone: no ask, no wait, no cap, nothing from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _NoWriter()
+    world = _World(_volume, recreate=asks)
+    rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
+    for name in (_RESET, _OTHER, _PLAIN):
+        world.l3.put(name, rows)
+    publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
+    for load in range(6):
+        state = ("VA", "IL")[load % 2]
+        _committed_load(world, state, [(state, 100 + load, load), (state, 200 + load, load)])
+
+    await world.follower.start()
+    assert await world.follower.catch_up(), world.follower.status()
+
+    assert asks.asked == [], f"asked a writer that is not there: {asks.asked[:3]}"
+    assert not world.follower.status().waiting_for_file
+    assert _RESET not in world.follower.status().waiting_for_full, "the held cap tripped"
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_a_copy_waiting_on_a_loads_intent_with_no_writer_ends_the_wait_once_a_later_record_names_its_file(
+    _volume: Path,
+) -> None:
+    """Flips if a copy waiting for a load's unconfirmed file waits for a writer's ``superseded`` when none answers:
+    the log it follows names the file in a later record, which applies it alone (the writer's own rule, judged here
+    from the log, never L3). Waits otherwise until the held cap (cobalt prod 2026-12-01)."""
+    asks = _NoWriter()
+    world = _World(_volume, recreate=asks)
+    await world.started()
+    loaded = [("VA", 300, 3), ("VA", 301, 4)]
+    _intent(world, _RESET, "VA", loaded)
+    file = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert file is not None
+    await world.follower.catch_up()
+    for _ in range(500):
+        if asks.asked:
+            break
+        await asyncio.sleep(0.01)
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET], "a load in flight is waited for"
+
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = 'VA'")  # noqa: S608
+    world.l3.put(_RESET, loaded)
+    world.log.clear(_RESET, [{"state": "VA"}], file)
+    world.lock.commit("state:VA")
+    await world.follower.catch_up()
+    await _no_file_waits(world)
+    assert await world.follower.catch_up()
+
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_a_start_waits_for_no_load_intent_the_full_it_loaded_covers(_volume: Path) -> None:
+    """Flips if a start waits for the writer to confirm a load's file the full it loaded already covers by name
+    (decision 53): the change is in the copy, and with no writer the wait never ends but at the held cap."""
+    asks = _NoWriter()
+    world = _World(_volume, recreate=asks)
+    rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
+    for name in (_RESET, _OTHER, _PLAIN):
+        world.l3.put(name, rows)
+    loaded = [("VA", 400, 1), ("VA", 401, 2)]
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": "VA"}])
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in loaded], list(_NAMES))
+    file = write_delta_file(_volume, delta, "v5-load")
+    intent = world.log.intent(_RESET, [{"state": "VA"}], file, _LOADER)
+    world.lock.commit("state:VA")
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = 'VA'")  # noqa: S608
+    world.l3.put(_RESET, loaded)
+    held = [r for r in rows if r[0] == "IL"]
+    # VA's part folded the load (at its epoch), IL's is older: the copy catches up from IL's and walks the intent
+    entry = FullTable(
+        version=intent,
+        parts=(
+            write_full_part(_volume, _RESET, "state:IL", _part_rows(held), "inc:1"),
+            write_full_part(_volume, _RESET, "state:VA", _part_rows(loaded), intent),
+        ),
+        folded_below=6,
+    )
+    publish_full_manifest(_volume, term=1, tables={_RESET: entry, _OTHER: _entry(_volume, _OTHER, rows, "inc:1")})
+
+    await world.follower.start()
+    assert await world.follower.catch_up(), world.follower.status()
+
+    assert asks.asked == []
+    assert not world.follower.status().waiting_for_file
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0

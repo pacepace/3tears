@@ -132,6 +132,8 @@ __all__ = [
     "recordable_scopes",
     "EVERY_STATE_NAMED",
     "complete_scopes",
+    "names_file_after",
+    "superseded_intents",
     "walk_by_count",
     "read_changes",
     "advance_recording",
@@ -509,6 +511,52 @@ def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
         return None
     named = tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
     return named or None
+
+
+def names_file_after(changes: Iterable[EpochChange], file: str, epoch: str) -> bool:
+    """whether a record among ``changes`` other than ``epoch``'s names ``file`` (confirmed or not): the rule a load's
+    intent record is superseded by (module docstring, the intent record). The one definition the writer's answer
+    (``delta_recreate``) and a copy judging it itself (``CopyFollower``, the registry's walk) share.
+
+    :param changes: records of the table after ``epoch``, as a walk of the log gives them
+    :ptype changes: Iterable[EpochChange]
+    :param file: the intent's file
+    :ptype file: str
+    :param epoch: the intent's epoch
+    :ptype epoch: str
+    :return: whether one does
+    :rtype: bool
+    """
+    return any(change.delta_file == file and change.token != epoch for change in changes)
+
+
+def superseded_intents(changes: Sequence[EpochChange]) -> frozenset[str]:
+    """the epochs of the load intent records in one walk of a table's log that a later record of the same walk names
+    the file of (:func:`names_file_after`): each is applied by that later record alone, so a reader skips it and waits
+    for nobody.
+
+    Why (0.96.2, cobalt prod 2026-12-01): a reports pod started while data updates were frozen (no writer holds the
+    lease) and its catch-up walked 1,627 intent records whose loads had committed, each superseded by the hub's
+    confirmed record later in the same walk. Each was told to the copy as a wait for the writer's confirmation, asked
+    6,761 times, every answer ``no_writer``, until 500,000 held changes tripped the cap and reloaded 50 states: 17.5
+    minutes to Ready. The walk already holds the superseding record; nothing more is read.
+
+    :param changes: one walk's records of a table, in order
+    :ptype changes: Sequence[EpochChange]
+    :return: the superseded intents' epochs
+    :rtype: frozenset[str]
+    """
+    last: dict[str, int] = {}  # function-local: each file's last index in the walk
+    for index, change in enumerate(changes):
+        if change.delta_file is not None:
+            last[change.delta_file] = index
+    return frozenset(
+        change.token
+        for index, change in enumerate(changes)
+        if change.unconfirmed_writer is not None
+        and change.delta_file is not None
+        and last.get(change.delta_file, index) > index
+    )
 
 
 def recordable_scopes(scopes: Iterable[str]) -> list[str] | None:

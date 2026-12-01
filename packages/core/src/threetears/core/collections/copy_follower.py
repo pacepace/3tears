@@ -179,9 +179,9 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
-from threetears.core.collections.epoch_change import EpochChangeReader, read_changes
+from threetears.core.collections.epoch_change import EpochChangeReader, names_file_after, read_changes
 from threetears.core.collections.generation import split_generation_token
-from threetears.core.collections.registry import CacheInvalidationMessage, WantedFile
+from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
 from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, WHOLE_RELOADS
 from threetears.core.collections.volume_fulls import (
@@ -416,6 +416,13 @@ _READ_ONCE_ANSWERED: Final = frozenset({"key_not_in_file", "file_unconfirmed"})
 #: the writer's answer to a wait for a load's intent record that a later record of the table names the same file in:
 #: the wait ends with nothing heard, and that later record alone applies the file, once (``delta_recreate``)
 _SUPERSEDED: Final = "superseded"
+
+#: the answers that say no writer confirmed anything: after one, a copy waiting for a load's unconfirmed file judges it
+#: itself from what it already has (:meth:`CopyFollower._confirmed_here`). Why (0.96.2, cobalt prod 2026-12-01): with
+#: data updates frozen no writer holds the lease, and a start waited for 1,627 such files, 6,761 asks all answered
+#: ``no_writer``, though the log named every one in a later record and the files were on the volume: 17.5 min to Ready,
+#: ended only by the held cap
+_NO_WRITER_ANSWERS: Final = frozenset({"no_writer", "failed"})
 
 #: how often a table waiting for a delta file looks for it again, besides when the writer answers (seconds)
 FILE_POLL_SECONDS: Final = 5.0
@@ -1220,6 +1227,9 @@ class _FileWait:
     answer: str | None = None
     scopes: frozenset[str] | None = None
     prefixes: tuple[Mapping[str, str], ...] = ()
+    #: for a load's unconfirmed file judged here with no writer (:meth:`CopyFollower._confirmed_here`), the head of the
+    #: table's log it was judged to: walked again only once the head moves
+    judged_to: str | None = None
 
     def say(self) -> str:
         """the wait, for the status.
@@ -2421,6 +2431,10 @@ class CopyFollower:
         #: load, then the newest epoch applied of the state; :data:`_VERSION_UNKNOWN` once a change of it applied with
         #: no epoch. A table read whole or by partition since its load holds none (:meth:`_hold_state_versions`)
         self._state_versions: Mapping[str, Mapping[str | None, str]] = frozen()
+        #: for each opted-in table loaded whole from a full, that full's manifest entry (read-only): the delta files it
+        #: covers by name hold changes the copy already has, so a load's unconfirmed file among them is waited for by
+        #: nobody (:meth:`_file_wanted`, 0.96.2)
+        self._loaded_entries: Mapping[str, FullTable] = frozen()
 
     # --- each table's state: one record a table, replaced whole ------------------------------------------------------
 
@@ -2983,6 +2997,15 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        if file.why == UNCONFIRMED_FILE_WAIT and self._covered_here(table, file.file):
+            # the full this copy loaded the table from holds the load's change (it covers the file by name, decision
+            # 53): nothing is waited for, nobody asked. Why: confirming it is the writer's only while a full does not
+            # hold it already; a start with no writer waited here for ever (0.96.2, _NO_WRITER_ANSWERS)
+            log.info(
+                "a load's unconfirmed file is covered by the full the copy loaded: not waited for",
+                extra={"extra_data": {"table": table, "file": file.file, "epoch": file.epoch}},
+            )
+            return
         # the states the record names its commit touched (a commit too big to list): read-only, carried to the wait
         scopes = frozenset(file.scopes) if file.scopes is not None else None
         if file.keys_unknown and self._fulls is not None and table in self._fulls.tables:
@@ -3587,6 +3610,9 @@ class CopyFollower:
         self._registry.generation_marks.adopt_generation(table, floor)
         self._current_marks = with_entry(self._current_marks, table, floor)
         self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
+        if table in found.entries:
+            # the table whole from this full: what it covers by name is in the copy
+            self._loaded_entries = with_entry(self._loaded_entries, table, found.entries[table])
         label = self._status.stamp
         self._stamp(mark, label, self._current_marks)
         # one record: what was heard while it waited, past the full, with what was heard since the snapshot after it,
@@ -3896,11 +3922,17 @@ class CopyFollower:
                         # a file that reads and lacks a key is read again only once the writer answered for it
                         reach, why = await self._look_for(table, wait)
                     answer = wait.answer
+                    judged_to = wait.judged_to
                     if reach is None and self._recreate is not None and wait.answer not in _ANSWERED:
                         answer = await self._ask(table, wait)
+                    if reach is None and wait.why == UNCONFIRMED_FILE_WAIT and answer in _NO_WRITER_ANSWERS:
+                        # no writer confirms it: judged here, from the full loaded and the log, never L3
+                        judged, judged_to = await self._confirmed_here(table, wait)
+                        if judged:
+                            answer = _SUPERSEDED
                     async with self._lock:
                         await self._drained()
-                        answered = self._file_looked(table, wait, reach, why, answer) or answered
+                        answered = self._file_looked(table, wait, reach, why, answer, judged_to) or answered
                 if not answered:
                     return False
 
@@ -3908,7 +3940,13 @@ class CopyFollower:
         await retry_until_done(looked, first_delay=self._file_poll_seconds, max_delay=self._file_poll_seconds)
 
     def _file_looked(
-        self, table: str, wait: _FileWait, reach: _WaitedReach | None, why: str, answer: str | None
+        self,
+        table: str,
+        wait: _FileWait,
+        reach: _WaitedReach | None,
+        why: str,
+        answer: str | None,
+        judged_to: str | None = None,
     ) -> bool:
         """what a look at a waited-for file found, judged by the owner: discarded when the wait was ended or replaced
         meanwhile (a reset's full replaced the table), else the file's reach heard and the wait ended, or the wait
@@ -3922,8 +3960,10 @@ class CopyFollower:
         :ptype reach: _WaitedReach | None
         :param why: why it is waited for now
         :ptype why: str
-        :param answer: the writer's answer now
+        :param answer: the writer's answer now (``superseded`` too when judged here, :meth:`_confirmed_here`)
         :ptype answer: str | None
+        :param judged_to: the head of the log a load's unconfirmed file was judged to here, if it was
+        :ptype judged_to: str | None
         :return: whether the writer answered this look so that the files are read again at once
         :rtype: bool
         """
@@ -3940,7 +3980,7 @@ class CopyFollower:
             self._file_read(table, wait.file, why="the file reads")
             return False
         asked = answer != wait.answer
-        new = replace(wait, why=why, answer=answer)
+        new = replace(wait, why=why, answer=answer, judged_to=judged_to if judged_to is not None else wait.judged_to)
         answered = asked and new.watch and answer in _ANSWERED
         recovering = new.watch or new.why == "record_missing"
         covered = answer == "covered"
@@ -3963,6 +4003,58 @@ class CopyFollower:
             self._put(table, replace(self._states[table], file_waits=with_entry(waits, wait.file, new)))
         self._say_file_waits(table)
         return answered
+
+    def _covered_here(self, table: str, file: str) -> bool:
+        """whether the full this copy loaded ``table`` whole from covers ``file`` by name (decision 53): its change is
+        in the copy already.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the delta file, under the root
+        :ptype file: str
+        :return: whether it is covered
+        :rtype: bool
+        """
+        entry = self._loaded_entries.get(table)
+        return entry is not None and entry.covers(file)
+
+    async def _confirmed_here(self, table: str, wait: _FileWait) -> tuple[bool, str | None]:
+        """judge a load's unconfirmed file with no writer to ask (0.96.2): it needs no confirmation when the full the
+        copy loaded covers it (:meth:`_covered_here`), or when a later record of the table names the same file (the
+        writer's own rule, :func:`~threetears.core.collections.epoch_change.names_file_after`: that record alone applies
+        it). Read from the epoch log (NATS) from the wait's epoch to the head, once a head; never L3. A load that may
+        have failed part way, named by no later record, still waits for a writer to confirm it (ruling C of
+        2026-11-23).
+
+        :param table: the table
+        :ptype table: str
+        :param wait: the wait, for a load's unconfirmed file
+        :ptype wait: _FileWait
+        :return: whether it needs no confirmation; and the head judged to (None when the log was not walked)
+        :rtype: tuple[bool, str | None]
+        """
+        if self._covered_here(table, wait.file):
+            return True, wait.judged_to
+        if self._changes is None:
+            return False, wait.judged_to
+        try:
+            head = await self._generation(table)
+            if head is None or head == wait.epoch or head == wait.judged_to:
+                return False, wait.judged_to
+            walk = await self._changes.changes_after(table, wait.epoch, head)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - judged again at the next look, said
+            contain(exc, log=log, what="a copy could not walk the log for a load's unconfirmed file; it looks again")
+            return False, wait.judged_to
+        if names_file_after(walk.changes, wait.file, wait.epoch):
+            log.warning(
+                "no writer answered for a load's unconfirmed file, and a later record of the table names it: that "
+                "record alone applies it",
+                extra={"extra_data": {"table": table, "file": wait.file, "epoch": wait.epoch}},
+            )
+            return True, head
+        return False, head
 
     async def _look_for(self, table: str, wait: _FileWait) -> tuple[_WaitedReach | None, str]:
         """read a waited-for file off the volume on a thread: its checksum over every byte, its key columns decoded, and
@@ -4325,6 +4417,7 @@ class CopyFollower:
         self._stamp(self._mark, None, marks)
         self._current_marks = frozen(marks)
         self._state_versions = frozen({name: frozen(held) for name, held in full.versions.items()})
+        self._loaded_entries = frozen(full.entries)
         for name, mark in marks.items():
             self._registry.generation_marks.adopt_generation(name, mark)
         for name in sorted(full.marks):

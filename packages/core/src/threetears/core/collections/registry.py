@@ -34,6 +34,7 @@ from threetears.core.collections.epoch_change import (
     EpochWalk,
     complete_scopes,
     key_text,
+    superseded_intents,
     walk_by_count,
 )
 from threetears.core.collections.generation import (
@@ -1217,6 +1218,16 @@ class CollectionRegistry:
         hole: tuple[str, str] | None = None if walk.complete else (walk.first_missing or token, walk.reason)
         reached: str | None = None
         applied_any = False
+        # a load's intent record whose file a later record of this walk names is applied by that record alone: never
+        # told as a wait for the writer's confirmation, which a start with no writer (data updates frozen) waited out
+        # until the held cap tripped (superseded_intents' why: 1,627 such waits, 17.5 min to Ready, 2026-12-01)
+        superseded = superseded_intents(walk.changes)
+        if superseded:
+            log.info(
+                "a catch-up skipped load intent records a later record of the walk names the file of: each is applied "
+                "by that record alone",
+                extra={"extra_data": {"table": table_name, "intents": len(superseded)}},
+            )
         for index, change in enumerate(walk.changes):
             if index:
                 # a walk of many records yields between them, so the loop answers everything else between: each
@@ -1230,6 +1241,13 @@ class CollectionRegistry:
                 # no epoch, each re-read from L3). Safe only because a cleanup commit is ONLY cleanup: a transaction
                 # mixing a cleanup delete with any other write is refused on both sides (CallerTransaction, the hub's
                 # broker; broker_generation.cleanup_mix_refusal)
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
+                continue
+            if change.token in superseded and not marks.heard_in_full(table_name, change.token):
                 if hole is None:
                     reached = change.token
                 marks.applied(table_name, change.token)

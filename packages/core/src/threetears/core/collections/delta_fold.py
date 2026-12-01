@@ -473,6 +473,10 @@ _ONE_AT_A_TIME: Final = RebuildConcurrency(tables=1, streams=1)
 _DUE_AT: Final = 1
 _DUE_OF: Final = 2
 
+#: the state a quiet fold (:meth:`DeltaFolds.fold_open`) asks for in :attr:`_FoldNow.states`: every state of the table,
+#: whatever its share of its part. No product scope (``state:``, ``race:``) begins with a NUL
+_EVERY_STATE: Final = "\x00every state"
+
 #: the start of every file the fulls write themselves (``volume_fulls``): a part named outside it is a delta file
 _FULLS_PREFIX: Final = ".fulls/"
 
@@ -1416,6 +1420,47 @@ class DeltaFolds:
             return False
         self._post(_FoldNow(table=table, states=frozenset(states)))
         return self._term is not None or any(isinstance(command, _Told) for command in self._inbox)
+
+    async def fold_open(self, *, within: float | None = None) -> bool:
+        """the quiet fold (0.96.2): fold every state's open deltas now, whatever their share of their parts, and mark
+        every part of each table current to the newest change of it told, then wait for that round. Called by the
+        writer at its last commit before it lets go of the write lease (the end of a load's holding, after which data
+        updates stay frozen until a load takes it again), so the next copy's start loads a full current to the head
+        and applies no deltas. Not by :meth:`close`: a stop inside its grace period cuts the round, and the next
+        writer re-learns what was open from the epoch log (decision 24).
+
+        Why: decision 10 folds a state only once its deltas reach half its part, so a writer that stopped writing left
+        its full with every state's tail open. Cobalt prod 2026-12-01: data updates frozen at 04:56, lsf_projections'
+        parts current to versions 10520-11106 against the head 11304, 21 deltas open; a reports pod started at 08:28
+        walked and staged 2,229,178 keys (before_stage 343 s, stage 168 s) before its copy was current. Nothing is
+        read from L3: the round folds the files told, as any round does, in the worker process.
+
+        A table with a file no round carries (a commit not yet ended, a failed load's file waiting to be confirmed)
+        keeps that state open (:func:`_current_parts`); a writer that never told a commit folds nothing.
+
+        :param within: the most seconds to wait for the round; None waits for it to end. Past it the round goes on in
+            the background (:meth:`close` cuts it)
+        :ptype within: float | None
+        :return: whether the round ended within the bound (False too when no commit was told: nothing to fold)
+        :rtype: bool
+        """
+        if self._term is None and not any(isinstance(command, _Told) for command in self._inbox):
+            return False
+        for table in sorted(self.tables):
+            self._post(_FoldNow(table=table, states=frozenset({_EVERY_STATE})))
+        log.info(
+            "the writer folds every state's open deltas before it lets go: the next start loads a full current to "
+            "the head",
+            extra={"extra_data": {"tables": len(self.tables), "unfolded": len(self.unfolded), "term": self._term}},
+        )
+        if within is None:
+            await self.wait()
+            return True
+        try:
+            await asyncio.wait_for(asyncio.shield(self.wait()), timeout=max(within, 0.0))
+        except TimeoutError:
+            return False
+        return True
 
     def confirmed(self, table: str, *, file: str, epoch: str) -> None:
         """a failed load request's file, its record naming it unconfirmed, written again by the writer from L3 and
@@ -4323,7 +4368,8 @@ def fold_round(
         part = next((p for p in entry.parts if p.scope == scope), None)
         held_bytes = (base / part.file).stat().st_size if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
-        if not due and scope not in forced_of.get(table, frozenset()):
+        asked = forced_of.get(table, frozenset())
+        if not due and scope not in asked and _EVERY_STATE not in asked:
             continue
         new_part, how = _fold_state(base, config[table], scope, part, state_shares)
         if how == "reused":
@@ -4432,7 +4478,7 @@ def _current_parts(
         for part in entry.parts:
             at = split_generation_token(part.version)
             if (
-                part.scope in states
+                (part.scope in states or _EVERY_STATE in states)
                 and part.scope not in left
                 and head is not None
                 and at is not None

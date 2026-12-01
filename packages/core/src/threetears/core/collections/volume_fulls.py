@@ -56,8 +56,9 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from threetears.observe import get_logger
@@ -971,6 +972,8 @@ class StagedFull:
         held (``keys``, which leave) and their parts' rows. Empty when each table's was applied as it was staged
         (:meth:`VolumeFulls.stage`'s ``apply_each``)
     :ivar rows: the rows staged
+    :ivar entries: the manifest's entry of each table staged (read-only): what the full covers by name
+        (:meth:`FullTable.covers`), so a copy that loaded it waits for no file it covers (0.96.2)
     """
 
     manifest: str
@@ -978,6 +981,7 @@ class StagedFull:
     marks: Mapping[str, str]
     changes: list[StagedChange]
     rows: int
+    entries: Mapping[str, FullTable] = field(default_factory=lambda: MappingProxyType({}))
 
 
 class VolumeFulls:
@@ -1118,7 +1122,14 @@ class VolumeFulls:
                 }
             },
         )
-        return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
+        return StagedFull(
+            manifest=manifest.name,
+            versions=versions,
+            marks=marks,
+            changes=changes,
+            rows=rows,
+            entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
+        )
 
     async def _stage_states(
         self,
@@ -1181,7 +1192,14 @@ class VolumeFulls:
                 "extra_data": {"manifest": manifest.name, "tables": len(changes), "states": len(states), "rows": rows}
             },
         )
-        return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
+        return StagedFull(
+            manifest=manifest.name,
+            versions=versions,
+            marks=marks,
+            changes=changes,
+            rows=rows,
+            entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
+        )
 
     def _stage_part(self, backend: FollowerStages, stage: str, table: FollowedTable, part: FullPart) -> int:
         """one part read off the volume and staged, on the caller's worker thread.
