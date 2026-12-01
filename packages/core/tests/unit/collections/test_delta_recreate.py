@@ -996,3 +996,48 @@ async def test_the_writer_answers_an_ask_for_a_full_present_or_recovering_and_re
         assert await ask.full(_RESULTS) == "failed"
     assert fulls.asked == [_RESULTS, _TALLIES]
     assert await ask.full(_RESULTS) == "no_writer"
+
+
+class _StatesFulls(_Fulls):
+    """the writer's fold as a copy past its held cap asks it (0.96.1): each ask for some states recorded."""
+
+    def __init__(self, db: _Db, volume: Path) -> None:
+        super().__init__(db, volume)
+        self.folded: list[tuple[str, frozenset[str]]] = []
+
+    def fold_states(self, table: str, states: frozenset[str]) -> bool:
+        self.folded.append((table, states))
+        return True
+
+    def confirmed(self, table: str, *, file: str, epoch: str) -> None:
+        raise AssertionError("no file is confirmed here")
+
+
+async def test_an_ask_for_some_states_reaches_the_writers_fold_and_an_older_writer_answers_it_as_a_full(
+    _volume: Path,
+) -> None:
+    """Flips if a copy's ask for some states of a table (past its held cap, 0.96.1) does not reach the writer's fold as
+    those states, is answered other than ``recovering`` once the fold folds them, or breaks a writer whose fold cannot
+    (an older writer's reads it as an ask for the table's full and answers as before; the copy asks again). Before it
+    the copy had no way to ask, and the full it waited for never came (cobalt prod, 2026-12-01)."""
+    db, log = _Db(), _Log()
+    db.insert(_RESULTS, [_row("VA", 1, 11)])
+    db.insert(_TALLIES, [_row("VA", 1, 12)])
+    bus = _Bus()
+    fulls = _StatesFulls(db, _volume)
+    ask = DeltaRecreateRequester(bus, _KEY_OF)
+    async with serving_recreates(bus, _KEY_OF, DeltaRecreator(_tables(), _L3(db), log, fulls=fulls, folds=fulls)):
+        assert await ask.full_of_states(_RESULTS, frozenset({"state:VA", "state:IL"}), "inc:9") == "recovering"
+    assert fulls.folded == [(_RESULTS, frozenset({"state:VA", "state:IL"}))]
+    assert json.loads(bus.requests[-1]) == {
+        "table": _RESULTS,
+        "want": "full",
+        "states": ["state:IL", "state:VA"],
+        "at": "inc:9",
+    }
+    older = _Fulls(db, _volume)
+    async with serving_recreates(bus, _KEY_OF, DeltaRecreator(_tables(), _L3(db), log, fulls=older)):
+        # read as an ask for the table's full: owed once (its fold publishes it), then present; the copy asks again
+        assert await ask.full_of_states(_TALLIES, frozenset({"state:VA"}), "inc:9") == "recovering"
+        assert await ask.full_of_states(_TALLIES, frozenset({"state:VA"}), "inc:9") == "present"
+    assert older.asked == [_TALLIES, _TALLIES]

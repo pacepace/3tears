@@ -19,7 +19,7 @@ def test_package_imports() -> None:
 def test_version() -> None:
     from threetears.langgraph import __version__
 
-    assert __version__ == "0.96.0"
+    assert __version__ == "0.96.1"
 
 
 def test_protocols_are_runtime_checkable() -> None:
