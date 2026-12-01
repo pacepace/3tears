@@ -119,16 +119,18 @@ element, selection or session rule is keyed on one. A row missing its `id` or `l
 | `unsure` | anything else, a bound included; `reason` says which | `unsure` |
 
 `how` is `id`, `name` (strictly equal, [T15]), `loose` (equal only when folded), or `other` (the app's own rule: a unique
-id prefix, a unique part of a title). An unknown `how` reads as `other`. A client acts on `one` only where its app lists
-that `how`; the default list is `id` and `name`, an app may list fewer (none at all, for a picker that never acts by
-name) or more, and an unknown `how` is never in it [C6]. So an app with a looser rule keeps it, in the open. Equal names
+id prefix, a unique part of a title). An unknown `how` is none of these. A client acts on `one` only where its app
+lists that `how`; the default list is `id` and `name`, an app may list fewer (none at all, for a picker that never acts
+by name) or more, and an unknown `how` is never acted on [C6]. So an app with a looser rule keeps it, in the open. A
+`one` that is not acted on is shown as an offer, as `several` of one row would be, never as nothing found, an error or
+silence; with no screen it is told as found and not acted on. Equal names
 are few, so a host reads them to the end and applies access wherever it likes; one that stops early answers `unsure`,
 never `one` or `none` [P3].
 
 **An answerer without the text tables** may resolve all the same, in this way and no other. It looks for every visible
 thing whose label, or another of its names, is equal to the typed text by Unicode's canonical caseless match (both in
 NFD, given full case folding, in NFD again), by its own runtime. Two or more are `several`. One is `one`, with
-`how` `name` only where the two texts are the same code points, and `other` otherwise. None is `none`. A runtime that
+`how` `name` only where the two texts are the same code points, and `loose` otherwise. None is `none`. A runtime that
 cannot do that folding, a database's `lower()` among them, reads candidates with what it has and compares them in code
 that can; where its candidates might leave an equal one out, it says `unsure`, never `one` or `none`.
 
@@ -168,7 +170,7 @@ readings above, none of which is "act" or "there is none" [C7]. The specificatio
 
 `step(state, event, now) -> (state, effects)`, over suggestions only. `now` is whole milliseconds from the driver's clock,
 which should be one that never goes back. The session adds an offset of its own whenever one does, so time continues
-from where it was and delays nothing but the change itself [S1, S5]. `wake_at` is in the driver's clock.
+from where it was and delays nothing but the change itself [S1, S5]. A delay needs no clock shared with the driver.
 
 | Event | Carries |
 |---|---|
@@ -177,27 +179,34 @@ from where it was and delays nothing but the change itself [S1, S5]. `wake_at` i
 | `answered` | source, number, answer |
 | `failed` | source, number, code, when to come back [S7] |
 | `retry` | source |
-| `stop` | the person has finished with the list: chose, submitted, pressed Escape, or left the box. Cancels what is waiting or out, drops the rows, and forgets the text, so the next `ask` is new |
+| `stop` | the person has finished with the list: chose, submitted, pressed Escape, or went elsewhere. Cancels what is waiting or out, drops the rows, and remembers the text: the same text is not asked again until it changes or `open` is sent |
+| `open` | the person asks for the list as it is: an arrow key, or the app's own control |
 | `close` | the box is gone. Nothing has an effect after it |
 
 Leaving a page is `stop`, not `close`: the page may come back from the browser's own cache. A driver calls `step` for one
-event at a time, and hands over every effect of it before the next; an event that arrives meanwhile waits its turn.
+event at a time, and hands over every effect of it before the next; an event that arrives meanwhile waits its turn, and
+none is lost where handing one over throws. What the session reports of a source goes with the rows it describes:
+`searched`, `reason`, `as_of` and `data`, of the rows shown and no others.
 
-Effects are `send(source, number, question)`, `cancel(source, number)` and `wake_at(time)`, the one earliest time. `wake_at`
-is sent after every event that leaves something to wait for, so a timer that fires early is set again. Numbers count up
-for the whole session and never restart, so a late answer can't be taken for a new one; an answer to a number that was
-cancelled, stopped or given up on is dropped.
+Effects are `send(source, number, question)`, `cancel(source, number)` and `wake_in(ms)`, the earliest time anything
+waits for, as a delay, replacing the one before. It is sent after every event that leaves something to wait for, so a
+timer that fires early is set again. Numbers count up for the whole session and never restart, `stop` included, so a
+late answer can't be taken for a new one; an answer to a number cancelled, stopped or given up on is dropped, and giving
+up cancels. A failure that says when to come back keeps that time, whatever became of its number, and `stop` does not
+forget it [S7].
 
-What each source sets: its wait, from the last `ask`; its least letters (letters and digits of the key, or code points
-of the trimmed text where no text layer is used, so a trailing space counts for nothing); whether empty text is asked;
-whether rows of the last answer in the same context stay while asking, marked so; and when to give up. The question
-carries the text as typed. Text over the bound is not sent, and the source answers `skipped`, `too_long`. `cancel` goes
-out when the text changes, not when the wait ends [S2]. Rows of an earlier text are gone after a failure, whatever was kept while
-asking.
+What each source sets: its wait, from the last `ask` that changed anything; its least letters (letters and digits of the
+key, or code points where no text layer is used, of the text without leading or trailing code points of the
+specification's white space list, never the runtime's trim); whether empty text is asked; whether rows of the last
+answer in the same context stay while asking, marked old; and when to give up. While its wait runs it is asking. The
+question carries the text as typed, and the bound counts its code points as sent. Text over the bound is not sent, and
+the source answers `skipped`, `too_long`. `cancel` goes out when the text changes, not when the wait ends [S2]. Old rows
+go after a failure, a `skipped` or a `stop`.
 
-**Tried**: a model of these rules and of the first ones ran 4,000 random sequences with timers firing early, the clock set
-back, late answers and stops. The first rules left a question stuck in a third of them, sent an hour late after a clock
-set back an hour, and read again after a submit. These hold, and each of five changes to them breaks one.
+**Tried**: a model of the first rules ran 4,000 random sequences with timers firing early, the clock set back, late answers
+and stops, and left a question stuck in a third of them. A model of these, driven in real time with a clock that jumps,
+holds on 3,000: none stuck, none cancelled late, none sent before its time, none after a stop, and no rows of an earlier
+text. Dropping any of three of the rules breaks one of these.
 
 A loaded list is a source that answers at once, by the text layer, near fallback included.
 
