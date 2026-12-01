@@ -178,7 +178,8 @@ async def _stream_server(events: list[dict[str, Any]], seen: list[str]) -> tuple
 
 async def _line(proc: asyncio.subprocess.Process) -> dict[str, Any]:
     assert proc.stdout is not None
-    return json.loads(await asyncio.wait_for(proc.stdout.readline(), timeout=20))
+    line: dict[str, Any] = json.loads(await asyncio.wait_for(proc.stdout.readline(), timeout=20))
+    return line
 
 
 async def test_the_command_is_a_channel_over_stdio(tmp_path: Path) -> None:

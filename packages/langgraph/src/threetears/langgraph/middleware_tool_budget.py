@@ -673,7 +673,7 @@ def _middleware_overrides(middleware: AgentMiddleware, hook: str) -> bool:
 def recursion_limit_for(
     max_tool_calls: int | None = None,
     *,
-    middleware: Sequence[AgentMiddleware] = (),
+    middleware: Sequence[AgentMiddleware[Any, Any, Any]] = (),
     margin: int = 3,
 ) -> int:
     """A ``recursion_limit`` for a ``create_agent`` graph that the tool budget can never reach.
@@ -698,7 +698,7 @@ def recursion_limit_for(
     :param max_tool_calls: the cap, for a list with no budget in it; default 16
     :ptype max_tool_calls: int | None
     :param middleware: the agent's middleware
-    :ptype middleware: Sequence[AgentMiddleware]
+    :ptype middleware: Sequence[AgentMiddleware[Any, Any, Any]]
     :param margin: slack above the worst case
     :ptype margin: int
     :return: the limit

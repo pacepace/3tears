@@ -51,8 +51,8 @@ async def store(pg_schema: tuple[str, str]) -> AsyncIterator[CollectionTurnLineS
         await conn.execute(f'SET search_path TO "{schema}", public')
         runner = MigrationRunner()
         register_turn_line(runner)
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
-        assert await runner.apply_for_agent_schema(AsyncpgStore(conn)) == 0  # type: ignore[arg-type]
+        await runner.apply_for_agent_schema(AsyncpgStore(conn))
+        assert await runner.apply_for_agent_schema(AsyncpgStore(conn)) == 0
     finally:
         await conn.close()
     pool = await asyncpg.create_pool(

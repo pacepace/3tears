@@ -24,7 +24,7 @@ through the app's own doors.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Protocol
@@ -357,7 +357,7 @@ class StreamChannel:
 
     async def follow(
         self, address: Address, *, on_open: Callable[[], Any] | None = None
-    ) -> AsyncIterator[dict[str, Any] | None]:
+    ) -> AsyncGenerator[dict[str, Any] | None]:
         """
         follow one recipient's stream: each delivery and notice as it comes, ``None`` as a keep-alive.
 
@@ -367,7 +367,7 @@ class StreamChannel:
             opening the stream sends them)
         :ptype on_open: Callable[[], Any] | None
         :return: the events
-        :rtype: AsyncIterator[dict[str, Any] | None]
+        :rtype: AsyncGenerator[dict[str, Any] | None]
         """
         with self._subscribed(address) as sub:
             if on_open is not None:

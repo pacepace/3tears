@@ -99,7 +99,8 @@ class TestAStreamedReply:
         heard: list[str] = []
 
         class _Tokens(AsyncCallbackHandler):
-            async def on_llm_new_token(self, token: str, **kwargs: Any) -> None:
+            async def on_llm_new_token(self, token: str | list[str | dict[str, Any]], **kwargs: Any) -> None:
+                assert isinstance(token, str)
                 heard.append(token)
 
         wire = ChatCompletionsWire(deltas=text_deltas(*_PARTS))

@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Protocol, Union, runtime_checkable
 from uuid import UUID
@@ -1272,7 +1272,7 @@ class PendingInterrupt:
     value: Any
 
 
-async def detect_interrupts(compiled_graph: Any, config: dict[str, Any]) -> list[PendingInterrupt]:
+async def detect_interrupts(compiled_graph: Any, config: Mapping[str, Any]) -> list[PendingInterrupt]:
     """return every interrupt the graph is paused on, each with its id; empty when it is not paused.
 
     the id-carrying twin of :func:`detect_interrupt`, which keeps its contract (one value, a list of
@@ -1283,7 +1283,7 @@ async def detect_interrupts(compiled_graph: Any, config: dict[str, Any]) -> list
     :param compiled_graph: the compiled LangGraph (may expose ``aget_state`` / ``checkpointer``)
     :ptype compiled_graph: Any
     :param config: the LangGraph runtime config (carries the thread id)
-    :ptype config: dict[str, Any]
+    :ptype config: Mapping[str, Any]
     :return: the pending interrupts in the snapshot's order; empty when the graph completed or has no checkpointer
     :rtype: list[PendingInterrupt]
     :raises Exception: re-raises a checkpointer-backed ``aget_state`` failure (never swallowed)

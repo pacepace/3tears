@@ -139,6 +139,7 @@ class TestReopen:
 
         second = await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), value="only 7")
         assert second.settled and second.request.revision == 1
+        assert second.request.outcome is not None
         assert [item["value"] for item in second.request.outcome["answers"]] == ["only 7"]
         # its paused turn resumed when it first settled: a second resume would replay it
         assert second.resume is None
@@ -209,6 +210,7 @@ class TestReopen:
         assert not half.settled
         whole = await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), value="a2")
         assert whole.settled
+        assert whole.request.outcome is not None
         assert sorted(item["value"] for item in whole.request.outcome["answers"]) == ["a2", "b2"]
 
 
@@ -304,6 +306,7 @@ class TestAnswerDetails:
         tapped = {"picks": [{"tile": 3, "note": "hand looks off"}], "marks": []}
         result = await broker.answer(_CUSTOMER, request.request_id, _person(_ALICE), details=tapped)
         assert result.settled
+        assert result.request.outcome is not None
         (answer,) = result.request.outcome["answers"]
         assert answer["details"] == tapped and answer["value"] is None and answer["text"] is None
 
@@ -322,5 +325,6 @@ class TestAnswerDetails:
         result = await broker.answer(
             _CUSTOMER, request.request_id, _person(_ALICE), value=True, text="yes, and 7", details={"marks": [1]}
         )
+        assert result.request.outcome is not None
         (answer,) = result.request.outcome["answers"]
         assert (answer["value"], answer["text"], answer["details"]) == (True, "yes, and 7", {"marks": [1]})

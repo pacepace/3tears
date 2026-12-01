@@ -17,6 +17,7 @@ pytest.importorskip("langchain_claude_code")
 pytest.importorskip("claude_agent_sdk")
 
 from claude_agent_sdk import AssistantMessage, ResultMessage, StreamEvent, TextBlock, ToolUseBlock  # noqa: E402
+from langchain_core.messages import AIMessageChunk  # noqa: E402
 
 from threetears.models import DEFAULT_CHAT_MODEL  # noqa: E402
 
@@ -79,7 +80,9 @@ async def test_astream_holds_the_markup_and_hands_the_call_back_on_the_last_chun
     parts = ("Let me work that out.\n\n<in", _WRITTEN[len("Let me work that out.\n\n<in") :])
     with recording_cli(answer=_writes(*parts)):
         model = subscription_model(recover_written_tool_calls=True).bind_tools([DottedTool()])
-        chunks = [chunk async for chunk in model.astream("hi")]
+        streamed = [chunk async for chunk in model.astream("hi")]
+    chunks = [chunk for chunk in streamed if isinstance(chunk, AIMessageChunk)]
+    assert len(chunks) == len(streamed)  # a stream hands back chunks only
     total = chunks[0]
     for chunk in chunks[1:]:
         total = total + chunk
@@ -119,7 +122,9 @@ async def test_astream_holds_a_bracketed_call_copied_from_the_history_and_hands_
     parts = ("Let me work that out.\n\n[Tool", " calls: threetears.calculator({'expression': ", "'2+2'})]")
     with recording_cli(answer=_writes(*parts)):
         model = subscription_model(recover_written_tool_calls=True).bind_tools([DottedTool()])
-        chunks = [chunk async for chunk in model.astream("hi")]
+        streamed = [chunk async for chunk in model.astream("hi")]
+    chunks = [chunk for chunk in streamed if isinstance(chunk, AIMessageChunk)]
+    assert len(chunks) == len(streamed)  # a stream hands back chunks only
     total = chunks[0]
     for chunk in chunks[1:]:
         total = total + chunk

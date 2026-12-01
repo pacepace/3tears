@@ -21,6 +21,7 @@ from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
@@ -94,6 +95,7 @@ def _mail_tool(sent: list[str], rule: ConfirmationRule | None = None) -> _MailTo
         return f"sent to {to}"
 
     tool = _MailTool.from_function(func=send_mail, name="send_mail", description="Send a mail.")
+    assert isinstance(tool, _MailTool)
     tool.confirmation = rule
     return tool
 
@@ -118,7 +120,7 @@ async def test_pause_record_resolve_resume_and_the_history_reloads() -> None:
         middleware=[HumanInTheLoopMiddleware(interrupt_on=interrupt_on_for([tool], yolo=yolo, ledger=ledger))],
         checkpointer=InMemorySaver(),
     )
-    config: dict[str, Any] = {"configurable": {"thread_id": str(_CONVERSATION)}}
+    config: RunnableConfig = {"configurable": {"thread_id": str(_CONVERSATION)}}
     await graph.ainvoke({"messages": [{"role": "user", "content": "mail x"}]}, config)
     assert sent == []
 
@@ -178,7 +180,7 @@ async def test_a_rejection_resumes_without_running_the_tool() -> None:
         ],
         checkpointer=InMemorySaver(),
     )
-    config: dict[str, Any] = {"configurable": {"thread_id": str(uuid7())}}
+    config: RunnableConfig = {"configurable": {"thread_id": str(uuid7())}}
     await graph.ainvoke({"messages": [{"role": "user", "content": "mail x"}]}, config)
     broker = _broker()
     [request] = await record_pause(
@@ -198,14 +200,15 @@ async def test_yolo_skips_an_unless_yolo_gate_and_the_skip_is_recorded() -> None
     always = _mail_tool([], ConfirmationRule(ask=AskMode.UNLESS_YOLO, never_skippable=True))
     yolo = YoloSwitch(by=_OWNER)
     ledger = YoloLedger()
-    assert "when" not in interrupt_on_for([always], yolo=yolo, ledger=ledger)["send_mail"]
+    gate = interrupt_on_for([always], yolo=yolo, ledger=ledger)["send_mail"]
+    assert not isinstance(gate, bool) and "when" not in gate
     graph = create_agent(
         model=_ScriptedModel(),
         tools=[tool],
         middleware=[HumanInTheLoopMiddleware(interrupt_on=interrupt_on_for([tool], yolo=yolo, ledger=ledger))],
         checkpointer=InMemorySaver(),
     )
-    config: dict[str, Any] = {"configurable": {"thread_id": str(uuid7())}}
+    config: RunnableConfig = {"configurable": {"thread_id": str(uuid7())}}
     await graph.ainvoke({"messages": [{"role": "user", "content": "mail x"}]}, config)
     assert sent == ["x@example.com"]
     assert await detect_interrupts(graph, config) == []

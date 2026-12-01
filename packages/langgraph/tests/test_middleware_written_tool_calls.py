@@ -80,11 +80,12 @@ class _ScriptedModel(BaseChatModel):
         return self._respond(messages)
 
 
-def _agent(model: _ScriptedModel, *middleware: AgentMiddleware) -> Any:
+def _agent(model: _ScriptedModel, *middleware: AgentMiddleware[Any, Any, Any]) -> Any:
+    chosen: list[AgentMiddleware[Any, Any, Any]] = list(middleware) or [WrittenToolCallMiddleware()]
     return create_agent(
         model=model,
         tools=[read_note],
-        middleware=list(middleware) or [WrittenToolCallMiddleware()],
+        middleware=chosen,
         checkpointer=InMemorySaver(),
     )
 
@@ -218,7 +219,10 @@ class TestTheRecursionLimit:
     async def test_a_capped_turn_ends_inside_it(self) -> None:
         replies = [AIMessage(content=_UNKNOWN) for _ in range(3)]
         model = _ScriptedModel(replies=replies)
-        middleware: list[AgentMiddleware] = [ToolLoopBudgetMiddleware(max_tool_calls=1), WrittenToolCallMiddleware()]
+        middleware: list[AgentMiddleware[Any, Any, Any]] = [
+            ToolLoopBudgetMiddleware(max_tool_calls=1),
+            WrittenToolCallMiddleware(),
+        ]
         agent = create_agent(model=model, tools=[read_note], middleware=middleware, checkpointer=InMemorySaver())
         config: Any = {**_CONFIG, "recursion_limit": recursion_limit_for(middleware=middleware, margin=0)}
         state = await agent.ainvoke({"messages": [HumanMessage(content="go")]}, config)

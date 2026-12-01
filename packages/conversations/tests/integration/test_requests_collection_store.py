@@ -90,8 +90,8 @@ async def store(pg_schema: tuple[str, str]) -> AsyncIterator[CollectionRequestSt
         runner = MigrationRunner()
         register_requests(runner)
         register_conversations(runner)
-        await runner.apply_for_agent_schema(AsyncpgStore(conn))  # type: ignore[arg-type]
-        assert await runner.apply_for_agent_schema(AsyncpgStore(conn)) == 0  # type: ignore[arg-type]
+        await runner.apply_for_agent_schema(AsyncpgStore(conn))
+        assert await runner.apply_for_agent_schema(AsyncpgStore(conn)) == 0
     finally:
         await conn.close()
     pool = await asyncpg.create_pool(

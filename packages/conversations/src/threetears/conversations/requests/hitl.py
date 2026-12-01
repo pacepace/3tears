@@ -93,7 +93,7 @@ def interrupt_on_for(
     yolo: YoloSwitch,
     ledger: YoloLedger,
     description: str | Callable[..., str] | None = None,
-) -> dict[str, InterruptOnConfig]:
+) -> dict[str, bool | InterruptOnConfig]:
     """
     the stock ``HumanInTheLoopMiddleware(interrupt_on=...)`` map for an agent's tools.
 
@@ -112,9 +112,9 @@ def interrupt_on_for(
     :param description: the middleware's description (a string or its callable), or ``None`` for its default
     :ptype description: str | Callable[..., str] | None
     :return: ``{tool name: InterruptOnConfig}``
-    :rtype: dict[str, InterruptOnConfig]
+    :rtype: dict[str, bool | InterruptOnConfig]
     """
-    result: dict[str, InterruptOnConfig] = {}
+    result: dict[str, bool | InterruptOnConfig] = {}
     for name, (_, rule) in gated(tools).items():
         decisions = [cast(DecisionType, item) for item in rule.allowed_decisions if item in _DECISIONS]
         config = InterruptOnConfig(allowed_decisions=decisions)
@@ -155,7 +155,7 @@ def _addresses(
 async def record_pause(
     broker: RequestBroker,
     graph: Any,
-    config: dict[str, Any],
+    config: Mapping[str, Any],
     *,
     customer_id: UUID,
     asker: Address,
@@ -178,7 +178,7 @@ async def record_pause(
     :param graph: the consumer's compiled graph
     :ptype graph: Any
     :param config: the turn's LangGraph config (its thread id)
-    :ptype config: dict[str, Any]
+    :ptype config: Mapping[str, Any]
     :param customer_id: the tenant
     :ptype customer_id: UUID
     :param asker: the paused agent
