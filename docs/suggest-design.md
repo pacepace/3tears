@@ -211,8 +211,8 @@ A throwaway picker of these rules was run in Chromium 148 and Firefox 150, and e
 switched off. It found two faults in the rules that reading had not: an Escape pressed while a question waited, and a
 list that landed inside the label. Chromium's own input-method pipeline was used for composition. The built
 picker was tried by hand in Safari 27 on macOS **[owner, 2026-12-01]**: a change of text, Escape while waiting, an answer
-held while a row is highlighted or pressed, a press that slides off, and Tab each did what its rule says. A submit
-before any answer ended its question there too. **Not tried, or with no record of it**: VoiceOver beyond the owner's own
+held while a row is highlighted or pressed, a press that slides off, and Tab each did what its rule says. That was
+before the second review's fixes; after them, a submit before any answer ended its question there too. **Not tried, or with no record of it**: VoiceOver beyond the owner's own
 pass, composing in WebKit, a phone, any other screen reader.
 
 A loaded list is a source that answers at once, by the text layer, near fallback included.
