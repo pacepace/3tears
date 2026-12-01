@@ -8,6 +8,30 @@ packages (bumped in lock-step).
 
 ## v0.96.2 -- 2026-12-01
 
+### core: a full on the volume is written uncompressed, in key order, and a copy loads it a part at a time as it is
+
+**Fixed:** a reports pod's serving process decoded every zstd part of a table's full into its own memory and held the
+whole table (2.6-3 GB of `lsf_projections`) until its apply, then wrote it to the store again for the apply worker,
+which took, cut and sorted each state (cobalt prod, 2026-12-01: pods at 24-32 GiB, OOMKilled). Measured at 9,000,000
+rows of its shape on the test pool (`test_volume_full_load`): the load took 8.5 s, the serving process grew 1,399 MiB
+private and the apply worker peaked at 476 MiB; now 1.8-2.0 s, 10 MiB and 131-133 MiB.
+
+- `volume_fulls.write_full_part` writes a part uncompressed (`delta_files.write_volume_file(compression=None)`, new
+  keyword; delta files stay zstd), so a copy maps it with no decode. Given `key=` (new; the writer's fold and rebuild
+  pass the table's key), its rows are written in key order, each key once (a key named twice is refused), and the part
+  says so (`delta_files.ORDERED_METADATA`, new). The fold left the rows it kept, then the keys it merged: out of order.
+- A copy on the worker backend stages a full's part by its file, never its rows (`volume_fulls.StagesPartFiles`, new;
+  `SharedCopyStages.stage_part_file`, new; `shared_copy.part_files_page` and the `PARTS` page kind, new). The apply
+  worker checks each part (checksum, row count), then loads a table whole a part at a time: mapped, cut into its parts
+  by slices, written, mapped back and let go. No settle, no re-order, no sort.
+- A part that says it is in key order and is not fails the load with `ValueError`: the copy never re-sorts it
+  silently. A part that says nothing (an older writer's zstd part, a delta named as the part) still loads, decoded and
+  put in key order a part at a time; the apply's log says `parts_resorted`.
+- A whole change of a table with no scope column in its key, a locator, computed columns or a respelled key column
+  reads its part files into rows in the apply worker, never the serving process, and applies as before.
+- **Hosts:** none. An older copy reads the new uncompressed parts (Arrow reads either). The `volume_fulls_part_checks_total`
+  counter has a new outcome, `handed`.
+
 ### core: a copy's start waits for no writer to confirm a load's file the log or the full already confirms
 
 **Fixed:** a reports pod started while data updates were frozen (no lease holder) took 17.5 minutes to Ready (cobalt
