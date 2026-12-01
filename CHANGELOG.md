@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a write begun withheld moves its scopes only at its own commit
+
+**Added:** `ScopeEpochs.begin(lane=..., withheld=True)`. Additive: a write begun without it sends the statements it
+always sent, and is abandoned as before. Lanes only (the default lane's record is the data's version row).
+
+- Its own commit moves every scope it touched, as any commit does.
+- An abandon of it (its writer's lease free) withholds every scope its lane's marks hold, each mark's `pending` set to
+  the version negated, and commits it moving no scope. A later `begin` of its lane that supersedes it does the same
+  first. Each such scope moves once a later write touches it and commits, as one a commit withheld does.
+- WHY (reports, local stack 2026-12-01): an LSF update's writer killed part way through its pages, a reader's
+  `settled()` abandoned the write, which moved all 466 scopes it touched, and the pages showed its unrecorded senate run
+  on 31 of 35 races. Begun withheld, the same kill left all 440 scopes withheld and the pages on the last whole runs.
+
 ### core: a commit settles the collection cache a batch at a time, for every writer
 
 **Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
