@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the pool start's retry rule is public
+
+**Added:** `threetears.core.utils.is_retryable_connect_error(error) -> bool`, the rule
+`create_pool_with_startup_timeout` retries a failed connect by (it was the private `_is_retryable`): a timed-out,
+refused or dropped connect, a server starting, shutting down or out of connections or memory, and a resolver's
+`EAI_AGAIN` are retried; a wrong password, a missing database, a certificate that does not verify and a name that does
+not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded` to retry a single connect by the same
+rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
+retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
+
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
