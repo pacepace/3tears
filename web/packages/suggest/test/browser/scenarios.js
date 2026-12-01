@@ -332,3 +332,7 @@ it("a question cancelled is not a fault, and nothing is said of it", async (t) =
 });
 it("composed text that is not asked takes the highlight", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await t.key("ArrowDown"); eq(await t.lit(), "one"); await compose(t, "mat"); eq(await t.lit(), null); }, { o: { options: { composing: false } } });
 it("a press on the box's own label leaves the list open", async (t) => { await t.type("ma"); await t.until(1); await t.answer(0); await press(t, "label"); eq(await t.shown(), ["one", "two"]); });
+it("a press on an app's own button that changes the text asks, and the list opens", async (t) => {
+  await t.page.evaluate(() => { const b = document.createElement("button"); b.id = "x"; b.type = "button"; b.textContent = "X"; b.addEventListener("mousedown", (e) => e.preventDefault()); b.addEventListener("click", () => { const i = document.getElementById("a"); i.value = "mo"; i.dispatchEvent(new InputEvent("input", { bubbles: true })); }); document.body.append(b); });
+  await t.type("ma"); await t.until(1); await t.answer(0); await press(t, "#x"); await t.until(2); await t.answer(1, ["there"]); eq(await t.shown(), ["there"]); eq(t.asked[1].question.text, "mo");
+});

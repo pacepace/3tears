@@ -42,3 +42,9 @@ test("every name a part exports has a caller, here or recorded in docs/suggest-d
     assert.ok(WAITS.includes(key) || others.some((each) => new RegExp(`\\b${key}\\(|import .*\\b${key}\\b`).test(source(each))), `${name}: ${key}`);
   }
 });
+
+test("the one file changes with what it does, and not with the family's version", () => {
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.match(bundle(), /^\/\/ @3tears\/web-suggest: contract 1, session 1 /);
+  assert.ok(!bundle().includes(version));
+});

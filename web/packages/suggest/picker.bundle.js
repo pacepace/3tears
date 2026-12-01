@@ -1,4 +1,4 @@
-// @3tears/web-suggest 0.97.0: contract 1, session 1 and the picker, in one file that imports nothing. MIT.
+// @3tears/web-suggest: contract 1, session 1 and the picker, in one file that imports nothing. MIT.
 // Made by build.js from src/ in web/packages/suggest of https://github.com/pacepace/3tears; do not edit.
 
 // --- contract ---
@@ -645,6 +645,7 @@ export function attach(input, options) {
     target.addEventListener(type, listener, { signal, capture });
 
   on(input, "input", () => {
+    stays();
     if (!composing || options.composing !== false) ask(); else { highlight(-1); mark(); if (undrawn) draw(); }
   });
   on(input, "compositionstart", () => { composing = true; });

@@ -172,7 +172,7 @@ and no bundler, can use it.
   highlighted until the person moves to it.
 - **W10** An answer that is not JSON, or fails its schema, is read by its transport's status. One with a status that says
   it succeeded and a body that is not JSON is a failure, code `not_json` (a sign-in page after a redirect is one).
-- **W11** The file is one ES module, not minified, with its parts exported, naming its package and version. A file can't
+- **W11** The file is one ES module, not minified, with its parts exported, naming its package, contract and session. A file can't
   name its own commit, so a host that vendors it records the commit and the file's hash **[owner, 2026-12-01]**. The cases
   and the checker are files of that commit. How several sources' rows sit in one list is the app's, in a stated order.
 - WCAG 2.2 AA by keyboard and screen reader in a real browser.
@@ -206,7 +206,7 @@ host has shipped its own (the issue's order, step 3).
     as they were.
 - **LR-2** (2026-12-01 · why: constraint · surfaced: Chunk 03) — W11 asked the one file to name the commit it is from, which
   a file can't do: its header names the package and the version, and the host records the commit and the hash
-  **[owner, 2026-12-01]**.
+  **[owner, 2026-12-01]**. SUPERSEDED 2026-12-01: LR-5, as to the version.
   - `build.js`, `picker.bundle.js`: change (the header's link to `HEAD` is gone). W11: change.
   - `README.md`, "Use the picker": checked, unaffected; it has the host write the commit beside the hash.
 - **LR-3** (2026-12-01 · why: owner-change · surfaced: Chunk 03) — `unsupported_version` does not say which versions an
@@ -219,3 +219,8 @@ host has shipped its own (the issue's order, step 3).
   - `spec.txt` section 12: change, from the design's section 3. `docs/suggest-design.md`: change; an answerer without the
     tables says `other` for anything looser, as the owner ruled, where an edit had it say `loose`.
   - The schemas, the cases and the JavaScript: checked, unaffected; the words are those they had.
+- **LR-5** (2026-12-01 · why: operating · surfaced: Chunk 03) — The one file's header names no version: the family's bump does
+  not rebuild the file, and a version in it changes the hash a host pins by when nothing else changed
+  **[owner, 2026-12-01]**.
+  - `build.js`, `picker.bundle.js`: change. W11: change. `README.md`: checked, unaffected; it has the host record the commit
+    and the hash.

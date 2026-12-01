@@ -290,6 +290,7 @@ export function attach(input, options) {
     target.addEventListener(type, listener, { signal, capture });
 
   on(input, "input", () => {
+    stays();
     if (!composing || options.composing !== false) ask(); else { highlight(-1); mark(); if (undrawn) draw(); }
   });
   on(input, "compositionstart", () => { composing = true; });

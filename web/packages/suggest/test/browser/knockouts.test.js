@@ -100,6 +100,7 @@ const RULES = [
   ["a source's fault is said", "if (!abort.signal.aborted) console.error(", "void (", ["a source's own fault is said to the developer by its kind, and nothing of what was typed is"]],
   ["by its kind alone", "error instanceof Error ? error.name : typeof error", "String(error)", ["a source's own fault is said to the developer by its kind, and nothing of what was typed is"]],
   ["a question cancelled is no fault", "if (!abort.signal.aborted) console.error(", "console.error(", ["a question cancelled is not a fault, and nothing is said of it"]],
+  ["nor does one whose click changes the text", "on(input, \"input\", () => {\n    stays();", "on(input, \"input\", () => {", ["a press on an app's own button that changes the text asks, and the list opens"]],
 ];
 
 let browser, skip = "";

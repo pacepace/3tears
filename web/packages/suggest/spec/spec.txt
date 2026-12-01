@@ -121,7 +121,7 @@ PART TWO: THE SESSION
     `quiet`     milliseconds with no `ask` that changed anything, after which one that does is not made to wait (absent,
                 every one waits).
     `remember`  how many answers are remembered (default 0, none), and `fresh`, for how many milliseconds each (given
-                where `remember` is more than 0).
+                where `remember` is more than 0). At most 30 answers, and 30000 milliseconds.
 
   A session has one question, made of a text, a context (an object) and a limit, or none. For each source it holds: when
   it is due to ask (or nothing), the number that is out (or nothing), when that is given up (or nothing), a time not to
@@ -252,8 +252,11 @@ PART THREE: AN ANSWERER OVER HTTP
                 equal only when folded by the text rule; `other` for any rule of the host's own, a unique part of a name
                 among them.
 
-  An answerer without the text rule's tables says `name` only where the text and the name are the same code points, and
-  `other` for anything looser. Where it may have missed a thing that is equal, it says `unsure`, and never `one` or `none`.
+  An answerer without the text rule's tables may answer a resolve question in this way and no other. It looks for every
+  thing the asker may see whose label, or another of its names, is equal to the text by Unicode's canonical caseless match:
+  both in NFD, given full case folding, and in NFD again. Two or more are `several`, and none is `none`. One is `one`, with
+  `how` `name` only where the two texts are the same code points, and `other` otherwise. Where it may have missed a thing
+  that is equal, it says `unsure`, and never `one` or `none`.
 
   A failure has a status outside 200 to 299, and is what its schema says. Where its code is one of these, its status is the
   one beside it: `invalid` 400, `unsupported_version` 400, `unauthenticated` 401, `forbidden` 403, `too_large` 413,
