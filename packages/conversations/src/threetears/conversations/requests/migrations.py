@@ -20,6 +20,9 @@ version history:
   ``close_note``; on answers, ``revision`` and ``details`` (the app's own part
   of an answer). additive and defaulted, so every v001 row reads as revision 0,
   never closed, with no answer details.
+- v003 -- the indexes the store's listings read through: a tenant's requests by
+  status (``addressed_to``), the deliveries no sender has taken yet, oldest first
+  (``pending_deliveries``), and one recipient's sent rows (``unread_deliveries``).
 
 Forward-only: 3tears migrations do not declare downgrades.
 """
@@ -73,10 +76,14 @@ CREATE TABLE IF NOT EXISTS conversation_requests (
 """
 
 _CREATE_REQUESTS_OPEN_IDX_SQL = (
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_requests_open\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_requests_open ON conversation_requests (customer_id, conversation_id, status)"
 )
 
 _CREATE_REQUESTS_DUE_IDX_SQL = (
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.due\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_requests_due\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_requests_due ON conversation_requests (status, expires_at)"
 )
 
@@ -115,6 +122,8 @@ CREATE TABLE IF NOT EXISTS conversation_request_deliveries (
 """
 
 _CREATE_DELIVERIES_CLAIMED_IDX_SQL = (
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.claims_of\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_claimed\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_claimed "
     "ON conversation_request_deliveries (status, claimed_by)"
 )
@@ -144,6 +153,37 @@ async def _add_request_life(store: DataStore) -> None:
     for sql in _ADD_LIFE_SQL:
         await store.execute(sql)
     log.info("conversation_requests v002: complete")
+
+
+_ADD_LISTING_INDEXES_SQL: tuple[str, ...] = (
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.addressed_to; packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_requests_addressed\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_requests_addressed "
+    "ON conversation_requests (customer_id, status, date_created, request_id)",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_deliveries\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_pending\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_pending "
+    "ON conversation_request_deliveries (status, date_updated)",
+    "-- purpose: packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_request_deliveries_unread\n"
+    "CREATE INDEX IF NOT EXISTS idx_conv_request_deliveries_unread "
+    "ON conversation_request_deliveries (customer_id, recipient, status, date_sent)",
+)
+
+
+async def _add_listing_indexes(store: DataStore) -> None:
+    """
+    add the indexes the store's listings read through (v003).
+
+    :param store: DataStore bound to the target schema via search_path
+    :ptype store: DataStore
+    :return: nothing
+    :rtype: None
+    """
+    log.info("conversation_requests v003: adding the listing indexes")
+    for sql in _ADD_LISTING_INDEXES_SQL:
+        await store.execute(sql)
+    log.info("conversation_requests v003: complete")
 
 
 async def _create_conversation_request_tables(store: DataStore) -> None:
@@ -179,5 +219,6 @@ def register_requests(runner: MigrationRunner, *, scope: MigrationScope = Migrat
     pkg = PackageMigrations(name=_REQUESTS_PACKAGE_NAME, scope=scope)
     pkg.version(1)(_create_conversation_request_tables)
     pkg.version(2)(_add_request_life)
+    pkg.version(3)(_add_listing_indexes)
     runner.register(pkg)
     return pkg

@@ -60,7 +60,7 @@ class TestRequestTablesMigration:
         assert agent.depends_on == ()
         platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
         assert platform.scope is MigrationScope.PLATFORM
-        assert set(platform.versions) == {1, 2}
+        assert set(platform.versions) == {1, 2, 3}
 
     @pytest.mark.asyncio
     async def test_v002_adds_the_life_columns_idempotently(self) -> None:
@@ -74,10 +74,24 @@ class TestRequestTablesMigration:
         assert "conversation_request_answers ADD COLUMN IF NOT EXISTS details " in joined
 
     @pytest.mark.asyncio
+    async def test_v003_adds_the_listing_indexes_idempotently(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[3](store)  # type: ignore[arg-type]
+        assert store.executed and all("CREATE INDEX IF NOT EXISTS" in sql for sql in store.executed)
+        joined = "\n".join(store.executed)
+        for index in (
+            "idx_conv_requests_addressed",
+            "idx_conv_request_deliveries_pending",
+            "idx_conv_request_deliveries_unread",
+        ):
+            assert index in joined
+
+    @pytest.mark.asyncio
     async def test_creates_three_tables_idempotently_and_unqualified(self) -> None:
         store = _RecordingStore()
         await register_requests(MigrationRunner()).versions[1](store)  # type: ignore[arg-type]
-        creates = [sql for sql in store.executed if sql.startswith("CREATE")]
+        creates = [sql for sql in store.executed if "CREATE " in sql]
+        assert len(creates) == 6
         assert all("IF NOT EXISTS" in sql for sql in creates)
         joined = "\n".join(store.executed)
         for table in ("conversation_requests", "conversation_request_answers", "conversation_request_deliveries"):

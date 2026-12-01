@@ -71,6 +71,7 @@ from threetears.core.config import CoreConfig
 from threetears.core.eviction import Declared, Policy
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import ConcurrentModificationError
+from threetears.core.keyed import AnyOf, Fragment, Sort, keyset_page, keyset_rows, read_row
 from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
@@ -139,32 +140,18 @@ class _RequestCollectionBase(SchemaBackedCollection[Any]):
         super().__init__(registry, config, nats_client, write_buffer)
         self.l3_pool = postgres_pool
 
-    async def read_rows(
-        self, where: str, *args: Any, order: str = "", limit: int | None = None
-    ) -> list[dict[str, Any]]:
+    def coerced(self, rows: Iterable[Any]) -> list[dict[str, Any]]:
         """
-        read rows from L3 by a predicate, coerced as the tiers store them; nothing is cached.
+        rows read from L3 by a keyed helper, coerced as the tiers store them; nothing is cached.
 
-        a row read by a scan can be older than a write that landed after the query, so it is not
+        a row read by a listing can be older than a write that landed after the query, so it is not
         put in L1 or L2; the next by-key read caches under the key's fence instead.
 
-        :param where: the SQL predicate, with ``$n`` placeholders
-        :ptype where: str
-        :param args: the placeholder values
-        :ptype args: Any
-        :param order: an ``ORDER BY`` list, or empty
-        :ptype order: str
-        :param limit: the most rows, or ``None``
-        :ptype limit: int | None
+        :param rows: the rows the helper answered
+        :ptype rows: Iterable[Any]
         :return: the rows
         :rtype: list[dict[str, Any]]
         """
-        query = f"SELECT * FROM {self.table_name} WHERE {where}"
-        if order:
-            query += f" ORDER BY {order}"
-        if limit is not None:
-            query += f" LIMIT {int(limit)}"
-        rows = await self.required_l3_pool.fetch(query, *args)
         return [self._coerce_row(dict(row)) for row in rows]
 
 
@@ -215,6 +202,7 @@ class ConversationRequestsCollection(_RequestCollectionBase):
         indexes=(
             SchemaIndex("idx_conv_requests_open", "customer_id", "conversation_id", "status"),
             SchemaIndex("idx_conv_requests_due", "status", "expires_at"),
+            SchemaIndex("idx_conv_requests_addressed", "customer_id", "status", "date_created", "request_id"),  # v003
         ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
@@ -310,7 +298,13 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
             Column("date_updated", DATETIMETZ_TYPE),
         ],
         cas_column="date_updated",
-        indexes=(SchemaIndex("idx_conv_request_deliveries_claimed", "status", "claimed_by"),),
+        indexes=(
+            SchemaIndex("idx_conv_request_deliveries_claimed", "status", "claimed_by"),
+            SchemaIndex("idx_conv_request_deliveries_pending", "status", "date_updated"),  # v003
+            SchemaIndex(
+                "idx_conv_request_deliveries_unread", "customer_id", "recipient", "status", "date_sent"
+            ),  # v003
+        ),
         l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
@@ -333,6 +327,14 @@ class RequestDeliveriesCollection(_RequestCollectionBase):
         :rtype: type[BaseEntity]
         """
         return _DeliveryRow
+
+
+#: every column of each table, as its keyed reads select them
+_REQUEST_COLUMNS: Final[tuple[str, ...]] = tuple(
+    column.name for column in ConversationRequestsCollection.schema.columns
+)
+_ANSWER_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestAnswersCollection.schema.columns)
+_DELIVERY_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in RequestDeliveriesCollection.schema.columns)
 
 
 def _request_row(request: ConversationRequest) -> dict[str, Any]:
@@ -649,10 +651,13 @@ class CollectionRequestStore:
         :rtype: bool
         """
         answer_id = answer_id_for(answer.request_id, answer.answerer, answer.revision)
-        held = await self._answers.read_rows(
-            "customer_id = $1 AND request_id = $2 AND answer_id = $3", answer.customer_id, answer.request_id, answer_id
+        held = await read_row(
+            self._answers.required_l3_pool,
+            "conversation_request_answers",
+            by={"customer_id": answer.customer_id, "request_id": answer.request_id, "answer_id": answer_id},
+            columns=("answer_id",),
         )
-        if held:
+        if held is not None:
             return False
         try:
             await self._answers.save_entity(self._answers.create(_answer_row(replace(answer, answer_id=answer_id))))
@@ -672,10 +677,14 @@ class CollectionRequestStore:
         :return: the answers
         :rtype: list[Answer]
         """
-        rows = await self._answers.read_rows(
-            "customer_id = $1 AND request_id = $2", customer_id, request_id, order="date_created ASC"
+        rows = await keyset_rows(
+            self._answers.required_l3_pool,
+            "conversation_request_answers",
+            columns=_ANSWER_COLUMNS,
+            by={"customer_id": customer_id, "request_id": request_id},
+            order=[Sort("date_created", cast="timestamptz"), Sort("answer_id", cast="uuid")],
         )
-        return [_answer_of(row) for row in rows]
+        return [_answer_of(row) for row in self._answers.coerced(rows)]
 
     async def deliveries(self, customer_id: UUID, request_id: UUID) -> list[Delivery]:
         """
@@ -688,10 +697,14 @@ class CollectionRequestStore:
         :return: the rows
         :rtype: list[Delivery]
         """
-        rows = await self._deliveries.read_rows(
-            "customer_id = $1 AND request_id = $2", customer_id, request_id, order="recipient ASC"
+        rows = await keyset_rows(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"customer_id": customer_id, "request_id": request_id},
+            order=[Sort("recipient")],
         )
-        return [_delivery_of(row) for row in rows]
+        return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
 
     async def replace_delivery(self, delivery: Delivery, *, expected: datetime) -> Delivery:
         """
@@ -723,14 +736,14 @@ class CollectionRequestStore:
         :return: the pending requests
         :rtype: list[ConversationRequest]
         """
-        rows = await self._requests.read_rows(
-            "customer_id = $1 AND conversation_id = $2 AND status = $3",
-            customer_id,
-            conversation_id,
-            RequestStatus.PENDING.value,
-            order="date_created ASC",
+        rows = await keyset_rows(
+            self._requests.required_l3_pool,
+            "conversation_requests",
+            columns=_REQUEST_COLUMNS,
+            by={"customer_id": customer_id, "conversation_id": conversation_id, "status": RequestStatus.PENDING.value},
+            order=[Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")],
         )
-        return [_request_of(row) for row in rows]
+        return [_request_of(row) for row in self._requests.coerced(rows)]
 
     async def due(self, now: datetime, limit: int) -> list[ConversationRequest]:
         """
@@ -743,14 +756,21 @@ class CollectionRequestStore:
         :return: the due requests
         :rtype: list[ConversationRequest]
         """
-        rows = await self._requests.read_rows(
-            "status = $1 AND expires_at <= $2 AND closed_by IS NULL",
-            RequestStatus.PENDING.value,
-            now,
-            order="expires_at ASC",
+        # every tenant on purpose: the expiry sweep settles whichever request is due first
+        page = await keyset_page(
+            self._requests.required_l3_pool,
+            "conversation_requests",
+            columns=_REQUEST_COLUMNS,
+            by={"status": RequestStatus.PENDING.value},
+            where=[Fragment('t."expires_at" <= $1', (now,)), Fragment('t."closed_by" IS NULL')],
+            order=[
+                Sort("expires_at", cast="timestamptz"),
+                Sort("customer_id", cast="uuid"),
+                Sort("request_id", cast="uuid"),
+            ],
             limit=limit,
         )
-        return [_request_of(row) for row in rows]
+        return [_request_of(row) for row in self._requests.coerced(page.rows)]
 
     async def addressed_to(
         self,
@@ -773,14 +793,27 @@ class CollectionRequestStore:
         :return: the requests
         :rtype: list[ConversationRequest]
         """
-        where = "customer_id = $1 AND status = ANY($2::text[])"
-        args: list[Any] = [customer_id, [status.value for status in statuses]]
-        if address is not None:
+        wanted = AnyOf([status.value for status in statuses])
+        order = [Sort("date_created", cast="timestamptz"), Sort("request_id", cast="uuid")]
+        if address is None:
+            rows = await keyset_rows(
+                self._requests.required_l3_pool,
+                "conversation_requests",
+                columns=_REQUEST_COLUMNS,
+                by={"customer_id": customer_id, "status": wanted},
+                order=order,
+            )
+        else:
             # sent as text and cast, so the match holds whether or not the pool has a jsonb codec
-            where += " AND recipients @> $3::text::jsonb"
-            args.append(json.dumps([{"address": str(address)}]))
-        rows = await self._requests.read_rows(where, *args, order="date_created ASC")
-        return [_request_of(row) for row in rows]
+            rows = await keyset_rows(
+                self._requests.required_l3_pool,
+                "conversation_requests",
+                columns=_REQUEST_COLUMNS,
+                by={"customer_id": customer_id, "status": wanted},
+                where=[Fragment('t."recipients" @> $1::text::jsonb', (json.dumps([{"address": str(address)}]),))],
+                order=order,
+            )
+        return [_request_of(row) for row in self._requests.coerced(rows)]
 
     async def claims_of(self, workers: Iterable[str]) -> list[Delivery]:
         """
@@ -791,10 +824,17 @@ class CollectionRequestStore:
         :return: the claimed rows
         :rtype: list[Delivery]
         """
-        rows = await self._deliveries.read_rows(
-            "status = $1 AND claimed_by = ANY($2::text[])", DeliveryStatus.CLAIMED.value, list(workers)
+        names = sorted(set(workers))
+        if not names:
+            return []
+        rows = await keyset_rows(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"status": DeliveryStatus.CLAIMED.value, "claimed_by": AnyOf(names)},
+            order=[Sort("customer_id", cast="uuid"), Sort("request_id", cast="uuid"), Sort("recipient")],
         )
-        return [_delivery_of(row) for row in rows]
+        return [_delivery_of(row) for row in self._deliveries.coerced(rows)]
 
     async def pending_deliveries(
         self, *, limit: int, recipient: Address | None = None, routed: Collection[str] | None = None
@@ -812,28 +852,48 @@ class CollectionRequestStore:
         :return: the pending rows
         :rtype: list[Delivery]
         """
+        # every tenant on purpose: a sender takes whichever row waits longest
+        order = [
+            Sort("date_updated", cast="timestamptz"),
+            Sort("customer_id", cast="uuid"),
+            Sort("request_id", cast="uuid"),
+            Sort("recipient"),
+        ]
         if recipient is None and routed is not None:
-            keys = sorted(routed)
-            rows = await self._deliveries.read_rows(
-                "status = $1 AND (recipient = ANY($2::text[]) OR split_part(recipient, ':', 1) = ANY($2::text[]))",
-                DeliveryStatus.PENDING.value,
-                keys,
-                order="date_updated",
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"status": DeliveryStatus.PENDING.value},
+                where=[
+                    Fragment(
+                        '(t."recipient" = ANY($1::text[]) OR split_part(t."recipient", \':\', 1) = ANY($1::text[]))',
+                        (sorted(routed),),
+                    )
+                ],
+                order=order,
                 limit=limit,
             )
         elif recipient is None:
-            rows = await self._deliveries.read_rows(
-                "status = $1", DeliveryStatus.PENDING.value, order="date_updated", limit=limit
-            )
-        else:
-            rows = await self._deliveries.read_rows(
-                "status = $1 AND recipient = $2",
-                DeliveryStatus.PENDING.value,
-                str(recipient),
-                order="date_updated",
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"status": DeliveryStatus.PENDING.value},
+                order=order,
                 limit=limit,
             )
-        return [_delivery_of(row) for row in rows]
+        else:
+            page = await keyset_page(
+                self._deliveries.required_l3_pool,
+                "conversation_request_deliveries",
+                columns=_DELIVERY_COLUMNS,
+                by={"status": DeliveryStatus.PENDING.value},
+                where=[Fragment('t."recipient" = $1', (str(recipient),))],
+                order=order,
+                limit=limit,
+            )
+        return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
 
     async def unread_deliveries(self, customer_id: UUID, recipient: Address, *, limit: int) -> list[Delivery]:
         """
@@ -848,15 +908,19 @@ class CollectionRequestStore:
         :return: the rows
         :rtype: list[Delivery]
         """
-        rows = await self._deliveries.read_rows(
-            "customer_id = $1 AND recipient = $2 AND status = $3",
-            customer_id,
-            str(recipient),
-            DeliveryStatus.SENT.value,
-            order="date_sent, date_updated",
+        page = await keyset_page(
+            self._deliveries.required_l3_pool,
+            "conversation_request_deliveries",
+            columns=_DELIVERY_COLUMNS,
+            by={"customer_id": customer_id, "recipient": str(recipient), "status": DeliveryStatus.SENT.value},
+            order=[
+                Sort("date_sent", cast="timestamptz", nullable=True),
+                Sort("date_updated", cast="timestamptz"),
+                Sort("request_id", cast="uuid"),
+            ],
             limit=limit,
         )
-        return [_delivery_of(row) for row in rows]
+        return [_delivery_of(row) for row in self._deliveries.coerced(page.rows)]
 
     @staticmethod
     async def _fenced_save(collection: _RequestCollectionBase, row: dict[str, Any], expected: datetime) -> datetime:

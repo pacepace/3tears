@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS conversation_waiting_messages (
 """
 
 _CREATE_WAITING_ORDER_IDX_SQL = (
+    "-- purpose: packages/conversations/src/threetears/conversations/turnline/collections.py::"
+    "WaitingMessagesCollection.read_conversation\n"
+    "-- plan_test: tests/integration/test_index_plans_generated.py::test_idx_conv_waiting_messages_order\n"
     "CREATE INDEX IF NOT EXISTS idx_conv_waiting_messages_order "
     "ON conversation_waiting_messages (customer_id, conversation_id, date_queued)"
 )

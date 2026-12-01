@@ -38,6 +38,7 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import CoreConfig
 from threetears.core.eviction import Declared, Policy
 from threetears.core.entities.base import BaseEntity
+from threetears.core.keyed import Sort, delete_keyed, keyset_rows
 from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
@@ -135,11 +136,12 @@ class WaitingMessagesCollection(SchemaBackedCollection[Any]):
         :return: the rows
         :rtype: list[dict[str, Any]]
         """
-        rows = await self.required_l3_pool.fetch(
-            f"SELECT * FROM {self.table_name} WHERE customer_id = $1 AND conversation_id = $2 "
-            "ORDER BY date_queued ASC, message_id ASC",
-            customer_id,
-            conversation_id,
+        rows = await keyset_rows(
+            self.required_l3_pool,
+            "conversation_waiting_messages",
+            columns=_WAITING_COLUMNS,
+            by={"customer_id": customer_id, "conversation_id": conversation_id},
+            order=[Sort("date_queued", cast="timestamptz"), Sort("message_id", cast="uuid")],
         )
         return [self._coerce_row(dict(row)) for row in rows]
 
@@ -161,16 +163,24 @@ class WaitingMessagesCollection(SchemaBackedCollection[Any]):
         :return: the rows removed, coerced
         :rtype: list[dict[str, Any]]
         """
-        where = "customer_id = $1 AND conversation_id = $2"
-        args: list[Any] = [customer_id, conversation_id]
-        if message_id is not None:
-            where += " AND message_id = $3"
-            args.append(message_id)
         async with self.bypassing_write() as write:
             # cache-bypass: one DELETE ... RETURNING, so a racing delete never gets the same row; each row it
             # removed is evicted from every tier once it lands.
-            rows = await self.required_l3_pool.fetch(f"DELETE FROM {self.table_name} WHERE {where} RETURNING *", *args)
-            removed = [self._coerce_row(dict(row)) for row in rows]
+            if message_id is None:
+                deleted = await delete_keyed(
+                    self.required_l3_pool,
+                    "conversation_waiting_messages",
+                    by={"customer_id": customer_id, "conversation_id": conversation_id},
+                    returning=_WAITING_COLUMNS,
+                )
+            else:
+                deleted = await delete_keyed(
+                    self.required_l3_pool,
+                    "conversation_waiting_messages",
+                    by={"customer_id": customer_id, "conversation_id": conversation_id, "message_id": message_id},
+                    returning=_WAITING_COLUMNS,
+                )
+            removed = [self._coerce_row(dict(row)) for row in deleted.rows]
             write.touches(*((row["customer_id"], row["conversation_id"], row["message_id"]) for row in removed))
             if not removed:
                 write.unchanged()
@@ -185,11 +195,27 @@ class WaitingMessagesCollection(SchemaBackedCollection[Any]):
         :return: ``(customer_id, conversation_id)`` pairs
         :rtype: list[tuple[UUID, str]]
         """
-        rows = await self.required_l3_pool.fetch(
-            f"SELECT customer_id, conversation_id, min(date_queued) AS first_queued FROM {self.table_name} "
-            "GROUP BY customer_id, conversation_id ORDER BY first_queued, customer_id, conversation_id"
+        rows = await keyset_rows(
+            self.required_l3_pool,
+            "conversation_waiting_messages",
+            columns=("customer_id", "conversation_id", "message_id", "date_queued"),
+            by={},
+            order=[
+                Sort("customer_id", cast="uuid"),
+                Sort("conversation_id"),
+                Sort("message_id", cast="uuid"),
+            ],
         )
-        return [(UUID(str(row["customer_id"])), str(row["conversation_id"])) for row in rows]
+        first: dict[tuple[UUID, str], Any] = {}
+        for row in rows:
+            key = (UUID(str(row["customer_id"])), str(row["conversation_id"]))
+            if key not in first or row["date_queued"] < first[key]:
+                first[key] = row["date_queued"]
+        return sorted(first, key=lambda key: (first[key], str(key[0]), key[1]))
+
+
+#: every column of the table, as its keyed reads select them
+_WAITING_COLUMNS: Final[tuple[str, ...]] = tuple(column.name for column in WaitingMessagesCollection.schema.columns)
 
 
 def _waiting_row(item: Waiting) -> dict[str, Any]:
