@@ -173,21 +173,13 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
+        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: a migration's "
+        "announcement of a whole-table change",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
     },
     expected={"reset", "local"},
 )
 
-
-def _whole_records_refused() -> Any:
-    """epoch records naming the whole table with no key prefix and no reason, refused: no writer of 0.95 or later
-    records one (only an older writer did, mid-roll), so each is a fault to find, never a reason to drop a table."""
-    return counter(
-        "collection_whole_records_refused_total",
-        description="epoch records naming a whole table with no key prefix and no reason, refused: no writer of "
-        "3tears 0.95.0 or later records one",
-        label_names=("table",),
-    )
 
 
 def _tables_behind() -> Any:
@@ -1318,11 +1310,8 @@ class CollectionRegistry:
                     change.table, change.partition, reason=f"epoch {change.token} loaded a partition"
                 )
             else:
-                _whole_records_refused().labels(table=change.table).inc()
-                log.error(
-                    "refused an epoch record naming a whole table with no key prefix and no reason: no writer of "
-                    "3tears 0.95.0 or later records one",
-                    extra={"extra_data": {"table": change.table, "token": change.token}},
+                self.drop_table(
+                    change.table, reason=f"epoch {change.token} changed the whole table", why="whole_record"
                 )
             return
         batched = self._key_batch_takers(change.table)

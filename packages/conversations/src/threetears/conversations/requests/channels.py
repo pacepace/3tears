@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from threetears.core.frozen_state import frozen, with_entry
+from threetears.observe import BuildOnce
 from threetears.conversations.requests.model import Address, Answer, ConversationRequest, Delivery, RequestKind
 
 __all__ = [
@@ -93,7 +93,8 @@ class DeliveryChannel(Protocol):
         ...
 
 
-_CHANNELS: Mapping[str, type[Any]] = frozen()
+#: each channel class by its name, registered once: a second class under a taken name is refused
+_CHANNELS: BuildOnce[str, type[Any]] = BuildOnce()
 
 
 def register_channel(name: str, cls: type[Any]) -> None:
@@ -108,10 +109,8 @@ def register_channel(name: str, cls: type[Any]) -> None:
     :rtype: None
     :raises ValueError: when the name is taken by another class
     """
-    global _CHANNELS
-    if _CHANNELS.get(name, cls) is not cls:
+    if _CHANNELS.get(name, lambda: cls) is not cls:
         raise ValueError(f"channel {name!r} is registered already")
-    _CHANNELS = with_entry(_CHANNELS, name, cls)
 
 
 def channel_class(name: str) -> type[Any]:
@@ -124,9 +123,10 @@ def channel_class(name: str) -> type[Any]:
     :rtype: type
     :raises KeyError: when none is registered under the name
     """
-    if name not in _CHANNELS:
-        raise KeyError(f"no channel {name!r}: one of {', '.join(sorted(_CHANNELS))}")
-    return _CHANNELS[name]
+    found = _CHANNELS.peek(name)
+    if found is None:
+        raise KeyError(f"no channel {name!r} is registered")
+    return found
 
 
 def _words(request: ConversationRequest) -> str:

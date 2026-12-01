@@ -4,8 +4,7 @@ pluggable policies: when is a request settled, and how.
 a policy reads a request and the answers it has so far and returns a
 :class:`Verdict`: still open, or settled with a final status and the outcome
 the consumer resumes with. three are built in -- ``any`` (the default), ``all``
-and ``n_of`` -- and a new paradigm is a subclass registered with
-:func:`_register_policy`.
+and ``n_of`` -- and a new paradigm is a subclass added to ``_REGISTRY``.
 
 the rules every policy keeps, because :meth:`RequestPolicy.decide` keeps them
 and a subclass changes only how many approvals settle an action:
@@ -27,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final
 
-from threetears.core.frozen_state import frozen, with_entry
+from threetears.core.frozen_state import frozen
 from threetears.conversations.requests.model import (
     AddressKind,
     Answer,
@@ -298,27 +297,8 @@ class NOfPolicy(_RequestPolicy):
             )
 
 
-_REGISTRY: Mapping[str, type[_RequestPolicy]] = frozen()
-
-
-def _register_policy(policy: type[_RequestPolicy]) -> type[_RequestPolicy]:
-    """
-    make a policy class available by its name; usable as a class decorator.
-
-    :param policy: the class; its :attr:`RequestPolicy.name` is the key
-    :ptype policy: type[_RequestPolicy]
-    :return: the class, unchanged
-    :rtype: type[_RequestPolicy]
-    :raises ValueError: when the name is empty, or taken by another class
-    """
-    global _REGISTRY
-    if not policy.name:
-        raise ValueError(f"{policy.__name__} has no name")
-    existing = _REGISTRY.get(policy.name)
-    if existing is not None and existing is not policy:
-        raise ValueError(f"policy {policy.name!r} is already {existing.__name__}")
-    _REGISTRY = with_entry(_REGISTRY, policy.name, policy)
-    return policy
+#: every policy a request may name, by its name
+_REGISTRY: Mapping[str, type[_RequestPolicy]] = frozen((policy.name, policy) for policy in (AnyPolicy, AllPolicy, NOfPolicy))
 
 
 def _registered_policies() -> tuple[str, ...]:
@@ -347,8 +327,3 @@ def policy_for(name: str, args: Mapping[str, Any] | None = None) -> _RequestPoli
     if policy is None:
         raise RequestRefused("unknown_policy", f"{name!r} is not one of {_registered_policies()}")
     return policy(**dict(args or {}))
-
-
-_register_policy(AnyPolicy)
-_register_policy(AllPolicy)
-_register_policy(NOfPolicy)

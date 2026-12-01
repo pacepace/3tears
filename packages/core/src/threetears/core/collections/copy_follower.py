@@ -2386,10 +2386,10 @@ class CopyFollower:
 
     def _on_dropped(self, table: str) -> Callable[[], None]:
         def dropped() -> None:
-            # the registry drops a table whole only for a change this process made to it (a schema migration, a
-            # failed reset); an epoch record naming the whole table is the registry's to refuse, never a drop
+            # the registry drops a table whole for a migration's whole-table change (announced, or made here) or a
+            # failed reset: the table's schema or rows changed as a whole, so it is read again as a schema change
             log.warning(
-                "this process dropped a followed table from its caches for a change it made to it; this one table is "
+                "a followed table was dropped whole (a migration changed it, or a reset failed); this one table is "
                 "read again whole, and counted",
                 extra={"extra_data": {"table": table, "why": "schema_change"}},
             )
