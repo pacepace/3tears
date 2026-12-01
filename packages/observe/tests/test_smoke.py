@@ -47,4 +47,4 @@ def test_version() -> None:
     """Package version is set."""
     from threetears.observe import __version__
 
-    assert __version__ == "0.96.0"
+    assert __version__ == "0.96.1"
