@@ -152,3 +152,16 @@ async def test_a_callers_client_owns_its_retries() -> None:
     answer = await model.ainvoke("hi")
     assert answer.content == "ok"
     assert wire.sent == 2
+
+
+@pytest.mark.parametrize("how", _HOW)
+async def test_max_retries_zero_with_client_none_still_sends_a_5xx_once(
+    how: str, wired: Callable[[_Wire], None]
+) -> None:
+    """``client=None`` is no client of the caller's: LangChain builds one, and ``max_retries=0`` still sends once."""
+    wire = _Wire(failures=10, limit=1)
+    wired(wire)
+    model = create_openrouter_chat(_MODEL, "sk-or-test", max_retries=0, client=None)
+    with pytest.raises(BadGatewayResponseError):
+        await _ask(model, how)
+    assert wire.sent == 1

@@ -888,7 +888,8 @@ def create_openrouter_chat(
         "app_url": None,
     }
     kwargs.update(extra_kwargs)
-    if max_retries <= 0 and "client" not in extra_kwargs:
+    # ``client=None`` is no client of the caller's: LangChain builds one, with no retry setting of its own
+    if max_retries <= 0 and extra_kwargs.get("client") is None:
         model_kwargs = dict(kwargs.get("model_kwargs") or {})
         model_kwargs.setdefault("retries", None)
         kwargs["model_kwargs"] = model_kwargs

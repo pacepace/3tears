@@ -176,3 +176,22 @@ async def test_a_stream_that_finishes_cleanly_is_the_whole_answer(how: str) -> N
     stop = {"index": 0, "delta": {"content": "whole"}, "finish_reason": "stop"}
     answer = await _ask(_model(_wire(_chunk(_text("the ")), _chunk(stop))), how)
     assert answer.content == "the whole"
+
+
+@pytest.mark.parametrize("how", _HOW)
+async def test_the_error_type_in_the_chunks_metadata_is_the_errors_reason(how: str) -> None:
+    """OpenRouter's ``error.metadata.error_type`` names the failure: it becomes the raised error's ``reason``."""
+    transport = _wire(
+        _chunk(_text("partial ")),
+        _chunk(
+            _ERROR_CHOICE,
+            error={
+                "code": 502,
+                "message": "Provider disconnected unexpectedly",
+                "metadata": {"error_type": "provider_disconnect"},
+            },
+        ),
+    )
+    with pytest.raises(ModelProviderError) as caught:
+        await _ask(_model(transport), how)
+    assert caught.value.reason == "provider_disconnect"
