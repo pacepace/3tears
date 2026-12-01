@@ -4227,7 +4227,10 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
     for scope, held in sorted(states, key=lambda state: str(state[0])):
         kept = table.keep.keep(held) if table.keep is not None else held
         if kept.num_rows:
-            parts.append(write_full_part(root, table.name, scope, kept.select(list(table.columns)), token))
+            # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
+            parts.append(
+                write_full_part(root, table.name, scope, kept.select(list(table.columns)), token, key=table.key)
+            )
     return tuple(parts)
 
 
@@ -4752,7 +4755,9 @@ def _fold_state(
         return FullPart(
             scope=scope, file=last_file, version=version, rows=last.num_rows, fingerprint=fingerprint
         ), "reused"
-    return write_full_part(root, table.name, scope, folded.select(list(table.columns)), version), "written"
+    # the fold leaves the rows it kept, then the keys it merged: written in key order (volume_fulls, 0.96.2)
+    part = write_full_part(root, table.name, scope, folded.select(list(table.columns)), version, key=table.key)
+    return part, "written"
 
 
 def _of_state(table: _Folding, scope: str, rows: Any) -> Any:

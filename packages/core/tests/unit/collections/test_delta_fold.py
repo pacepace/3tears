@@ -538,6 +538,32 @@ async def test_the_folded_part_is_every_delta_applied_to_the_old_part(tmp_path: 
     await writer.folds.close()
 
 
+async def test_a_folded_part_is_written_uncompressed_each_key_once_in_key_order(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the writer's fold writes a part out of key order (it leaves the rows it kept, then the keys it merged:
+    found so on 94b42fefc, the merged keys after the kept ones), names a key twice, says nothing of its order, or
+    writes it compressed: a copy loads a full's part as it is, checking that order, never sorting it (0.96.2)."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    await writer.commit(_votes("TX", range(1, 6), 10) + _votes("GA", range(1, 3), 7))
+    files = [
+        writer.save([{"state": "TX", "geo_id": 0, "votes": 1}, {"state": "TX", "geo_id": 4, "votes": 44}]),
+        writer.save(deletes=[("TX", 2)]),
+    ]
+    for file in files:
+        writer.tell(file)
+    await writer.folds.wait()
+    part = _part(tmp_path, "votes", "state:TX")
+    assert part is not None and part.version == "inc:3"
+    before = pa.total_allocated_bytes()
+    rows = read_volume_file(tmp_path / part.file)
+    allocated = pa.total_allocated_bytes() - before
+    assert rows.column("geo_id").to_pylist() == [0, 1, 3, 4, 5], "each key once, in key order"
+    assert (rows.schema.metadata or {}).get(b"threetears.full.ordered") == b'["state", "geo_id"]'
+    assert allocated == 0, f"reading the part allocated {allocated} bytes: it is written compressed"
+    await writer.folds.close()
+
+
 async def test_a_folded_part_after_a_prefix_replace_holds_what_the_copy_holds(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:

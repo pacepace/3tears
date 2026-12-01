@@ -94,6 +94,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a delta file re
     _PYARROW = False
 
 __all__ = [
+    "ORDERED_METADATA",
     "DeltaChange",
     "DeltaFileRefusedError",
     "DeltaFileUnreadableError",
@@ -107,12 +108,14 @@ __all__ = [
     "TableDelta",
     "build_file_table",
     "check_delta_scope",
+    "checked_volume_body",
     "delta_file_version",
     "delta_files_root",
     "entity_key_batch",
     "fold_delta_tables",
     "joined_key_texts",
     "key_text_table",
+    "part_rows_of",
     "read_delta_file_keys",
     "read_delta_table",
     "read_volume_file",
@@ -175,8 +178,14 @@ _CONFIRMED_FROM_L3: Final = b"l3"
 #: Version 1 was plain IPC with no written columns, version 2 named no prefixes, version 3 carried no checksum; none was
 #: released
 _DELTA_FORMAT: Final = b"4"
-#: the codec inside the file's IPC buffers
+#: the codec inside a delta file's IPC buffers (a full's part has none: ``volume_fulls.write_full_part``)
 _COMPRESSION: Final = "zstd"
+#: a full's part's schema metadata, from 0.96.2 (``volume_fulls.write_full_part``): the key its rows are in strictly
+#: ascending order of (each key once), as JSON (``["state", "geo_id"]``). A copy whose table is keyed so checks the
+#: order and never sorts the part; a part without it (an older writer's, a delta named as the part) is put in key
+#: order as it loads, a part at a time. Here, beside the volume's file format, so a copy's apply worker reads it
+#: without the fulls' module (and its DuckDB)
+ORDERED_METADATA: Final = b"threetears.full.ordered"
 
 #: the mark that ends every file on the volume, after the sha256 of the IPC bytes before it (:func:`write_volume_file`)
 _CHECKSUM_MARK: Final = b"3tsha256"
@@ -927,23 +936,42 @@ class _HashingSink:
         return self._hash.digest()
 
 
-def write_volume_file(sink: BinaryIO, table: Any) -> None:
-    """write ``table`` to ``sink`` as Arrow IPC with zstd inside, then its checksum trailer: the sha256 of every IPC
-    byte, then :data:`_CHECKSUM_MARK`. Blocking. Every file on the delta-files volume is written so (module docstring).
+def write_volume_file(sink: BinaryIO, table: Any, *, compression: str | None = _COMPRESSION) -> None:
+    """write ``table`` to ``sink`` as Arrow IPC, then its checksum trailer: the sha256 of every IPC byte, then
+    :data:`_CHECKSUM_MARK`. Blocking. Every file on the delta-files volume is written so (module docstring): a delta
+    file with zstd inside, a full's part uncompressed (``compression=None``,
+    :func:`~threetears.core.collections.volume_fulls.write_full_part`). A reader reads either: Arrow's IPC reader
+    decodes a compressed buffer and maps an uncompressed one in place.
 
     :param sink: the open binary file, at its start
     :ptype sink: BinaryIO
     :param table: the rows
     :ptype table: pyarrow.Table
+    :param compression: the codec inside its buffers; None for none (the file's pages are the rows' memory, mapped)
+    :ptype compression: str | None
     :return: nothing
     :rtype: None
     """
     hashing = _HashingSink(sink)
     with pa_ipc.new_file(
-        pa.PythonFile(hashing, mode="w"), table.schema, options=pa_ipc.IpcWriteOptions(compression=_COMPRESSION)
+        pa.PythonFile(hashing, mode="w"), table.schema, options=pa_ipc.IpcWriteOptions(compression=compression)
     ) as writer:
         writer.write_table(table)
     sink.write(hashing.digest() + _CHECKSUM_MARK)
+
+
+def checked_volume_body(path: Path) -> Any:
+    """a volume file's IPC bytes, its checksum verified, mapped (:func:`_checked_ipc`): what a reader that opens the
+    file itself (a copy's apply worker loading a full's part, ``shared_copy``) opens the IPC file from. Blocking.
+
+    :param path: the file
+    :ptype path: Path
+    :return: the IPC bytes, mapped
+    :rtype: pyarrow.Buffer
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it carries no trailer, or its bytes do not match the checksum
+    """
+    return _checked_ipc(path)
 
 
 def _checked_ipc(path: Path) -> Any:
@@ -965,6 +993,23 @@ def _checked_ipc(path: Path) -> Any:
     if hashlib.sha256(memoryview(body)).digest() != whole.slice(size - _CHECKSUM_TRAILER, 32).to_pybytes():
         raise DeltaFileUnreadableError(f"{path}: its bytes do not match its checksum: the file is damaged")
     return body
+
+
+def part_rows_of(body: Any) -> Any:
+    """a part's rows from its checked IPC bytes (``delta_files.checked_volume_body``): mapped in place when the part is
+    uncompressed, decoded when it is zstd (an older writer's, or a delta named as the part), a delta's delete markers
+    left out. Blocking: the copy's apply worker runs it, a part at a time.
+
+    :param body: the part's IPC bytes, its checksum verified
+    :ptype body: pyarrow.Buffer
+    :return: its rows, its schema's metadata with them
+    :rtype: pyarrow.Table
+    """
+    rows = pa_ipc.open_file(pa.BufferReader(body)).read_all()
+    if _DELETED_COLUMN in rows.column_names:
+        # a delta named as the part: its rows written, never its delete markers
+        rows = rows.filter(pc.invert(pc.fill_null(rows.column(_DELETED_COLUMN), False))).drop_columns([_DELETED_COLUMN])
+    return rows
 
 
 def read_volume_file(path: Path, *, columns: Sequence[str] | None = None) -> Any:
