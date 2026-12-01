@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.1 -- 2026-11-30
+
 ### core: a copy waiting for a load's file holds only that load's states, and a copy past its held cap gets its full
 
 **Fixed:** a `CopyFollower` under back-to-back loads stopped moving its site's version for good (cobalt prod,
