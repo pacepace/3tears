@@ -2385,7 +2385,7 @@ class TestTheNumbersSideRule:
     _PAGE = "threetears/evals/analysis/report/notes.py"
     _SURFACE = "threetears/evals/analysis/summary.py"
 
-    def test_the_numbers_side_is_the_one_the_direction_gate_places(self):
+    def test_the_numbers_side_is_the_one_the_direction_gate_places(self) -> None:
         """Read from ``test_report_layer_direction.py``, never listed again here: a module is on the numbers side by
         its directory or its name there, and a module no side places yet (a new file directly in ``analysis/``, the
         package's root) is not, so its figures route through ``PageForms`` until it is placed."""
@@ -2410,7 +2410,7 @@ class TestTheNumbersSideRule:
         walked = [path.relative_to(_SOURCE_ROOT).as_posix() for path in _walked_modules()]
         assert sum(map(_on_the_numbers_side, walked)) > 50  # the whole side is read, not one module of it
 
-    def test_no_numbers_module_reaches_a_page_s_forms(self):
+    def test_no_numbers_module_reaches_a_page_s_forms(self) -> None:
         """The rule holds only while no page's forms are reachable there, which is the direction gate's own claim,
         asked of it here so the two never part: no numbers module imports presentation, itself or through a module
         on neither side."""
@@ -2420,7 +2420,7 @@ class TestTheNumbersSideRule:
         finally:
             direction.import_graph.cache_clear()  # the package's parsed graph is large, and that file's to keep
 
-    def test_a_numbers_primitive_is_the_route_on_the_numbers_side_and_a_site_in_presentation(self):
+    def test_a_numbers_primitive_is_the_route_on_the_numbers_side_and_a_site_in_presentation(self) -> None:
         """Called, handed on, a default or a method of the rule's: none is a site on the numbers side, and a function
         returning one is no wrapper there. The same text on a page or a printing surface is a site at every one."""
         body = (
@@ -2442,7 +2442,7 @@ class TestTheNumbersSideRule:
         ]
         assert {site.module for site in _walk_python({self._SURFACE: body})} == {self._SURFACE}
 
-    def test_a_spec_round_quantize_and_log10_stay_sites_on_the_numbers_side(self):
+    def test_a_spec_round_quantize_and_log10_stay_sites_on_the_numbers_side(self) -> None:
         source = (
             "def waited(s):\n    return f'{s:.1f} s'\n\n"
             "def message(s):\n    return 'after ' + waited(s)\n\n"
@@ -2457,7 +2457,7 @@ class TestTheNumbersSideRule:
             ("places", "round()", "round(v, 2)"),
         ]
 
-    def test_a_set_helper_stays_a_site_on_the_numbers_side(self):
+    def test_a_set_helper_stays_a_site_on_the_numbers_side(self) -> None:
         """Only the rule's own primitives are the route: a helper that decides a figure's form by its unit or its set
         (``with_unit``, a ``percent_*``) is a site there as anywhere."""
         source = (
@@ -2466,7 +2466,7 @@ class TestTheNumbersSideRule:
         )
         assert _forms(_python_sites(source, self._NUMBERS)) == [("bound", "with_unit()", "with_unit(v, unit)")]
 
-    def test_a_presentation_module_calling_a_numbers_helper_is_a_site(self):
+    def test_a_presentation_module_calling_a_numbers_helper_is_a_site(self) -> None:
         """``numbers`` is the route only for a call made on the numbers side: a function there that returns a
         primitive's text is a wrapper to a page module and to a printing surface, so neither borrows the route to
         decide a figure. On the numbers side, its own callers stay no site."""

@@ -285,7 +285,7 @@ def test_the_first_shards_of_the_planned_onramp_claim_count_as_restated() -> Non
     first four shards of 150 separate 0, 0, 2 and 0 times, and every newcomer not decided at twenty-four reads again at
     thirty-two. Counted by this restatement on these seeds, which ``restated-as-product.small-planned`` holds to
     ``Eval.run``."""
-    planned = {"start": PLANNED_START, "reads": PLANNED_READS, "add": PLANNED_ADD}
+    planned: dict[str, Any] = {"start": PLANNED_START, "reads": PLANNED_READS, "add": PLANNED_ADD}
     counts = []
     for shard in range(4):
         reads = [small_continued("onramp", f"planned-onramp-{shard}-{i}", **planned) for i in range(150)]

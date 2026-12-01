@@ -17,7 +17,7 @@ by ``scope_frontier`` and ``comparison_sets``.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -124,7 +124,7 @@ def _as_stored_before_definitions(store: InMemoryDocumentStore, run_id: str) -> 
     document["context_components"].pop("measure_definitions")
     document["context_key"] = compute_context_key(ContextComponents.model_validate(document["context_components"]))
     store.upsert(document)
-    return document["context_key"]
+    return cast(str, document["context_key"])
 
 
 def _cells(storage: EvalStorage, profile: HostProfile) -> list[PassHatKCellReading]:
@@ -150,7 +150,7 @@ def _comparison(storage: EvalStorage, profile: HostProfile) -> dict[str, Any]:
         )
 
     (grouped,) = off_loop(read)["comparison_sets"]
-    return grouped
+    return cast("dict[str, Any]", grouped)
 
 
 def _results(storage: EvalStorage, run_id: str) -> list[EvalResult]:
@@ -395,7 +395,7 @@ async def test_a_host_attests_the_definitions_its_stored_runs_ran_under_and_they
     )
 
     assert attested.run_ids == [before_a.id, before_b.id]
-    run = off_loop(storage.load_eval_run, before_a.id, TOYHOST_SCOPE)
+    run = cast(EvalRun, off_loop(storage.load_eval_run, before_a.id, TOYHOST_SCOPE))
     assert run is not None and run.measure_definitions == then.measures.definition_digests()
     mark = run.measure_attestation
     assert mark is not None and (mark.attested_by, mark.note) == ("ops@toyhost", "made before the 11-11 change")
@@ -530,7 +530,7 @@ async def test_a_remeasured_run_joins_the_current_definitions_cell_and_is_marked
 
     again = await remeasure_run(host.eval_host, old.id, TOYHOST_SCOPE, apply=True)
     assert again.already_current and not again.applied
-    assert len(off_loop(storage.load_eval_run, old.id, TOYHOST_SCOPE).measure_remeasures) == 1
+    assert len(cast(EvalRun, off_loop(storage.load_eval_run, old.id, TOYHOST_SCOPE)).measure_remeasures) == 1
 
 
 async def test_a_remeasure_cut_short_leaves_the_run_in_no_cell_until_a_second_pass_finishes_it(
@@ -543,7 +543,8 @@ async def test_a_remeasure_cut_short_leaves_the_run_in_no_cell_until_a_second_pa
     old, sibling = await _launch(storage, before), await _launch(storage, before)
     new = await _launch(storage, after)
     host, _client = toyhost_launch_host(profile=after, storage=storage)
-    replace_result, written = storage.replace_eval_result, []
+    replace_result = storage.replace_eval_result
+    written: list[str] = []
 
     def racing(result: EvalResult, *, if_match: str | None) -> None:
         if written:

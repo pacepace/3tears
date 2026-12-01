@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
+from typing import cast
 
 from threetears.evals.analysis import (
     AnalysisContextBundle,
@@ -36,6 +37,7 @@ from threetears.evals.kernel import (
     SweptAxis,
     resolve_variant_identity,
 )
+from threetears.evals.analysis.bundle.schema import DesignArm
 from threetears.evals.schema import EvalResult, EvalRun
 from threetears.evals.schema import SweepableValue
 from packages.evals.tests.fixtures.toyhost.corpus import (
@@ -188,7 +190,8 @@ class TestTwoRunsOfOneAliasAnsweredByDifferentModels:
         # Each cell holds one run's results, and so one answering model.
         assert sorted(cell.observation_ids for cell in alias) == sorted([_alias_run(0), _alias_run(1)])
         # The control was answered by one model throughout: one cell, unsplit, under the rig the split cells name.
-        (control,) = [cell for cell in bundle.cells if cell.variant_key == bundle.design.control_arm.variant_key]
+        control_arm = cast(DesignArm, bundle.design.control_arm)
+        (control,) = [cell for cell in bundle.cells if cell.variant_key == control_arm.variant_key]
         assert control.rig_class_id is None
         assert {cell.rig_class_id for cell in alias} == {control.apparatus_class_id}
 
@@ -234,7 +237,8 @@ class TestOneAliasAnsweredByOneModel:
     def test_the_two_runs_pool_in_one_cell_under_the_rig_itself(self) -> None:
         bundle = _alias_against_pinned([_served(_MARCH), _served(_MARCH)])
         (alias,) = _alias_cells(bundle)
-        (control,) = [cell for cell in bundle.cells if cell.variant_key == bundle.design.control_arm.variant_key]
+        control_arm = cast(DesignArm, bundle.design.control_arm)
+        (control,) = [cell for cell in bundle.cells if cell.variant_key == control_arm.variant_key]
         assert alias.n_observations == 72
         assert alias.rig_class_id is None
         assert alias.apparatus_class_id == control.apparatus_class_id

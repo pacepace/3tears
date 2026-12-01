@@ -50,6 +50,7 @@ from threetears.evals.analysis.stats import (
     composite_significance,
 )
 from threetears.evals.kernel import CampaignArm
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.host import MeasureRegistry
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.schema import EvalResult
@@ -146,7 +147,11 @@ def _bundle(
         question="does the contrast answer in full more often?",
         asked_at=asked,
         control=CampaignArm(
-            label="control", role="control", variant_key=fixture_variant_key("control-model"), named_at=asked
+            label="control",
+            role="control",
+            variant_key=fixture_variant_key("control-model"),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
         ),
         scope_id=runs[0].scope_id,
         name="fixed count",

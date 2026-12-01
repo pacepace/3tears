@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import inspect
+from typing import Any, cast
 
 import pytest
 
@@ -55,7 +56,7 @@ from threetears.evals.kernel import (
 from threetears.evals.kernel.host import MeasureRegistrationError, MeasureRegistry
 from threetears.evals.kernel.metrics import MetricDescriptor, measure_definition_digests
 from threetears.evals.run import RunnerOptions, execute_run, run_blocking
-from threetears.evals.schema import EvalTestCase
+from threetears.evals.schema import CompletionResult, EvalTestCase
 from threetears.evals.schema.reference import ReferenceKey
 
 _PREFIX = "picks"
@@ -479,7 +480,9 @@ class _FakeNamedClient:
 
     model_name = "scripted/extractor"
 
-    async def generate(self, *, system: str, user: str, response_format: dict[str, object] | None = None) -> object:
+    async def generate(
+        self, *, system: str, user: str, response_format: dict[str, Any] | None = None
+    ) -> CompletionResult:
         raise AssertionError("an extractor's identity makes no call")
 
     async def aclose(self) -> None:
@@ -610,7 +613,10 @@ async def test_a_cell_naming_nothing_is_outside_the_verified_share_n_of_a_run_su
     by_name = {measure.name: measure for measure in summary.measures}
     assert (by_name["picks_verified_share"].n, by_name["picks_verified_share"].mean) == (
         cells - RUN_K,
-        pytest.approx((0.5 + 1.0) / 2),
+        cast(Any, pytest.approx((0.5 + 1.0) / 2)),
     )
-    assert (by_name["picks_recall"].n, by_name["picks_recall"].mean) == (cells, pytest.approx((0.25 + 0.0 + 1.0) / 3))
-    assert (by_name["picks_named"].n, by_name["picks_named"].mean) == (cells, pytest.approx((2 + 0 + 4) / 3))
+    assert (by_name["picks_recall"].n, by_name["picks_recall"].mean) == (
+        cells,
+        cast(Any, pytest.approx((0.25 + 0.0 + 1.0) / 3)),
+    )
+    assert (by_name["picks_named"].n, by_name["picks_named"].mean) == (cells, cast(Any, pytest.approx((2 + 0 + 4) / 3)))

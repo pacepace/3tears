@@ -774,7 +774,7 @@ def test_the_table_the_caveat_quotes_is_the_measured_one() -> None:
     assert stated == measured
     assert len(FALSE_SEPARATION) == len(measured)
     # The sizes each row's setting states are the ones simulated here: what a campaign's own sizes are checked against.
-    simulated_sizes = {
+    simulated_sizes: dict[tuple[str, str, int | None], tuple[tuple[int, ...], int]] = {
         ("t", "fixed_batches", None): ((_sizes(2)[0],), _sizes(2)[1] - _sizes(2)[0]),
         **{("t", "fixed_batches", planned): ((20,), 20) for planned in _PAST_PLAN},
         **{

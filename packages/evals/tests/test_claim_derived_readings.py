@@ -21,9 +21,10 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from pydantic import JsonValue
 
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import (
@@ -45,7 +46,13 @@ from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.analysis.reporting import project_score_records
-from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink, CellSpanWindow, VariantConfig
+from threetears.evals.kernel.candidate_kind import (
+    CandidateKind,
+    CandidateOutput,
+    CellSink,
+    CellSpanWindow,
+    VariantConfig,
+)
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations, claim_view, derive_claim_readings
 from threetears.evals.kernel.claims.readings import claim_names_a_measure_holds, template_claim_readings
@@ -62,6 +69,7 @@ from threetears.evals.kernel.host import (
 )
 from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.host.measures import MeasureRegistrationError
+from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.metrics import MeasureFamily, MetricDescriptor, measure_definition_digests
 from threetears.evals.kernel.provider import withhold_failure_detail
@@ -322,7 +330,7 @@ _SHOW_SEGMENTS = (
     Segment(text="That was Lowland Air, off Second Tide.", unit=0, tags={"break": "1"}),
     Segment(text="And before that, Copper Bells.", unit=1, tags={"break": "1"}),
 )
-_PLAYED = {"played": ["Copper Bells", "Lowland Air"]}
+_PLAYED: dict[str, JsonValue] = {"played": ["Copper Bells", "Lowland Air"]}
 
 
 def _announced(*titles: str) -> list[dict[str, Any]]:
@@ -443,7 +451,7 @@ async def _cell(host: EvalHost, judge: Any, template: EvalTemplate, *, evidence:
         eval_run_id="run-1",
         scope_id="u",
         judge_service=_service(judge),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: _FakeShowKind(shown)}),
+        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, _FakeShowKind(shown))}),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -584,7 +592,8 @@ async def test_a_reader_failing_on_a_graded_cell_keeps_its_grade_marks_the_readi
         test_cases=cases,
         judge_service=_service(judge),
         options=RunnerOptions(
-            candidate_kinds={_KIND: lambda _cell: _FakeShowKind(_SHOW_EVIDENCE)}, judge_concurrency=1
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, _FakeShowKind(_SHOW_EVIDENCE))},
+            judge_concurrency=1,
         ),
     )
 
@@ -744,7 +753,9 @@ def _judged(
     profile = _profile()
     runs, results = _campaign(lost_by_arm, order_by_arm, unread=unread)
     records = project_score_records(runs, results, archived_run_ids=None, profile=profile).records
-    by_cell = {(arm, "rig"): [r for r in results if r.model == arm] for arm in lost_by_arm}
+    by_cell: dict[tuple[str, str], list[ResultView]] = {
+        (arm, "rig"): [r for r in results if r.model == arm] for arm in lost_by_arm
+    }
     return records, judged_measures(records, by_cell, None, tiers=[], registry=profile.measures)
 
 
@@ -829,7 +840,9 @@ async def _stored(
         eval_run_id=run.id,
         scope_id="u",
         judge_service=_service(judge),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: _FakeShowKind(_SHOW_EVIDENCE)}),
+        options=RunnerOptions(
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, _FakeShowKind(_SHOW_EVIDENCE))}
+        ),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -968,7 +981,7 @@ def test_unread_cells_are_counted_apart_on_each_arm_and_raise_a_class_b_caveat_n
     judged = built.judged[_ORDER]
     (arm,) = judged.unread
     assert judged.unread == {arm: 3} and judged.lost == {}, "unread is no loss"
-    caveat = {entry.id: entry for entry in built.caveat_list}[f"claims_unread:{_SHOW}"]
+    caveat = {entry.id: entry for entry in cast("list[Any]", built.caveat_list)}[f"claims_unread:{_SHOW}"]
     assert (caveat.kind, caveat.cls, caveat.arms) == ("claims_unread", "B", [arm])
 
 
@@ -1025,7 +1038,11 @@ def _show_bundle(lookup: Any) -> AnalysisContextBundle:
         question="does the new presenter back-announce in order?",
         asked_at=asked,
         control=CampaignArm(
-            label="memory", role="control", variant_key=fixture_variant_key("memory-model"), named_at=asked
+            label="memory",
+            role="control",
+            variant_key=fixture_variant_key("memory-model"),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
         ),
         scope_id=runs[0].scope_id,
         name="back-announce order",

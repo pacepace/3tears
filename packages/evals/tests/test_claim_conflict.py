@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -29,7 +29,7 @@ from threetears.evals.kernel import RoleUsageLedger
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.verification import ClaimVerifier, Verification, graded_claims
-from threetears.evals.schema import Segment
+from threetears.evals.schema import CompletionClient, Segment
 from threetears.evals.schema.models import (
     ClaimCitation,
     ClaimGrade,
@@ -177,7 +177,7 @@ async def _verify(
     documents: tuple[EvidenceDocument, ...] = (),
     repairs: RepairBudget = _REPAIRS,
 ) -> Verification:
-    verifier = ClaimVerifier(client=client, pages=_WHOLE, repairs=repairs)
+    verifier = ClaimVerifier(client=cast(CompletionClient, client), pages=_WHOLE, repairs=repairs)
     return await verifier.verify(claims, key=key, documents=documents, ledger=RoleUsageLedger(role="judge"))
 
 
@@ -499,7 +499,7 @@ async def test_the_price_ceiling_bounds_the_reask_of_a_conflict_between_case_pas
     repairs = RepairBudget(rounds=0, max_items_per_cell=0)
     plain = _UPDATE.model_copy(update={"overrides": ()})
     segments = (Segment(text="A loan runs two weeks.", unit=0),)
-    priced = ClaimVerifier(client=_FakeBytePricedClient([]), pages=_WHOLE, repairs=repairs)
+    priced = ClaimVerifier(client=cast(CompletionClient, _FakeBytePricedClient([])), pages=_WHOLE, repairs=repairs)
     ceiling = priced.price_ceiling(segments, key=None, documents=(_POLICY, plain))
     bare = priced.price_ceiling(segments, key=None, documents=())
     client = _FakeScriptedClient(
@@ -529,7 +529,7 @@ async def test_the_price_ceiling_prices_the_reask_at_the_truth_steps_whole_evide
     budget = PageBudget(per_document_chars=200_000, total_chars=200_000, window_chars=200_000)
     key = _key(("A loan", "A loan runs two weeks."))
     segments = (Segment(text="A loan runs two weeks.", unit=0),)
-    priced = ClaimVerifier(client=_FakeBytePricedClient([]), pages=budget, repairs=repairs)
+    priced = ClaimVerifier(client=cast(CompletionClient, _FakeBytePricedClient([])), pages=budget, repairs=repairs)
     ceiling = priced.price_ceiling(segments, key=key, documents=(ledger,))
     both = (
         _cite("K1", quote="A loan runs two weeks.", subject="A loan", value="two weeks"),
@@ -538,7 +538,7 @@ async def test_the_price_ceiling_prices_the_reask_at_the_truth_steps_whole_evide
     unreadable = [_Reply(content="not json")] * 2
     client = _FakeScriptedClient([*unreadable, _batch(_answer(0, *both)), *unreadable, _reasked((0, list(both)))])
 
-    verifier = ClaimVerifier(client=client, pages=budget, repairs=repairs)
+    verifier = ClaimVerifier(client=cast(CompletionClient, client), pages=budget, repairs=repairs)
     await verifier.verify(
         _claims("A loan runs two weeks."), key=key, documents=(ledger,), ledger=RoleUsageLedger(role="judge")
     )
@@ -670,7 +670,7 @@ _KEYBOARDS_AND_SANG = f"{_CONNOR} played keyboards and sang in Ironhall (Mind La
     ids=["cited-as-a-contradiction", "cited-for-nothing", "doubted-then-contradicted-in-the-reask"],
 )
 async def test_a_compound_whose_true_half_a_fact_states_reads_anything_but_supported(
-    replies: list[_Reply], expected: tuple[Any, ...]
+    replies: list[_Reply | Exception], expected: tuple[Any, ...]
 ) -> None:
     """The fact states the vocals and another instrument: under the rule it is never cited as support for drums and
     vocals, and each reading of a reply that obeys it is something other than supported."""

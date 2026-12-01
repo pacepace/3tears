@@ -96,7 +96,7 @@ def test_a_plan_never_draws_past_a_stratum_and_never_past_the_population() -> No
 
 def test_a_plan_refuses_a_negative_count() -> None:
     with pytest.raises(ValueError, match="no negative count"):
-        allocate_draws({"supported": 3}, -1)  # type: ignore[dict-item]
+        allocate_draws({"supported": 3}, -1)
 
 
 # --- the draw --------------------------------------------------------------------------------------------------------
@@ -198,7 +198,7 @@ def test_a_read_refuses_an_answer_to_a_question_it_does_not_ask_and_a_bool_score
             }
         )
     with pytest.raises(ValidationError):
-        ClaimVerdict(question="true", score=True)  # type: ignore[arg-type]
+        ClaimVerdict(question="true", score=True)
 
 
 def test_a_claim_read_is_stored_and_read_back_whole() -> None:

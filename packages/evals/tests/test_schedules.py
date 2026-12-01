@@ -15,7 +15,7 @@ import logging
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -223,7 +223,7 @@ async def test_a_scheduled_run_records_its_case_set_its_schedule_version_and_mon
     assert run.case_set == CaseSetRef(name=_CASE_SET, version=1)
     assert run.schedule == ScheduleStamp(schedule_id=schedule.id, version=1, fire_id=fire.id)
     assert run.spend_mode == "monitoring"
-    launch, _ = off_loop(host.eval_host.storage.load_job_record, EvalLaunch, fire.launch_id, TOYHOST_SCOPE)
+    launch, _ = off_loop(host.eval_host.storage.load_job_record, EvalLaunch, cast(str, fire.launch_id), TOYHOST_SCOPE)
     assert launch is not None and (launch.spend_mode, launch.schedule) == ("monitoring", run.schedule)
 
     await schedule_update(host, _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, version=1)
