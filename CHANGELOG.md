@@ -6,6 +6,7 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.97.0 -- 2026-12-01
 
 ### models, langgraph: a tool call the model wrote as text runs
 

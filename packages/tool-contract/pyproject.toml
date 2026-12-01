@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-tool-contract"
-version = "0.96.1"
+version = "0.97.0"
 description = "The TearsTool contract -- TearsTool, ToolResult, MCPToolDefinition -- installable without the platform, and its MCP face"
 readme = "README.md"
 requires-python = ">=3.14"
