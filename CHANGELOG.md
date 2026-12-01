@@ -6,6 +6,454 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### mcp: a tool can answer bad input in its own shape, and a host can log every call
+
+**Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
+client: a call is not checked against it, so input it refuses reaches the authorizer and the handler (after
+`prepare_arguments`), which answer it in the server's own error envelope. An argument named as the context parameter
+is still refused. **Added:** `McpServer(..., call_observer: CallObserver | None = None)`
+(`CallObserver = Callable[[CallRecord], None]`; `CallRecord(tool_name, identity, code, duration, cancelled, error)`,
+both exported from `threetears.mcp`), told once of every `tools/call` as it ends: a success, each of the server's own
+refusals, the authorizer's, a tool's named failure, a raised error, a cancellation, and a request the SDK refused as
+malformed (`MALFORMED_REQUEST`). A caller refused before the server resolved it is resolved for the record. An
+observer that raises is contained and logged, and the call's answer is unchanged. Defaults leave both as before.
+
+### mcp: the call context names its caller and its request's headers
+
+**Added:** `CallContext.identity` (`Identity | None`), the caller the server resolved and the authorizer allowed for
+the call, and `CallContext.headers` (`Mapping[str, str] | None`), the headers of the HTTP request that carried it
+(read-only, looked up in any case, `Authorization` included; the call's own POST in a stateful session; `None` over
+stdio), both read-only properties and keywords of the constructor defaulting to `None`. `Identity(..., host: Any =
+None)`: the host's own object for the caller, set by its identity provider or resolver and read by its own code
+(authorizer, `tools_for`, handlers); the package never reads it, and it takes no part in equality, hashing or
+`repr`. A host that kept its caller in a context variable of its own reads it from the call's context.
+
+### mcp: each caller's own tools and instructions
+
+**Added:** `McpServer(..., tools_for: CallerToolProvider | None = None)`, in place of `registry=` or `tool_provider=`
+(`CallerToolProvider = Callable[[Identity], Iterable[McpTool] | Awaitable[Iterable[McpTool]]]`, exported from
+`threetears.mcp`). The server resolves the caller, then asks it for that caller's tools on every `tools/list` and
+`tools/call`: a caller is listed only those, and a call naming one it leaves out answers `UNKNOWN_TOOL` word for
+word as a name nobody registered. A caller that cannot be resolved gets a JSON-RPC `IDENTITY_UNAVAILABLE` error on
+`tools/list`, and `IDENTITY_UNAVAILABLE` on `tools/call` before any lookup. `instructions=` also takes a callable of
+the caller (`Identity | None`, `None` when it cannot be resolved), answering the text or `None`, sync or async:
+called for each `initialize` (handshake era) and `server/discover` (2026-07-28) with the caller the carrying request
+names. A stateful session keeps its `initialize`'s instructions. `notify_tools_changed()` still tells every client;
+each lists again as itself. With a string, a `registry=` or a `tool_provider=`, nothing changes.
+
+### registry, agent/tools, nats, core, mcp, tool-contract: a tool's progress and log entries travel over the mesh
+
+**Added:** a caller on the mesh can ask for a tool's updates while it runs, and an MCP face in front of it hands them
+to its own client. `ToolCallClient.call(..., updates=sink)` takes a sink shaped like `threetears.mcp.CallContext`
+(pass the MCP handler's own context): it subscribes `Subjects.tools_updates(caller, call)` and sends
+`ProxyCallRequest.updates` (`threetears.core.tool_wire.CallUpdates`: the subject, the sink's progress token, the least
+severe log level it takes). The registry refuses an updates subject that does not name the verified caller
+(`MALFORMED_REQUEST`), mints `Subjects.tools_progress(pod, call)` per forward, forwards it on `CallRequest.updates`, and
+relays each `CallUpdate` (progress or log entry, numbered by `seq`) from the pod to the caller, bounded per call; the
+relay and the caller drain what is still arriving for a bounded quiet (`UpdateDrain`) before they stop listening. On the
+pod, `ToolServer` passes an `execute` that declares the MCP call context a context whose progress token and log levels
+are the caller's; its reports are queued and sent in order by `threetears.agent.tools.call_updates.CallUpdatePublisher`,
+never blocking the tool, and flushed for at most `UPDATE_FLUSH_SECONDS` before the answer. A call that asks for nothing
+is sent, forwarded and run exactly as before. `threetears.nats` adds the bounds (`POD_UPDATES_PER_SECOND`,
+`RELAY_UPDATES_PER_SECOND`, `MAX_UPDATE_BYTES`, `UpdateBudget`) and the ownership checks
+(`progress_subject_is_owned_by_pod`, `updates_subject_is_owned_by_caller`); `threetears.tool_contract.mcp_face` adds
+`mesh_context_parameter` and `mesh_call_context`; `threetears.mcp.CallContext` gains `log_levels`, and `log` sends
+nothing outside them.
+
+**Grants:** a tool pod publishes `{ns}.tools.progress.{pod}.>` and subscribes `{ns}.tools.updates.{pod}.*`; an agent
+pod publishes `{ns}.tools.progress.{agent}.>` (its in-process server); the registry subscribes `{ns}.tools.progress.>`
+and publishes `{ns}.tools.updates.*.*`. Deploy the registry and the auth callout before callers ask for updates; a
+registry or pod older than the field ignores it and the call runs without updates.
+
+### core (shared Arrow): a let-go no longer holds the serving loop for one free
+
+**Fixed:** letting a mapping's tables go (`MappedTables.close`, `MappedSegment.close`) could hold the event loop for
+one free: the frees' small blocks wait in glibc's fast bins and a later free merged them all at once, inside one
+table's free with the interpreter lock held (25-117 ms for one table of an idle reader's 2237 lent ones). The let-go
+now calls `malloc_trim` (where the C library has it) every 64 tables, through `ctypes`, which lets the lock go:
+measured 1.0-3.3 ms past the host. `MappedTables.close` and `MappedSegment.close` take `loop=`, the loop a let-go on
+another thread hands its turns to, where they had been only offered (a sleep).
+
+### core, agent/acl: the visible-customer set's fixed Python cost, cut
+
+**Changed:** `Joined` copies its mappings read-only when it is built and carries its `shape`, computed once from every field, which a
+walk held by its call's shape (`read_reached` with `depth`) keys each join by: the key was rebuilt from every join's
+mappings on every call, half of the walk's Python. `visible_customers` answers whether a role's stored permissions
+act on a type once a process (bounded at 1,024 pairs), not once a call. On the pool's PostgreSQL runners the set
+measured 1.51-1.63x the reached-CTE it replaced (was 1.63-1.84x, and 2.0x on one busy run, against its bar of 2x),
+YugabyteDB 1.08x (was 1.17x). `test_visible_customers_speed_live` analyzes `roles` too, as a deployment's autovacuum
+does: the walk joins it and the old statement does not.
+
+### tool-contract: a TearsTool served over MCP
+
+**Added:** `threetears.tool_contract.mcp_face.mcp_tool(tool, *, required_permission, name=None, title=None,
+annotations=None)` (the `mcp` extra, `3tears-tool-contract[mcp]`): the `McpTool` that serves a `TearsTool` through
+3tears-mcp's `McpServer`, listed with the tool's description, input and output schema. A successful `ToolResult` is
+its content (and, for a tool with an output schema, its content as `structuredContent`); a failed one is
+`isError` with its content and its code on the protocol result: `error_code`, else `metadata["error_code"]`, else
+`TOOL_ERROR`; a failure of a tool with an output schema carries its JSON object content as `structuredContent` too,
+its text unchanged (the output schema binds successes only: the server and the SDK's clients check no failure against
+it). An `execute` that declares a `CallContext` parameter is passed the call's context, with `run`
+unchanged. A tool whose `face_mcp` is `False` is refused. Arguments are checked against the input schema before
+`run`, so a loose value the schema refuses is `INVALID_ARGUMENTS`, not coerced.
+
+### agent/audit: a failed publish is reported and counted, not only logged
+
+**Added:** `publish_audit` answers `AuditPublishOutcome` (`PUBLISHED`, `SKIPPED`, `FAILED`), and
+`audit_publish_failure_count()` counts the process's failed publishes, also exported as the Prometheus counter
+`threetears_audit_publish_failures_total` by event type where `prometheus_client` is installed. Publishing still
+never raises.
+
+### tool-contract (new package): the TearsTool contract installs without the platform
+
+**Added:** `3tears-tool-contract` (`threetears.tool_contract`): `TearsTool`, `ToolResult`, `MCPToolDefinition`, the
+five result codes and `TOOL_RESULT_ERROR_CODES`, and `coerce_value` / `normalize_kwargs`, moved from
+3tears-agent-tools. Its dependencies are 3tears-observe and 3tears-tool-schema only, so a host serving its tools
+locally installs no NATS client, Postgres driver, LangGraph or LangChain. `TearsTool.face_rest`'s type,
+`RestAffordance`, stays in core and is imported for type checking only.
+
+**Changed:** `threetears.agent.tools.base_tool` and `threetears.agent.tools.coercion` re-export the contract's
+objects (the same classes and functions; every existing import keeps working), and 3tears-agent-tools depends on
+3tears-tool-contract. Two
+effects of the move: the warning `TearsTool.run` logs when its input coercion falls back is logged under
+`threetears.tool_contract.tool`, not `threetears.agent.tools.base_tool`; and patching `normalize_kwargs` on
+`threetears.agent.tools.base_tool` or `.coercion` no longer reaches `TearsTool.run`, which calls the contract's own
+(patch `threetears.tool_contract.tool.normalize_kwargs`).
+
+**Tests:** `tests/enforcement/test_tool_contract_installs_light.py` reads `uv.lock` (`uv export --frozen`) for what
+an install of the contract (with and without its `mcp` extra), of 3tears-mcp's base, of 3tears-tool-schema and of
+3tears-observe pulls, and fails on a NATS client, a Postgres driver, LangGraph or LangChain.
+
+**Release:** the first release with this package needs its PyPI pending trusted publisher registered first
+(`docs/releasing.md`, "A release that adds a package").
+
+### mcp: a tool can prepare its arguments before they are checked
+
+**Added:** `McpTool(..., prepare_arguments: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None)`, and the same
+keyword on `threetears.tool_contract.mcp_face.mcp_tool`. Given a call's arguments read-only before they are checked
+against the input schema, it answers new ones, which the schema checks, a call authorizer sees and the handler is
+called with: a tool keeps accepting a looser form (`"5"` for an integer) without loosening its published schema. A
+hook that raises, or answers something other than a dict, refuses the call as `INVALID_ARGUMENTS`, logged. A tool
+without one is unchanged.
+
+### mcp: a dropped connection cancels the call it carried
+
+**Fixed:** a stateful session's `tools/call` ran on after the client closed the connection carrying it, with no
+`notifications/cancelled` and no DELETE (SDK 2.3 cancels only on those two, and stateless, when the request's task
+ends). The HTTP transport now watches each request (`http.disconnect` on its receive, a failed send before its
+response is complete) and cancels the call that request carried, only that one; the handler sees `CancelledError` and
+`ctx.cancelled` is set, as for `notifications/cancelled`. Tested over uvicorn with a raw client dropping its
+connection, stateless and stateful, on 2025-11-25 and 2026-07-28, with a call that completes and a second call on the
+same session left running. **Added:** `threetears.mcp.http_server.on_request_drop(callback)`, the hook it rests on.
+
+### mcp: an authorizer's refusal can carry the server's own content
+
+**Added:** `Refusal(..., content: Mapping[str, Any] | str | None = None)`. A call refused with `content` is answered as
+`tool_error` answers a tool's failure: `isError`, the content as the text block (and as `structuredContent` when it
+is a mapping), the refusal's code, message and argument under `_meta["threetears.mcp/error"]`. A server whose
+failures keep one envelope for its clients keeps it for refusals too. Without `content`, the refusal answers as
+before. A resource refusal, a JSON-RPC error, does not use it.
+
+### mcp: a server advertises its version and instructions
+
+**Added:** `McpServer(..., version: str = "", instructions: str | None = None)`, passed to the SDK server. On the
+handshake-era protocols both ride the `initialize` result (`serverInfo.version`, `instructions`); on 2026-07-28 the
+instructions ride `server/discover` and the version each result's `serverInfo` stamp. Unset, the version is empty
+and no instructions are sent, as before.
+
+### mcp: resources and tool calls under one gate; the call context read through type aliases
+
+**Added:** `ResourceRequest(uri, variables, required_permission, action)` and the `ResourceAuthorizer` protocol
+(`threetears.mcp.auth`, exported from `threetears.mcp`). An authorizer whose class defines
+`authorize_resource(identity, request) -> bool | Refusal` decides each fixed resource a listing would hold and every
+read, subscription and listen stream naming a resource, with the URI's template variables, as `authorize_call`
+decides a tool call; a refusal carries its own code. A gate written only in `authorize_call` does not reach resources.
+
+**Added:** `threetears.mcp.tool.context_parameter_of(tool_name, handler, input_schema)`: a handler's call-context
+parameter found as `McpTool` finds it, for a host wrapping a callable of its own (the TearsTool MCP face uses it).
+
+**Fixed:** a handler parameter annotated with a PEP 695 alias of the call context (`type Ctx = CallContext | None`)
+was not passed the context, and nothing was logged; an alias is now read as what it stands for.
+
+**Changed:** a connection's `logging/setLevel` level is kept until the connection's own teardown, as the push
+registry keeps a connection, not until its initialize parameters are collected. The once-per-code logs of an
+unregistered error code are bounded.
+
+### mcp: resources
+
+**Added:** `threetears.mcp.resources`: `McpResource`, `McpResourceTemplate` (RFC 6570, read with the URI's
+variables), `ResourceRegistry`, `ResourceProvider`, `ResourceContent`, `RESOURCE_REFUSED`, all exported from
+`threetears.mcp` but the last. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
+`resources/list`, `resources/templates/list` and `resources/read`, each resource and template with a required
+permission: a listing holds what the caller may read. `resources/subscribe` and `resources/unsubscribe` in
+stateful mode, and resource URIs on a 2026-07-28 `subscriptions/listen` stream, which the server now checks
+against the caller's identity and permissions. `McpServer.notify_resource_updated(uri)` and
+`notify_resources_changed()`. A refusal is a JSON-RPC error carrying the error model's detail in `data`. A server
+given no resources declares no `resources` capability, as before.
+
+**Changed:** a `subscriptions/listen` request is served only to a caller whose identity resolves.
+
+### mcp: stateful mode pushes list changes, and resolves the bearer for every message
+
+**Added:** `McpServer.notify_tools_changed()`: `notifications/tools/list_changed` to every handshake-era connection
+that outlives its requests (a stateful Streamable-HTTP session, stdio), kept until it closes, and to every
+2026-07-28 `subscriptions/listen` stream that asked for it (the server now serves `subscriptions/listen`). The
+handshake-era `tools.listChanged` capability is declared where it is delivered: in stateful mode and on stdio,
+not in stateless mode. `threetears.mcp.http_server.current_transport_pushes()` says which.
+
+**Changed:** `stateless=False` is no longer documented as unsafe for bearer identity: each message on a stateful
+session is resolved as the caller its own HTTP request names, so a token revoked while the session is open is
+refused (`IDENTITY_UNAVAILABLE`) on its next message and no tool runs. Tests pin it, with cancellation
+(`notifications/cancelled`, the client deleting its session) reaching the call context in stateful mode.
+
+### mcp: an authorizer that sees the call
+
+**Added:** `ToolCall(tool_name, arguments, required_permission)`, `Refusal(code, message, argument=None)` and the
+`CallAuthorizer` protocol (`threetears.mcp.auth`, exported from `threetears.mcp`). An authorizer whose class
+defines `authorize_call(identity, call) -> bool | Refusal` is given the call, its arguments checked and read-only,
+in place of `allows`, before the handler runs; a `Refusal` answers its own code. An authorizer with `allows` alone
+is called as before.
+
+### mcp: a failed call carries a code of a closed set on its protocol result
+
+**Added:** `threetears.mcp.errors`: `ErrorCode(code, description, retryable)`, `ErrorCodes` (a server's closed code
+set: the built-in codes plus the server's own, `register`, `map_exception`, `get`, `for_exception`, `all`),
+`McpToolError(code, message, argument=...)` for a handler to raise, the built-in codes and `ERROR_META_KEY`.
+`McpServer(error_codes=...)` and `McpServer.error_codes`. Every failed `tools/call` now carries
+`{code, message, retryable, argument?}` under `_meta["threetears.mcp/error"]`, and each framework refusal has its
+own code: an argument-validation failure is `INVALID_ARGUMENTS` naming the argument at fault (it had no code), and
+a returned failure that names none is `TOOL_ERROR`. The built-in set holds the five `ToolResult` codes of
+3tears-agent-tools with their meaning. `tool_error` takes `code=`, `message=` and `argument=`, and text as well as
+a mapping. A failure naming a code the server never registered answers `HANDLER_ERROR` and logs an error once per
+code.
+
+**Changed:** the framework's refusal text gains `retryable` beside `code` and `message` in its `error` object (and
+`argument` when one is named); a client reading only `code` and `message` is unaffected.
+
+### core (git store): an adopted hand edit gets a new version, so a stale copy cannot save over it
+
+**Fixed:** `GitRepo.commit_paths` adopted a hand-edited row file as it was. A person rarely changes
+`date_updated`, so a copy of the row loaded before the edit still held the stored version, passed the
+compare-and-swap on save, and wrote over the edit. The writer now gives every adopted row edit a new version: now,
+or one microsecond past the version HEAD holds when that is later (an edit pasted from an old copy can move it
+back). `commit_files`, which adopts edits made in another tree and sent as bytes, does the same for the row files
+it is sent (a moved file keeps its version and its bytes). Stamping the version decodes the row and encodes it
+again through the layout's codec, so an adopted row file is written in the codec's formatting (a JSON file's
+indentation and spacing; in the person's own working tree for `commit_paths`, in the committed bytes for
+`commit_files`); its content is kept. A row file the codec cannot read (bad JSON, a version that is not an instant,
+or one with no zone at HEAD) refuses the whole call with a `GitStoreError` naming the file, and nothing is committed.
+A file that is not a row, a removal, and a row of a table with no version column are committed as they are; the
+file keeps its mode. A commit made with git itself, outside the store, keeps the version it wrote;
+`docs/adoption/core-git.md` says so.
+
+### core (git store): a write-buffered flush is one commit
+
+**Added:** `GitDurableStore.transaction(message=...)`, a change set over the repository opened the way a database
+store opens a transaction. `flush_pending` takes its batch path for a git-backed table now: every row a flush writes
+lands in one commit, where it was one commit per row. A row changed since it was read, or a hand edit waiting on one
+row's file, refuses the whole set, and the flush falls back to its per-entity path, as for a database transaction
+that failed: the other rows land and the refused one is re-enqueued.
+
+**Added:** a change set a process that is not the writer would forward as one NATS request larger than the broker's
+`max_payload` (1 MB untuned) is refused before it is sent, with `ForwardTooLargeError`, a
+`TransactionTooLargeError` (`threetears.core.backends.protocol`). `flush_pending` answers that error by writing the
+batch per entity, logged at info, not as a failed batch. A forwarded set whose reply times out may already be
+committed by the writer: the flush writes its rows again one by one, which changes nothing on an `update` table and,
+on a `raise` table, has each landed row refused as present, retried and dropped with an error logged (the row is
+stored).
+
+**Tests:** `test_row_hash_live.py` names its table `hashed_results`: the process-wide key registry is by table name,
+and other modules declare a `results` table with other keys, so the test failed whenever one ran first in its worker.
+
+### core: a durable-store collection names its store table, and adopts a row L3 already holds
+
+**Added:** `DurableStoreCollection(..., store_table=...)` and its `store_table` property: the name the durable store
+knows the table by, when it is not the collection's `table_name`. The caches (L1, L2, the cross-pod invalidation)
+key by `table_name`; `fetch_one`, `upsert`, `delete` and `scan` go to `store_table`. Many collections, each cached
+under a name of its own, can stand over one store table (a git layout's bare `scenes`). `None` keeps `table_name`.
+
+**Added:** `BaseCollection.adopt_stored_row(row)`: a row the durable tier already holds, written outside the
+collection (an application that uses the git store writes and stages its own files): every cache drops its copy --
+this process's L1 (fenced, so a read in flight does not cache an older row) and its absent-marker, L2, and every
+peer's L1 by the broadcast -- and the next read takes the row from L3; a switched-on collection advances its write
+generation. The row is never put: a save of the same key may have committed after the caller's write, and an older
+row put over it would stay with nothing to evict it. L3 is not touched. A collection whose record is L2 (its store,
+or `l2_first`) is refused (`ValueError`): dropping its key would read as the row gone. It replaces writing L1, L2 and the broadcast
+through private members. A table maps to one collection in `bind_collections`, so `store_table` collections (one per
+repository over one layout table) are each bound on their own repository.
+
+### core: a git layout format version, deletes in a caller's transaction, and current docstrings
+
+**Added:** `TemplateLayout(format_version=, migrate_format=)`, and the `FormatVersioned` protocol a product's own
+layout satisfies to do the same: a git store's layout names the format its files are written in, recorded in the
+repository (`.threetears/layout-format`). The writer, while it takes the repository over (the lease held, before it
+serves a change), brings one recorded under an older format to the layout's with `await migrate_format(repo,
+from_version)` (the files to write), committed with the new version as ONE commit. A new repository -- no format
+recorded and no row -- is stamped with the layout's format and not migrated. A layout that names no format records
+nothing and behaves as before.
+
+**Added:** `NewerLayoutFormatError` (a `GitStoreError`): a repository recorded under a newer format than the layout
+reads is refused wherever a process meets it -- on opening, on a writer's takeover (the lease is let go), and after a
+clone follows origin onto it (a pull, a sync, a hand commit noticed), after which that clone refuses every read until
+the repository is back at a format it reads. An older repository with no `migrate_format` is refused at takeover.
+
+**Added:** `BaseCollection.delete(key, conn=...)` deletes inside a caller's transaction on every L3 store, the
+SQLite store's connection and a git change set as well as Postgres: `DurableStoreCollection` deletes through its
+store on `conn` (`delete_from_store_on`, by its `store_table`) and reads the row before it goes on `conn`
+(`fetch_from_store_in_transaction`) for its `invalidation_columns`. The joined delete takes the key out of this
+process's L1 and the write buffer at once and is announced once the transaction commits, as before. A collection
+whose direct delete does what a caller's transaction cannot keep is refused with `ValueError` before anything is
+read or written: one that caches absences (as a joined save is), one that deletes its own way (it overrides
+`delete_from_store` below the class whose `delete_from_store_on` it inherits, which a joined delete would skip), and
+one with no `delete_from_store_on` at all (was `NotImplementedError`, after the transaction was joined).
+
+**Changed:** docstrings, tests and the L3-seam migration guide that named a `GitL3Backend` now name the git store's
+class, `GitDurableStore`.
+
+### core: SQLite as an L3, and one L3 contract every store keeps
+
+**Added:** `SqliteL3Backend` (`threetears.core.backends`), an L3 durable store in one SQLite file, for a deployment of
+one process on one machine with no database server and no NATS. It serves `SchemaBackedCollection` and
+`DurableStoreCollection` as Postgres does -- save, read, the compare-and-swap on `cas_column` (and the NULL-safe and
+ordered ones), delete, scans in key pages, many-row writes, truncate, a caller's transaction -- with the statements
+the Postgres store generates (`$N` and `::type` rewritten), so a collection behaves the same on either. The file is
+in WAL mode with every commit synced (a write that returned survives SIGKILL), held by one process (`flock`;
+`SqliteStoreLockedError` for a second), and carries a format version (`SqliteStoreFormatError` for a file of
+another). Registering a schema creates its table -- `NOT NULL` where the schema says so, and its unique indexes and
+unique constraints, so the store admits the rows Postgres admits -- or adds a new nullable or constant-defaulted column to
+the stored one and refuses any other change, naming it (a new column defaulted to `now()` among them: SQLite cannot
+add one in place). A write the constraints refuse
+raises the `asyncpg` exception Postgres raises (`UniqueViolationError` for a duplicate), so a caller's `except`
+holds on either store. A write whose task is cancelled runs its statement to the end before the lock is released,
+so it lands whole or not at all. `health()` answers a readiness probe. Raw SQL written for Postgres alone fails as SQLite
+reports it, so change notes, scope epochs, delta files, Arrow copies and partition loads stay Postgres features.
+
+**Added:** `l3_store(url)`: one setting picks the L3, `sqlite:///<path>` or a `postgresql://` DSN (a pool started the
+platform's way, `init_connection` on each connection), closed when the block ends.
+
+**Added:** `SchemaRegisteringStore` (`threetears.core.backends.protocol`): a schema-backed collection registers its
+schema with any store that takes one, not only `SqlL3Backend`.
+
+**Changed:** the rule choosing a schema-registered upsert's statement (fenced update, NULL-safe compare-and-swap
+upsert, or plain insert) is `schema_sql.build_upsert_statement`, which `SqlL3Backend` and `SqliteL3Backend` both
+call, so the two stores cannot drift apart on it.
+
+**Tests:** `packages/core/tests/l3_contract.py` is the behaviour an L3 owes, run unchanged against Postgres (the
+integration suite), SQLite and the git store: every store keeps the first tier (a row written whole, conflict modes,
+compare-and-swap, deletes, composite keys, scans, many rows, a transaction, and a `DurableStoreCollection` over it
+with L2 and without); Postgres and SQLite keep the schema tier on top. Docs: `docs/adoption/core-sqlite.md` compares
+the three L3s and says when to use each.
+
+**Fixed:** `processes.name_process` returned `Any` where it is declared `bool` (`typecheck.sh core` failed).
+
+**Fixed:** `RowFollower.settled` (epoch) spun for ever on Python 3.14 once its tasks had finished: a gather over tasks
+already done returns without yielding to the loop, so the done callbacks that drop them never ran. It now drops the
+finished tasks itself. `packages/evals/docs/reference.md` is regenerated (it had fallen behind the package).
+
+**Fixed:** `LocalGrantAuthorizer` (mcp) applied each grant change by copying its whole grant cache, twice: one walked
+change cost 2-3 ms over 20,000 grants, ten times the keyed read it makes (its integration speed test failed). The
+cache is now split over 256 read-only shards, so a change copies one shard and leaves the rest shared, and a grant
+read again unchanged rebuilds nothing.
+
+### mcp: the server declares the `logging` capability and serves `logging/setLevel` on the handshake-era protocols
+
+**Added:** on the handshake-era protocols (up to 2025-11-25) `McpServer` declares the `logging` capability in its
+`initialize` result and serves `logging/setLevel` (owner-confirmed 2026-11-25), as the specification has a server
+that sends log entries do. After a connection's `setLevel`, its later calls send `CallContext.log` entries at that
+level and every more severe one; a later `setLevel` replaces it, and another connection keeps every level. A
+connection that sends none gets every level, as before. In stateless mode each request is a connection of its own,
+so a `setLevel` is answered and leaves nothing for a later call. On 2026-07-28 the capability is not declared (the
+protocol removed it and the request) and the per-request opt-in is unchanged. The SDK's deprecation warning for the
+capability is not raised when the server is built.
+
+### mcp: which HTTP transports carry a handler's progress and log entries, and a warning when one cannot
+
+A handler's `CallContext.report_progress` and `CallContext.log` reach the client on the call's own SSE
+stream, before the result, through a transport built with `json_response=False`: in stateless and
+stateful mode, on protocols 2025-11-25 and 2026-07-28. A client that gives up on the call cancels the
+handler and sets `ctx.cancelled`; the SDK client both sends the cancellation and drops the call's
+stream, and the tests do not tell those two apart. The mcp tests now prove each of these with the
+SDK's clients over real connections, the handler waiting after every entry until the client holds it.
+The README says which transport options carry what, and a test pins that over a plain-JSON stateless
+transport a client that stops waiting does not cancel the handler.
+
+**Changed:** `json_response=True` stays the default, and its response is the result alone, so a
+handler's progress or log entry has nowhere to go. The server now logs one warning per server, the
+first time that happens, naming `json_response=False`, in stateless and in stateful mode; before, it
+was dropped without a word.
+
+**Added:** `current_request_streams()` (`threetears.mcp.http_server`) says whether the request being
+served can carry notifications ahead of its result.
+
+### mcp: a tool handler can ask for the call's context
+
+**Added:** `CallContext` (`threetears.mcp`). A handler that declares a parameter annotated `CallContext`
+is passed the call's context in it; the server finds the parameter from the handler's signature when
+the `McpTool` is built. A handler that declares none is called with its arguments only, as before.
+
+- `progress_token`, and `report_progress(progress, total=None, message=None)`, which sends
+  `notifications/progress` for the call when the client sent a token and nothing otherwise. Each value
+  must be finite and greater than the last (the protocol's rule); one that is not raises `ValueError`.
+- `log(level, data, *, logger=None)`, a `notifications/message` entry on the call's own stream. On
+  protocol 2026-07-28 and later it is sent only when the request opted in at that level.
+- `cancelled` and `wait_cancelled()`, set when the call is cancelled, for work the call started outside
+  its own task. The handler itself still sees the cancellation as `CancelledError`.
+- `tool_name` and `request_id`. `McpTool.context_parameter` names the parameter, or is `None`.
+
+**Progress and log entries need `json_response=False`.** They ride the call's SSE stream, and the
+Streamable-HTTP transport's default, `json_response=True` (`McpHttpTransport`, `build_http_app`,
+`serve_http`), answers with one JSON body, so on the default they reach no one. A server whose
+handlers send them builds its transport with `json_response=False`.
+
+The parameter may be annotated `CallContext | None` (or `Optional[CallContext]`); the server passes a
+context either way. A tool whose handler declares two context parameters, a positional-only one, one
+named as an input property, or one that names `CallContext` in any other form is refused with
+`ValueError` when the `McpTool` is built. An annotation that cannot be evaluated (a type imported only
+for type checking) is read by its module's import statements, so an alias of the call context is
+found and `threetears.core`'s own `CallContext` is not taken for it; one that names nothing the module
+imports is logged as a warning, once per tool and parameter. A call that
+passes an argument named as the context (a schema allowing extra properties lets it through) is refused
+as an input validation error before the handler runs. The context holds no MCP SDK type.
+
+### mcp, models, evals: 3tears requires MCP SDK 2.x; mcp 1.x support is dropped
+
+**Changed (breaking):** `3tears-mcp` and the `3tears-models` `claude-cli` extra declare `mcp>=2.0,<3`
+(were `>=1.27,<3`), and the `3tears-evals` `fastmcp` extra declares `fastmcp>=4.0,<5` and
+`fastmcp-slim>=4.0,<5` (were `>=3.4.2,<5`; fastmcp 3 needs mcp 1, fastmcp 4 is the first major on mcp
+2). A consumer still on mcp 1.x or fastmcp 3 stays on the release before this one until it moves to
+2.x; the move is mcp's own (see "For a consumer moving to mcp 2.x" under the entry that added 2.x
+support). The new `scripts/test-mcp-floor.sh` runs the MCP tests of all three packages on exactly the
+declared floors (mcp 2.0.0, fastmcp and fastmcp-slim 4.0.0) in CI's `check` job and in
+`check-all.sh`, so a floor cannot fall behind the code unnoticed; the suite also runs on the locked mcp
+2.3 and fastmcp 4.0.
+
+Consumers were checked before the change (2026-11-25). Of the known applications that install
+3tears-mcp, 3tears-models or the evals `fastmcp` extra, three resolve mcp 2.2 or 2.3 (the one on the
+`fastmcp` extra resolves fastmcp 4.1), which this range covers. Four still resolve mcp 1.x: two are
+pinned to old 3tears releases (0.49 and 0.76), and two are on 3tears 0.93 with mcp 1.28. Each moves
+to mcp 2.x before it takes this release or any later one. None resolves fastmcp 3.
+
+- `McpServer` registers its handlers only through 2.x's `Server(on_list_tools=, on_call_tool=)`. The
+  runtime switch on the installed SDK and the 1.x decorator path are gone. What it does on top of the
+  SDK is unchanged: it checks arguments against the tool's `inputSchema`, passes a call with no
+  arguments as `{}`, returns every success as a `CallToolResult`, and a bug that escapes dispatch
+  reaches the client as a JSON-RPC error.
+- The CLI pool (`threetears.models.claude_cli_pool`) gives each borrower's copy of an in-process tool
+  server its own handler table only the 2.x way; the 1.x branch, which rebound the public
+  `request_handlers` dict, is gone. Behaviour on 2.x is unchanged.
+- `scripts/test-mcp-v1.sh` and its CI step are removed: nothing in 3tears runs on mcp 1.x any more.
+  The tests' 1.x shims (reading SDK models by wire name, the fastmcp 3 `initialize_result` fallback,
+  the 1.x handler lookups) are gone, with every assertion kept.
+
+### testing: the host's idle-loop ticker says it is ticking only once it has ticked
+
+**Fixed:** `HostTicker` announced itself before its first tick, so on a loaded runner the first ticks a caller took
+after entering could come before any host tick, and `added_lateness` refused them ("no host baseline at that
+moment"), which `trusted()` does not catch. Seen in a port of this helper on another project's CI runners. The ticker
+now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
+`test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
+runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
 ## v0.96.0 -- 2026-11-30
 
 ### core: the 0.95.0 roll's legacy whole-record reads stay until 0.97.0

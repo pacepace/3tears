@@ -8,7 +8,7 @@ Implements **both** L3-tier protocols:
 - :class:`~threetears.core.backends.protocol.DurableStore` — the structured ops, by
   *generating* parameterized SQL (``fetch_one`` → SELECT, ``upsert`` →
   INSERT…ON CONFLICT, ``delete`` → DELETE, ``scan`` → SELECT…WHERE). This is the
-  reference SQL implementation of the same structured contract a ``GitL3Backend``
+  reference SQL implementation of the same structured contract the git store (``GitDurableStore``)
   satisfies with file read/write/delete + commit.
 
 **Schema awareness.** A :class:`~threetears.core.collections.schema_backed.SchemaBackedCollection`
@@ -2929,22 +2929,12 @@ class SqlL3Backend:
           ``build_insert_sql``. Unchanged, and still what ``cas=None`` selects on
           every schema that has not opted in.
 
-        ``cas_null_safe`` is read through ``getattr`` because this module reads the
-        schema duck-typed (see the ``schema_sql`` module docstring); a non-
-        ``TableSchema`` descriptor without the attribute keeps the old behaviour.
+        The choice is :func:`~threetears.core.backends.schema_sql.build_upsert_statement`'s, the one rule
+        every SQL store (this one and the SQLite store) writes by.
         """
-        cas_declared = schema.cas_column is not None and schema.on_conflict == "update"
-        fenced = cas_declared and cas is not None
-        if fenced:
-            assert cas is not None  # narrow: fenced
-            sql = schema_sql.build_cas_update_sql(schema, data)
-            params = schema_sql.build_cas_params(schema, data, cas)
-        elif cas_declared and getattr(schema, "cas_null_safe", False):
-            sql = schema_sql.build_cas_upsert_sql(schema, data)
-            params = schema_sql.build_cas_upsert_params(schema, data, cas)
-        else:
-            sql = schema_sql.build_insert_sql(schema, data)
-            params = schema_sql.build_insert_params(schema, data)
+        sql, params = schema_sql.build_upsert_statement(schema, data, cas)
+        # the fenced UPDATE is the shape build_upsert_statement picks for a declared fence with a value read
+        fenced = schema.cas_column is not None and schema.on_conflict == "update" and cas is not None
         return await self._write_noting_moves(schema, data, sql, params, fenced=fenced, conn=conn)
 
     async def _write_noting_moves(

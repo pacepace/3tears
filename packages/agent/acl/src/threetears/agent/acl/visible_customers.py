@@ -25,6 +25,7 @@ from uuid import UUID
 
 from threetears.core.backends.schema_sql import coerce_uuid
 from threetears.core.frozen_state import EMPTY, with_entry
+from threetears.observe import BuildOnce
 from threetears.core.keyed import AnyOf, Const, Fragment, Joined, Sort, keyset_rows, read_reached
 from threetears.core.sql_fragments import quote_identifier
 from threetears.observe import get_logger
@@ -192,6 +193,15 @@ _WALK_JOINS: Final[tuple[Joined, ...]] = (
 )
 
 
+#: whether a role's permissions, as their stored text, act on a type: a pure function of the two, answered once a
+#: process rather than once a call. WHY (2026-11-26): decoding the role's JSON and asking it on every call was a fixed
+#: cost of Python beside a statement the bar measures against (the reached-CTE it replaced, ~75 us on the pool's
+#: PostgreSQL runners), and with the walk's own Python it put the set at 1.63-1.75x of a 2x bar there, 2.0x on a
+#: busy run (test_visible_customers_speed_live). A role whose permissions change is new text, so a new key; bounded
+#: at 1,024 (role, type) pairs, past which a pair is answered for its call
+_ACTS: BuildOnce[tuple[str, str | None], bool] = BuildOnce(cost=lambda _: 1, max_cost=1024)
+
+
 #: every column of the walk's rows that holds an id, each read as a :class:`UUID` before it is compared
 #: (:func:`_ids_as_uuids`): derived from the walk's own columns and each join's, every name ending ``_id``, so a column
 #: added to either is read as a UUID with no list to keep in step
@@ -308,17 +318,11 @@ async def visible_customers(pool: Any, *, user_id: UUID, namespace_type: str | N
         )
         edges, grants = await _walk_a_page_at_a_time(pool, user_id)
     wall = _CustomerWall(_as_uuid(user_id), edges)
-    # a role is decoded and asked once a call: the walk answers it beside every grant that binds it (one role on six
-    # grants in the speed test's world: decoding each row's cost ~5 us of the set's ~25 us of Python, 2026-11-21)
-    acting: dict[tuple[Any, str | None], bool] = {}
 
     def acts(raw: Any, on_type: str | None) -> bool:
         if not isinstance(raw, str):
             return permissions_act_on(decode_role_permissions(raw), on_type)
-        answer = acting.get((raw, on_type))
-        if answer is None:
-            answer = acting[(raw, on_type)] = permissions_act_on(decode_role_permissions(raw), on_type)
-        return answer
+        return _ACTS.get((raw, on_type), lambda: permissions_act_on(decode_role_permissions(raw), on_type))
 
     is_all = False
     customers: set[UUID] = set()
