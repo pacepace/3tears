@@ -36,7 +36,11 @@ from the door it knocks on the way a hand-copied envelope does.
 is the one a consumer most needs to tell apart from a transport fault: the first
 is a grant to fix, the second is a bus to look at. A TOOL's own refusal
 (``success=False`` from the pod) raises through the same type with the tool's
-code, so one ``except`` covers the whole call.
+code, so one ``except`` covers the whole call. The tool's ``content`` and
+``metadata`` ride on that exception as :attr:`ToolCallError.content` and
+:attr:`ToolCallError.metadata`, as a success's ride on the reply: a code the
+tool names beyond the platform's closed vocabulary (``ToolResult.error_code``)
+reaches the caller there, never in :attr:`ToolCallError.error_code`.
 
 **Synchronous, on the caller's own inbox.** No durable reply is requested: the
 caller-side reply family the registry's delivery gate admits is
@@ -375,22 +379,41 @@ class ToolCallError(RuntimeError):
     publish), ``NO_IDENTITY_TOKEN`` (refused before any publish) and
     ``REQUEST_FAILED`` (the bus, not the registry, said no).
 
+    a failed answer's ``content`` and ``metadata`` ride through unchanged too, as
+    :attr:`content` and :attr:`metadata`: a tool's own detail of its failure -- a code
+    of its own under a ``metadata`` key it names, a structured body in ``content`` --
+    reaches the caller there, since :attr:`error_code` holds only a platform code.
+    ``""`` and ``None`` when the answer carried none, and on every failure the client
+    mints itself.
+
     :param error_code: the machine-readable code
     :ptype error_code: str
     :param message: the human-readable explanation
     :ptype message: str
+    :param content: the failed answer's content, as the tool returned it
+    :ptype content: str
+    :param metadata: the failed answer's metadata, as the tool returned it
+    :ptype metadata: dict[str, Any] | None
     """
 
-    def __init__(self, error_code: str, message: str) -> None:
-        """bind the code beside the message.
+    def __init__(
+        self, error_code: str, message: str, *, content: str = "", metadata: dict[str, Any] | None = None
+    ) -> None:
+        """bind the code beside the message, and the failed answer's content and metadata.
 
         :param error_code: the machine-readable code
         :ptype error_code: str
         :param message: the human-readable explanation
         :ptype message: str
+        :param content: the failed answer's content, as the tool returned it
+        :ptype content: str
+        :param metadata: the failed answer's metadata, as the tool returned it
+        :ptype metadata: dict[str, Any] | None
         """
         super().__init__(f"{error_code}: {message}")
         self.error_code = error_code
+        self.content = content
+        self.metadata = metadata
 
 
 class ToolCallClient:
@@ -693,5 +716,7 @@ class ToolCallClient:
             raise ToolCallError(
                 error_code,
                 response.error or f"tool call {tool_name}@{tool_version} refused",
+                content=response.content,
+                metadata=response.metadata,
             )
         return response
