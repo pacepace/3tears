@@ -1143,9 +1143,8 @@ def _settled_by_scope(
         if len(values) == 1:
             by_scope.setdefault(values[0], []).append((kind, page))
             continue
-        for value in values:
-            matched = pc.is_null(column) if value is None else pc.equal(column, pa.scalar(value, column.type))
-            by_scope.setdefault(value, []).append((kind, page.filter(pc.fill_null(matched, False))))
+        for value, rows in _by_value(page, column, values):
+            by_scope.setdefault(value, []).append((kind, rows))
     if not by_scope:
         return _settled(schema, key, (), instants, canonical, unread)
     each = [
@@ -1157,6 +1156,42 @@ def _settled_by_scope(
         deleted=pa.concat_tables([one.deleted for one in each]),
         named=pa.concat_tables([one.named for one in each]),
     )
+
+
+def _by_value(page: pa.Table, column: pa.ChunkedArray, values: Sequence[Any]) -> list[tuple[Any, pa.Table]]:
+    """``page``'s rows of each of ``values`` (its ``column``'s distinct values, nulls among them), each value's rows in
+    the page's order: one stable sort of the rows' value codes, then a take a value.
+
+    **Why** (0.96.2): a filter a value compared every row once a value: a page of the night's 51 states compared its
+    1,024,590 rows' state 51 times, 140 ms of a 193 ms whole settle (``_settled`` at once: 68 ms), and the start of the
+    night's runs passed its 1.5x of the table held whole (test_copy_tier_bound, 1.6-2.0x on two pool hosts, 1.1-1.3x
+    on 0.96.1). One code a row and one sort read the rows once, and the values' rows are taken a block at a time
+    (:func:`_block_end`), never a take a value.
+
+    :param page: the rows
+    :ptype page: pa.Table
+    :param column: their scope column
+    :ptype column: pa.ChunkedArray
+    :param values: its distinct values, as :func:`pyarrow.compute.unique` gives them
+    :ptype values: Sequence[Any]
+    :return: each value and its rows, in ``values``' order
+    :rtype: list[tuple[Any, pa.Table]]
+    """
+    # each row's value as its place in ``values``; a null row matches the null value (skip_nulls=False)
+    codes = pc.index_in(column, value_set=pa.array(values, column.type), skip_nulls=False)
+    each = np.asarray(codes.to_numpy(zero_copy_only=False), dtype=np.int64)
+    order = np.argsort(each, kind="stable")
+    stops = np.searchsorted(each[order], np.arange(1, len(values) + 1), side="left")
+    row_bytes = page.nbytes / max(page.num_rows, 1)
+    found: list[tuple[Any, pa.Table]] = []
+    block: tuple[int, int, pa.Table] | None = None  # the values' rows taken together last (_block_end)
+    for at, value in enumerate(values):
+        start, stop = (int(stops[at - 1]) if at else 0), int(stops[at])
+        if block is None or not block[0] <= start < block[1]:
+            end = _block_end(stops, at, row_bytes)
+            block = (start, end, page.take(pa.array(order[start:end])))
+        found.append((value, block[2].slice(start - block[0], stop - start)))
+    return found
 
 
 # -- each row's and each key's part --------------------------------------------------------------------------------
@@ -2008,6 +2043,35 @@ def _apply_table(
     return _TableApplied(frozen(after), _concat(schema, gone), touched)
 
 
+#: the most bytes of a whole change's scopes taken together out of rows that interleave them (:func:`_block_end`)
+_SCOPE_BLOCK_BYTES: Final[int] = 128 << 20
+
+
+def _block_end(stops: np.ndarray, at: int, row_bytes: float) -> int:
+    """where a take of interleaved scopes' rows beginning at scope ``at`` ends: whole scopes, up to
+    :data:`_SCOPE_BLOCK_BYTES` (one scope at least), as an end in the scope-ordered rows.
+
+    **Why** (0.96.2): a take of one scope's rows out of rows interleaving every scope reads across all of them, so a
+    take a scope read the change once a scope: the night's 2,009 runs (1,024,590 rows, 51 states interleaved by run)
+    cut in 169 ms against a whole cut's 88 ms, and their start passed its 1.5x of the table held whole
+    (``test_copy_tier_bound``: 1.6-2.0x; 1.1-1.3x on 0.96.1). Scopes taken together a block at a time read the change
+    once a block, and hold one block's rows beside a scope's, never a whole private copy.
+
+    :param stops: each scope's end in the scope-ordered rows
+    :ptype stops: np.ndarray
+    :param at: the first scope of the block
+    :ptype at: int
+    :param row_bytes: a row's bytes
+    :ptype row_bytes: float
+    :return: the block's end
+    :rtype: int
+    """
+    begin = int(stops[at - 1]) if at else 0
+    rows_bound = begin + max(int(_SCOPE_BLOCK_BYTES / max(row_bytes, 1.0)), 1)
+    last = max(int(np.searchsorted(stops, rows_bound, side="right")) - 1, at)
+    return int(stops[last])
+
+
 def _whole_by_scope(
     tables: _Tables, table: str, rows: pa.Table, result: _Result
 ) -> tuple[Mapping[str, pa.Table], pa.Table]:
@@ -2073,7 +2137,8 @@ def _whole_by_scope(
         packed_scopes.extend(scope for scope, _ in group)
         packed_into.extend([name] * len(group))
 
-    for start, stop in zip(starts.tolist(), stops.tolist(), strict=True):
+    block: tuple[int, int, pa.Table] | None = None  # the scopes' rows taken together last: first, end, rows
+    for at, (start, stop) in enumerate(zip(starts.tolist(), stops.tolist(), strict=True)):
         scope = str(names[int(rank[codes[order[start]]])])
         first, last = int(order[start]), int(order[stop - 1])
         # a scope whose rows lie together, in order (a full's part a state, staged in order): a slice of the change's
@@ -2081,7 +2146,10 @@ def _whole_by_scope(
         if last - first == stop - start - 1:
             scope_rows = rows.slice(first, stop - start)
         else:
-            scope_rows = rows.take(pa.array(order[start:stop]))
+            if block is None or not block[0] <= start < block[1]:
+                end = _block_end(stops, at, row_bytes)
+                block = (start, end, rows.take(pa.array(order[start:end])))
+            scope_rows = block[2].slice(start - block[0], stop - start)
         size = scope_rows.nbytes
         if not packing or size >= tables.pack_below:
             own(scope_rows)
