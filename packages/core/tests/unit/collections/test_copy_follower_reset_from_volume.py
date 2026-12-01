@@ -62,6 +62,7 @@ from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 import threetears.core.collections.volume_fulls as volume_fulls  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    EVERY_STATE,
     EVERY_STATE_NAMED,
     RESET_REASON,
     ChangedRow,
@@ -2412,3 +2413,44 @@ async def test_a_start_whose_full_is_swept_part_way_applies_each_table_once(
     assert world.same()
     assert world.l3.statements[_RESET] == 0
     assert world.l3.statements[_OTHER] == 0
+
+
+async def test_a_table_past_its_held_cap_whose_states_are_not_known_asks_the_writer_for_every_state(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a table past its held cap whose states the copy cannot name (cobalt prod 2026-12-01 09:23:
+    result_snapshots_by_id, its key naming no state, after a 1,076,850-row load) waits for the whole table's full and
+    asks the writer for nothing: the writer's loads had nothing new to write, its fold never published the table, and
+    every report answered empty for over ten minutes. The copy asks the writer to fold every state of it now
+    (``EVERY_STATE``), and ends equal to L3 once that full is published, with no restart and no L3 read."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    # the table's states cannot be named from its keys (its key names no state, copy_follower._reload_states)
+    named = getattr(copy_follower, "_reload_states")  # noqa: B009 -- the module's own rule, wrapped
+    monkeypatch.setattr(
+        copy_follower, "_reload_states", lambda table, scopes: None if table.name == _RESET else named(table, scopes)
+    )
+    asks = _StatesAsks()
+    world = _World(_volume, recreate=asks)
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    for geo in range(1, 5):
+        world.write(_RESET, [("VA", geo, 900 + geo)])
+        await world.follower.catch_up()
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET]
+    newest = f"inc:{world.log.count[_RESET]}"
+    for _ in range(500):
+        if asks.states:
+            break
+        await asyncio.sleep(0.01)
+    assert asks.states, "the copy asked the writer for nothing: no fold publishes the table's full"
+    assert asks.states[-1] == (_RESET, frozenset({EVERY_STATE}), newest), asks.states
+
+    # the writer folded every state of the table past the newest change heard
+    publish_full_manifest(
+        _volume, term=2, tables={_RESET: _entry(_volume, _RESET, list(world.l3.held(_RESET)), newest)}
+    )
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0

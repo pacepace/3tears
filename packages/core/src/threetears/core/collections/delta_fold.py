@@ -198,6 +198,7 @@ from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.epoch_change import (
+    EVERY_STATE,
     RESET_REASON,
     EpochChange,
     EpochChangeReader,
@@ -475,7 +476,7 @@ _DUE_OF: Final = 2
 
 #: the state a quiet fold (:meth:`DeltaFolds.fold_open`) asks for in :attr:`_FoldNow.states`: every state of the table,
 #: whatever its share of its part. No product scope (``state:``, ``race:``) begins with a NUL
-_EVERY_STATE: Final = "\x00every state"
+_EVERY_STATE: Final = EVERY_STATE
 
 #: the start of every file the fulls write themselves (``volume_fulls``): a part named outside it is a delta file
 _FULLS_PREFIX: Final = ".fulls/"

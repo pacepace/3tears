@@ -45,6 +45,7 @@ from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_keep import DeltaKeepRule  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    EVERY_STATE,
     EVERY_STATE_NAMED,
     RESET_REASON,
     ChangedRow,
@@ -400,6 +401,22 @@ async def test_a_writer_letting_go_of_the_lease_folds_every_open_delta_so_a_star
     writer, _tx, _va = await _tails_open(tmp_path, workers)
 
     assert await writer.folds.fold_open()
+
+    _current_to_the_head(tmp_path, writer)
+    await writer.folds.close()
+
+
+async def test_a_copys_ask_for_every_state_of_a_table_folds_every_state_now(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy's ask for every state of a table (``fold_states`` with ``EVERY_STATE``, 0.96.2) folds nothing: a
+    copy past its held cap on a table whose key names no state asks for its whole full, and before 0.96.2 asked for
+    nothing (cobalt prod 2026-12-01 09:23, result_snapshots_by_id; every report answered empty for over ten minutes).
+    Every state's open delta folds at once and every part is current to the head, with no write begun."""
+    writer, _tx, _va = await _tails_open(tmp_path, workers)
+
+    assert writer.folds.fold_states("votes", frozenset({EVERY_STATE}))
+    await writer.folds.wait()
 
     _current_to_the_head(tmp_path, writer)
     await writer.folds.close()

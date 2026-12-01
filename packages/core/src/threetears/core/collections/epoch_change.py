@@ -130,6 +130,7 @@ __all__ = [
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
+    "EVERY_STATE",
     "EVERY_STATE_NAMED",
     "complete_scopes",
     "names_file_after",
@@ -494,6 +495,14 @@ def _check_scopes(scopes: Sequence[str] | None, *, keys_unknown: bool) -> None:
 #: the scope a commit's record names beside its states when they are every state its delta files' rows are of
 #: (module docstring, decision 54 (c)): no scope of a product's (``state:``, ``race:``) begins ``3tears:``
 EVERY_STATE_NAMED: Final = "3tears:every-state-named"
+
+#: the state a copy's ask for some states of a table's full names to ask for every state of it
+#: (``DeltaRecreateRequester.full_of_states``), and a quiet fold's round folds (``DeltaFolds.fold_open``): every state,
+#: whatever its share of its part. No product scope (``state:``, ``race:``) begins with a NUL. Why (0.96.2, cobalt prod
+#: 2026-12-01 09:23): a copy past its held cap on a table whose key names no state waited for the whole table's full
+#: and asked the writer for nothing (the ask named states alone), so no fold ever published it and every report
+#: answered empty for over ten minutes
+EVERY_STATE: Final = "\x00every state"
 
 
 def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:

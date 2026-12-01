@@ -180,7 +180,7 @@ from threetears.core.collections.delta_files import (
     read_delta_file_keys,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
-from threetears.core.collections.epoch_change import EpochChangeReader, names_file_after, read_changes
+from threetears.core.collections.epoch_change import EVERY_STATE, EpochChangeReader, names_file_after, read_changes
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
@@ -3509,9 +3509,13 @@ class CopyFollower:
         after = self._states[table].full_after
         if not isinstance(asks, _StatesRecreate) or after is None or after.why != "held_past_cap":
             return
-        states = None if after.judge is not None else _reload_states(self._tables[table], after.scopes)
-        if states is None or after.token is None:
-            return
+        if after.judge is not None or after.token is None:
+            return  # its states are named first (_judge_held_states)
+        # a wait whose states are not known (a table whose key names no state) waits for every state's part: the
+        # writer is asked to fold every state of it now. Why (0.96.2, cobalt prod 2026-12-01 09:23): such a wait asked
+        # for nothing, the writer's loads had nothing new to write, its fold never published the table, and the copy
+        # waited with every scope held: every report answered empty for over ten minutes
+        states = _reload_states(self._tables[table], after.scopes) or frozenset({EVERY_STATE})
         answer = await asks.full_of_states(table, states, after.token)
         _FULL_ASKS.labels(table=table, outcome=answer.partition(":")[0]).inc()
         # read and replaced after the ask, with no await between: the writer's last answer, logged only when it changes
