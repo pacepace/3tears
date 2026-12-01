@@ -37,7 +37,7 @@ uv sync                    # install all packages in dev mode
 | `./scripts/test-integration.sh` | Run the integration suite on the testament pool; `--here` runs the docker and credentialed tests on this machine |
 | `./scripts/test-live-claude-cli.sh` | Run the live Claude CLI batch -- structured output and the session pool -- and record the result (needs `CLAUDE_CODE_OAUTH_TOKEN`; before tagging a `packages/models` release) |
 | `./scripts/lint.sh` | ruff check plus format check. `--fix` to auto-fix |
-| `./scripts/typecheck.sh` | mypy, strict, on every package's sources and tests, or one package's: `./scripts/typecheck.sh evals`; `--src` / `--tests` for one half |
+| `./scripts/typecheck.sh` | mypy, strict, on every package's sources and tests, or one package's: `./scripts/typecheck.sh evals`; `--src` / `--tests` for one half. On the pool, served from its cache ([testing.md](testing.md)) |
 | `./scripts/check-all.sh` | lint plus typecheck plus tests, including CI's MCP-floor and OpenTelemetry-floor suites |
 
 Extra args pass through: `./scripts/test.sh core -v -k lease`

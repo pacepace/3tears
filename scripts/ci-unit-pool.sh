@@ -5,6 +5,7 @@
 #   ./scripts/ci-unit-pool.sh run                run the unit suite (`default`) on the pool; say whether it passed,
 #                                                failed, or was lost
 #   ./scripts/ci-unit-pool.sh run loop_timing    the same for the loop_timing suite, each batch alone on a quiet runner
+#   ./scripts/ci-unit-pool.sh run typecheck      the same for the typecheck suite (ci.yml's `typecheck` job)
 #
 # The same tests `./scripts/ci-unit-tests.sh` runs on GitHub's runners: .testament.toml's unit suite
 # (`default`) selects packages/ and tests/ with -m "not integration and not loop_timing and not docker
@@ -75,6 +76,15 @@
 # cannot be met (2026-11-30: test_copy_follower_stage_speed.py's wire-speed test took 12.95 s there
 # against its 12.23 s bound, 8.0 s on the pool's runner).
 #
+# THE TYPECHECK RUN (`run typecheck`, the same outputs, exit codes and classification):
+#   testament run --suite typecheck --no-fallback --json=summary
+# .testament.toml's `typecheck` suite: strict mypy over every package's sources and tests, one test per package
+# and per tests tree (typecheck/test_mypy.py), on the route `route` chose for the unit suite. `unreachable` runs
+# ./scripts/typecheck.sh on the job's own runner instead. Unlike the unit run it takes neither --fresh nor
+# --no-cache: its results are served from testament's cache, so a tree already checked there, from a laptop's
+# ./scripts/typecheck.sh or an earlier CI run, is not checked again. A cached result is a pass recorded on this
+# exact tree and manifest (the suite ships no release tags), by tests the recorder found nothing live in.
+#
 # Environment:
 #   TESTAMENT_KEY          a client key: the owner mints it in the testament console (People, your
 #                          own page, "+ New client key", named ci-3tears) and stores it as the
@@ -87,7 +97,8 @@
 #   EVENT_NAME HEAD_REPO REPO   `route`: the event, the pull request's head repo, and this repo
 #   OUT                    `run`: where the envelope and JUnit report go (default: a new temporary directory);
 #                          the default suite's are envelope.json and unit.xml, loop_timing's
-#                          loop_timing-envelope.json and loop_timing.xml
+#                          loop_timing-envelope.json and loop_timing.xml, typecheck's
+#                          typecheck-envelope.json and typecheck.xml
 #
 # THE CLIENT. testament is private and not on PyPI. The console serves its current release's wheel
 # at /api/v1/cli/wheel to any client key, the same build its runners run, and names its sha256 in
@@ -100,9 +111,9 @@ set -uo pipefail
 mode="${1:-}"
 suite="${2:-default}"
 case "$mode:$#:$suite" in
-    route:1:default | run:1:default | run:2:default | run:2:loop_timing) ;;
+    route:1:default | run:1:default | run:2:default | run:2:loop_timing | run:2:typecheck) ;;
     *)
-        echo "usage: $0 route | run [default|loop_timing]" >&2
+        echo "usage: $0 route | run [default|loop_timing|typecheck]" >&2
         exit 2
         ;;
 esac
@@ -118,6 +129,7 @@ output() { printf '%s=%s\n' "$1" "$(oneline "$2")" >>"${GITHUB_OUTPUT:-/dev/null
 # an annotation on the run's page: level (notice|warning|error) and message, titled for the suite
 annotate_title="unit route"
 [ "$suite" = loop_timing ] && annotate_title="loop_timing route"
+[ "$suite" = typecheck ] && annotate_title="typecheck route"
 annotate() {
     local message
     message="$(oneline "${*:2}")"
@@ -309,6 +321,10 @@ run() {
         envelope="$OUT/loop_timing-envelope.json"
         title="loop_timing (testament pool)"
         heading="### loop_timing (testament pool, each batch alone on a quiet runner)"
+    elif [ "$suite" = typecheck ]; then
+        envelope="$OUT/typecheck-envelope.json"
+        title="typecheck (testament pool)"
+        heading="### typecheck (testament pool)"
     else
         envelope="$OUT/envelope.json"
         title="unit (testament pool)"
@@ -324,6 +340,10 @@ run() {
                 # no selection: the suite's own expression and default_selection (packages/, tests/)
                 testament run --suite loop_timing --fresh --no-cache --no-fallback --json=summary \
                     --junit-xml "$OUT/loop_timing.xml" >"$envelope" || code=$?
+            elif [ "$suite" = typecheck ]; then
+                # no --fresh, no --no-cache: the cache is the point of this suite
+                testament run --suite typecheck --no-fallback --json=summary \
+                    --junit-xml "$OUT/typecheck.xml" >"$envelope" || code=$?
             else
                 testament run --suite default --fresh --no-cache --no-fallback --json=summary \
                     --junit-xml "$OUT/unit.xml" -- -m "not loop_timing" >"$envelope" || code=$?
@@ -353,6 +373,11 @@ run() {
             summary "" "**No verdict from the pool** (${why}): the loop_timing tests run serially on this shared GitHub runner instead, as the fallback, and that run's result is the job's."
             exit 0
             ;;
+        unreachable:typecheck)
+            annotate warning "pool unreachable during the run (${why}): running the typecheck on this job's runner"
+            summary "" "**Pool unreachable during the run** (${why}): the typecheck runs on this job's runner instead, and its verdict is the check's."
+            exit 0
+            ;;
         unreachable:*)
             annotate warning "pool unreachable during the run (${why}): running the GitHub shards"
             summary "" "**Pool unreachable during the run** (${why}): the GitHub shards run instead, and their verdict is the check's."
@@ -368,7 +393,7 @@ run() {
 
 # --- what happened, on the run's page: counts, error, and each failing test
 report() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "$suite" <<'PY'
 import json, os, sys
 
 lines = [sys.argv[2], ""]
@@ -380,6 +405,17 @@ except (OSError, ValueError) as e:
 if d is not None:
     r = d.get("report") or {}
     lines.append(f"exit {d.get('exit_code')}; counts {r.get('counts')}")
+    cache = r.get("cache") or {}
+    if cache.get("state"):
+        lines.append(f"cache ({cache['state']}): {cache.get('served', 0)} served, {cache.get('ran', 0)} ran")
+    # The typecheck suite exists to be served from the cache, and a suite that stopped being cacheable
+    # still passes: it is checked on every run again, which nothing else would say. So it is a warning.
+    uncacheable = int((cache.get("fates") or {}).get("uncacheable") or 0)
+    if sys.argv[3] == "typecheck" and uncacheable:
+        top = "; ".join(f"{t.get('reason')} at {t.get('at')}" for t in (cache.get("top") or [])[:3])
+        said = f"{uncacheable} typecheck result(s) can't be cached, so CI checks them again on every run: {top}"
+        lines.append(f"**{said}** (`testament cacheability --project 3tears --suite typecheck`)")
+        print(f"::warning title=typecheck cache::{said.replace('%', '%25')}")
     if d.get("fallback"):
         lines.append(f"**Ran on GitHub's runner, not the pool:** {d['fallback'].get('reason')}")
     if d.get("error"):
