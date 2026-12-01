@@ -25,13 +25,11 @@ import asyncpg
 import pytest
 
 from threetears.core.collections.epoch_change import ChangedRow
-from threetears.core.collections.lost_writes import WriteBackstop, tables_switched_by_epoch
-from threetears.core.coordination.lease import KVLease
+from threetears.core.collections.lost_writes import tables_switched_by_epoch
 from threetears.core.coordination.migrations import register as register_coordination
 from threetears.core.data.migrations import MigrationRunner
 from threetears.core.data.migrations.session import ConnectionSession
 from threetears.core.ddl.write_marks import MARK_FUNCTION, WRITE_MARK_TRIGGER
-from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.utils.write_ledger import WriteLedger, write_ledger_connection_class
 
 pytestmark = pytest.mark.integration
@@ -186,11 +184,11 @@ async def _old_marks(pool: asyncpg.Pool, platform: str, tables: Sequence[tuple[s
         )
 
 
-async def test_no_write_mark_trigger_or_function_remains_after_the_migrations_and_the_backstop(
+async def test_no_write_mark_trigger_function_or_table_remains_after_the_migrations(
     db_container: str,
 ) -> None:
     """Flips if a mark trigger survives coordination v006 (each write would still pay a per-row trigger and an insert),
-    or one an older replica puts back mid-roll stays."""
+    or the queue's table survives v008."""
     suffix = uuid.uuid4().hex[:8]
     platform, agent = f"marks_gone_{suffix}", f"marks_gone_agent_{suffix}"
     pool = await asyncpg.create_pool(db_container, min_size=1, max_size=2)
@@ -211,24 +209,9 @@ async def test_no_write_mark_trigger_or_function_remains_after_the_migrations_an
             await runner.apply_for_platform_schema(ConnectionSession(conn))
         assert await _mark_triggers(pool, (platform, agent)) == []
         assert await _mark_functions(pool, platform) == 0
-        # the queue's table stays, empty, for an older replica mid-roll
-        assert await pool.fetchval(f"SELECT count(*) FROM {platform}.collection_write_marks") == 0
+        # the queue's table is gone with them (v008, the contract step)
+        assert await pool.fetchval("SELECT to_regclass($1)", f"{platform}.collection_write_marks") is None
         await pool.execute(f"INSERT INTO {agent}.pod_rows VALUES ('a')")
-        assert await pool.fetchval(f"SELECT count(*) FROM {platform}.collection_write_marks") == 0
-
-        # an older replica's install backstop puts them back; the new backstop takes them down
-        await _old_marks(pool, platform, marked)
-        backstop = WriteBackstop(
-            pool,
-            generation_source=_Recorder(),
-            notes_schema=platform,
-            lease=KVLease(FakeNatsClient(), pod_id="sweeper"),
-            ledger=WriteLedger(),
-        )
-        assert sorted(await backstop.drop_leftover_write_mark_triggers()) == [f"{s}.{t}" for s, t in sorted(marked)]
-        assert await _mark_triggers(pool, (platform, agent)) == []
-        assert await _mark_functions(pool, platform) == 0
-        assert await backstop.drop_leftover_write_mark_triggers() == []
     finally:
         for schema in (agent, platform):
             await pool.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

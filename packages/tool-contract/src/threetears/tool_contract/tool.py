@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     # attribute annotation needs it for type checking only, so the contract pulls no core at run time
     from threetears.core.tool_wire.rest import RestAffordance
 
+    # the gate's rule type lives in interfaces; a class attribute annotation needs it for type checking only
+    from threetears.interfaces.confirmation import ConfirmationRule
+
 __all__ = [
     "CONFLICT",
     "MALFORMED_REQUEST",
@@ -251,6 +254,13 @@ class TearsTool(ABC):
         / post-exploitation) set it ``True``. Governs the gate only --
         ACL still governs whether the tool is callable at all, and who
         may approve is a separate authorization decision at the hub.
+    :cvar confirmation: the gate's rule, when a tool needs more than "always
+        ask": ask ``always`` / ``never`` / ``unless_yolo`` (the conversation's
+        yolo switch), whom to ask (addresses), under which approval policy,
+        whether agents may approve, and whether yolo may ever skip it. ``None``
+        (the default) keeps ``requires_confirmation`` exactly as before: ``True``
+        means always ask the default approvers. A rule gates the tool whether or
+        not ``requires_confirmation`` is set.
     """
 
     tool_eligible: bool = True
@@ -260,6 +270,7 @@ class TearsTool(ABC):
     face_mcp: bool = False
     face_rest: RestAffordance | None = None
     requires_confirmation: bool = False
+    confirmation: ConfirmationRule | None = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """enforce the run/execute contract at subclass-creation time.

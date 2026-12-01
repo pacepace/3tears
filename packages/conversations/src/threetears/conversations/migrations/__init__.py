@@ -82,6 +82,15 @@ version history:
 - v014 (CONTRACT, held) -- drop ``idx_conv_customer``, ``idx_conv_parent`` and
   ``idx_conv_status`` (no read uses them): attached only with ``held_contract=True`` (the test
   schemas now; every deployment from the release after this one).
+- v016 -- a conversation carries its yolo switch: add the nullable
+  ``yolo_by TEXT`` / ``yolo_since TIMESTAMPTZ`` pair and a
+  ``conversations_yolo_set_together`` CHECK (both NULL or both set, guarded
+  like v011's). every statement names only those.
+
+the request tables (``conversation_requests`` and its answers and deliveries)
+are a separate migration package, registered with
+:func:`threetears.conversations.requests.register_requests` in the scope the
+consumer chooses.
 """
 
 from __future__ import annotations
@@ -129,6 +138,9 @@ from threetears.conversations.migrations.v014_contract_unread_indexes_dropped im
     drop_unread_conversation_indexes,
 )
 from threetears.conversations.migrations.v015_ref_prefix_index import add_ref_prefix_index
+from threetears.conversations.migrations.v016_conversation_yolo import (
+    add_conversation_yolo,
+)
 from threetears.core.data.migrations import (
     MigrationRunner,
     MigrationScope,
@@ -173,6 +185,7 @@ def register(runner: MigrationRunner, *, held_contract: bool = False) -> Package
     if held_contract:
         pkg.version(14)(drop_unread_conversation_indexes)
     pkg.version(15)(add_ref_prefix_index)
+    pkg.version(16)(add_conversation_yolo)
     runner.register(pkg)
     return pkg
 

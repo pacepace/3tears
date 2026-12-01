@@ -38,7 +38,9 @@ from threetears.langgraph.streaming import (
     ToolCallEndEvent,
     ToolCallProgressEvent,
     ToolCallStartEvent,
+    PendingInterrupt,
     detect_interrupt,
+    detect_interrupts,
     parse_stream_event,
     render_interrupt_prompt,
 )
@@ -1130,6 +1132,38 @@ class TestDetectInterruptPublic:
         assert result is NO_INTERRUPT
 
 
+class _IdentifiedInterrupt:
+    """LangGraph ``Interrupt`` stand-in carrying its id too."""
+
+    def __init__(self, interrupt_id: str, value: Any) -> None:
+        self.id = interrupt_id
+        self.value = value
+
+
+class TestDetectInterrupts:
+    """every pending interrupt comes back with the id that resumes exactly it."""
+
+    @pytest.mark.asyncio
+    async def test_returns_each_interrupt_with_its_id(self) -> None:
+        graph = _InterruptingGraph(
+            [], _Snapshot([_IdentifiedInterrupt("a", {"x": 1}), _IdentifiedInterrupt("b", None)])
+        )
+        assert await detect_interrupts(graph, {}) == [
+            PendingInterrupt(id="a", value={"x": 1}),
+            PendingInterrupt(id="b", value=None),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_empty_when_not_paused_or_without_a_checkpointer(self) -> None:
+        assert await detect_interrupts(_InterruptingGraph([], _Snapshot([])), {}) == []
+        assert await detect_interrupts(_StubGraph([]), {}) == []
+
+    @pytest.mark.asyncio
+    async def test_a_failing_checkpointer_propagates(self) -> None:
+        with pytest.raises(RuntimeError):
+            await detect_interrupts(_InterruptingGraph([], RuntimeError("blip")), {})
+
+
 class TestRenderInterruptPrompt:
     """the shared generic renderer: stringify the payload + a continue hint, single source of truth.
 
@@ -1179,6 +1213,33 @@ class TestRenderInterruptPrompt:
         # NOT the raw python-dict dump
         assert "action_requests" not in out
         assert "'name':" not in out
+
+    def test_renders_a_question_block_with_its_choices(self) -> None:
+        payload = {
+            "action_requests": [],
+            "review_configs": [],
+            "request": {
+                "kind": "question",
+                "text": "Which sheet next?",
+                "answer_shape": {"type": "choose_one", "choices": ["Sheet A", "Sheet B"]},
+            },
+        }
+        out = render_interrupt_prompt(payload)
+        assert out.startswith("Which sheet next?")
+        assert "  • Sheet A" in out and "  • Sheet B" in out
+        assert "request" not in out and "answer_shape" not in out
+
+    def test_renders_a_yes_no_question_and_a_message(self) -> None:
+        question = {"request": {"kind": "question", "text": "Train now?", "answer_shape": {"type": "yes_no"}}}
+        assert render_interrupt_prompt(question) == "Train now?\n\nReply *yes* or *no*."
+        assert render_interrupt_prompt({"request": {"kind": "message", "text": "Done."}}) == "Done."
+
+    def test_an_approval_with_a_request_block_still_renders_as_an_approval(self) -> None:
+        payload = {
+            "action_requests": [{"name": "send_mail", "args": {"to": "x"}}],
+            "request": {"kind": "approval"},
+        }
+        assert "Approval required to run `send_mail`" in render_interrupt_prompt(payload)
 
     def test_renders_multiple_action_requests(self) -> None:
         payload = {

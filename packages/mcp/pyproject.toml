@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-mcp"
-version = "0.96.1"
+version = "0.97.0"
 description = "Shared MCP framework: McpServer + McpTool + PlatformHttpClient + per-tool RBAC backed by mcp_tool_grants, followed by write generation"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -23,7 +23,7 @@ classifiers = [
 # The base is the server, the tools, identity and PlatformHttpClient: what a host with its own
 # Authorizer needs. The floor is pinned in tests/enforcement/test_dependency_alignment.py.
 dependencies = [
-    "3tears-observe>=0.96.0,<0.97.0",
+    "3tears-observe>=0.97.0,<0.98.0",
     "jsonschema>=4.20",  # McpServer checks arguments against inputSchema (the SDK's low-level server does not); mcp's own dependency
     "mcp>=2.0,<3",  # McpServer registers its handlers through the 2.x Server constructor; scripts/test-mcp-floor.sh tests the floor
     "httpx>=0.27",
@@ -41,9 +41,9 @@ dependencies = [
 # coherent across pods by following the table's write generation. The only part of the package that needs the rest of
 # the family, so a server that brings its own Authorizer does not install it.
 grants = [
-    "3tears>=0.96.0,<0.97.0",
-    "3tears-epoch>=0.96.0,<0.97.0",
-    "3tears-nats>=0.96.0,<0.97.0",
+    "3tears>=0.97.0,<0.98.0",
+    "3tears-epoch>=0.97.0,<0.98.0",
+    "3tears-nats>=0.97.0,<0.98.0",
     "sqlalchemy",  # mcp.rbac's table declaration
     "uuid-utils",  # uuid7 ids (mcp.rbac)
 ]

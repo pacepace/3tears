@@ -97,6 +97,32 @@ _DEPENDENCY_FLOORS = (
         ),
     ),
     DependencyFloor(
+        package="packages/conversations",
+        allowed=(
+            "3tears",
+            "3tears-agent-acl",
+            "3tears-agent-audit",
+            "3tears-interfaces",
+            "3tears-langgraph",
+            "3tears-observe",
+            "3tears-scheduled-jobs",
+            "asyncpg",
+            "langchain",
+            "langchain-core",
+            "pydantic",
+        ),
+        rationale=(
+            "owner ruling 2026-11-24: the conversation-request broker (approvals, questions and messages, "
+            "docs/conversation-requests-design.md) lives in this package, not a new one, and it is the "
+            "package's core path: every request is audited (agent-audit), times out through a scheduled job "
+            "(scheduled-jobs), reads the confirmation rule a tool declares (interfaces), builds the stock "
+            "HumanInTheLoopMiddleware map (langchain), reads its NATS bodies as tolerant pydantic models, and "
+            "refuses a second answer through the answers table's primary key (asyncpg's UniqueViolationError). "
+            "langchain, pydantic and asyncpg were already in the closure through langgraph and core, so the "
+            "install grows by agent-audit and scheduled-jobs only"
+        ),
+    ),
+    DependencyFloor(
         package="packages/evals",
         allowed=("httpx", "pydantic", "3tears-interfaces"),
         rationale=(
@@ -282,16 +308,6 @@ _RECORDED_AS_FOUND: tuple[tuple[str, tuple[str, ...]], ...] = (
             "3tears-observe",
             "pydantic",
             "sqlalchemy",
-        ),
-    ),
-    (
-        "packages/conversations",
-        (
-            "3tears",
-            "3tears-agent-acl",
-            "3tears-langgraph",
-            "3tears-observe",
-            "langchain-core",
         ),
     ),
     (

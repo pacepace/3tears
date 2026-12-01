@@ -136,11 +136,10 @@ _STAGE_MARK_TABLE: Final = "__staged_mark__"
 
 
 #: the declared whole reads (:func:`threetears.core.declared.whole_read`) a whole change is staged under: a table read
-#: whole at a cold start (a first start, from L3 or a checkpoint, or an operator's reset), a schema change, or a writer
-#: older than a rolling upgrade's whole record, or a running copy's reload of one table from the writer's full on the
+#: whole at a cold start (a first start, from L3 or a checkpoint, or an operator's reset), a schema change, or a running copy's reload of one table from the writer's full on the
 #: delta-files volume (a recovery: Pace 2026-11-26). The change carries the kind that staged it, so its apply empties
 #: the table under the same declaration (:meth:`DuckDBBackend.apply_staged`)
-WholeKind = Literal["cold_start", "schema_change", "rolling_upgrade", "recovery"]
+WholeKind = Literal["cold_start", "schema_change", "recovery"]
 
 #: :data:`WholeKind`'s values, for the run-time check
 _WHOLE_KINDS: Final[frozenset[str]] = frozenset(get_args(WholeKind))
@@ -2056,17 +2055,6 @@ class DuckDBBackend:
                             kind="schema_change",
                             reason="a schema change's complete rows replace the in-process copy, so the table is emptied first",
                             ruling="Pace 2026-11-12: a schema change reads whole; coordinator 2026-11-14: its apply empties the L1 table under the same kind",
-                            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_a_whole_change_carries_the_declared_kind_that_staged_it",
-                            speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
-                        )
-                        continue
-                    if whole_kind == "rolling_upgrade":
-                        whole_read(
-                            self._db.execute(f"DELETE FROM {statement}"),  # noqa: S608
-                            kind="rolling_upgrade",
-                            reason="an older writer's whole record read mid-roll replaces the in-process copy, so the table is emptied first",
-                            until="0.97.0",
-                            ruling="Pace 2026-11-12: rolling_upgrade until 0.97.0 (moved from 0.96.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API); coordinator 2026-11-14: its apply empties the L1 table under the same kind",
                             proof="packages/core/tests/unit/collections/test_copy_follower.py::test_a_whole_change_carries_the_declared_kind_that_staged_it",
                             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                         )
