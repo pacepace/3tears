@@ -66,7 +66,7 @@ optional, and exactly one of `api_key` and `key_pool` is required. A consumer ad
 - With `BudgetLedger`, calls the model through `ainvoke`, `astream` and `abatch`. The sync paths run the pool on a
   private event loop, which the ledger's loop-bound NATS and database clients don't support. Sync calls suit
   `InMemoryKeyPoolStore`.
-- Applies the coordination migrations through v004 for `BudgetLedger` (or declares `LEDGER_TABLE_SCHEMAS` where its
-  pod can't run DDL).
+- Applies the coordination migrations through v008 for `BudgetLedger` (or declares `LEDGER_TABLE_SCHEMAS`, from
+  `threetears.core.coordination.ledger_tables`, where its pod can't run DDL).
 - For metrics, builds one `KeyPoolMetrics` per Prometheus registry, passes it as `KeyPool(observer=metrics)`, and
   calls `await metrics.refresh(pool)` from its health check or a periodic task, since the gauges move only then.

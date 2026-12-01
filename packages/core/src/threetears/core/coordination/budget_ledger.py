@@ -51,18 +51,20 @@ id the account holds raises :class:`LedgerReservationAlreadyOpen`, and an invali
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
+from types import MappingProxyType
 from decimal import Decimal
 from typing import Any, Final, Literal, TypedDict
 
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import CoreConfig
-from threetears.core.coordination.tables import (
+from threetears.core.coordination.ledger_tables import (
     CoordinationDocumentsCollection,
     CoordinationLedgerAccountsCollection,
-    coordination_collection,
 )
+from threetears.core.coordination.tables import coordination_collection
 
 __all__ = ["BudgetLedger"]
 
@@ -215,9 +217,10 @@ class BudgetLedger:
                 raise LedgerReservationAlreadyOpen(account, reservation_id)
             if state.spent + state.reserved() + amount > budget:
                 return "noop", None
-            state.open[reservation_id] = (amount, expires_at)
             admitted[0] = True
-            return "upsert", state.row(self._purpose, account, current)
+            return "upsert", state.with_reservation(reservation_id, amount, expires_at).row(
+                self._purpose, account, current
+            )
 
         await self._accounts.l2_cas_mutate((self._purpose, account), _reserve, max_retries=_MAX_CAS_ATTEMPTS)
         return admitted[0]
@@ -242,15 +245,10 @@ class BudgetLedger:
         _check_money("amount", amount)
 
         def _settle(current: dict[str, Any] | None) -> tuple[_Action, dict[str, Any] | None]:
-            state = _AccountState.of(current)
-            if reservation_id in state.open:
-                del state.open[reservation_id]
-                state.spent += amount
-            elif reservation_id in state.orphaned:
-                state.spent += amount - state.orphaned.pop(reservation_id)
-            else:
+            settled = _AccountState.of(current).settled(reservation_id, amount)
+            if settled is None:
                 raise LedgerReservationNotFound(account, reservation_id)
-            return "upsert", state.row(self._purpose, account, current)
+            return "upsert", settled.row(self._purpose, account, current)
 
         await self._accounts.l2_cas_mutate((self._purpose, account), _settle, max_retries=_MAX_CAS_ATTEMPTS)
 
@@ -287,27 +285,23 @@ class BudgetLedger:
         _check_aware("now", now)
         swept: dict[str, list[str]] = {}
         for account in names:
-            orphaned: list[str] = []
+            # the ids the last round orphaned: re-run from a fresh read on every round, so the answer is the last round's
+            orphaned: list[tuple[str, ...]] = [()]
 
             def _sweep(
-                current: dict[str, Any] | None, account: str = account, orphaned: list[str] = orphaned
+                current: dict[str, Any] | None, account: str = account, orphaned: list[tuple[str, ...]] = orphaned
             ) -> tuple[_Action, dict[str, Any] | None]:
-                orphaned.clear()
+                orphaned[0] = ()
                 if current is None:
                     return "noop", None
-                state = _AccountState.of(current)
-                orphaned.extend(rid for rid, (_, expires) in state.open.items() if expires <= now)
-                if not orphaned:
+                state, orphaned[0] = _AccountState.of(current).swept(now)
+                if not orphaned[0]:
                     return "noop", None
-                for rid in orphaned:
-                    held, _ = state.open.pop(rid)
-                    state.spent += held
-                    state.orphaned[rid] = held
                 return "upsert", state.row(self._purpose, account, current)
 
             await self._accounts.l2_cas_mutate((self._purpose, account), _sweep, max_retries=_MAX_CAS_ATTEMPTS)
-            if orphaned:
-                swept[account] = list(orphaned)
+            if orphaned[0]:
+                swept[account] = list(orphaned[0])
         return swept
 
     async def snapshot(self, accounts: Iterable[str]) -> dict[str, AccountSnapshot]:
@@ -382,15 +376,21 @@ class BudgetLedger:
         return outcome[0]
 
 
+@dataclass(frozen=True, slots=True)
 class _AccountState:
-    """One account's row, decoded into Decimals and datetimes, and encoded back."""
+    """One account's row, decoded into Decimals and datetimes, and encoded back.
 
-    def __init__(
-        self, spent: Decimal, open_reservations: dict[str, tuple[Decimal, datetime]], orphaned: dict[str, Decimal]
-    ) -> None:
-        self.spent = spent
-        self.open = open_reservations
-        self.orphaned = orphaned
+    Immutable: each change (:meth:`with_reservation`, :meth:`settled`, :meth:`swept`) is a new state, so a
+    compare-and-swap round that loses and re-runs from a fresh read never sees a change an earlier round made.
+
+    :ivar spent: the money settled into the account
+    :ivar open: the open reservations, each id with its amount and expiry, in the order they were made
+    :ivar orphaned: the reservations the sweep settled, each id with the amount it settled at
+    """
+
+    spent: Decimal
+    open: Mapping[str, tuple[Decimal, datetime]]
+    orphaned: Mapping[str, Decimal]
 
     @classmethod
     def of(cls, row: dict[str, Any] | None) -> _AccountState:
@@ -402,13 +402,74 @@ class _AccountState:
         :rtype: _AccountState
         """
         if row is None:
-            return cls(Decimal(0), {}, {})
+            return cls(Decimal(0), MappingProxyType({}), MappingProxyType({}))
         held: dict[str, dict[str, str]] = json.loads(row["open_reservations"])
         swept: dict[str, str] = json.loads(row["orphaned"])
         return cls(
             Decimal(row["spent"]),
-            {rid: (Decimal(h["amount"]), datetime.fromisoformat(h["expires_at"])) for rid, h in held.items()},
-            {rid: Decimal(amount) for rid, amount in swept.items()},
+            MappingProxyType(
+                {rid: (Decimal(h["amount"]), datetime.fromisoformat(h["expires_at"])) for rid, h in held.items()}
+            ),
+            MappingProxyType({rid: Decimal(amount) for rid, amount in swept.items()}),
+        )
+
+    def with_reservation(self, reservation_id: str, amount: Decimal, expires_at: datetime) -> _AccountState:
+        """this account with one more open reservation, the newest.
+
+        :param reservation_id: the reservation's id
+        :ptype reservation_id: str
+        :param amount: the money it holds
+        :ptype amount: Decimal
+        :param expires_at: when the sweep may settle it
+        :ptype expires_at: datetime
+        :return: the new state
+        :rtype: _AccountState
+        """
+        return replace(self, open=MappingProxyType({**self.open, reservation_id: (amount, expires_at)}))
+
+    def settled(self, reservation_id: str, amount: Decimal) -> _AccountState | None:
+        """this account with a reservation settled at ``amount``: an open one closed, or an orphaned one corrected
+        from the amount the sweep settled it at.
+
+        :param reservation_id: the reservation
+        :ptype reservation_id: str
+        :param amount: the call's actual cost
+        :ptype amount: Decimal
+        :return: the new state, or None when the account holds no such reservation, open or orphaned
+        :rtype: _AccountState | None
+        """
+        if reservation_id in self.open:
+            return replace(
+                self,
+                spent=self.spent + amount,
+                open=MappingProxyType({rid: held for rid, held in self.open.items() if rid != reservation_id}),
+            )
+        if reservation_id in self.orphaned:
+            return replace(
+                self,
+                spent=self.spent + amount - self.orphaned[reservation_id],
+                orphaned=MappingProxyType({rid: held for rid, held in self.orphaned.items() if rid != reservation_id}),
+            )
+        return None
+
+    def swept(self, now: datetime) -> tuple[_AccountState, tuple[str, ...]]:
+        """this account with every open reservation expired at ``now`` settled at its full amount and orphaned.
+
+        :param now: the sweep's instant
+        :ptype now: datetime
+        :return: the new state, and the ids it orphaned in the order they were reserved (none: this state)
+        :rtype: tuple[_AccountState, tuple[str, ...]]
+        """
+        expired = tuple(rid for rid, (_, expires) in self.open.items() if expires <= now)
+        if not expired:
+            return self, ()
+        return (
+            _AccountState(
+                self.spent + sum((self.open[rid][0] for rid in expired), Decimal(0)),
+                MappingProxyType({rid: held for rid, held in self.open.items() if rid not in expired}),
+                MappingProxyType({**self.orphaned, **{rid: self.open[rid][0] for rid in expired}}),
+            ),
+            expired,
         )
 
     def reserved(self) -> Decimal:

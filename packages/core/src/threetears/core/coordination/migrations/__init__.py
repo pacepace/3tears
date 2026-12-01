@@ -12,7 +12,7 @@ agent schema re-registers this package at AGENT scope, as scriob already does fo
 ``scheduled_jobs`` and ``epoch``. A consumer that cannot run DDL at all -- an agent or tool pod,
 whose broker refuses it -- declares the same schemas in its data section instead, from
 :data:`~threetears.core.coordination.tables.COORDINATION_TABLE_SCHEMAS` and, for the budget ledger,
-:data:`~threetears.core.coordination.tables.LEDGER_TABLE_SCHEMAS`.
+:data:`~threetears.core.coordination.ledger_tables.LEDGER_TABLE_SCHEMAS`.
 
 version history:
 

@@ -42,10 +42,11 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Protocol, TypedDict, runtime_checkable
 
 __all__ = [
@@ -280,17 +281,23 @@ class KeyPoolStore(Protocol):
         ...
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _Reservation:
     amount: Decimal
     expires_at: datetime
 
 
-@dataclass(slots=True)
+#: an account with nothing in it: what an account never seen reads as
+_NOTHING: Mapping[str, Any] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
 class _Account:
+    """one account's ledger, immutable: each change is a new account, assigned into the store's map whole."""
+
     spent: Decimal = Decimal(0)
-    open: dict[str, _Reservation] = field(default_factory=dict)
-    orphaned: dict[str, Decimal] = field(default_factory=dict)
+    open: Mapping[str, _Reservation] = _NOTHING
+    orphaned: Mapping[str, Decimal] = _NOTHING
 
     def reserved(self) -> Decimal:
         return sum((held.amount for held in self.open.values()), Decimal(0))
@@ -305,13 +312,19 @@ class InMemoryKeyPoolStore:
     Safe across concurrent asyncio tasks and across threads: every operation runs, with no ``await`` in
     it, under one ``threading.Lock``, so a pool driven from a synchronous call in a worker thread and an
     async call on the loop still share one consistent ledger. The lock is held for microseconds and never
-    across an ``await``, so the event loop is never blocked on it.
+    across an ``await``, so the event loop is never blocked on it. Its accounts and records are read-only
+    maps, each change building the next one and assigning it whole (threetears.core.frozen_state's shape),
+    so nothing reading one ever sees it change under it.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._accounts: dict[str, _Account] = {}
-        self._records: dict[str, tuple[int, str]] = {}
+        self._accounts: Mapping[str, _Account] = MappingProxyType({})
+        self._records: Mapping[str, tuple[int, str]] = MappingProxyType({})
+
+    def _put(self, account: str, ledger: _Account) -> None:
+        # under the lock: the next accounts map, assigned whole
+        self._accounts = MappingProxyType({**self._accounts, account: ledger})
 
     async def reserve(
         self, account: str, reservation_id: str, amount: Decimal, budget: Decimal, expires_at: datetime
@@ -337,12 +350,13 @@ class InMemoryKeyPoolStore:
         _check_money("budget", budget)
         _check_aware("expires_at", expires_at)
         with self._lock:
-            ledger = self._accounts.setdefault(account, _Account())
+            ledger = self._accounts.get(account) or _Account()
             if reservation_id in ledger.open or reservation_id in ledger.orphaned:
                 raise ReservationAlreadyOpen(account, reservation_id)
             if ledger.spent + ledger.reserved() + amount > budget:
                 return False
-            ledger.open[reservation_id] = _Reservation(amount, expires_at)
+            opened = MappingProxyType({**ledger.open, reservation_id: _Reservation(amount, expires_at)})
+            self._put(account, replace(ledger, open=opened))
             return True
 
     async def settle(self, account: str, reservation_id: str, amount: Decimal) -> None:
@@ -361,11 +375,13 @@ class InMemoryKeyPoolStore:
         with self._lock:
             ledger = self._accounts.get(account)
             if ledger is not None and reservation_id in ledger.open:
-                del ledger.open[reservation_id]
-                ledger.spent += amount
+                still_open = MappingProxyType({rid: held for rid, held in ledger.open.items() if rid != reservation_id})
+                self._put(account, replace(ledger, spent=ledger.spent + amount, open=still_open))
                 return
             if ledger is not None and reservation_id in ledger.orphaned:
-                ledger.spent += amount - ledger.orphaned.pop(reservation_id)
+                corrected = ledger.spent + amount - ledger.orphaned[reservation_id]
+                left = MappingProxyType({rid: held for rid, held in ledger.orphaned.items() if rid != reservation_id})
+                self._put(account, replace(ledger, spent=corrected, orphaned=left))
                 return
             raise ReservationNotFound(account, reservation_id)
 
@@ -401,12 +417,17 @@ class InMemoryKeyPoolStore:
                 if ledger is None:
                     continue
                 expired = [rid for rid, held in ledger.open.items() if held.expires_at <= now]
-                for rid in expired:
-                    held = ledger.open.pop(rid)
-                    ledger.spent += held.amount
-                    ledger.orphaned[rid] = held.amount
-                if expired:
-                    swept[account] = expired
+                if not expired:
+                    continue
+                self._put(
+                    account,
+                    _Account(
+                        ledger.spent + sum((ledger.open[rid].amount for rid in expired), Decimal(0)),
+                        MappingProxyType({rid: held for rid, held in ledger.open.items() if rid not in expired}),
+                        MappingProxyType({**ledger.orphaned, **{rid: ledger.open[rid].amount for rid in expired}}),
+                    ),
+                )
+                swept[account] = expired
         return swept
 
     async def snapshot(self, accounts: Iterable[str]) -> dict[str, AccountSnapshot]:
@@ -456,7 +477,7 @@ class InMemoryKeyPoolStore:
             version = current[0] if current is not None else 0
             if version != expected_version:
                 return (False, *_decoded(current))
-            self._records[name] = (version + 1, encoded)
+            self._records = MappingProxyType({**self._records, name: (version + 1, encoded)})
             return True, version + 1, json.loads(encoded)
 
 

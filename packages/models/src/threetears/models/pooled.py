@@ -415,7 +415,8 @@ class _Meter(BaseCallbackHandler):
     def __init__(self, capabilities: ModelCapabilities) -> None:
         super().__init__()
         self._capabilities = capabilities
-        self._costs: list[Decimal] = []
+        # each model run's reported cost, in order: a tuple, replaced whole on each run
+        self._costs: tuple[Decimal, ...] = ()
         self._unreported = 0
 
     def on_llm_end(
@@ -432,15 +433,14 @@ class _Meter(BaseCallbackHandler):
         if usage.source != "reported":
             self._unreported += 1
             return
-        self._costs.append(
-            cost_of_usage(
-                self._capabilities,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_tokens=usage.cache_read_tokens,
-                cache_write_tokens=usage.cache_creation_tokens,
-            )
+        cost = cost_of_usage(
+            self._capabilities,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cache_read_tokens=usage.cache_read_tokens,
+            cache_write_tokens=usage.cache_creation_tokens,
         )
+        self._costs = (*self._costs, cost)
 
     @property
     def reported(self) -> bool:
@@ -462,7 +462,7 @@ class _Call:
         self._model_id = model_id
         self._capabilities = capabilities
         self._amount = amount
-        self._tried: set[str] = set()
+        self._tried: frozenset[str] = frozenset()
         # retries on the same key after a rate limit the provider's SDK doesn't retry
         self._rate_limit_retries = 0
         self._last: Exception | None = None
@@ -470,7 +470,7 @@ class _Call:
         # the key the last attempt's refusal moved the call off, and why, until the next attempt's key
         self._refused: tuple[str, MoveReason] | None = None
         # reservations of served attempts whose settle failed: left open on purpose, for the sweep
-        self._left_open: set[str] = set()
+        self._left_open: frozenset[str] = frozenset()
 
     def meter(self) -> _Meter:
         return _Meter(self._capabilities)
@@ -485,7 +485,7 @@ class _Call:
     async def acquire(self) -> KeyPoolLease:
         """Reserve the estimate on the key the attempt runs on (KP-E1, H2)."""
         try:
-            lease = await self._pool.acquire(self._model_id, self._amount, tried=frozenset(self._tried))
+            lease = await self._pool.acquire(self._model_id, self._amount, tried=self._tried)
         except NoKeyAvailableError as exc:
             if self._last is not None:
                 raise exc from self._last
@@ -508,7 +508,7 @@ class _Call:
         try:
             await lease.settle(meter.cost(lease.amount))
         except KeyPoolStoreError:
-            self._left_open.add(lease.reservation_id)
+            self._left_open = self._left_open | {lease.reservation_id}
             logger.warning(
                 "key pool %r: the call on key %r was served but its settlement failed; its reservation of %s "
                 "USD stays open and settles at its full amount when it expires",
@@ -540,7 +540,7 @@ class _Call:
                 # the model's rate-limit breaker: a rate limit never moves the call to another key, and
                 # every key shares the same rates, so it reaches the caller as on an ``api_key=`` model
                 return False
-            self._tried.add(lease.label)
+            self._tried = self._tried | {lease.label}
             self._refused = (lease.label, MoveReason.TRIPPED)
             return True
         verdict = self._pool.classify(exc, stream_started=stream_started)
@@ -561,7 +561,7 @@ class _Call:
         await lease.fail(verdict)
         if stream_started:
             return False
-        self._tried.add(lease.label)
+        self._tried = self._tried | {lease.label}
         self._refused = (lease.label, _FAILOVER_REASON[verdict.kind])
         return True
 

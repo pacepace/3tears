@@ -7,7 +7,8 @@ Two backings, chosen by what a broker restart must cost:
 - **L3 through a collection**, with L1 and L2 in front, for state a restart must not lose:
   attempt counters, idempotency claims, standing revocations, single-use redemptions and budget
   ledgers. Those take a registry rather than a NATS client, and their tables live in
-  :mod:`threetears.core.coordination.tables`.
+  :mod:`threetears.core.coordination.tables` (the budget ledger's, which never expire, in
+  :mod:`threetears.core.coordination.ledger_tables`).
 
 public surface:
 

@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import enum
 import threading
-from collections import Counter
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Protocol
 
 __all__ = ["KeyPoolCounters", "KeyPoolObserver", "MoveReason"]
@@ -126,7 +127,9 @@ class KeyPoolObserver(Protocol):
 class KeyPoolCounters:
     """A :class:`KeyPoolObserver` that counts in memory: what ``KeyPool.counters`` reads.
 
-    Safe across threads: every count changes under one lock.
+    Safe across threads: every count changes under one lock. Each count is a read-only map, replaced
+    whole on every event (threetears.core.frozen_state's shape), so a reader holding one never sees it
+    change under it; a label never counted is absent rather than zero.
 
     :ivar moves: moves, by ``(from_label, to_label, reason)``
     :ivar failovers: calls that failed over to another key, by reason
@@ -138,32 +141,32 @@ class KeyPoolCounters:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.moves: Counter[tuple[str, str, MoveReason]] = Counter()
-        self.failovers: Counter[MoveReason] = Counter()
-        self.room_refusals: Counter[str] = Counter()
-        self.orphaned: Counter[str] = Counter()
+        self.moves: Mapping[tuple[str, str, MoveReason], int] = MappingProxyType({})
+        self.failovers: Mapping[MoveReason, int] = MappingProxyType({})
+        self.room_refusals: Mapping[str, int] = MappingProxyType({})
+        self.orphaned: Mapping[str, int] = MappingProxyType({})
         self.no_key_available = 0
-        self.store_failures: Counter[str] = Counter()
+        self.store_failures: Mapping[str, int] = MappingProxyType({})
 
     def on_move(self, pool: str, from_label: str, to_label: str, reason: MoveReason) -> None:
         """Count a move; see :meth:`KeyPoolObserver.on_move`."""
         with self._lock:
-            self.moves[(from_label, to_label, reason)] += 1
+            self.moves = _counted(self.moves, (from_label, to_label, reason), 1)
 
     def on_failover(self, pool: str, reason: MoveReason) -> None:
         """Count a failover; see :meth:`KeyPoolObserver.on_failover`."""
         with self._lock:
-            self.failovers[reason] += 1
+            self.failovers = _counted(self.failovers, reason, 1)
 
     def on_room_refusal(self, pool: str, label: str) -> None:
         """Count a refusal for room; see :meth:`KeyPoolObserver.on_room_refusal`."""
         with self._lock:
-            self.room_refusals[label] += 1
+            self.room_refusals = _counted(self.room_refusals, label, 1)
 
     def on_orphaned(self, pool: str, label: str, count: int) -> None:
         """Count orphaned reservations; see :meth:`KeyPoolObserver.on_orphaned`."""
         with self._lock:
-            self.orphaned[label] += count
+            self.orphaned = _counted(self.orphaned, label, count)
 
     def on_no_key_available(self, pool: str) -> None:
         """Count a ``NoKeyAvailableError``; see :meth:`KeyPoolObserver.on_no_key_available`."""
@@ -173,4 +176,19 @@ class KeyPoolCounters:
     def on_store_failure(self, pool: str, operation: str) -> None:
         """Count a store failure; see :meth:`KeyPoolObserver.on_store_failure`."""
         with self._lock:
-            self.store_failures[operation] += 1
+            self.store_failures = _counted(self.store_failures, operation, 1)
+
+
+def _counted[K](counts: Mapping[K, int], key: K, by: int) -> Mapping[K, int]:
+    """``counts`` with ``key``'s count raised by ``by``, as a new read-only map.
+
+    :param counts: the counts so far
+    :ptype counts: Mapping[K, int]
+    :param key: the key counted
+    :ptype key: K
+    :param by: how much to add
+    :ptype by: int
+    :return: the new counts
+    :rtype: Mapping[K, int]
+    """
+    return MappingProxyType({**counts, key: counts.get(key, 0) + by})

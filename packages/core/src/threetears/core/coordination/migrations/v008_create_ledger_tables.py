@@ -12,7 +12,8 @@ replay on recovery is safe and YugabyteDB, which runs no DDL in a transaction, t
 
 from __future__ import annotations
 
-from threetears.core.coordination.tables import LEDGER_TABLE_SCHEMAS, table_def_for
+from threetears.core.coordination.ledger_tables import LEDGER_TABLE_SCHEMAS
+from threetears.core.coordination.tables import table_def_for
 from threetears.core.data.sql_builder import build_create_index_sql, build_create_table_sql
 from threetears.core.data.store import DataStore
 from threetears.observe import get_logger

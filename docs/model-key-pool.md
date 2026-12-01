@@ -214,7 +214,7 @@ To run it:
    spend.
 2. Apply the coordination migrations, through v008, which creates `coordination_ledger_accounts` and
    `coordination_documents`: `threetears.core.coordination.migrations.register(runner)`. A pod whose broker refuses
-   DDL declares `LEDGER_TABLE_SCHEMAS` from `threetears.core.coordination.tables` in its data section instead.
+   DDL declares `LEDGER_TABLE_SCHEMAS` from `threetears.core.coordination.ledger_tables` in its data section instead.
 3. Give every process that shares the pool the same provider, pool name and ledger `purpose`. A different purpose is
    a different ledger.
 

@@ -37,9 +37,9 @@ from threetears.core.coordination.migrations.v006_drop_write_mark_triggers impor
 from threetears.core.coordination.migrations.v005_range_expiry_indexes import range_expiry_indexes
 from threetears.core.coordination.migrations.v007_revocations_carry_their_epoch import revocations_carry_their_epoch
 from threetears.core.coordination.migrations.v008_create_ledger_tables import create_ledger_tables
+from threetears.core.coordination.ledger_tables import LEDGER_TABLE_SCHEMAS
 from threetears.core.coordination.tables import (
     COORDINATION_TABLE_SCHEMAS,
-    LEDGER_TABLE_SCHEMAS,
     CoordinationClaimsCollection,
     CoordinationCountersCollection,
     CoordinationRedemptionsCollection,

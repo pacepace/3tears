@@ -29,7 +29,8 @@ from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.l2_order import l2_order_of
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.coordination import BudgetLedger
-from threetears.core.coordination.tables import CoordinationLedgerAccountsCollection, coordination_collection
+from threetears.core.coordination.ledger_tables import CoordinationLedgerAccountsCollection
+from threetears.core.coordination.tables import coordination_collection
 from threetears.core.testing.kv import FakeNatsClient
 
 _SCOPE = "ledger-principal"

@@ -100,6 +100,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Final
 
 from threetears.models.circuit_breaker import CircuitBreakerRegistry
@@ -209,10 +210,11 @@ class _Key:
 
 @dataclass(frozen=True, slots=True)
 class _View:
-    """The pool's record as this process last read or wrote it."""
+    """The pool's record as this process last read or wrote it: never changed, so an edit works on a deep copy of
+    it (:meth:`KeyPool._applied`)."""
 
     version: int
-    doc: dict[str, Any]
+    doc: Mapping[str, Any]
     read_at: datetime
 
 
@@ -448,7 +450,8 @@ class KeyPool:
         self._sleep = sleep if sleep is not None else asyncio.sleep
         self._record_name = f"key-pool/{provider}/{name}"
         self._view: _View | None = None
-        self._generation: dict[str, int] = {}
+        #: each label's generation number for this process's secret, set once the pool registers; replaced whole
+        self._generation: Mapping[str, int] = MappingProxyType({})
         self._last_sweep: datetime | None = None
         self._no_key_lock = threading.Lock()
         self._no_key_logged_at: datetime | None = None
@@ -866,7 +869,7 @@ class KeyPool:
             return view
         return await self._commit(now, _no_change)
 
-    def _target(self, doc: dict[str, Any], now: datetime, *, restart: bool) -> tuple[str | None, MoveReason]:
+    def _target(self, doc: Mapping[str, Any], now: datetime, *, restart: bool) -> tuple[str | None, MoveReason]:
         """The key the policy would hold active in ``doc``, and why it would move there.
 
         Decided from the keys' whole-key states alone, never one model's forbid (owner, 2026-11-26).
@@ -893,10 +896,10 @@ class KeyPool:
     def _candidates(self, blocks: dict[str, list[_Block]]) -> list[KeyCandidate]:
         return [KeyCandidate(key.label, key.spec.priority, eligible=not blocks[key.label]) for key in self._keys]
 
-    def _all_blocks(self, doc: dict[str, Any], model_id: str | None, now: datetime) -> dict[str, list[_Block]]:
+    def _all_blocks(self, doc: Mapping[str, Any], model_id: str | None, now: datetime) -> dict[str, list[_Block]]:
         return {key.label: self._blocks(doc, key, model_id, now) for key in self._keys}
 
-    def _blocks(self, doc: dict[str, Any], key: _Key, model_id: str | None, now: datetime) -> list[_Block]:
+    def _blocks(self, doc: Mapping[str, Any], key: _Key, model_id: str | None, now: datetime) -> list[_Block]:
         """Every reason ``key`` can't serve ``model_id`` now, worst first; empty when it can."""
         generation = self._generation_of(doc, key) or {}
         period = period_id(now, self._anchor_day)
@@ -1064,13 +1067,15 @@ class KeyPool:
             return False
 
         written = await self._commit(now, register)
+        numbers: dict[str, int] = {}
         for key in self._keys:
             number = self._generation_number(written.doc, key)
             if number is None:
                 raise self._store_failure(
                     "compare_and_set_record", f"its record lost key {key.label!r} as it registered it", None
                 )
-            self._generation[key.label] = number
+            numbers[key.label] = number
+        self._generation = MappingProxyType({**self._generation, **numbers})
 
     async def _commit(self, now: datetime, edit: _Edit, *, reset: str | None = None) -> _View:
         """Apply ``edit`` to the record, let the policy settle the active key, and compare-and-set it.
@@ -1116,14 +1121,14 @@ class KeyPool:
 
     def _applied(
         self,
-        base: dict[str, Any],
+        base: Mapping[str, Any],
         edit: _Edit,
         now: datetime,
         rooms: dict[str, Decimal] | None,
     ) -> tuple[dict[str, Any], str | None, str | None, MoveReason]:
         """``base`` with ``edit`` applied (and room marks, once read), its active key before the policy,
         and the policy's target and reason."""
-        doc = copy.deepcopy(base)
+        doc = copy.deepcopy(dict(base))
         restart = edit(doc)
         if rooms is not None:
             self._mark_rooms(doc, rooms, now)
@@ -1157,12 +1162,12 @@ class KeyPool:
             raise RuntimeError(f"key pool {self._name!r} used its record before reading it")
         return self._view
 
-    def _generation_of(self, doc: dict[str, Any], key: _Key) -> dict[str, Any] | None:
+    def _generation_of(self, doc: Mapping[str, Any], key: _Key) -> dict[str, Any] | None:
         """The record's state for ``key``'s secret, ``None`` when the record holds none."""
         generations = doc.get("keys", {}).get(key.label, {}).get("generations", {})
         return next((g for g in generations.values() if g.get("fingerprint") == key.fingerprint), None)
 
-    def _generation_number(self, doc: dict[str, Any], key: _Key) -> int | None:
+    def _generation_number(self, doc: Mapping[str, Any], key: _Key) -> int | None:
         """The number of the record's generation for ``key``'s secret, ``None`` when the record holds none."""
         generations = doc.get("keys", {}).get(key.label, {}).get("generations", {})
         for number, generation in generations.items():
@@ -1425,7 +1430,7 @@ def _rank(priority: int | None) -> float:
     return float("inf") if priority is None else float(priority)
 
 
-def _active(doc: dict[str, Any]) -> str | None:
+def _active(doc: Mapping[str, Any]) -> str | None:
     active = doc.get("active")
     return active if isinstance(active, str) else None
 
