@@ -130,11 +130,32 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
 The picker of the first step. **A page without its script still works**: the picker takes over an existing input in an
 existing form, adds no method or address of its own, and where the script fails to load, or a browser lacks what it
 needs, the input and the form are what they were. A page that forbids every origin but its own, with no inline script
-and no bundler, can use it. From the issue, unchanged: highlight kept by row id and apart from the chosen value (`aria-activedescendant`, with
-`aria-selected` the app's); keys ignored while composing (`isComposing` or `keyCode` 229); a press lands before the blur
-that closes the list; an approximate row is never highlighted until the person moves to it; first row, wrapping, open on
-focus, Enter with nothing highlighted, Tab and action rows are options; announcements are the app's words, from the
-session's facts; WCAG 2.2 AA by keyboard and screen reader in a real browser.
+and no bundler, can use it.
+
+- **W1 Nothing old is chosen.** When the text changes, or any answer arrives, the highlight goes back to the box, where
+  the keys mean what they mean in a plain field. A row is chosen by the person's own move to it, never by one that was
+  highlighted for an earlier text. Nothing is redrawn under a press: an answer that arrives while a pointer is down on
+  the list waits until it is up.
+- **W2 Escape** closes the list and cancels what is out (`stop`); a late answer does not open it again. The next change
+  of text does. Escape with the list closed is the browser's.
+- **W3 Finishing is said.** A choice, a submit and leaving the box each `stop`, so no further question is sent, and the page
+  that is left sends none.
+- **W4 Composition.** Nothing is asked while text is being composed, and `compositionend` asks, since no input event need
+  follow it. Keys are ignored while composing (`isComposing` or `keyCode` 229), Enter and Escape among them.
+- **W5 Highlight** is by position within the answer shown, with `aria-activedescendant` naming an element whose id the
+  picker made, never one built from a row's. The highlighted option has `aria-selected` true, the others false. The
+  row is scrolled into view, and the box is never blurred by it.
+- **W6 Roles**: the input is a `combobox` with `aria-autocomplete="list"`, `aria-expanded` and `aria-controls`; the list
+  is a `listbox` of `option`s, placed outside any label and after the input. Each label is one element with `dir="auto"`,
+  its pieces inside it.
+- **W7 Announcing** is the app's words from the session's facts, once an answer has come and not while asking, in one
+  live region.
+- **W8** A press lands before the blur that closes the list. An approximate row is never highlighted until the person
+  moves to it. First row, wrapping, open on focus, Enter with nothing highlighted, Tab and action rows are options.
+- **W9** An answer that is not JSON, or fails its schema, is read by its transport's status, as a failure.
+- **W10** The file is one ES module, not minified, with its parts exported, naming the commit it is from. The cases and
+  the checker are files of that commit.
+- WCAG 2.2 AA by keyboard and screen reader in a real browser.
 
 ## 4. Out of scope
 

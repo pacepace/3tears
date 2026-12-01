@@ -91,14 +91,20 @@ JSON in UTF-8. `v` is 1. Every text is bounded: typed text 256 code points, labe
 
 | Field | Meaning | Unknown or absent reads as |
 |---|---|---|
-| `searched` | `all`: everything that could match was looked at. `some`: a bound was reached, or the source can't say. `none`: nothing was asked (too short) | `some` |
+| `searched` | `all`: everything that could match was looked at. `some`: a bound was reached, or the source can't say. `skipped`: nothing was asked | `some` |
+| `reason` | why `some` or `skipped`, open: `bound`, `deadline`, `unknown`, `too_short`, `too_long` | absent |
+| `as_of` | what state the answer was read at, the app's own, never compared by the session | absent |
+| `data` | the app's, about the answer whole: which part stopped, what was left out, what its page must say | absent |
 | `more` | `yes`, `no` or `unknown`: further matching rows exist beyond these | `unknown` |
 | `total` | how many match, where known | absent |
 | `rows[].match` | `exact` or `approximate`; an answer holds one or the other, and `approximate` only with `searched` `all` | absent: `exact`; an unknown word: `approximate` |
 | `rows[].via` | the other text that matched, in pieces [T9] | absent |
 | `rows[].kind`, `.detail`, `.data` | the app's | absent |
 
-Ids are unique within an answer. A row missing its `id` or `label` makes the answer a failure.
+Rows are in the order the answerer sent, and nothing sorts them again. Everything said of the answer is said of the whole
+answer; a source that has parts says which one stopped in `data`. No rows with `searched` `some` means nothing was found
+in what was read, not that there is nothing [C5]. Ids are unique within an answer, and mean nothing between answers: no
+element, selection or session rule is keyed on one. A row missing its `id` or `label` makes the answer a failure.
 
 ### Resolve
 `{"v": 1, "ask": "resolve", "text": "Kitchen lamp", "kinds": ["device"], "context": {}}` is answered by
@@ -113,10 +119,11 @@ Ids are unique within an answer. A row missing its `id` or `label` makes the ans
 | `unsure` | anything else, a bound included; `reason` says which | `unsure` |
 
 `how` is `id`, `name` (strictly equal, [T15]), `loose` (equal only when folded), or `other` (the app's own rule: a unique
-id prefix, a unique part of a title). An unknown `how` reads as `other`. A client acts on `one` by `id` or `name`, and on
-the rest only where its app says so [C6], so an app with a looser rule keeps it, in the open. Equal names are few, so a
-host reads them to the end and applies access wherever it likes; one that stops early answers `unsure`, never `one` or
-`none` [P3].
+id prefix, a unique part of a title). An unknown `how` reads as `other`. A client acts on `one` only where its app lists
+that `how`; the default list is `id` and `name`, an app may list fewer (none at all, for a picker that never acts by
+name) or more, and an unknown `how` is never in it [C6]. So an app with a looser rule keeps it, in the open. Equal names
+are few, so a host reads them to the end and applies access wherever it likes; one that stops early answers `unsure`,
+never `one` or `none` [P3].
 
 **An answerer without the text tables** may resolve all the same, in this way and no other. It looks for every visible
 thing whose label, or another of its names, is equal to the typed text by Unicode's canonical caseless match (both in
@@ -159,23 +166,38 @@ readings above, none of which is "act" or "there is none" [C7]. The specificatio
 
 ## 4. Session
 
-`step(state, event, now) -> (state, effects)`, over suggestions only. `now` is whole milliseconds, taken as
-`max(now, last)`, so a clock going back delays nothing [S1, S5].
+`step(state, event, now) -> (state, effects)`, over suggestions only. `now` is whole milliseconds from the driver's clock,
+which should be one that never goes back. The session adds an offset of its own whenever one does, so time continues
+from where it was and delays nothing but the change itself [S1, S5]. `wake_at` is in the driver's clock.
 
 | Event | Carries |
 |---|---|
-| `ask` | text, context, limit. The same three again do nothing [S6] |
+| `ask` | text, context, limit. The same three again do nothing, unless a `stop` came between [S6] |
 | `wake` | |
 | `answered` | source, number, answer |
 | `failed` | source, number, code, when to come back [S7] |
 | `retry` | source |
-| `reset`, `close` | after `close`, nothing has an effect |
+| `stop` | the person has finished with the list: chose, submitted, pressed Escape, or left the box. Cancels what is waiting or out, drops the rows, and forgets the text, so the next `ask` is new |
+| `close` | the box is gone. Nothing has an effect after it |
 
-Effects are `send(source, number, question)`, `cancel(source, number)` and `wake_at(time)`, the one earliest time, sent
-only when it changes. Numbers count up for the whole session and never restart, so a late answer can't be taken for a new
-one. Each source sets its wait, least letters (letters and digits of the key, or code points where no text layer is
-used), whether empty text is asked, whether rows of the last answer in the same context stay while asking (marked so),
-and when to give up. `cancel` goes out when the text changes, not when the wait ends [S2].
+Leaving a page is `stop`, not `close`: the page may come back from the browser's own cache. A driver calls `step` for one
+event at a time, and hands over every effect of it before the next; an event that arrives meanwhile waits its turn.
+
+Effects are `send(source, number, question)`, `cancel(source, number)` and `wake_at(time)`, the one earliest time. `wake_at`
+is sent after every event that leaves something to wait for, so a timer that fires early is set again. Numbers count up
+for the whole session and never restart, so a late answer can't be taken for a new one; an answer to a number that was
+cancelled, stopped or given up on is dropped.
+
+What each source sets: its wait, from the last `ask`; its least letters (letters and digits of the key, or code points
+of the trimmed text where no text layer is used, so a trailing space counts for nothing); whether empty text is asked;
+whether rows of the last answer in the same context stay while asking, marked so; and when to give up. The question
+carries the text as typed. Text over the bound is not sent, and the source answers `skipped`, `too_long`. `cancel` goes
+out when the text changes, not when the wait ends [S2]. Rows of an earlier text are gone after a failure, whatever was kept while
+asking.
+
+**Tried**: a model of these rules and of the first ones ran 4,000 random sequences with timers firing early, the clock set
+back, late answers and stops. The first rules left a question stuck in a third of them, sent an hour late after a clock
+set back an hour, and read again after a submit. These hold, and each of five changes to them breaks one.
 
 A loaded list is a source that answers at once, by the text layer, near fallback included.
 
