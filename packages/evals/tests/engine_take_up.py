@@ -54,7 +54,7 @@ from collections import Counter
 from fractions import Fraction
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.actions.catalogue import Caller
@@ -235,7 +235,7 @@ def make_engine(rng: random.Random, law: Law, grader: Grader, *, lease_s: float 
     subject = SubjectSnapshot(subject_id=SUBJECT, subject_label=SUBJECT, state={})
 
     async def launch(request: LaunchRequest) -> Any:
-        kind = kinds[request.candidate_model]
+        kind = kinds[cast("str", request.candidate_model)]
         # A launch runs the batch it was asked for; a take-up runs the run's own cases (``LaunchRequest.cases_or``).
         wiring = KindWiring(
             kind_factory=lambda _cell: kind,
@@ -261,7 +261,7 @@ def make_engine(rng: random.Random, law: Law, grader: Grader, *, lease_s: float 
         ),
         settings=lambda: SETTINGS,
         job_timeout_factory=default_job_timeout,
-        **({} if lease_s is None else {"job_lease_s": lease_s}),
+        **cast("dict[str, Any]", {} if lease_s is None else {"job_lease_s": lease_s}),
     )
     return Engine(
         ops=OpsHost(launch=launching),

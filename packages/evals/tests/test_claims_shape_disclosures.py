@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -47,9 +47,10 @@ from threetears.evals.analysis.summary import summarize_run
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.host import ClaimView, HostProfile, MeasureRegistry
 from threetears.evals.kernel.metrics import MetricDescriptor
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.quick import Claims, Document
 from threetears.evals.run import get_result_trace, list_results
-from threetears.evals.schema import EvalResult, EvalRun, WebBudget, WebPage, WebSearchResult
+from threetears.evals.schema import CompletionClient, EvalResult, EvalRun, WebBudget, WebPage, WebSearchResult
 from threetears.evals.schema.claim_read import (
     ClaimCheckRecord,
     ClaimDraw,
@@ -201,7 +202,7 @@ async def guesses(case: dict[str, Any]) -> str:
 
 
 def _claims() -> Claims:
-    return Claims(_FakeClaimsGrader(), case_documents="source")
+    return Claims(cast("CompletionClient", _FakeClaimsGrader()), case_documents="source")
 
 
 def _lines(text: str, pattern: str) -> list[str]:
@@ -217,7 +218,9 @@ async def test_an_answer_carrying_only_documents_reports_no_model_call() -> None
     async def read(case: dict[str, Any]) -> Answer:
         return Answer(await recalls(case), documents=[Document(case["source"], title="archive")])
 
-    result = await Eval(CASES[:3], read, [Claims(_FakeClaimsGrader(), grounded_in="run")], k=1).run(store=MEMORY)
+    result = await Eval(
+        CASES[:3], read, [Claims(cast("CompletionClient", _FakeClaimsGrader()), grounded_in="run")], k=1
+    ).run(store=MEMORY)
 
     printed = result.render()
     assert "unpriced" not in printed and "Model identity unconfirmed" not in printed
@@ -225,7 +228,9 @@ async def test_an_answer_carrying_only_documents_reports_no_model_call() -> None
     assert "candidate spend" not in result.render(full=True), "only the judge spent"
     stored = off_loop(list_results, result.host.storage, result.summary.run_id, result.scope_id)
     assert [[row.role for row in cell.usage] for cell in stored] == [["judge"]] * 3, "no candidate row"
-    first = off_loop(get_result_trace, result.host.storage, stored[0]).claim_evidence
+    trace = off_loop(get_result_trace, result.host.storage, stored[0])
+    assert trace is not None
+    first = trace.claim_evidence
     assert first is not None and [document.title for document in first.documents or ()] == ["archive"]
 
 
@@ -253,7 +258,9 @@ async def test_an_answer_naming_its_model_still_reports_its_call() -> None:
     async def called(case: dict[str, Any]) -> Answer:
         return Answer(await recalls(case), model="m-1", documents=())
 
-    result = await Eval(CASES[:3], called, [Claims(_FakeClaimsGrader(), grounded_in="run")], k=1).run(store=MEMORY)
+    result = await Eval(
+        CASES[:3], called, [Claims(cast("CompletionClient", _FakeClaimsGrader()), grounded_in="run")], k=1
+    ).run(store=MEMORY)
 
     stored = off_loop(list_results, result.host.storage, result.summary.run_id, result.scope_id)
     assert all(row.model == "m-1" for cell in stored for row in cell.usage if row.role == "candidate")
@@ -340,7 +347,7 @@ async def test_two_arms_graded_by_claims_alone_are_compared_on_their_claim_readi
 
 async def test_a_claims_eval_with_a_judged_dimension_keeps_its_pass_rate() -> None:
     """The control: a rubric dimension can fail a trial, so the pass rate counts something and stands."""
-    client = _FakeClaimsGrader()
+    client = cast("CompletionClient", _FakeClaimsGrader())
     judge = Judge(client, {"clear": "The answer is clear."})
     result = await Eval(CASES, recalls, [judge, Claims(client, case_documents="source")], k=1, name="bridges").run(
         store=MEMORY
@@ -407,9 +414,9 @@ async def test_a_failed_or_replayed_web_check_is_said_on_the_quiet_print_and_the
         return "The Town0 bridge opened in 1951."
 
     cases = [{"id": f"town0-{at}"} for at in range(2)]
-    result = await Eval(cases, bridges, [Claims(_FakeClaimsGrader(), search=search, web=_BUDGET)], k=1).run(
-        store=MEMORY
-    )
+    result = await Eval(
+        cases, bridges, [Claims(cast("CompletionClient", _FakeClaimsGrader()), search=search, web=_BUDGET)], k=1
+    ).run(store=MEMORY)
 
     assert said in result.render()
     assert said in report_markdown(result.report) and said in campaign_report_markdown(result.page)
@@ -420,9 +427,12 @@ async def test_a_live_web_check_says_nothing_of_a_recording() -> None:
         return "The Town0 bridge opened in 1951."
 
     cases = [{"id": f"town0-{at}"} for at in range(2)]
-    result = await Eval(cases, bridges, [Claims(_FakeClaimsGrader(), search=_FakeSearch(_PAGE), web=_BUDGET)], k=1).run(
-        store=MEMORY
-    )
+    result = await Eval(
+        cases,
+        bridges,
+        [Claims(cast("CompletionClient", _FakeClaimsGrader()), search=_FakeSearch(_PAGE), web=_BUDGET)],
+        k=1,
+    ).run(store=MEMORY)
 
     assert "read a recording" not in result.render() + report_markdown(result.report)
     for cell in off_loop(list_results, result.host.storage, result.summary.run_id, result.scope_id):
@@ -439,7 +449,7 @@ _COUNT = f"{_CRITERION}_departed_named"
 
 def _count_reader(view: ClaimView) -> Mapping[str, float | bool]:
     """How many of the cell's claims name someone the session record says has left."""
-    gone: list[str] = list((view.session or {}).get("gone", ()))
+    gone: list[str] = list(cast("Iterable[str]", (view.session or {}).get("gone", ())))
     return {_COUNT: float(sum(any(name in claim.text for name in gone) for claim in view.claims))}
 
 
@@ -536,7 +546,11 @@ def test_a_derived_count_is_named_for_its_criterion_and_its_interval_stays_above
         question="does the new writer name departed people less often?",
         asked_at=asked,
         control=CampaignArm(
-            label="memory", role="control", variant_key=fixture_variant_key("memory-model"), named_at=asked
+            label="memory",
+            role="control",
+            variant_key=fixture_variant_key("memory-model"),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
         ),
         scope_id=runs[0].scope_id,
         name="departed people",
@@ -737,7 +751,11 @@ def _checked(result: str | None, *, lean_untested: tuple[str, ...] = ()) -> tupl
     runs, results = _stored({"memory-model": [0.0] * 12, "lookup-model": [0.0] * 12})
     asked = min(run.created_at for run in runs)
     control = CampaignArm(
-        label="memory", role="control", variant_key=fixture_variant_key("memory-model"), named_at=asked
+        label="memory",
+        role="control",
+        variant_key=fixture_variant_key("memory-model"),
+        identity_version=IDENTITY_VERSION,
+        named_at=asked,
     )
     campaign = make_aspect_campaign(
         label="show",
@@ -761,7 +779,15 @@ def _checked(result: str | None, *, lean_untested: tuple[str, ...] = ()) -> tupl
     storage = ToyhostStorage(runs, results, templates=[template], claim_reads=reads)
     bundle = assemble_context_bundle(campaign, storage=storage, profile=_profile())
     report = build_code_only_report(bundle, assembled_at=_CLOSED_AT, campaign_name="held to the record")
-    arms = [control, CampaignArm(label="lookup", role="candidate", variant_key=fixture_variant_key("lookup-model"))]
+    arms = [
+        control,
+        CampaignArm(
+            label="lookup",
+            role="candidate",
+            variant_key=fixture_variant_key("lookup-model"),
+            identity_version=IDENTITY_VERSION,
+        ),
+    ]
     readings = campaign_readings(campaign, {"show": bundle}, arms=arms)
     page = build_campaign_report(campaign, readings, {"show": report})
     return bundle, report_markdown(report), campaign_report_markdown(page)
@@ -866,6 +892,7 @@ def test_a_met_claim_read_puts_its_readings_on_a_calibrated_judge_on_every_surfa
     tiers = {arm.evidence_tier for measure in bundle.judged_measures if measure.instrument for arm in measure.arms}
     assert tiers == ({"undetermined"} if uncalibrated else {"calibrated"}), tiers
     built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
     caveats = {caveat.kind for caveat in built.caveat_list}
     assert bool(caveats & {"judge_uncalibrated", "judge_partly_uncalibrated"}) is uncalibrated, caveats
     assert {judged.tier for judged in built.judged.values()} == ({"undetermined"} if uncalibrated else {"calibrated"})

@@ -24,6 +24,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from types import ModuleType
+from typing import Any, cast
 
 import pytest
 
@@ -538,7 +539,7 @@ def test_the_docstring_states_the_cost_its_recordings_record() -> None:
     ):
         path = RUNG / "recordings" / recording
         calls, cost = recorded_cost(path)
-        sources = {line["result"]["price_source"] for line in recorded(path)}  # type: ignore[index]
+        sources = {cast("dict[str, Any]", line["result"])["price_source"] for line in recorded(path)}
         # Every rate is a published or a provider-reported one: none is a catalogue's estimate.
         assert not any(str(source).startswith("openrouter-catalogue:") for source in sources), recording
         assert f"{calls} {calls_word}" in said and cost in said, f"replies.py does not state {recording}'s {cost}"

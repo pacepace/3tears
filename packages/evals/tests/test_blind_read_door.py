@@ -30,7 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -978,7 +978,7 @@ async def test_the_courier_vouches_for_its_dispatch_desk_alone() -> None:
     read = off_loop(host.eval_host.storage.load_blind_read_with_etag, line["read_id"], TOYHOST_SCOPE)[0]
     assert read is not None
 
-    answer = "blind_read_answer"
+    answer: Literal["blind_read_answer"] = "blind_read_answer"
     assert (
         courier_attests(scope_id=COURIER_SCOPE, caller=COURIER_DISPATCH_DESK, person=" Dana ", operation=answer)
         == "dana"

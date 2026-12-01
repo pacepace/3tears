@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -965,9 +965,12 @@ def test_measuring_the_app_reads_the_measures_own_direction() -> None:
 
 
 def test_the_census_states_each_checks_tally_with_its_exact_range() -> None:
-    assert clopper_pearson(0, 9) == (0.0, pytest.approx(0.3363, abs=1e-4))
-    assert clopper_pearson(3, 9) == (pytest.approx(0.0749, abs=1e-4), pytest.approx(0.7007, abs=1e-4))
-    assert clopper_pearson(9, 9) == (pytest.approx(0.6637, abs=1e-4), 1.0)
+    assert cast("tuple[Any, Any]", clopper_pearson(0, 9)) == (0.0, pytest.approx(0.3363, abs=1e-4))
+    assert cast("tuple[Any, Any]", clopper_pearson(3, 9)) == (
+        pytest.approx(0.0749, abs=1e-4),
+        pytest.approx(0.7007, abs=1e-4),
+    )
+    assert cast("tuple[Any, Any]", clopper_pearson(9, 9)) == (pytest.approx(0.6637, abs=1e-4), 1.0)
     rows = [{"scores": {"eval_runs": float(i < 3), "measures_the_app": 0.0, "read_right": 0.0}} for i in range(9)]
     lines = census(rows)
     assert any(line.startswith("  eval_runs: 3 of 9 trials, 95% range 0.07 to 0.70; 6 failed") for line in lines)
@@ -1088,7 +1091,7 @@ def test_a_report_given_bare_or_in_the_wrong_field_is_taken_and_an_ambiguous_rep
     assert "start" in read_reply(refused["a wrong type"])[1]
 
     text = json.dumps(_REPORT)
-    blank = {"tool": "done", "path": "", "start": 1}
+    blank: dict[str, Any] = {"tool": "done", "path": "", "start": 1}
     assert done_report(Act(**blank, text=text, command="")) == (text, "text")
     assert done_report(Act(**blank, text="", command=text)) == (text, "command")
     assert done_report(Act(**blank, text=text, command='{"other": 1}')) == (text, "text"), "the asked field wins"
@@ -1203,7 +1206,7 @@ def test_what_the_harness_caused_is_told_apart_where_it_can_be_told_mechanically
     crashed = {"scores": failed, "record": {"stopped": "done", "commands": [door], "report": {}, "checks": {
         "problem": "", "door_exit": 0, "app": {"refused": "Traceback (most recent call last):"}}}}  # fmt: skip
     assert failure_causes(crashed) == dict.fromkeys(failed, "harness"), "the regrade crashed on an eval the door ran"
-    lost = {"scores": {**failed, "eval_runs": 1.0}, "record": {"stopped": "done", "commands": [door], "report": None,
+    lost: dict[str, Any] = {"scores": {**failed, "eval_runs": 1.0}, "record": {"stopped": "done", "commands": [door], "report": None,
             "format_error_turns": [7]}}  # fmt: skip
     assert failure_causes(lost) == {"measures_the_app": "cannot tell", "read_right": "harness"}
     early = {**lost, "record": {**lost["record"], "format_error_turns": [3]}}
@@ -1211,7 +1214,7 @@ def test_what_the_harness_caused_is_told_apart_where_it_can_be_told_mechanically
         "a refused reply before the last door run lost no report"
     )
 
-    rows = [walled, lost, {"scores": dict.fromkeys(failed, 1.0), "record": {"stopped": "done"}}]
+    rows: list[dict[str, Any]] = [walled, lost, {"scores": dict.fromkeys(failed, 1.0), "record": {"stopped": "done"}}]
     lines = census(rows)
     assert any(line.startswith("  read_right: 1 of 3 trials") and "2 failed: 2 harness" in line
                and "1 of 1 the harness failed none of" in line for line in lines), lines  # fmt: skip
@@ -1219,7 +1222,7 @@ def test_what_the_harness_caused_is_told_apart_where_it_can_be_told_mechanically
 
 def test_a_stored_run_is_read_again_with_todays_rules_and_ends_where_a_report_was_first_given() -> None:
     """Item 3's reading: a bare report refused then is the done it meant now; a command after it is named."""
-    steps = [
+    steps: list[dict[str, Any]] = [
         {"turn": 1, "act": {**_BLANK_ACT, "tool": "run", "command": "python -m threetears.evals e.py"}},
         {"turn": 2, "act": None},
         {"turn": 3, "act": None},
@@ -1272,7 +1275,7 @@ def test_a_build_whose_results_lack_a_field_the_reading_needs_is_refused_by_name
 
     facts = {"problem": "", "door_exit": 0, "stored": True, "door_first_line": "x", "app": reading}
     assert not eval_runs({}, {"checks": facts})
-    rows = [
+    rows: list[dict[str, Any]] = [
         {"scores": {"eval_runs": 0.0, "measures_the_app": 0.0, "read_right": 0.0},
          "record": {"app": app, "checks": facts}}
         for app in ("recipes", "holds", "glossator")
@@ -1557,7 +1560,9 @@ def test_a_stored_run_graded_again_moves_only_what_todays_checks_read_differentl
     record = {"app": "x", "checks": facts, "report": {"first_line": "g: r passed 2 of 3 cases.", "finished": True,
               "pass_rate": 0.72}}  # fmt: skip
     stored = {"eval_runs": 1.0, "measures_the_app": 0.0, "read_right": 0.0}
-    rows = [{"arm": "a", "app": "x", "repeat": 1, "state": "failed", "scores": stored, "record": record}]
+    rows: list[dict[str, Any]] = [
+        {"arm": "a", "app": "x", "repeat": 1, "state": "failed", "scores": stored, "record": record}
+    ]
     again, said = regraded(rows)
     assert again[0]["scores"]["read_right"] == 1.0 and rows[0]["scores"]["read_right"] == 0.0, "the stored row kept"
     assert "a read_right: 0 passed as stored, 1 by today's check" in said

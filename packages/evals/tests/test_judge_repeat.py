@@ -648,7 +648,7 @@ class TestWhatCannotBeReproducedIsRefusedBeforeAnySpend:
 
 
 class TestARepeatRecordsHowItsResultsWereChosen:
-    async def test_every_result_asked_is_a_random_draw_and_results_named_by_id_are_selected(self):
+    async def test_every_result_asked_is_a_random_draw_and_results_named_by_id_are_selected(self) -> None:
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=3)
         stored = off_loop(_results, host, run_id)
@@ -665,7 +665,7 @@ class TestARepeatRecordsHowItsResultsWereChosen:
             stored[2].id: ["random"],
         }
 
-    async def test_every_result_asked_is_asked_in_a_drawn_order(self):
+    async def test_every_result_asked_is_asked_in_a_drawn_order(self) -> None:
         # Six results have 720 orders: four repeats asked in one order would happen by chance about once in 370 million.
         judge = _PricedJudge()
         host, run_id = await _judged_run(judge, cases=6)

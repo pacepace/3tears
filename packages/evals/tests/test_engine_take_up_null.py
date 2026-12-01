@@ -25,6 +25,7 @@ import pytest
 from threetears.evals.analysis.bundle.comparisons import redrawn_sentence
 from threetears.evals.analysis.bundle.trials import RedrawnCells, redrawn_cells
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.kernel import job_leases
 from threetears.evals.kernel.result_condition import runs_again
 from threetears.evals.ops import job_cancel, job_poll
 from threetears.evals.ops import jobs as ops_jobs
@@ -125,7 +126,7 @@ async def test_a_cancel_the_lease_delivers_before_its_own_process_counts_it_is_s
     (``cancel_requested_at``), so it is no second cancel: the launch drains and nothing is cut."""
     engine = make_engine(random.Random("lease-first"), "alike-20x", "grade", lease_s=0.3)
     job_id, launch_id = await held_launch(engine, 8)
-    written = ops_jobs.request_job_cancel
+    written = job_leases.request_job_cancel
 
     def written_then_delivered(*args: Any, **kwargs: Any) -> Any:
         # Off the loop: the request is on the record, and the lease renews several times (every 0.1 s) before the

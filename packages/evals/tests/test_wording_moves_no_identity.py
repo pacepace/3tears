@@ -36,7 +36,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import pytest
 
@@ -44,10 +44,12 @@ from packages.evals.tests.ladder_support import offline_copy
 from packages.evals.tests.offline_support import assert_no_connects, refuse_connects
 from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.ops.report_writer import writer_kind, writer_pairwise
+from threetears.evals.analysis.report.doc_page.text import doc_page_text
+from threetears.evals.ops.report_writer.editor import computed_facts
 from threetears.evals.ops.report_writer.preference import pair_evidence
 from threetears.evals.quick.files import main
 from threetears.evals.run.judge_service import JudgeContext, JudgeService
-from threetears.evals.schema import ClientRequestSettings, StopReason
+from threetears.evals.schema import ClientRequestSettings, CompletionClient, StopReason
 from threetears.evals.schema.models import (
     GoalStateOutcome,
     JudgedArtifact,
@@ -210,7 +212,7 @@ async def test_a_recorded_judge_call_replays_over_a_reworded_page_and_is_refused
 ) -> None:
     path = tmp_path / "judge.jsonl"
     evidence = _evidence()
-    async with RecordedCompletions.record(_Judge(), path, settings=_SETTINGS) as recorder:
+    async with RecordedCompletions.record(cast("CompletionClient", _Judge()), path, settings=_SETTINGS) as recorder:
         recorded = await _service(recorder).score_dimension(_FIRST_SCREEN, _context(evidence))
     assert recorded.score is not None
 
@@ -301,7 +303,7 @@ def test_rung_five_replays_every_judge_call_with_the_same_answers_over_reworded_
     attempts = refuse_connects(monkeypatch)
     plain = _replay(offline_copy("5-writer", tmp_path / "plain", monkeypatch), capsys)
 
-    page, facts, paired = writer_kind.doc_page_text, writer_kind.computed_facts, writer_pairwise.pair_evidence
+    page, facts, paired = doc_page_text, computed_facts, pair_evidence
 
     def reworded_page(*args: Any, **kwargs: Any) -> str:
         return page(*args, **kwargs).replace(_WORD, _REWORDED) + f"\n{_MARKER}"

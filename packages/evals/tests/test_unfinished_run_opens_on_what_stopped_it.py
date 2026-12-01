@@ -28,7 +28,7 @@ import dataclasses
 import html
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -137,7 +137,7 @@ async def _triple(case: Mapping[str, Any]) -> int:
 
 
 def _even(case: Mapping[str, Any], answer: Any) -> bool:
-    return answer % 2 == 0
+    return cast("bool", answer % 2 == 0)
 
 
 def _ended(result: Any, arm: str, status: str, *, reason: str | None = REASON) -> Any:
@@ -422,7 +422,7 @@ def _end_stored(host: EvalHost, run_id: str, scope: str, status: str) -> None:
     """End the stored run ``status``, as its record would read; ``completed`` puts it back as a finished run."""
     run = host.storage.load_eval_run(run_id, scope)
     assert run is not None
-    cleared = {"error_details": [], "cancellation_reason": None, "budget_stop_reason": None}
+    cleared: dict[str, Any] = {"error_details": [], "cancellation_reason": None, "budget_stop_reason": None}
     host.storage.save_eval_run(run.model_copy(update={**cleared, "status": status, **STORED.get(status, {})}))
 
 
@@ -574,7 +574,7 @@ def _listed_then_finished(host: EvalHost, campaign_id: str, analysis_id: str | N
     analysis = host.storage.load_reported_analysis(campaign_id, TOYHOST_SCOPE)
     assert analysis is not None and analysis.id == analysis_id
     # The report recommends an arm, so a short verdict read off it would say to adopt or keep one.
-    arm = analysis.aspects[0].bundle["scoreboard"][0]["variant_key"]
+    arm = cast("dict[str, Any]", analysis.aspects[0].bundle)["scoreboard"][0]["variant_key"]
     host.storage.save_analysis(analysis.model_copy(update={"recommended_variant_key": arm}))
 
     def line() -> Any:

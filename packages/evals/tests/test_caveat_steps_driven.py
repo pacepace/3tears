@@ -50,12 +50,12 @@ from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.kernel import EvalStorage
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_aspect_design
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
+from packages.evals.tests.fixtures.toyhost.product import ExtractionRequest
 from packages.evals.tests.fixtures.toyhost.host import with_registry
 from packages.evals.tests.fixtures.toyhost.kind import (
     DOCUMENT_PARAM,
     TOY_DOCUMENTS,
     TOY_EXTRACTOR_KIND,
-    ExtractionRequest,
     ExtractionResult,
     ScriptedExtractionClient,
     ToyDocument,
