@@ -29,6 +29,15 @@ export type Source = {
     give_up: number;
     empty?: boolean;
     keep?: boolean;
+    quiet?: number;
+    remember?: number;
+    fresh?: number;
+};
+export type Remembered = {
+    text: string;
+    limit: number;
+    answer: Suggested;
+    until: number;
 };
 export type Held = {
     due: number | null;
@@ -39,6 +48,7 @@ export type Held = {
     said: Omit<Suggested, "rows"> | null;
     old: boolean;
     failed: string | null;
+    remembered: Remembered[];
 };
 export type State = {
     sources: Source[];
@@ -51,6 +61,7 @@ export type State = {
     number: number;
     offset: number;
     last: number | null;
+    changed: number | null;
     closed: boolean;
 };
 export type Effect = {
@@ -72,7 +83,7 @@ export type Event = {
     context?: object;
     limit?: number;
 } | {
-    type: "wake" | "open" | "stop" | "close";
+    type: "wake" | "open" | "stop" | "forget" | "close";
 } | {
     type: "answered";
     source: string;

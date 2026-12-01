@@ -6,27 +6,31 @@
 import { codePoints, refusal, suggestQuestion, trimmed } from "./contract.js";
 
 /** @typedef {import("./contract.js").Suggested} Suggested */
-/** @typedef {{name: string, wait: number, least: number, give_up: number, empty?: boolean, keep?: boolean}} Source */
+/**
+ * @typedef {{name: string, wait: number, least: number, give_up: number, empty?: boolean, keep?: boolean, quiet?: number,
+ *   remember?: number, fresh?: number}} Source
+ */
+/** @typedef {{text: string, limit: number, answer: Suggested, until: number}} Remembered */
 /**
  * @typedef {{due: number | null, out: number | null, ends: number | null, not_before: number | null, rows: Suggested["rows"] | null,
- *   said: Omit<Suggested, "rows"> | null, old: boolean, failed: string | null}} Held
+ *   said: Omit<Suggested, "rows"> | null, old: boolean, failed: string | null, remembered: Remembered[]}} Held
  */
 /**
  * @typedef {{sources: Source[], held: Held[], question: {text: string, context: object, limit: number} | null, number: number,
- *   offset: number, last: number | null, closed: boolean}} State
+ *   offset: number, last: number | null, changed: number | null, closed: boolean}} State
  */
 /** @typedef {{do: "send", source: string, number: number, question: object} | {do: "cancel", source: string, number: number} | {do: "wake_in", ms: number}} Effect */
 /**
- * @typedef {{type: "ask", text: string, context?: object, limit?: number} | {type: "wake" | "open" | "stop" | "close"}
+ * @typedef {{type: "ask", text: string, context?: object, limit?: number} | {type: "wake" | "open" | "stop" | "forget" | "close"}
  *   | {type: "answered", source: string, number: number, answer: Suggested}
  *   | {type: "failed", source: string, number: number, code: string, retry_after_ms?: number} | {type: "retry", source: string}} Event
  */
 
-const NOTHING = { due: null, out: null, ends: null, not_before: null, rows: null, said: null, old: false, failed: null };
+const NOTHING = { due: null, out: null, ends: null, not_before: null, rows: null, said: null, old: false, failed: null, /** @type {Remembered[]} */ remembered: [] };
 
 /** @param {Source[]} sources @returns {State} */
 export const createState = (sources) => ({
-  sources, held: sources.map(() => ({ ...NOTHING })), question: null, number: 0, offset: 0, last: null, closed: false,
+  sources, held: sources.map(() => ({ ...NOTHING })), question: null, number: 0, offset: 0, last: null, changed: null, closed: false,
 });
 
 /** The later of a time and one there may not be. @param {number} at @param {number | null} other */
@@ -63,7 +67,9 @@ export function step(state, event, time) {
   };
   /** @param {number} i */
   const drop = (i) => { s.held[i].rows = null; s.held[i].said = null; s.held[i].old = false; };
-  /** The last three rules of `ask`. @param {number} i @param {number} at */
+  /** @param {Held} h @param {Suggested} answer */
+  const answered = (h, answer) => { const { rows, ...said } = answer; h.rows = rows; h.said = said; h.old = false; };
+  /** The last four rules of `ask`. @param {number} i @param {number} at */
   const asking = (i, at) => {
     const q = /** @type {NonNullable<State["question"]>} */ (s.question), src = s.sources[i], h = s.held[i];
     const why = refusal(q.text, q.limit, q.context);
@@ -71,7 +77,10 @@ export function step(state, event, time) {
     const short = why === null && (n === 0 ? !src.empty : n < src.least);
     if (why !== null || short) {
       drop(i); h.said = { searched: "skipped", more: "unknown", reason: why === null ? "too_short" : why === "too_long" ? why : "invalid" };
-    } else h.due = later(at, h.not_before);
+    } else {
+      const found = h.remembered.findLast((r) => r.text === q.text && r.limit === q.limit);
+      if (found !== undefined && now < found.until) answered(h, found.answer); else h.due = later(at, h.not_before);
+    }
   };
   switch (event.type) {
     case "ask": {
@@ -79,10 +88,14 @@ export function step(state, event, time) {
       if (q !== null && q.text === event.text && q.limit === limit && same(q.context, context)) break;
       const moved = q !== null && !same(q.context, context);
       s.question = { text: event.text, context: structuredClone(context), limit };
+      if (moved) s.held.forEach((h) => { h.remembered = []; });
+      const { changed } = s;
+      s.changed = now;
       s.held.forEach((h, i) => {
         cancel(i); h.due = null; h.failed = null;
         if (s.sources[i].keep && h.rows !== null && !moved) h.old = true; else drop(i);
-        asking(i, now + s.sources[i].wait);
+        const { quiet, wait } = s.sources[i];
+        asking(i, quiet !== undefined && (changed === null || now - changed >= quiet) ? now : now + wait);
       });
       break;
     }
@@ -106,8 +119,13 @@ export function step(state, event, time) {
       }
       if (h.out !== event.number) break;
       h.out = null; h.ends = null;
-      if (event.type === "answered") { const { rows, ...said } = structuredClone(event.answer); h.rows = rows; h.said = said; h.old = false; h.failed = null; }
-      else { drop(i); h.failed = event.code; }
+      if (event.type === "answered") {
+        const answer = structuredClone(event.answer), q = s.question, { remember = 0, fresh = 0 } = s.sources[i];
+        answered(h, answer);
+        if (q !== null && remember > 0 && answer.searched !== "skipped") {
+          h.remembered = [...h.remembered, { text: q.text, limit: q.limit, answer, until: now + fresh }].slice(-remember);
+        }
+      } else { drop(i); h.failed = event.code; }
       break;
     }
     case "retry": {
@@ -123,8 +141,11 @@ export function step(state, event, time) {
     case "stop":
       s.held.forEach((h, i) => { cancel(i); h.due = null; drop(i); h.failed = null; });
       break;
+    case "forget":
+      s.held.forEach((h) => { h.remembered = []; });
+      break;
     case "close":
-      s.held.forEach((h, i) => { cancel(i); h.due = null; });
+      s.held.forEach((h, i) => { cancel(i); h.due = null; h.remembered = []; });
       s.closed = true;
       return [s, cancels];
   }

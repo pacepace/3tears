@@ -180,6 +180,7 @@ from where it was and delays nothing but the change itself [S1, S5]. A delay nee
 | `failed` | source, number, code, when to come back [S7] |
 | `retry` | source |
 | `stop` | the person has finished with the list: chose, submitted, pressed Escape, or went elsewhere. Cancels what is waiting or out, drops the rows, and remembers the text: the same text is not asked again until it changes or `open` is sent |
+| `forget` | what is remembered is not to be shown again: a sign-out, a change of what this person may see |
 | `open` | the person asks for the list as it is: an arrow key, or the app's own control |
 | `close` | the box is gone. Nothing has an effect after it |
 
@@ -195,13 +196,10 @@ late answer can't be taken for a new one; an answer to a number cancelled, stopp
 up cancels. A failure that says when to come back keeps that time, whatever became of its number, and `stop` does not
 forget it [S7].
 
-What each source sets: its wait, from the last `ask` that changed anything; its least letters (letters and digits of the
-key, or code points where no text layer is used, of the text without leading or trailing code points of the
-specification's white space list, never the runtime's trim); whether empty text is asked; whether rows of the last
-answer in the same context stay while asking, marked old; and when to give up. While its wait runs it is asking. The
-question carries the text as typed, and the bound counts its code points as sent. Text over the bound is not sent, and
-the source answers `skipped`, `too_long`. `cancel` goes out when the text changes, not when the wait ends [S2]. Old rows
-go after a failure, a `skipped` or a `stop`.
+What each source sets: its wait, and the quiet after which a change is not made to wait [S8]; its least letters; whether
+empty text is asked; whether old rows stay while asking; how many answers it remembers and for how long [S9]; and when
+to give up. The specification says exactly how: `web/packages/suggest/spec/spec.txt`, with its schemas and cases, is the
+contract and the session from here on, and this section is why.
 
 **Tried**: a model of the first rules ran 4,000 random sequences with timers firing early, the clock set back, late answers
 and stops, and left a question stuck in a third of them. A model of these, driven in real time with a clock that jumps,

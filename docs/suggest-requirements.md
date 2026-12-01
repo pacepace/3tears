@@ -92,6 +92,11 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
 - **S5** No source stays `asking` for ever, whatever the clock does.
 - **S6** A change of context is a new question, and rows of another context are never shown.
 - **S7** A source that said when to come back is not asked before then.
+- **S8** The first change after a quiet is asked at once, and those that follow soon wait little (60 ms in the picker)
+  **[owner, 2026-12-01]**.
+- **S9** A source may remember its answers in memory, for a short time and no more than a few: off unless the app turns it
+  on, forgotten when the context changes or the app says so, never a failure, never on disk. The cost is that a name may
+  be shown for that long after access to it was lost, to a person it was already shown to **[owner, 2026-12-01]**.
 
 ### Security and privacy (P)
 - **P1** Typed text is never logged, traced, measured or put in a URL by any part of this, nor by an error or a `repr`.
@@ -134,11 +139,15 @@ and no bundler, can use it.
 
 - **W1 The list never changes under the person.** Nothing is drawn while a pointer is down on the list, or while a row is
   highlighted: what arrived waits, undrawn, and what is drawn is what they saw when they began. A press is of the row
-  that was under it at pointer down, with the release on the same row. Waiting ends at the click that follows, or, where
-  none comes, at a cancelled pointer, the window losing focus, or a move with no button down. Only drawing waits: events
-  and time go on.
+  that was under it at pointer down, with the release on the same row. Waiting ends at the click that follows, which on a
+  touch screen comes well after the release, so a press let go on its row is kept for it, half a second at most; and where
+  none comes, at a release off the row, a cancelled pointer, the window losing focus, or a move with no button down. Nor
+  does anything move between a press and its release anywhere on the page: a list that closed at pointer down would pull
+  what is below it from under the pointer, so leaving the box waits for the click or the release. Only drawing waits:
+  events and time go on.
 - **W2 Nothing old is chosen.** When the text changes the highlight goes back to the box, where the keys mean what they
-  mean in a plain field, and rows of the earlier text cannot be reached or pressed, only seen, marked old.
+  mean in a plain field, and rows of the earlier text cannot be reached or pressed, only seen, marked old. The picker keeps
+  them while it asks, unless an app says not to **[owner, 2026-12-01]**.
 - **W3 Escape** with the list open closes it and sends `stop`, and is the picker's alone. With the list closed and a
   question waiting or out, it sends `stop` too, so a late answer opens nothing, and is also the browser's. Otherwise it
   is the browser's. A composition that ends with the text it had asks nothing.

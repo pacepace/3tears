@@ -109,19 +109,25 @@ PART TWO: THE SESSION
 
   A session is made for a list of sources, in an order that never changes. Each has a `name`, and:
 
-  All but `empty` and `keep` are given.
+  All but `empty`, `keep`, `quiet`, `remember` and `fresh` are given.
 
     `wait`      milliseconds after the last `ask` that changed anything, before it is asked.
     `least`     how many code points of the trimmed text it needs.
     `empty`     whether trimmed text of none is asked (default false).
     `keep`      whether rows of the last answer stay while a new question waits or is out (default false).
     `give_up`   milliseconds after a question is sent, when it is given up.
+    `quiet`     milliseconds with no `ask` that changed anything, after which one that does is not made to wait (absent,
+                every one waits).
+    `remember`  how many answers are remembered (default 0, none), and `fresh`, for how many milliseconds each (given
+                where `remember` is more than 0).
 
   A session has one question, made of a text, a context (an object) and a limit, or none. For each source it holds: when
   it is due to ask (or nothing), the number that is out (or nothing), when that is given up (or nothing), a time not to
   ask before (or nothing, to begin with), rows (an array, which may be empty, or nothing: the two are never the same), what
   its answer said (`searched`, `more`, and where they were there `reason`, `as_of`, `data` and `total`; or nothing), whether
-  its rows are old, and a failure code (or nothing). A source is `asking` when it is due or has a number out. The names
+  its rows are old, a failure code (or nothing), and the answers it remembers, oldest first, each with the text and the limit
+  it answered and the time until which it is fresh. The session holds the time of the last `ask` that changed anything
+  (or nothing, to begin with). A source is `asking` when it is due or has a number out. The names
   are distinct. A state keeps its own copy of what an event carried, so changing that afterwards changes nothing.
 
 8. Events
@@ -138,7 +144,12 @@ PART TWO: THE SESSION
         - if the trimmed text is empty and `empty` is false, or it is not empty and has fewer code points than `least`,
           the source is not asked: its rows and what was said go, and what it says is `searched` `skipped`, `more`
           `unknown` and the `reason` `too_short`;
-        - otherwise it is due at the later of now + `wait` and the time not to ask before.
+        - if it remembers an answer to this text and limit, the last one, and now is before the time until which that is fresh,
+          its rows and what it said are the source's, not old, and nothing is asked;
+        - otherwise it is due at the later of now + `wait` and the time not to ask before; where the source has a `quiet`, and
+          there was no `ask` that changed anything before this one or it was `quiet` milliseconds ago or more, now is in
+          place of now + `wait`.
+      Before any of that, where the context is not the same as it was, every source forgets every answer it remembers.
   wake
       For each source in order: if it is due and now is that time or later, the session's number goes up by one, the
       source's number out is that number, it is due no longer, it is given up at now + `give_up`, and the effect
@@ -146,8 +157,10 @@ PART TWO: THE SESSION
       before, the effect is `cancel`, the number out is cleared, its rows and what was said go, and its failure code
       is `gave_up`. A number may be answered after that time and before the wake that sees it, and is then answered.
   answered(source, number, answer)
-      If that number is out for that source, it is cleared, and the answer's rows and all it said are the source's, not
-      old. Otherwise nothing happens. The answer is one section 2 has read.
+      If that number is not out for that source, nothing happens. Otherwise it is cleared, and the answer's rows and all it
+      said are the source's, not old. Where the source remembers and the answer does not say `skipped`, the answer is
+      remembered last, fresh until now + `fresh`, and while there are more than `remember` the first is forgotten. The
+      answer is one section 2 has read.
   failed(source, number, code, retry_after_ms)
       With a `retry_after_ms` that is whole and more than 0, the source's time not to ask before is the later of what it was and now +
       that time, whatever became of the number and whether it was ever sent, and a source that is due is due no sooner. If the
@@ -158,13 +171,15 @@ PART TWO: THE SESSION
       now and the time not to ask before. Otherwise nothing.
   open
       If there is a question, each source that has no number out, is not due and has no rows (an array of none is rows) goes
-      through the last three rules of `ask`, with now in place of now + `wait`. Its failure code goes.
+      through the last four rules of `ask`, with now in place of now + `wait`. Its failure code goes.
   stop
       Every number out is cancelled. Nothing is due, and every source's rows, what was said and failure code go. The question
       stays, so the same three asked again is nothing; `open` asks them anyway. The time not
-      to ask before stays.
+      to ask before stays, and so does what is remembered.
+  forget
+      Every source forgets every answer it remembers. Nothing that is shown changes.
   close
-      Every number out is cancelled, nothing is due, and rows and the rest stay as they were. No event changes anything or
+      Every number out is cancelled, nothing is due, nothing is remembered, and rows and the rest stay as they were. No event changes anything or
       has an effect from then on.
 
 9. Effects
@@ -191,7 +206,7 @@ PART TWO: THE SESSION
 11. Shapes
 
   As JSON, which is how the cases write them. An event: {"type": "ask", "text", "context", "limit"} (the last two may be
-  absent), {"type": "wake"}, "open", "stop" and "close" the same; {"type": "answered", "source", "number", "answer"}, whose
+  absent), {"type": "wake"}, "open", "stop", "forget" and "close" the same; {"type": "answered", "source", "number", "answer"}, whose
   answer is {"rows", "searched", "more"} and what else was there; {"type": "failed", "source", "number", "code",
   "retry_after_ms"} (the last may be absent); {"type": "retry", "source"}. An effect: {"do": "send", "source", "number",
   "question"}; {"do": "cancel", "source", "number"}; {"do": "wake_in", "ms"}.
