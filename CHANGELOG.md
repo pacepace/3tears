@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### enforcement: a gate that no erasure path deletes audit rows
+
+**Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
+`run_audit_row_deletes_enforcement`, `find_audit_row_delete_violations`, `collect_audit_row_deletes`, `AuditRowDelete`,
+`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`), run over every package by
+`tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`. It fails, naming the file, line and function,
+when any function but `prune_audit_events` deletes from `audit_events` (a `DELETE FROM` or `TRUNCATE` in SQL text, or
+a keyed delete helper naming the table, literally or through a module-level constant), and when a function on an
+erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, what they call and their callers, resolved through
+imports) refers to `prune_audit_events`. Erasure anonymizes audit rows and never deletes them; the norm in
+`security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a consumer.
+
 ### core: the pool start's retry rule is public
 
 **Added:** `threetears.core.utils.is_retryable_connect_error(error) -> bool`, the rule

@@ -208,9 +208,8 @@ ruled on the same day.
 - **Erasure anonymizes audit rows and never deletes them; the only delete of audit rows is the
   age-based retention prune (`prune_audit_events`).**
   Why: the audit trail must survive a person's erasure with their personal details masked.
-  Status: in-transition — no gate yet stops a new erasure path from deleting, tracked in
-  pacepace/3tears#1313; interim: an erasure change that touches audit rows anonymizes through
-  `anonymize_details`, and review checks it issues no `DELETE`.
+  Status: steady-state. Gate: `tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`
+  (pacepace/3tears#1313).
   Owner 2026-11-26 (`.prawduct/owner-rulings.md`).
 - **A tool pod's identity comes from a verified token, never from the request body.**
   Why: the body is whatever the caller wrote; the body's `agent_id` exists only to be compared with
