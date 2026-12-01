@@ -493,6 +493,10 @@ class WantedFile:
         parts of it (decision 54 (c)). ``None`` when the record names none or does not mark them complete (too many
         scopes, an older writer, a table declaring no state scope) or names its rows or prefixes instead (a keyed
         record's keys are heard at the epoch; a load's or a clear's prefixes are told beside this)
+    :ivar prefixes: for a load's or a clear's record, the key prefixes it names (each read-only): what the file
+        reaches, so a copy holds only the states they name while it waits, never every state (0.96.1: a load's intent
+        record held all 1,261 scopes of the reports site through back-to-back LSF loads, cobalt prod 2026-12-01).
+        Empty when the record names none
     """
 
     table: str
@@ -501,6 +505,7 @@ class WantedFile:
     why: str
     keys_unknown: bool
     scopes: tuple[str, ...] | None = None
+    prefixes: tuple[Mapping[str, str], ...] = ()
 
 
 def _write_generation_kind(collection: Any) -> str:
@@ -1595,6 +1600,8 @@ class CollectionRegistry:
             # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
             # the table whole. A tuple, so every copy told it holds it as is
             scopes=complete_scopes(change.scopes),
+            # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told)
+            prefixes=tuple(frozen(prefix) for prefix in change.prefixes or ()),
         )
         log.warning(
             "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, reading "
