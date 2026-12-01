@@ -7,9 +7,12 @@ import { createState, snapshot, step } from "../src/session.js";
 const cases = (name) => readFileSync(new URL(`../spec/cases/${name}.jsonl`, import.meta.url), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const asked = (make) => { try { return { question: make() }; } catch (error) { return { refused: error.message.replace("not a question: ", "") }; } };
 
+// a long body is written as pieces and how often each is repeated
+const raw = (x) => (typeof x === "string" ? x : x.map(([piece, times]) => piece.repeat(times)).join(""));
+
 const READ = {
-  suggest: (c) => readSuggest(c.status, c.raw),
-  resolve: (c) => readResolve(c.status, c.raw),
+  suggest: (c) => readSuggest(c.status, raw(c.raw)),
+  resolve: (c) => readResolve(c.status, raw(c.raw)),
   decide: (c) => decide(c.answer, c.hows),
   trimmed: (c) => ({ text: trimmed(c.args.text) }),
   suggest_question: (c) => asked(() => suggestQuestion(c.args.text, c.args)),

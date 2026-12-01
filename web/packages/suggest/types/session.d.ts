@@ -51,7 +51,6 @@ export type State = {
     number: number;
     offset: number;
     last: number | null;
-    stopped: boolean;
     closed: boolean;
 };
 export type Effect = {
@@ -84,7 +83,7 @@ export type Event = {
     source: string;
     number: number;
     code: string;
-    retry_after?: number;
+    retry_after_ms?: number;
 } | {
     type: "retry";
     source: string;

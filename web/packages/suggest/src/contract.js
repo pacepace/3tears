@@ -10,7 +10,8 @@
 /** @typedef {{code: string, retry_after_ms?: number}} Failure */
 
 export const MAX_TEXT = 256;
-const MAX_LABEL = 512, MAX_ROWS = 100, MAX_CONTEXT_BYTES = 4096, MAX_CODE = 64;
+const MAX_LABEL = 512, MAX_ROWS = 100, MAX_CONTEXT_BYTES = 4096, MAX_CODE = 64, MAX_BODY_BYTES = 262144;
+/** @param {string} s */ const bytes = (s) => new TextEncoder().encode(s).length;
 
 /** How many code points `s` has. @param {string} s */
 export const codePoints = (s) => { let n = 0; for (const _ of s) n += 1; return n; };
@@ -36,30 +37,32 @@ const isObject = (x) => typeof x === "object" && x !== null && !Array.isArray(x)
 /** @param {unknown} x @returns {x is number} */
 const isCount = (x) => typeof x === "number" && Number.isInteger(x) && x >= 0;
 
-/** Why a text may not be asked, or null. @param {string} text @returns {"invalid" | "too_long" | null} */
-export const refusal = (text) => (isBroken(text) ? "invalid" : codePoints(text) > MAX_TEXT ? "too_long" : null);
+/** Why these may not be a question, or null: the first that is so. @param {string} text @param {unknown} limit @param {unknown} context */
+export function refusal(text, limit = 10, context = {}) {
+  if (isBroken(text)) return "invalid";
+  if (codePoints(text) > MAX_TEXT) return "too_long";
+  if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) return "limit";
+  return isObject(context) && bytes(JSON.stringify(context)) <= MAX_CONTEXT_BYTES ? null : "context";
+}
 
 /**
  * A suggest question. Throws a `RangeError` whose message holds a code and never the text.
  * @param {string} text @param {{limit?: number, context?: object}} [options]
  */
 export function suggestQuestion(text, options = {}) {
-  const limit = options.limit ?? 10, context = options.context ?? {};
-  const why = refusal(text) ?? (Number.isInteger(limit) && limit >= 1 && limit <= 100 ? null : "limit") ?? contextRefusal(context);
+  const { limit = 10, context = {} } = options;
+  const why = refusal(text, limit, context);
   if (why !== null) throw new RangeError(`not a question: ${why}`);
   return { v: 1, ask: "suggest", text, limit, context };
 }
 
 /** @param {string} text @param {{kinds?: string[], context?: object}} [options] */
 export function resolveQuestion(text, options = {}) {
-  const context = options.context ?? {};
-  const why = refusal(text) ?? contextRefusal(context);
+  const { context = {}, kinds } = options;
+  const why = refusal(text, 10, context) ?? (kinds === undefined || (Array.isArray(kinds) && kinds.every((k) => typeof k === "string")) ? null : "kinds");
   if (why !== null) throw new RangeError(`not a question: ${why}`);
-  return options.kinds === undefined ? { v: 1, ask: "resolve", text, context } : { v: 1, ask: "resolve", text, kinds: options.kinds, context };
+  return kinds === undefined ? { v: 1, ask: "resolve", text, context } : { v: 1, ask: "resolve", text, kinds, context };
 }
-
-/** @param {unknown} context */
-const contextRefusal = (context) => (isObject(context) && new TextEncoder().encode(JSON.stringify(context)).length <= MAX_CONTEXT_BYTES ? null : "context");
 
 /** @param {unknown} x @param {number} least @returns {x is Piece[]} */
 function isPieces(x, least) {
@@ -96,6 +99,7 @@ function parsed(raw) { try { return { json: JSON.parse(raw) }; } catch { return 
 
 /** Section 5. @param {number | null} status @param {string} raw @returns {Failure} */
 export function readFailure(status, raw) {
+  if (bytes(raw) > MAX_BODY_BYTES) return { code: "too_large" };
   const body = parsed(raw)?.json;
   const error = isObject(body) && isObject(body.error) ? body.error : {};
   const code = typeof error.code === "string" && codePoints(error.code) >= 1 && codePoints(error.code) <= MAX_CODE ? error.code : byStatus(status, raw);
@@ -107,8 +111,8 @@ function byStatus(status, raw) {
   if (status === null) return "unavailable";
   if (status >= 200 && status <= 299) return parsed(raw) === null ? "not_json" : "bad_answer";
   /** @type {Record<number, string>} */
-  const known = { 400: "invalid", 422: "invalid", 401: "unauthenticated", 403: "forbidden", 413: "too_large", 429: "throttled", 502: "unavailable", 503: "unavailable", 504: "unavailable" };
-  return known[status] ?? (status >= 500 ? "unavailable" : "invalid");
+  const known = { 400: "invalid", 422: "invalid", 401: "unauthenticated", 403: "forbidden", 413: "too_large", 429: "throttled", };
+  return known[status] ?? (status >= 400 && status <= 499 ? "invalid" : "unavailable");
 }
 
 /**
@@ -116,7 +120,7 @@ function byStatus(status, raw) {
  * @returns {{answer: Suggested} | {failure: Failure}}
  */
 export function readSuggest(status, raw) {
-  const body = parsed(raw)?.json;
+  const body = bytes(raw) > MAX_BODY_BYTES ? null : parsed(raw)?.json;
   const good = status !== null && status >= 200 && status <= 299 && isObject(body) && body.v === 1;
   const rows = good ? readRows(body.rows) : null;
   if (!good || rows === null) return { failure: readFailure(status, raw) };
@@ -134,7 +138,7 @@ export function readSuggest(status, raw) {
 
 /** @param {number | null} status @param {string} raw @returns {{answer: Resolved} | {failure: Failure}} */
 export function readResolve(status, raw) {
-  const body = parsed(raw)?.json;
+  const body = bytes(raw) > MAX_BODY_BYTES ? null : parsed(raw)?.json;
   const good = status !== null && status >= 200 && status <= 299 && isObject(body) && body.v === 1;
   const rows = good ? (body.rows === undefined ? [] : readRows(body.rows)) : null;
   if (!good || rows === null) return { failure: readFailure(status, raw) };
@@ -150,10 +154,10 @@ export function readResolve(status, raw) {
 /**
  * Section 4: what a client may do with a resolve answer. Only `act` acts, on its one row; `offer` is shown.
  * @param {Resolved} answer @param {string[]} [hows] the hows the app acts on
- * @returns {{do: "act", row: Row} | {do: "offer", rows: Row[]} | {do: "none" | "unsure"}}
+ * @returns {{do: "act", row: Row} | {do: "offer" | "none" | "unsure", rows: Row[]}}
  */
 export function decide(answer, hows = ["id", "name"]) {
-  if (answer.outcome === "one" && hows.includes(/** @type {string} */ (answer.how))) return { do: "act", row: answer.rows[0] };
+  if (answer.outcome === "one" && answer.how !== undefined && hows.includes(answer.how)) return { do: "act", row: answer.rows[0] };
   if (answer.outcome === "one" || answer.outcome === "several") return { do: "offer", rows: answer.rows };
-  return { do: answer.outcome };
+  return { do: answer.outcome, rows: answer.rows };
 }

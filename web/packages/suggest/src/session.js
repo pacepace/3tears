@@ -13,20 +13,20 @@ import { codePoints, refusal, suggestQuestion, trimmed } from "./contract.js";
  */
 /**
  * @typedef {{sources: Source[], held: Held[], question: {text: string, context: object, limit: number} | null, number: number,
- *   offset: number, last: number | null, stopped: boolean, closed: boolean}} State
+ *   offset: number, last: number | null, closed: boolean}} State
  */
 /** @typedef {{do: "send", source: string, number: number, question: object} | {do: "cancel", source: string, number: number} | {do: "wake_in", ms: number}} Effect */
 /**
  * @typedef {{type: "ask", text: string, context?: object, limit?: number} | {type: "wake" | "open" | "stop" | "close"}
  *   | {type: "answered", source: string, number: number, answer: Suggested}
- *   | {type: "failed", source: string, number: number, code: string, retry_after?: number} | {type: "retry", source: string}} Event
+ *   | {type: "failed", source: string, number: number, code: string, retry_after_ms?: number} | {type: "retry", source: string}} Event
  */
 
 const NOTHING = { due: null, out: null, ends: null, not_before: null, rows: null, said: null, old: false, failed: null };
 
 /** @param {Source[]} sources @returns {State} */
 export const createState = (sources) => ({
-  sources, held: sources.map(() => ({ ...NOTHING })), question: null, number: 0, offset: 0, last: null, stopped: false, closed: false,
+  sources, held: sources.map(() => ({ ...NOTHING })), question: null, number: 0, offset: 0, last: null, closed: false,
 });
 
 /** The later of a time and one there may not be. @param {number} at @param {number | null} other */
@@ -66,11 +66,11 @@ export function step(state, event, time) {
   /** The last three rules of `ask`. @param {number} i @param {number} at */
   const asking = (i, at) => {
     const q = /** @type {NonNullable<State["question"]>} */ (s.question), src = s.sources[i], h = s.held[i];
-    const why = refusal(q.text);
+    const why = refusal(q.text, q.limit, q.context);
     const n = why === null ? codePoints(trimmed(q.text)) : 0;
     const short = why === null && (n === 0 ? !src.empty : n < src.least);
     if (why !== null || short) {
-      drop(i); h.said = { searched: "skipped", more: "unknown", reason: why ?? "too_short" };
+      drop(i); h.said = { searched: "skipped", more: "unknown", reason: why === null ? "too_short" : why === "too_long" ? why : "invalid" };
     } else h.due = later(at, h.not_before);
   };
   switch (event.type) {
@@ -78,8 +78,7 @@ export function step(state, event, time) {
       const context = event.context ?? {}, limit = event.limit ?? 10, q = s.question;
       if (q !== null && q.text === event.text && q.limit === limit && same(q.context, context)) break;
       const moved = q !== null && !same(q.context, context);
-      s.question = { text: event.text, context, limit };
-      s.stopped = false;
+      s.question = { text: event.text, context: structuredClone(context), limit };
       s.held.forEach((h, i) => {
         cancel(i); h.due = null; h.failed = null;
         if (s.sources[i].keep && h.rows !== null && !moved) h.old = true; else drop(i);
@@ -101,13 +100,13 @@ export function step(state, event, time) {
       const i = s.sources.findIndex((x) => x.name === event.source);
       if (i < 0) break;
       const h = s.held[i];
-      if (event.type === "failed" && event.retry_after !== undefined && event.retry_after > 0) {
-        h.not_before = later(now + event.retry_after, h.not_before);
+      if (event.type === "failed" && typeof event.retry_after_ms === "number" && Number.isInteger(event.retry_after_ms) && event.retry_after_ms > 0) {
+        h.not_before = later(now + event.retry_after_ms, h.not_before);
         if (h.due !== null) h.due = later(h.due, h.not_before);
       }
       if (h.out !== event.number) break;
       h.out = null; h.ends = null;
-      if (event.type === "answered") { const { rows, ...said } = event.answer; h.rows = rows; h.said = said; h.old = false; h.failed = null; }
+      if (event.type === "answered") { const { rows, ...said } = structuredClone(event.answer); h.rows = rows; h.said = said; h.old = false; h.failed = null; }
       else { drop(i); h.failed = event.code; }
       break;
     }
@@ -119,12 +118,10 @@ export function step(state, event, time) {
     }
     case "open":
       if (s.question === null) break;
-      s.stopped = false;
       s.held.forEach((h, i) => { if (h.out === null && h.due === null && h.rows === null) { h.failed = null; asking(i, now); } });
       break;
     case "stop":
       s.held.forEach((h, i) => { cancel(i); h.due = null; drop(i); h.failed = null; });
-      s.stopped = true;
       break;
     case "close":
       s.held.forEach((h, i) => { cancel(i); h.due = null; });

@@ -45,7 +45,7 @@ function broken(move, runs = 1500) {
         const n = pick([...seen]), s = pick(["a", "b"]), ms = Math.floor(r() * 1500) + 1;
         if (live.get(s) === n) live.set(s, null);
         notBefore.set(s, Math.max(notBefore.get(s) ?? 0, Math.floor(real) + ms));
-        go({ type: "failed", source: s, number: n, code: "throttled", retry_after: ms });
+        go({ type: "failed", source: s, number: n, code: "throttled", retry_after_ms: ms });
       }
       for (let w = 0; w < 4 && timer !== null && timer <= real + 3; w += 1) { timer = null; go({ type: "wake" }); }
       const rows = snapshot(state).sources;
@@ -67,10 +67,21 @@ const KNOCKED_OUT = [
   ["no offset for a clock set back", "stuck", () => (s, e, t) => step({ ...s, offset: 0 }, e, s.last === null ? t : Math.max(t, s.last))],
   ["a stop that forgets the text", "after_a_stop", () => (s, e, t) => { const [n, fx] = step(s, e, t); return [e.type === "stop" ? { ...n, question: n.question && { ...n.question, text: `${n.question.text}!` } } : n, fx]; }],
   ["a time to come back forgotten at a stop", "before_its_time", () => (s, e, t) => { const [n, fx] = step(s, e, t); return [e.type === "stop" ? { ...n, held: n.held.map((h) => ({ ...h, not_before: null })) } : n, fx]; }],
-  ["a time to come back heard only from the live number", "before_its_time", () => (s, e, t) => (e.type === "failed" && !s.held.some((h, i) => s.sources[i].name === e.source && h.out === e.number) ? step(s, { ...e, retry_after: 0 }, t) : step(s, e, t))],
+  ["a time to come back heard only from the live number", "before_its_time", () => (s, e, t) => (e.type === "failed" && !s.held.some((h, i) => s.sources[i].name === e.source && h.out === e.number) ? step(s, { ...e, retry_after_ms: 0 }, t) : step(s, e, t))],
   ["numbers that start again at a stop", "number_again", () => (s, e, t) => { const [n, fx] = step(s, e, t); return [e.type === "stop" ? { ...n, number: 0 } : n, fx]; }],
   ["no cancel when the text changes", "not_cancelled", () => (s, e, t) => { const [n, fx] = step(s, e, t); return [n, e.type === "ask" ? fx.filter((f) => f.do !== "cancel") : fx]; }],
   ["no cancel at giving up", "not_cancelled", () => (s, e, t) => { const [n, fx] = step(s, e, t); return [n, e.type === "wake" ? fx.filter((f) => f.do !== "cancel") : fx]; }],
   ["rows that stay when the text changes", "of_another_text", () => (s, e, t) => { const [n, fx] = step(s, e, t); return [e.type === "ask" ? { ...n, held: n.held.map((h, i) => ({ ...h, rows: s.held[i].rows, old: false })) } : n, fx]; }],
 ];
 for (const [name, finds, make] of KNOCKED_OUT) test(`the sequences find ${name}`, () => assert.ok(broken(make(), 1500)[finds] > 0, finds));
+
+test("a state keeps its own copy of what an event carried", () => {
+  const context = { t: [1] }, answer = { rows: [{ id: "1", label: [["x", false]], match: "exact" }], searched: "all", more: "unknown" };
+  let [s] = step(createState(SOURCES.slice(0, 1)), { type: "ask", text: "m", context }, 0);
+  context.t.push(2);
+  assert.deepEqual(step(s, { type: "ask", text: "m", context: { t: [1] } }, 10)[1], [{ do: "wake_in", ms: 190 }]);
+  [s] = step(s, { type: "wake" }, 200);
+  [s] = step(s, { type: "answered", source: "a", number: 1, answer }, 210);
+  answer.rows.length = 0;
+  assert.equal(snapshot(s).sources[0].rows.length, 1);
+});

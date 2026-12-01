@@ -1,5 +1,7 @@
 /** `s` without the specification's white space at its two ends. @param {string} s */
 export function trimmed(s: string): string;
+/** Why these may not be a question, or null: the first that is so. @param {string} text @param {unknown} limit @param {unknown} context */
+export function refusal(text: string, limit?: unknown, context?: unknown): "invalid" | "too_long" | "limit" | "context" | null;
 /**
  * A suggest question. Throws a `RangeError` whose message holds a code and never the text.
  * @param {string} text @param {{limit?: number, context?: object}} [options]
@@ -51,16 +53,14 @@ export function readResolve(status: number | null, raw: string): {
 /**
  * Section 4: what a client may do with a resolve answer. Only `act` acts, on its one row; `offer` is shown.
  * @param {Resolved} answer @param {string[]} [hows] the hows the app acts on
- * @returns {{do: "act", row: Row} | {do: "offer", rows: Row[]} | {do: "none" | "unsure"}}
+ * @returns {{do: "act", row: Row} | {do: "offer" | "none" | "unsure", rows: Row[]}}
  */
 export function decide(answer: Resolved, hows?: string[]): {
     do: "act";
     row: Row;
 } | {
-    do: "offer";
+    do: "offer" | "none" | "unsure";
     rows: Row[];
-} | {
-    do: "none" | "unsure";
 };
 /**
  * Contract 1, as a client reads and writes it. `spec/spec.txt` sections 1 to 5 are what this does; the cases in
@@ -74,7 +74,6 @@ export function decide(answer: Resolved, hows?: string[]): {
 export const MAX_TEXT: 256;
 export function codePoints(s: string): number;
 export function isBroken(s: string): boolean;
-export function refusal(text: string): "invalid" | "too_long" | null;
 export type Piece = [string, boolean];
 export type Row = {
     id: string;
