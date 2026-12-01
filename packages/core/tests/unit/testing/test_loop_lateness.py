@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import itertools
+import json
 import os
 import subprocess
 import sys
@@ -17,10 +18,12 @@ import time
 import inspect
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from threetears.core.testing.loop_lateness import (
+    MEASURE_ATTEMPTS,
     CouldNotMeasure,
     HostTicker,
     Tick,
@@ -28,6 +31,7 @@ from threetears.core.testing.loop_lateness import (
     hold_the_loop,
     host_lateness,
     latest,
+    quietly,
     ticks_while,
     trusted,
 )
@@ -66,6 +70,7 @@ def test_a_tick_with_no_host_baseline_at_its_moment_is_refused() -> None:
         added_lateness([(1.0, 1.002)], [(0.0, 0.001), (0.001, 0.002)])
 
 
+@pytest.mark.loop_timing
 def test_the_host_has_ticked_before_it_says_it_is_ticking() -> None:
     """a caller's first moment after entering already has a host tick under it, however late the ticker's process was
     to start: on a loaded runner a ticker that announced before its first tick left the caller's first ticks with no
@@ -162,6 +167,36 @@ async def test_a_host_busy_in_every_attempt_could_not_measure_never_a_pass_or_a_
     assert len(taken) == inspect.signature(trusted).parameters["attempts"].default
 
 
+def _disk(per_window: list[int]) -> Callable[[], int]:
+    """scripted major page faults for ``disk_waits=``: each window reads the count before and after its measurement,
+    so a window's faults are the step between them."""
+    counts = iter(itertools.chain.from_iterable((0, faults) for faults in per_window))
+    return lambda: next(counts)
+
+
+async def test_a_window_the_process_waited_on_the_disk_in_is_retaken_and_a_clean_retake_judged() -> None:
+    """Flips if a loop window over which the process took a major page fault is judged (the first save_arrow of a
+    process on a swapping host: 68 faults, 4.1 ms held against ~1 ms warm), or a retake that took none is not."""
+    windows = iter([([(0.05, 0.0591)], _quiet_host(0.0, 0.2)), ([(0.05, 0.052)], _quiet_host(0.0, 0.2))])
+
+    async def measure() -> tuple[list[Tick], list[Tick]]:
+        return next(windows)
+
+    ticks, _ = await trusted(measure, _window, host_may_be_late=_BUDGET, disk_waits=_disk([68, 0]))
+    assert ticks == [(0.05, 0.052)]
+
+
+async def test_a_process_waiting_on_the_disk_in_every_window_could_not_measure() -> None:
+    """Flips if a window with major page faults in every attempt passes or is judged red: it is the host's memory,
+    said as such, after a bounded number of attempts."""
+
+    async def measure() -> tuple[list[Tick], list[Tick]]:
+        return [(0.05, 0.052)], _quiet_host(0.0, 0.2)
+
+    with pytest.raises(CouldNotMeasure, match=r"^could not measure: the process waited on the disk for 3 pages"):
+        await trusted(measure, _window, host_may_be_late=_BUDGET, disk_waits=_disk([3] * MEASURE_ATTEMPTS))
+
+
 class _ScriptedHost:
     """a :class:`HostTicker` whose idle loop is as late as the script says, once over each block it ticks beside."""
 
@@ -189,6 +224,64 @@ def scripted(monkeypatch: pytest.MonkeyPatch) -> Callable[[list[float]], None]:
 
     monkeypatch.setattr(loop_lateness, "HostTicker", _ScriptedHost)
     return script
+
+
+def test_a_duration_on_a_quiet_host_is_taken_once(scripted: Callable[[list[float]], None]) -> None:
+    """Flips if a duration measured on a quiet host is retaken, or not handed back as measured."""
+    scripted([0.0])
+    taken: list[int] = []
+
+    def measure() -> float:
+        taken.append(1)
+        return 0.25
+
+    assert quietly(measure, host_may_be_late=_BUDGET) == 0.25
+    assert len(taken) == 1
+
+
+def test_a_duration_on_a_busy_host_is_retaken_and_the_quiet_retake_kept(
+    scripted: Callable[[list[float]], None],
+) -> None:
+    """Flips if a duration the host was busy for is kept (a speed ratio judged on a loaded host), or a quiet retake
+    is not."""
+    scripted([0.05, 0.0])
+    durations = iter([9.0, 0.25])
+
+    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET) == 0.25
+
+
+def test_a_duration_the_host_was_busy_for_every_time_could_not_measure(scripted: Callable[[list[float]], None]) -> None:
+    """Flips if a duration timed on a host busy in every attempt passes, is judged, or retakes without bound."""
+    scripted([0.05] * MEASURE_ATTEMPTS)
+    taken: list[int] = []
+
+    with pytest.raises(CouldNotMeasure, match=r"^could not measure: the host's idle loop ran 50\.0 ms late"):
+        quietly(lambda: taken.append(1), host_may_be_late=_BUDGET)
+    assert len(taken) == MEASURE_ATTEMPTS
+
+
+def test_a_duration_on_crowded_cores_is_retaken(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+) -> None:
+    """Flips if :func:`quietly` keeps a multi-thread duration whose threads waited for cores (its idle loop on time),
+    or does not judge it by the probe it is given."""
+    scripted([0.0, 0.0, 0.0])
+    probe, _ = spin([0.010, 0.010, 0.024, 0.010, 0.011])
+    durations = iter([9.0, 0.25])
+
+    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET, threads=2, probe=probe) == 0.25
+
+
+def test_a_duration_the_process_waited_on_the_disk_for_is_retaken(
+    scripted: Callable[[list[float]], None],
+) -> None:
+    """Flips if :func:`quietly` keeps a duration over which the process took major page faults (one side of a ratio
+    stretched by the host's memory, not the code), or does not keep the clean retake."""
+    scripted([0.0, 0.0])
+    durations = iter([9.0, 0.25])
+
+    assert quietly(lambda: next(durations), host_may_be_late=_BUDGET, disk_waits=_disk([12, 0])) == 0.25
 
 
 @pytest.mark.loop_timing
@@ -416,3 +509,190 @@ async def test_a_spin_planted_on_the_path_s_threads_makes_the_window_untrusted_a
             await trusted(_nothing, _window, host_may_be_late=1.0, threads=path)
     finally:
         stop()
+
+
+# -- the host's sysctl values, read through the C library ------------------------------------------------------------
+#
+# The module reads macOS sysctl values through the C library's sysctlbyname (never by running ``sysctl``) for two
+# things a caller sees: the performance cores a spin runs on (``hw.perflevel0.logicalcpu``, the threads ``probe`` is
+# asked for) and the CPU model in the host's record key (``machdep.cpu.brand_string``, the record file's
+# ``<host>|<model>|<threads>``). A broken read answers "" and falls back silently (every usable core; the platform's
+# own names), so these tests read both through ``trusted`` and compare them with the ``sysctl`` program's answers.
+
+
+def _recorded(tmp_path: Path) -> tuple[str, int]:
+    """the CPU model and spin threads of the one host record key ``trusted`` wrote under ``tmp_path``."""
+    records = list(tmp_path.rglob("*.json"))
+    assert len(records) == 1, f"one host record expected under {tmp_path}: {records}"
+    keys = list(json.loads(records[0].read_text(encoding="utf-8")))
+    assert len(keys) == 1, f"one record key expected: {keys}"
+    rest, threads = keys[0].rsplit("|", 1)
+    return rest.split("|", 1)[1], int(threads)
+
+
+def _sysctl_program(name: str) -> str:
+    """the value the ``sysctl`` program answers for ``name`` (the independent source), "" for none."""
+    return subprocess.run(
+        ["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, check=False, timeout=30
+    ).stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sysctlbyname is macOS's: elsewhere the module reads no sysctl")
+async def test_the_performance_cores_read_through_the_c_library_are_the_sysctl_program_s(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+    tmp_path: Path,
+) -> None:
+    """Flips if the integer read breaks: a spin is asked for, and recorded under, ``hw.perflevel0.logicalcpu``
+    threads as the ``sysctl`` program reads it, never every usable core (what a broken read falls back to)."""
+    usable = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    answered = _sysctl_program("hw.perflevel0.logicalcpu")
+    if not answered.isdigit() or int(answered) >= usable:
+        pytest.skip(f"perflevel0 is {answered!r} of {usable} usable cores: a broken read would answer the same")
+    scripted([0.0])
+    probe, asked = spin([0.010] * 3)
+
+    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=64, probe=probe, disk_waits=lambda: 0)
+
+    assert asked == [int(answered)] * 3
+    assert _recorded(tmp_path)[1] == int(answered)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sysctlbyname is macOS's: elsewhere the model is /proc/cpuinfo's")
+async def test_the_cpu_model_read_through_the_c_library_is_the_sysctl_program_s(
+    scripted: Callable[[list[float]], None],
+    spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
+    tmp_path: Path,
+) -> None:
+    """Flips if the string read breaks: the host record's key names ``machdep.cpu.brand_string`` as the ``sysctl``
+    program reads it -- whole, no NUL, never the platform's own names a broken read falls back to."""
+    brand = _sysctl_program("machdep.cpu.brand_string")
+    assert brand, "the sysctl program names no CPU model on this macOS host"
+    scripted([0.0])
+    probe, _ = spin([0.010] * 3)
+
+    await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe, disk_waits=lambda: 0)
+
+    model = _recorded(tmp_path)[0]
+    assert "\0" not in model
+    assert model == brand
+
+
+#: a fresh process (the reads are cached a process, so an earlier test's read would answer instead) that runs
+#: ``trusted`` twice on 64 threads with a scripted probe and a quiet host loop, the C library as ``argv[1]`` says:
+#: ``missing`` one with no sysctlbyname (Linux's own; on macOS a stand-in), ``unknown`` macOS's asked every name as one
+#: the host has none of, ``real`` as it is. The module's macOS branch is taken on any host. Prints, a run each, the
+#: threads the probe was asked for and the C library loads so far.
+_SYSCTL_CHILD = r"""
+import asyncio, ctypes, ctypes.util, json, sys, time
+
+from threetears.core.testing import loop_lateness
+from threetears.core.testing.loop_lateness import trusted
+
+mode, host = sys.argv[1], sys.platform
+libc = ctypes.util.find_library("c")
+real = ctypes.CDLL
+loads = []
+
+
+class NoSysctl:
+    "a C library with no sysctlbyname"
+
+
+class UnknownNames:
+    "the C library, asked every name as one the host has none of"
+
+    def __init__(self, held):
+        self.held = held
+
+    def sysctlbyname(self, name, *rest):
+        return self.held.sysctlbyname(b"threetears.no.such.name", *rest)
+
+
+def cdll(name, *args, **kwargs):
+    held = real(name, *args, **kwargs)
+    if name != libc:
+        return held
+    loads.append(name)
+    if mode == "missing" and host == "darwin":
+        return NoSysctl()
+    if mode == "unknown":
+        return UnknownNames(held)
+    return held
+
+
+class QuietHost:
+    "a host idle loop on time over every block it ticks beside"
+
+    def __enter__(self):
+        self.began = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc):
+        ended = time.perf_counter()
+        self.ticks = [(self.began, ended + 0.001), (ended + 0.001, ended + 0.002)]
+
+
+async def nothing():
+    return [], []
+
+
+ctypes.CDLL = cdll
+loop_lateness.HostTicker = QuietHost
+sys.platform = "darwin"
+runs = []
+for _ in range(2):
+    asked = []
+
+    def probe(threads, asked=asked):
+        asked.append(threads)
+        return 0.010
+
+    asyncio.run(
+        trusted(nothing, lambda m: m, host_may_be_late=0.020, threads=64, probe=probe, disk_waits=lambda: 0)
+    )
+    runs.append({"asked": asked, "loads": len(loads)})
+print(json.dumps(runs))
+"""
+
+
+def _sysctl_child(mode: str, tmp_path: Path) -> list[dict[str, Any]]:
+    """run :data:`_SYSCTL_CHILD` in ``mode``; its two runs."""
+    env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-c", _SYSCTL_CHILD, mode], capture_output=True, text=True, env=env, check=False, timeout=120
+    )
+    assert done.returncode == 0, f"the {mode} read raised:\n{done.stderr}"
+    runs: list[dict[str, Any]] = json.loads(done.stdout.strip().splitlines()[-1])
+    return runs
+
+
+def test_a_c_library_with_no_sysctlbyname_answers_nothing_and_never_raises(tmp_path: Path) -> None:
+    """Flips if a C library with no sysctlbyname (Linux's, here on Linux; a stand-in on macOS) raises out of the
+    read, or answers anything but nothing: the spin then runs on every usable core."""
+    usable = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+
+    runs = _sysctl_child("missing", tmp_path)
+
+    assert [run["asked"] for run in runs] == [[min(64, usable)] * 3] * 2
+    assert runs[0]["loads"] >= 1, "the read never loaded the C library: nothing was tested"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS's C library answers sysctlbyname for a name")
+def test_a_name_the_host_has_none_of_answers_nothing(tmp_path: Path) -> None:
+    """Flips if a name macOS has no value for (the C library answers ENOENT) is read as anything but nothing: the
+    spin then runs on every usable core, never on a count read from a failed call's buffer."""
+    usable = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+
+    runs = _sysctl_child("unknown", tmp_path)
+
+    assert [run["asked"] for run in runs] == [[min(64, usable)] * 3] * 2
+
+
+def test_a_sysctl_value_is_read_once_a_process(tmp_path: Path) -> None:
+    """Flips if the read is not cached: a second ``trusted`` in the same process loads the C library no more times
+    than the first did (a host's cores and model do not change under a process)."""
+    runs = _sysctl_child("real", tmp_path)
+
+    assert runs[0]["loads"] >= 1, "the read never loaded the C library: nothing was tested"
+    assert runs[1]["loads"] == runs[0]["loads"]

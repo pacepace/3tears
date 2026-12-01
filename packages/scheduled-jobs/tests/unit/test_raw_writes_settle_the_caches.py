@@ -24,6 +24,7 @@ from threetears.core.config import DefaultCoreConfig
 
 from threetears.scheduled_jobs.collections import JobFireCollection, ScheduledJobCollection
 from threetears.scheduled_jobs.tables import job_fires_table, scheduled_jobs_table
+from threetears.core.backends.sql import SqlL3Backend
 
 
 def _now() -> datetime:
@@ -47,9 +48,18 @@ class _ScriptedPool:
         return "UPDATE 1"
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        if sql.endswith(' RETURNING "job_id"'):
+            # a keyed write's returned key (threetears.core.keyed.update_keyed): the row it wrote, if told it wrote
+            return [] if self.write_result is None else [{"job_id": self.write_result}]
         if sql.lstrip().startswith("UPDATE"):
             return [self.row]
-        return list(self.cascaded) if "FROM job_fires WHERE job_id" in sql else []
+        if 'FROM "job_fires" AS t WHERE t."job_id"' in sql:
+            # the delete cascade's read of a job's fires (keyset_rows by the job): what the foreign-key action reaches
+            return list(self.cascaded)
+        if sql.startswith("SELECT t."):
+            # a keyed point read of a job or a fire (threetears.core.keyed.read_row), sent through fetch: its one row
+            return [dict(self.row)]
+        return []
 
     async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
         return dict(self.row)
@@ -65,7 +75,7 @@ def _registry(pool: _ScriptedPool) -> CollectionRegistry:
     l1 = SQLiteBackend(db_name=f"scheduled_jobs_raw_writes_{uuid.uuid4().hex[:8]}")
     l1.initialize(metadata)
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l3_pool=pool)
+    registry.configure(l1_backend=l1, l3_pool=SqlL3Backend(pool))  # the registry's own wrap of a raw pool
     return registry
 
 

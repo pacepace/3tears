@@ -17,6 +17,11 @@ provides:
   and :mod:`threetears.epoch.table_follow` -- collection write generations
   over the epoch bucket, the catch-up pass and key watch that follow them,
   and :class:`TableFollower`, one supervised watch per table
+- :mod:`threetears.epoch.row_follower` -- :class:`RowFollower`, a cache kept by each changed row's key, followed
+  from its cold read's generation (:func:`cold_read_generations`, :func:`follow_since`); :func:`lead_slice_reads`
+  makes its partition reads from row reads by a key's lead
+- :mod:`threetears.epoch.standing_rows` -- :class:`StandingRows`, a table's standing rows held by key: read cold
+  once, then kept by each changed row
 """
 
 from __future__ import annotations
@@ -47,11 +52,18 @@ from threetears.epoch.generation import (
 )
 from threetears.epoch.generation_tick import (
     DEFAULT_BROADCAST_GRACE,
+    GenerationReader,
     GenerationWatcher,
+    QuietPass,
+    QuietReader,
     follow_generation_key,
     generation_catchup_tick,
+    quiet_marks_tick,
+    quiet_pass_interval,
 )
 from threetears.epoch.listener import BumpCallback, EpochListener, ResetCallback
+from threetears.epoch.row_follower import RowFollower, cold_read_generations, follow_since, lead_slice_reads
+from threetears.epoch.standing_rows import Standing, StandingRows
 from threetears.epoch.table_follow import (
     DEFAULT_STOP_TIMEOUT,
     DEFAULT_WATCH_RESTART_DELAY,
@@ -72,6 +84,7 @@ __all__ = [
     "DEFAULT_STOP_TIMEOUT",
     "DEFAULT_WATCH_RESTART_DELAY",
     "MAX_WATCH_RESTART_DELAY",
+    "GenerationReader",
     "GenerationWatcher",
     "EpochBumpMessage",
     "DurableEpoch",
@@ -85,8 +98,18 @@ __all__ = [
     "follow_tables",
     "generation_catchup_tick",
     "generation_kv_key",
+    "QuietPass",
+    "QuietReader",
+    "quiet_marks_tick",
+    "quiet_pass_interval",
     "EpochListener",
     "PoolLike",
+    "RowFollower",
+    "Standing",
+    "StandingRows",
+    "cold_read_generations",
+    "follow_since",
+    "lead_slice_reads",
     "TableFollower",
     "follow_l2_kept_tables",
     "WatchHealth",

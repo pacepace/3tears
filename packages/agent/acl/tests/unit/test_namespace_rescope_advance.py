@@ -26,11 +26,18 @@ class _Pool:
     def __init__(self, namespace_id: Any) -> None:
         self.namespace_id = namespace_id
 
-    async def fetchrow(self, sql: str, *params: Any) -> dict[str, Any] | None:
-        if sql.startswith("SELECT row_scope, customer_id FROM namespaces"):
-            return {"row_scope": "platform", "customer_id": None}
-        assert sql.startswith("UPDATE namespaces"), sql
-        return {"namespace_id": self.namespace_id}
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        # the row's scope read: a keyed point read (threetears.core.keyed.read_row) by its key
+        if sql.startswith('SELECT t."row_scope", t."customer_id" FROM "namespaces"'):
+            assert params[0] == self.namespace_id, params
+            return [{"row_scope": "platform", "customer_id": None}]
+        # the move: a keyed write (threetears.core.keyed.update_keyed) returning the row it moved, appending its move to
+        # the moves table in the same statement (threetears.core.ddl.tenant_moves)
+        assert sql.startswith('WITH threetears_moved AS (UPDATE "namespaces"'), sql
+        assert "INSERT INTO threetears_tenant_moves" in sql and sql.endswith(
+            'SELECT "namespace_id" FROM threetears_moved'
+        )
+        return [{"namespace_id": self.namespace_id}]
 
 
 class _FailingSource:
@@ -62,5 +69,11 @@ async def test_a_failed_advance_carries_the_outcome_after_the_row_was_announced(
         "customer",
         customer_id,
     )
-    announced = [m.ids for m in bus.published if isinstance(m, CacheInvalidationMessage)]
-    assert announced == [["platform", f"{namespace_id}"], ["customer", f"{namespace_id}"]]
+    announced = [
+        (row.ids, row.columns) for m in bus.published if isinstance(m, CacheInvalidationMessage) for row in m.each_row()
+    ]
+    # the key under the scope it joined and the scope it left (agent_acl v007: namespace_id alone)
+    assert announced == [
+        ([f"{namespace_id}"], {"row_scope": "customer"}),
+        ([f"{namespace_id}"], {"row_scope": "platform"}),
+    ]

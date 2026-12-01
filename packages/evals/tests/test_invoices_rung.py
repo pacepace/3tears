@@ -35,8 +35,8 @@ from threetears.evals.quick.files import main
 from threetears.evals.schema import ClientRequestSettings
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
 from packages.evals.tests.style_support import unlinked
+from packages.evals.tests.example_loader import EXAMPLES
 from packages.evals.tests.ladder_support import (
-    EXAMPLES,
     count_calls,
     load,
     non_blank_lines,
@@ -46,6 +46,7 @@ from packages.evals.tests.ladder_support import (
     stated_spend,
 )
 from packages.evals.tests.report_support import page_violations
+from packages.evals.tests.json_support import json_at
 from packages.evals.tests.rung_support import recorded
 from packages.evals.tests.test_package_matrix import REPO_ROOT, SOURCE_ROOT, public_root_violations
 from packages.evals.tests.page_contract_support import what_runs
@@ -118,7 +119,7 @@ def test_the_grid_s_two_recordings_cover_its_cells_at_each_effort(
     for recording, effort in ((RECORDING, "low"), (RECORDING_HIGH, "high")):
         settings = ClientRequestSettings(max_tokens=8192, reasoning_effort=effort)
         RecordedCompletions.check_covers(recording, _asked(module, module.grid.k), settings=settings)
-    assert {line["sent_settings"]["reasoning_effort"] for line in recorded(RECORDING_HIGH)} == {"high"}
+    assert {json_at(line, "sent_settings", "reasoning_effort") for line in recorded(RECORDING_HIGH)} == {"high"}
 
 
 async def test_3a_offline_it_replays_two_arms_against_the_control_and_leads_on_the_question_s_measure(
@@ -154,7 +155,8 @@ async def test_3b_a_margin_lets_total_read_equivalent(monkeypatch: pytest.Monkey
 
     result = await module.within_margin.run(store=":memory:")
     (total,) = result.contrasts("total")
-    assert (total["outcome"], total["interval"]) == ("equivalent", "-19 to +19 pts at 99.2%")
+    # Its level, 1 − 0.05/6, reads to two significant figures of the chance it misses (owner ruling, 2026-11-14).
+    assert (total["outcome"], total["interval"]) == ("equivalent", "-19 to +19 pts at 99.17%")
     # Only the reading with a margin can: the others still cannot tell the arms apart.
     assert {row["outcome"] for grader in ("accuracy", "number", "due") for row in result.contrasts(grader)} == {
         "not_separated"
@@ -361,8 +363,9 @@ async def test_a_model_shared_by_two_evals_refuses_the_second_naming_the_first_a
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Why each file builds its own Model: a replay serves each recorded call once per model. A second eval on
-    compare.py's model is refused every call, the rig's fault (excluded, never scored), and the refusal names the
-    real cause, not a recording to make again."""
+    compare.py's model is refused its calls, the rig's fault (excluded, never scored), and the refusal names the
+    real cause, not a recording to make again. A refused replay is a replay miss, so the run fails at it rather than
+    reading on (owner ruling, 2026-11-14, #1162): no arm reads all 90 trials."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
     module = load(Path("compare.py"), "compare", monkeypatch)
     again = Eval(
@@ -378,7 +381,8 @@ async def test_a_model_shared_by_two_evals_refuses_the_second_naming_the_first_a
     result = await again.run(store=":memory:")
 
     for summary in result.arms.values():
-        assert (summary.n_results, summary.n_excluded) == (90, 90)
+        assert summary.status == "failed" and summary.n_scored == 0
+        assert 0 < summary.n_excluded == summary.n_results < 90
     errors = [line for line in str(result).splitlines() if line.startswith("  error: ")]
     assert errors and all(
         "every one was already served to another eval's run in this process ('compare')" in line

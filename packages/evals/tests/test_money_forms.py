@@ -34,20 +34,20 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterable, Iterator
-from typing import Any, get_args
+from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
+from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
-
-from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots
 from threetears.evals.analysis import ABSENT, UNPRICED, dollars_text, format_number
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnresolvableReference
+from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, GateMatrixChart, LatticeChart
-from threetears.evals.analysis.report.block_spec import block_look, complete_chart
+from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
+from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import (
     Figure,
     cost_basis,
@@ -56,19 +56,20 @@ from threetears.evals.analysis.report.figure_keys import (
     render,
     resolve,
 )
-from threetears.evals.analysis.report_rows import PriceStep, query_rows
+from threetears.evals.analysis.report.forms import ColumnMoney, PageForms
+from threetears.evals.analysis.report.gates import gate_check
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.look import figure_text, quantity
 from threetears.evals.analysis.report.parts.model import PageChart
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.parts.tables import arms_table
-from threetears.evals.kernel.chart_query import ChartQuery, PlanChartKind, PlannedChart
-from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
-from threetears.evals.analysis.report_gates import gate_check
+from threetears.evals.analysis.report.rows import PriceStep, query_rows
 from threetears.evals.analysis.report_input import Criterion, Pricing, ReportInput, Unanswered
-from threetears.evals.analysis.report_arms import fact_arms
-from threetears.evals.analysis.report.forms import ColumnMoney, PageForms
+from threetears.evals.kernel.chart_query import ChartQuery, PlanChartKind, PlannedChart
 from threetears.evals.kernel.numbers import CENT, MoneyForm, money_form, spell_dollars
+
+from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots
+from packages.evals.tests.figure_support import figure_number
 
 #: r1 to r5, and Kairo round 2 frozen from its bundle.
 INPUTS: dict[str, ReportInput] = {
@@ -503,7 +504,7 @@ def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
 @pytest.mark.parametrize("name", sorted(INPUTS))
 def test_a_charts_notes_and_ticks_read_in_one_form(name: str) -> None:
     held = INPUTS[name]
-    costs = [float(figure.value) for figure in _arms(held, "cost_per_1k.{arm}").values()]
+    costs = [figure_number(figure) for figure in _arms(held, "cost_per_1k.{arm}").values()]
     if not costs:
         pytest.skip(f"{name} states no cost")
     drawn = quantity("usd_per_1k", costs)
@@ -572,6 +573,7 @@ def test_a_money_change_reads_in_its_amounts_form_to_its_intervals_precision(nam
         means = [float(stat.mean) for stat in measure.per_arm.values() if stat.mean is not None]
         low, high = (float(end) for end in contrast.interval)
         figure = resolve(f"contrast.{contrast.arm}.{contrast.measure}.delta", held)
+        assert contrast.delta is not None, contrast
         text = format_figure(figure, forms=PageForms.of(held))
         if figure.per and min(abs(mean) for mean in means if mean) < CENT:
             # Money per something under a cent reads per 1,000 of it with its count, on its amounts' ruler.
@@ -601,7 +603,7 @@ def test_the_kairo_cost_contrast_reads_two_figures_of_its_interval() -> None:
 @pytest.mark.parametrize("name", sorted(INPUTS))
 def test_a_cost_gap_reads_in_the_form_of_the_costs_it_compares(name: str) -> None:
     held = INPUTS[name]
-    costs = {arm: float(figure.value) for arm, figure in _arms(held, "cost_per_1k.{arm}").items()}
+    costs = {arm: figure_number(figure) for arm, figure in _arms(held, "cost_per_1k.{arm}").items()}
     if len(costs) < 2:
         pytest.skip(f"{name} states fewer than two costs")
     form = money_form(costs.values(), rate=True)
@@ -848,7 +850,7 @@ def _shrunk(node: Any, keys: frozenset[str], by: float) -> Any:
         return [_shrunk(item, keys, by) for item in node]
     if not isinstance(node, dict):
         return node
-    shrunk = {}
+    shrunk: dict[str, Any] = {}
     for name, value in node.items():
         if name in keys and isinstance(value, dict) and "per_arm" not in value and "mean" in value:
             shrunk[name] = _stat_shrunk(value, by)
@@ -943,6 +945,10 @@ def _under_a_cent() -> dict[str, tuple[ReportInput, str, str, str]]:
     r1 = _measures_shrunk(INPUTS["r1"], frozenset({"cost_per_1k"}), 1000.0)
     # Under a cent even per 1,000,000: the ruler's cap, where the set reads with no mark beside the count.
     capped = _measures_shrunk(INPUTS["r1"], frozenset({"cost_per_1k"}), 1e6)
+    # r2 at the cap too, where its cells name the count they are over: the text pass reads those cells as well, which
+    # r2 per 1,000 never reaches (#1019 item 2: dropping the counted cells from it passed the sweep), and its gate's
+    # reason quotes a figure and a threshold an order of magnitude apart on its criterion's ruler.
+    r2_capped = _measures_shrunk(_sliced(INPUTS["r2"], "cost_per_1k", gate=True), frozenset({"cost_per_1k"}), 1e5)
     return {
         "r1 under a cent even per 1,000,000 conversations": (
             capped,
@@ -964,6 +970,7 @@ def _under_a_cent() -> dict[str, tuple[ReportInput, str, str, str]]:
             "per 1,000,000 replies",
         ),
         "r2 under a cent per 1,000 calls": (r2, "cost_per_1k", "per 1k calls", "per 1,000,000 calls"),
+        "r2 under a cent even per 1,000,000 calls": (r2_capped, "cost_per_1k", "per 1k calls", "per 1,000,000 calls"),
         "r5 under a cent per 1,000 replies": (
             r5,
             "production_replicating_cost",
@@ -1151,13 +1158,13 @@ def _naming(node: Any) -> Iterator[str]:
             yield from _naming(value)
 
 
-def _stored(held: ReportInput, keys: Iterable[str]) -> list[float]:
+def _stored(held: ReportInput, keys: Collection[str]) -> list[float]:
     """Every money figure the input states of some keys, as stored: each statistic wherever it sits, each contrast,
     each two arms' difference within a place, and each step's price along every frontier."""
     return [*_stored_of(held, keys), *(value for value, _ in _tails(held))]
 
 
-def _stored_of(held: ReportInput, keys: Iterable[str]) -> list[float]:
+def _stored_of(held: ReportInput, keys: Collection[str]) -> list[float]:
     """Every money figure the input states of some keys, as stored: each statistic wherever it sits, each contrast,
     and each two arms' difference within a place."""
     data = held.model_dump(mode="json", by_alias=True)
@@ -1226,11 +1233,11 @@ def _tails(held: ReportInput) -> list[tuple[float, int]]:
                 ends = (*(row.interval or ()), *opened)
                 found.extend((value, 1000) for value in (float(row.item.value), *(float(end) for end in ends)))
     for arm in held.arms:
-        row = held.scoreboard.get(arm.id)
-        if row is not None:
+        board = held.scoreboard.get(arm.id)
+        if board is not None:
             # A reply's cost is per reply; a run's total counts nothing per anything (0: never scaled).
             found.extend(
-                (float(v), own) for v, own in ((row.reply_cost_usd, 1), (row.test_cost_usd, 0)) if v is not None
+                (float(v), own) for v, own in ((board.reply_cost_usd, 1), (board.test_cost_usd, 0)) if v is not None
             )
         try:
             # The arm's cost by the package's one cost rule, a figure the Full results table states.
@@ -1390,7 +1397,16 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
                 if found is None:
                     continue
                 criterion, ruler = found
-                assert all(decimals <= ruler.form.decimals for _, decimals in _places([text])), (label, text)
+                # Each amount to the decimals its criterion's form writes it to: two significant figures of its
+                # own, so a threshold of $0.0030 beside a figure of $0.010 keeps its fourth decimal (the money
+                # ruling: one count of figures, never one count of decimals). The form's ``decimals`` is its largest
+                # member's, which a smaller member rightly passes, so it bounds no amount.
+                written = [(one.group(0), _written_places(one)) for one in _AMOUNT.finditer(text)]
+                assert all(places == ruler.form.places(_amount(said)) for said, places in written), (
+                    label,
+                    text,
+                    [(said, ruler.form.places(_amount(said))) for said, _ in written],
+                )
                 line = [float(criterion.threshold)]
                 off = [
                     one
@@ -1420,8 +1436,8 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
             axis = dump.get(f"{field[0]}_title") if field in ("x_fmt", "y_fmt") else None
             named = _COUNT.findall(axis) if isinstance(axis, str) else []
             here_scale = int(named[0].replace(",", "")) / here if named and not totals else scale
-            off = [value for value in values if not _reconciles(value, stored, here_scale)]
-            assert not off, (label, field, here_scale, off[:4])
+            strays = [value for value in values if not _reconciles(value, stored, here_scale)]
+            assert not strays, (label, field, here_scale, strays[:4])
     assert checked, "the control: the one-form check reads some chart"
     read = 0
     owned = _owned(held)
@@ -1527,13 +1543,18 @@ def test_a_chart_of_totals_under_a_cent_reads_plain_dollars() -> None:
     )
     assert isinstance(page.chart, ChartBlock) and isinstance(page.chart.data, BarsChart)
     rows = page.chart.data.rows or []
-    stored = {arm: row.test_cost_usd for arm, row in held.scoreboard.items()}
-    assert rows and all(row.value == pytest.approx(stored[row.id]) for row in rows)
+    stored: dict[str, float] = {}
+    for arm, board in held.scoreboard.items():
+        assert board.test_cost_usd is not None, arm
+        stored[arm] = board.test_cost_usd
+    ids = [row.id for row in rows if row.id is not None]
+    assert rows and len(ids) == len(rows)
+    assert all(row.value == pytest.approx(stored[key]) for row, key in zip(rows, ids, strict=True))
     form = money_form(stored.values())
     assert min(stored.values()) < CENT, "the control: the planted set is under a cent"
     assert page.chart.data.fmt == f"usd:{form.decimals}"
     _, table = page.chart.values_table()
-    assert [line[1] for line in table] == [form.spell(stored[row.id]) for row in rows]
+    assert [line[1] for line in table] == [form.spell(stored[key]) for key in ids]
     assert not any("/1000" in text for text in [*(row.note or "" for row in rows), *(line[1] for line in table)])
     assert not any("per 1,000" in note for note in page.notes)
     assert not any("/1000" in note for note in page.notes)

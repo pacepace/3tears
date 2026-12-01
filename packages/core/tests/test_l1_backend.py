@@ -5,6 +5,10 @@ Parametrized to run against both SQLite and DuckDB backends.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
+from typing import Any
+
 import uuid
 from pathlib import Path
 from datetime import datetime, timezone
@@ -14,6 +18,7 @@ from sqlalchemy import Boolean, Column, DateTime, Integer, MetaData, String, Tab
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from threetears.core.cache.base import L1Backend
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _make_metadata() -> MetaData:
@@ -28,17 +33,18 @@ def _make_metadata() -> MetaData:
         Column("active", Boolean),
         Column("data", JSONB),
         Column("created_at", DateTime),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
 
 @pytest.fixture(params=["sqlite", "duckdb"])
-def backend(request: pytest.FixtureRequest) -> L1Backend:
+def backend(request: pytest.FixtureRequest) -> Iterator[L1Backend]:
     """Create and initialize a backend, reset after test."""
     if request.param == "sqlite":
         from threetears.core.cache.sqlite import SQLiteBackend
 
-        b = SQLiteBackend(db_name=f"test_{uuid.uuid4().hex[:8]}")
+        b: L1Backend = SQLiteBackend(db_name=f"test_{uuid.uuid4().hex[:8]}")
     elif request.param == "duckdb":
         duckdb = pytest.importorskip("duckdb")  # noqa: F841
         from threetears.core.cache.duckdb import DuckDBBackend
@@ -55,7 +61,7 @@ def backend(request: pytest.FixtureRequest) -> L1Backend:
     b.reset()
 
 
-def _sample_row(entity_id: str | None = None) -> dict:
+def _sample_row(entity_id: str | None = None) -> dict[str, Any]:
     """Return a sample row dict for test_entities."""
     return {
         "id": entity_id or str(uuid.uuid4()),
@@ -336,6 +342,7 @@ def test_duckdb_loads_a_parquet_file(tmp_path: Path) -> None:
         Column("state", String(2)),
         Column("votes", Integer),
         Column("note", String(20)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     backend = DuckDBBackend()
     backend.initialize(metadata)
@@ -353,6 +360,69 @@ def test_duckdb_loads_a_parquet_file(tmp_path: Path) -> None:
         ]
         with pytest.raises(ValueError, match="unknown table"):
             backend.load_parquet("missing", tmp_path / "r.parquet")
+    finally:
+        backend.reset()
+
+
+def test_duckdb_loads_a_parquet_file_with_computed_columns(tmp_path: Path) -> None:
+    """a column the caller computes is read by its expression over the file's columns, in the same one INSERT.
+
+    The expression replaces the file's own column of that name, fills a column the file lacks, and may be a
+    constant; the count is the INSERT's own (the file is not read a second time to count it).
+    """
+    duckdb = pytest.importorskip("duckdb")
+    from sqlalchemy import BigInteger
+
+    from threetears.core.cache.duckdb import DuckDBBackend
+
+    metadata = MetaData()
+    Table(
+        "results",
+        metadata,
+        Column("row_key", BigInteger, primary_key=True),
+        Column("state", String(2)),
+        Column("votes", Integer),
+        Column("party", String(10)),
+        Column("scope", String(2)),
+        Column("kind", String(2)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
+    backend = DuckDBBackend()
+    backend.initialize(metadata)
+    duckdb.sql(
+        "COPY (SELECT * FROM (VALUES ('TX', 10, 'Dem'), ('GA', 7, 'Lib')) AS t(state, votes, party)) TO "
+        f"'{tmp_path / 'r.parquet'}' (FORMAT parquet)"
+    )
+    try:
+        loaded = backend.load_parquet(
+            "results",
+            tmp_path / "r.parquet",
+            row_number_column="row_key",
+            computed={
+                "party": "CASE WHEN party IN ('Dem', 'GOP') THEN party ELSE 'Other' END",
+                "scope": "state",
+                "kind": "'R'",
+            },
+        )
+        assert loaded == 2
+        rows = backend.execute_query("SELECT row_key, state, votes, party, scope, kind FROM results ORDER BY row_key")
+        assert rows == [
+            {"row_key": 0, "state": "TX", "votes": 10, "party": "Dem", "scope": "TX", "kind": "R"},
+            {"row_key": 1, "state": "GA", "votes": 7, "party": "Other", "scope": "GA", "kind": "R"},
+        ]
+        # filled fresh: the same rows by a plain INSERT, which refuses a key the table already holds
+        backend.reset()
+        backend.initialize(metadata)
+        assert backend.load_parquet("results", tmp_path / "r.parquet", row_number_column="row_key", replace=False) == 2
+        assert backend.execute_query("SELECT count(*) AS n FROM results") == [{"n": 2}]
+        with pytest.raises(duckdb.ConstraintException):
+            backend.load_parquet("results", tmp_path / "r.parquet", row_number_column="row_key", replace=False)
+        with pytest.raises(ValueError, match="does not declare"):
+            backend.load_parquet("results", tmp_path / "r.parquet", row_number_column="row_key", computed={"x": "1"})
+        with pytest.raises(ValueError, match="row number"):
+            backend.load_parquet(
+                "results", tmp_path / "r.parquet", row_number_column="row_key", computed={"row_key": "1"}
+            )
     finally:
         backend.reset()
 
@@ -420,7 +490,7 @@ def test_a_sqlite_table_of_only_key_columns_takes_an_upsert() -> None:
     from threetears.core.cache.sqlite import SQLiteBackend
 
     metadata = MetaData()
-    Table("tags", metadata, Column("name", String(20), primary_key=True))
+    Table("tags", metadata, Column("name", String(20), primary_key=True), info={L1_EVICTION_INFO: TEST_L1_TABLE})
     backend = SQLiteBackend(db_name=f"test_{uuid.uuid4().hex[:8]}")
     backend.initialize(metadata)
     try:
@@ -449,6 +519,7 @@ def test_names_with_spaces_and_capitals_survive_every_statement(kind: str) -> No
         metadata,
         Column("County Id", String(20), primary_key=True),
         Column("% of Exp. In", String(20)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     backend.initialize(metadata)
     try:

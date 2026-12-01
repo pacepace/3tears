@@ -1,7 +1,7 @@
 """The readings conformance kit passes on the in-memory reference store, and each of its cases can fail.
 
 * **The reference store conforms.** Every case of ``RESULT_READINGS_CONFORMANCE_CASES`` runs against
-  ``InMemoryDocumentStore``, its backend hook installed on the store's own ``documents`` dict, whose ``items()`` is
+  ``InMemoryDocumentStore``, its backend hook installed on each pass over the store's own ``documents``, whose ``items()`` is
   the one pass a read makes.
 * **No case is vacuous.** :data:`_FAULTS` is a table of wrong stores, each the reference store with one rule broken,
   and the cases each must turn red. A case no fault reaches fails :func:`test_every_case_is_turned_red_by_some_fault`.
@@ -11,11 +11,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, ItemsView, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import pytest
 
+from packages.evals.tests.read_path_support import hook_reads
 from threetears.evals.schema import DocumentStore, GroupMeasure, ResultReadings, narrow_items, omit_paths
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.testing import (
@@ -25,21 +26,9 @@ from threetears.evals.testing import (
 )
 
 
-class _HookedDocuments(dict[tuple[str, str], dict[str, Any]]):
-    """The store's documents, calling the installed hook on each pass a read makes over them."""
-
-    hook: Callable[[], None] | None = None
-
-    def items(self) -> ItemsView[tuple[str, str], dict[str, Any]]:
-        if self.hook is not None:
-            self.hook()
-        return super().items()
-
-
 def _hooked(store: InMemoryDocumentStore) -> Callable[[Callable[[], None]], None]:
-    """Swap the store's documents for hooked ones, and return the installer the kit calls."""
-    documents = _HookedDocuments(store.documents)
-    store.documents = documents
+    """Hook each pass the store's reads make over its documents, and return the installer the kit calls."""
+    documents = hook_reads(store)
 
     def install(hook: Callable[[], None]) -> None:
         documents.hook = hook
@@ -151,6 +140,7 @@ class _PlainFold(InMemoryDocumentStore):
         *,
         by: Sequence[str],
         measures: Mapping[str, GroupMeasure],
+        exclude_in_items: Mapping[str, Sequence[str]] = {},
         field_in: Mapping[str, Sequence[Any]] | None = None,
         **field_eq: Any,
     ) -> list[dict[str, Any]]:
@@ -159,7 +149,9 @@ class _PlainFold(InMemoryDocumentStore):
         for kind, path in measures.values():
             if kind not in {"count", "values", *self.kinds} or (kind == "count") != (path is None):
                 raise ValueError(f"an undefined measure {kind!r}")
-        rows = list(self.iter_narrowed(doc_type, scope_id, field_in=field_in, **field_eq))
+        rows = list(
+            self.iter_narrowed(doc_type, scope_id, exclude_in_items=exclude_in_items, field_in=field_in, **field_eq)
+        )
         groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
         for row in rows:
             values = [_read(row, path) for path in by]
@@ -343,6 +335,64 @@ class _PythonEquality(_PlainFold):
         )
 
 
+class _SharesStoredValues(InMemoryDocumentStore):
+    """``iter_narrowed`` narrows the stored documents without copying them, so a reader shares what is stored."""
+
+    def iter_narrowed(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        exclude: Sequence[str] = (),
+        exclude_in_items: Mapping[str, Sequence[str]] = {},
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> Iterator[dict[str, Any]]:
+        return iter(
+            [
+                narrow_items(omit_paths(document, exclude), exclude_in_items)
+                for (scope, _), document in self.documents.items()
+                if scope == scope_id and document.get("doc_type") == doc_type
+            ]
+        )
+
+
+class _GroupsWholeItems(InMemoryDocumentStore):
+    """``grouped`` takes ``exclude_in_items`` and ignores it, so each ``values`` value ships its list items whole."""
+
+    def grouped(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        by: Sequence[str],
+        measures: Mapping[str, GroupMeasure],
+        exclude_in_items: Mapping[str, Sequence[str]] = {},
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> list[dict[str, Any]]:
+        return super().grouped(doc_type, scope_id, by=by, measures=measures, field_in=field_in, **field_eq)
+
+
+class _SumWraps(_PlainFold):
+    """``sum_int`` wraps at 64 bits, as a signed 64-bit accumulator does: in range, every sum is right."""
+
+    kinds = {**_KINDS, "sum_int": lambda values: (_sum_int(values) + 2**63) % 2**64 - 2**63}
+
+
+class _SharesGroupedValues(InMemoryDocumentStore):
+    """``grouped`` hands each ``values`` value out as the stored document holds it, so a reader shares it."""
+
+    def grouped(self, doc_type: str, scope_id: str, **kwargs: Any) -> list[dict[str, Any]]:
+        groups = super().grouped(doc_type, scope_id, **kwargs)
+        stored = {doc_id: document for (scope, doc_id), document in self.documents.items() if scope == scope_id}
+        for group in groups:
+            for name, (kind, path) in kwargs["measures"].items():
+                if kind == "values":
+                    group[name] = [[row_id, _read(stored[row_id], path)] for row_id, _ in group[name]]
+        return groups
+
+
 class _SwallowsFailures(InMemoryDocumentStore):
     """A backend failure reads as an empty answer."""
 
@@ -374,6 +424,10 @@ _FAULTS: dict[type[DocumentStore], frozenset[str]] = {
     _AcceptsAnyMeasure: frozenset({"grouped.undefined_grouping_refused"}),
     _GroupOfNothing: frozenset({"empty.answers"}),
     _SwallowsFailures: frozenset({"failure.raises"}),
+    _SharesStoredValues: frozenset({"reads.copied_out"}),
+    _GroupsWholeItems: frozenset({"grouped.values_narrowed_in_items"}),
+    _SumWraps: frozenset({"grouped.sum_int"}),
+    _SharesGroupedValues: frozenset({"reads.copied_out"}),
 }
 
 

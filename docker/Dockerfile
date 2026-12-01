@@ -93,9 +93,12 @@ ENV PATH="/opt/threetears/.venv/bin:${PATH}"
 # and install /app from a source tree without spinning their own builder stage.
 # Must be inside the venv because PATH puts venv-bin first; a system-installed
 # `build` would be invisible to `python -m build`.
-RUN uv pip install --no-cache hatchling build
+RUN uv pip install --no-cache --compile-bytecode hatchling build
 
-RUN uv pip install --no-cache --constraint /wheels-constraints.txt /wheels/*.whl
+# Bytecode compiled here, once: the runtime sets PYTHONDONTWRITEBYTECODE, so a module with no .pyc is compiled from
+# source by EVERY process that imports it. Before this (2026-11-28) the venv held 406 .pyc for ~16,000 modules:
+# importing the ENR pod's serve module cost 34 CPU-seconds, and identity's 10 s healthcheck ~7 CPU-seconds a probe.
+RUN uv pip install --no-cache --compile-bytecode --constraint /wheels-constraints.txt /wheels/*.whl
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
@@ -126,6 +129,13 @@ COPY --from=wheels /wheels-constraints.txt /threetears-constraints.txt
 COPY --from=wheels /opt/threetears/.venv /opt/threetears/.venv
 ENV VIRTUAL_ENV=/opt/threetears/.venv
 ENV PATH="/opt/threetears/.venv/bin:${PATH}"
+
+# The standard library compiled too (the slim image ships none), and every consumer's own `uv pip install` / `uv sync`
+# compiles what it adds (UV_COMPILE_BYTECODE): with PYTHONDONTWRITEBYTECODE below, nothing is compiled at run time.
+RUN python -m compileall -q -j 0 "$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
+ENV UV_COMPILE_BYTECODE=1
+# the build refuses an image whose 3tears would still compile at start (threetears.core.utils.bytecode_check)
+RUN python -m threetears.core.utils.bytecode_check threetears.core threetears.nats threetears.agent threetears.observe
 
 # uv is carried into the RUNTIME image, not just the builder, because every
 # downstream consumer (aibots-base, hub, admin, schema) installs into this venv

@@ -20,9 +20,11 @@ off the interpreter lock (:func:`_cpu_crowding`) runs on that many threads at on
 against the fastest this host has ever run it on that many -- a record kept per host under the user's cache dir, and
 this session's first take, the lower of the two. With that many cores free it takes about as long; when fewer are
 free its threads wait their turn, and past :data:`_CPU_MAY_BE_CROWDED` the window is untrusted. A host with no record
-whose idle loop was late over the session's first take has no reference, and nothing in that session is trusted. An
+whose idle loop was late over the session's first take has no reference, and nothing in that session is trusted. A
+window in which the test's process waited on the disk for its own pages -- a major page fault, a page the host had
+dropped from memory read back -- is untrusted as well (:func:`_disk_waits`). An
 untrusted measurement is never a pass and never a skip: it is retaken, a bounded number of times
-(:data:`_MEASURE_ATTEMPTS`), and when no window is trusted the test fails with :class:`CouldNotMeasure` ("could not
+(:data:`MEASURE_ATTEMPTS`), and when no window is trusted the test fails with :class:`CouldNotMeasure` ("could not
 measure: the host's idle loop ran X ms late"), which says the host, not the code, was late. A trusted measurement
 over the budget is a real red.
 
@@ -43,32 +45,44 @@ from __future__ import annotations
 
 import array
 import asyncio
+import bisect
+import ctypes
+import ctypes.util
+import functools
 import hashlib
+import itertools
 import json
 import math
 import os
 import platform
+import resource
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Final, TypeVar
 
+from threetears.core.testing._asyncio_internals import timed_handles
 from threetears.observe import BuildOnce
 
 __all__ = [
+    "MEASURE_ATTEMPTS",
     "CouldNotMeasure",
     "HostTicker",
     "Tick",
+    "TimesApart",
     "added_lateness",
     "hold_the_loop",
     "host_lateness",
     "latest",
+    "quietly",
     "ticks_while",
     "trusted",
+    "turn_holds",
 ]
 
 _Measured = TypeVar("_Measured")
@@ -76,7 +90,7 @@ _Measured = TypeVar("_Measured")
 #: how many times a measurement the host was too busy for is taken before the test fails as unmeasurable: enough for a
 #: passing burst of load (another batch's import, a GC of a neighbour) to end, few enough that a host busy for the
 #: whole run fails in a bounded time
-_MEASURE_ATTEMPTS: Final[int] = 3
+MEASURE_ATTEMPTS: Final[int] = 3
 
 #: the most a spin on a measured path's threads at once may take over the host's fastest spin on as many for the window
 #: to be trusted: about as long with that many cores free; half again as long means some of them waited for a core
@@ -95,6 +109,15 @@ _SPIN_ROUNDS: Final[int] = 4
 
 #: how many times each side of the spin is taken; its fastest is kept
 _SPIN_TAKES: Final[int] = 3
+
+#: the most major page faults the test's process may take over a window for it to be trusted: none. A major fault is
+#: a page the host dropped from memory (a library's code, a mapped file) read back from disk while a thread of the
+#: process waits; whichever thread holds the interpreter lock then holds the loop for the disk's time, not the code's.
+#: Measured 2026-11-16 on a host swapping 6.3 of 7 GB (Docker's VM holding ~9 GB): the first save_arrow of a process
+#: took 68 major faults and held the loop 4.1 ms; each of the next 399 took none and held it 0.6-1.5 ms; a whole
+#: loop_timing session read that first save_arrow at 8.9 ms against a 5 ms bound. A fault a test meant to measure
+#: would fault in every attempt and fail as unmeasurable, never pass: no timing test here reads cold pages on purpose
+_DISK_WAITS_ALLOWED: Final[int] = 0
 
 #: one tick of a ticker: when it asked to sleep and when it woke, on ``time.perf_counter`` (the host's monotonic clock,
 #: one clock for every process on the host)
@@ -128,6 +151,38 @@ async def main():
 
 asyncio.run(main())
 """
+
+
+class TimesApart:
+    """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`, and
+    :func:`~threetears.core.testing.calibrate.best_seconds` and
+    :func:`~threetears.core.testing.calibrate.best_cpu_seconds` on a real clock.
+
+    Open by default, so a suite that does not run its timing tests apart times as it always has. A suite that does
+    (3tears' ``tests/timing_suite.py``, which also refuses a :class:`HostTicker`) sets :attr:`refusal` for every test
+    not marked to run apart: :meth:`check` then calls it with what was about to time, and it fails the test.
+
+    Why CPU time needs it too. A CPU clock does not count the time a process waits for a core, but an oversubscribed
+    host still stretches the CPU the same work spends (caches and cores shared with other batches, a slower core):
+    the same work took 1.4-3x the CPU seconds on the pool's busiest runners as on its quiet ones (brooks-5950x,
+    brooks-nas, 2026-11-26), so a 10 ms turn bound passed or failed by runner.
+    """
+
+    #: what a measurement started outside the timing suite calls, given what it is; None while the gate is open
+    refusal: Callable[[str], None] | None = None
+
+    @classmethod
+    def check(cls, what: str) -> None:
+        """pass the gate, or be refused by :attr:`refusal`.
+
+        :param what: the measurement about to start, as a refusal names it (``turn_holds()``)
+        :ptype what: str
+        :return: nothing
+        :rtype: None
+        """
+        refusal = cls.refusal
+        if refusal is not None:
+            refusal(what)
 
 
 class HostTicker:
@@ -217,7 +272,13 @@ def added_lateness(ticks: list[Tick], host: list[Tick], *, every: float = _HOST_
     :rtype: float
     :raises AssertionError: when a tick falls outside the host loop's ticking (no baseline at that moment)
     """
+    # the host's late spans, in order and apart (each inside its own tick, the ticks one after another): a tick's shared
+    # lateness is the spans it overlaps, found by bisection and summed by prefix, never a walk of every span a tick (a
+    # walk each held the loop 0.8 s over a let-go's ticks: the loop-stall guard)
     late_spans = [(asked + _HOST_TICK_SECONDS, woke) for asked, woke in host if woke - asked > _HOST_TICK_SECONDS]
+    begins = [begin for begin, _ in late_spans]
+    ends = [end for _, end in late_spans]
+    summed = list(itertools.accumulate((end - begin for begin, end in late_spans), initial=0.0))
     worst = 0.0
     for asked, woke in ticks:
         assert host and host[0][0] <= asked and woke <= host[-1][1], (
@@ -227,7 +288,11 @@ def added_lateness(ticks: list[Tick], host: list[Tick], *, every: float = _HOST_
         start = asked + every
         if woke <= start:
             continue
-        shared = sum(max(0.0, min(woke, end) - max(start, begin)) for begin, end in late_spans)
+        # the spans ending after the tick's lateness starts and beginning before it ends
+        first, last = bisect.bisect_right(ends, start), bisect.bisect_left(begins, woke)
+        shared = 0.0
+        if first < last:
+            shared = summed[last] - summed[first] - max(0.0, start - begins[first]) - max(0.0, ends[last - 1] - woke)
         worst = max(worst, woke - start - shared)
     return worst
 
@@ -319,13 +384,38 @@ def _performance_cores() -> int:
     return _usable_cores()
 
 
+@functools.cache
 def _sysctl(name: str) -> str:
-    """a macOS sysctl value, or "" when there is none."""
+    """a macOS sysctl value as text, or "" when there is none; read once a process (a host's cores and model do not
+    change under it).
+
+    Read through the C library, never by running ``sysctl``: the quiet check runs on the event loop of the test it
+    guards, and starting a process from a large one held that loop 0.3-1.2 s (2026-11-29: the reports speed
+    scoreboard's own stall check failed on this call, at its 0.25 s limit, so the stage it guarded was never timed).
+
+    :param name: the value's name, e.g. ``hw.perflevel0.logicalcpu``
+    :ptype name: str
+    :return: the value: a string value as it is, an integer one in decimal; "" when the host has none
+    :rtype: str
+    """
+    answer = ""
     try:
-        done = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True, text=True, timeout=5, check=False)
-    except OSError:
-        return ""
-    return done.stdout.strip() if done.returncode == 0 else ""
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        size = ctypes.c_size_t(0)
+        key = name.encode()
+        if libc.sysctlbyname(key, None, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0 and size.value > 0:
+            held = ctypes.create_string_buffer(size.value)
+            if libc.sysctlbyname(key, held, ctypes.byref(size), None, ctypes.c_size_t(0)) == 0:
+                raw = held.raw[: size.value]
+                # an integer value is 4 or 8 bytes of the host's byte order; a string ends in a NUL
+                if name.endswith("_string") or len(raw) not in (4, 8):
+                    answer = raw.split(b"\0", 1)[0].decode(errors="replace").strip()
+                else:
+                    answer = f"{int.from_bytes(raw, sys.byteorder)}"
+    # NOSILENT: no C library to ask, or no such call in it (not macOS): the host has no such value, which is ""
+    except OSError, AttributeError, TypeError:
+        answer = ""
+    return answer
 
 
 def _cpu_model() -> str:
@@ -448,13 +538,15 @@ async def trusted(
     window: Callable[[_Measured], tuple[list[Tick], list[Tick]]],
     *,
     host_may_be_late: float,
-    attempts: int = _MEASURE_ATTEMPTS,
+    attempts: int = MEASURE_ATTEMPTS,
     threads: int | None = None,
     cpu_may_be_crowded: float = _CPU_MAY_BE_CROWDED,
     probe: Callable[[int], float] = _taken,
+    disk_waits: Callable[[], int] | None = None,
 ) -> _Measured:
     """the first of up to ``attempts`` measurements over which the host's idle loop was late by at most
-    ``host_may_be_late`` (and, for a path on ``threads`` threads, its cores were free before and after it).
+    ``host_may_be_late`` (and, for a path on ``threads`` threads, its cores were free before and after it), and over
+    which the process waited on the disk for none of its pages (:data:`_DISK_WAITS_ALLOWED`).
 
     :param measure: takes one measurement (runs the work with a :class:`HostTicker` beside it)
     :ptype measure: Callable[[], Awaitable[_Measured]]
@@ -474,17 +566,82 @@ async def trusted(
         (:func:`_taken`) unless a test scripts one; each probe has its own session reference, and every probe's takes
         lower the host's record
     :ptype probe: Callable[[int], float]
+    :param disk_waits: the process's major page faults so far, read before and after each measurement: the process's own
+        (:func:`_disk_waits`) unless a test scripts them
+    :ptype disk_waits: Callable[[], int] | None
     :return: the trusted measurement
     :rtype: _Measured
     :raises CouldNotMeasure: when the host was too late, or its cores too crowded, in every attempt
     """
+    faults = _disk_waits if disk_waits is None else disk_waits
     seen: list[str] = []
     for _ in range(attempts):
         before = _crowding(threads, probe)
+        waits = faults()
         measured = await measure()
+        waited = faults() - waits
         after = _crowding(threads, probe)
         ticks, host = window(measured)
-        verdict = _untrusted(host_lateness(host, ticks), (before, after), host_may_be_late, cpu_may_be_crowded)
+        verdict = _untrusted(
+            host_lateness(host, ticks), (before, after), host_may_be_late, cpu_may_be_crowded, disk_waits=waited
+        )
+        if verdict is None:
+            return measured
+        seen.append(verdict)
+    raise _could_not_measure(seen, attempts)
+
+
+def quietly(
+    measure: Callable[[], _Measured],
+    *,
+    host_may_be_late: float,
+    attempts: int = MEASURE_ATTEMPTS,
+    threads: int | None = None,
+    cpu_may_be_crowded: float = _CPU_MAY_BE_CROWDED,
+    probe: Callable[[int], float] = _taken,
+    disk_waits: Callable[[], int] | None = None,
+) -> _Measured:
+    """the first of up to ``attempts`` runs of ``measure()`` over which the host's idle loop, ticking beside it in a
+    process of its own (:class:`HostTicker`), was late by at most ``host_may_be_late``, and the process waited on the
+    disk for none of its pages: :func:`trusted` for a
+    measurement that is no loop's ticks -- a duration, or two timed side by side for a speed ratio -- whose window is
+    the whole call.
+
+    A host too busy to run an idle loop on time stretches whatever a test times there, and stretches the two sides
+    of a ratio unevenly; such a run says nothing about the code. It is retaken, and when no run is trusted the test
+    fails with :class:`CouldNotMeasure`, never a pass and never a skip.
+
+    :param measure: takes one measurement, in full (a ratio: both sides)
+    :ptype measure: Callable[[], _Measured]
+    :param host_may_be_late: the most the host's idle loop may be late over the call
+    :ptype host_may_be_late: float
+    :param attempts: how many measurements to take at most
+    :ptype attempts: int
+    :param threads: the threads the measured path runs on, as :func:`trusted` takes them
+    :ptype threads: int | None
+    :param cpu_may_be_crowded: the most :func:`_cpu_crowding` may be
+    :ptype cpu_may_be_crowded: float
+    :param probe: the spin crowding is judged by, as :func:`trusted` takes it
+    :ptype probe: Callable[[int], float]
+    :param disk_waits: the major page faults counted, as :func:`trusted` takes them
+    :ptype disk_waits: Callable[[], int] | None
+    :return: the trusted measurement
+    :rtype: _Measured
+    :raises CouldNotMeasure: when the host was too late, or its cores too crowded, in every attempt
+    """
+    faults = _disk_waits if disk_waits is None else disk_waits
+    seen: list[str] = []
+    for _ in range(attempts):
+        before = _crowding(threads, probe)
+        with HostTicker() as host:
+            began = time.perf_counter()
+            waits = faults()
+            measured = measure()
+            waited = faults() - waits
+            ended = time.perf_counter()
+        after = _crowding(threads, probe)
+        late = host_lateness(host.ticks, [(began, ended)])
+        verdict = _untrusted(late, (before, after), host_may_be_late, cpu_may_be_crowded, disk_waits=waited)
         if verdict is None:
             return measured
         seen.append(verdict)
@@ -496,8 +653,23 @@ def _crowding(threads: int | None, probe: Callable[[int], float]) -> float | Non
     return None if threads is None else _cpu_crowding(threads, probe)
 
 
+def _disk_waits() -> int:
+    """the major page faults this process has taken so far, every thread's: each a wait on the disk for a page the host
+    had dropped from memory (:data:`_DISK_WAITS_ALLOWED`).
+
+    :return: the count
+    :rtype: int
+    """
+    return resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+
+
 def _untrusted(
-    late: float, crowding: tuple[float | None, float | None], host_may_be_late: float, cpu_may_be_crowded: float
+    late: float,
+    crowding: tuple[float | None, float | None],
+    host_may_be_late: float,
+    cpu_may_be_crowded: float,
+    *,
+    disk_waits: int = 0,
 ) -> str | None:
     """why a window is untrusted, or None when it is trusted.
 
@@ -509,11 +681,15 @@ def _untrusted(
     :ptype host_may_be_late: float
     :param cpu_may_be_crowded: the most either crowding may be
     :ptype cpu_may_be_crowded: float
+    :param disk_waits: the major page faults the process took over the window (:func:`_disk_waits`)
+    :ptype disk_waits: int
     :return: the reason, or None
     :rtype: str | None
     """
     if late > host_may_be_late:
         return f"the host's idle loop ran {late * 1000:.1f} ms late (past {host_may_be_late * 1000:.1f} ms)"
+    if disk_waits > _DISK_WAITS_ALLOWED:
+        return f"the process waited on the disk for {disk_waits} pages the host had dropped from memory"
     worst = max((taken for taken in crowding if taken is not None), default=None)
     if worst is not None and math.isinf(worst):
         return "no quiet reference for the path's threads: this host has no record and was busy at the session's start"
@@ -536,3 +712,24 @@ def _could_not_measure(seen: list[str], attempts: int) -> CouldNotMeasure:
     :rtype: CouldNotMeasure
     """
     return CouldNotMeasure(f"could not measure: {'; '.join(seen)} (each of {attempts} attempts untrusted)")
+
+
+@contextmanager
+def turn_holds() -> Iterator[list[tuple[float, str]]]:
+    """every turn the event loop runs inside the block, timed on the loop thread's own CPU clock, with what it ran.
+
+    For a bound on how long one turn of a serving process's loop may hold it (CPU work belongs in a worker process):
+    each callback the loop runs is one turn, a task's step and a socket's read alike, and its thread's CPU time is
+    counted, never the wall clock, so a host's load cannot stretch a turn past its work (as ``test_arrow_copy`` times
+    its build's stretches). Asyncio's own loop runs every callback through ``Handle._run``, wrapped for the block
+    (:mod:`threetears.core.testing._asyncio_internals`); a loop that runs callbacks elsewhere (uvloop) is not timed.
+
+    A bound on these turns is a bound on the host as well, so it passes :class:`TimesApart` as it starts.
+
+    :return: the turns, as they ran: ``(CPU seconds, the callback's repr)``
+    :rtype: Iterator[list[tuple[float, str]]]
+    """
+    TimesApart.check("turn_holds()")
+    held: list[tuple[float, str]] = []
+    with timed_handles(lambda seconds, handle: held.append((seconds, repr(handle)[:120]))):
+        yield held

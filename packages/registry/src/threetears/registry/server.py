@@ -18,8 +18,10 @@ import os
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
+from threetears.core.arrow_pool import use_system_pool_if_installed
+from threetears.core.collections import load_declared_collections
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.bucket import (
     bind_collections_bucket,
@@ -68,6 +70,7 @@ from threetears.registry.auth import (
     DenyAllAuthorizer,
     EndpointUsageEmitter,
     LimitGuard,
+    ProvingRegistryIdentity,
     RegistryIdentity,
     ToolPodAuthenticator,
 )
@@ -81,6 +84,9 @@ from threetears.registry.config import (
 )
 from threetears.registry.rbac_authorizer import RbacEvaluatorAuthorizer
 from threetears.registry.rbac_stack import RegistryRbacStack, build_registry_rbac_stack
+
+if TYPE_CHECKING:
+    from threetears.core.security.door_request import PopKey
 from threetears.registry.registration import RegistrationHandler
 
 __all__ = [
@@ -113,6 +119,15 @@ _logger = get_logger(__name__)
 # so this covers it with room to spare. it is not the wipe-refusal reach, which follows the
 # future tolerance alone.
 _POP_NONCE_TTL_SECONDS = 120
+
+#: the pop_nonces bucket's byte bound. One nonce per proof-carrying call, each kept 120 s, so the bucket
+#: holds (calls a second) x 120 x (bytes a stored nonce takes) and never grows past it. Measured through
+#: ``aibots cluster exec`` reads of ``/jsz`` (NATS2, 2026-11-16): about 155 bytes a nonce, and the busiest
+#: rate either cluster has seen is cobalt prod's 5,601 a day since 2026-11-02 (0.065 a second; dev 706 a
+#: day; overnight 12 an hour on both), so the bucket holds about 1.2 KB. 1 MiB holds 56 calls a second
+#: sustained, 870 times prod's average: a burst that passes it is refused on this bucket alone (the proof
+#: is denied, failing closed) rather than filling the NATS servers' shared memory store.
+_POP_NONCES_MAX_BYTES = 1 << 20
 
 #: how often a starting replica looks whether the copies its catalog warm-loaded are routable again
 _LOADED_COPIES_POLL_SECONDS = 0.25
@@ -493,6 +508,20 @@ class RegistryServer:
             )
         return self._identity
 
+    def pop_key_provider(self) -> Callable[[], PopKey | None] | None:
+        """the provider of the key the identity's token binds, for an L3 backend to prove the token with.
+
+        The hub's ``l3`` door requires a proof of possession from 2027-01-05. An identity that holds the
+        key (:class:`~threetears.registry.auth.ProvingRegistryIdentity`) hands its bound ``pop_key``, read
+        per request like the token; any other identity, or none, hands ``None`` and its backends send the
+        token alone, which the door accepts until its window closes.
+
+        :return: the identity's bound ``pop_key``, or ``None``
+        :rtype: Callable[[], PopKey | None] | None
+        """
+        identity = self._identity
+        return identity.pop_key if isinstance(identity, ProvingRegistryIdentity) else None
+
     def _identity_token_provider(self) -> IdentityTokenProvider | None:
         """the bound token provider every L3-building factory receives, or ``None``.
 
@@ -848,6 +877,7 @@ class RegistryServer:
             nc,
             bucket_name="pop_nonces",
             ttl_seconds=_POP_NONCE_TTL_SECONDS,
+            max_bytes=_POP_NONCES_MAX_BYTES,
             # the proxy accepts a pop iat up to the platform's future tolerance ahead of its clock;
             # the guard's wipe check is sized for exactly that, and CallProxy refuses a guard that
             # is not. FIVE seconds, so after a broker restart wipes this bucket the guard refuses
@@ -1150,6 +1180,13 @@ def _run_server() -> None:
     deployments.
     """
     configure_logging(level="INFO")
+    # Arrow's memory pool: the system allocator in this serving process, before it builds anything (core's
+    # arrow_pool; core's keyed reads load pyarrow here when it is installed, and mimalloc held the serving thread
+    # 5-15 ms in about a quarter of Arrow builds, arrow_copy 2026-11-15)
+    use_system_pool_if_installed()
+    # every listed collection module, imported once before serving, so the registry lookups know every declared
+    # table (threetears.core.collections.manifest)
+    load_declared_collections()
 
     allow_all = (
         os.environ.get(
@@ -1212,6 +1249,9 @@ def _run_server() -> None:
                 subject_namespace=namespace,
                 l1_backend=l1_backend,
                 identity_token=identity_token,
+                # the same identity's key, so every L3 read proves its token at the l3 door. `server` is
+                # bound below; this factory runs only once serve() has built the identity
+                pop_key=server.pop_key_provider(),
             )
             await stack.subscribe_invalidations()
             # hand the stack to the server's teardown. Without this the subscriptions this

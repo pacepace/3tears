@@ -47,6 +47,7 @@ from threetears.channels.presence.entities import (
     PresenceConnectionEntity,
     RoomIndexEntity,
 )
+from threetears.core.tenancy import tenant_column
 
 __all__ = [
     "PresenceCollection",
@@ -190,16 +191,22 @@ class _L1L2OnlyCollection(BaseCollection[Any]):
         # broadcast may drop the key at any time.
         entity.hold_row(data)
 
-    async def delete(self, entity_id: Any) -> bool:
+    async def delete(self, entity_id: Any, *, conn: Any = None) -> bool:
         """remove the row from L1 and L2 and notify peers.
 
         :param entity_id: primary key value
         :ptype entity_id: Any
+        :param conn: a caller's L3 transaction to join (``BaseCollection.delete``'s); refused, as presence holds no
+            L3 row a transaction could join: its delete is never part of one
+        :ptype conn: Any
         :return: ``True`` — deletes are idempotent
         :rtype: bool
+        :raises ValueError: when ``conn`` is given
         :raises L2WriteRefusedError: when a KV bucket is configured and L2 refused the delete; the
             row is still there for every other replica
         """
+        if conn is not None:
+            raise ValueError(f"{self.table_name} is L1+L2 only: its delete joins no L3 transaction")
         if self._l1 is not None:
             self._l1.delete_by_id(self.table_name, self.normalize_pk(entity_id), self.primary_key_columns)
         await self._delete_from_l2(entity_id)
@@ -293,6 +300,8 @@ class PresenceConnectionCollection(_L1L2OnlyCollection):
     ``date_last_heartbeat`` of THIS row only — no room-index contention.
     """
 
+    tenancy = tenant_column("customer_id")
+
     primary_key_column: str = "connection_id"
     datetime_columns: ClassVar[frozenset[str]] = _L1L2OnlyCollection.datetime_columns | {"date_last_heartbeat"}
 
@@ -334,6 +343,8 @@ class RoomIndexCollection(_L1L2OnlyCollection):
     through L1 and the invalidation envelope, so cross-pod coherence is
     unaffected.
     """
+
+    tenancy = tenant_column("customer_id")
 
     primary_key_column: str = "room_id"
 
