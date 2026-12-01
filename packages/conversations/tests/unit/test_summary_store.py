@@ -18,7 +18,7 @@ from threetears.conversations.summary_store import SUMMARY_CURSOR_KEY
 from threetears.core.exceptions import ConcurrentModificationError
 from threetears.langgraph import SummaryState
 
-_AGENT = uuid4()
+_AGENT = UUID("00000000-0000-4000-8000-000000000801")
 
 
 def _conversation(conversation_id: UUID, **fields: Any) -> Conversation:
@@ -64,7 +64,7 @@ class _FakeConversations:
 
 
 def _store(rows: _FakeConversations, conversation_id: UUID) -> ConversationSummaryStore:
-    return ConversationSummaryStore(rows, agent_id=_AGENT, conversation_id=conversation_id)  # type: ignore[arg-type]
+    return ConversationSummaryStore(rows, agent_id=_AGENT, conversation_id=conversation_id)
 
 
 async def test_a_conversation_never_summarized_loads_as_none() -> None:

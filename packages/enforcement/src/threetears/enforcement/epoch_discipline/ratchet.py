@@ -30,6 +30,7 @@ from threetears.enforcement.epoch_discipline.config import (
     allowlist_path_for,
 )
 from threetears.enforcement.epoch_discipline.walkers import EpochHit, EpochScan, scan_epoch_discipline
+from threetears.enforcement.no_whole_reads import declaration_defects
 
 __all__ = [
     "epoch_discipline_findings",
@@ -128,7 +129,9 @@ def _unsanctioned_hits(config: EpochDisciplineConfig, rule: str) -> tuple[list[E
     :return: the hits, and findings about the walk and the primitive list
     :rtype: tuple[list[EpochHit], list[str]]
     """
-    scan: EpochScan = scan_epoch_discipline(config.repo_root, config.src_roots, config.excluded_prefixes)
+    scan: EpochScan = scan_epoch_discipline(
+        config.repo_root, config.src_roots, config.excluded_prefixes, config.migration_modules
+    )
     defects: list[str] = []
     if scan.files_scanned < config.minimum_files_scanned:
         defects.append(
@@ -136,18 +139,34 @@ def _unsanctioned_hits(config: EpochDisciplineConfig, rule: str) -> tuple[list[E
             f"check src_roots, since a walk that reads nothing reports nothing"
         )
     defects.extend(f"excluded prefix {prefix!r} matches no module; delete it" for prefix in scan.unmatched_exclusions)
+    defects.extend(
+        f"migration module glob {glob!r} matches no module; delete or correct it" for glob in scan.unmatched_migrations
+    )
     primitives = config.primitives.get(rule, frozenset())
     defects.extend(
         f"primitive {entry!r} of {rule} names no function or class the walk found; delete or correct it"
         for entry in sorted(primitives)
         if entry not in scan.definitions
     )
+    sound: dict[tuple[str, int], bool] = {}
+
+    def declared(hit: EpochHit) -> bool:
+        # a read declared whole by nature where it is written, judged as no_whole_reads judges it: a declaration
+        # it refuses lets nothing through here either
+        if hit.declared is None:
+            return False
+        where = (hit.declared.path, hit.declared.line)
+        if where not in sound:
+            sound[where] = not declaration_defects(config.repo_root, hit.declared)
+        return sound[where]
+
     hits = [
         hit
         for hit in scan.hits
         if hit.rule == rule
         and not _sanctioned(hit, primitives)
         and not (rule == RULE_EPOCH_BYPASS and hit.function.rsplit(".", 1)[-1] in config.write_path_hooks)
+        and not declared(hit)
     ]
     return hits, defects
 

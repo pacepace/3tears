@@ -70,7 +70,7 @@ from threetears.evals.kernel.evidence_tiers import (
     separation_criterion,
     tier_of,
 )
-from threetears.evals.schema.models import EvalResult, JudgeRepeat, RepeatedScore, RubricScore
+from threetears.evals.schema.models import EvalResult, JudgeRepeat, RepeatedScore, RubricScale, RubricScore
 from threetears.evals.run import rate_result
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import make_calibration_rating, make_eval_result
@@ -79,6 +79,7 @@ from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSIO
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.writer_host_support import doc_analysis_over
 from packages.evals.tests.clock_support import frozen_clock
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 
 
 @pytest.fixture(autouse=True)
@@ -328,7 +329,7 @@ def _repeat(
     judge: str | None = "judge-a",
     served: str | None = "judge-a",
     cannot_tell: bool = False,
-    scale: str = "ordinal",
+    scale: RubricScale = "ordinal",
     first_config: str | None = None,
     repeat_config: str | None = None,
 ) -> JudgeRepeat:
@@ -410,7 +411,9 @@ class TestSelfAgreementIsReadAsCalibrationIs:
 
 class TestTheTiersFromResults:
     @staticmethod
-    def _tiers(*, rated: int = 0, repeated: int = 0, agree: bool = True, rater_kind: str = "person"):
+    def _tiers(
+        *, rated: int = 0, repeated: int = 0, agree: bool = True, rater_kind: str = "person"
+    ) -> JudgeEvidenceTier:
         scores = _cycle(max(rated, repeated, 1))
         results, ratings = [], []
         for index, score in enumerate(scores):
@@ -676,7 +679,7 @@ class TestEachResultWeighsOnceInTheFigure:
 
 class TestACannotTellRepeatCountsAgainstTheJudge:
     @pytest.mark.parametrize("scale", ["ordinal", "pass_fail"])
-    def test_a_judge_declining_a_third_of_its_repeats_does_not_separate(self, scale: str) -> None:
+    def test_a_judge_declining_a_third_of_its_repeats_does_not_separate(self, scale: RubricScale) -> None:
         firsts = _cycle(30) if scale == "ordinal" else [index % 2 for index in range(30)]
         results = []
         for index, first in enumerate(firsts):
@@ -833,7 +836,7 @@ def _repeated(result: EvalResult, *, agree: bool) -> EvalResult:
     return result.model_copy(update={"judge_repeats": [repeat]})
 
 
-def _bundle(*, repeats: int = 0, rated: int = 0, agree: bool = True, two_days: bool = False):
+def _bundle(*, repeats: int = 0, rated: int = 0, agree: bool = True, two_days: bool = False) -> AnalysisContextBundle:
     """The toy campaign's bundle, with ``repeats`` of its results repeated and ``rated`` of them rated by a person.
 
     ``two_days`` starts the second arm a day after the first, which gives the bundle a time axis.

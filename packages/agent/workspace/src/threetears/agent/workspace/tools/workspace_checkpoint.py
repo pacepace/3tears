@@ -26,7 +26,7 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
 )
-from threetears.agent.tools.context import ToolContextManager
+from threetears.agent.workspace.pin import PinContext
 from threetears.observe import contain, get_logger
 
 from threetears.agent.workspace.authorize import (
@@ -41,7 +41,7 @@ from threetears.agent.workspace.tool_registry import register_tool_builder
 from threetears.agent.workspace.tools.helpers import (
     NoWorkspacePinned,
     WorkspaceNotFound,
-    _next_journal_version,
+    next_journal_version,
     resolve_workspace,
     authorize_workspace,
 )
@@ -94,7 +94,7 @@ class WorkspaceCheckpointTool(TearsTool):
         workspace_collection: WorkspaceCollection,
         workspace_file_collection: WorkspaceFileCollection,
         workspace_file_version_collection: WorkspaceFileVersionCollection,
-        context_provider: Callable[[], ToolContextManager],
+        context_provider: Callable[[], PinContext],
         agent_id: UUID,
         db_pool: Any,
         acl_cache: AclCache,
@@ -112,7 +112,7 @@ class WorkspaceCheckpointTool(TearsTool):
             pool connection so they share the enclosing transaction
         :ptype workspace_file_version_collection: WorkspaceFileVersionCollection
         :param context_provider: zero-arg callable returning conversation context
-        :ptype context_provider: Callable[[], ToolContextManager]
+        :ptype context_provider: Callable[[], PinContext]
         :param agent_id: identifier of agent owning workspace; recorded as
             ``actor_id`` on every checkpoint journal row
         :ptype agent_id: UUID
@@ -183,7 +183,7 @@ class WorkspaceCheckpointTool(TearsTool):
                         # file_entity.version. rollback resolves by
                         # label, so the chosen number is purely an
                         # identifier.
-                        tag_version = await _next_journal_version(
+                        tag_version = await next_journal_version(
                             conn,
                             workspace.id,
                             file_entity.relative_path,

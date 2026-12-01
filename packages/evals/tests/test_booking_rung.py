@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.harness.analyse import analyse, recording_path
-from threetears.evals.analysis.report_decision import every_caveat
+from threetears.evals.analysis.report.call import every_caveat
 from threetears.evals.kernel import strict_response_format
 from threetears.evals.kernel.host import check_world_conformance
 from threetears.evals.ops import OpsHost
@@ -29,8 +29,8 @@ from threetears.evals.quick import run_cli
 from threetears.evals.run import get_result_trace, list_results
 from threetears.evals.schema import ClientRequestSettings, RecordedCall
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
+from packages.evals.tests.example_loader import EXAMPLES
 from packages.evals.tests.ladder_support import (
-    EXAMPLES,
     count_calls,
     load,
     non_blank_lines,

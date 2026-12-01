@@ -17,7 +17,6 @@ import dataclasses
 from typing import Any
 
 import pytest
-
 from threetears.evals.kernel import JUDGE_KIND, JUDGE_KIND_CONTRACT, ValidationFailedError, default_job_timeout
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.run import (
@@ -33,10 +32,12 @@ from threetears.evals.run import (
 )
 from threetears.evals.run.authoring import refuse_ignored_template_fields
 from threetears.evals.schema import EvalTemplate, Precondition, WorldSeed
+
+from packages.evals.tests.fixtures.toyhost.host import TOYHOST_TEMPLATE_CHECKS, toyhost_host, with_registry
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
-from packages.evals.tests.fixtures.toyhost.host import TOYHOST_TEMPLATE_CHECKS, toyhost_host, with_registry
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.unchecked import unchecked
 
 _SCOPE = "judge-template-fields"
 
@@ -100,8 +101,8 @@ def test_the_judge_kind_declares_every_field_but_what_it_reads() -> None:
 
 def test_a_kind_declaring_a_name_no_template_has_is_refused() -> None:
     with pytest.raises(ValueError, match="not template fields"):
-        LaunchableKind(
-            launch=lambda _request: None,  # type: ignore[arg-type,return-value]
+        unchecked(LaunchableKind)(
+            launch=lambda _request: None,
             resolve_subject=lambda _subject, _scope: None,
             ignored_template_fields=frozenset({"world_sed"}),
         )
@@ -145,7 +146,9 @@ def test_create_template_refuses_a_field_the_kind_ignores_with_the_host_calls_me
         create_template(host, {**definition, "world_seed": _SEED}, scope_id=_SCOPE)
 
     template_id = refused.value.message.split("'")[1]
-    expected = _host_call(EvalTemplate(id=template_id, scope_id=_SCOPE, **definition, world_seed=_SEED))
+    expected = _host_call(
+        EvalTemplate.model_validate({"id": template_id, "scope_id": _SCOPE, **definition, "world_seed": _SEED})
+    )
     assert (refused.value.message, refused.value.remedy) == (expected.message, expected.remedy)
     assert host.storage.load_template_by_name("a judge", _SCOPE) is None, "nothing is stored"
     assert create_template(host, definition, scope_id=_SCOPE).candidate_kind == JUDGE_KIND

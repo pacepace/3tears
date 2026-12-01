@@ -18,17 +18,41 @@ benefit from L1 row caching.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Final, cast
 from uuid import UUID
 
 from sqlalchemy import MetaData, Table
-
+from threetears.agent.memory.authorize import (
+    ACTION_MEMORY_READ,
+    ACTION_MEMORY_WRITE,
+    MemoryAuthorizerDependencies,
+    authorize_memory_access,
+    ensure_memory_owner_assignment,
+)
+from threetears.agent.memory.entities import (
+    MediaContentEntity,
+    MediaEntity,
+    MemoryChunkEntity,
+    MemoryConsolidationEntity,
+    MemoryEntity,
+    MemoryRefEntity,
+)
+from threetears.agent.memory.read_filter import ReadFilter, ReadFiltered, filter_clause, filter_guards
+from threetears.agent.memory.retrieval_scope import (
+    RetrievalScope,
+    build_scope_conditions,
+    scope_matches_nothing,
+)
+from threetears.agent.memory.revisions import RETRACTED_BECAUSE_PREFIX, RETRACTED_SALIENCE_PREFIX
+from threetears.core.backends.schema_sql import decode_vector
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.collections.salience import SalienceDecay
 from threetears.core.collections.schema_backed import (
     BOOL_TYPE,
     DATETIMETZ_TYPE,
@@ -41,44 +65,47 @@ from threetears.core.collections.schema_backed import (
     UUID_TYPE,
     VECTOR_TYPE,
     Column,
-    ForeignKey as SchemaForeignKey,
-    Index as SchemaIndex,
     SchemaBackedCollection,
     TableSchema,
-    UniqueConstraint as SchemaUniqueConstraint,
     spans_partitions,
 )
-from threetears.core.backends.schema_sql import decode_vector
-from threetears.core.collections.salience import apply_salience_decay
+from threetears.core.collections.schema_backed import (
+    ForeignKey as SchemaForeignKey,
+)
+from threetears.core.collections.schema_backed import (
+    Index as SchemaIndex,
+)
+from threetears.core.collections.schema_backed import (
+    UniqueConstraint as SchemaUniqueConstraint,
+)
 from threetears.core.config import CoreConfig
 from threetears.core.data.embedding_width import DEFAULT_EMBEDDING_DIM, schema_with_embedding_dim
 from threetears.core.data.gin import gin_filter
+from threetears.core.keyed import (
+    AnyOf,
+    Count,
+    Fragment,
+    Nearest,
+    Selected,
+    Joined,
+    Sort,
+    TextRank,
+    aggregate_keyed,
+    clause_guards,
+    holds_any,
+    keyset_page,
+    read_by,
+    read_by_joined,
+    read_nearest,
+    read_row,
+    update_keyed,
+)
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
-
-from threetears.agent.memory.authorize import (
-    ACTION_MEMORY_READ,
-    ACTION_MEMORY_WRITE,
-    MemoryAuthorizerDependencies,
-    authorize_memory_access,
-    ensure_memory_owner_assignment,
-)
-from threetears.agent.memory.read_filter import ReadFilter, ReadFiltered, filter_clause
-from threetears.agent.memory.revisions import RETRACTED_BECAUSE_PREFIX, RETRACTED_SALIENCE_PREFIX
-from threetears.agent.memory.retrieval_scope import (
-    RetrievalScope,
-    build_scope_conditions,
-    scope_matches_nothing,
-)
-from threetears.agent.memory.entities import (
-    MediaContentEntity,
-    MediaEntity,
-    MemoryChunkEntity,
-    MemoryConsolidationEntity,
-    MemoryEntity,
-    MemoryRefEntity,
-)
+from threetears.core.eviction import Declared, Policy
 
 __all__ = [
+    "MEMORY_REFS_PAGE",
     "ConsolidationCycleError",
     "MediaCollection",
     "MediaContentCollection",
@@ -98,13 +125,11 @@ __all__ = [
 log = get_logger(__name__)
 
 
-#: the keyword-match predicate every memory FTS query filters on. ``websearch_to_tsquery``
-#: turns an "or" or a leading "-" in the text into OR / NOT, which YugabyteDB's GIN index
-#: refuses outright, so the predicate filters the scoped rows instead of scanning the index
-#: (:func:`threetears.core.data.gin.gin_filter`). ranking still uses the same tsquery.
-_MEMORY_FTS_MATCH = gin_filter("search_vector @@ websearch_to_tsquery('english', $1)")
-#: the same predicate for the ``mc``-aliased chunk and media-content queries.
-_CHUNK_FTS_MATCH = gin_filter("mc.search_vector @@ websearch_to_tsquery('english', $1)")
+#: the keyword-match guard every memory, chunk and media-content FTS read filters on, over the keyed helper's row
+#: ``t``, the query text its one parameter. ``websearch_to_tsquery`` turns an "or" or a leading "-" in the text into
+#: OR / NOT, which YugabyteDB's GIN index refuses outright, so the predicate filters the scoped rows instead of
+#: scanning the index (:func:`threetears.core.data.gin.gin_filter`). ranking (:class:`TextRank`) uses the same tsquery.
+_FTS_MATCH: Final[str] = gin_filter("t.search_vector @@ websearch_to_tsquery('english', $1)")
 
 
 def _as_pk_uuid(value: object) -> UUID:
@@ -290,53 +315,108 @@ def _build_fts_text(user_text: str, min_len: int = 3, max_len: int = 500) -> str
     return text[:max_len]
 
 
-def _build_user_scope_clause(
-    user_id: UUID,
-    *,
-    agent_id: UUID,
-    customer_id: UUID,
-    start_param: int = 2,
-    table_prefix: str = "",
-) -> tuple[str, list[UUID], int]:
-    """Build WHERE fragments scoping by agent / customer / user.
+#: the most refs :meth:`MemoryRefsCollection.find_by_conversation` reads by default: the surfaced-refs FIFO a
+#: conversation keeps per agent (``threetears.agent.tools.context``) holds this many and deletes the oldest past it
+MEMORY_REFS_PAGE: Final[int] = 50
 
-    collections-task-04 requires the partition column ``agent_id`` and
-    its sub-scope ``customer_id`` to be mandatory: the legacy "optional
-    scoping tag" doctrine is retired with v008's NOT NULL restoration.
-    every memory hybrid-search SQL site receives a fully-scoped
-    ``(agent_id, customer_id, user_id)`` triple.
+#: the columns :meth:`MemoriesCollection.hybrid_search` reads of each candidate, the embedding as its text
+_HYBRID_MEMORY_COLUMNS: Final = (
+    "memory_id",
+    "content",
+    "summary",
+    "type_memory",
+    "date_created",
+    Selected("t.embedding::text", "embedding"),
+)
 
-    :param user_id: user ID
-    :ptype user_id: UUID
-    :param agent_id: partition column for the memory tables; required
-    :ptype agent_id: UUID
-    :param customer_id: customer ID sub-scope; required
-    :ptype customer_id: UUID
-    :param start_param: starting positional parameter index
-    :ptype start_param: int
-    :param table_prefix: optional table alias prefix
-    :ptype table_prefix: str
-    :return: tuple of (conditions string, param values, last param
-        index used)
-    :rtype: tuple[str, list[UUID], int]
+
+#: the columns :meth:`MediaContentCollection.hybrid_search` reads of each candidate, the embedding as its text
+_HYBRID_CONTENT_COLUMNS: Final = (
+    "content_id",
+    "content",
+    "summary",
+    "content_type",
+    "media_id",
+    "date_created",
+    Selected("t.embedding::text", "embedding"),
+)
+
+
+#: the columns :meth:`MemoryChunkCollection.hybrid_search` and :meth:`MemoryChunkCollection.hybrid_search_within_memory`
+#: read of each candidate, the embedding as its text
+_HYBRID_CHUNK_COLUMNS: Final = (
+    "chunk_id",
+    "content",
+    "summary",
+    "heading_context",
+    "page_number",
+    "memory_id",
+    "message_id_start",
+    "message_id_end",
+    Selected("t.embedding::text", "embedding"),
+)
+
+
+def _date_guards(column: str, after: datetime | None, before: datetime | None) -> tuple[Fragment, ...]:
+    """an inclusive date window on ``column`` as a keyed helper's ``where=`` guards, each bound on its own.
+
+    :param column: the column, as the guard names it (``t.date_created``), a TRUSTED identifier
+    :ptype column: str
+    :param after: inclusive lower bound; none when None
+    :ptype after: datetime | None
+    :param before: inclusive upper bound; none when None
+    :ptype before: datetime | None
+    :return: the guards
+    :rtype: tuple[Fragment, ...]
     """
-    prefix = f"{table_prefix}." if table_prefix else ""
-    conditions: list[str] = []
-    params: list[UUID] = []
-    idx = start_param
+    return (
+        *(() if after is None else (Fragment(f"{column} >= $1", (after,)),)),
+        *(() if before is None else (Fragment(f"{column} <= $1", (before,)),)),
+    )
 
-    conditions.append(f"{prefix}agent_id = ${idx}")
-    params.append(agent_id)
-    idx += 1
 
-    conditions.append(f"{prefix}customer_id = ${idx}")
-    params.append(customer_id)
-    idx += 1
+def _file_window_guards(after: datetime | None, before: datetime | None) -> tuple[Fragment, ...]:
+    """a media-content read's window on its file's ``date_created``, as the one guard: the content row's file, by its
+    key, inside the inclusive window; none when neither bound is set (the foreign key gives every content row a file).
 
-    conditions.append(f"{prefix}user_id = ${idx}")
-    params.append(user_id)
+    :param after: inclusive lower bound on the file's date; none when None
+    :ptype after: datetime | None
+    :param before: inclusive upper bound on the file's date; none when None
+    :ptype before: datetime | None
+    :return: the guard, or none
+    :rtype: tuple[Fragment, ...]
+    """
+    if after is None and before is None:
+        return ()
+    return (
+        Fragment(
+            "EXISTS (SELECT 1 FROM media med WHERE med.agent_id = t.agent_id AND med.media_id = t.media_id"
+            " AND ($1::timestamptz IS NULL OR med.date_created >= $1) AND ($2::timestamptz IS NULL OR med.date_created <= $2))",
+            (after, before),
+        ),
+    )
 
-    return " AND ".join(conditions), params, idx
+
+#: a scope's every-tag test (:attr:`RetrievalScope.tags_all`), the containment ``idx_memories_tags`` serves: each
+#: search spreads it into its read itself (``*((Fragment(_EVERY_TAG, ...),) if ... else ())``), so the no-whole-reads
+#: walk sees the read the index's purpose names; :func:`_scope_guards` leaves it out. The tags go as the RAW list: the
+#: family's jsonb codec dumps it (see :func:`build_scope_conditions`)
+_EVERY_TAG = "t.tags @> $1::jsonb"
+
+
+def _scope_guards(scope: RetrievalScope | None) -> tuple[Fragment, ...]:
+    """a :class:`RetrievalScope` as a keyed helper's ``where=`` guard (:func:`build_scope_conditions`, numbered from
+    ``$1``), all but its every-tag test (:data:`_EVERY_TAG`, which each search writes itself); none for no scope.
+    callers check :func:`scope_matches_nothing` first.
+
+    :param scope: the scope, possibly ``None``
+    :ptype scope: RetrievalScope | None
+    :return: the guard, or none
+    :rtype: tuple[Fragment, ...]
+    """
+    rest = None if scope is None else dataclasses.replace(scope, tags_all=None)
+    conditions, params, _next = build_scope_conditions(rest, next_param=1)
+    return (Fragment(" AND ".join(conditions), tuple(params)),) if conditions else ()
 
 
 def _normalize_scores(candidates: list[dict[str, Any]], key: str) -> None:
@@ -587,32 +667,43 @@ def _merge_chunk_search_rows(
     return _admit_and_rank(candidates, similarity_threshold=similarity_threshold)
 
 
-# explicit column list for raw SELECTs over the ``memories`` table. the
+# explicit column list (a keyed helper's ``columns=``) for whole ``memories`` rows read on the raw pool. the
 # ``embedding`` (pgvector) column is cast to ``::text`` so asyncpg can decode
 # it on the no-codec L3 pool -- a bare ``SELECT *`` returns the raw ``vector``
 # type (OID 8078) that asyncpg has no codec for and raises
 # ``UnsupportedClientFeatureError``. the entity deserializer parses the
-# bracketed-text form. mirrors the schema-backed generated SELECT's ::text
-# cast; keep in sync with the memories migration column set.
-_MEMORIES_SELECT_COLUMNS = (
-    "memory_id, agent_id, customer_id, user_id, type_memory, content, "
-    "date_created, date_updated, embedding::text AS embedding, "
-    "conversation_id, message_id_source, summary, search_vector, alias, "
-    # v024 salience substrate -- keep in sync with the memories migration
-    # column set so raw-SQL read paths hydrate the full entity.
-    "salience, last_decayed_at, last_accessed, evergreen, superseded_by, "
-    # v025 tags JSONB label set. No codec is registered on the raw fetch
-    # pool, so asyncpg yields this column as a JSON string here; the
-    # entity accessor decodes it (schema-generated reads decode it too).
-    "tags"
+# bracketed-text form. tags arrive as their JSON string (no codec) and the
+# entity accessor decodes them. keep in sync with the memories migration column set.
+_MEMORIES_SELECTED: tuple[str | Selected, ...] = (
+    "memory_id",
+    "agent_id",
+    "customer_id",
+    "user_id",
+    "type_memory",
+    "content",
+    "date_created",
+    "date_updated",
+    Selected("t.embedding::text", "embedding"),
+    "conversation_id",
+    "message_id_source",
+    "summary",
+    "search_vector",
+    "alias",
+    "salience",
+    "last_decayed_at",
+    "last_accessed",
+    "evergreen",
+    "superseded_by",
+    "tags",
 )
+#: newest first, as every owner listing of memories reads them
+_NEWEST_FIRST = (Sort("date_created", descending=True),)
 
 
 #: A retracted memory (:func:`~threetears.agent.memory.revisions.retract`) no
 #: longer holds: no search, dedup or dream reads it, and only a recall by its
 #: id still opens it. ``?`` is the GIN-indexed key test on the tags array.
 _NOT_RETRACTED = "NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')"
-_NOT_RETRACTED_M = "NOT (COALESCE(m.tags, '[]'::jsonb) ? 'retracted')"
 
 #: What a memory line is marked from, selected beside the memory by every read
 #: that shows one to an agent: its name, whether it is permanent, its tags
@@ -621,23 +712,37 @@ _NOT_RETRACTED_M = "NOT (COALESCE(m.tags, '[]'::jsonb) ? 'retracted')"
 #: the replacement no longer exists, which is how a reader tells a memory that
 #: is replaced from one whose replacement is gone. ``corrected_by`` is a linked
 #: memory written beside one that was not replaced (a permanent memory's
-#: correction).
-_MEMORY_MARK_COLUMNS = (
-    "alias, evergreen, tags, superseded_by, "
-    "(SELECT g.date_created FROM memories g "
-    "WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by) AS superseded_at, "
-    "(SELECT c.consolidated_memory_id FROM memory_consolidations c "
-    "WHERE c.agent_id = memories.agent_id AND c.source_memory_id = memories.memory_id "
-    "AND memories.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1) AS corrected_by"
-)
+#: correction). Each read selects them as its own columns (the two dates and the
+#: correction as correlated ``Selected`` sub-selects over its row ``t``) and
+#: answers them through :func:`_marks`.
 _MEMORY_MARK_KEYS = ("alias", "evergreen", "tags", "superseded_by", "superseded_at", "corrected_by")
 
-#: A memory a live replacement stands in for. A replacement that is gone leaves
-#: its sources current again, as every other read here treats them.
-_REPLACED = (
-    "(superseded_by IS NOT NULL AND EXISTS (SELECT 1 FROM memories g "
-    "WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))"
+#: the columns :meth:`MemoriesCollection.find_active_for_consolidation` loads for each candidate
+_CANDIDATE_COLUMNS: tuple[str | Selected, ...] = (
+    "memory_id",
+    "customer_id",
+    "user_id",
+    "conversation_id",
+    "type_memory",
+    "content",
+    Selected("t.embedding::text", "embedding"),
+    "date_created",
+    "tags",
 )
+#: what every consolidation candidate also is, after its owner: not pinned, embedded, not superseded by a live gist,
+#: not retracted
+_CANDIDATE_GUARDS: tuple[Fragment, ...] = (
+    Fragment("NOT t.evergreen", ()),
+    Fragment("t.embedding IS NOT NULL", ()),
+    Fragment(
+        "(t.superseded_by IS NULL OR NOT EXISTS ("
+        "SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+        (),
+    ),
+    Fragment("NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')", ()),
+)
+#: oldest first, completed by the key (rows created at one instant come in one order on every read)
+_OLDEST_FIRST = (Sort("date_created"), Sort("memory_id"))
 
 #: The tags :meth:`MemoriesCollection.mark_retracted` writes and
 #: :meth:`MemoriesCollection.clear_retracted` takes off again.
@@ -669,6 +774,28 @@ def _chunk_parent_clause(read_filter: ReadFilter | None, chunk: str, args: list[
         f" AND EXISTS (SELECT 1 FROM memories pm WHERE pm.agent_id = {chunk}.agent_id "
         f"AND pm.memory_id = {chunk}.memory_id{probe})"
     )
+
+
+def _chunk_parent_guards(read_filter: ReadFilter | None) -> tuple[Fragment, ...]:
+    """:func:`_chunk_parent_clause` over a keyed helper's chunk row (``t``), as its ``where=`` guards.
+
+    :param read_filter: the host's filter, or ``None``
+    :ptype read_filter: ReadFilter | None
+    :return: the guards; none when nothing restricts this read
+    :rtype: tuple[Fragment, ...]
+    """
+    return clause_guards(_chunk_parent_clause, read_filter, "t")
+
+
+def _media_parent_guards(read_filter: ReadFilter | None) -> tuple[Fragment, ...]:
+    """:func:`_media_parent_clause` over a keyed helper's content row (``t``), as its ``where=`` guards.
+
+    :param read_filter: the host's filter, or ``None``
+    :ptype read_filter: ReadFilter | None
+    :return: the guards; none when nothing restricts this read
+    :rtype: tuple[Fragment, ...]
+    """
+    return clause_guards(_media_parent_clause, read_filter, "t")
 
 
 def _media_parent_clause(read_filter: ReadFilter | None, content: str, args: list[Any]) -> str:
@@ -725,6 +852,13 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
     columns; callers use ``delete`` for hard removal (CASCADE
     propagates to chunks + media via v017 FKs).
     """
+
+    tenancy = TENANT_BY_SCHEMA
+
+    #: salience decay on read (:class:`~threetears.core.collections.salience.SalienceDecay`, pinned by ``evergreen``),
+    #: off by default: with it, the ambient reads' salience floor compares the effective salience and a reinforcement
+    #: stamps the decay so far into the base
+    salience_decay: ClassVar[SalienceDecay | None] = None
 
     primary_key_column: str | tuple[str, ...] = ("agent_id", "memory_id")
     # v0.8.0 enrichment: TableSchema is now the single source of truth
@@ -811,7 +945,7 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             # omit it apply 0.5 (metadata-only add, no table rewrite).
             # ``immutable=True`` excludes it from the entity-save UPDATE
             # generator: salience is written ONLY by the raw decay / bump
-            # SQL (decay_salience / bump_salience), never by a full-entity
+            # SQL (bump_salience; decay is read, SalienceDecay), never by a full-entity
             # save. Without this, an unrelated content UPDATE would carry a
             # stale cached salience and revert a scheduled decay (design §2
             # "the UPDATE narrows to content + embedding + date_updated").
@@ -866,11 +1000,76 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             ),
         ),
         indexes=(
-            SchemaIndex("ix_memories_user_date", "user_id", "date_created"),
+            # v036: one user's memories under one agent, newest first: every per-user read and count, and the
+            # history pool's date bound read off it. it replaced idx_memories_agent_user (agent_id, user_id) and
+            # ix_memories_user_date (user_id, date_created), which YugabyteDB passed over for the owner index
+            SchemaIndex(
+                "ix_memories_agent_user_date",
+                "agent_id",
+                "user_id",
+                "date_created",
+                desc="date_created",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.count_by_user; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_similar_for_dedup; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.search_by_semantic; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.search_by_fts; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.list_for_user; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_by_scope; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_for_user_in_agents; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.hybrid_search._nearest; "
+                    "packages/core/src/threetears/core/collections/merge.py::repoint_user_rows"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_memories_agent_user",
+                reason=(
+                    "memories carries seven indexes: one user's memories under one agent, every per-user read and count"
+                ),
+            ),
+            # v038: the memories one or two source messages wrote, for a writer's same-event lookup. Before it the
+            # lookup read the whole owner (a 20,000-memory owner: PostgreSQL scanned memories sequentially,
+            # YugabyteDB walked the owner's primary-key range; K1's probe and S2's red plan test, 2026-11-15).
+            # Led by the message so the enforced foreign key's ON DELETE SET NULL finds a deleted message's
+            # memories by it too; agent and user after it so YugabyteDB, which takes the index binding the most
+            # equality pins, prefers it to the owner index.
+            SchemaIndex(
+                "ix_memories_message_source",
+                "message_id_source",
+                "agent_id",
+                "user_id",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_same_event"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_vector_index_plans.py"
+                    "::test_ix_memories_message_source_serves_a_writers_same_event_lookup"
+                ),
+                reason=(
+                    "memories carries seven indexes: the few memories a turn's source messages wrote, before a "
+                    "writer stores the same event again"
+                ),
+            ),
             # v004: every memory a conversation produced, for the
             # conversation-scoped reads and the delete cascade from a
             # conversation. no other index leads with conversation_id.
-            SchemaIndex("idx_mem_conversation", "conversation_id"),
+            SchemaIndex(
+                "idx_mem_conversation",
+                "conversation_id",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.find_by_conversation_id"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_mem_conversation",
+                reason="memories carries seven indexes: the memories one conversation produced, for its chunks",
+            ),
             SchemaIndex(
                 "ix_memories_user_alias",
                 "agent_id",
@@ -878,16 +1077,44 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
                 "alias",
                 unique=True,
                 where="alias IS NOT NULL",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.find_by_alias; "
+                    "packages/agent/memory/src/threetears/agent/memory/merge.py::lock_colliding_memories; "
+                    "packages/agent/memory/src/threetears/agent/memory/merge.py::delete_colliding_memories"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_memories_user_alias",
+                reason="memories carries seven indexes: a memory by its name, unique per agent and user",
             ),
             # v0.8.1: parity-gate enrichments relocated from upstream
             # alembic. tenancy-scope btree composites used by the
             # cross-tenant access guards.
-            SchemaIndex("idx_memories_agent_user", "agent_id", "user_id"),
             SchemaIndex(
                 "idx_memories_agent_customer_user",
                 "agent_id",
                 "customer_id",
                 "user_id",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_by_user; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection._ids_by_tags; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_by_scope; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_active_for_consolidation; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.hybrid_search._nearest; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_for_user_in_agents"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_index_plans.py::test_memories_agent_customer_user"
+                ),
+                reason=(
+                    "memories carries seven indexes: one owner's memories by the whole owner triple, every ambient read"
+                ),
             ),
             # no GIN over ``search_vector``: v027 dropped it. the keyword
             # predicate goes through ``gin_filter`` (ybgin refuses a
@@ -897,20 +1124,66 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             # parameters mirror prod (upstream alembic). these are
             # strings to match the textual ``WITH (key = value)`` DDL
             # syntax pgvector emits.
+            # KEEP (coordinator, 2026-11-15; v001 idx_mem_embedding, renamed in v0.8.1): an owner with many
+            # memories is read nearest-first through it on both engines (an owner of 20,000: PostgreSQL and
+            # YugabyteDB walk it for every read named below), a small one is sorted exactly off the owner index
+            # (test_vector_index_plans holds both). find_same_event is no reader: ix_memories_message_source serves it.
+            # Keep or drop on dev's owner sizes is a later performance call, not this declaration's.
+            # KNOWN FOLLOW-UP, not fixed here (owner #101, 2026-11-14; a 50-row owner beside a 20,000-row one,
+            # forced through the index): on YugabyteDB a small owner read through ybhnsw took ~100 ms at k=10
+            # (k=50: 1.6 ms), old and new code alike. Both planners keep a small owner on the owner index today
+            # (test_vector_index_plans), so it bites only when a plan turns to ybhnsw for one.
             SchemaIndex(
                 "ix_memories_embedding_hnsw",
                 "embedding",
                 using="hnsw",
                 ops={"embedding": "vector_cosine_ops"},
                 pg_with={"m": "16", "ef_construction": "64"},
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.find_similar_for_dedup; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.search_by_semantic; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.hybrid_search._nearest"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_vector_index_plans.py"
+                    "::test_ix_memories_embedding_hnsw_serves_a_heavy_owners_nearest_reads"
+                ),
+                reason=(
+                    "memories carries seven indexes: the k nearest memories of an owner too large to sort exactly, "
+                    "for dedup, the search tool and ambient retrieval"
+                ),
             ),
             # v025 (presence/aliveness): GIN over the ``tags`` JSONB label
             # set serves containment (``tags @> '["identity"]'``) and
-            # existence (``tags ? 'identity'``) queries.
+            # existence (``tags ? 'identity'``) queries. KEEP (coordinator, 2026-11-15): a scoped search's
+            # every-tag test (RetrievalScope.tags_all, ``tags @>``, retrieval_scope.build_scope_conditions) is read
+            # through it on both engines when the tag is rarer than the owner's rows (test_vector_index_plans).
+            # The any-tag test goes through gin_filter and never reads it (ybgin refuses a multi-key lookup).
             SchemaIndex(
                 "idx_memories_tags",
                 "tags",
                 using="gin",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.search_by_semantic; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.search_by_fts; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoriesCollection.hybrid_search._nearest"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_vector_index_plans.py"
+                    "::test_idx_memories_tags_serves_a_scoped_searchs_every_tag_test"
+                ),
+                reason=(
+                    "memories carries seven indexes: a scoped search's rare tag among one owner's many memories, "
+                    "found by containment"
+                ),
             ),
         ),
         # v0.8.1: global uniqueness on ``memory_id`` (stronger than the
@@ -921,6 +1194,7 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # uq_memories_memory_id UNIQUE``; Alembic auto-gen distinguishes
         # the two via ``information_schema.table_constraints``.
         unique_constraints=(SchemaUniqueConstraint("uq_memories_memory_id", "memory_id"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
@@ -1036,13 +1310,13 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # user_id) is not primary-key addressable; L1 row cache
         # would not help. method on Collection preserves single
         # entry point.
-        args: list[Any] = [agent_id, customer_id, user_id]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_MEMORIES_SELECT_COLUMNS} FROM memories "
-            f"WHERE agent_id = $1 AND customer_id = $2 AND user_id = $3{allowed} "
-            "ORDER BY date_created DESC",
-            *args,
+        rows = await read_by(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id},
+            columns=_MEMORIES_SELECTED,
+            where=filter_guards(self.read_filter, "t.tags"),
+            order=_NEWEST_FIRST,
         )
         entities: list[MemoryEntity] = []
         for row in rows:
@@ -1066,9 +1340,10 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         when ``caller_user_id`` is provided the rbac evaluator
         decides ``memory.read`` on the ``(agent_id, customer_id)``
         memory namespace before the SQL runs. ``customer_id`` is
-        required for evaluator invocation -- single-argument
-        ``find_by_scope(agent_id)`` is an agent-internal row-scan
-        path (no user dimension) and runs without evaluation.
+        required for evaluator invocation. ``user_id`` must be given:
+        the read is keyed by the owner's index, and ``agent_id`` alone
+        or with only ``customer_id`` (every memory of the agent, or of a
+        whole customer) is refused (0.95.0).
 
         :param agent_id: agent ID scope (required)
         :ptype agent_id: UUID
@@ -1085,8 +1360,13 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         :rtype: list[MemoryEntity]
         :raises MemoryAccessDenied: when rbac enforcement denies
         :raises ValueError: when ``caller_user_id`` is set without
-            ``customer_id``
+            ``customer_id``, or without ``user_id``
         """
+        if user_id is None:
+            raise ValueError(
+                "find_by_scope reads one user's memories: give user_id (with customer_id or without);"
+                " agent_id alone, or with only customer_id, would read a whole agent or customer",
+            )
         if caller_user_id is not None:
             if customer_id is None:
                 raise ValueError(
@@ -1102,27 +1382,24 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             )
         if self.l3_pool is None:
             return []
-        conditions = ["agent_id = $1"]
-        params: list[object] = [agent_id]
-        param_idx = 2
-
-        if customer_id is not None:
-            conditions.append(f"customer_id = ${param_idx}")
-            params.append(customer_id)
-            param_idx += 1
-
-        if user_id is not None:
-            conditions.append(f"user_id = ${param_idx}")
-            params.append(user_id)
-            param_idx += 1
-
-        where_clause = " AND ".join(conditions) + filter_clause(self.read_filter, "memories.tags", params)
-        query = f"SELECT {_MEMORIES_SELECT_COLUMNS} FROM memories WHERE {where_clause} ORDER BY date_created DESC"
-
-        # cache-bypass: multi-row scan by agent scope is not primary-
+        # cache-bypass: one owner's rows by the owner's index are not primary-
         # key addressable; L1 row cache would not help. method on
-        # Collection preserves single entry point + rbac gating.
-        rows = await self.l3_pool.fetch(query, *params)
+        # Collection preserves single entry point + rbac gating. each owner
+        # form's statement writes its owner out, so the read's key is in its
+        # own text.
+        owner: dict[str, Any] = (
+            {"agent_id": agent_id, "user_id": user_id}
+            if customer_id is None
+            else {"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id}
+        )
+        rows = await read_by(
+            self.l3_pool,
+            "memories",
+            by=owner,
+            columns=_MEMORIES_SELECTED,
+            where=filter_guards(self.read_filter, "t.tags"),
+            order=_NEWEST_FIRST,
+        )
 
         entities: list[MemoryEntity] = []
         for row in rows:
@@ -1175,13 +1452,16 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         scope = RetrievalScope(tags_any=tags_any)
         if self.l3_pool is None or scope_matches_nothing(scope):
             return []
-        fragments, scope_params, _next = build_scope_conditions(scope, next_param=4)
-        args: list[Any] = [agent_id, customer_id, user_id, *scope_params]
-        where = " AND ".join(["agent_id = $1", "customer_id = $2", "user_id = $3", *fragments])
-        if filtered:
-            where += filter_clause(self.read_filter, "memories.tags", args)
-        # cache-bypass: a multi-row scan by tag is not primary-key addressable, as find_by_scope.
-        rows = await self.l3_pool.fetch(f"SELECT memory_id FROM memories WHERE {where} ORDER BY date_created", *args)
+        allowed = clause_guards(filter_clause, self.read_filter, "t.tags") if filtered else ()
+        # cache-bypass: one owner's rows by tag, found through the owner's index (not the primary key).
+        rows = await read_by(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id},
+            columns=("memory_id",),
+            where=[*_scope_guards(scope), *allowed],
+            order=[Sort("date_created")],
+        )
         return [row["memory_id"] for row in rows]
 
     async def delete_by_tags(
@@ -1329,10 +1609,11 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # cache-bypass: existence probe is not primary-key-addressable;
         # L1 row cache would not help. method on Collection preserves
         # single entry point.
-        value = await self.l3_pool.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE agent_id = $1 AND user_id = $2)",
-            agent_id,
-            user_id,
+        value = await holds_any(
+            self.l3_pool,
+            "memories",
+            order=["agent_id", "user_id", "date_created"],
+            by={"agent_id": agent_id, "user_id": user_id},
         )
         return bool(value)
 
@@ -1384,22 +1665,23 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # surfacing). A source orphaned by a dead gist self-heals back into
         # the candidate set. The gist itself (superseded_by NULL) stays a
         # candidate, so a correction can still land on the live gist.
-        args: list[Any] = [embedding_str, agent_id, user_id, top_k]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT memory_id, content, type_memory,
-                   1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM memories
-            WHERE agent_id = $2 AND user_id = $3 AND embedding IS NOT NULL
-              AND (superseded_by IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM memories g
-                    WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))
-              AND {_NOT_RETRACTED}{allowed}
-            ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT $4
-            """,
-            *args,
+        rows = await read_nearest(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "user_id": user_id},
+            where=[
+                Fragment("embedding IS NOT NULL", ()),
+                Fragment(
+                    "(superseded_by IS NULL OR NOT EXISTS ( SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+                    (),
+                ),
+                Fragment("NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')", ()),
+                *clause_guards(filter_clause, self.read_filter, "t.tags"),
+            ],
+            nearest=Nearest("embedding", embedding_str, similarity="similarity"),
+            limit=top_k,
+            columns=("memory_id", "content", "type_memory"),
+            records=True,
         )
         return [
             {
@@ -1450,23 +1732,23 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         if self.l3_pool is None or not message_ids:
             return []
         # cache-bypass: vector-distance search, as find_similar_for_dedup.
-        args: list[Any] = [json.dumps(embedding), agent_id, user_id, message_ids, top_k]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT memory_id, content, type_memory, evergreen, date_created, tags,
-                   1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM memories
-            WHERE agent_id = $2 AND user_id = $3 AND embedding IS NOT NULL
-              AND message_id_source = ANY($4::uuid[])
-              AND (superseded_by IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM memories g
-                    WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))
-              AND {_NOT_RETRACTED}{allowed}
-            ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT $5
-            """,
-            *args,
+        rows = await read_nearest(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "user_id": user_id, "message_id_source": AnyOf(message_ids, cast="uuid")},
+            where=[
+                Fragment("embedding IS NOT NULL", ()),
+                Fragment(
+                    "(superseded_by IS NULL OR NOT EXISTS ( SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+                    (),
+                ),
+                Fragment("NOT (COALESCE(tags, '[]'::jsonb) ? 'retracted')", ()),
+                *clause_guards(filter_clause, self.read_filter, "t.tags"),
+            ],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=top_k,
+            columns=("memory_id", "content", "type_memory", "evergreen", "date_created", "tags"),
+            records=True,
         )
         return [
             {
@@ -1497,17 +1779,36 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         """
         if self.l3_pool is None or not alias:
             return None
-        args: list[Any] = [agent_id, user_id, alias]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        row = await self.l3_pool.fetchrow(
-            f"""
-            SELECT memory_id, agent_id, customer_id, user_id, conversation_id,
-                   message_id_source, type_memory, content,
-                   date_created, date_updated, {_MEMORY_MARK_COLUMNS}
-            FROM memories
-            WHERE agent_id = $1 AND user_id = $2 AND alias = $3{allowed}
-            """,
-            *args,
+        row = await read_row(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "user_id": user_id, "alias": alias},
+            where=[*clause_guards(filter_clause, self.read_filter, "t.tags")],
+            columns=(
+                "memory_id",
+                "agent_id",
+                "customer_id",
+                "user_id",
+                "conversation_id",
+                "message_id_source",
+                "type_memory",
+                "content",
+                "date_created",
+                "date_updated",
+                "alias",
+                "evergreen",
+                "tags",
+                "superseded_by",
+                Selected(
+                    "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)",
+                    "superseded_at",
+                ),
+                Selected(
+                    "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)",
+                    "corrected_by",
+                ),
+            ),
+            records=True,
         )
         return dict(row) if row else None
 
@@ -1598,34 +1899,15 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         if self.l3_pool is None or scope_matches_nothing(scope):
             return []
         embedding_str = json.dumps(embedding)
-
-        scope_conditions, scope_params, param_offset = _build_user_scope_clause(
-            user_id,
-            agent_id=agent_id,
-            customer_id=customer_id,
-            start_param=2,
+        # v0.7.5 date filter: ``date_created >= / <=`` beside the owner on both the vector and the FTS read, each bound
+        # on its own so either fires alone; then the retrieval scope (fail-closed above) and the host's read filter
+        narrowing = (
+            *_date_guards("t.date_created", date_after, date_before),
+            *_scope_guards(scope),
+            *((Fragment(_EVERY_TAG, (list(scope.tags_all),)),) if scope is not None and scope.tags_all else ()),
+            *clause_guards(filter_clause, self.read_filter, "t.tags"),
         )
-        # v0.7.5 date filter: append ``AND date_created >= $X`` /
-        # ``AND date_created <= $Y`` to both the vector and FTS sub-
-        # queries. Bound parameters are appended after the existing
-        # scope params + the limit param. Each filter uses its own
-        # parameter slot so both can fire independently.
-        vec_date_clause = ""
-        vec_extra_params: list[Any] = []
-        if date_after is not None:
-            vec_date_clause += f" AND date_created >= ${param_offset + 2}"
-            vec_extra_params.append(date_after)
-        if date_before is not None:
-            vec_date_clause += f" AND date_created <= ${param_offset + 2 + len(vec_extra_params)}"
-            vec_extra_params.append(date_before)
-        vec_scope_fragments, vec_scope_params, _ = build_scope_conditions(
-            scope, next_param=param_offset + 2 + len(vec_extra_params)
-        )
-        for fragment in vec_scope_fragments:
-            vec_date_clause += f" AND {fragment}"
-        vec_extra_params.extend(vec_scope_params)
-        vec_where = f"WHERE {scope_conditions}"
-        limit_param = f"${param_offset + 1}"
+        salience = Fragment(f"{self._salience_read()} >= $1", (salience_ambient_floor,))
 
         # cache-bypass: vector-distance search is not primary-key-
         # addressable; see :meth:`find_similar_for_dedup` for the same
@@ -1639,48 +1921,58 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # re-embed pass, but until then they must not enter the
         # similarity-ranked candidate set.
         # v024 ambient filter: exclude superseded rows (replaced by a
-        # consolidation gist) and rows below the salience floor. The floor
-        # rides the last param slot; default 0.0 makes ``salience >= 0`` a
-        # no-op. Supersession is SELF-HEALING (matches
-        # find_active_for_consolidation): a source is hidden only while its
-        # gist still LIVES -- if the gist was hard-deleted, the source's
-        # dangling superseded_by no longer suppresses it here, so its
+        # consolidation gist) and rows below the salience floor; default
+        # 0.0 makes ``salience >= 0`` a no-op. Supersession is SELF-HEALING
+        # (matches find_active_for_consolidation): a source is hidden only
+        # while its gist still LIVES -- if the gist was hard-deleted, the
+        # source's dangling superseded_by no longer suppresses it here, so its
         # knowledge returns to ambient retrieval instead of being lost
         # (superseded_by is a soft ref with no FK, so orphans do occur).
-        vec_params: list[Any] = [
-            embedding_str,
-            *scope_params,
-            candidate_limit,
-            *vec_extra_params,
-            salience_ambient_floor,
-        ]
-        vec_salience_idx = len(vec_params)
-
-        def _nearest(older_than: datetime | None = None) -> Any:
-            # ``older_than`` narrows the scan to the history: see the history pool below.
-            args = list(vec_params)
-            history_clause = ""
-            if older_than is not None:
-                args.append(older_than)
-                history_clause = f" AND date_created < ${len(args)}"
-            allowed = filter_clause(self.read_filter, "memories.tags", args)
-            return self.l3_pool.fetch(  # type: ignore[union-attr]
-                f"""
-                SELECT memory_id, content, summary, type_memory, date_created,
-                       embedding::text AS embedding,
-                       1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-                FROM memories
-                {vec_where}
-                  AND embedding IS NOT NULL{vec_date_clause}
-                  AND (superseded_by IS NULL OR NOT EXISTS (
-                        SELECT 1 FROM memories g
-                        WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))
-                  AND {_NOT_RETRACTED}
-                  AND salience >= ${vec_salience_idx}{history_clause}{allowed}
-                ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector
-                LIMIT {limit_param}
-                """,
-                *args,
+        def _nearest(older_than: datetime | None = None) -> Awaitable[list[Any]]:
+            if older_than is None:
+                return read_nearest(
+                    self.l3_pool,
+                    "memories",
+                    by={"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id},
+                    where=[
+                        Fragment("t.embedding IS NOT NULL", ()),
+                        *narrowing,
+                        Fragment(
+                            "(t.superseded_by IS NULL OR NOT EXISTS (SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+                            (),
+                        ),
+                        Fragment("NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')", ()),
+                        salience,
+                    ],
+                    nearest=Nearest("embedding", embedding_str, similarity="similarity"),
+                    limit=candidate_limit,
+                    columns=_HYBRID_MEMORY_COLUMNS,
+                )
+            # ``older_than`` narrows the read to the history (see the history pool below): the user's memories older
+            # than the window, pinned by agent and user so the read is the one ix_memories_agent_user_date names, the
+            # date bound read off it, the customer checked after. The customer was once fenced out (an OFFSET 0
+            # subquery): with it beside the pins, YugabyteDB read the owner's every memory by
+            # idx_memories_agent_customer_user. Here it is ``(...) IS TRUE``, the same rows (a WHERE keeps neither a NULL)
+            # as a predicate no index condition takes, as gin_filter keeps a predicate off an index
+            # (test_index_plans::test_memories_user_date holds the plan on both engines).
+            return read_nearest(
+                self.l3_pool,
+                "memories",
+                by={"agent_id": agent_id, "user_id": user_id},
+                where=[
+                    Fragment("(t.customer_id = $1) IS TRUE AND t.date_created < $2", (customer_id, older_than)),
+                    Fragment("t.embedding IS NOT NULL", ()),
+                    *narrowing,
+                    Fragment(
+                        "(t.superseded_by IS NULL OR NOT EXISTS (SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+                        (),
+                    ),
+                    Fragment("NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')", ()),
+                    salience,
+                ],
+                nearest=Nearest("embedding", embedding_str, similarity="similarity"),
+                limit=candidate_limit,
+                columns=_HYBRID_MEMORY_COLUMNS,
             )
 
         vec_coro = _nearest()
@@ -1695,58 +1987,26 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
 
         fts_text = _build_fts_text(user_text, fts_min_len, fts_max_len)
         if fts_text:
-            fts_scope_conditions, fts_scope_params, fts_param_offset = _build_user_scope_clause(
-                user_id,
-                agent_id=agent_id,
-                customer_id=customer_id,
-                start_param=2,
-            )
-            # v0.7.5 date filter on FTS sub-query.
-            fts_date_clause = ""
-            fts_extra_params: list[Any] = []
-            if date_after is not None:
-                fts_date_clause += f" AND date_created >= ${fts_param_offset + 2}"
-                fts_extra_params.append(date_after)
-            if date_before is not None:
-                fts_date_clause += f" AND date_created <= ${fts_param_offset + 2 + len(fts_extra_params)}"
-                fts_extra_params.append(date_before)
-            fts_retrieval_fragments, fts_retrieval_params, _ = build_scope_conditions(
-                scope, next_param=fts_param_offset + 2 + len(fts_extra_params)
-            )
-            for fragment in fts_retrieval_fragments:
-                fts_date_clause += f" AND {fragment}"
-            fts_extra_params.extend(fts_retrieval_params)
-            fts_where = f"WHERE {fts_scope_conditions}"
-            fts_limit_param = f"${fts_param_offset + 1}"
             # cache-bypass: FTS rank query is not primary-key-
             # addressable. See :meth:`hybrid_search` docstring.
-            fts_params: list[Any] = [
-                fts_text,
-                *fts_scope_params,
-                candidate_limit,
-                *fts_extra_params,
-                salience_ambient_floor,
-            ]
-            fts_salience_idx = len(fts_params)
-            fts_allowed = filter_clause(self.read_filter, "memories.tags", fts_params)
-            fts_coro = self.l3_pool.fetch(
-                f"""
-                SELECT memory_id, content, summary, type_memory, date_created,
-                       embedding::text AS embedding,
-                       ts_rank_cd(search_vector, websearch_to_tsquery('english', $1)) AS fts_rank
-                FROM memories
-                {fts_where}
-                  AND embedding IS NOT NULL
-                  AND {_MEMORY_FTS_MATCH}{fts_date_clause}
-                  AND (superseded_by IS NULL OR NOT EXISTS (
-                        SELECT 1 FROM memories g
-                        WHERE g.agent_id = memories.agent_id AND g.memory_id = memories.superseded_by))
-                  AND {_NOT_RETRACTED}
-                  AND salience >= ${fts_salience_idx}{fts_allowed}
-                ORDER BY fts_rank DESC
-                LIMIT {fts_limit_param}
-                """,
-                *fts_params,
+            fts_coro = read_nearest(
+                self.l3_pool,
+                "memories",
+                by={"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id},
+                where=[
+                    Fragment("t.embedding IS NOT NULL", ()),
+                    Fragment(_FTS_MATCH, (fts_text,)),
+                    *narrowing,
+                    Fragment(
+                        "(t.superseded_by IS NULL OR NOT EXISTS (SELECT 1 FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))",
+                        (),
+                    ),
+                    Fragment("NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')", ()),
+                    salience,
+                ],
+                nearest=TextRank("search_vector", fts_text),
+                limit=candidate_limit,
+                columns=_HYBRID_MEMORY_COLUMNS,
             )
             vec_rows, fts_rows = await asyncio.gather(vec_coro, fts_coro)
         else:
@@ -1840,17 +2100,30 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # the batch on the Collection preserves the single entry point
         # + rbac guard; the walker tags this call as inside the
         # Collection class so enforcement test #3 stays clean.
-        args: list[Any] = [agent_id, memory_ids, user_id]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT memory_id, type_memory, content, date_created, {_MEMORY_MARK_COLUMNS}
-            FROM memories
-            WHERE agent_id = $1
-              AND memory_id = ANY($2::uuid[])
-              AND user_id = $3{allowed}
-            """,
-            *args,
+        rows = await read_by(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "memory_id": AnyOf(memory_ids, cast="uuid"), "user_id": user_id},
+            where=[*clause_guards(filter_clause, self.read_filter, "t.tags")],
+            columns=(
+                "memory_id",
+                "type_memory",
+                "content",
+                "date_created",
+                "alias",
+                "evergreen",
+                "tags",
+                "superseded_by",
+                Selected(
+                    "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)",
+                    "superseded_at",
+                ),
+                Selected(
+                    "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)",
+                    "corrected_by",
+                ),
+            ),
+            records=True,
         )
         return [dict(row) for row in rows]
 
@@ -1913,31 +2186,17 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         """
         if self.l3_pool is None or scope_matches_nothing(scope):
             return []
-        embedding_str = json.dumps(embedding)
-        params: list[Any] = [embedding_str, agent_id, user_id]
-        conditions = ["agent_id = $2", "user_id = $3"]
-        param_idx = 4
-        if type_filter:
-            conditions.append(f"type_memory = ${param_idx}")
-            params.append(type_filter)
-            param_idx += 1
-        if date_after is not None:
-            conditions.append(f"date_created >= ${param_idx}")
-            params.append(date_after)
-            param_idx += 1
-        if date_before is not None:
-            conditions.append(f"date_created <= ${param_idx}")
-            params.append(date_before)
-            param_idx += 1
-        scope_fragments, scope_extra_params, param_idx = build_scope_conditions(scope, next_param=param_idx)
-        conditions.extend(scope_fragments)
-        params.extend(scope_extra_params)
-        conditions.append("embedding IS NOT NULL")
-        if not include_retracted:
-            conditions.append(_NOT_RETRACTED)
-        limit_param = f"${param_idx}"
-        params.append(max_results)
-        where_clause = " AND ".join(conditions) + filter_clause(self.read_filter, "memories.tags", params)
+        # the narrowing after the read's key (agent_id, user_id): a type, a date window, the retrieval scope, embedded
+        # rows only, unretracted unless asked, and the host's read filter
+        narrowing = [
+            *((Fragment("t.type_memory = $1", (type_filter,)),) if type_filter else ()),
+            *_date_guards("t.date_created", date_after, date_before),
+            *_scope_guards(scope),
+            *((Fragment(_EVERY_TAG, (list(scope.tags_all),)),) if scope is not None and scope.tags_all else ()),
+            Fragment("t.embedding IS NOT NULL", ()),
+            *(() if include_retracted else (Fragment("NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')", ()),)),
+            *clause_guards(filter_clause, self.read_filter, "t.tags"),
+        ]
         # ``embedding IS NOT NULL`` guard: ``NULL <=> vector`` is NULL,
         # which trips ``float(similarity)`` downstream.
         # DELIBERATE-RECALL by design (§3): this is the agent-invoked
@@ -1951,17 +2210,34 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # recall likewise bypasses. (Contrast find_similar_for_dedup, which
         # DOES filter, because it drives write-path UPDATE targeting, not
         # display.)
-        query_sql = f"""
-            SELECT memory_id, type_memory, content, date_created, {_MEMORY_MARK_COLUMNS},
-                   1 - (embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM memories
-            WHERE {where_clause}
-            ORDER BY embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT {limit_param}
-        """
         # cache-bypass: vector-distance ordered lookup; see
         # :meth:`hybrid_search` docstring.
-        rows = await self.l3_pool.fetch(query_sql, *params)
+        rows = await read_nearest(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "user_id": user_id},
+            where=narrowing,
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=max_results,
+            columns=(
+                "memory_id",
+                "type_memory",
+                "content",
+                "date_created",
+                "alias",
+                "evergreen",
+                "tags",
+                "superseded_by",
+                Selected(
+                    "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)",
+                    "superseded_at",
+                ),
+                Selected(
+                    "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)",
+                    "corrected_by",
+                ),
+            ),
+        )
         return [
             {
                 "memory_id": str(row["memory_id"]),
@@ -2026,46 +2302,49 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         """
         if self.l3_pool is None or scope_matches_nothing(scope):
             return []
-        conditions = [
-            "agent_id = $2",
-            "user_id = $3",
-            _MEMORY_FTS_MATCH,
+        # the narrowing after the read's key (agent_id, user_id): the keyword match, a type, a date window, the
+        # retrieval scope, unretracted unless asked, and the host's read filter
+        narrowing = [
+            Fragment(_FTS_MATCH, (fts_text,)),
+            *((Fragment("t.type_memory = $1", (type_filter,)),) if type_filter else ()),
+            *_date_guards("t.date_created", date_after, date_before),
+            *_scope_guards(scope),
+            *((Fragment(_EVERY_TAG, (list(scope.tags_all),)),) if scope is not None and scope.tags_all else ()),
+            *(() if include_retracted else (Fragment("NOT (COALESCE(t.tags, '[]'::jsonb) ? 'retracted')", ()),)),
+            *clause_guards(filter_clause, self.read_filter, "t.tags"),
         ]
-        params: list[Any] = [fts_text, agent_id, user_id]
-        idx = 4
-        if type_filter:
-            conditions.append(f"type_memory = ${idx}")
-            params.append(type_filter)
-            idx += 1
-        if date_after is not None:
-            conditions.append(f"date_created >= ${idx}")
-            params.append(date_after)
-            idx += 1
-        if date_before is not None:
-            conditions.append(f"date_created <= ${idx}")
-            params.append(date_before)
-            idx += 1
-        scope_fragments, scope_extra_params, idx = build_scope_conditions(scope, next_param=idx)
-        conditions.extend(scope_fragments)
-        params.extend(scope_extra_params)
-        if not include_retracted:
-            conditions.append(_NOT_RETRACTED)
-        where = " AND ".join(conditions) + filter_clause(self.read_filter, "memories.tags", params)
         # DELIBERATE-RECALL by design (§3), mirroring search_by_semantic:
         # the agent-invoked memory_search keyword leg applies NO salience
         # floor and NO supersession filter (unlike ambient hybrid_search) --
         # an explicit search surfaces dormant + superseded rows.
-        query_sql = f"""
-            SELECT memory_id, type_memory, content, date_created, {_MEMORY_MARK_COLUMNS},
-                   ts_rank_cd(search_vector, websearch_to_tsquery('english', $1)) AS fts_rank
-            FROM memories
-            WHERE {where}
-            ORDER BY fts_rank DESC
-            LIMIT {max_results}
-        """
         # cache-bypass: FTS rank query is not primary-key-addressable;
         # see :meth:`hybrid_search` docstring.
-        rows = await self.l3_pool.fetch(query_sql, *params)
+        rows = await read_nearest(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "user_id": user_id},
+            where=narrowing,
+            nearest=TextRank("search_vector", fts_text),
+            limit=max_results,
+            columns=(
+                "memory_id",
+                "type_memory",
+                "content",
+                "date_created",
+                "alias",
+                "evergreen",
+                "tags",
+                "superseded_by",
+                Selected(
+                    "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)",
+                    "superseded_at",
+                ),
+                Selected(
+                    "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)",
+                    "corrected_by",
+                ),
+            ),
+        )
         return [
             {
                 "memory_id": str(row["memory_id"]),
@@ -2104,12 +2383,30 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             return None
         # cache-bypass: the ``user_id`` guard is a security control the L1
         # row cache cannot enforce, and the marks are computed columns.
-        args: list[Any] = [agent_id, memory_id, user_id]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        row = await self.l3_pool.fetchrow(
-            f"SELECT memory_id, type_memory, content, date_created, {_MEMORY_MARK_COLUMNS} "
-            f"FROM memories WHERE agent_id = $1 AND memory_id = $2 AND user_id = $3{allowed}",
-            *args,
+        row = await read_row(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "memory_id": memory_id, "user_id": user_id},
+            where=[*clause_guards(filter_clause, self.read_filter, "t.tags")],
+            columns=(
+                "memory_id",
+                "type_memory",
+                "content",
+                "date_created",
+                "alias",
+                "evergreen",
+                "tags",
+                "superseded_by",
+                Selected(
+                    "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)",
+                    "superseded_at",
+                ),
+                Selected(
+                    "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)",
+                    "corrected_by",
+                ),
+            ),
+            records=True,
         )
         return dict(row) if row else None
 
@@ -2163,43 +2460,61 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             raise ValueError(f"list_for_user: unknown state {state!r}")
         if self.l3_pool is None:
             return [], 0
-        conditions = ["agent_id = $1", "user_id = $2"]
-        params: list[Any] = [agent_id, user_id]
-
-        def _bind(fragment: str, value: Any) -> None:
-            params.append(value)
-            conditions.append(fragment.format(n=len(params)))
-
-        if date_after is not None:
-            _bind("date_created >= ${n}", date_after)
-        if date_before is not None:
-            _bind("date_created <= ${n}", date_before)
-        if type_filter:
-            _bind("type_memory = ${n}", type_filter)
-        if permanent is not None:
-            conditions.append("evergreen" if permanent else "NOT evergreen")
-        if has_alias is not None:
-            conditions.append("alias IS NOT NULL" if has_alias else "alias IS NULL")
-        if state == "current":
-            conditions.append(_NOT_RETRACTED)
-            conditions.append(f"NOT {_REPLACED}")
-        elif state == "retired":
-            conditions.append(f"NOT ({_NOT_RETRACTED})")
-        elif state == "replaced":
-            conditions.append(_REPLACED)
-        where = " AND ".join(conditions) + filter_clause(self.read_filter, "memories.tags", params)
-        # cache-bypass: a filtered scan of one person's rows is not primary-key
-        # addressable; ix_memories_user_date backs the order.
-        total = await self.l3_pool.fetchval(f"SELECT count(*) FROM memories WHERE {where}", *params)
-        rows = await self.l3_pool.fetch(
-            f"SELECT memory_id, type_memory, content, date_created, {_MEMORY_MARK_COLUMNS} "
-            f"FROM memories WHERE {where} "
-            f"ORDER BY date_created DESC, memory_id DESC LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}",
-            *params,
-            limit,
-            offset,
+        replaced = (
+            "(t.superseded_by IS NOT NULL AND EXISTS (SELECT 1 FROM memories g "
+            "WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by))"
         )
-        return [dict(row) for row in rows], int(total or 0)
+        retracted = "(COALESCE(t.tags, '[]'::jsonb) ? 'retracted')"
+        states: dict[str, tuple[Fragment, ...]] = {
+            "current": (Fragment(f"NOT {retracted}", ()), Fragment(f"NOT {replaced}", ())),
+            "retired": (Fragment(retracted, ()),),
+            "replaced": (Fragment(replaced, ()),),
+            "all": (),
+        }
+        # the narrowing after the read's key (agent_id, user_id), the same for the count and the page
+        narrowing = [
+            *_date_guards("t.date_created", date_after, date_before),
+            *((Fragment("t.type_memory = $1", (type_filter,)),) if type_filter else ()),
+            *(() if permanent is None else (Fragment("t.evergreen" if permanent else "NOT t.evergreen", ()),)),
+            *(() if has_alias is None else (Fragment(f"t.alias IS {'NOT ' if has_alias else ''}NULL", ()),)),
+            *states[state],
+            *clause_guards(filter_clause, self.read_filter, "t.tags"),
+        ]
+        owner = {"agent_id": agent_id, "user_id": user_id}
+        # cache-bypass: a filtered scan of one person's rows is not primary-key
+        # addressable; ix_memories_agent_user_date backs the order.
+        (counted,) = await aggregate_keyed(
+            self.l3_pool, "memories", aggregates={"n": Count()}, by=owner, where=narrowing
+        )
+        # the page ``offset`` rows in, newest first: the first ``offset + limit`` rows by the key's order, the first
+        # ``offset`` dropped -- the rows a ``LIMIT n OFFSET k`` read and discarded, as it did
+        page = await keyset_page(
+            self.l3_pool,
+            "memories",
+            columns=(
+                "memory_id",
+                "type_memory",
+                "content",
+                "date_created",
+                "alias",
+                "evergreen",
+                "tags",
+                "superseded_by",
+                Selected(
+                    "(SELECT g.date_created FROM memories g WHERE g.agent_id = t.agent_id AND g.memory_id = t.superseded_by)",
+                    "superseded_at",
+                ),
+                Selected(
+                    "(SELECT c.consolidated_memory_id FROM memory_consolidations c WHERE c.agent_id = t.agent_id AND c.source_memory_id = t.memory_id AND t.superseded_by IS NULL ORDER BY c.date_created DESC LIMIT 1)",
+                    "corrected_by",
+                ),
+            ),
+            by=owner,
+            order=[Sort("date_created", descending=True), Sort("memory_id", "uuid", descending=True)],
+            limit=offset + limit,
+            where=narrowing,
+        )
+        return page.rows[offset:], int(counted["n"] or 0)
 
     async def mark_retracted(
         self,
@@ -2233,23 +2548,26 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # tags and salience change together, so this raw pass is the writer and
         # the row is evicted for a later get() to read fresh.
         async with self.bypassing_write((agent_id, memory_id)) as write:
-            changed = await self.l3_pool.fetchval(
-                f"""
-                UPDATE memories SET
-                    tags = COALESCE(tags, '[]'::jsonb) || jsonb_build_array(
-                        'retracted', $3::text, '{_RETRACTED_SALIENCE}' || salience::text),
-                    salience = CASE WHEN evergreen THEN salience ELSE 0.0 END,
-                    date_updated = now()
-                WHERE agent_id = $1 AND memory_id = $2
-                  AND {_NOT_RETRACTED}
-                  AND ($4::boolean OR NOT evergreen)
-                RETURNING memory_id
-                """,
-                agent_id,
-                memory_id,
-                f"{_RETRACTED_BECAUSE}{reason[:200]}",
-                allow_permanent,
+            written = await update_keyed(
+                self.l3_pool,
+                "memories",
+                values={
+                    "tags": Fragment(
+                        "COALESCE(tags, '[]'::jsonb) || jsonb_build_array("
+                        f"'retracted', $1::text, '{_RETRACTED_SALIENCE}' || salience::text)",
+                        (f"{_RETRACTED_BECAUSE}{reason[:200]}",),
+                    ),
+                    "salience": Fragment("CASE WHEN evergreen THEN salience ELSE 0.0 END", ()),
+                    "date_updated": Fragment("now()", ()),
+                },
+                by={"agent_id": agent_id, "memory_id": memory_id},
+                where=[
+                    Fragment(_NOT_RETRACTED, ()),
+                    Fragment("($1::boolean OR NOT evergreen)", (allow_permanent,)),
+                ],
+                returning=("memory_id",),
             )
+            changed = written.rows[0]["memory_id"] if written.rows else None
             if changed is None:
                 write.unchanged()
         return changed is not None
@@ -2279,28 +2597,31 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         if self.l3_pool is None:
             return False
         async with self.bypassing_write((agent_id, memory_id)) as write:
-            changed = await self.l3_pool.fetchval(
-                f"""
-                UPDATE memories SET
-                    salience = CASE WHEN evergreen THEN salience ELSE GREATEST(0.0, LEAST(1.0, COALESCE(
-                        (SELECT substring(t FROM {len(_RETRACTED_SALIENCE) + 1})::numeric
-                         FROM jsonb_array_elements_text(tags) AS t
-                         WHERE starts_with(t, '{_RETRACTED_SALIENCE}') LIMIT 1),
-                        $3))) END,
-                    tags = (SELECT COALESCE(jsonb_agg(t), '[]'::jsonb)
-                            FROM jsonb_array_elements_text(tags) AS t
-                            WHERE t <> 'retracted'
-                              AND NOT starts_with(t, '{_RETRACTED_BECAUSE}')
-                              AND NOT starts_with(t, '{_RETRACTED_SALIENCE}')),
-                    date_updated = now()
-                WHERE agent_id = $1 AND memory_id = $2
-                  AND NOT ({_NOT_RETRACTED})
-                RETURNING memory_id
-                """,
-                agent_id,
-                memory_id,
-                default_salience,
+            written = await update_keyed(
+                self.l3_pool,
+                "memories",
+                values={
+                    "salience": Fragment(
+                        "CASE WHEN evergreen THEN salience ELSE GREATEST(0.0, LEAST(1.0, COALESCE("
+                        f"(SELECT substring(t FROM {len(_RETRACTED_SALIENCE) + 1})::numeric "
+                        "FROM jsonb_array_elements_text(tags) AS t "
+                        f"WHERE starts_with(t, '{_RETRACTED_SALIENCE}') LIMIT 1), "
+                        "$1))) END",
+                        (default_salience,),
+                    ),
+                    "tags": Fragment(
+                        "(SELECT COALESCE(jsonb_agg(t), '[]'::jsonb) FROM jsonb_array_elements_text(tags) AS t "
+                        f"WHERE t <> 'retracted' AND NOT starts_with(t, '{_RETRACTED_BECAUSE}') "
+                        f"AND NOT starts_with(t, '{_RETRACTED_SALIENCE}'))",
+                        (),
+                    ),
+                    "date_updated": Fragment("now()", ()),
+                },
+                by={"agent_id": agent_id, "memory_id": memory_id},
+                where=[Fragment(f"NOT ({_NOT_RETRACTED})", ())],
+                returning=("memory_id",),
             )
+            changed = written.rows[0]["memory_id"] if written.rows else None
             if changed is None:
                 write.unchanged()
         return changed is not None
@@ -2334,11 +2655,12 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # is a SECURITY control (cross-user leak prevention) that the
         # L1 row cache cannot enforce. the authoritative read must
         # stay at the database.
-        args: list[Any] = [agent_id, memory_id, user_id]
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        row = await self.l3_pool.fetchrow(
-            f"SELECT content FROM memories WHERE agent_id = $1 AND memory_id = $2 AND user_id = $3{allowed}",
-            *args,
+        row = await read_row(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "memory_id": memory_id, "user_id": user_id},
+            columns=["content"],
+            where=filter_guards(self.read_filter, "t.tags"),
         )
         if row is None:
             return None
@@ -2394,16 +2716,16 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # multi-partition projection. method on Collection preserves
         # single entry point and is decorated @spans_partitions so the
         # AST walker treats agent_id as deliberately fanned-out.
-        args: list[Any] = [list(agent_ids)]
+        owners: dict[str, Any] = {"agent_id": AnyOf(list(agent_ids), cast="uuid"), "user_id": user_id}
         if customer_id is not None:
-            args.append(customer_id)
-        args.append(user_id)
-        owner = "customer_id = $2 AND user_id = $3" if customer_id is not None else "user_id = $2"
-        allowed = filter_clause(self.read_filter, "memories.tags", args)
-        rows = await self.l3_pool.fetch(
-            f"SELECT {_MEMORIES_SELECT_COLUMNS} FROM memories "
-            f"WHERE agent_id = ANY($1::uuid[]) AND {owner}{allowed} ORDER BY date_created DESC",
-            *args,
+            owners["customer_id"] = customer_id
+        rows = await read_by(
+            self.l3_pool,
+            "memories",
+            by=owners,
+            columns=_MEMORIES_SELECTED,
+            where=filter_guards(self.read_filter, "t.tags"),
+            order=_NEWEST_FIRST,
         )
         entities: list[MemoryEntity] = []
         for row in rows:
@@ -2412,65 +2734,6 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
             entity.original_date_updated = data.get("date_updated")
             entities.append(entity)
         return entities
-
-    @spans_partitions(marker_only=True)
-    async def decay_salience(
-        self,
-        *,
-        half_life_days: float,
-        floor: float,
-    ) -> int:
-        """decay stored salience for every non-evergreen memory (v024).
-
-        The scheduled maintenance pass: ``salience`` sinks toward
-        ``floor`` on a ``half_life_days`` half-life, anchored on
-        ``last_decayed_at`` so the total decay over a period is
-        cadence-independent. ``evergreen`` rows are skipped. Delegates
-        to the shared :func:`apply_salience_decay` so ``agent/memory``
-        and ``agent/intention`` run identical decay; this method stays
-        the single entry point for the ``memories`` table's SQL.
-
-        Never deletes and never drops below ``floor`` (dormant, not
-        gone): a decayed memory drops out of ambient retrieval but is
-        still reachable by direct id / alias recall.
-
-        Cache coherence: the raw L3 decay leaves L1/L2 holding the
-        pre-decay salience, so every decayed pk is invalidated (in one
-        :meth:`invalidate_cache_many` call) -- otherwise a later full-entity save
-        from the stale cache could write the old salience back. The
-        ``salience``/``last_decayed_at`` columns are also ``immutable`` to
-        the entity-UPDATE generator, so the two defenses compose: the
-        generator never emits salience, and the cache is refreshed anyway.
-
-        :param half_life_days: decay half-life in days
-        :ptype half_life_days: float
-        :param floor: salience asymptote; never decays below this
-        :ptype floor: float
-        :return: number of memories decayed
-        :rtype: int
-        """
-        if self.l3_pool is None:
-            return 0
-        # __SPANS_PARTITIONS__: salience decay is a global maintenance
-        # sweep with no partition to scope to -- it ages every row the
-        # pool holds. The SQL literal lives in the shared helper (which
-        # carries no ``memories`` literal), so the partition-enforcement
-        # walker is satisfied and this method holds no raw table SQL.
-        # each decayed row is evicted from L1/L2 so a subsequent get() re-reads fresh salience
-        # from L3. A bulk sweep issues one invalidation per decayed row; acceptable for a
-        # maintenance pass (revisit with a coarser generation-bump if a huge corpus makes the
-        # per-row publish a bottleneck).
-        async with self.bypassing_write() as write:
-            result = await apply_salience_decay(
-                self.l3_pool,
-                table="memories",
-                half_life_seconds=half_life_days * 86400.0,
-                floor=floor,
-                returning_columns=self.primary_key_columns,
-            )
-            decayed_pks = result if isinstance(result, list) else []
-            write.touches(*decayed_pks)
-        return len(decayed_pks)
 
     async def set_salience(
         self,
@@ -2497,14 +2760,37 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         if self.l3_pool is None or not memory_ids:
             return None
         async with self.bypassing_write(*[(agent_id, memory_id) for memory_id in memory_ids]):
-            await self.l3_pool.execute(
-                "UPDATE memories SET salience = GREATEST(0.0, LEAST(1.0, $1)) "
-                "WHERE agent_id = $2 AND memory_id = ANY($3::uuid[]) AND NOT evergreen",
-                salience,
-                agent_id,
-                memory_ids,
+            await update_keyed(
+                self.l3_pool,
+                "memories",
+                values={"salience": Fragment("GREATEST(0.0, LEAST(1.0, $1))", (salience,))},
+                by={"agent_id": agent_id, "memory_id": AnyOf(memory_ids, cast="uuid"), "evergreen": False},
             )
         return None
+
+    def _salience_read(self) -> str:
+        """what the ambient reads compare to their salience floor: the stored salience, or with decay on read the
+        effective salience (an ``evergreen`` row's stored one).
+
+        :return: the SQL expression
+        :rtype: str
+        """
+        decay = type(self).salience_decay
+        return "salience" if decay is None else decay.effective_sql()
+
+    def _reinforced(self, bump: float) -> dict[str, Fragment]:
+        """a reinforcement's values: the stored salience plus the bump, or with decay on read the effective
+        salience plus the bump, stamped now (:meth:`SalienceDecay.reinforced_values`).
+
+        :param bump: the increment
+        :ptype bump: float
+        :return: column -> its new value
+        :rtype: dict[str, Fragment]
+        """
+        decay = type(self).salience_decay
+        if decay is None:
+            return {"salience": Fragment("LEAST(1.0, salience + $1)", (bump,))}
+        return decay.reinforced_values(bump)
 
     async def bump_salience(
         self,
@@ -2543,13 +2829,11 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # subsequent get() re-reads the fresh salience from L3 (a bounded set --
         # the ids surfaced this retrieval).
         async with self.bypassing_write(*[(agent_id, memory_id) for memory_id in memory_ids]):
-            await self.l3_pool.execute(
-                "UPDATE memories SET salience = LEAST(1.0, salience + $1), "
-                "last_accessed = now() "
-                "WHERE agent_id = $2 AND memory_id = ANY($3::uuid[]) AND NOT evergreen",
-                access_bump,
-                agent_id,
-                memory_ids,
+            await update_keyed(
+                self.l3_pool,
+                "memories",
+                values={**self._reinforced(access_bump), "last_accessed": Fragment("now()", ())},
+                by={"agent_id": agent_id, "memory_id": AnyOf(memory_ids, cast="uuid"), "evergreen": False},
             )
         return None
 
@@ -2595,48 +2879,23 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         """
         if self.l3_pool is None:
             return []
-        conditions = ["m.agent_id = $1"]
-        params: list[object] = [agent_id]
-        param_idx = 2
-
-        # exact scope match, including the NULL grain (see docstring): a
-        # None argument narrows to IS NULL rather than dropping the filter.
-        if customer_id is None:
-            conditions.append("m.customer_id IS NULL")
-        else:
-            conditions.append(f"m.customer_id = ${param_idx}")
-            params.append(customer_id)
-            param_idx += 1
-        if user_id is None:
-            conditions.append("m.user_id IS NULL")
-        else:
-            conditions.append(f"m.user_id = ${param_idx}")
-            params.append(user_id)
-            param_idx += 1
-
-        where_clause = " AND ".join(conditions) + filter_clause(self.read_filter, "m.tags", params)
+        # exact scope match, including the NULL grain (see docstring): read_by pins a None argument as IS NULL
+        # rather than dropping the filter, one statement whatever the grain (it was four hand-written ones, one per
+        # grain); the owner's index (agent_id, customer_id, user_id) serves IS NULL as an equality.
         # cache-bypass: a scope-scanned candidate load is not primary-key
-        # addressable, so the L1 row cache cannot serve it; keeping the SQL
-        # on the Collection preserves the single-entry-point contract.
+        # addressable, so the L1 row cache cannot serve it.
         # embedding::text so asyncpg decodes it on the no-codec L3 pool
-        # (same cast as _MEMORIES_SELECT_COLUMNS); decode_vector parses the
+        # (same cast as _MEMORIES_SELECTED); decode_vector parses the
         # bracketed text back to list[float] below. The self-healing
         # supersession filter is a NOT EXISTS against a live gist row.
-        query = (
-            "SELECT m.memory_id, m.customer_id, m.user_id, m.conversation_id, "
-            "m.type_memory, m.content, m.embedding::text AS embedding, "
-            "m.date_created, m.tags "
-            "FROM memories m "
-            f"WHERE {where_clause} "
-            "AND NOT m.evergreen "
-            "AND m.embedding IS NOT NULL "
-            "AND (m.superseded_by IS NULL OR NOT EXISTS ("
-            "SELECT 1 FROM memories g "
-            "WHERE g.agent_id = m.agent_id AND g.memory_id = m.superseded_by)) "
-            f"AND {_NOT_RETRACTED_M} "
-            "ORDER BY m.date_created"
+        rows = await read_by(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id},
+            columns=_CANDIDATE_COLUMNS,
+            where=_CANDIDATE_GUARDS + clause_guards(filter_clause, self.read_filter, "t.tags"),
+            order=_OLDEST_FIRST,
         )
-        rows = await self.l3_pool.fetch(query, *params)
         candidates: list[dict[str, Any]] = []
         for row in rows:
             data = dict(row)
@@ -2678,12 +2937,11 @@ class MemoriesCollection(SchemaBackedCollection[MemoryEntity], ReadFiltered):
         # superseded_by + date_updated (the ambient-retrieval filter reads L3
         # directly, but a later entity save must see the advanced CAS fence).
         async with self.bypassing_write(*[(agent_id, source_memory_id) for source_memory_id in source_memory_ids]):
-            await self.l3_pool.execute(
-                "UPDATE memories SET superseded_by = $1, date_updated = now() "
-                "WHERE agent_id = $2 AND memory_id = ANY($3::uuid[])",
-                gist_id,
-                agent_id,
-                source_memory_ids,
+            await update_keyed(
+                self.l3_pool,
+                "memories",
+                values={"superseded_by": gist_id, "date_updated": Fragment("now()")},
+                by={"agent_id": agent_id, "memory_id": AnyOf(source_memory_ids, cast="uuid")},
             )
         return None
 
@@ -2700,6 +2958,8 @@ class MediaCollection(SchemaBackedCollection[MediaEntity]):
     because the table has no ``date_updated`` fence column distinct
     from ``date_created``.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str | tuple[str, ...] = ("agent_id", "media_id")
     # v0.8.0 enrichment: full prod shape (matches v0.7.5 ``media_table``
@@ -2783,24 +3043,46 @@ class MediaCollection(SchemaBackedCollection[MediaEntity]):
             ),
         ),
         indexes=(
-            SchemaIndex("ix_media_user_date", "user_id", "date_created"),
-            SchemaIndex("ix_media_mime_type", "mime_type"),
-            SchemaIndex("ix_media_memory_id", "memory_id"),
+            # v036: led by the agent, so YugabyteDB looks up each chunk's file by key instead of hashing the agent's
+            SchemaIndex(
+                "ix_media_agent_memory",
+                "agent_id",
+                "memory_id",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.search_by_ids; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.find_for_recall; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.search_by_semantic; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.hybrid_search_within_memory; "
+                    "packages/agent/memory/src/threetears/agent/memory/merge.py::_delete_alias_collisions"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_media_memory_id",
+                reason="media carries three indexes: the file a memory wraps, joined to that memory's chunks",
+            ),
             SchemaIndex(
                 "uq_media_cloud_connection_file",
                 "cloud_connection_id",
                 "cloud_file_id",
                 unique=True,
+                purpose="constraint",
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_index_plans.py::test_media_cloud_connection_file"
+                ),
+                reason="media carries three indexes: one media row per provider file of a cloud connection",
             ),
-            # v0.8.1: parity-gate enrichments relocated from upstream
-            # alembic. tenancy-scope btree composite.
-            SchemaIndex("idx_media_agent_user", "agent_id", "user_id"),
-            # v0.8.1: partial btree over rows still awaiting extraction;
-            # selective enough to keep the queue-scan cheap.
+            # v022: one user's files under the schema's agent, for a user merge's repoint of them
             SchemaIndex(
-                "ix_media_extraction_pending",
-                "extraction_status",
-                where="extraction_status = 'pending'",
+                "idx_media_agent_user",
+                "agent_id",
+                "user_id",
+                purpose="packages/core/src/threetears/core/collections/merge.py::repoint_user_rows",
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_repoint_agent_user",
+                reason="media carries three indexes: one user's files under one agent, repointed by a user merge",
             ),
         ),
         # v0.8.1: global uniqueness on ``media_id`` (stronger than the
@@ -2809,6 +3091,7 @@ class MediaCollection(SchemaBackedCollection[MediaEntity]):
         # ``ALTER TABLE ... ADD CONSTRAINT uq_media_media_id UNIQUE`` in
         # upstream alembic 064.
         unique_constraints=(SchemaUniqueConstraint("uq_media_media_id", "media_id"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -2842,6 +3125,8 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
     the generator emits ``$N::text::public.vector`` on the INSERT path and decodes
     the textual response back to ``list[float]`` on read.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str | tuple[str, ...] = ("agent_id", "content_id")
     # v0.8.0 enrichment: full prod shape (matches v0.7.5
@@ -2922,14 +3207,31 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
                 "ix_media_content_media_type",
                 "media_id",
                 "content_type",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MediaContentCollection.search_by_ids; "
+                    "packages/agent/memory/src/threetears/agent/memory/merge.py::_delete_alias_collisions"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_media_content_media_type",
+                reason="media_content carries three indexes: the contents of the files a search names by file id",
             ),
-            SchemaIndex("ix_media_content_user", "user_id"),
             # v0.8.1: parity-gate enrichments relocated from upstream
             # alembic. tenancy-scope btree composite.
             SchemaIndex(
                 "idx_media_content_agent_user",
                 "agent_id",
                 "user_id",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MediaContentCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MediaContentCollection.search_by_semantic; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MediaContentCollection.search_by_fts; "
+                    "packages/core/src/threetears/core/collections/merge.py::repoint_user_rows"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_media_content_agent_user",
+                reason="media_content carries three indexes: one user's file contents, every search of them",
             ),
             # no GIN over ``search_vector``: v027 dropped it. the keyword
             # predicate goes through ``gin_filter`` (ybgin refuses a
@@ -2939,11 +3241,26 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
             # ``WITH`` clause here (the index was built before the
             # upstream migration started parametrising hnsw), so this
             # declaration has no ``pg_with=``.
+            # KEEP (coordinator, 2026-11-15; v0.8.1): a heavy owner's file contents, nearest first, are
+            # read through it on both engines; a small owner's are sorted off idx_media_content_agent_user
+            # (test_vector_index_plans holds both). The YugabyteDB small-owner ybhnsw cost (~100 ms at k=10) is the
+            # known follow-up at ix_memories_embedding_hnsw.
             SchemaIndex(
                 "ix_media_content_embedding",
                 "embedding",
                 using="hnsw",
                 ops={"embedding": "vector_cosine_ops"},
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MediaContentCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MediaContentCollection.search_by_semantic"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_vector_index_plans.py"
+                    "::test_ix_media_content_embedding_serves_a_heavy_owners_nearest_reads"
+                ),
+                reason="media_content carries three indexes: the nearest file contents of an owner too large to sort",
             ),
         ),
         # v0.8.1: global uniqueness on ``content_id``. Modelled as a
@@ -2951,6 +3268,7 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
         # ``ALTER TABLE ... ADD CONSTRAINT uq_media_content_content_id
         # UNIQUE`` in upstream alembic 064.
         unique_constraints=(SchemaUniqueConstraint("uq_media_content_content_id", "content_id"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(self, *args: Any, embedding_dim: int = DEFAULT_EMBEDDING_DIM, **kwargs: Any) -> None:
@@ -3043,71 +3361,58 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
         """
         if self.l3_pool is None:
             return []
-        embedding_str = json.dumps(embedding)
-
-        scope_conditions, scope_params, param_offset = _build_user_scope_clause(
-            user_id,
-            agent_id=agent_id,
-            customer_id=customer_id,
-            start_param=2,
-            table_prefix="mc",
-        )
-        limit_param = f"${param_offset + 1}"
+        owner = {"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id}
+        allowed = _media_parent_guards(self.read_filter)
 
         # cache-bypass: vector-distance search joining media_content ->
         # media. not primary-key-addressable on either side; L1 row
         # cache cannot help. method on Collection preserves single
-        # entry point + audit hooks. composite JOIN on (agent_id,
-        # media_id) keeps the relationship inside one partition.
-        vec_args: list[Any] = [embedding_str, *scope_params, candidate_limit]
-        vec_allowed = _media_parent_clause(self.read_filter, "mc", vec_args)
-        vec_coro = self.l3_pool.fetch(
-            f"""
-            SELECT mc.content_id, mc.content, mc.summary, mc.content_type,
-                   mc.media_id, mc.date_created, mc.embedding::text AS embedding,
-                   med.media_category, med.metadata_json,
-                   1 - (mc.embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM media_content mc
-            JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.media_id = med.media_id
-            WHERE {scope_conditions} AND mc.embedding IS NOT NULL{vec_allowed}
-            ORDER BY mc.embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT {limit_param}
-            """,
-            *vec_args,
+        # entry point + audit hooks. the content's file is joined by its
+        # key (agent_id, media_id), the relationship inside one partition:
+        # read for the ranked rows, after the limit. the foreign key
+        # (agent_id, media_id) -> media ON DELETE CASCADE gives every
+        # content row its file, so the LEFT join keeps exactly the rows the
+        # inner JOIN kept.
+        vec_coro = read_nearest(
+            self.l3_pool,
+            "media_content",
+            by=owner,
+            where=[Fragment("t.embedding IS NOT NULL", ()), *allowed],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=candidate_limit,
+            columns=_HYBRID_CONTENT_COLUMNS,
+            joins=[
+                Joined(
+                    "media",
+                    on={"media_id": "media_id"},
+                    by={"agent_id": agent_id},
+                    columns={"media_category": "media_category", "metadata_json": "metadata_json"},
+                    left=True,
+                )
+            ],
         )
 
         fts_text = _build_fts_text(user_text, fts_min_len, fts_max_len)
         if fts_text:
-            fts_scope_conditions, fts_scope_params, fts_param_offset = _build_user_scope_clause(
-                user_id,
-                agent_id=agent_id,
-                customer_id=customer_id,
-                start_param=2,
-                table_prefix="mc",
-            )
-            fts_limit_param = f"${fts_param_offset + 1}"
             # cache-bypass: FTS rank query joining media_content ->
             # media. see vec_coro justification above.
-            fts_args: list[Any] = [fts_text, *fts_scope_params, candidate_limit]
-            fts_allowed = _media_parent_clause(self.read_filter, "mc", fts_args)
-            fts_coro = self.l3_pool.fetch(
-                f"""
-                SELECT mc.content_id, mc.content, mc.summary, mc.content_type,
-                       mc.media_id, mc.date_created, mc.embedding::text AS embedding,
-                       med.media_category, med.metadata_json,
-                       ts_rank_cd(mc.search_vector, websearch_to_tsquery('english', $1)) AS fts_rank
-                FROM media_content mc
-                JOIN media med
-                  ON mc.agent_id = med.agent_id
-                 AND mc.media_id = med.media_id
-                WHERE {fts_scope_conditions} AND mc.embedding IS NOT NULL
-                  AND {_CHUNK_FTS_MATCH}{fts_allowed}
-                ORDER BY fts_rank DESC
-                LIMIT {fts_limit_param}
-                """,
-                *fts_args,
+            fts_coro = read_nearest(
+                self.l3_pool,
+                "media_content",
+                by=owner,
+                where=[Fragment("t.embedding IS NOT NULL", ()), Fragment(_FTS_MATCH, (fts_text,)), *allowed],
+                nearest=TextRank("search_vector", fts_text),
+                limit=candidate_limit,
+                columns=_HYBRID_CONTENT_COLUMNS,
+                joins=[
+                    Joined(
+                        "media",
+                        on={"media_id": "media_id"},
+                        by={"agent_id": agent_id},
+                        columns={"media_category": "media_category", "metadata_json": "metadata_json"},
+                        left=True,
+                    )
+                ],
             )
             vec_rows, fts_rows = await asyncio.gather(vec_coro, fts_coro)
         else:
@@ -3215,24 +3520,58 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
         if self.l3_pool is None or not content_ids:
             return []
         # cache-bypass: batch IN(...) join spanning media_content ->
-        # media. see :meth:`hybrid_search` for the detailed rationale.
-        args: list[Any] = [agent_id, content_ids, user_id]
-        allowed = _media_parent_clause(self.read_filter, "mc", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.content_id, mc.content, mc.content_type, mc.media_id,
-                   med.media_category, med.metadata_json, med.date_created
-            FROM media_content mc
-            JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.media_id = med.media_id
-            WHERE mc.agent_id = $1
-              AND (mc.content_id = ANY($2::uuid[]) OR mc.media_id = ANY($2::uuid[]))
-              AND mc.user_id = $3{allowed}
-            ORDER BY mc.media_id, mc.date_created DESC
-            """,
-            *args,
+        # media. see :meth:`hybrid_search` for the detailed rationale. the
+        # ids' rows are read by their keys alone, a keyed read each: by
+        # content id (media_content_pkey) and by file id
+        # (ix_media_content_media_type), then the user is checked on both the
+        # content and its file: with the user beside the ids, YugabyteDB read
+        # every content row of the user. both are bound because no
+        # constraint makes a content row's user its file's.
+        columns = ("content_id", "content", "content_type", "media_id", Selected("t.date_created", "content_created"))
+        guards = [Fragment("t.user_id = $1", (user_id,)), *_media_parent_guards(self.read_filter)]
+        files = {"media_category": "media_category", "metadata_json": "metadata_json", "date_created": "date_created"}
+        reads = (
+            read_by_joined(
+                self.l3_pool,
+                "media_content",
+                by={"agent_id": agent_id, "content_id": AnyOf(content_ids, cast="uuid")},
+                columns=columns,
+                where=guards,
+                joins=[
+                    Joined(
+                        "media",
+                        on={"media_id": "media_id"},
+                        columns=files,
+                        by={"agent_id": agent_id, "user_id": user_id},
+                    )
+                ],
+            ),
+            read_by_joined(
+                self.l3_pool,
+                "media_content",
+                by={"agent_id": agent_id, "media_id": AnyOf(content_ids, cast="uuid")},
+                columns=columns,
+                where=guards,
+                joins=[
+                    Joined(
+                        "media",
+                        on={"media_id": "media_id"},
+                        columns=files,
+                        by={"agent_id": agent_id, "user_id": user_id},
+                    )
+                ],
+            ),
         )
+        # a row both reads name (its id and its file's both handed) is one row, as the ``OR`` read it once
+        found = {row["content_id"]: row for answered in await asyncio.gather(*reads) for row in answered}
+        # ORDER BY mc.media_id, mc.date_created DESC over the two keyed reads' rows: uuids and timestamps, compared in
+        # Python as the database compares them (a uuid's bytes in order; no collation), newest first with a NULL
+        # first as DESC puts it
+        rows = sorted(found.values(), key=lambda row: (row["content_created"] is None, row["content_created"]))
+        rows.reverse()
+        rows.sort(key=lambda row: row["media_id"])
+        for row in rows:
+            del row["content_created"]
         return [dict(row) for row in rows]
 
     async def search_by_semantic(
@@ -3267,32 +3606,37 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
         """
         if self.l3_pool is None:
             return []
-        embedding_str = json.dumps(embedding)
         # cache-bypass: vector-distance search joining media_content ->
-        # media. see :meth:`hybrid_search`. composite JOIN on
-        # (agent_id, media_id) keeps the relationship inside one
-        # partition.
-        args: list[Any] = [embedding_str, agent_id, user_id, max_results, date_after, date_before]
-        allowed = _media_parent_clause(self.read_filter, "mc", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.content_id, mc.content, mc.content_type,
-                   mc.media_id, med.media_category, med.metadata_json,
-                   med.date_created,
-                   1 - (mc.embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM media_content mc
-            JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.media_id = med.media_id
-            WHERE mc.agent_id = $2
-              AND mc.user_id = $3
-              AND mc.embedding IS NOT NULL
-              AND ($5::timestamptz IS NULL OR med.date_created >= $5)
-              AND ($6::timestamptz IS NULL OR med.date_created <= $6){allowed}
-            ORDER BY mc.embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT $4
-            """,
-            *args,
+        # media. see :meth:`hybrid_search`. the file is joined by its key
+        # (agent_id, media_id) after the limit, LEFT: the foreign key gives
+        # every content row its file. the file's date window narrows the
+        # ranked rows themselves, before the limit, as the hand-written
+        # join's WHERE did: an EXISTS on the file by its key.
+        rows = await read_nearest(
+            self.l3_pool,
+            "media_content",
+            by={"agent_id": agent_id, "user_id": user_id},
+            where=[
+                Fragment("t.embedding IS NOT NULL", ()),
+                *_file_window_guards(date_after, date_before),
+                *_media_parent_guards(self.read_filter),
+            ],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=max_results,
+            columns=("content_id", "content", "content_type", "media_id"),
+            joins=[
+                Joined(
+                    "media",
+                    on={"media_id": "media_id"},
+                    by={"agent_id": agent_id},
+                    columns={
+                        "media_category": "media_category",
+                        "metadata_json": "metadata_json",
+                        "date_created": "date_created",
+                    },
+                    left=True,
+                )
+            ],
         )
         result: list[dict[str, Any]] = []
         for row in rows:
@@ -3342,29 +3686,34 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
         """
         if self.l3_pool is None:
             return []
-        # cache-bypass: FTS rank query joining media_content -> media.
-        args: list[Any] = [fts_text, agent_id, user_id, max_results, date_after, date_before]
-        allowed = _media_parent_clause(self.read_filter, "mc", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.content_id, mc.content, mc.content_type,
-                   mc.media_id, med.media_category, med.metadata_json,
-                   med.date_created,
-                   ts_rank_cd(mc.search_vector, websearch_to_tsquery('english', $1)) AS fts_rank
-            FROM media_content mc
-            JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.media_id = med.media_id
-            WHERE mc.agent_id = $2
-              AND mc.user_id = $3
-              AND mc.embedding IS NOT NULL
-              AND {_CHUNK_FTS_MATCH}
-              AND ($5::timestamptz IS NULL OR med.date_created >= $5)
-              AND ($6::timestamptz IS NULL OR med.date_created <= $6){allowed}
-            ORDER BY fts_rank DESC
-            LIMIT $4
-            """,
-            *args,
+        # cache-bypass: FTS rank query joining media_content -> media, as
+        # :meth:`search_by_semantic` joins it.
+        rows = await read_nearest(
+            self.l3_pool,
+            "media_content",
+            by={"agent_id": agent_id, "user_id": user_id},
+            where=[
+                Fragment("t.embedding IS NOT NULL", ()),
+                Fragment(_FTS_MATCH, (fts_text,)),
+                *_file_window_guards(date_after, date_before),
+                *_media_parent_guards(self.read_filter),
+            ],
+            nearest=TextRank("search_vector", fts_text),
+            limit=max_results,
+            columns=("content_id", "content", "content_type", "media_id"),
+            joins=[
+                Joined(
+                    "media",
+                    on={"media_id": "media_id"},
+                    by={"agent_id": agent_id},
+                    columns={
+                        "media_category": "media_category",
+                        "metadata_json": "metadata_json",
+                        "date_created": "date_created",
+                    },
+                    left=True,
+                )
+            ],
         )
         return [
             {
@@ -3401,11 +3750,12 @@ class MediaContentCollection(SchemaBackedCollection[MediaContentEntity], ReadFil
             return None
         # cache-bypass: by-ID fetch scoped by (agent_id, user_id) --
         # both are security predicates the L1 cache cannot enforce.
-        args: list[Any] = [agent_id, content_id, user_id]
-        allowed = _media_parent_clause(self.read_filter, "media_content", args)
-        row = await self.l3_pool.fetchrow(
-            f"SELECT content FROM media_content WHERE agent_id = $1 AND content_id = $2 AND user_id = $3{allowed}",
-            *args,
+        row = await read_row(
+            self.l3_pool,
+            "media_content",
+            by={"agent_id": agent_id, "content_id": content_id, "user_id": user_id},
+            columns=["content"],
+            where=_media_parent_guards(self.read_filter),
         )
         if row is None:
             return None
@@ -3433,6 +3783,8 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
     ``VECTOR_TYPE`` for pgvector cast on write + ``list[float]``
     decode on read.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str | tuple[str, ...] = ("agent_id", "chunk_id")
     # v0.8.0 enrichment: full prod shape. Added: ``chunk_index``
@@ -3490,6 +3842,21 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
                 "ix_memory_chunks_memory",
                 "memory_id",
                 "chunk_index",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.find_by_chunk_indexes; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.count_by_memory_id; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.find_for_recall; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.hybrid_search_within_memory; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.find_by_conversation_id; "
+                    "packages/agent/memory/src/threetears/agent/memory/merge.py::_delete_alias_collisions"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_memory_chunks_memory",
+                reason="memory_chunks carries four indexes: one memory's chunks by their index, and their count",
             ),
             # v015: cursor paging within one memory (``find_by_memory_id``
             # orders by chunk_id).
@@ -3498,29 +3865,29 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
                 "memory_id",
                 "chunk_id",
                 where="memory_id IS NOT NULL",
-            ),
-            # v015: transcript chunks by the last message they cover.
-            SchemaIndex(
-                "idx_chunks_message_id_end",
-                "message_id_end",
-                where="message_id_end IS NOT NULL",
-            ),
-            SchemaIndex("ix_memory_chunks_user", "user_id"),
-            # v0.8.1: parity-gate enrichments relocated from upstream
-            # alembic. partial composite covering the agent-scoped
-            # conversation-replay lookup that follows
-            # ``message_id_start`` chains.
-            SchemaIndex(
-                "idx_chunks_message_id_start",
-                "agent_id",
-                "message_id_start",
-                where="message_id_start IS NOT NULL",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.find_by_memory_id"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_index_plans.py::test_chunks_memory_id_chunk_id"
+                ),
+                reason="memory_chunks carries four indexes: one memory's chunks paged in chunk order",
             ),
             # v0.8.1: tenancy-scope btree composite.
             SchemaIndex(
                 "idx_memory_chunks_agent_user",
                 "agent_id",
                 "user_id",
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.search_by_semantic; "
+                    "packages/core/src/threetears/core/collections/merge.py::repoint_user_rows"
+                ),
+                plan_test="packages/agent/memory/tests/integration/test_index_plans.py::test_memory_chunks_agent_user",
+                reason="memory_chunks carries four indexes: one user's chunks, every search of them",
             ),
             # no GIN over ``search_vector``: v027 dropped it. the keyword
             # predicate goes through ``gin_filter`` (ybgin refuses a
@@ -3528,11 +3895,27 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
             # v0.8.1: HNSW vector-similarity index with
             # ``vector_cosine_ops``. Prod does NOT carry a ``WITH``
             # clause here (mirror of ``ix_media_content_embedding``).
+            # KEEP (coordinator, 2026-11-15; v007 idx_chunks_embedding, renamed in v0.8.1): a heavy owner's
+            # chunks, nearest first, are read through it on both engines; a small owner's are sorted off
+            # idx_memory_chunks_agent_user (test_vector_index_plans holds both). hybrid_search_within_memory is no
+            # reader: one memory's chunks are read by ix_memory_chunks_memory. The YugabyteDB small-owner ybhnsw
+            # cost (~100 ms at k=10) is the known follow-up at ix_memories_embedding_hnsw.
             SchemaIndex(
                 "ix_memory_chunks_embedding",
                 "embedding",
                 using="hnsw",
                 ops={"embedding": "vector_cosine_ops"},
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.hybrid_search; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryChunkCollection.search_by_semantic"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_vector_index_plans.py"
+                    "::test_ix_memory_chunks_embedding_serves_a_heavy_owners_nearest_reads"
+                ),
+                reason="memory_chunks carries four indexes: the nearest chunks of an owner too large to sort exactly",
             ),
         ),
         # v0.8.1: global uniqueness on ``chunk_id``. Modelled as a
@@ -3540,6 +3923,7 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         # ``ALTER TABLE ... ADD CONSTRAINT uq_memory_chunks_chunk_id
         # UNIQUE`` in upstream alembic 064.
         unique_constraints=(SchemaUniqueConstraint("uq_memory_chunks_chunk_id", "chunk_id"),),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(self, *args: Any, embedding_dim: int = DEFAULT_EMBEDDING_DIM, **kwargs: Any) -> None:
@@ -3647,27 +4031,15 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
             raise ValueError("hybrid_search: pass at most one of chunk_id_after / chunk_id_before")
         if self.l3_pool is None:
             return []
-        embedding_str = json.dumps(embedding)
-
-        scope_conditions, scope_params, param_offset = _build_user_scope_clause(
-            user_id,
-            agent_id=agent_id,
-            customer_id=customer_id,
-            start_param=2,
-            table_prefix="mc",
+        owner = {"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id}
+        cursor: tuple[Fragment, ...] = (
+            (Fragment("t.chunk_id > $1", (chunk_id_after,)),)
+            if chunk_id_after is not None
+            else (Fragment("t.chunk_id < $1", (chunk_id_before,)),)
+            if chunk_id_before is not None
+            else ()
         )
-        cursor_clause = ""
-        cursor_value: UUID | None = None
-        if chunk_id_after is not None:
-            cursor_clause = f"AND mc.chunk_id > ${param_offset + 1}"
-            cursor_value = chunk_id_after
-        elif chunk_id_before is not None:
-            cursor_clause = f"AND mc.chunk_id < ${param_offset + 1}"
-            cursor_value = chunk_id_before
-        cursor_params: list[Any] = [cursor_value] if cursor_value is not None else []
-        limit_param = f"${param_offset + 1 + len(cursor_params)}"
-        vec_args: list[Any] = [embedding_str, *scope_params, *cursor_params, candidate_k]
-        vec_allowed = _chunk_parent_clause(self.read_filter, "mc", vec_args)
+        allowed = _chunk_parent_guards(self.read_filter)
 
         # cache-bypass: vector-distance search joining memory_chunks ->
         # media (through the new memory parent FK). not primary-key-
@@ -3676,68 +4048,57 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         # rows whose ``memory_id`` equals the chunk's ``memory_id`` --
         # i.e. the chunk's parent memory IS the media's parent memory.
         # Transcript chunks naturally LEFT JOIN to NULL because their
-        # parent memory has no media child.
+        # parent memory has no media child. The media rows are read by
+        # (agent_id, memory_id), ix_media_agent_memory, for the ranked
+        # chunks, after the limit (a chunk matching two files is answered
+        # once for each, and the first ``candidate_k`` kept, as before).
         # ``mc.embedding IS NOT NULL`` guard: ``NULL <=> vector`` is
         # NULL, which trips ``float(similarity)`` downstream.
-        vec_coro = self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.content, mc.summary, mc.heading_context,
-                   mc.page_number, mc.memory_id,
-                   mc.message_id_start, mc.message_id_end,
-                   mc.embedding::text AS embedding, med.metadata_json, med.media_id,
-                   1 - (mc.embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM memory_chunks mc
-            LEFT JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.memory_id = med.memory_id
-            WHERE {scope_conditions}
-              AND mc.embedding IS NOT NULL
-              {cursor_clause}{vec_allowed}
-            ORDER BY mc.embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT {limit_param}
-            """,
-            *vec_args,
+        vec_coro = read_nearest(
+            self.l3_pool,
+            "memory_chunks",
+            by=owner,
+            where=[Fragment("t.embedding IS NOT NULL", ()), *cursor, *allowed],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=candidate_k,
+            columns=_HYBRID_CHUNK_COLUMNS,
+            joins=[
+                Joined(
+                    "media",
+                    on={"memory_id": "memory_id"},
+                    by={"agent_id": agent_id},
+                    columns={"metadata_json": "metadata_json", "media_id": "media_id"},
+                    left=True,
+                )
+            ],
         )
 
         fts_text = _build_fts_text(user_text, fts_min_len, fts_max_len)
         if fts_text:
-            fts_scope_conditions, fts_scope_params, fts_param_offset = _build_user_scope_clause(
-                user_id,
-                agent_id=agent_id,
-                customer_id=customer_id,
-                start_param=2,
-                table_prefix="mc",
-            )
-            fts_cursor_clause = ""
-            fts_cursor_params: list[Any] = []
-            if cursor_value is not None:
-                op = ">" if chunk_id_after is not None else "<"
-                fts_cursor_clause = f"AND mc.chunk_id {op} ${fts_param_offset + 1}"
-                fts_cursor_params.append(cursor_value)
-            fts_limit_param = f"${fts_param_offset + 1 + len(fts_cursor_params)}"
-            fts_args: list[Any] = [fts_text, *fts_scope_params, *fts_cursor_params, candidate_k]
-            fts_allowed = _chunk_parent_clause(self.read_filter, "mc", fts_args)
             # cache-bypass: FTS rank query joining memory_chunks ->
             # media through the new memory_id parent FK.
-            fts_coro = self.l3_pool.fetch(
-                f"""
-                SELECT mc.chunk_id, mc.content, mc.summary, mc.heading_context,
-                       mc.page_number, mc.memory_id,
-                       mc.message_id_start, mc.message_id_end,
-                       mc.embedding::text AS embedding, med.metadata_json, med.media_id,
-                       ts_rank_cd(mc.search_vector, websearch_to_tsquery('english', $1)) AS fts_rank
-                FROM memory_chunks mc
-                LEFT JOIN media med
-                  ON mc.agent_id = med.agent_id
-                 AND mc.memory_id = med.memory_id
-                WHERE {fts_scope_conditions}
-                  AND mc.embedding IS NOT NULL
-                  AND {_CHUNK_FTS_MATCH}
-                  {fts_cursor_clause}{fts_allowed}
-                ORDER BY fts_rank DESC
-                LIMIT {fts_limit_param}
-                """,
-                *fts_args,
+            fts_coro = read_nearest(
+                self.l3_pool,
+                "memory_chunks",
+                by=owner,
+                where=[
+                    Fragment("t.embedding IS NOT NULL", ()),
+                    Fragment(_FTS_MATCH, (fts_text,)),
+                    *cursor,
+                    *allowed,
+                ],
+                nearest=TextRank("search_vector", fts_text),
+                limit=candidate_k,
+                columns=_HYBRID_CHUNK_COLUMNS,
+                joins=[
+                    Joined(
+                        "media",
+                        on={"memory_id": "memory_id"},
+                        by={"agent_id": agent_id},
+                        columns={"metadata_json": "metadata_json", "media_id": "media_id"},
+                        left=True,
+                    )
+                ],
             )
             vec_rows, fts_rows = await asyncio.gather(vec_coro, fts_coro)
         else:
@@ -3775,24 +4136,33 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         # -> media via the memory_id parent FK. see :meth:`hybrid_search`
         # for the JOIN-shape rationale (LEFT JOIN matches media whose
         # parent memory == the chunk's parent memory). transcript chunks
-        # naturally LEFT JOIN to NULL.
-        args: list[Any] = [agent_id, chunk_ids, user_id]
-        allowed = _chunk_parent_clause(self.read_filter, "mc", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.content, mc.heading_context, mc.page_number,
-                   mc.memory_id, mc.message_id_start, mc.message_id_end,
-                   mc.chunk_index, mc.date_created,
-                   med.metadata_json, med.media_id
-            FROM memory_chunks mc
-            LEFT JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.memory_id = med.memory_id
-            WHERE mc.agent_id = $1
-              AND mc.chunk_id = ANY($2::uuid[])
-              AND mc.user_id = $3{allowed}
-            """,
-            *args,
+        # naturally LEFT JOIN to NULL. the chunks by their keys, then their
+        # files by (agent_id, memory_id), ix_media_agent_memory.
+        rows = await read_by_joined(
+            self.l3_pool,
+            "memory_chunks",
+            by={"agent_id": agent_id, "chunk_id": AnyOf(chunk_ids, cast="uuid"), "user_id": user_id},
+            columns=(
+                "chunk_id",
+                "content",
+                "heading_context",
+                "page_number",
+                "memory_id",
+                "message_id_start",
+                "message_id_end",
+                "chunk_index",
+                "date_created",
+            ),
+            where=[*_chunk_parent_guards(self.read_filter)],
+            joins=[
+                Joined(
+                    "media",
+                    on={"memory_id": "memory_id"},
+                    by={"agent_id": agent_id},
+                    columns={"metadata_json": "metadata_json", "media_id": "media_id"},
+                    left=True,
+                )
+            ],
         )
         return [dict(row) for row in rows]
 
@@ -3828,32 +4198,44 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         """
         if self.l3_pool is None:
             return []
-        embedding_str = json.dumps(embedding)
         # cache-bypass: vector-distance search joining memory_chunks
         # -> media via the memory_id parent FK. see :meth:`hybrid_search`.
         # ``mc.embedding IS NOT NULL`` guard: same NULL-cosine
-        # rationale as :meth:`hybrid_search`.
-        args: list[Any] = [embedding_str, agent_id, user_id, max_results, date_after, date_before]
-        allowed = _chunk_parent_clause(self.read_filter, "mc", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.content, mc.heading_context, mc.page_number,
-                   mc.memory_id, mc.message_id_start, mc.message_id_end,
-                   mc.date_created, med.metadata_json,
-                   1 - (mc.embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM memory_chunks mc
-            LEFT JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.memory_id = med.memory_id
-            WHERE mc.agent_id = $2
-              AND mc.user_id = $3
-              AND mc.embedding IS NOT NULL
-              AND ($5::timestamptz IS NULL OR mc.date_created >= $5)
-              AND ($6::timestamptz IS NULL OR mc.date_created <= $6){allowed}
-            ORDER BY mc.embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT $4
-            """,
-            *args,
+        # rationale as :meth:`hybrid_search`. the file is read by key,
+        # ix_media_agent_memory, for the ranked chunks (it was a lateral
+        # lookup per chunk: as a plain join YugabyteDB hashed every file of
+        # the agent); a chunk under two files is answered once for each, as
+        # the lateral answered it.
+        rows = await read_nearest(
+            self.l3_pool,
+            "memory_chunks",
+            by={"agent_id": agent_id, "user_id": user_id},
+            where=[
+                Fragment("t.embedding IS NOT NULL", ()),
+                *_date_guards("t.date_created", date_after, date_before),
+                *_chunk_parent_guards(self.read_filter),
+            ],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=max_results,
+            columns=(
+                "chunk_id",
+                "content",
+                "heading_context",
+                "page_number",
+                "memory_id",
+                "message_id_start",
+                "message_id_end",
+                "date_created",
+            ),
+            joins=[
+                Joined(
+                    "media",
+                    on={"memory_id": "memory_id"},
+                    by={"agent_id": agent_id},
+                    columns={"metadata_json": "metadata_json"},
+                    left=True,
+                )
+            ],
         )
         result: list[dict[str, Any]] = []
         for row in rows:
@@ -3903,22 +4285,29 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
             return None
         # cache-bypass: by-ID fetch scoped by (agent_id, user_id) -- both are
         # security predicates the L1 cache cannot enforce -- with a sibling count.
-        args: list[Any] = [agent_id, chunk_id, user_id]
-        allowed = _chunk_parent_clause(self.read_filter, "mc", args)
         # ``total`` needs no filter of its own: a passage's siblings share its parent memory
-        row = await self.l3_pool.fetchrow(
-            f"""
-            SELECT mc.content, mc.memory_id, mc.chunk_index, mc.date_created,
-                   mc.heading_context, mc.page_number,
-                   (SELECT count(*) FROM memory_chunks s
-                    WHERE s.agent_id = mc.agent_id AND s.memory_id = mc.memory_id
-                      AND s.user_id = mc.user_id) AS total,
-                   (SELECT med.metadata_json FROM media med
-                    WHERE med.agent_id = mc.agent_id AND med.memory_id = mc.memory_id LIMIT 1) AS metadata_json
-            FROM memory_chunks mc
-            WHERE mc.agent_id = $1 AND mc.chunk_id = $2 AND mc.user_id = $3{allowed}
-            """,
-            *args,
+        row = await read_row(
+            self.l3_pool,
+            "memory_chunks",
+            by={"agent_id": agent_id, "chunk_id": chunk_id, "user_id": user_id},
+            where=[*clause_guards(_chunk_parent_clause, self.read_filter, "t")],
+            columns=(
+                "content",
+                "memory_id",
+                "chunk_index",
+                "date_created",
+                "heading_context",
+                "page_number",
+                Selected(
+                    "(SELECT count(*) FROM memory_chunks s WHERE s.agent_id = t.agent_id AND s.memory_id = t.memory_id AND s.user_id = t.user_id)",
+                    "total",
+                ),
+                Selected(
+                    "(SELECT med.metadata_json FROM media med WHERE med.agent_id = t.agent_id AND med.memory_id = t.memory_id LIMIT 1)",
+                    "metadata_json",
+                ),
+            ),
+            records=True,
         )
         return dict(row) if row else None
 
@@ -3946,14 +4335,14 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         if self.l3_pool is None:
             return 0
         # cache-bypass: an aggregate over one memory's passages.
-        args: list[Any] = [agent_id, memory_id, user_id, customer_id]
-        allowed = _chunk_parent_clause(self.read_filter, "mc", args)
-        total = await self.l3_pool.fetchval(
-            "SELECT count(*) FROM memory_chunks mc "
-            f"WHERE mc.agent_id = $1 AND mc.memory_id = $2 AND mc.user_id = $3 AND mc.customer_id = $4{allowed}",
-            *args,
+        (counted,) = await aggregate_keyed(
+            self.l3_pool,
+            "memory_chunks",
+            aggregates={"n": Count()},
+            by={"agent_id": agent_id, "memory_id": memory_id, "user_id": user_id, "customer_id": customer_id},
+            where=_chunk_parent_guards(self.read_filter),
         )
-        return int(total or 0)
+        return int(counted["n"] or 0)
 
     async def fetch_content_for_recall(
         self,
@@ -3988,12 +4377,12 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
             return None
         # cache-bypass: by-ID fetch scoped by (agent_id, user_id) --
         # both are security predicates the L1 cache cannot enforce.
-        args: list[Any] = [agent_id, chunk_id, user_id]
-        allowed = _chunk_parent_clause(self.read_filter, "memory_chunks", args)
-        row = await self.l3_pool.fetchrow(
-            "SELECT content, memory_id FROM memory_chunks "
-            f"WHERE agent_id = $1 AND chunk_id = $2 AND user_id = $3{allowed}",
-            *args,
+        row = await read_row(
+            self.l3_pool,
+            "memory_chunks",
+            by={"agent_id": agent_id, "chunk_id": chunk_id, "user_id": user_id},
+            columns=["content", "memory_id"],
+            where=_chunk_parent_guards(self.read_filter),
         )
         if row is None:
             return None
@@ -4058,40 +4447,38 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         # cache-bypass: multi-row scan by memory_id within an agent
         # partition. composite index idx_chunks_memory_id_chunk_id
         # backs the ORDER BY chunk_id within memory_id. auth triple
-        # enforced on every row.
-        params: list[Any] = [agent_id, memory_id, user_id, customer_id]
-        cursor_clause = ""
-        if chunk_id_after is not None:
-            cursor_clause = "AND mc.chunk_id > $5"
-            params.append(chunk_id_after)
-            order_dir = "ASC"
-        elif chunk_id_before is not None:
-            cursor_clause = "AND mc.chunk_id < $5"
-            params.append(chunk_id_before)
-            order_dir = "DESC"
-        else:
-            order_dir = "ASC"
-        limit_param = f"${len(params) + 1}"
-        params.append(limit)
-        allowed = _chunk_parent_clause(self.read_filter, "mc", params)
-
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.memory_id, mc.chunk_index, mc.content, mc.summary,
-                   mc.heading_context, mc.page_number,
-                   mc.message_id_start, mc.message_id_end,
-                   mc.date_created
-            FROM memory_chunks mc
-            WHERE mc.agent_id = $1
-              AND mc.memory_id = $2
-              AND mc.user_id = $3
-              AND mc.customer_id = $4
-              {cursor_clause}{allowed}
-            ORDER BY mc.chunk_id {order_dir}
-            LIMIT {limit_param}
-            """,
-            *params,
+        # enforced on every row. a page in chunk_id order, past the cursor
+        # (backward: DESC before ``chunk_id_before``).
+        backward = chunk_id_before is not None
+        cursor: tuple[Fragment, ...] = (
+            (Fragment("t.chunk_id > $1", (chunk_id_after,)),)
+            if chunk_id_after is not None
+            else (Fragment("t.chunk_id < $1", (chunk_id_before,)),)
+            if backward
+            else ()
         )
+        page = await keyset_page(
+            self.l3_pool,
+            "memory_chunks",
+            columns=(
+                "chunk_id",
+                "memory_id",
+                "chunk_index",
+                "content",
+                "summary",
+                "heading_context",
+                "page_number",
+                "message_id_start",
+                "message_id_end",
+                "date_created",
+            ),
+            by={"agent_id": agent_id, "memory_id": memory_id, "user_id": user_id, "customer_id": customer_id},
+            order=[Sort("chunk_id", "uuid", descending=backward)],
+            limit=limit,
+            where=[*cursor, *_chunk_parent_guards(self.read_filter)],
+        )
+        rows = page.rows
+        order_dir = "DESC" if backward else "ASC"
         result = [dict(row) for row in rows]
         # client-facing order is always ASC; flip the DESC backward
         # page so callers get a stable left-to-right list.
@@ -4145,22 +4532,28 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         # (the pk is ``(agent_id, chunk_id)``). index
         # ix_memory_chunks_memory backs (memory_id, chunk_index); the
         # auth triple is enforced on every row.
-        args: list[Any] = [agent_id, memory_id, user_id, customer_id, wanted]
-        allowed = _chunk_parent_clause(self.read_filter, "mc", args)
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.chunk_index, mc.content, mc.summary,
-                   mc.message_id_start, mc.message_id_end,
-                   mc.token_count, mc.date_created
-            FROM memory_chunks mc
-            WHERE mc.agent_id = $1
-              AND mc.memory_id = $2
-              AND mc.user_id = $3
-              AND mc.customer_id = $4
-              AND mc.chunk_index = ANY($5){allowed}
-            ORDER BY mc.chunk_index ASC
-            """,
-            *args,
+        rows = await read_by(
+            self.l3_pool,
+            "memory_chunks",
+            by={
+                "agent_id": agent_id,
+                "memory_id": memory_id,
+                "user_id": user_id,
+                "customer_id": customer_id,
+                "chunk_index": AnyOf(wanted, cast="integer"),
+            },
+            columns=[
+                "chunk_id",
+                "chunk_index",
+                "content",
+                "summary",
+                "message_id_start",
+                "message_id_end",
+                "token_count",
+                "date_created",
+            ],
+            where=_chunk_parent_guards(self.read_filter),
+            order=[Sort("chunk_index")],
         )
         return [dict(row) for row in rows]
 
@@ -4182,7 +4575,7 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         chunks have ``message_id_start`` NULL and are excluded from
         this query (the cross-memory scope is narrative-order, which
         document chunks don't participate in). Auth triple enforced
-        on the joined memories row.
+        on each chunk row.
 
         Cursor paging semantics match :meth:`find_by_memory_id`.
 
@@ -4210,47 +4603,58 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         if self.l3_pool is None:
             return []
 
-        # cache-bypass: JOIN scan across memory_chunks + memories
-        # filtered by memories.conversation_id. backed by the
-        # idx_chunks_message_id_start partial index for the ORDER BY.
-        # auth triple enforced on the joined memories row.
-        params: list[Any] = [agent_id, conversation_id, user_id, customer_id]
-        cursor_clause = ""
-        if chunk_id_after is not None:
-            cursor_clause = "AND mc.chunk_id > $5"
-            params.append(chunk_id_after)
-            order_dir = "ASC"
-        elif chunk_id_before is not None:
-            cursor_clause = "AND mc.chunk_id < $5"
-            params.append(chunk_id_before)
-            order_dir = "DESC"
-        else:
-            order_dir = "ASC"
-        limit_param = f"${len(params) + 1}"
-        params.append(limit)
-        allowed = _chunk_parent_clause(self.read_filter, "mc", params)
-
-        rows = await self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.memory_id, mc.chunk_index, mc.content, mc.summary,
-                   mc.heading_context, mc.page_number,
-                   mc.message_id_start, mc.message_id_end,
-                   mc.date_created
-            FROM memory_chunks mc
-            JOIN memories m
-              ON m.agent_id = mc.agent_id
-             AND m.memory_id = mc.memory_id
-            WHERE mc.agent_id = $1
-              AND m.conversation_id = $2
-              AND mc.user_id = $3
-              AND mc.customer_id = $4
-              AND mc.message_id_start IS NOT NULL
-              {cursor_clause}{allowed}
-            ORDER BY mc.message_id_start {order_dir}, mc.chunk_id {order_dir}
-            LIMIT {limit_param}
-            """,
-            *params,
+        # cache-bypass: the conversation's memories by idx_mem_conversation,
+        # then their chunks by ix_memory_chunks_memory, the owner checked on
+        # each chunk: two keyed reads, the form both planners took behind the
+        # MATERIALIZED fence (without it: with the owner on the chunk in a plain
+        # join YugabyteDB read every chunk of the user; with it on the memory,
+        # PostgreSQL read every memory of the owner).
+        memories = await read_by(
+            self.l3_pool,
+            "memories",
+            by={"agent_id": agent_id, "conversation_id": conversation_id},
+            columns=("memory_id",),
         )
+        if not memories:
+            return []
+        backward = chunk_id_before is not None
+        cursor: tuple[Fragment, ...] = (
+            (Fragment("t.chunk_id > $1", (chunk_id_after,)),)
+            if chunk_id_after is not None
+            else (Fragment("t.chunk_id < $1", (chunk_id_before,)),)
+            if backward
+            else ()
+        )
+        page = await keyset_page(
+            self.l3_pool,
+            "memory_chunks",
+            columns=(
+                "chunk_id",
+                "memory_id",
+                "chunk_index",
+                "content",
+                "summary",
+                "heading_context",
+                "page_number",
+                "message_id_start",
+                "message_id_end",
+                "date_created",
+            ),
+            by={
+                "agent_id": agent_id,
+                "memory_id": AnyOf([row["memory_id"] for row in memories], cast="uuid"),
+                "user_id": user_id,
+                "customer_id": customer_id,
+            },
+            order=[
+                Sort("message_id_start", "uuid", descending=backward),
+                Sort("chunk_id", "uuid", descending=backward),
+            ],
+            limit=limit,
+            where=[Fragment("t.message_id_start IS NOT NULL", ()), *cursor, *_chunk_parent_guards(self.read_filter)],
+        )
+        rows = page.rows
+        order_dir = "DESC" if backward else "ASC"
         result = [dict(row) for row in rows]
         if order_dir == "DESC":
             result.reverse()
@@ -4307,80 +4711,58 @@ class MemoryChunkCollection(SchemaBackedCollection[MemoryChunkEntity], ReadFilte
         """
         if self.l3_pool is None:
             return []
-        embedding_str = json.dumps(embedding)
-
-        scope_conditions, scope_params, param_offset = _build_user_scope_clause(
-            user_id,
-            agent_id=agent_id,
-            customer_id=customer_id,
-            start_param=2,
-            table_prefix="mc",
-        )
-        memory_id_param = f"${param_offset + 1}"
-        limit_param = f"${param_offset + 2}"
-        vec_args: list[Any] = [embedding_str, *scope_params, memory_id, candidate_k]
-        vec_allowed = _chunk_parent_clause(self.read_filter, "mc", vec_args)
+        # the owner triple, then the one parent memory: the memory_id pin is
+        # purely additive to the auth filter, never a replacement for it
+        within = {"agent_id": agent_id, "customer_id": customer_id, "user_id": user_id, "memory_id": memory_id}
+        allowed = _chunk_parent_guards(self.read_filter)
 
         # cache-bypass: vector-distance search joining memory_chunks
         # to media (via memory_id parent FK) scoped to one parent
-        # memory. auth triple enforced. memory_id predicate purely
-        # additive to the auth filter. ``mc.embedding IS NOT NULL`` guard:
-        # an un-embedded chunk has a NULL distance, which ``float()`` in the
-        # merge cannot take; it is left to the keyword arm, as in every other
-        # vector query here.
-        vec_coro = self.l3_pool.fetch(
-            f"""
-            SELECT mc.chunk_id, mc.content, mc.summary, mc.heading_context,
-                   mc.page_number, mc.memory_id,
-                   mc.message_id_start, mc.message_id_end,
-                   mc.embedding::text AS embedding, med.metadata_json, med.media_id,
-                   1 - (mc.embedding OPERATOR(public.<=>) $1::text::public.vector) AS similarity
-            FROM memory_chunks mc
-            LEFT JOIN media med
-              ON mc.agent_id = med.agent_id
-             AND mc.memory_id = med.memory_id
-            WHERE {scope_conditions}
-              AND mc.memory_id = {memory_id_param}
-              AND mc.embedding IS NOT NULL{vec_allowed}
-            ORDER BY mc.embedding OPERATOR(public.<=>) $1::text::public.vector
-            LIMIT {limit_param}
-            """,
-            *vec_args,
+        # memory, the files read by key for the ranked chunks, as
+        # :meth:`hybrid_search` reads them. auth triple enforced.
+        # ``mc.embedding IS NOT NULL`` guard: an un-embedded chunk has a
+        # NULL distance, which ``float()`` in the merge cannot take; it is
+        # left to the keyword arm, as in every other vector query here.
+        vec_coro = read_nearest(
+            self.l3_pool,
+            "memory_chunks",
+            by=within,
+            where=[Fragment("t.embedding IS NOT NULL", ()), *allowed],
+            nearest=Nearest("embedding", json.dumps(embedding), similarity="similarity"),
+            limit=candidate_k,
+            columns=_HYBRID_CHUNK_COLUMNS,
+            joins=[
+                Joined(
+                    "media",
+                    on={"memory_id": "memory_id"},
+                    by={"agent_id": agent_id},
+                    columns={"metadata_json": "metadata_json", "media_id": "media_id"},
+                    left=True,
+                )
+            ],
         )
 
         fts_text = _build_fts_text(user_text, fts_min_len, fts_max_len)
         if fts_text:
-            fts_scope_conditions, fts_scope_params, fts_param_offset = _build_user_scope_clause(
-                user_id,
-                agent_id=agent_id,
-                customer_id=customer_id,
-                start_param=2,
-                table_prefix="mc",
-            )
-            fts_memory_id_param = f"${fts_param_offset + 1}"
-            fts_limit_param = f"${fts_param_offset + 2}"
-            fts_args: list[Any] = [fts_text, *fts_scope_params, memory_id, candidate_k]
-            fts_allowed = _chunk_parent_clause(self.read_filter, "mc", fts_args)
             # cache-bypass: FTS rank query joining chunks -> media via
             # memory_id, scoped to one parent memory.
-            fts_coro = self.l3_pool.fetch(
-                f"""
-                SELECT mc.chunk_id, mc.content, mc.summary, mc.heading_context,
-                       mc.page_number, mc.memory_id,
-                       mc.message_id_start, mc.message_id_end,
-                       mc.embedding::text AS embedding, med.metadata_json, med.media_id,
-                       ts_rank_cd(mc.search_vector, websearch_to_tsquery('english', $1)) AS fts_rank
-                FROM memory_chunks mc
-                LEFT JOIN media med
-                  ON mc.agent_id = med.agent_id
-                 AND mc.memory_id = med.memory_id
-                WHERE {fts_scope_conditions}
-                  AND mc.memory_id = {fts_memory_id_param}
-                  AND {_CHUNK_FTS_MATCH}{fts_allowed}
-                ORDER BY fts_rank DESC
-                LIMIT {fts_limit_param}
-                """,
-                *fts_args,
+            fts_coro = read_nearest(
+                self.l3_pool,
+                "memory_chunks",
+                by=within,
+                where=[Fragment(_FTS_MATCH, (fts_text,)), *allowed],
+                nearest=TextRank("search_vector", fts_text),
+                limit=candidate_k,
+                columns=_HYBRID_CHUNK_COLUMNS,
+                joins=[
+                    Joined(
+                        "media",
+                        on={"memory_id": "memory_id"},
+                        by={"agent_id": agent_id},
+                        columns={"metadata_json": "metadata_json", "media_id": "media_id"},
+                        left=True,
+                    )
+                ],
             )
             vec_rows, fts_rows = await asyncio.gather(vec_coro, fts_coro)
         else:
@@ -4422,6 +4804,8 @@ class MemoryRefsCollection(SchemaBackedCollection[MemoryRefEntity]):
     is domain-truncated to 150 chars in :meth:`save_to_store` to
     match the migration-v002 VARCHAR(150) bound.
     """
+
+    tenancy = TENANT_BY_SCHEMA
 
     primary_key_column: str | tuple[str, ...] = ("conversation_id", "item_id")
     # rationale: ``save_to_store`` is a framework override that
@@ -4473,14 +4857,30 @@ class MemoryRefsCollection(SchemaBackedCollection[MemoryRefEntity]):
             ),
         ),
         indexes=(
-            # the ledger read: one conversation's refs in date order. the
-            # primary key already serves a conversation_id-only lookup.
+            # the ledger read: the refs one agent surfaced in a conversation, newest first (v034; it
+            # replaced the conversation-wide (conversation_id, date_created) index). date_created is
+            # stored descending: YugabyteDB will not read an ascending one backwards for the newest first.
+            # v037: item_id DESC after it, the key completing the page's order in its direction, so a page
+            # walks the index rather than reading and sorting the agent's refs in the conversation (YugabyteDB
+            # has no incremental sort); it covers v034's index, dropped in the same step
             SchemaIndex(
-                "idx_conv_mem_refs_conversation_date_created",
+                "idx_conv_mem_refs_conversation_agent_key",
                 "conversation_id",
+                "agent_id",
                 "date_created",
+                "item_id",
+                desc=("date_created", "item_id"),
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryRefsCollection.find_by_conversation"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_index_plans.py"
+                    "::test_conv_mem_refs_conversation_agent_key"
+                ),
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -4538,12 +4938,19 @@ class MemoryRefsCollection(SchemaBackedCollection[MemoryRefEntity]):
     async def find_by_conversation(
         self,
         conversation_id: UUID,
-        agent_id: UUID | None = None,
+        agent_id: UUID,
+        *,
+        limit: int = MEMORY_REFS_PAGE,
     ) -> list[MemoryRefEntity]:
-        """fetch a conversation's refs, ordered by ``date_created`` asc.
+        """fetch the newest ``limit`` refs one agent surfaced in a conversation, returned oldest first.
 
-        with ``agent_id``, only the refs that agent surfaced: in a
-        conversation several agents share, what one recalled is its own.
+        in a conversation several agents share, what one recalled is its
+        own: the read names the agent (0.95.0; a read of every agent's refs
+        was a manager built without its agent, which read the others' refs).
+        the surfaced-refs FIFO a caller keeps holds at most
+        :data:`MEMORY_REFS_PAGE` per agent and deletes the oldest past it,
+        so the default reads every ref it kept; each read is one page of
+        the conversation's (and agent's) date index, newest first.
 
         absorbs the former ``MemoryLedger.load(pool, conversation_id)``
         SQL into a Collection method. multi-row scan is not primary-
@@ -4555,32 +4962,43 @@ class MemoryRefsCollection(SchemaBackedCollection[MemoryRefEntity]):
 
         :param conversation_id: conversation UUID to scan for
         :ptype conversation_id: UUID
-        :param agent_id: only this agent's refs; ``None`` reads every ref
-        :ptype agent_id: UUID | None
+        :param agent_id: the agent whose refs these are
+        :ptype agent_id: UUID
+        :param limit: the most refs to read, newest first
+        :ptype limit: int
         :return: list of ref entities in chronological order
         :rtype: list[MemoryRefEntity]
         """
         if self.l3_pool is None:
             return []
-        # cache-bypass: multi-row scan by ``conversation_id`` (first
-        # column of the composite pk) is not primary-key-addressable.
-        # L1 row cache serves per-``(conversation_id, item_id)`` lookups
-        # only; a prefix scan would not hit. keeping the query on the
-        # Collection preserves the single entry point + lets callers
+        # cache-bypass: a page of one conversation's refs by its date index
+        # is not primary-key-addressable. L1 row cache serves per-
+        # ``(conversation_id, item_id)`` lookups only. keeping the query on
+        # the Collection preserves the single entry point + lets callers
         # share L2 invalidation channels.
-        rows = await self.l3_pool.fetch(
-            """
-            SELECT conversation_id, item_id, item_type, short_desc,
-                   date_created, date_updated, agent_id
-            FROM conversation_memory_refs
-            WHERE conversation_id = $1 AND ($2::uuid IS NULL OR agent_id = $2)
-            ORDER BY date_created ASC
-            """,
-            conversation_id,
-            agent_id,
-        )
+        rows = (
+            await keyset_page(
+                self.l3_pool,
+                "conversation_memory_refs",
+                columns=(
+                    "conversation_id",
+                    "item_id",
+                    "item_type",
+                    "short_desc",
+                    "date_created",
+                    "date_updated",
+                    "agent_id",
+                ),
+                by={"conversation_id": conversation_id, "agent_id": agent_id},
+                # item_id runs the way date_created does: idx_conv_mem_refs_conversation_agent_key (v037) walks
+                # the page in this order; completed ascending it was read and sorted
+                order=[Sort("date_created", descending=True), Sort("item_id", descending=True)],
+                limit=limit,
+                records=True,
+            )
+        ).rows
         entities: list[MemoryRefEntity] = []
-        for row in rows:
+        for row in reversed(rows):
             data = self._coerce_row(dict(row))
             entity = self.entity_class(data, is_new=False, collection=self)
             entities.append(entity)
@@ -4677,6 +5095,8 @@ class MemoryConsolidationsCollection(SchemaBackedCollection[MemoryConsolidationE
     :meth:`assert_no_cycle` guards writes against a provenance cycle.
     """
 
+    tenancy = TENANT_BY_SCHEMA
+
     primary_key_column: str | tuple[str, ...] = (
         "agent_id",
         "consolidated_memory_id",
@@ -4722,8 +5142,25 @@ class MemoryConsolidationsCollection(SchemaBackedCollection[MemoryConsolidationE
                 "idx_memory_consolidations_source",
                 "agent_id",
                 "source_memory_id",
+                # the marks' corrected_by sub-select, matched on the outer memory's key, reads one source's
+                # edges (a source is merged into few gists): those few rows sorted, not the order of an index
+                purpose=(
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py"
+                    "::MemoryConsolidationsCollection.find_consolidated_into; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.search_by_semantic; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.search_by_fts; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.list_for_user; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.find_by_alias; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.search_by_ids; "
+                    "packages/agent/memory/src/threetears/agent/memory/collections.py::MemoriesCollection.find_for_recall; "
+                    "packages/agent/memory/src/threetears/agent/memory/merge.py::_delete_alias_collisions"
+                ),
+                plan_test=(
+                    "packages/agent/memory/tests/integration/test_index_plans.py::test_memory_consolidations_source"
+                ),
             ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     @property
@@ -4767,10 +5204,12 @@ class MemoryConsolidationsCollection(SchemaBackedCollection[MemoryConsolidationE
         # consolidated_memory_id) prefix of the composite pk is not
         # full-pk-addressable, so the L1 row cache does not serve it;
         # keeping it on the Collection preserves the single entry point.
-        rows = await self.l3_pool.fetch(
-            "SELECT source_memory_id FROM memory_consolidations WHERE agent_id = $1 AND consolidated_memory_id = $2",
-            agent_id,
-            consolidated_memory_id,
+        rows = await read_by(
+            self.l3_pool,
+            "memory_consolidations",
+            by={"agent_id": agent_id, "consolidated_memory_id": consolidated_memory_id},
+            columns=("source_memory_id",),
+            records=True,
         )
         return [_as_pk_uuid(row["source_memory_id"]) for row in rows]
 
@@ -4796,10 +5235,12 @@ class MemoryConsolidationsCollection(SchemaBackedCollection[MemoryConsolidationE
         # cache-bypass: back-lookup by (agent_id, source_memory_id) is
         # not full-pk-addressable; served by the back-edge GIN-free btree
         # index idx_memory_consolidations_source.
-        rows = await self.l3_pool.fetch(
-            "SELECT consolidated_memory_id FROM memory_consolidations WHERE agent_id = $1 AND source_memory_id = $2",
-            agent_id,
-            source_memory_id,
+        rows = await read_by(
+            self.l3_pool,
+            "memory_consolidations",
+            by={"agent_id": agent_id, "source_memory_id": source_memory_id},
+            columns=("consolidated_memory_id",),
+            records=True,
         )
         return [_as_pk_uuid(row["consolidated_memory_id"]) for row in rows]
 

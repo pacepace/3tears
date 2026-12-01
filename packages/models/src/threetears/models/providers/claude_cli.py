@@ -178,8 +178,9 @@ import html
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from types import MappingProxyType
 from typing import Any, Callable
 
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
@@ -1171,11 +1172,12 @@ class _StructuredAttempts:
     """
 
     def __init__(self) -> None:
-        self._inputs: dict[str, dict[str, Any]] = {}
+        # one entry per StructuredOutput attempt of this call, a handful: a read-only snapshot replaced whole
+        self._inputs: Mapping[str, dict[str, Any]] = MappingProxyType({})
         self.rejected_output: dict[str, Any] | None = None
         self.rejection: str | None = None
-        #: Every attempt the CLI rejected, oldest first.
-        self.rejected: list[dict[str, Any]] = []
+        #: Every attempt the CLI rejected, oldest first: a tuple replaced whole, never changed in place.
+        self.rejected: tuple[dict[str, Any], ...] = ()
 
     def saw(self, blocks: list[Any]) -> None:
         """Note every ``StructuredOutput`` call among an assistant message's blocks.
@@ -1185,7 +1187,7 @@ class _StructuredAttempts:
         """
         for block in blocks:
             if isinstance(block, ToolUseBlock) and block.name == _STRUCTURED_OUTPUT_TOOL:
-                self._inputs[block.id] = dict(block.input or {})
+                self._inputs = MappingProxyType({**self._inputs, block.id: dict(block.input or {})})
 
     def answered(self, message: Any) -> None:
         """Note the CLI's rejection of a ``StructuredOutput`` call, when a user message carries one.
@@ -1199,7 +1201,7 @@ class _StructuredAttempts:
             if isinstance(block, ToolResultBlock) and block.is_error and block.tool_use_id in self._inputs:
                 self.rejected_output = self._inputs[block.tool_use_id]
                 self.rejection = _content_text(block.content) or None
-                self.rejected.append(self.rejected_output)
+                self.rejected = (*self.rejected, self.rejected_output)
 
 
 #: The tool-call template placeholders the model leaks as a parameter name, wrapping a whole

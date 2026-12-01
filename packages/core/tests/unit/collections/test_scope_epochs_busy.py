@@ -36,6 +36,10 @@ class _Conn:
     async def fetchrow(self, sql: str, *params: Any) -> Any:
         raise self._error
 
+    async def fetch(self, sql: str, *params: Any) -> Any:
+        """begin's record lock is a keyed point read (``threetears.core.keyed.read_row``), sent through ``fetch``."""
+        raise self._error
+
 
 def _epochs() -> ScopeEpochs:
     return ScopeEpochs(SimpleNamespace(table_name="scope_epochs"))  # type: ignore[arg-type]
@@ -45,6 +49,7 @@ async def _begin(error: BaseException) -> int:
     conn = _Conn(error)
     async with CallerTransaction(conn):
         return await _epochs().begin(conn=conn)
+    raise AssertionError("the caller's transaction swallowed what begin raised")
 
 
 async def test_a_refused_nowait_is_the_record_busy() -> None:

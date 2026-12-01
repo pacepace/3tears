@@ -26,11 +26,12 @@ from functools import cache
 import pytest
 
 from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots
+from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.analyses import Sensitivity, sensitivity
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.report.figure_keys import resolve
-from threetears.evals.analysis.report_decision import decision_at
-from threetears.evals.analysis.report_gates import gate_check, gate_findings, routing_picks
+from threetears.evals.analysis.report.call import decision_at
+from threetears.evals.analysis.report.gates import gate_check, gate_findings, routing_picks
 from threetears.evals.analysis.report_input import ReportInput
 
 #: Every flip a test reads asks for this many.
@@ -120,9 +121,9 @@ def test_a_range_stopping_short_of_a_change_names_that_side_and_its_nearest_flip
             continue
         (unswept,) = named
         nearest = (
-            max(past, key=lambda flip: float(flip.at.value))
+            max(past, key=lambda flip: figure_number(flip.at))
             if side == "below_range_low"
-            else min(  # type: ignore[arg-type]
+            else min(
                 past,
                 key=lambda flip: float(flip.at.value),  # type: ignore[arg-type]
             )

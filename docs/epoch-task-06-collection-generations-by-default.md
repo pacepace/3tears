@@ -1432,8 +1432,8 @@ fetch epochs `mine+1 .. head`, apply each.
   and either the rows (ids, the L2 scope a fenced write left current, the invalidation columns) or
   `whole_table` for a write whose reach is the table (a truncate, a file load, a migration
   announced through `announce_unheard_writes`, the write-mark reconciler).
-- `EpochGenerationSource.advance_with_change` writes the record after its compare-and-swap, into
-  `{ns}-epoch-changes`: memory storage, replicas per `EpochChangeRetention` (a platform declares
+- `EpochGenerationSource.advance_with_change` appends the record to `{ns}-epoch-changes`, and the
+  stream's sequence is the epoch (see "The Epoch Is the Change Log's Sequence" below): memory storage, replicas per `EpochChangeRetention` (a platform declares
   three), `max_age` 24h, `max_bytes` 64 MiB with `discard: new`. A refused record raises
   `GenerationUnavailableError` and counts `collection_epoch_change_refused_total`; nothing is
   evicted. Every advance goes through `advance_recording`, so a recording source is never handed
@@ -1448,20 +1448,27 @@ fetch epochs `mine+1 .. head`, apply each.
   L2, or a REPLACED generation, leaves the registry behind on the table: it serves what it holds,
   derived caches included, logs at error once, and counts `collection_epoch_behind_total` /
   `collection_epoch_tables_behind` until the epoch is applied. No cache is withdrawn and no read
-  falls through to another tier for it.
-  Until the L3 refill of the epoch log is deployed, a lost record or a REPLACED generation is ended
-  only by restarting the process (a first sight).
-- A commit whose rows would make a record past 256 KiB is recorded
-  as the whole table. Pods, the registry, the hub and the gateway are granted `{ns}-epoch-changes`
-  beside `{ns}-epochs`.
+  falls through to another tier for it. A lost log is put back by the change-note keeper
+  (`threetears.core.collections.change_notes`) from the notes every write leaves in L3 in its own
+  transaction, for every table. The restored log is a NEW incarnation that names the lost one and the
+  notes' floor: a mark at or past the floor is carried to the restored log's start and walks every
+  restored record (each noted key once), so it catches up; an older mark is behind (`record_lost`)
+  until it restarts (a first sight).
+- A commit whose rows would make a record past 256 KiB is recorded as several consecutive keyed
+  records, its epoch the last; never as the whole table. Pods, the registry, the hub and the gateway
+  are granted `{ns}-epoch-changes` beside `{ns}-epochs`.
 
-**Still owed, in the same release.** The L2-first write path (a write lands in NATS and that is the
-commit; the saver persists row and epoch log to L3; L3 refills the epoch log in L2, which is what
-ends a REPLACED or lost-record "behind"). The hub broker carrying each commit's rows, so a pod's
-writes are recorded (a pod's `BrokerGenerationSource` records nothing today). The write-mark
-reconciler's and migrations' whole-table records become row records once the write path names
-their rows. Declarations on every collection (hub, SDK), the per-commit write-cost bench, and a
-pre-full gauge on the change log (it needs a bucket-usage read in `threetears.nats.kv`).
+**Done (2026-11-08).** The write-mark reconciler names the rows of a missed write: every committed write to a
+noted table leaves a change note with its keys in L3 (`threetears.core.collections.change_notes`), and the
+reconciler reads the marked table's notes since its oldest mark (`noted_rows_since`) and records a row-level
+epoch. It records the whole table only when a note does (a truncate, a file load), under that note's tenant,
+which covers that tenant's rows alone. When the notes cannot say (the coverage starts after the mark, no note,
+more than 10 000 rows, no ring) it records keys unknown, never the whole table (owner's ruling, 2026-11-09: a
+missed epoch never drops a table; followers are behind on it until they restart), each said at WARNING and
+counted on `collection_write_marks_keys_unknown_total{reason}`.
+
+**Still owed.** Migrations' whole-table records become row records once the migration path names their
+rows. Declarations on every collection (hub, SDK).
 
 ### The Epoch Is the Change Log's Sequence (Owner, 2026-11-08)
 
@@ -1470,14 +1477,19 @@ The write-cost bench (PR #1122) showed the per-table counter key failing at 32 c
 change log, `{ns}-epoch-changes`, is one memory stream (KV-shaped, every key keeping its history); an
 advance appends one record under the table's key with `Nats-Msg-Id`, and the sequence the stream gives
 it is the epoch. A token is `{incarnation}:{sequence}`; the incarnation is the log's stream metadata,
-minted when it is declared and kept by `restore_epochs`, so a mark survives the broker losing the log
-once the refiller puts it back at its old sequences.
+minted when it is declared. A restore from the change notes (owner, 2026-11-08: "the ZIL design") mints
+a new one that continues the lost one from the notes' floor, so a mark at or past it survives the broker
+losing the log.
 
 A table's sequences have other tables' between them, so a follower walks the table's records after its
 mark (`changes_after`, by next-by-subject reads). A gap is known only where the log cannot vouch for the
 range: its oldest record is newer than the mark's next sequence (retention), or the log is absent or of
-another incarnation. A table whose own newest record aged out reads as `:0` and its follower as current:
-nothing distinguishes "no write since the mark" from "written and aged out" once retention has passed;
-the L3 epoch log is what covers a partition longer than retention. Records carry no `prev`: knowing it
+another incarnation. A table whose own
+newest record aged out reads as `:0`. Owner ruling (2026-11-08): a gap past retention is behind, never
+current. A follower that judges a table the log holds nothing of after its mark moves its mark with the
+log (`quiet_after`), so it stays inside retention; one whose mark the log no longer reaches is behind
+(`aged_out`): serving, logged, counted, never dropping. A pod that only watches keys runs the quiet pass
+(`quiet_marks_tick`, from `TableFollower`) every quarter of the log's retention, reading only NATS, so a
+quiet table's mark never ages out. Records carry no `prev`: knowing it
 would take a compare-and-swap on the table's subject, which is the contention this removes.
 

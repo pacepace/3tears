@@ -33,6 +33,7 @@ from threetears.core.collections.schema_backed import (
 )
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 pytestmark = pytest.mark.integration
 
@@ -47,6 +48,7 @@ _SCHEMA = TableSchema(
         Column("votes", BIGINT_TYPE, nullable=True),
     ],
     on_conflict="update",
+    l1_eviction=TEST_L1_TABLE,
 )
 
 
@@ -174,9 +176,12 @@ _DOCS = TableSchema(
     primary_key=("doc_id", "shape"),
     columns=[Column("doc_id", STRING_TYPE), Column("shape", JSONB_TYPE)],
     on_conflict="update",
+    l1_eviction=TEST_L1_TABLE,
 )
 
 
+# PostgreSQL only: YugabyteDB holds no JSONB key column (FeatureNotSupportedError), so no such table exists there
+@pytest.mark.postgres_only
 async def test_a_jsonb_key_column_held_fixed_deletes_the_keys_named(pool: asyncpg.Pool, db_container: str) -> None:
     await pool.execute("CREATE TABLE docs (doc_id TEXT, shape JSONB, PRIMARY KEY (doc_id, shape))")
     for doc, kind in (("d1", 1), ("d2", 1), ("d3", 1), ("d1", 2)):

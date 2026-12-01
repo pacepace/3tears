@@ -7,6 +7,7 @@ under the export's own prefix) hold exactly that many. Every way that can fail i
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
@@ -22,11 +23,13 @@ import pyarrow.parquet as pq
 import pytest
 from pydantic import BaseModel
 
+from threetears.core.keyed import ROW_HASH_COLUMN, Dialect, HashColumn, row_hash_selected
 from threetears.datasources.export import ExportRefusedError
 from threetears.datasources.export_read import (
     ExportNotDeletedError,
     IncompleteExportError,
     export_part,
+    export_part_arrow,
     export_select,
     read_export,
 )
@@ -89,7 +92,7 @@ def _result(row_count: int) -> DatasourceExportResult:
     )
 
 
-_ROWS = [
+_ROWS: list[dict[str, Any]] = [
     {"race": "s1", "votes": Decimal("10.500000000000"), "at": datetime(2026, 11, 3, 12, tzinfo=UTC)},
     {"race": "s2", "votes": None, "at": datetime(2026, 11, 3, 13, tzinfo=UTC)},
     {"race": "s3", "votes": Decimal("0E-12"), "at": None},
@@ -106,6 +109,18 @@ from threetears.nats.subjects import set_default_namespace
 
 set_default_namespace("3tears")
 dataset_before = "pyarrow.dataset" in sys.modules
+loaded_before = set(sys.modules)
+dataset_calls = []
+if dataset_before:
+    # imported at startup (core.shared_arrow, on the main thread, as the no-lazy-imports rule has it): the read
+    # must still never go through it. pq.read_table opens its files through pyarrow.dataset.dataset
+    import pyarrow.dataset as ds
+
+    def _refused(*args, **kwargs):
+        dataset_calls.append(1)
+        raise RuntimeError("the read went through the dataset machinery")
+
+    ds.dataset = _refused
 sink = io.BytesIO()
 pq.write_table(pa.Table.from_pylist([{"race": "s1", "votes": Decimal("1.5")}]), sink)
 key, prefix, bucket = "p/0000_part_00.parquet", "p/", "b"
@@ -124,7 +139,12 @@ rows = asyncio.run(
     read_export(Store(), DatasourceExportResult(row_count=1, bucket=bucket, object_prefix=prefix, manifest_path="p/manifest"), bucket=bucket)
 )
 assert rows == [{"race": "s1", "votes": Decimal("1.5")}], rows
-print(json.dumps({"before": dataset_before, "after": "pyarrow.dataset" in sys.modules}))
+print(json.dumps({
+    "before": dataset_before,
+    "after": "pyarrow.dataset" in sys.modules,
+    "imported_by_the_read": sorted(n for n in set(sys.modules) - loaded_before if n.startswith("pyarrow")),
+    "dataset_calls": len(dataset_calls),
+}))
 """
 
 
@@ -132,10 +152,14 @@ def test_a_parquet_file_is_read_natively_never_through_the_dataset_machinery() -
     """an export's files are read with the native parquet reader over their bytes: the dataset machinery a
     ``pq.read_table`` goes through is never imported (its first import, on a reader thread, holds the interpreter
     lock), and no read calls back into a Python file object. Six threads reading an export's files at once that way
-    held the event loop 0.1 s (cobalt prod, 2026-10-31)."""
+    held the event loop 0.1 s (cobalt prod, 2026-10-31). Where startup already imported pyarrow.dataset (core's
+    shared_arrow does, on the main thread, when duckdb is installed: no lazy imports), the read still imports nothing
+    of pyarrow's and never calls the dataset machinery, which is refused for the read."""
     done = subprocess.run([sys.executable, "-c", _FIRST_READ], capture_output=True, text=True, check=True)  # noqa: S603
     seen = json.loads(done.stdout.strip().splitlines()[-1])
-    assert seen == {"before": False, "after": False}, seen
+    assert seen["after"] == seen["before"], seen
+    assert seen["imported_by_the_read"] == [], seen
+    assert seen["dataset_calls"] == 0, seen
 
 
 class TestReadExport:
@@ -262,6 +286,92 @@ class TestExportPart:
         )
 
     @pytest.mark.asyncio
+    async def test_a_part_read_with_its_row_hash_is_fingerprinted_over_its_plain_columns(self) -> None:
+        """Flips if export_part refuses a Selected column, or hands it to the fingerprint (the hub checks its key
+        columns as identifiers), or exports the plain columns without it."""
+        hashed = row_hash_selected([HashColumn("race")], Dialect.REDSHIFT, alias=None)
+        client = _Client([_print(3), _print(3)], exported=3)
+        await export_part(
+            client,  # type: ignore[arg-type]
+            _Store(_export([_ROWS])),
+            "warehouse",
+            relation="reporting_prod.results",
+            columns=["race", "votes", hashed],
+            where={"state": "VA"},
+            destination="enr/r1/VA",
+            bucket=_BUCKET,
+        )
+        prints = [kwargs for kind, kwargs in client.calls if kind == "fingerprint"]
+        assert [found["key"] for found in prints] == [["race", "votes"], ["race", "votes"]]
+        ((select, _),) = [answer for kind, answer in client.calls if kind == "export"]
+        assert select.startswith(f'SELECT race, votes, {hashed.expression} AS "{ROW_HASH_COLUMN}" FROM ')
+
+    @pytest.mark.asyncio
+    async def test_a_part_read_as_arrow_is_proven_and_deleted_as_its_dict_read_is(self) -> None:
+        """Flips if export_part_arrow skips a fingerprint or the delete, or answers other rows than export_part."""
+        client = _Client([_print(3), _print(3)], exported=3)
+        table = await export_part_arrow(
+            client,  # type: ignore[arg-type]
+            _Store(_export([_ROWS])),
+            "warehouse",
+            relation="reporting_prod.results",
+            columns=["race", "votes", "at"],
+            where={"state": "VA"},
+            destination="enr/r1/VA",
+            bucket=_BUCKET,
+        )
+        assert table.to_pylist() == _ROWS
+        assert [kind for kind, _ in client.calls] == ["fingerprint", "export", "fingerprint", "delete"]
+
+    @pytest.mark.asyncio
+    async def test_a_part_read_as_arrow_from_several_files_is_one_table_of_the_rows_export_part_answers(self) -> None:
+        """Flips if a file is missed, the files are joined out of the manifest's order, files whose decimals differ in
+        precision are refused, or a value is typed otherwise than export_part answers it."""
+        objects = _export([_ROWS[:2], _ROWS[2:]])
+        table = await export_part_arrow(
+            _Client([_print(3), _print(3)], exported=3),  # type: ignore[arg-type]
+            _Store(objects),
+            "warehouse",
+            relation="reporting_prod.results",
+            columns=["race", "votes", "at"],
+            where={"state": "VA"},
+            destination="enr/r1/VA",
+            bucket=_BUCKET,
+        )
+        assert isinstance(table, pa.Table)
+        assert table.to_pylist() == await _part(_Client([_print(3), _print(3)], exported=3), _Store(objects)) == _ROWS
+
+    @pytest.mark.asyncio
+    async def test_a_part_read_as_arrow_short_of_the_warehouses_count_is_refused(self) -> None:
+        with pytest.raises(IncompleteExportError, match="hold 2 rows"):
+            await export_part_arrow(
+                _Client([_print(3), _print(3)], exported=3),  # type: ignore[arg-type]
+                _Store(_export([_ROWS[:2]], counts=False)),
+                "warehouse",
+                relation="reporting_prod.results",
+                columns=["race", "votes", "at"],
+                where={"state": "VA"},
+                destination="enr/r1/VA",
+                bucket=_BUCKET,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_part_read_as_arrow_that_moved_during_the_export_is_refused_and_deleted(self) -> None:
+        client = _Client([_print(3, "a"), _print(3, "b")], exported=3)
+        with pytest.raises(IncompleteExportError, match="changed while it was exported"):
+            await export_part_arrow(
+                client,  # type: ignore[arg-type]
+                _Store(_export([_ROWS])),
+                "warehouse",
+                relation="reporting_prod.results",
+                columns=["race", "votes", "at"],
+                where={"state": "VA"},
+                destination="enr/r1/VA",
+                bucket=_BUCKET,
+            )
+        assert client.calls[-1] == ("delete", "enr/r1/VA")
+
+    @pytest.mark.asyncio
     async def test_a_part_that_moved_during_the_export_is_refused(self) -> None:
         client = _Client([_print(3, "a"), _print(3, "b")], exported=3)
         with pytest.raises(IncompleteExportError, match="changed while it was exported"):
@@ -286,6 +396,16 @@ class TestExportSelect:
             export_select("s.t", ["a, (SELECT 1)"])
         with pytest.raises(ExportRefusedError):
             export_select("s.t", ["a"], {"state": "VA\\"})
+
+    def test_a_selected_expression_is_exported_under_its_name(self) -> None:
+        """Flips if a Selected column (a row's hash) is refused, quoted as one identifier, or loses its name, or if
+        an export of expressions alone (nothing a fingerprint could cover) is taken."""
+        hashed = row_hash_selected([HashColumn("votes")], Dialect.REDSHIFT, alias=None)
+        assert export_select("s.t", ["a", hashed], {"state": "VA"}) == (
+            f"SELECT a, {hashed.expression} AS \"{ROW_HASH_COLUMN}\" FROM s.t WHERE state = 'VA'"
+        )
+        with pytest.raises(ValueError, match="as written"):
+            export_select("s.t", [hashed])
 
 
 # parity-exempt: NatsClient subset for the export client unit test; the client reaches NATS through the typed request form alone
@@ -356,6 +476,47 @@ class TestTheExportIsTheOneAskedFor:
 
 
 class TestDeleteAfterLoad:
+    @pytest.mark.asyncio
+    async def test_a_part_cancelled_while_the_export_is_asked_is_deleted_at_once_without_waiting_for_the_hub(
+        self,
+    ) -> None:
+        """Flips if a cancel landing while the hub still writes leaves the export, or waits for the hub's UNLOAD.
+
+        As on the bus, the cancel stops only the caller's wait: the hub goes on and answers. The delete is asked at
+        once and the hub runs it when its UNLOAD ends, so the cancel is raised while the hub is still held.
+        """
+        asking, answer = asyncio.Event(), asyncio.Event()
+
+        class _HeldHub(_Client):
+            async def export(self, datasource: str, select: str, *, destination: str) -> DatasourceExportResult:
+                async def hub() -> DatasourceExportResult:
+                    asking.set()
+                    await answer.wait()
+                    return await _Client.export(self, datasource, select, destination=destination)
+
+                self.running = asyncio.ensure_future(hub())
+                return await asyncio.shield(self.running)
+
+        client = _HeldHub([_print(3), _print(3)], exported=3)
+        task = asyncio.create_task(_part(client, _Store(_export([_ROWS]))))
+        await asking.wait()
+        task.cancel()
+        for _ in range(100):  # passes of the loop with the hub held, never a timer
+            if task.done():
+                break
+            await asyncio.sleep(0)
+        settled = task.done()
+        answer.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait({client.running})
+
+        assert settled, "the cancel waited for the hub's answer"
+        # the held hub records its export as it answers: the delete was asked before that
+        assert [kind for kind, _ in client.calls] == ["fingerprint", "delete", "export"], (
+            "the export was left, or its delete waited for the hub's answer"
+        )
+
     @pytest.mark.asyncio
     async def test_a_refused_export_is_deleted_and_its_refusal_logged(self, caplog: pytest.LogCaptureFixture) -> None:
         """delete after load, no timer (Pace's ruling): a refusal keeps no copy of the rows either."""
