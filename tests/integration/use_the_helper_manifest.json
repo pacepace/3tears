@@ -2081,11 +2081,21 @@
    "customer_id"
   ],
   "function": "RoleCollection.get_many",
-  "helper": "read_by",
-  "line": 1263,
+  "helper": "keyset_rows",
+  "line": 1303,
   "method": "fetch",
-  "new_call": "read_by(self.l3_pool, 'roles', by={'role_id': AnyOf(list(role_ids), cast='uuid')}, columns=('role_id', 'name', 'permissions', 'is_builtin', 'customer_id'), records=True)",
+  "new_call": "keyset_rows(self.l3_pool, 'roles', columns=('role_id', 'name', 'permissions', 'is_builtin', 'customer_id'), by={'role_id': AnyOf(list(role_ids), cast='uuid')}, order=(Sort('role_id', 'uuid'),), page=RAIL_PAGE)",
   "old_sql": "\n                SELECT role_id, name, permissions, is_builtin, customer_id\n                  FROM roles\n                 WHERE role_id = ANY($1::uuid[])\n                ",
+  "order": [
+   {
+    "cast": "uuid",
+    "column": "role_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   }
+  ],
+  "page": "RAIL_PAGE",
   "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
   "pins": [
    {
@@ -2097,9 +2107,16 @@
     "params": []
    }
   ],
+  "read": [
+   "role_id",
+   "name",
+   "permissions",
+   "is_builtin",
+   "customer_id"
+  ],
   "returning": [],
   "sets": [],
-  "shape": "point",
+  "shape": "rows",
   "table": "roles"
  },
  {
@@ -2375,11 +2392,28 @@
   ],
   "columns": null,
   "function": "GroupCollection.get_many",
-  "helper": "read_by",
-  "line": 788,
+  "helper": "keyset_rows",
+  "line": 763,
   "method": "fetch",
-  "new_call": "read_by(self.l3_pool, 'groups', by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'group_id': AnyOf(list(group_ids), cast='uuid')}, records=True)",
+  "new_call": "keyset_rows(self.l3_pool, 'groups', columns=_every_column('groups'), by={'row_scope': AnyOf(('platform', 'customer'), cast=None), 'group_id': AnyOf(list(group_ids), cast='uuid')}, order=(Sort('group_id', 'uuid'), Sort('row_scope')), page=RAIL_PAGE)",
   "old_sql": "SELECT * FROM groups WHERE row_scope IN ('platform', 'customer') AND group_id = ANY($1::uuid[])",
+  "order": [
+   {
+    "cast": "uuid",
+    "column": "group_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   },
+   {
+    "cast": "text",
+    "column": "row_scope",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   }
+  ],
+  "page": "RAIL_PAGE",
   "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
   "pins": [
    {
@@ -2402,9 +2436,19 @@
     "params": []
    }
   ],
+  "read": [
+   "row_scope",
+   "group_id",
+   "customer_id",
+   "name",
+   "description",
+   "date_created",
+   "date_updated",
+   "epoch"
+  ],
   "returning": [],
   "sets": [],
-  "shape": "point",
+  "shape": "rows",
   "table": "groups"
  },
  {
@@ -2508,11 +2552,21 @@
   ],
   "columns": null,
   "function": "NamespaceCollection.get_many",
-  "helper": "read_by",
-  "line": 2876,
+  "helper": "keyset_rows",
+  "line": 2908,
   "method": "fetch",
-  "new_call": "read_by(self.l3_pool, 'namespaces', by={'namespace_id': AnyOf(list(namespace_ids), cast='uuid')}, records=True)",
+  "new_call": "keyset_rows(self.l3_pool, 'namespaces', columns=_every_column('namespaces'), by={'namespace_id': AnyOf(list(namespace_ids), cast='uuid')}, order=(Sort('namespace_id', 'uuid'),), page=RAIL_PAGE)",
   "old_sql": "SELECT * FROM namespaces WHERE namespace_id = ANY($1::uuid[])",
+  "order": [
+   {
+    "cast": "uuid",
+    "column": "namespace_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   }
+  ],
+  "page": "RAIL_PAGE",
   "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
   "pins": [
    {
@@ -2524,9 +2578,31 @@
     "params": []
    }
   ],
+  "read": [
+   "row_scope",
+   "namespace_id",
+   "name",
+   "namespace_type",
+   "owner_agent_id",
+   "owner_namespace",
+   "owner_namespace_id",
+   "customer_id",
+   "schema_name",
+   "metadata",
+   "tool_eligible",
+   "skill_eligible",
+   "face_api",
+   "face_mcp",
+   "face_platform_tool",
+   "face_rest",
+   "face_rest_declaration",
+   "date_created",
+   "date_updated",
+   "epoch"
+  ],
   "returning": [],
   "sets": [],
-  "shape": "point",
+  "shape": "rows",
   "table": "namespaces"
  },
  {
@@ -2616,11 +2692,35 @@
    "scope_namespace_name"
   ],
   "function": "RoleAssignmentCollection.load_for_groups",
-  "helper": "read_by",
-  "line": 121,
+  "helper": "keyset_rows",
+  "line": 1753,
   "method": "fetch",
-  "new_call": "read_by(self.l3_pool, 'role_assignments', by={'group_id': AnyOf(list(group_ids), cast='uuid')}, columns=('row_scope', 'assignment_id', 'role_id', 'group_id', 'scope_type', 'scope_namespace_id', 'scope_namespace_type', 'scope_customer_id', 'scope_namespace_name'), records=True)",
+  "new_call": "keyset_rows(self.l3_pool, 'role_assignments', columns=('row_scope', 'assignment_id', 'role_id', 'group_id', 'scope_type', 'scope_namespace_id', 'scope_namespace_type', 'scope_customer_id', 'scope_namespace_name'), by={'group_id': AnyOf(list(group_ids), cast='uuid')}, order=GRANTS_OF_GROUP_ORDER, page=RAIL_PAGE)",
   "old_sql": "SELECT row_scope, assignment_id, role_id, group_id, scope_type, scope_namespace_id, scope_namespace_type, scope_customer_id, scope_namespace_name FROM role_assignments WHERE group_id = ANY($1::uuid[])",
+  "order": [
+   {
+    "cast": "uuid",
+    "column": "group_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   },
+   {
+    "cast": "text",
+    "column": "scope_type",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   },
+   {
+    "cast": "uuid",
+    "column": "assignment_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   }
+  ],
+  "page": "RAIL_PAGE",
   "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
   "pins": [
    {
@@ -2632,14 +2732,25 @@
     "params": []
    }
   ],
+  "read": [
+   "row_scope",
+   "assignment_id",
+   "role_id",
+   "group_id",
+   "scope_type",
+   "scope_namespace_id",
+   "scope_namespace_type",
+   "scope_customer_id",
+   "scope_namespace_name"
+  ],
   "returning": [],
   "sets": [],
-  "shape": "point",
+  "shape": "rows",
   "table": "role_assignments"
  },
  {
   "args": [
-   "[group_id]"
+   "group_id"
   ],
   "columns": [
    "row_scope",
@@ -2653,25 +2764,47 @@
    "scope_namespace_name"
   ],
   "function": "GroupCollection.read_cascade",
-  "helper": "read_by",
-  "line": 121,
+  "helper": "keyset_rows",
+  "line": 523,
   "method": "fetch",
-  "new_call": "read_by(self.l3_pool, 'role_assignments', by={'group_id': AnyOf([group_id], cast='uuid')}, columns=('row_scope', 'assignment_id', 'role_id', 'group_id', 'scope_type', 'scope_namespace_id', 'scope_namespace_type', 'scope_customer_id', 'scope_namespace_name'), records=True)",
-  "old_sql": "SELECT row_scope, assignment_id, role_id, group_id, scope_type, scope_namespace_id, scope_namespace_type, scope_customer_id, scope_namespace_name FROM role_assignments WHERE group_id = ANY($1::uuid[])",
+  "new_call": "keyset_rows(pool, 'role_assignments', columns=('row_scope', 'assignment_id', 'scope_type'), by={'group_id': group_id}, order=(Sort('scope_type'), Sort('assignment_id', 'uuid')), page=_CASCADE_PAGE)",
+  "old_sql": "SELECT row_scope, assignment_id, role_id, group_id, scope_type, scope_namespace_id, scope_namespace_type, scope_customer_id, scope_namespace_name FROM role_assignments WHERE group_id = $1",
+  "order": [
+   {
+    "cast": "text",
+    "column": "scope_type",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   },
+   {
+    "cast": "uuid",
+    "column": "assignment_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   }
+  ],
+  "page": "_CASCADE_PAGE",
   "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
   "pins": [
    {
-    "cast": "uuid",
+    "cast": null,
     "column": "group_id",
-    "kind": "any",
+    "kind": "param",
     "literal": null,
     "param": 1,
     "params": []
    }
   ],
+  "read": [
+   "row_scope",
+   "assignment_id",
+   "scope_type"
+  ],
   "returning": [],
   "sets": [],
-  "shape": "point",
+  "shape": "rows",
   "table": "role_assignments"
  },
  {
@@ -2686,11 +2819,35 @@
    "customer_id"
   ],
   "function": "GroupMemberCollection._load_naming",
-  "helper": "read_by",
-  "line": 157,
+  "helper": "keyset_rows",
+  "line": 906,
   "method": "fetch",
-  "new_call": "read_by(self.l3_pool, 'group_members', by={'member_type': member_type, 'member_id': AnyOf(list(member_ids), cast='uuid')}, columns=('group_id', 'member_type', 'member_id', 'customer_id'), records=True)",
+  "new_call": "keyset_rows(self.l3_pool, 'group_members', columns=('group_id', 'member_type', 'member_id', 'customer_id', 'id'), by={'member_type': member_type, 'member_id': AnyOf(list(member_ids), cast='uuid')}, order=(Sort('member_id', 'uuid'), Sort('group_id', 'uuid'), Sort('id', 'uuid')), page=RAIL_PAGE)",
   "old_sql": "SELECT group_id, member_type, member_id, customer_id FROM group_members WHERE member_type = $1 AND member_id = ANY($2::uuid[])",
+  "order": [
+   {
+    "cast": "uuid",
+    "column": "member_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   },
+   {
+    "cast": "uuid",
+    "column": "group_id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   },
+   {
+    "cast": "uuid",
+    "column": "id",
+    "descending": false,
+    "nullable": false,
+    "nulls": null
+   }
+  ],
+  "page": "RAIL_PAGE",
   "path": "packages/agent/acl/src/threetears/agent/acl/collections.py",
   "pins": [
    {
@@ -2710,9 +2867,16 @@
     "params": []
    }
   ],
+  "read": [
+   "group_id",
+   "member_type",
+   "member_id",
+   "customer_id",
+   "id"
+  ],
   "returning": [],
   "sets": [],
-  "shape": "point",
+  "shape": "rows",
   "table": "group_members"
  },
  {

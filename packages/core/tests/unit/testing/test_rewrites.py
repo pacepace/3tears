@@ -4,6 +4,7 @@ in each repo's generated equivalence test."""
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from threetears.core.testing.rewrites import (
     CatalogTable,
     assert_source_says,
     entry_id,
+    record_paged,
 )
 from threetears.core.testing.same_results import Seeded
 
@@ -334,3 +336,135 @@ def test_the_source_check_refuses_a_stamping_call_setting_otherwise(tmp_path: Pa
     root = _module(tmp_path, f"        await update_keyed(conn, 'agents', values={values}, by={{'id': agent_id}})\n")
     with pytest.raises(AssertionError, match="as the manifest records it"):
         assert_source_says(root, _WRITE)
+
+
+#: a whole read's entry, as the rewrite recorded it, whose call the module has since paged (``record_paged``)
+_WHOLE: dict[str, Any] = {
+    "path": "",
+    "function": "Reader.many",
+    "table": "grants",
+    "helper": "read_by",
+    "shape": "point",
+    "method": "fetch",
+    "line": 3,
+    "columns": ["grant_id", "role_id"],
+    "old_sql": "SELECT grant_id, role_id FROM grants WHERE group_id = ANY($1::uuid[])",
+    "pins": [{"column": "group_id", "kind": "any", "cast": "uuid", "param": 1, "literal": None, "params": []}],
+    "args": ["list(group_ids)"],
+    "new_call": "read_by(conn, 'grants', by={'group_id': AnyOf(list(group_ids), cast='uuid')}, records=True)",
+    "returning": [],
+    "sets": [],
+}
+
+#: the paged module's head: a sort constant of its own, and a call naming its columns
+_PAGED_HEAD = (
+    "from threetears.core.keyed import AnyOf, Sort, keyset_rows\n"
+    "ORDER = (Sort('group_id', 'uuid'), Sort('grant_id', 'uuid'))\n"
+    "PAGE = 2\n"
+    "def columns():\n"
+    "    return ('grant_id', 'role_id', 'group_id')\n"
+)
+
+
+def _paged_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str) -> dict[str, Any]:
+    """a module under ``src/`` (importable: the source check evaluates its constants there) whose ``Reader.many``
+    makes ``call``; the whole-read entry pointed at it."""
+    (tmp_path / "src").mkdir(exist_ok=True)
+    # a name of its own in the process (the test's directory, and the modules already written there)
+    directory = re.sub(r"\W", "_", tmp_path.name)
+    name = f"paged_{directory}_{len(list((tmp_path / 'src').iterdir()))}"
+    (tmp_path / "src" / f"{name}.py").write_text(
+        f"{_PAGED_HEAD}class Reader:\n    async def many(self, conn, group_ids, group_id):\n        return await {call}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path / "src"))
+    return {**_WHOLE, "path": f"src/{name}.py"}
+
+
+_PAGED_CALL = (
+    "keyset_rows(conn, 'grants', columns=columns(), by={'group_id': AnyOf(list(group_ids), cast='uuid')},"
+    " order=ORDER, page=PAGE)"
+)
+
+
+def test_a_paged_call_is_recorded_as_the_rows_it_reads_and_its_source_check_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if ``record_paged`` stops recording a read_by call since paged through keyset_rows as the columns, sort
+    and page the module's names come to (keeping the old statement and its pins), or the source check misses it."""
+    entry = _paged_module(tmp_path, monkeypatch, _PAGED_CALL)
+    paged = record_paged(tmp_path, entry)
+    assert isinstance(paged, dict), paged
+    assert paged["shape"] == "rows" and paged["helper"] == "keyset_rows"
+    assert paged["old_sql"] == _WHOLE["old_sql"] and paged["pins"] == _WHOLE["pins"]
+    assert paged["read"] == ["grant_id", "role_id", "group_id"]
+    assert [term["column"] for term in paged["order"]] == ["group_id", "grant_id"]
+    assert paged["order"][0] == {
+        "column": "group_id",
+        "cast": "uuid",
+        "descending": False,
+        "nullable": False,
+        "nulls": None,
+    }
+    assert paged["page"] == "PAGE"
+    assert_source_says(tmp_path, paged)
+
+
+def test_a_one_element_any_now_bound_as_its_element_restates_the_statement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a pin recorded ``= ANY($1::uuid[])`` over ``[group_id]`` and now written ``group_id`` is not restated
+    as ``= $1`` bound to ``group_id`` (the same rows), or is restated for any other argument."""
+    entry = _paged_module(tmp_path, monkeypatch, _PAGED_CALL.replace("AnyOf(list(group_ids), cast='uuid')", "group_id"))
+    paged = record_paged(tmp_path, {**entry, "args": ["[group_id]"]})
+    assert isinstance(paged, dict), paged
+    assert paged["old_sql"] == "SELECT grant_id, role_id FROM grants WHERE group_id = $1"
+    assert paged["args"] == ["group_id"]
+    assert paged["pins"][0]["kind"] == "param" and paged["pins"][0]["cast"] is None
+    assert_source_says(tmp_path, paged)
+    assert isinstance(record_paged(tmp_path, {**entry, "args": ["[other]"]}), str)
+
+
+@pytest.mark.parametrize(
+    ("call", "reason"),
+    [
+        (_PAGED_CALL.replace("order=ORDER", "order=ORDER, with_gone=True"), "writes"),
+        (_PAGED_CALL.replace("list(group_ids)", "list(other_ids)"), "not written as recorded"),
+        (_PAGED_CALL.replace("'grants'", "'roles'"), "0 keyset_rows calls"),
+        (_PAGED_CALL.replace("columns=columns()", "columns=('grant_id', 'role_id', 'name')"), "did not read"),
+        (_PAGED_CALL.replace("columns=columns()", "columns=cols"), "name a local"),
+    ],
+    ids=["with-gone", "other-argument", "other-table", "column-beyond-the-statement", "local-columns"],
+)
+def test_a_paged_call_reading_other_rows_or_columns_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str, reason: str
+) -> None:
+    """Flips if ``record_paged`` records a call reading gone rows, binding another argument, of another table, reading
+    a column the statement did not (no sort needs), or one whose columns it cannot know."""
+    entry = _paged_module(tmp_path, monkeypatch, call)
+    refused = record_paged(tmp_path, entry)
+    assert isinstance(refused, str) and reason in refused, refused
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        _PAGED_CALL.replace("order=ORDER", "order=(Sort('grant_id', 'uuid'),)"),
+        _PAGED_CALL.replace("order=ORDER", "order=(Sort('group_id'), Sort('grant_id', 'uuid'))"),
+        _PAGED_CALL.replace("page=PAGE", "page=3"),
+        _PAGED_CALL.replace("columns=columns()", "columns=('grant_id', 'role_id')"),
+        _PAGED_CALL.replace("order=ORDER", "order=ORDER, where=[]"),
+    ],
+    ids=["other-sort", "other-cast", "other-page", "other-columns", "a-where"],
+)
+def test_the_source_check_refuses_a_paged_call_other_than_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """Flips if the source check holds a paged entry to a keyset_rows call with another sort (a column or its cast),
+    page, columns or guard than the one recorded."""
+    entry = _paged_module(tmp_path, monkeypatch, _PAGED_CALL)
+    paged = record_paged(tmp_path, entry)
+    assert isinstance(paged, dict), paged
+    changed = _paged_module(tmp_path, monkeypatch, call)
+    with pytest.raises(AssertionError, match="as the manifest records it"):
+        assert_source_says(tmp_path, {**paged, "path": changed["path"]})

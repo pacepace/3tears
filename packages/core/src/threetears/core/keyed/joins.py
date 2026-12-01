@@ -116,6 +116,7 @@ async def read_reached(
     batch: int | None = None,
     depth: int | None = None,
     joins: Sequence[Joined] = (),
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """every row a walk of ``table``'s links reaches, each once: what a recursive statement walking them answered
     (``WITH RECURSIVE reached(node, path) AS (... UNION ALL SELECT s.<to>, ... JOIN reached r ON s.<on> = r.node
@@ -157,10 +158,15 @@ async def read_reached(
     :param joins: the tables each reached row is joined to, by its ``columns`` (a ``left`` join keeps a row none
         matches); only with ``depth``
     :ptype joins: Sequence[Joined]
+    :param limit: the most rows the one statement answers (``LIMIT``, written as its literal), in no promised order:
+        an answer of ``limit`` rows may hold only some of the walk's, and the caller reads them another way (a page at
+        a time). For a walk whose answer can pass the cap of a transport that cuts it (the NATS proxy's
+        :data:`~threetears.core.backends.protocol.L3_RAIL_ROW_CAP`); only with ``depth``; every row when None
+    :ptype limit: int | None
     :return: the rows reached, each its ``columns`` (and each join's), distinct, level by level
     :rtype: list[dict[str, Any]]
-    :raises ValueError: when ``start`` pins nothing, no column is answered, ``depth`` is under one, or ``joins`` come
-        without a ``depth``
+    :raises ValueError: when ``start`` pins nothing, no column is answered, ``depth`` is under one, ``joins`` or a
+        ``limit`` come without a ``depth``, or ``limit`` is under one
     """
     if not start:
         raise ValueError(f"a walk of {table} starts at the rows its pins name")
@@ -184,8 +190,11 @@ async def read_reached(
             depth=depth,
             joins=joins,
             guarded=guarded,
+            limit=limit,
         )
         return [dict(row) for row in await sent_by(conn).fetch(sql, *params)]
+    if limit is not None:
+        raise ValueError(f"a walk of {table} is limited only in one statement: give it a depth")
     if joins:
         raise ValueError(f"a walk of {table} joins what it reaches only in one statement: give it a depth")
     followed = dict(follow or {})
@@ -262,6 +271,7 @@ def _statement_key(
     follow: Mapping[str, Any] | None,
     depth: int,
     joins: Sequence[Joined],
+    limit: int | None = None,
 ) -> Hashable | None:
     """what a walk's statement text is written from: every argument as given, except the first rows' bound pins,
     held by their shape (:func:`_pin_shape`); None when a value is not hashable (an :class:`AnyOf` of a list).
@@ -285,6 +295,8 @@ def _statement_key(
         _mapping_key(follow),
         # each join's shape, computed once when it was built (Joined.shape), not rebuilt from its mappings a call
         joined,
+        type(limit),
+        limit,
     )
     try:
         hash(key)
@@ -307,6 +319,7 @@ def _held_statement(
     depth: int,
     joins: Sequence[Joined],
     guarded: frozenset[str] = frozenset(),
+    limit: int | None = None,
 ) -> tuple[str, list[Any]]:
     """:func:`_reached_statement`'s statement and binds, its text written once a call shape
     (:data:`_HELD_STATEMENTS`): the first rows' pins are bound first, so a held shape's binds are this call's
@@ -317,7 +330,7 @@ def _held_statement(
     :rtype: tuple[str, list[Any]]
     """
     shape = _statement_key(
-        table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins
+        table, start=start, on=on, to=to, columns=columns, by=by, follow=follow, depth=depth, joins=joins, limit=limit
     )
     key = None if shape is None else (shape, guarded)
     if key is None:
@@ -332,6 +345,7 @@ def _held_statement(
             depth=depth,
             joins=joins,
             guarded=guarded,
+            limit=limit,
         )
     pinned = by_conditions(start, alias="t")[1]
 
@@ -347,6 +361,7 @@ def _held_statement(
             depth=depth,
             joins=joins,
             guarded=guarded,
+            limit=limit,
         )
         return sql, tuple(params[len(pinned) :])
 
@@ -366,6 +381,7 @@ def _reached_statement(
     depth: int,
     joins: Sequence[Joined],
     guarded: frozenset[str] = frozenset(),
+    limit: int | None = None,
 ) -> tuple[str, list[Any]]:
     """the walk of :func:`read_reached` capped at ``depth`` levels, and what each reached row joins, as ONE statement::
 
@@ -397,12 +413,18 @@ def _reached_statement(
     its literal, in ``start``, ``by`` and ``follow`` alike: bound, PostgreSQL never cached the walk's generic plan and
     re-planned it every call (Pace's ruling 2026-11-16; the why and numbers at :class:`Const`).
 
+    With ``limit``, the statement answers at most that many rows (``LIMIT n``, the number written as its literal: a
+    code constant, as a :class:`~threetears.core.keyed.Const` pin is, so the plan PostgreSQL caches is the same for
+    every caller), in no promised order.
+
     :return: the statement and its binds
     :rtype: tuple[str, list[Any]]
-    :raises ValueError: when ``depth`` is under one
+    :raises ValueError: when ``depth`` or ``limit`` is under one
     """
     if isinstance(depth, bool) or depth < 1:
         raise ValueError(f"a walk of {table} walks at least one level, not {depth!r}")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+        raise ValueError(f"a walk of {table} answers at least one row, not {limit!r}")
     followed = dict(follow or {})
     read = list(dict.fromkeys([on, to, *followed, *columns]))
     level = quote_identifier("level")
@@ -442,7 +464,8 @@ def _reached_statement(
     # replaced fenced its grants the same way
     joined, laterals = lateral_joins(joins, params, fenced=True, guarded=guarded)
     selected = ", ".join([answered, *joined])
+    limited = "" if limit is None else f" LIMIT {int(limit)}"
     return (
-        f"{recursive} SELECT DISTINCT {selected} FROM (SELECT DISTINCT {distinct} FROM reached) AS r{laterals}",
+        f"{recursive} SELECT DISTINCT {selected} FROM (SELECT DISTINCT {distinct} FROM reached) AS r{laterals}{limited}",
         params,
     )

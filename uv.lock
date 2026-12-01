@@ -44,6 +44,7 @@ langchain-openrouter = "2026-09-22T05:00:00Z"
 claude-agent-sdk = "2026-09-30T20:00:00Z"
 3tears-datasources = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-agent-audit = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-tool-contract = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-agent-memory = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [manifest]
@@ -79,6 +80,7 @@ members = [
     "3tears-scheduled-jobs",
     "3tears-scrape",
     "3tears-search",
+    "3tears-tool-contract",
     "3tears-tool-schema",
 ]
 constraints = [
@@ -94,7 +96,7 @@ dev = [
     { name = "discord-py", specifier = ">=2.7" },
     { name = "duckdb", specifier = ">=1.1" },
     { name = "fastapi", specifier = ">=0.110" },
-    { name = "fastmcp", specifier = ">=3.4.2,<5" },
+    { name = "fastmcp", specifier = ">=4.0,<5" },
     { name = "freezegun", specifier = ">=1.5" },
     { name = "google-cloud-bigquery", specifier = ">=3.0" },
     { name = "httpx", specifier = ">=0.27" },
@@ -143,7 +145,7 @@ dev = [
 
 [[package]]
 name = "3tears"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -231,7 +233,7 @@ provides-extras = ["security", "http", "nats", "tracing", "socks", "duckdb", "ar
 
 [[package]]
 name = "3tears-agent-acl"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/acl" }
 dependencies = [
     { name = "3tears" },
@@ -261,7 +263,7 @@ provides-extras = ["follow"]
 
 [[package]]
 name = "3tears-agent-audit"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/audit" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -280,7 +282,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-identity"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/identity" }
 dependencies = [
     { name = "3tears" },
@@ -307,7 +309,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-intention"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/intention" }
 dependencies = [
     { name = "3tears" },
@@ -336,7 +338,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-knowledge"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/knowledge" }
 dependencies = [
     { name = "3tears" },
@@ -367,7 +369,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-memory"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/memory" }
 dependencies = [
     { name = "3tears" },
@@ -402,7 +404,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-skills"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/skills" }
 dependencies = [
     { name = "3tears" },
@@ -425,7 +427,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-tools"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/tools" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
@@ -437,6 +439,7 @@ dependencies = [
     { name = "3tears-nats", extra = ["client"] },
     { name = "3tears-observe" },
     { name = "3tears-search", extra = ["standalone"] },
+    { name = "3tears-tool-contract" },
     { name = "3tears-tool-schema" },
     { name = "httpx" },
     { name = "langchain-core" },
@@ -501,6 +504,7 @@ requires-dist = [
     { name = "3tears-search", extras = ["extract"], marker = "extra == 'all'", editable = "packages/search" },
     { name = "3tears-search", extras = ["extract"], marker = "extra == 'fetch'", editable = "packages/search" },
     { name = "3tears-search", extras = ["standalone"], editable = "packages/search" },
+    { name = "3tears-tool-contract", editable = "packages/tool-contract" },
     { name = "3tears-tool-schema", editable = "packages/tool-schema" },
     { name = "httpx" },
     { name = "langchain-core" },
@@ -531,7 +535,7 @@ provides-extras = ["calculator", "units", "fetch", "pdf", "docx", "xlsx", "visio
 
 [[package]]
 name = "3tears-agent-wake"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/wake" }
 dependencies = [
     { name = "3tears" },
@@ -569,7 +573,7 @@ provides-extras = ["prometheus"]
 
 [[package]]
 name = "3tears-agent-workspace"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/agent/workspace" }
 dependencies = [
     { name = "3tears" },
@@ -602,7 +606,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-backup"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/backup" }
 dependencies = [
     { name = "3tears" },
@@ -623,7 +627,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-channels"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/channels" }
 dependencies = [
     { name = "3tears" },
@@ -671,7 +675,7 @@ provides-extras = ["slack", "discord", "websocket", "webhook"]
 
 [[package]]
 name = "3tears-conversations"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/conversations" }
 dependencies = [
     { name = "3tears" },
@@ -692,7 +696,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-datasources"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/datasources" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -750,7 +754,7 @@ provides-extras = ["redshift", "tracing", "snowflake", "bigquery", "export", "de
 
 [[package]]
 name = "3tears-enforcement"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/enforcement" }
 dependencies = [
     { name = "3tears" },
@@ -772,7 +776,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "3tears-epoch"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/epoch" }
 dependencies = [
     { name = "3tears" },
@@ -793,7 +797,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-evals"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/evals" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -810,8 +814,8 @@ fastmcp = [
 [package.metadata]
 requires-dist = [
     { name = "3tears-interfaces", editable = "packages/interfaces" },
-    { name = "fastmcp", marker = "extra == 'fastmcp'", specifier = ">=3.4.2,<5" },
-    { name = "fastmcp-slim", marker = "extra == 'fastmcp'", specifier = ">=3.4.2,<5" },
+    { name = "fastmcp", marker = "extra == 'fastmcp'", specifier = ">=4.0,<5" },
+    { name = "fastmcp-slim", marker = "extra == 'fastmcp'", specifier = ">=4.0,<5" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.0" },
 ]
@@ -819,7 +823,7 @@ provides-extras = ["fastmcp"]
 
 [[package]]
 name = "3tears-geo"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/geo" }
 dependencies = [
     { name = "3tears", extra = ["arrow"] },
@@ -844,7 +848,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-iam"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/iam" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -896,12 +900,12 @@ provides-extras = ["core", "nats", "saml", "webauthn"]
 
 [[package]]
 name = "3tears-interfaces"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/interfaces" }
 
 [[package]]
 name = "3tears-langgraph"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/langgraph" }
 dependencies = [
     { name = "3tears" },
@@ -939,7 +943,7 @@ provides-extras = ["nats"]
 
 [[package]]
 name = "3tears-mcp"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/mcp" }
 dependencies = [
     { name = "3tears-observe" },
@@ -967,7 +971,7 @@ requires-dist = [
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "jsonschema", specifier = ">=4.20" },
-    { name = "mcp", specifier = ">=1.27,<3" },
+    { name = "mcp", specifier = ">=2.0,<3" },
     { name = "sqlalchemy", marker = "extra == 'grants'" },
     { name = "starlette", specifier = ">=0.40" },
     { name = "uuid-utils", marker = "extra == 'grants'" },
@@ -977,7 +981,7 @@ provides-extras = ["grants"]
 
 [[package]]
 name = "3tears-models"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/models" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -1036,7 +1040,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = ">=1.1" },
     { name = "langchain-openrouter", specifier = ">=0.2.9" },
     { name = "langchain-voyageai", marker = "extra == 'voyageai'", specifier = ">=0.3" },
-    { name = "mcp", marker = "extra == 'claude-cli'", specifier = ">=1.27,<3" },
+    { name = "mcp", marker = "extra == 'claude-cli'", specifier = ">=2.0,<3" },
     { name = "openrouter", specifier = ">=0.9.2,<1.0" },
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.20,<2" },
     { name = "prometheus-client", marker = "extra == 'prometheus'", specifier = ">=0.20" },
@@ -1047,7 +1051,7 @@ provides-extras = ["claude-cli", "tracing", "voyageai", "whisper", "image", "pro
 
 [[package]]
 name = "3tears-nats"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/nats" }
 dependencies = [
     { name = "3tears-observe" },
@@ -1071,7 +1075,7 @@ provides-extras = ["client"]
 
 [[package]]
 name = "3tears-object-store"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/object-store" }
 dependencies = [
     { name = "3tears" },
@@ -1096,7 +1100,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-observe"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/observe" }
 
 [package.optional-dependencies]
@@ -1142,7 +1146,7 @@ provides-extras = ["otel", "otel-http", "prometheus", "asgi"]
 
 [[package]]
 name = "3tears-registry"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/registry" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -1171,7 +1175,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-scheduled-jobs"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/scheduled-jobs" }
 dependencies = [
     { name = "3tears" },
@@ -1201,7 +1205,7 @@ provides-extras = ["prometheus"]
 
 [[package]]
 name = "3tears-scrape"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/scrape" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
@@ -1255,7 +1259,7 @@ provides-extras = ["reprobe", "hitl"]
 
 [[package]]
 name = "3tears-search"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/search" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -1288,8 +1292,30 @@ requires-dist = [
 provides-extras = ["standalone", "extract"]
 
 [[package]]
+name = "3tears-tool-contract"
+version = "0.96.0"
+source = { editable = "packages/tool-contract" }
+dependencies = [
+    { name = "3tears-observe" },
+    { name = "3tears-tool-schema" },
+]
+
+[package.optional-dependencies]
+mcp = [
+    { name = "3tears-mcp" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "3tears-mcp", marker = "extra == 'mcp'", editable = "packages/mcp" },
+    { name = "3tears-observe", editable = "packages/observe" },
+    { name = "3tears-tool-schema", editable = "packages/tool-schema" },
+]
+provides-extras = ["mcp"]
+
+[[package]]
 name = "3tears-tool-schema"
-version = "0.95.0"
+version = "0.96.0"
 source = { editable = "packages/tool-schema" }
 
 [[package]]
@@ -1848,23 +1874,8 @@ wheels = [
 
 [[package]]
 name = "beartype"
-version = "0.22.9"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version < '3.15'",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c7/94/1009e248bbfbab11397abca7193bea6626806be9a327d399810d523a07cb/beartype-0.22.9.tar.gz", hash = "sha256:8f82b54aa723a2848a56008d18875f91c1db02c32ef6a62319a002e3e25a975f", size = 1608866, upload-time = "2025-12-13T06:50:30.72Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/cc/18245721fa7747065ab478316c7fea7c74777d07f37ae60db2e84f8172e8/beartype-0.22.9-py3-none-any.whl", hash = "sha256:d16c9bbc61ea14637596c5f6fbff2ee99cbe3573e46a716401734ef50c3060c2", size = 1333658, upload-time = "2025-12-13T06:50:28.266Z" },
-]
-
-[[package]]
-name = "beartype"
 version = "0.23.1"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15'",
-]
 sdist = { url = "https://files.pythonhosted.org/packages/79/34/c0cfdaee9c796c8381439fed0fcab62810753b8b0adb1ec88fa7f41eaa5d/beartype-0.23.1.tar.gz", hash = "sha256:8b805f246b32931c74f2b321ea0939fe5bb2ff43c12a3eff19cc4c854b832e1d", size = 1993714, upload-time = "2026-10-11T05:36:55.251Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1c/cb/2f6aa982e2860c1156830db3da7f823b71784ed7d533ca289ea9b6c6347a/beartype-0.23.1-py3-none-any.whl", hash = "sha256:4461b4dc57e3fdd6c8a8464b22cf118002eea107c33e9fef651c69068ab3cce3", size = 1582101, upload-time = "2026-10-11T05:36:52.431Z" },
@@ -2561,7 +2572,7 @@ wheels = [
 [package.optional-dependencies]
 client = [
     { name = "authlib" },
-    { name = "beartype", version = "0.23.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
+    { name = "beartype", marker = "python_full_version >= '3.15'" },
     { name = "exceptiongroup" },
     { name = "httpx2" },
     { name = "mcp" },
@@ -2571,7 +2582,7 @@ client = [
 ]
 server = [
     { name = "authlib" },
-    { name = "beartype", version = "0.23.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
+    { name = "beartype", marker = "python_full_version >= '3.15'" },
     { name = "cyclopts" },
     { name = "exceptiongroup" },
     { name = "griffelib" },
@@ -4909,8 +4920,7 @@ name = "py-key-value-aio"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "beartype", version = "0.22.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
-    { name = "beartype", version = "0.23.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
+    { name = "beartype" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ca/99/c346e3474853801ec5ecf4c3ee60cfc6060327ebc31424df4e346620dde4/py_key_value_aio-0.4.6.tar.gz", hash = "sha256:267c03c3e24cb99d3097612f8a5cfd8e11785c6a2975e272db0e303ea1850bfd", size = 112876, upload-time = "2026-09-18T15:29:52.002Z" }
