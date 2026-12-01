@@ -241,6 +241,21 @@ class _Log:
         self.records[(table, token)] = EpochChange(table=table, token=token, whole_table=True, reason=RESET_REASON)
         return token
 
+    def intent(self, table: str, prefixes: list[dict[str, str]], delta_file: str, writer: str) -> str:
+        """a load's intent record: its file named unconfirmed on its prefixes before its first commit, beside the
+        loading writer's beat key (``EpochChange.unconfirmed_writer``)."""
+        token = self._next(table)
+        self.records[(table, token)] = EpochChange(
+            table=table,
+            token=token,
+            whole_table=True,
+            prefixes=prefixes,
+            delta_file=delta_file,
+            delta_file_unconfirmed=True,
+            unconfirmed_writer=writer,
+        )
+        return token
+
     async def change(self, table_name: str, token: str) -> EpochChange | None:
         return self.records.get((table_name, token))
 
@@ -1978,6 +1993,144 @@ async def test_a_reset_told_again_with_no_token_after_its_record_still_takes_the
         tables={
             _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
             _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), "inc:1"),
+        },
+    )
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+
+
+# --- a load's wait holds only its own states; past the held cap only those states wait (0.96.1) ----------------------
+#
+# Cobalt prod, 2026-12-01: every LSF load names its file unconfirmed in an intent record before its first commit.
+# Each such wait held every scope of the reports site and every change of its table, so back-to-back loads held
+# lsf_county_projections until it passed the cap (539,090 held changes at 03:54:39); the whole table's full it then
+# waited for never came, and the site's version never moved again.
+
+#: the loading writer's beat key an intent record names
+_LOADER = "hub-loader"
+
+
+def _intent(world: _World, table: str, state: str, rows: list[tuple[str, int, int]]) -> str:
+    """a load's intent record (``EpochChange.unconfirmed_writer``): its file saved and named unconfirmed on the
+    state's key prefix before the load's first commit, beside the loading writer's beat key; L3 not yet changed. Its
+    epoch."""
+    world.writes += 1
+    delta = TableDelta(name=table, types=_TYPES, key=_KEY)
+    delta.clears([{"state": state}])
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    delta_file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    token = world.log.intent(table, [{"state": state}], delta_file, _LOADER)
+    world.lock.commit(f"state:{state}")
+    return token
+
+
+async def test_a_loads_intent_wait_holds_only_the_states_its_record_names(_volume: Path) -> None:
+    """Flips if a load's wait for its unconfirmed file holds every scope of the label rather than the states its record
+    names: a state no load touches would stay at its old epoch for as long as any load of any state is in flight
+    (the reports site's 1,261 scopes, cobalt prod 2026-12-01)."""
+    world = _World(_volume)
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
+
+    world.write(_OTHER, [("IL", 9, 9)])
+    await world.follower.catch_up()
+
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp), f"labelled {stamp!r} while a load's file is unconfirmed"
+    assert "state:VA" in stamp.held, "the load's own state stays at the epoch the copy holds"
+    assert "state:IL" not in stamp.held, f"a state the load does not write is held: {sorted(stamp.held)}"
+    assert stamp.epoch("state:IL") == world.lock.epochs["state:IL"]
+    assert world.same(_OTHER)
+
+
+async def test_a_table_waiting_for_a_loads_file_keeps_applying_its_other_states(_volume: Path) -> None:
+    """Flips if a table waiting for a load's unconfirmed file holds every change of itself: a change of a state the
+    load does not write is never ordered against it, and held it grows with every load in flight until the held cap
+    (lsf_county_projections, 539,090 changes, cobalt prod 2026-12-01). The load's own state's changes stay held behind
+    its file, counted as the only ones held."""
+    world = _World(_volume)
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    world.write(_RESET, [("IL", 1, 777)])
+    world.write(_RESET, [("VA", 2, 888)])
+    await world.follower.catch_up()
+
+    copy = world.copy(_RESET)
+    assert ("IL", 1, 777) in copy, "a change of another state applies while the load's file waits"
+    assert ("VA", 2, 888) not in copy and ("VA", 2, 12) in copy, "a later change of the load's state stays held"
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
+    held = REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _RESET})
+    assert held == 1, f"only the load's state's change is held: {held}"
+    stamp = world.follower.status().stamp
+    assert isinstance(stamp, PartialStamp)
+    assert "state:VA" in stamp.held and "state:IL" not in stamp.held
+    assert world.l3.statements[_RESET] == 0
+
+
+class _StatesAsks:
+    """the writer's side as a copy asks it: a load's intent answered ``pending`` (its loader alive), and each ask for
+    some states of a table's full recorded and answered ``recovering``."""
+
+    def __init__(self) -> None:
+        self.states: list[tuple[str, frozenset[str], str]] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        return "pending"
+
+    async def full_of_states(self, table: str, states: frozenset[str], at: str) -> str:
+        self.states.append((table, states, at))
+        return "recovering"
+
+
+async def test_a_table_past_its_held_cap_waits_for_and_asks_for_only_the_states_it_held(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a table past its held cap waits for the whole table's full at or past the newest change heard: the
+    fold moves only the parts it folds, so a state nothing wrote since kept the table's oldest version below that bar
+    and the wait never ended (lsf_county_projections from 03:54:39 on, cobalt prod 2026-12-01). It must wait for only
+    the states the changes it forgot touched, judge the full by those states' parts, ask the writer to fold them, and
+    once reloaded hold what L3 holds, reading nothing from L3."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _StatesAsks()
+    world = _World(_volume, recreate=asks)
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    world.write(_RESET, [("IL", 1, 777)])
+    await world.follower.catch_up()
+    for geo in range(1, 5):
+        world.write(_RESET, [("VA", geo, 900 + geo)])
+        await world.follower.catch_up()
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET]
+    newest = f"inc:{world.log.count[_RESET]}"
+
+    for _ in range(500):
+        if world.follower.status().full_reach.get(_RESET) == ("state:VA",) and asks.states:
+            break
+        await asyncio.sleep(0.01)
+    assert world.follower.status().full_reach.get(_RESET) == ("state:VA",), world.follower.status().full_reach
+    assert asks.states[-1] == (_RESET, frozenset({"state:VA"}), newest), asks.states
+
+    # the writer folded VA past the newest change heard; IL's part stays at the version it was folded at
+    held = world.l3.held(_RESET)
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: FullTable(
+                version=newest,
+                parts=(
+                    write_full_part(_volume, _RESET, "state:VA", _part_rows([r for r in held if r[0] == "VA"]), newest),
+                    write_full_part(
+                        _volume, _RESET, "state:IL", _part_rows([("IL", i, 20 + i) for i in range(4)]), "inc:1"
+                    ),
+                ),
+            )
         },
     )
     await world.reloaded(_RESET)
