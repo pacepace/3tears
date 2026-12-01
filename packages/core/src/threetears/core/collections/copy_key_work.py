@@ -45,6 +45,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 __all__ = [
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
+    "heard_split",
     "INLINE_KEYS",
     "cleared_reach_job",
     "cleared_reach_of",
@@ -1733,6 +1734,48 @@ def heard_scope_counts(columns: Sequence[tuple[str, Any]]) -> tuple[tuple[str, i
             if scope is not None:
                 counted[str(scope)] += int(count)
     return tuple(sorted(counted.items()))
+
+
+def heard_split(
+    prefix: str, column: str, batches: Sequence[Any], deferred: Collection[str]
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """a table's batches heard split by scope: those of no ``deferred`` scope, and those of one, each batch kept as it
+    is (a reference, nothing copied) when its keys are all of one side, and cut in two only when they are not. Arrow
+    throughout, so a thread runs it with the interpreter lock mostly released.
+
+    Why (0.96.2, ``test_copy_start_budget``): a pass past :data:`~threetears.core.collections.copy_follower.PASS_STAGE_KEYS`
+    takes a state or two of a start's backlog, and took every key heard to the worker to leave the others pending
+    there: 6.7M keys at the first pass, all but 131,370 sent back, pass after pass. Stage time grew 0.4 s a million keys
+    left (1.0 s at the last pass, 4.2 s at the first) and was 111 s of the 130 s start. Split here, a pass takes only its
+    own states' keys.
+
+    :param prefix: the scope's prefix (``state:``)
+    :ptype prefix: str
+    :param column: the key column naming the scope
+    :ptype column: str
+    :param batches: the batches heard (key columns as text, ``__epoch``)
+    :ptype batches: Sequence[pyarrow.Table]
+    :param deferred: the scopes held back
+    :ptype deferred: Collection[str]
+    :return: the batches to take, and those held back, each in the order heard
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...]]
+    """
+    held_back = pa.array(sorted(deferred), pa.string())
+    take: list[Any] = []  # function-local: references to the batches
+    keep: list[Any] = []  # function-local: references to the batches
+    for batch in batches:
+        if not batch.num_rows:
+            continue
+        mask = pc.is_in(_scope_texts(prefix, batch.column(column)), value_set=held_back)
+        kept = int(pc.sum(mask).as_py() or 0)
+        if kept == 0:
+            take.append(batch)
+        elif kept == batch.num_rows:
+            keep.append(batch)
+        else:
+            take.append(batch.filter(pc.invert(mask)))
+            keep.append(batch.filter(mask))
+    return tuple(take), tuple(keep)
 
 
 def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:

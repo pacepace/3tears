@@ -131,6 +131,7 @@ from threetears.core.collections.copy_key_work import (
     heard_of,
     heard_schema,
     heard_scope_counts,
+    heard_split,
     heard_scopes_job,
     heard_scopes_of,
     held_by_full,
@@ -790,6 +791,55 @@ def _waited_reach(path: Any, table: str) -> tuple[tuple[dict[str, str], ...], An
     """
     reach = read_delta_file_keys(path, table=table)
     return reach.prefixes, reach.keys
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _HeardSplit:
+    """one table's batches heard split by the scopes a pass holds back for its bound
+    (:func:`~threetears.core.collections.copy_key_work.heard_split`), on a thread, from the owner's snapshot.
+
+    :ivar heard: the batches split (references), as the table held them
+    :ivar taken: those of no scope held back
+    :ivar kept: those of a scope held back
+    """
+
+    heard: tuple[Any, ...]
+    taken: tuple[Any, ...]
+    kept: tuple[Any, ...]
+
+    def leads(self, batches: tuple[Any, ...]) -> bool:
+        """whether ``batches`` still begin with the batches split (by identity): only what was heard since follows.
+
+        :param batches: the table's batches heard now
+        :ptype batches: tuple[pyarrow.Table, ...]
+        :return: whether they do
+        :rtype: bool
+        """
+        return len(batches) >= len(self.heard) and all(
+            now is then for now, then in zip(batches, self.heard, strict=False)
+        )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _Deferral:
+    """the scopes a pass holds back for :data:`PASS_STAGE_KEYS` (:meth:`CopyFollower._deferred_scopes`), and each
+    table's batches heard split by them.
+
+    Why the split (0.96.2, ``test_copy_start_budget``, markpace-mbp): a start from the volume with a night's deltas
+    behind it (6.7M keys in 2,295 files, 51 states) took a state a pass, 51 passes, and each pass sent every key heard
+    to the worker to be taken, the held-back ones sent back: the stage took 1.0 s plus 0.4 s a million keys left, 111
+    of the start's 130 s. Split first, a pass takes only its own states' keys.
+
+    :ivar scopes: the scopes held back; empty when the backlog fits
+    :ivar splits: each table's split, by table
+    """
+
+    scopes: frozenset[str]
+    splits: Mapping[str, _HeardSplit]
+
+
+_NO_SPLITS: Final[Mapping[str, _HeardSplit]] = frozen({})
+_NO_DEFERRAL: Final = _Deferral(scopes=frozenset(), splits=_NO_SPLITS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4749,7 +4799,8 @@ class CopyFollower:
             if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
             # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS)
-            deferred = await self._deferred_scopes(held)
+            deferral = await self._deferred_scopes(held)
+            deferred = deferral.scopes
             if deferred:
                 held = held | deferred
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
@@ -4765,7 +4816,7 @@ class CopyFollower:
             self._wait_held = frozen(
                 {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
             )
-            pending, whole, partitions = self._take(held, writing=writing)
+            pending, whole, partitions = self._take(held, writing=writing, splits=deferral.splits)
             # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
             # 23-47 s staging and 20-36 s applying, and the logs could not say where)
             staging = time.monotonic()
@@ -5445,7 +5496,7 @@ class CopyFollower:
             and not self._partitions_staged.get(name)
         )
 
-    async def _deferred_scopes(self, held: frozenset[str]) -> frozenset[str]:
+    async def _deferred_scopes(self, held: frozenset[str]) -> _Deferral:
         """the scopes this pass holds back so it stages at most :data:`PASS_STAGE_KEYS` keys with what earlier passes
         left staged: whole scopes, in order, taken while they fit (the first always, when nothing is staged, so every
         pass moves), every other one held as a write in progress's scope is (its keys stay heard, its label at the
@@ -5456,13 +5507,19 @@ class CopyFollower:
         :func:`~threetears.core.collections.copy_key_work.heard_scope_counts`); a table of no scope, or one whose
         state is only in its rows, is taken as before. Why: :data:`PASS_STAGE_KEYS`.
 
+        With the scopes, each such table (waiting for no file) has its batches heard split on a thread into those this
+        pass takes and those it holds back (:func:`~threetears.core.collections.copy_key_work.heard_split`), so the
+        pass sends only its own scopes' keys to be taken (:meth:`_take`). Why: :class:`_Deferral`.
+
         :param held: the scopes a write in progress holds
         :ptype held: frozenset[str]
-        :return: the scopes held back
-        :rtype: frozenset[str]
+        :return: the scopes held back, and each table's batches split by them
+        :rtype: _Deferral
         """
         staged = sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs)
         columns: list[tuple[str, Any]] = []  # function-local: a batch's state column each, references
+        # function-local: each table's batches heard as counted (the owner's snapshot, references), to split by scope
+        heard: dict[str, tuple[Any, ...]] = {}
         for name, table in self._tables.items():
             state = self._states[name]
             if table.scope is None or table.scope_in_key is None or state.full_after is not None:
@@ -5471,8 +5528,10 @@ class CopyFollower:
                 continue
             column = table.key[table.scope_in_key]
             columns.extend((table.scope[1], batch.column(column)) for batch in state.heard)
+            if not state.file_waits and state.heard:
+                heard[name] = state.heard
         if staged + sum(len(column) for _, column in columns) <= PASS_STAGE_KEYS:
-            return frozenset()
+            return _NO_DEFERRAL
         counts = await asyncio.to_thread(heard_scope_counts, columns)
         already = frozenset(scope for scopes in self._staged_scopes.values() for scope in scopes if scope is not None)
         room = PASS_STAGE_KEYS - staged
@@ -5486,10 +5545,21 @@ class CopyFollower:
                 took = True
             else:
                 deferred.add(scope)
-        return frozenset(deferred)
+        if not deferred:
+            return _NO_DEFERRAL
+        scopes = frozenset(deferred)
+        splits: dict[str, _HeardSplit] = {}  # function-local: one a table, frozen when returned
+        for name, batches in heard.items():
+            table = self._tables[name]
+            assert table.scope is not None and table.scope_in_key is not None  # noqa: S101 -- chosen above
+            taken, kept = await asyncio.to_thread(
+                heard_split, table.scope[1], table.key[table.scope_in_key], batches, scopes
+            )
+            splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
+        return _Deferral(scopes=scopes, splits=frozen(splits))
 
     def _take(
-        self, held: frozenset[str], *, writing: bool
+        self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS
     ) -> tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]:
         """take what was heard for this pass (the owner's snapshot), leaving pending what a write in progress holds.
 
@@ -5505,6 +5575,9 @@ class CopyFollower:
         :ptype held: frozenset[str]
         :param writing: whether a write is in progress
         :ptype writing: bool
+        :param splits: each table's batches heard split by the scopes this pass holds back (:meth:`_deferred_scopes`):
+            the held-back ones stay heard, untaken, while the table's batches still begin with those split
+        :ptype splits: Mapping[str, _HeardSplit]
         :return: each table's batches taken, the tables read whole and why, and the partitions taken
         :rtype: tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]
         """
@@ -5536,6 +5609,13 @@ class CopyFollower:
             # progress's scopes do (_stage), and every other state's are taken; a batch parked for those states alone
             # is taken again only beside something heard since
             batches = state.heard
+            kept: tuple[Any, ...] = ()
+            split = splits.get(name)
+            if light is None and split is not None and split.leads(batches):
+                # the scopes held back for the bound stay heard as they were, never sent to be taken; what was heard
+                # since the split is taken whole (its held-back keys left pending as a write's are)
+                kept = split.kept
+                batches = (*split.taken, *batches[len(split.heard) :])
             if batches and not (light is not None and all(batch is state.parked for batch in batches)):
                 pending[name] = batches
             else:
@@ -5556,7 +5636,7 @@ class CopyFollower:
             if batches or go:
                 # what this pass takes leaves the table's state in one replacement
                 left = tuple(p for p in parts if p not in go) if go else parts
-                taken = replace(state, heard=(), heard_count=0) if batches else state
+                taken = state.heard_now(kept) if batches else state
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
 

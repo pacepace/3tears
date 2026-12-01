@@ -17,8 +17,14 @@ start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). 
 - The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
   held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
   part): 6.7M rows in 2,295 files, an epoch each.
-- Measured on markpace-mbp (host factor 1.00), 2026-12-01: 129.8 s over 51 passes, past the budget. The test fails
-  until the start is made faster.
+- Measured on markpace-mbp (host factor 1.00), 2026-12-01: 129.8-130.5 s over 51 passes before the fix below, 71.4 s
+  after it.
+- **Fixed:** a pass past `PASS_STAGE_KEYS` (a state of the backlog a pass, 51 passes here) sent every key heard to the
+  copy's worker to be taken, the held-back states' keys sent back pending: the first pass took 6.7M keys to stage
+  131,370, and each pass's stage took 1.0 s plus 0.4 s a million keys still heard (111 s of the 130 s start). The pass
+  now splits the batches heard by the states it holds back, on a thread (`copy_key_work.heard_split`, new), and takes
+  only its own states' keys; a held-back state's batches stay heard as they were. Stage time 111 s to 47 s; the split
+  costs 12 s over the 51 passes. The bound, a state at a time, and the as-is loads are unchanged.
 - `testing.published_copy.SharedCopy` takes `max_bytes` (new keyword) for a store past its 1 GiB default.
 
 ### core: a table waiting on the writer never blanks the site
@@ -94,7 +100,7 @@ private and the apply worker peaked at 476 MiB; now 1.8-2.0 s, 10 MiB and 131-13
   keyword), so a copy maps it with no decode. Given `key=` (new; the writer's fold and rebuild
   pass the table's key), its rows are written in key order, each key once (a key named twice is refused), and the part
   says so (`delta_files.ORDERED_METADATA`, new). The fold left the rows it kept, then the keys it merged: out of order.
-- A copy on the worker backend stages a full's part by its file, never its rows (`volume_fulls.StagesPartFiles`, new;
+- A copy on the worker backend stages a full's part by its file, never its rows (`VolumeFulls.stage` asks a backend that can;
   `SharedCopyStages.stage_part_file`, new; `shared_copy.part_files_page` and the `PARTS` page kind, new). The apply
   worker checks each part (checksum, row count), then loads a table whole a part at a time: mapped, cut into its parts
   by slices, written, mapped back and let go. No settle, no re-order, no sort.
