@@ -1,34 +1,23 @@
 # @3tears/web-suggest
 
-Suggestions while typing: what a page asks, what an answerer says, when to ask, and a list to choose from. An answerer
-may be in any language and match by any rule. A page takes the whole of it as one file, with no bundler and no
-dependency.
+`@3tears/web-suggest` adds suggestions while someone types: a picker for the page, a contract for the route that answers
+it, and a checker for that route. The route can be in any language and match by any rule. The page loads one file, with
+no bundler and no dependencies.
 
-**A pre-release**: it may still change until a second, different app uses it.
-
-| Part | What it is |
-|---|---|
-| [`spec/spec.txt`](spec/spec.txt) | the contract and the session, and what an answerer sends over HTTP: the specification |
-| `spec/schema/`, `spec/cases/` | JSON Schemas of what is sent; cases that say what is read, and the questions a route is asked |
-| [`spec/check.py`](spec/check.py) | asks your route those questions and says where an answer breaks the contract |
-| `@3tears/web-suggest/contract` | makes a question, reads an answer |
-| `@3tears/web-suggest/session` | when to ask, as a pure step: no timer, socket or screen |
-| `@3tears/web-suggest/picker` | the listbox: takes over an input in a form |
-| `picker.bundle.js` | the three modules above in one file that imports nothing |
-
-Why it is as it is: [requirements](../../../docs/suggest-requirements.md) and [design](../../../docs/suggest-design.md).
+**This is a pre-release.** It may change until a second, different app uses it.
 
 ## Use the picker
 
-Take `picker.bundle.js` from one commit, and keep its hash beside it, so that what the page serves is what was looked at:
+1. Take `picker.bundle.js` from one commit. If you check your route, take `spec/` from the same commit.
+2. Write that commit and the file's hash beside it, and check the hash in CI, so the page serves the file you reviewed:
 
 ```bash
 sha256sum picker.bundle.js > picker.bundle.js.sha256   # when you take it; write the commit it is from beside it
 sha256sum -c picker.bundle.js.sha256                   # in your own CI
 ```
 
-Take `spec/` from the same commit if you check your route with it. The file is not minified. Serve it from your own origin;
-it needs no inline script and no other origin.
+3. Serve the file from your own origin. It isn't minified, and it needs no inline script and no other origin.
+4. Attach it to an input in a form:
 
 ```html
 <form action="/artists" method="post">
@@ -54,47 +43,89 @@ attach(document.querySelector("#artist"), {
 });
 ```
 
-Where the script does not load, the input and the form are what they were. A row's `id` is the app's: check on the server
-that the person may have what they chose, as for any other request. The other options are typed and described in
-`types/picker.d.ts`; the picker's own words are none, so give it `say`.
+- Give it `say`. The picker has no words of its own to announce.
+- Check on the server that the person may have the row they chose, as for any other request. A row's `id` belongs to the
+  app.
+- If the script doesn't load, the input and form work as they did without it.
 
-Style it by `[data-suggest=list]`, `option`, `label`, `hit`, `detail` and `via`. A row kept from an earlier text has
-`aria-disabled="true"`, and the highlighted one `aria-selected="true"`.
+Style it with `[data-suggest=...]`:
+
+- `list`
+- `option`
+- `label`
+- `hit`
+- `detail`
+- `via`
+
+A row kept from an earlier text has `aria-disabled="true"`. The highlighted row has `aria-selected="true"`.
+
+`types/picker.d.ts` describes the other options.
 
 ## Answer its questions
 
-A route takes `POST` with the question as its body, and answers `application/json` with `Cache-Control: no-store`:
+A route takes a `POST` with the question as its body, and answers `application/json` with `Cache-Control: no-store`:
 
 ```json
 {"v": 1, "searched": "all", "rows": [{"id": "artist:31", "label": [["Henri ", false], ["Matisse", true]]}]}
 ```
 
-- Decide access on the server. `searched: "all"` with no rows is read as "there is none", so say it only when every row
-  the person may see was looked at; otherwise `some`.
-- Never log the text, and never put it in an error. A framework's own validation error often holds it.
-- Refuse what is not a question with a code and its status; section 12 of the specification has the table.
+- Decide access on the server.
+- Send `searched: "all"` only when every row the person may see was looked at, and `some` otherwise. With no rows, `all`
+  is read as "there is none".
+- Never log the typed text or put it in an error. A framework's own validation errors often contain it.
+- Refuse a body that isn't a question with a code and its status. [Section 12 of the specification](spec/spec.txt) has
+  the table.
 
 ## Check your route
+
+The checker sends every recorded question of its kind to the URL you give it, and over half of them are bodies the route
+must refuse. It needs Python 3.12 or later and nothing else.
+
+1. Put texts that your data answers with rows in `texts.txt`, one per line.
+2. Put the headers that say who is asking in `headers.txt`, one per line. Both are files because a command line shows up
+   in the process list and the shell's history.
+3. Run it:
 
 ```bash
 python3 spec/check.py route suggest https://localhost:8000/suggest/artists --texts texts.txt --headers headers.txt
 python3 spec/check.py answer suggest 200 recorded-answer.json     # one body you have, asking nothing
 ```
 
-`texts.txt` holds texts your data answers with rows, one on a line, and `headers.txt` the headers that say who is asking.
-Both are files because a command line is in the process list and the shell's history. It needs Python 3.12 or later and
-nothing else. What it prints is a case, a place and a rule, never what was typed or sent back.
+4. If a sign-in gate stands in front of the route, run it once more without `--headers`. For that run, exit 2 is right
+   when every question's line says `not checked` and `unauthenticated`. The `the whole run` lines after them are
+   expected. Exit 1 means the gate breaks section 12.
 
 | Exit | Means |
 |---|---|
-| 0 | everything was checked, and nothing breaks |
-| 1 | something breaks the contract |
-| 2 | nothing broke, and something could not be checked: the route failed, or no row ever came. Not a pass |
-| 3 | it could not run |
+| 0 | Everything was checked, and nothing breaks |
+| 1 | Something breaks the contract |
+| 2 | Not a pass, except in step 4: nothing broke, but something couldn't be checked because the route failed or no row came |
+| 3 | It couldn't run |
 
-It asks every recorded question of its kind, more than half of them not questions at all, of whatever route it is given. A route that is
-throttled is asked once more when it says to come back. It can't tell that access is right, that rows match, or that
-`searched` is true.
+It prints a case, a place, and a rule, and never what was typed or sent back. If a throttled route says when to come
+back, it asks once more.
+
+It can't tell whether:
+
+- access is right
+- rows match
+- `searched` is true
+
+## Parts
+
+| Part | Use |
+|---|---|
+| [`spec/spec.txt`](spec/spec.txt) | Specification: the contract, the session, and what an answerer sends over HTTP |
+| `spec/schema/` | JSON Schemas of what is sent |
+| `spec/cases/` | Cases for what is read, and the questions a route is asked |
+| [`spec/check.py`](spec/check.py) | Asks your route those questions and reports where an answer breaks the contract |
+| `@3tears/web-suggest/contract` | Makes a question and reads an answer |
+| `@3tears/web-suggest/session` | Decides when to ask, as a pure step: no timer, socket, or screen |
+| `@3tears/web-suggest/picker` | Listbox that takes over an input in a form |
+| `picker.bundle.js` | The contract, session, and picker in one file that imports nothing |
+
+The reasons behind them are in the [requirements](../../../docs/suggest-requirements.md) and
+[design](../../../docs/suggest-design.md).
 
 ## Develop
 
