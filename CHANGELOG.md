@@ -8,6 +8,35 @@ packages (bumped in lock-step).
 
 ## v0.96.2 -- 2026-12-01
 
+### core: a delta file is written uncompressed and in key order too
+
+**Changed:** a delta (change) file is written with no codec inside and its rows in the table's key order, a key's rows
+and delete markers in the order written (a stable sort), and says so (`delta_files.ORDERED_METADATA`) when its rows
+written are each key once (Pace, 2026-12-01). Why: the fold names a delta that replaces a state whole as that state's
+part (decision 16), the one part of a full still zstd and unordered, so every start decoded and sorted it
+(`parts_resorted`); and every copy decoded every nightly change into its memory pool.
+
+- `delta_files.build_file_table` puts the rows in key order and says so; `write_volume_file`'s `compression` now
+  defaults to none (every writer's). `delta_files.in_key_order` and `delta_files.one_batch` (new) are the order check
+  and one-batch write the fulls' parts use too.
+- A copy reads a change's file mapped (`read_delta_table`): 0 bytes from the pool, where a zstd file decodes its
+  whole rows into it. Measured (macOS arm64, one state's `lsf_projections` delta in random order, 13 columns, a 6-column
+  key; `test_delta_files` pins the read):
+
+  | rows | save, zstd as written | save, key order uncompressed | read before | read now | file |
+  |---|---|---|---|---|---|
+  | 15,000 | 3.9 ms | 13.9 ms | 2.4 ms, 2.2 MiB pool | 2.9 ms, 0 pool | 0.5 -> 2.2 MiB |
+  | 100,000 | 16 ms | 78 ms | 12.5 ms, 14.6 MiB pool | 14.5 ms, 0 pool | 3.6 -> 14.6 MiB |
+  | 300,000 | 44 ms | 328 ms | 37 ms, 43.8 MiB pool | 44 ms, 0 pool | 11.2 -> 43.8 MiB |
+
+  At 300,000 rows the save's added time is Arrow's six-key sort (175 ms) and take (42 ms), in the save's worker
+  process, never the serving process; rows already in key order are only checked (19 ms). The read's time is the
+  checksum and validation over the plain bytes; what it saves is the pool.
+- A file written before 0.96.2 (zstd, in the order written, nothing said of order) still reads, applies and folds;
+  named as a part it still loads, put in key order (`parts_resorted`). The format stays 4.
+- **Hosts:** none. A copy before 0.96.2 reads the new files (Arrow reads either; it applies a key's changes in the
+  order written, which the sort keeps). The delta-files volume holds about four times the bytes per change.
+
 ### core: a full on the volume is written uncompressed, in key order, and a copy loads it a part at a time as it is
 
 **Fixed:** a reports pod's serving process decoded every zstd part of a table's full into its own memory and held the
@@ -17,7 +46,7 @@ rows of its shape on the test pool (`test_volume_full_load`): the load took 8.5 
 private and the apply worker peaked at 476 MiB; now 1.8-2.0 s, 10 MiB and 131-133 MiB.
 
 - `volume_fulls.write_full_part` writes a part uncompressed (`delta_files.write_volume_file(compression=None)`, new
-  keyword; delta files stay zstd), so a copy maps it with no decode. Given `key=` (new; the writer's fold and rebuild
+  keyword), so a copy maps it with no decode. Given `key=` (new; the writer's fold and rebuild
   pass the table's key), its rows are written in key order, each key once (a key named twice is refused), and the part
   says so (`delta_files.ORDERED_METADATA`, new). The fold left the rows it kept, then the keys it merged: out of order.
 - A copy on the worker backend stages a full's part by its file, never its rows (`volume_fulls.StagesPartFiles`, new;
@@ -25,8 +54,8 @@ private and the apply worker peaked at 476 MiB; now 1.8-2.0 s, 10 MiB and 131-13
   worker checks each part (checksum, row count), then loads a table whole a part at a time: mapped, cut into its parts
   by slices, written, mapped back and let go. No settle, no re-order, no sort.
 - A part that says it is in key order and is not fails the load with `ValueError`: the copy never re-sorts it
-  silently. A part that says nothing (an older writer's zstd part, a delta named as the part) still loads, decoded and
-  put in key order a part at a time; the apply's log says `parts_resorted`.
+  silently. A part that says nothing (an older writer's zstd part or delta named as the part) still loads, decoded
+  and put in key order a part at a time; the apply's log says `parts_resorted`.
 - A whole change of a table with no scope column in its key, a locator, computed columns or a respelled key column
   reads its part files into rows in the apply worker, never the serving process, and applies as before.
 - `shared_copy.apply_job` (and the reload's job, through it) loads a `PARTS` page's files itself; its outcome counts
