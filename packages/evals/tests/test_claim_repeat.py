@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -27,6 +27,7 @@ from threetears.evals.schema.models import (
     RepairBudget,
     WebBudget,
 )
+from threetears.evals.schema.completion import CompletionClient
 from threetears.evals.schema.reading_states import StateOf
 
 _FIRST = "The Lantern Almanac was first printed in 1921."
@@ -157,7 +158,13 @@ def _judge(
 async def _first(*, replayed: bool = False) -> tuple[ClaimGrade, _Search]:
     search = _Search(replayed=replayed)
     graded = await grade_criterion(
-        _CRITERION, _EVIDENCE, key=None, client=_judge(), graded={}, search=search, derivation=None
+        _CRITERION,
+        _EVIDENCE,
+        key=None,
+        client=cast(CompletionClient, _judge()),
+        graded={},
+        search=search,
+        derivation=None,
     )
     assert graded.grade.claims[0].verdict == "true_ungrounded" and graded.grade.web[0].windows
     return graded.grade, search
@@ -167,7 +174,7 @@ async def test_the_same_judges_repeat_asks_the_web_verdict_again_over_the_stored
     first, search = await _first()
     judge = _judge()
 
-    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=judge)
+    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
 
     assert search.queries == ["Lantern Almanac first printed"], "only the first grade searched"
     assert "claim_listing" not in judge.asked and "claim_web_queries" not in judge.asked
@@ -184,7 +191,7 @@ async def test_a_second_judge_reaches_the_web_step_and_its_disagreement_is_count
     first, search = await _first()
     second = _judge("scripted/judge-b", verdict="false")
 
-    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=second)
+    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=cast(CompletionClient, second))
 
     assert search.queries == ["Lantern Almanac first printed"]
     assert second.asked.count("claim_web_verdict") == 1 and "claim_web_queries" not in second.asked
@@ -200,7 +207,7 @@ async def test_a_claim_the_repeat_doubts_that_was_never_checked_reads_unchecked_
     first, search = await _first()
     judge = _judge(doubted=(True, True))
 
-    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=judge)
+    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
 
     assert repeat.unsearched == (1,)
     assert repeat.grade is not None
@@ -212,7 +219,7 @@ async def test_a_claim_the_repeat_no_longer_doubts_is_decided_by_its_truth_step_
     first, _ = await _first()
     judge = _judge(doubted=(False, False))
 
-    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=judge)
+    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
 
     assert repeat.reread == () and "claim_web_verdict" not in judge.asked
     assert repeat.grade is not None and repeat.grade.claims[0].verdict == "unverifiable"
@@ -223,7 +230,7 @@ async def test_a_replayed_grade_is_not_repeated_and_every_check_over_it_reads_no
     first, _ = await _first(replayed=True)
     judge = _judge()
 
-    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=judge)
+    repeat = await repeat_grade(_CRITERION, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
 
     replayed = StateOf(state="not_available", reason="replayed")
     assert first.web_replayed and replayed_state(first) == replayed
@@ -237,5 +244,5 @@ async def test_a_repeat_under_another_definition_is_refused_before_any_call() ->
     edited = _CRITERION.model_copy(update={"guidance": "Read years as printings."})
 
     with pytest.raises(ValueError, match="another definition measures another instrument"):
-        await repeat_grade(edited, _EVIDENCE, first, key=None, client=judge)
+        await repeat_grade(edited, _EVIDENCE, first, key=None, client=cast(CompletionClient, judge))
     assert judge.asked == []

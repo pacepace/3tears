@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -207,9 +207,9 @@ async def test_a_job_whose_writer_meets_a_defect_ends_failed_with_no_refusal_nam
         "arm_filter"
     ), attempt.error
     assert status.detail is not None and "TypeError raised in" in status.detail
-    assert (attempt.calls, attempt.token_cost) == (1, pytest.approx(0.01)), "the turn it paid for, kept"
+    assert (attempt.calls, attempt.token_cost) == (1, cast(Any, pytest.approx(0.01))), "the turn it paid for, kept"
     (row,) = off_loop(fixture.host.eval_host.storage.query_out_of_run_spend, TOYHOST_SCOPE)
-    assert (row.calls, row.cost_usd) == (1, pytest.approx(0.01)), "and ledgered"
+    assert (row.calls, row.cost_usd) == (1, cast(Any, pytest.approx(0.01))), "and ledgered"
 
 
 async def test_a_job_whose_client_failure_is_withheld_is_still_the_providers_refusal() -> None:

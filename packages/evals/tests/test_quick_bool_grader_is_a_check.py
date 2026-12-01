@@ -49,7 +49,7 @@ async def perfect(case: Mapping[str, Any]) -> str:
 
 
 # Written as a newcomer writes one: no annotation, a comparison returned.
-def right(case, out):
+def right(case, out):  # type: ignore[no-untyped-def]
     return out == case["want"]
 
 
@@ -61,7 +61,7 @@ def closeness(case: Mapping[str, Any], out: Any) -> float:
     return 0.5 if out == case["want"] else 0.25
 
 
-def starts(case, out):
+def starts(case, out):  # type: ignore[no-untyped-def]
     return out.startswith(case["want"])
 
 
@@ -199,19 +199,19 @@ async def test_a_bool_from_a_call_with_no_annotation_is_a_check() -> None:
     assert exit_code == 0
 
 
-def unannotated_number(case, out):
+def unannotated_number(case, out):  # type: ignore[no-untyped-def]
     return 0.5 if out == case["want"] else 0.25
 
 
-def both_kinds(case, out):
+def both_kinds(case, out):  # type: ignore[no-untyped-def]
     return 0.5 if out == case["want"] else False
 
 
 def number_returning_a_bool(case: Mapping[str, Any], out: Any) -> float:
-    return out == case["want"]
+    return out == case["want"]  # type: ignore[no-any-return]
 
 
-def ranged_returning_a_bool(case, out):
+def ranged_returning_a_bool(case, out):  # type: ignore[no-untyped-def]
     return out == case["want"]
 
 
@@ -279,11 +279,11 @@ async def test_a_result_stored_as_a_number_reads_back_as_a_check_through_the_boo
     assert run.measure_definitions["right"] != host.profile.measures.definition_digests()["right"]
 
 
-def no_return(case, out):
+def no_return(case, out):  # type: ignore[no-untyped-def]
     pass
 
 
-def a_count(case, out):
+def a_count(case, out):  # type: ignore[no-untyped-def]
     return 1 if out == case["want"] else 0
 
 
@@ -431,7 +431,7 @@ def test_a_bool_or_number_union_is_refused_by_a_host_built_over_it_too() -> None
 TEN = [{"id": f"c{index}", "want": "q" if index < 3 else "p"} for index in range(10)]
 
 
-def falls_off(case, out):
+def falls_off(case, out):  # type: ignore[no-untyped-def]
     if out == case["want"]:
         return True
 
@@ -449,7 +449,7 @@ class _NotAPythonBool:
         return f"NotAPythonBool({self.held})"
 
 
-def python_or_not(case, out):
+def python_or_not(case, out):  # type: ignore[no-untyped-def]
     said = out == case["want"]
     return said if said else _NotAPythonBool(said)
 
@@ -526,7 +526,7 @@ async def test_a_number_grader_s_unusable_value_fails_the_run_naming_the_case(
     bad: Any, ranged: bool, said: str
 ) -> None:
     def rating(case: Mapping[str, Any], out: Any) -> float:
-        return bad if case["want"] == "q" else 0.5  # type: ignore[no-any-return]
+        return bad if case["want"] == "q" else 0.5
 
     graded = grader(rating, range=(0, 1)) if ranged else rating
     # 10 cases, 3 such answers: the first the run meets fails it.
@@ -558,7 +558,7 @@ def test_an_async_grader_is_refused_when_the_eval_is_built(graded: Callable[...,
         Eval(CASES, classify, [graded])
 
 
-def raises_on_three(case, out):
+def raises_on_three(case, out):  # type: ignore[no-untyped-def]
     if case["want"] == "q":
         raise TypeError("string indices must be integers")
     return out == case["want"]

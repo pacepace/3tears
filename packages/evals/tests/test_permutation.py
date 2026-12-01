@@ -24,6 +24,7 @@ import random
 from collections import Counter
 from collections.abc import Callable
 from statistics import NormalDist
+from typing import cast
 
 import pytest
 
@@ -100,7 +101,7 @@ def test_the_totals_follow_the_exact_conditional_law(strata: Strata) -> None:
 
 
 def test_every_draw_keeps_each_stratum_s_margins() -> None:
-    strata: Strata = [((3, 0, 2), 2), ((1, 1, 1), 3), ((4, 4, 4), 0)] * 5 + [((200, 150, 100), 90)]
+    strata = cast(Strata, [((3, 0, 2), 2), ((1, 1, 1), 3), ((4, 4, 4), 0)] * 5 + [((200, 150, 100), 90)])
     stream = stratified_hypergeometric_totals(strata, random.Random(5))
     for _ in range(200):
         totals = next(stream)
@@ -167,7 +168,7 @@ def _rule_by_stream(draws: int = 999) -> tuple[int, dict[int, int]]:
     settles = _read(lambda _: True, draws=draws)[1]
     stops: dict[int, int] = {}
     for front in range(settles):
-        p, asked = _read(lambda draw, front=front: draw <= front, draws=draws)
+        p, asked = _read(cast(Callable[[int], bool], lambda draw, front=front: draw <= front), draws=draws)
         if asked < draws:
             assert p == (1 + front) / (1 + asked) < 0.05
             stops[asked] = front
@@ -226,7 +227,7 @@ def test_where_it_does_not_stop_early_to_reject_the_read_decides_as_the_full_dra
     for seed, chance in itertools.product(range(40), (0.02, 0.04, 0.05, 0.06, 0.1, 0.5)):
         stream = random.Random(seed)
         extreme = [stream.random() < chance for _ in range(999)]
-        p, asked = _read(lambda draw, extreme=extreme: extreme[draw - 1])
+        p, asked = _read(cast(Callable[[int], bool], lambda draw, extreme=extreme: extreme[draw - 1]))
         full = (1 + sum(extreme)) / 1000
         stopped_to_reject = asked < 999 and p < 0.05
         if not stopped_to_reject:

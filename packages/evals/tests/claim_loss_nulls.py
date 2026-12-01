@@ -24,6 +24,7 @@ from typing import Final
 
 from threetears.evals.analysis.bundle.cell_reads import judged_measures
 from threetears.evals.analysis.reporting import project_score_records
+from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.schema import EvalResult
 from threetears.evals.schema.models import ClaimJudgeCounts, ClaimTally
 from packages.evals.tests.factories import make_eval_result, make_eval_run
@@ -157,7 +158,7 @@ def withheld(row: str, seed: int) -> bool:
                     )
                 )
     records = project_score_records(runs, results, archived_run_ids=None, profile=toyhost_profile()).records
-    by_cell = {
+    by_cell: dict[tuple[str, str], list[ResultView]] = {
         (f"arm-{index}", "rig"): [result for result in results if result.model == f"arm-{index}"]
         for index in range(len(held.losses))
     }
