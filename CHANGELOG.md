@@ -35,6 +35,14 @@ the grant; omitted, nothing changes. The registry principal's grant names the st
 through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
 accepted the subscription and delivered nothing.
 
+**Fixed:** a tool's failure reaches a caller through the registry with its `content` and `metadata`, not only its
+`error_code` and `error`. **Added:** `ToolCallError(..., content: str = "", metadata: dict[str, Any] | None = None)`,
+read as `ToolCallError.content` and `ToolCallError.metadata`: the failed answer's, unchanged (`""` and `None` when it
+carried none, and on the client's own refusals and transport faults). `ToolCallError.error_code` is unchanged: a
+platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
+its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
+Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
+
 ### mcp: a tool can answer bad input in its own shape, and a host can log every call
 
 **Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
