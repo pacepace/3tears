@@ -52,6 +52,14 @@ on:
         description: "Version to publish, no leading v (e.g. 0.18.0). Must match the workspace exactly."
         required: true
         type: string
+      unit_gate_waived_by:
+        description: >-
+          Leave empty. Only when the pool cannot give a verdict (a pool outage, or timing tests that fail on the
+          released code's own previous version too): the name of the person who waives the unit gate for this
+          dispatch, and why. The unit job still runs and its verdict is still shown; it no longer blocks the publish.
+        required: false
+        type: string
+        default: ""
 
 # Least privilege by default; each job requests only what it needs.
 permissions:
@@ -214,11 +222,21 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # A dispatch may waive this gate by name (`unit_gate_waived_by`), for a pool that cannot give a verdict:
+      # 2026-12-01, v0.96.1's tag run failed twice on pool timing tests that fail on v0.96.0 as well
+      # (test_copy_follower_stage_speed 18.77 s on v0.96.0) and on a console that refused its client
+      # (HTTP 503), with every failure outside the code the release changed. The waiver is a dispatch input,
+      # never a tag push's, so a release cut by tag is always gated; the job still runs and shows its verdict.
       - name: The unit suites passed on the pool
         env:
           UNIT_RESULT: ${{ needs.unit.result }}
+          WAIVED_BY: ${{ github.event_name == 'workflow_dispatch' && inputs.unit_gate_waived_by || '' }}
         run: |
           if [ "$UNIT_RESULT" != "success" ]; then
+            if [ -n "$WAIVED_BY" ]; then
+              echo "::warning::unit (testament pool) finished '$UNIT_RESULT'; the gate is waived by: $WAIVED_BY"
+              exit 0
+            fi
             echo "::error::unit (testament pool) finished '$UNIT_RESULT'; see that job."
             exit 1
           fi
