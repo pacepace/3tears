@@ -227,3 +227,30 @@ PART TWO: THE SESSION
   {"refused"}; `trimmed` trims the text of `args` and
   expects {"text"}. A case of the session has `sources` and `steps`, each `at` a time of the driver's, with an `event`, the
   `effects` in order, and sometimes the `snapshot` after.
+
+PART THREE: AN ANSWERER OVER HTTP
+
+12. What it is sent and what it sends
+
+  A question is the body of a POST, and is nowhere else. Every response has a `Cache-Control` that holds `no-store`, and a
+  body of `application/json`. Nothing is redirected.
+
+  An answer has a status from 200 to 299, and is what its schema and section 1 say. No two of its rows have the same `id`. An
+  answer to a suggest question has no more rows than the question's `limit`.
+
+  A failure has a status outside 200 to 299, and is what its schema says. Where its code is one of these, its status is the
+  one beside it: `invalid` 400, `unsupported_version` 400, `unauthenticated` 401, `forbidden` 403, `too_large` 413,
+  `throttled` 429, `unavailable` 503. No part of it, its headers and its message among them, holds the text that was typed,
+  whole or as it was escaped.
+
+  A body that is not a question is refused: `unsupported_version` where it is an object whose `v` is a number other than 1,
+  and otherwise `invalid`. A body is not a question where it is not JSON, breaks its schema, or is refused by section 1. A
+  member that is not known is not a reason. A question of more bytes than an answerer reads is `too_large`; one of 16384 or
+  fewer is read.
+
+  A question that is a question is answered, or fails with a code that is not one of `invalid`, `unsupported_version` and
+  `too_large`.
+
+  A case of the questions has an `ask`, a `send` (the question; or a `raw` body as in section 11, or `bytes` in hexadecimal),
+  and `expect`: `answer`, or the code that refuses it. `context_bytes` fills the context of `send` until it is that many
+  bytes.

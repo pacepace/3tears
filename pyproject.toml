@@ -240,7 +240,8 @@ target-version = "py314"
 # scripts/integration_marks.py runs under whatever python3 is on PATH (3.11 or later), not the
 # workspace's 3.14: the formatter must not write 3.14-only syntax there (unparenthesised
 # multi-exception `except`). tests/test_integration_marks_script.py parses it as 3.11.
-per-file-target-version = { "scripts/integration_marks.py" = "py311" }
+# web/packages/suggest/spec/check.py is vendored by hosts and runs under theirs (3.12 or later), so the same holds of it.
+per-file-target-version = { "scripts/integration_marks.py" = "py311", "web/packages/suggest/spec/check.py" = "py312" }
 
 [tool.ruff.lint]
 # F as well as SLF, enabled 2026-07-27 after an undefined name reached a RUNNING container.

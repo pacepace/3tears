@@ -1,7 +1,8 @@
 # Suggestions while typing: design
 
 **Status:** agreed by the owner, 2026-12-01 (issue #1357). Answers
-[suggest-requirements.md](suggest-requirements.md); ids in brackets are its requirements. Nothing is built. It settles
+[suggest-requirements.md](suggest-requirements.md); ids in brackets are its requirements. Step 1 of section 7 is built
+on a branch, unreleased. It settles
 the shape. The exact text, every constant and every case belong to the specification, which is the first thing built.
 
 ## 1. Shape

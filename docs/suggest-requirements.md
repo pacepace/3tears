@@ -1,7 +1,7 @@
 # Suggestions while typing: requirements
 
 **Status:** agreed by the owner, 2026-12-01 (issue #1357), after an adversarial review and a port written from the first
-draft alone. Nothing is built. The design is
+draft alone. The first step is built on a branch, unreleased. The design is
 [suggest-design.md](suggest-design.md).
 
 Marks: **[owner]** the owner said it, **[seen]** read in an existing app, **[measured]**, **[ours]** a rule this
@@ -117,8 +117,8 @@ What a survey of twelve app repositories found (2026-12-01), which the requireme
 ### Scale and cost (N)
 - **N1** An answer reads a bounded number of stored rows, whatever the list holds and however short the text.
 - **N2** No store extension, and no index shape YugabyteDB refuses.
-- **N3** An asker or a session loads no text table. Budget for the browser, compressed: 5 KB without text, 40 KB with
-  **[ours]**.
+- **N3** An asker or a session loads no text table. Budget for the browser, compressed: 12 KB without text, the picker
+  included **[owner, 2026-12-01]**; 40 KB with **[ours]**.
 - **N4** A local list of 10,000 rows answers an exact keystroke within a 16 ms frame on a mid-range phone **[ours; 0.5 ms
   on a desktop, not yet measured on a phone]**. A near search, which runs only after an exact one found nothing, may
   take longer (57 ms on a desktop, unoptimised) and never blocks the exact one.
@@ -191,3 +191,15 @@ host has shipped its own (the issue's order, step 3).
 3. Hearsay uses the contract, the session and the picker (the owner, 2026-12-01; the issue asked for the text rule too).
 4. One React picker replaces its copy with no change its users see but the composition fix (the issue's).
 5. One local list, and one resolver with no screen, in different apps, use it.
+
+## Late requirements
+
+- **LR-1** (2026-12-01 · why: constraint · surfaced: Chunk 03) — What an answerer sends over HTTP is in the specification
+  and not only in the design, so that a checker and a host in any language read the same rules.
+  - `web/packages/suggest/spec/spec.txt`: change (section 12). From the design: POST, `no-store`, the codes and their
+    statuses, ids unique within an answer, no typed text in a failure. **[owner, 2026-12-01]**, originated here and kept: no more rows than
+    `limit`; a question of 16384 bytes or fewer is read; `unsupported_version` is for a number other than 1 and any other
+    `v` is `invalid`; nothing is redirected; a question that is one is not refused.
+  - `web/packages/suggest/spec/cases/questions.jsonl`, `spec/check.py`: change (new).
+  - `contract.js`, `session.js`, `picker.js`, sections 1 to 11 and their cases: checked, unaffected; a reader's rules are
+    as they were.
