@@ -422,9 +422,12 @@ FILE_POLL_SECONDS: Final = 5.0
 
 #: the most changes a table waiting for a delta file holds, heard while it waits (a key at an epoch each), before it
 #: stops holding them and waits for the writer's next full instead (:meth:`CopyFollower._held_past_cap`). Why: every
-#: change heard meanwhile is held until the file reads, with no end if it never does (2026-11-23 audit). Measured
-#: 2026-11-23 (Python 3.14): 310 bytes a held change (its pending key and epoch set), about 400 with the key's own
-#: tuple, so 500,000 hold about 200 MB at most a table
+#: change heard meanwhile is held until the file reads, with no end if it never does (2026-11-23 audit). Held changes
+#: are the table's batches heard (:attr:`_TableState.heard`: immutable Arrow, the key columns as text and ``__epoch``,
+#: never a Python object a change), so a change costs its key's text and epoch in Arrow; the 2026-11-23 measure of
+#: 310-400 bytes a change was of the per-key Python entries held before, and no longer holds. Since 0.96.1 a load's
+#: wait holds only its own states' changes (:meth:`CopyFollower._light_holds`), so the cap is reached only by changes
+#: truly ordered behind a file
 HELD_WHILE_WAITING_CAP: Final = 500_000
 
 #: the most rows a table's stage may carry while it keeps the keys of scopes left out of a change beside the copy
@@ -444,7 +447,7 @@ _KEPT_STAGE_SUFFIX: Final = "__kept"
 _HELD_WHILE_WAITING = gauge(
     "copy_follower_held_while_waiting_changes",
     description="changes a copy follower's table holds, heard while it waits for a delta file (a key at an epoch "
-    "each, about 400 bytes); past HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead",
+    "each, held in Arrow); past HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead",
     label_names=("table",),
 )
 
@@ -4273,6 +4276,30 @@ class CopyFollower:
             await self._drained()
             return await self._load_full(full, staged)
 
+    async def _apply_from_full(self, change: StagedChange) -> None:
+        """apply one table of the full a start stages (:meth:`_wait_for_full`), as soon as it is staged, as the owner
+        (under the pass lock): its stage is let go before the next table is read.
+
+        Why (0.96.1, cobalt prod 2026-12-01): the start staged every table of the full beside the copy (19 tables,
+        11,212,963 rows, lsf_projections 6,829,491) and applied them as one change; a replacement reports pod was
+        OOMKilled at 16 GiB about 40 s after "full staged from the volume". A table at a time, the start's peak is the
+        copy so far plus one table's stage and apply.
+
+        No reader takes the copy as current meanwhile: its mark is in no stamp until :meth:`_load_full` applies the
+        last change and records the stamp, so a pinned state of these marks says no stamp (:meth:`current`), and the
+        follower is not started until then. A start that fails part way leaves its tables applied, each whole; the
+        next look stages and applies every table again, each replacing the one before.
+
+        :param change: the table's change, whole
+        :ptype change: StagedChange
+        :return: nothing
+        :rtype: None
+        """
+        async with self._lock:
+            await self._drained()
+            self._mark += 1
+            await self._backend.apply_staged([change], mark=self._mark)
+
     async def _load_full(self, full: StagedFull, staged: Any) -> bool:
         """:meth:`_start_from_volume`'s load of the full and the checkpoint, as the owner (under the pass lock).
 
@@ -4337,7 +4364,8 @@ class CopyFollower:
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
             try:
-                found = await fulls.stage(self._backend)
+                # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full
+                found = await fulls.stage(self._backend, apply_each=self._apply_from_full)
             except FileNotFoundError as exc:
                 found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
             if isinstance(found, StagedFull):

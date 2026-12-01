@@ -2137,3 +2137,54 @@ async def test_a_table_past_its_held_cap_waits_for_and_asks_for_only_the_states_
     assert await world.follower.catch_up()
     assert world.same(_RESET)
     assert world.l3.statements[_RESET] == 0
+
+
+# --- a start from the full stages and applies a table at a time (0.96.1) ----------------------------------------------
+
+
+async def test_a_start_from_the_full_stages_and_applies_one_table_at_a_time(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a start from the volume's full stages every table beside the copy and applies them as one change: a
+    replacement reports pod held its whole full so (19 tables, 11,212,963 rows, lsf_projections 6,829,491) and was
+    OOMKilled at 16 GiB about 40 s after "full staged from the volume" (cobalt prod, 2026-12-01). The rows staged and
+    not yet applied must never pass the largest table's, and the copy still ends equal to L3, reading none of the
+    opted-in tables from L3."""
+    world = _World(_volume)
+    staged_now = 0
+    peak = 0
+    stage_rows, apply_staged = world.published.stage_rows, world.published.apply_staged
+
+    def counted_stage(stage: str, table: str, rows: Any, key: Sequence[str], **kwargs: Any) -> int:
+        nonlocal staged_now
+        staged_now += rows.num_rows
+        return int(stage_rows(stage, table, rows, key, **kwargs))
+
+    async def counted_apply(changes: Any, *, mark: int | None = None) -> int:
+        nonlocal staged_now, peak
+        peak = max(peak, staged_now)
+        applied = int(await apply_staged(changes, mark=mark))
+        staged_now = 0
+        return applied
+
+    monkeypatch.setattr(world.published, "stage_rows", counted_stage)
+    monkeypatch.setattr(world.published, "apply_staged", counted_apply)
+    reset_rows = [("VA", i, 10 + i) for i in range(30)] + [("IL", i, 20 + i) for i in range(30)]
+    other_rows = [("VA", i, 30 + i) for i in range(20)] + [("IL", i, 40 + i) for i in range(20)]
+    world.l3.put(_RESET, reset_rows)
+    world.l3.put(_OTHER, other_rows)
+    world.l3.put(_PLAIN, other_rows)
+    publish_full_manifest(
+        _volume,
+        term=1,
+        tables={
+            _RESET: _entry(_volume, _RESET, reset_rows, "inc:1"),
+            _OTHER: _entry(_volume, _OTHER, other_rows, "inc:1"),
+        },
+    )
+    await world.follower.start()
+    assert await world.follower.catch_up()
+
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0 and world.l3.statements[_OTHER] == 0
+    assert peak == len(reset_rows), f"{peak} rows staged at once; the largest table is {len(reset_rows)}"

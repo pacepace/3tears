@@ -8,6 +8,15 @@ packages (bumped in lock-step).
 
 ## v0.96.1 -- 2026-11-30
 
+### core: a copy's start from the volume's full stages and applies one table at a time
+
+**Fixed:** a replacement reports pod was OOMKilled at 16 GiB about 40 s after "full staged from the volume" (cobalt
+prod, 2026-12-01). Its start staged every table of the full beside the copy (19 tables, 11,212,963 rows,
+`lsf_projections` 6,829,491) and applied them as one change. `VolumeFulls.stage(apply_each=)` (new, optional) hands each
+table's change to the copy as soon as it is staged, before the next table is read. `CopyFollower`'s start applies it
+then, so its peak is the copy so far plus one table. The copy is still taken as current only once every table is
+applied: until then its marks are in no stamp. Hosts need do nothing but take the release.
+
 ### core: a copy waiting for a load's file holds only that load's states, and a copy past its held cap gets its full
 
 **Fixed:** a `CopyFollower` under back-to-back loads stopped moving its site's version for good (cobalt prod,
