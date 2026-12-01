@@ -4,7 +4,7 @@ All notable changes to the 3tears platform packages are recorded here.
 This project follows semantic versioning across all workspace
 packages (bumped in lock-step).
 
-## Unreleased
+## v0.96.2 -- 2026-12-01
 
 ### core: a write begun withheld moves its scopes only at its own commit
 
@@ -43,7 +43,13 @@ always sent, and is abandoned as before. Lanes only (the default lane's record i
   100,001 scan drops and 100,000 L2 probes to at most 2 and 0; a broadcast's 100,000 scan drops and L1 deletes to one a
   message (4).
 
-## v0.96.2 -- 2026-12-01
+### core: a stage kept beside the copy never holds back another scope's change
+
+**Fixed:** a copy follower's pass counted the stage kept from earlier passes (`_keep_left_out`, carried up to
+`KEPT_STAGE_ROWS` = 1,000,000 rows) against `PASS_STAGE_KEYS` (250,000). Past it the pass had no room, and every scope
+not staged already was held back every pass: while one LSF write kept a large stage, AP updates of every other state
+stalled until that write ended. A pass now counts only the keys newly heard against the bound, and always takes at least
+one new scope (`test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_of_another_scope`).
 
 ### core: a copy's start is held to 2 minutes at election-night size
 
