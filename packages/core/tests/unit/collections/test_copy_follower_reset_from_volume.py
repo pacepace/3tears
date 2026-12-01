@@ -2371,3 +2371,44 @@ async def test_a_pass_over_a_large_backlog_never_stages_more_than_its_bound_at_o
     assert passes >= 3, f"one state a pass: {passes} passes"
     assert world.same()
     assert world.l3.statements[_RESET] == 0
+
+
+# --- a start that meets a part a newer full swept applies each table once (0.96.2) ------------------------------------
+
+
+async def test_a_start_whose_full_is_swept_part_way_applies_each_table_once(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a start that meets a part a newer full swept begins the whole full again: cobalt prod 2026-12-01, the
+    restarted reports pod applied the same tables three times (lsf_projections' 9,040,089 rows each, 30-72 s and 6 GiB
+    of the apply worker a time) while the writer's folds published fulls and swept the parts it read. The next look
+    applies only the tables not yet applied; the one applied stays at the full it was loaded from, and the copy ends
+    equal to L3, reading nothing of the opted-in tables from L3."""
+    world = _World(_volume)
+    rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
+    for name in (_RESET, _OTHER, _PLAIN):
+        world.l3.put(name, rows)
+    publish_full_manifest(_volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED})
+    applied: list[str] = []
+    apply_staged = world.published.apply_staged
+
+    async def counted_apply(changes: Any, *, mark: int | None = None) -> int:
+        done = int(await apply_staged(changes, mark=mark))
+        applied.extend(change.table for change in changes if change.whole)
+        if applied == [_RESET]:
+            # the writer folds twice while the start applies: two fulls of the same rows, the first one's parts swept
+            for _ in range(2):
+                publish_full_manifest(
+                    _volume, term=1, tables={name: _entry(_volume, name, rows, "inc:1") for name in _OPTED}
+                )
+            for file in volume_fulls.deletable_full_files(_volume):
+                (_volume / file).unlink()
+        return done
+
+    monkeypatch.setattr(world.published, "apply_staged", counted_apply)
+    await world.follower.start()
+    assert await world.follower.catch_up()
+    assert sorted(name for name in applied if name in _OPTED) == sorted(_OPTED), f"applied whole: {applied}"
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    assert world.l3.statements[_OTHER] == 0

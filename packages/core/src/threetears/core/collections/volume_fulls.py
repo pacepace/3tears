@@ -1014,6 +1014,7 @@ class VolumeFulls:
         reads: CopyReads | None = None,
         whole_kind: WholeKind = "cold_start",
         apply_each: Callable[[StagedChange], Awaitable[Any]] | None = None,
+        loaded: Mapping[str, FullTable] | None = None,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -1047,23 +1048,34 @@ class VolumeFulls:
             full was staged; a table at a time, its peak is the copy so far plus one table. None returns every change,
             to apply in one transaction
         :ptype apply_each: Callable[[StagedChange], Awaitable[Any]] | None
+        :param loaded: tables an earlier look of the same start applied already (``apply_each``), each with its entry in
+            the manifest it was loaded from: none is staged or applied again; each is returned at that entry's versions
+            and marks, so the copy catches each table up from its own full. Why (0.96.2, cobalt prod 2026-12-01): a
+            start that met a part a newer full had swept (the writer's folds publish while a start applies table by
+            table, and only the current manifest and its previous keep their parts) began the whole full again: the
+            restarted pod applied the same tables three times, lsf_projections (9,040,089 rows) each time, 30-72 s and
+            6 GiB of the apply worker a time. Empty for a first look
+        :ptype loaded: Mapping[str, FullTable] | None
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
         :raises StatesNotSplitError: staged by state, when a table's rows are not split by state (reload it whole)
         :raises ValueError: staged by state, when a state is not one of a table's scopes
         """
+        loaded = MappingProxyType({}) if loaded is None else loaded
         if manifest is None:
             manifest = await asyncio.to_thread(current_full_manifest, self.root)
         if manifest is None:
             return FullAbsent("no full on the volume yet; the writer publishes one", lacking=tuple(sorted(self.tables)))
-        missing = sorted(set(self.tables) - set(manifest.tables))
+        missing = sorted(set(self.tables) - set(manifest.tables) - set(loaded))
         if missing:
             return FullAbsent(
                 f"full {manifest.name} does not hold {missing} yet; the writer publishes one that does",
                 lacking=tuple(missing),
             )
         for name, table in self.tables.items():
+            if name in loaded:
+                continue  # applied by an earlier look, from the full it was loaded from
             # a table whose columns changed in place (decision 12): its parts hold the old columns, so the copy waits
             # for the writer's fresh full, as for a missing one, never reading L3
             kinds = table.l3_kinds or tuple((column.name, column.column_type) for column in table.columns)
@@ -1081,14 +1093,20 @@ class VolumeFulls:
             return await self._stage_states(backend, reads, manifest, stage_name, frozenset(states))
         versions: dict[str, dict[str | None, str]] = {}
         marks: dict[str, str] = {}
+        entries: dict[str, FullTable] = {}
         changes: list[StagedChange] = []
         rows = 0
         for name, table in self.tables.items():
-            entry = manifest.tables[name]
+            entry = loaded.get(name, manifest.tables.get(name))
+            assert entry is not None  # noqa: S101 -- every table not loaded is in the manifest (missing, above)
+            entries[name] = entry
             marks[name] = full_table_floor(name, entry)
             held: dict[str | None, str] = {None: entry.version}
             held.update((part.scope, part.version) for part in entry.parts)
             versions[name] = held
+            if name in loaded:
+                # applied already by an earlier look of this start: the copy holds it at that full's versions
+                continue
             stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
             await asyncio.to_thread(backend.drop_stage, stage)
             try:
@@ -1119,6 +1137,7 @@ class VolumeFulls:
                     "tables": len(self.tables),
                     "rows": rows,
                     "applied_each": apply_each is not None,
+                    "loaded_before": len(loaded),
                 }
             },
         )
@@ -1128,7 +1147,7 @@ class VolumeFulls:
             marks=marks,
             changes=changes,
             rows=rows,
-            entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
+            entries=MappingProxyType(entries),
         )
 
     async def _stage_states(

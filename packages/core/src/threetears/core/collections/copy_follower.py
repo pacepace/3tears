@@ -4388,7 +4388,10 @@ class CopyFollower:
         No reader takes the copy as current meanwhile: its mark is in no stamp until :meth:`_load_full` applies the
         last change and records the stamp, so a pinned state of these marks says no stamp (:meth:`current`), and the
         follower is not started until then. A start that fails part way leaves its tables applied, each whole; the
-        next look stages and applies every table again, each replacing the one before.
+        next look stages and applies only the tables not yet applied (:meth:`_wait_for_full`'s ``loaded``), each
+        applied one held at the full it was loaded from: the catch-up takes each table from its own floor, as it takes
+        every part from its own version, and a delta file a newer full swept since is waited for and its states
+        reloaded as any covered file's are.
 
         :param change: the table's change, whole
         :ptype change: StagedChange
@@ -4459,14 +4462,26 @@ class CopyFollower:
         said = ""
         #: the writer's last answer to the copy's ask for a full, by the table asked: logged only when it changes
         heard = ""
+        #: function-local, this start's alone: each table applied so far and its entry in the full it was loaded from.
+        #: A look that meets a part a newer full swept looks again and applies only the tables not yet applied, never
+        #: one twice (``VolumeFulls.stage``'s ``loaded``): the restarted cobalt prod pod (2026-12-01) applied the same
+        #: tables three times, lsf_projections' 9,040,089 rows each, while the writer's folds swept the parts it read
+        loaded: dict[str, FullTable] = {}
 
         async def looked() -> bool:
             nonlocal staged, said, heard
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
+            manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+
+            async def applied(change: StagedChange) -> None:
+                await self._apply_from_full(change)
+                if manifest is not None:
+                    loaded[change.table] = manifest.tables[change.table]
+
             try:
                 # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full
-                found = await fulls.stage(self._backend, apply_each=self._apply_from_full)
+                found = await fulls.stage(self._backend, manifest=manifest, apply_each=applied, loaded=frozen(loaded))
             except FileNotFoundError as exc:
                 found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
             if isinstance(found, StagedFull):
