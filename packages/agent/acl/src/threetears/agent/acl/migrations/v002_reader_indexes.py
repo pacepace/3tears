@@ -27,6 +27,7 @@ log = get_logger(__name__)
 _ACL_READER_INDEXES_DDL: tuple[str, ...] = (
     "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::GroupMemberCollection._load_naming;"
     " packages/agent/acl/src/threetears/agent/acl/visible_customers.py::visible_customers;"
+    " packages/agent/acl/src/threetears/agent/acl/visible_customers.py::_walk_a_page_at_a_time;"
     " src/aibots/hub/rbac/collections.py::HubGroupMemberCollection.remove_member_everywhere;"
     " src/aibots/hub/rbac/collections.py::HubGroupMemberCollection.repoint_member;"
     " src/aibots/hub/rbac/collections.py::HubGroupCollection.list_memberships_visible_to_user\n"
@@ -36,6 +37,7 @@ _ACL_READER_INDEXES_DDL: tuple[str, ...] = (
     " packages/agent/acl/src/threetears/agent/acl/collections.py::RoleAssignmentCollection.grant_winner;"
     " packages/agent/acl/src/threetears/agent/acl/collections.py::RoleAssignmentCollection.delete_by_group_and_scope;"
     " packages/agent/acl/src/threetears/agent/acl/visible_customers.py::visible_customers;"
+    " packages/agent/acl/src/threetears/agent/acl/visible_customers.py::_walk_a_page_at_a_time;"
     " packages/agent/acl/src/threetears/agent/acl/collections.py::RoleAssignmentCollection.list_by_group;"
     " packages/agent/acl/src/threetears/agent/acl/collections.py::RoleAssignmentCollection.count_by_group\n"
     "-- plan_test: packages/agent/acl/tests/integration/test_index_plans.py::test_assignments_group_scope\n"

@@ -261,13 +261,13 @@ _WHOLE_READS: Final = WholeReads(
         "cold_start": "a first start with no checkpoint: every table is read once",
         "reset": "an operator's reset of the table (SchemaBackedCollection.reset): that table's cold start",
         "schema_change": "a table dropped or recreated (CopyFollower.schema_changed): only that table is read again",
-        # TODO(3tears 0.96.0 contract step, dated 2026-11-09): remove once no 0.94-or-older writer is left to record one
+        # TODO(3tears 0.97.0 contract step, dated 2026-11-09): remove once no 0.94-or-older writer is left to record one
         "legacy_whole_record": "an epoch record naming the whole table, from a writer older than 0.95.0 mid-roll",
     },
     expected={"cold_start", "reset"},
 )
 
-# TODO(3tears 0.96.0 contract step, dated 2026-11-10): the two names below are _WHOLE_READS.whys and .gated, kept one
+# TODO(3tears 0.97.0 contract step, dated 2026-11-10): the two names below are _WHOLE_READS.whys and .gated, kept one
 # release for their importers (reports' replay and prove scripts)
 WHOLE_READ_WHYS: Final[Mapping[str, str]] = _WHOLE_READS.whys
 
@@ -5585,8 +5585,8 @@ class CopyFollower:
                         self._stage_legacy_whole_record(table, rows_stage, held),
                         kind="rolling_upgrade",
                         reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
-                        until="0.96.0",
-                        ruling="Pace 2026-11-12: rolling_upgrade until 0.96.0 (the older writers' whole record is read for one release)",
+                        until="0.97.0",
+                        ruling="Pace 2026-11-12: rolling_upgrade until 0.97.0 (moved from 0.96.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API) (the older writers' whole record is read for one release)",
                         proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
                         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                     )
@@ -6682,7 +6682,7 @@ class CopyFollower:
         self, table: FollowedTable, rows_stage: str, held: frozenset[str]
     ) -> set[str | None]:
         """read a table whole beside the copy because a writer older than 0.95.0 recorded the whole table mid-roll
-        (``legacy_whole_record``; gone by 0.96.0).
+        (``legacy_whole_record``; gone by 0.97.0).
 
         :return: the scopes of the rows staged
         :rtype: set[str | None]
@@ -6700,8 +6700,8 @@ class CopyFollower:
             ),
             kind="rolling_upgrade",
             reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
-            until="0.96.0",
-            ruling="Pace 2026-11-12: rolling_upgrade until 0.96.0 (the older writers' whole record is read for one release)",
+            until="0.97.0",
+            ruling="Pace 2026-11-12: rolling_upgrade until 0.97.0 (moved from 0.96.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API) (the older writers' whole record is read for one release)",
             proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
         )

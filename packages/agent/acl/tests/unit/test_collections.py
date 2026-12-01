@@ -1206,15 +1206,18 @@ class _GroupEdges:
         self.asked: list[list[Any]] = []
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        # the first page of the memberships naming the members, in the members' order under the rail's cap: one page
+        # holds every edge here
         assert sql == (
-            'SELECT t."group_id", t."member_type", t."member_id", t."customer_id" FROM "group_members" AS t'
+            'SELECT t."group_id", t."member_type", t."member_id", t."customer_id", t."id" FROM "group_members" AS t'
             ' WHERE t."member_type" = $1 AND t."member_id" = ANY($2::uuid[]) AND (NOT t."gone")'
+            ' ORDER BY t."member_id" ASC, t."group_id" ASC, t."id" ASC LIMIT 999'
         ), sql
         member_type, member_ids = params
         assert member_type == "group", params
         self.asked.append(list(member_ids))
         return [
-            {"group_id": parent, "member_type": "group", "member_id": child, "customer_id": None}
+            {"group_id": parent, "member_type": "group", "member_id": child, "customer_id": None, "id": parent}
             for parent, child in self.edges
             if child in member_ids
         ]
