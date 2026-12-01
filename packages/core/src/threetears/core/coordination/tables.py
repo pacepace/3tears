@@ -39,7 +39,8 @@ redemptions, ledger accounts and documents are mutated only through ``l2_cas_mut
 persists are fenced on that order so a late persist of an earlier winner cannot overwrite a later
 one; ``l2_cas_mutate`` refuses a table without them. Revocations are written through
 ``save_entity`` and carry none. Coordination migration v002 adds the columns to tables v001
-created before them; the ledger tables are created with them by v008.
+created before them; the ledger tables are created with them by v009
+(:mod:`threetears.core.coordination.ledger_tables`).
 """
 
 from __future__ import annotations

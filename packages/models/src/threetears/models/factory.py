@@ -219,6 +219,7 @@ def create_chat_model(
     breaker: CircuitBreaker | None = None,
     breaker_registry: CircuitBreakerRegistry | None = None,
     extra_callbacks: list[BaseCallbackHandler] | None = None,
+    recover_written_tool_calls: bool = False,
     **provider_kwargs: Any,
 ) -> BaseChatModel:
     """builds a configured ``BaseChatModel`` with instrumentation pre-wired.
@@ -260,6 +261,13 @@ def create_chat_model(
     :ptype breaker_registry: CircuitBreakerRegistry | None
     :param extra_callbacks: optional extra callbacks to attach
     :ptype extra_callbacks: list[BaseCallbackHandler] | None
+    :param recover_written_tool_calls: make tool calls the model wrote into its reply as text
+        (``<invoke name="...">``, ``<function=...>``, ``<tool_call>``...) into real tool calls, when
+        the reply made no call of its own and every written call names a tool the call bound. The
+        markup is held off the stream until the reply is decided. Every provider here takes it, the
+        Claude subscription route included. Off by default: it turns text into an action, which a
+        caller opts into (see :mod:`threetears.models.written_tool_calls`)
+    :ptype recover_written_tool_calls: bool
     :param provider_kwargs: additional keyword arguments forwarded to the provider factory. On the
         anthropic provider with a Claude subscription token (``sk-ant-oat…``, the Claude CLI route)
         only these are kept, and the rest are dropped (see
@@ -321,7 +329,7 @@ def create_chat_model(
         provider_name=provider_name,
         model_name=model_id,
         api_key=api_key,
-        provider_kwargs=provider_kwargs,
+        provider_kwargs={**provider_kwargs, "recover_written_tool_calls": recover_written_tool_calls},
     )
 
     callbacks = _build_callbacks(

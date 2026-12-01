@@ -22,7 +22,7 @@ never moves the active key, which every model shares. One key is a normal pool. 
   serve again. `await pool.status()` gives the same facts for a health endpoint, and `pool.reset(label)` clears a
   key's state.
 - Stores: `InMemoryKeyPoolStore` for one process, and `BudgetLedger` in `threetears.core.coordination` for a pool
-  shared across processes. The ledger keeps spend in two new coordination tables (migration v004), written to L3
+  shared across processes. The ledger keeps spend in two new coordination tables (coordination migration v009), written to L3
   before each call returns, and refuses a registry with no L2 or no L3. A store failure fails the call closed.
 - `cost_of_usage` is the one place usage is priced: cache reads and writes at their own rates, each falling back to
   the input rate, plus `cost_per_request`. The tracker, `UsageAccumulator` and the pool all use it.
@@ -66,7 +66,7 @@ optional, and exactly one of `api_key` and `key_pool` is required. A consumer ad
 - With `BudgetLedger`, calls the model through `ainvoke`, `astream` and `abatch`. The sync paths run the pool on a
   private event loop, which the ledger's loop-bound NATS and database clients don't support. Sync calls suit
   `InMemoryKeyPoolStore`.
-- Applies the coordination migrations through v008 for `BudgetLedger` (or declares `LEDGER_TABLE_SCHEMAS`, from
+- Applies the coordination migrations through v009 for `BudgetLedger` (or declares `LEDGER_TABLE_SCHEMAS`, from
   `threetears.core.coordination.ledger_tables`, where its pod can't run DDL).
 - For metrics, builds one `KeyPoolMetrics` per Prometheus registry, passes it as `KeyPool(observer=metrics)`, and
   calls `await metrics.refresh(pool)` from its health check or a periodic task, since the gauges move only then.

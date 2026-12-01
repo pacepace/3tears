@@ -370,8 +370,12 @@ Each gap is a generic enhancement to the primitive, not a store beside it.
 
 ## The tables the primitives keep their state in
 
-`BaseCollection` is the machinery; these six tables are what the primitives put in it. All in
-`threetears.core.coordination.tables`, all keyed `(purpose, key)`.
+`BaseCollection` is the machinery; these six tables are what the primitives put in it, all keyed
+`(purpose, key)`. The first four are in `threetears.core.coordination.tables`
+(`COORDINATION_TABLE_SCHEMAS`, created by migration v001); the budget ledger's two are in
+`threetears.core.coordination.ledger_tables` (`LEDGER_TABLE_SCHEMAS`, created by migration v009), kept
+apart because v002 alters every table in the first tuple and would fail on an install where the
+ledger's do not exist yet.
 
 | Table | Holds | Policy |
 |---|---|---|
@@ -408,7 +412,7 @@ Each gap is a generic enhancement to the primitive, not a store beside it.
   accounts and documents add `l2_epoch TIMESTAMPTZ` and `l2_revision BIGINT`, which `l2_cas_mutate`
   fences every persist on; revocations, written through `save_entity`, do not. Migration v002 adds
   them to tables v001 created before them and backfills existing rows to the floor order, so the
-  fence holds from the first swap after it. Migration v004 creates the two ledger tables with them.
+  fence holds from the first swap after it. Migration v009 creates the two ledger tables with them.
 - **Lifecycle.** A write-behind table's flusher starts on its first write and is stopped by
   `CollectionRegistry.close_collections()` in the process's shutdown path, beside
   `stop_invalidation_listener()`. Without that call the last flush interval is lost on shutdown.

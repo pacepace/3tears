@@ -2,7 +2,7 @@
 
 What a fake cannot prove:
 
-- v008's DDL is accepted by Postgres, and the tables it creates are the ones the collections read and
+- v009's DDL is accepted by Postgres, and the tables it creates are the ones the collections read and
   write: money as text, the maps as JSON text, the order columns the persist is fenced on;
 - spend reached L3 before each call returned, so a ledger built after the collections bucket is
   deleted -- what a broker restart on memory storage does -- continues from it;
@@ -33,7 +33,7 @@ from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.coordination import BudgetLedger
-from threetears.core.coordination.migrations.v008_create_ledger_tables import create_ledger_tables
+from threetears.core.coordination.migrations.v009_create_ledger_tables import create_ledger_tables
 from threetears.core.data.store import DataStore
 from threetears.nats import NatsClient, set_default_namespace
 
@@ -53,7 +53,7 @@ def expires() -> datetime:
 
 
 async def _migrated_pool(db_url: str) -> asyncpg.Pool:
-    """a fresh schema carrying the ledger tables, as v008 creates them, and a pool bound to it.
+    """a fresh schema carrying the ledger tables, as v009 creates them, and a pool bound to it.
 
     :param db_url: the container's connection URL
     :ptype db_url: str

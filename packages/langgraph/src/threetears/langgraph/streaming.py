@@ -33,7 +33,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Protocol, Union, runtime_checkable
 from uuid import UUID
 
@@ -62,7 +63,9 @@ __all__ = [
     "ToolCallProgressEvent",
     "StreamEvent",
     "parse_stream_event",
+    "PendingInterrupt",
     "detect_interrupt",
+    "detect_interrupts",
     "render_interrupt_prompt",
     "StreamTransport",
     "StreamingResponse",
@@ -1253,6 +1256,49 @@ async def detect_interrupt(compiled_graph: Any, config: dict[str, Any]) -> Any:
     return await _detect_interrupt(compiled_graph, config)
 
 
+@dataclass(frozen=True)
+class PendingInterrupt:
+    """one interrupt a paused graph is waiting on, with the id that resumes it.
+
+    ``Command(resume={interrupt.id: value})`` resumes exactly this interrupt, which
+    is what a graph paused on several at once needs: a bare resume value cannot
+    say which one it answers.
+
+    :ivar id: LangGraph's interrupt id
+    :ivar value: the value the node passed to ``interrupt(...)``
+    """
+
+    id: str
+    value: Any
+
+
+async def detect_interrupts(compiled_graph: Any, config: Mapping[str, Any]) -> list[PendingInterrupt]:
+    """return every interrupt the graph is paused on, each with its id; empty when it is not paused.
+
+    the id-carrying twin of :func:`detect_interrupt`, which keeps its contract (one value, a list of
+    values, or :data:`NO_INTERRUPT`) for its existing callers. it reads the same snapshot the same
+    way (:func:`_snapshot_interrupts`), so the two cannot disagree about whether the graph paused, and
+    a failing checkpointer-backed ``aget_state`` propagates here too.
+
+    :param compiled_graph: the compiled LangGraph (may expose ``aget_state`` / ``checkpointer``)
+    :ptype compiled_graph: Any
+    :param config: the LangGraph runtime config (carries the thread id)
+    :ptype config: Mapping[str, Any]
+    :return: the pending interrupts in the snapshot's order; empty when the graph completed or has no checkpointer
+    :rtype: list[PendingInterrupt]
+    :raises Exception: re-raises a checkpointer-backed ``aget_state`` failure (never swallowed)
+    """
+    get_state = getattr(compiled_graph, "aget_state", None)
+    has_checkpointer = getattr(compiled_graph, "checkpointer", None) is not None
+    result: list[PendingInterrupt] = []
+    if get_state is not None and has_checkpointer:
+        result = [
+            PendingInterrupt(id=str(getattr(item, "id", "") or ""), value=getattr(item, "value", item))
+            for item in _snapshot_interrupts(await get_state(config))
+        ]
+    return result
+
+
 def render_interrupt_prompt(payload: Any) -> str:
     """render a minimal, generic human-facing prompt from a raw interrupt payload.
 
@@ -1270,8 +1316,11 @@ def render_interrupt_prompt(payload: Any) -> str:
     The one non-generic shape it DOES understand is the LangChain human-in-the-loop middleware
     interrupt (``action_requests`` / ``review_configs``), because that shape is produced by EVERY
     HITL-gated tool call, not a single agent -- ``str()`` on it would dump a raw python-dict blob to
-    the human (the regression that leaked ``{'action_requests': ...}`` to Slack). Any other payload
-    falls through to the generic stringify-plus-hint floor.
+    the human (the regression that leaked ``{'action_requests': ...}`` to Slack). It also
+    reads the conversation-request block a question or a message carries beside those keys
+    (``{"request": {"kind", "text", "answer_shape"}}``, from ``threetears.conversations.requests``)
+    and renders the question, its choices and how to answer, or the message's words. Any other
+    payload falls through to the generic stringify-plus-hint floor.
 
     :param payload: the value a node passed to ``interrupt(...)``
     :ptype payload: Any
@@ -1280,8 +1329,11 @@ def render_interrupt_prompt(payload: Any) -> str:
     """
     hint = "Reply to approve or deny to continue."
     approval = _render_hitl_approval_request(payload)
+    request = _render_conversation_request(payload)
     if approval is not None:
         result = approval
+    elif request is not None:
+        result = request
     else:
         rendered = "" if payload is None else str(payload).strip()
         result = f"{rendered}\n\n{hint}" if rendered else hint
@@ -1324,6 +1376,40 @@ def _render_hitl_approval_request(payload: Any) -> str | None:
             skip_word = ordered_decisions[1] if len(ordered_decisions) > 1 else "deny"
             hint = f"Reply *{run_word}* to run it, or *{skip_word}* to skip."
             result = "\n\n".join(blocks) + f"\n\n{hint}"
+    return result
+
+
+def _render_conversation_request(payload: Any) -> str | None:
+    """render a question's or a message's ``request`` block into words for a person.
+
+    the block sits beside the stock ``action_requests`` / ``review_configs`` keys (empty for a
+    question or a message): ``{"kind": "question" | "message", "text": ..., "answer_shape": {"type",
+    "choices"}}``. a question ends with how to answer it; a message is its words.
+
+    :param payload: the value a node passed to ``interrupt(...)``
+    :ptype payload: Any
+    :return: the rendered words, or ``None`` when ``payload`` carries no question or message block
+    :rtype: str | None
+    """
+    block = payload.get("request") if isinstance(payload, dict) else None
+    result: str | None = None
+    if isinstance(block, dict) and block.get("kind") in ("question", "message"):
+        text = str(block.get("text") or "").strip()
+        if block.get("kind") == "message":
+            result = text or None
+        else:
+            shape = block.get("answer_shape")
+            kind = shape.get("type") if isinstance(shape, dict) else None
+            choices = [str(choice) for choice in (shape.get("choices") if isinstance(shape, dict) else None) or ()]
+            question = text or "A question is waiting for your answer."
+            how: list[str] = []
+            if kind == "yes_no":
+                how.append("Reply *yes* or *no*.")
+            elif kind in ("choose_one", "pick") and choices:
+                for choice in choices:
+                    how.extend(under(choice, "    ", first="  • ") or ["  •"])
+                how.append("Reply with your choice." if kind == "choose_one" else "Reply with your picks.")
+            result = question + ("\n\n" + "\n".join(how) if how else "")
     return result
 
 

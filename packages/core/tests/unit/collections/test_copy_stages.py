@@ -241,11 +241,11 @@ async def test_a_whole_change_replaces_its_table_and_publishes_its_mark() -> Non
     assert shared.rows(MARK_TABLE) == [(5,)]
 
 
-@pytest.mark.parametrize("kind", ["cold_start", "schema_change", "rolling_upgrade", "recovery"])
+@pytest.mark.parametrize("kind", ["cold_start", "schema_change", "recovery"])
 async def test_the_apply_marks_a_table_whole_only_for_a_whole_change_never_on_a_keyed_pass(kind: str) -> None:
     """the proving test of the whole marks declared in SharedCopyStages.apply_staged: a keyed change (a normal pass)
     marks nothing whole, so every row it does not name is kept; only a change staged whole, under the declared whole
-    read that staged it (a cold start or an operator's reset, a schema change, an older writer's whole record, a recovery's
+    read that staged it (a cold start or an operator's reset, a schema change, a recovery's
     reload from the volume's full), marks
     its table whole and replaces it. Flips if a keyed pass replaced the table, or a whole change of any kind did not."""
     shared = await _copy()
@@ -564,7 +564,7 @@ async def _votes(follower: CopyFollower, state: str, geo: int) -> list[Any]:
 
 async def test_a_follower_on_the_worker_backend_applies_changes_deletes_a_whole_read_and_a_checkpoint() -> None:
     """Flips if a ``CopyFollower`` cannot run on ``SharedCopyBackend``, or runs DuckDB in the serving process to keep
-    its copy: keyed changes and deletes, a whole-table record, a checkpoint written and a second replica started from
+    its copy: keyed changes and deletes, a whole read for an operator's reset, a checkpoint written and a second replica started from
     it, each read back through ``CopyQueries`` (``lookup`` and a pinned state's job, both in query workers)."""
     l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
     l3.put([("VA", i, i) for i in range(120)] + [("IL", i, 100 + i) for i in range(30)])
@@ -595,10 +595,13 @@ async def test_a_follower_on_the_worker_backend_applies_changes_deletes_a_whole_
             found.close()
         assert await _votes(writer, "VA", 3) == [333]
         assert await _votes(writer, "VA", 4) == []
-        # a whole-table record: the table read again beside the copy and replaced in one version
+        # an operator's reset: the table read again whole beside the copy and replaced in one version
         l3.delete([(s, g) for s, g, _ in l3.held() if s == "VA"])
         l3.put([("OH", i, 9) for i in range(5)])
-        log.commit(None)
+        log.count += 1
+        log.records[f"inc:{log.count}"] = EpochChange(
+            table=_TABLE, token=f"inc:{log.count}", whole_table=True, reason="reset"
+        )
         lock.version += 1
         assert await writer.catch_up()
         assert shared.rows(_TABLE) == l3.held()

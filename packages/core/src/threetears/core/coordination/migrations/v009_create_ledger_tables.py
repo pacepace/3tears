@@ -1,4 +1,4 @@
-"""coordination v008: create the budget ledger's tables.
+"""coordination v009: create the budget ledger's tables.
 
 ``coordination_ledger_accounts`` holds a :class:`~threetears.core.coordination.budget_ledger.BudgetLedger`'s
 accounts, and ``coordination_documents`` its versioned records. Both are compare-and-swap tables, so

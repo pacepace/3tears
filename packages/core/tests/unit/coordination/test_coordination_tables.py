@@ -36,7 +36,8 @@ from threetears.core.coordination.migrations.v004_index_write_marks_by_table imp
 from threetears.core.coordination.migrations.v006_drop_write_mark_triggers import drop_write_mark_triggers
 from threetears.core.coordination.migrations.v005_range_expiry_indexes import range_expiry_indexes
 from threetears.core.coordination.migrations.v007_revocations_carry_their_epoch import revocations_carry_their_epoch
-from threetears.core.coordination.migrations.v008_create_ledger_tables import create_ledger_tables
+from threetears.core.coordination.migrations.v008_drop_collection_write_marks import drop_collection_write_marks
+from threetears.core.coordination.migrations.v009_create_ledger_tables import create_ledger_tables
 from threetears.core.coordination.ledger_tables import LEDGER_TABLE_SCHEMAS
 from threetears.core.coordination.tables import (
     COORDINATION_TABLE_SCHEMAS,
@@ -313,12 +314,13 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
             5: range_expiry_indexes,
             6: drop_write_mark_triggers,
             7: revocations_carry_their_epoch,
-            8: create_ledger_tables,
+            8: drop_collection_write_marks,
+            9: create_ledger_tables,
         }
 
     @pytest.mark.asyncio
-    async def test_v008_creates_exactly_the_ledger_tables_with_their_order_columns(self) -> None:
-        # the ledger tables are compare-and-swap tables v002 never alters, so v008 must create them
+    async def test_v009_creates_exactly_the_ledger_tables_with_their_order_columns(self) -> None:
+        # the ledger tables are compare-and-swap tables v002 never alters, so v009 must create them
         # with the order columns already in place, and touch nothing v001 created.
         store = _RecordingStore()
         await create_ledger_tables(store)  # type: ignore[arg-type]
@@ -333,12 +335,12 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
             assert "PRIMARY KEY (purpose, key)" in statement, statement
         for schema in COORDINATION_TABLE_SCHEMAS:
             assert not [s for s in store.statements if f" {schema.name} " in f"{s} "], (
-                f"v008 touched {schema.name}, which v001 creates"
+                f"v009 touched {schema.name}, which v001 creates"
             )
 
     @pytest.mark.asyncio
     async def test_v002_never_names_a_ledger_table(self) -> None:
-        # an install applying v002 before v008 has no ledger tables yet; an ALTER naming one would fail.
+        # an install applying v002 before v009 has no ledger tables yet; an ALTER naming one would fail.
         store = _BackfillStore({})
         await add_l2_order_columns(store)  # type: ignore[arg-type]
         for schema in LEDGER_TABLE_SCHEMAS:

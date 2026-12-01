@@ -248,6 +248,7 @@ default_selection = [
     "packages/nats/tests/integration/test_server_reported_credential_ttl_live.py",
     "packages/nats/tests/integration/test_shared_pod_bucket_owner_keys_live.py",
     "packages/nats/tests/integration/test_tool_pod_object_store_grant_live.py",
+    "packages/nats/tests/integration/test_tool_pod_events_grants_live.py",
     "packages/nats/tests/integration/test_user_jwt_scoped_grant_live.py",
     "packages/object-store/tests/integration",
     "packages/registry/tests/integration",

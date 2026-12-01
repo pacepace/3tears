@@ -9,7 +9,7 @@ Coordination collections keyed ``(purpose, key)`` like the tables of
 :mod:`threetears.core.coordination.tables`, declared apart from them because their rows are records kept
 for good: neither declares an ``expires_at_column``, so the expiry sweep
 (:meth:`~threetears.core.coordination.tables.CoordinationCollection.sweep_expired`) never reads them,
-and they carry no expiry index for it. Created by coordination migration v008.
+and they carry no expiry index for it. Created by coordination migration v009.
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ class CoordinationDocumentsCollection(CoordinationCollection):
     )
 
 
-#: the budget ledger's tables, which coordination migration v008 creates. A consumer that declares
+#: the budget ledger's tables, which coordination migration v009 creates. A consumer that declares
 #: the coordination tables in its data section instead of migrating declares these too.
 LEDGER_TABLE_SCHEMAS: Final[tuple[TableSchema, ...]] = (
     CoordinationLedgerAccountsCollection.schema,

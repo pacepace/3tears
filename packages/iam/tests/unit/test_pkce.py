@@ -51,6 +51,24 @@ def test_create_challenge_round_trips() -> None:
     )
 
 
+def test_each_created_challenge_carries_a_fresh_verifier() -> None:
+    assert len({create_challenge().code_verifier for _ in range(20)}) == 20
+
+
+def test_a_supplied_verifier_is_the_one_the_challenge_is_derived_from() -> None:
+    # The RFC's own pair: a supplied verifier yields exactly the published challenge.
+    challenge = create_challenge(code_verifier=_RFC_VERIFIER)
+    assert challenge.code_verifier == _RFC_VERIFIER
+    assert challenge.code_challenge == _RFC_CHALLENGE
+    assert challenge.code_challenge_method == S256_METHOD
+
+
+@pytest.mark.parametrize("bad", ["", "a" * 42, "a" * 129, "has+plus+which+is+reserved" + "a" * 20])
+def test_a_supplied_verifier_outside_the_rfc_shape_is_refused(bad: str) -> None:
+    with pytest.raises(PkceError, match="code_verifier"):
+        create_challenge(code_verifier=bad)
+
+
 @pytest.mark.parametrize(
     "bad",
     [

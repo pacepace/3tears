@@ -31,7 +31,9 @@ version history:
 - v007 -- ``coordination_revocations`` carries its epoch (``ROW_STAMPED``): the epoch backfilled a page of keys a
   statement, the gone flag, the stored restore bucket, its ``(epoch_bucket, epoch)`` index and declaration, so a
   restore of a lost change log reads it a bucket at a time and the change-note ring can be retired.
-- v008 -- create the budget ledger's ``coordination_ledger_accounts`` and ``coordination_documents``,
+- v008 -- the contract step of v006: ``collection_write_marks`` dropped, no replica older than 0.95 being left to
+  read it.
+- v009 -- create the budget ledger's ``coordination_ledger_accounts`` and ``coordination_documents``,
   rendered from their collections' declared schemas, order columns included.
 """
 
@@ -50,7 +52,8 @@ from threetears.core.coordination.migrations.v006_drop_write_mark_triggers impor
 from threetears.core.coordination.migrations.v007_revocations_carry_their_epoch import (
     revocations_carry_their_epoch,
 )
-from threetears.core.coordination.migrations.v008_create_ledger_tables import create_ledger_tables
+from threetears.core.coordination.migrations.v008_drop_collection_write_marks import drop_collection_write_marks
+from threetears.core.coordination.migrations.v009_create_ledger_tables import create_ledger_tables
 from threetears.core.coordination.tables import CoordinationRevocationsCollection
 from threetears.core.data.migrations import (
     MigrationRunner,
@@ -80,7 +83,8 @@ def register(runner: MigrationRunner, *, scope: MigrationScope = MigrationScope.
     pkg.version(5)(range_expiry_indexes)
     pkg.version(6)(drop_write_mark_triggers)
     pkg.version(7)(revocations_carry_their_epoch)
-    pkg.version(8)(create_ledger_tables)
+    pkg.version(8)(drop_collection_write_marks)
+    pkg.version(9)(create_ledger_tables)
     # the revocation list caches absences: it carries its change-note triggers from the run that creates it
     pkg.mark_write_generation(CoordinationRevocationsCollection.schema)
     runner.register(pkg)

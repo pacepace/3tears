@@ -93,6 +93,27 @@ from threetears.iam.stores.nats_kv import state_store, ticket_store
   and `slow_down` and stops at `expires_in`, and raises `GithubAccessDeniedError`,
   `GithubDeviceCodeExpiredError` or `GithubDeviceFlowDisabledError` (the OAuth app needs "Enable Device
   Flow"). Its token goes through the same `fetch_profile`.
+- **Caller-supplied clock and randomness** -- for a host with its own clock and id source, or a test
+  that must repeat, the sign-in path takes both from the caller, and each defaults to today's
+  behaviour when omitted:
+  - `mint_oauth_state(now=..., nonce=...)` takes the nonce. It must be lowercase hex of at least the
+    default's 32 characters, or `OAuthStateError` is raised.
+  - `create_challenge(code_verifier=...)` takes the verifier and checks it with
+    `validate_code_verifier`, raising `PkceError`.
+  - `new_session_id(now=..., entropy=...)` returns a valid uuid7 built from the caller's instant and
+    random bytes.
+  - `new_token_id(entropy=...)` hex-encodes the caller's bytes.
+  - `mint_token_pair` and `rotate_refresh_token` take `now=...` and `entropy=...` and stamp both
+    `jti`s from them. They refuse a pair whose two `jti`s match; nothing can catch a source that
+    repeats across calls, and two sessions sharing a refresh `jti` read as reuse, so rotation revokes
+    the legitimate one.
+  - `verify_id_token(now=...)` judges expiry at the caller's instant.
+
+  `entropy` is called the way `secrets.token_bytes` is, and a supplied value must be as
+  unpredictable as the default it replaces. A test that must draw nothing can hash a seed and a
+  counter that only ever goes up, so no two calls see the same bytes; a seeded `random.Random` still
+  counts as a random draw. Verifying an OAuth state or a session token still reads
+  the wall clock: PyJWT takes no clock, and these modules never switch off its expiry check.
 - **SAML** (`.saml`, extra: `saml`) -- `SamlMetadataResolver`, assertion identity
   extraction, relay-state validation.
 - **Sessions** (`.tokens`, `.rotation`) -- `SessionClaims`, `mint_session_token`,

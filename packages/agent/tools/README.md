@@ -26,7 +26,7 @@ from threetears.agent.tools.base_tool import CONFLICT, ToolResult
 return ToolResult(success=False, content="", error="that changed while you were editing it", error_code=CONFLICT)
 ```
 
-`ToolServer` copies `error_code` onto `CallResponse.error_code`, and the registry forwards it unchanged onto `ProxyCallResponse.error_code`, so a caller (and `ToolCallClient`'s `ToolCallError.error_code`) branches on the tool's code exactly as on a registry refusal. The platform maps each code to an HTTP status, an agent summary and a channel sentence; a failure with no code renders as the generic fallback (HTTP 502).
+`ToolServer` copies `error_code` onto `CallResponse.error_code`, and the registry forwards it unchanged onto `ProxyCallResponse.error_code`, so a caller (and `ToolCallClient`'s `ToolCallError.error_code`) branches on the tool's code exactly as on a registry refusal. A failed result's `content` and `metadata` travel the same way, onto `ToolCallError.content` and `ToolCallError.metadata`, so a tool's own, more specific code goes in its `metadata` and its structured detail in its `content`. The platform maps each code to an HTTP status, an agent summary and a channel sentence; a failure with no code renders as the generic fallback (HTTP 502).
 
 The vocabulary is closed: `error_code` must be one of `TOOL_RESULT_ERROR_CODES`, or `ToolResult` raises `ValueError` at construction, naming the declared spelling when it was only the case that was wrong. Every code is upper case, like every platform code, so one condition never travels under two spellings. A success may not name a code.
 

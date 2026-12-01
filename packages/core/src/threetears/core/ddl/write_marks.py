@@ -8,11 +8,8 @@ announcing an advance lost after a commit -- is now the writer's own, with no L3
 (:mod:`threetears.core.collections.lost_writes`). Coordination migration v006 takes every mark trigger and the
 function down.
 
-**Rolling upgrade (expand/contract).** The table stays, empty, until :data:`WRITE_MARKS_CONTRACT_RELEASE`: an older
-replica mid-roll still reads it (its writers read and clear their own marks, its reconciler counts and drains it), and
-its install backstop may put triggers back, which the new backstop takes down again
-(:meth:`~threetears.core.collections.lost_writes.WriteBackstop.drop_leftover_write_mark_triggers`). The contract migration drops the
-table in that release; ``tests/unit/coordination/test_write_marks_contract.py`` fails the build there until it does.
+**Rolling upgrade (expand/contract), done.** The table stayed, empty, until :data:`WRITE_MARKS_CONTRACT_RELEASE` for
+older replicas mid-roll; coordination v008 drops it in that release.
 """
 
 from __future__ import annotations
@@ -32,7 +29,7 @@ __all__ = [
 #: the release whose contract migration drops :data:`WRITE_MARKS_TABLE`, and by which the leftover-trigger sweep is gone
 WRITE_MARKS_CONTRACT_RELEASE: Final[str] = "0.97.0"
 
-#: the queue older replicas still read mid-roll, empty from 0.95 on
+#: the queue older replicas read mid-roll, empty from 0.95 on, dropped by coordination v008
 WRITE_MARKS_TABLE: Final[str] = "collection_write_marks"
 
 #: the queue's table, ``{schema}`` its schema (quoted): written out whole, so it declares the queue's key where it is read
