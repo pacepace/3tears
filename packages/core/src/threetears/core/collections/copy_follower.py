@@ -2367,6 +2367,9 @@ class CopyFollower:
         #: the tables whose loads' waits hold only their own states as this pass took its keys, onto those states
         #: (:meth:`_light_holds`): read-only, replaced whole by the pass, the owner's
         self._wait_held: Mapping[str, frozenset[str]] = frozen()
+        #: by table, the writer's last answer to the ask for the states a wait past the held cap reloads
+        #: (:meth:`_ask_for_states`): read-only, replaced whole, logged only when it changes
+        self._states_asked: Mapping[str, str] = frozen()
         #: each table's mark the copy holds every key of, at or below it: what a checkpoint of the copy records. A table
         #: whose keys a write in progress holds (left pending) keeps the mark it was last current at, so a start from
         #: that checkpoint walks the log from there and hears those keys again
@@ -3282,11 +3285,7 @@ class CopyFollower:
         if fulls is None:
             return  # only a follower starting from the volume waits for a full
 
-        #: the writer's last answer to the ask for the states a held-past-cap wait reloads: logged only when it changes
-        heard = ""
-
         async def looked() -> bool:
-            nonlocal heard
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
             try:
@@ -3304,7 +3303,7 @@ class CopyFollower:
                     speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
                 )
                 if not done:
-                    heard = await self._ask_for_states(table, heard)
+                    await self._ask_for_states(table)
                 return done
             except asyncio.CancelledError:
                 raise
@@ -3461,7 +3460,7 @@ class CopyFollower:
                 extra={"extra_data": {"table": table, "states": len(named.scopes or ()), "full_after": after.token}},
             )
 
-    async def _ask_for_states(self, table: str, heard: str) -> str:
+    async def _ask_for_states(self, table: str) -> None:
         """ask the writer to fold now the states a wait past the held cap reloads, and mark their parts current
         (:meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.full_of_states`): the fold would
         otherwise fold a state only once its changes reach half its part, so the full the wait needs may never come
@@ -3470,26 +3469,25 @@ class CopyFollower:
 
         :param table: the table
         :ptype table: str
-        :param heard: the writer's last answer, logged only when it changes
-        :ptype heard: str
-        :return: the writer's answer now (``heard`` when nothing was asked)
-        :rtype: str
+        :return: nothing
+        :rtype: None
         """
         asks = self._recreate
         after = self._states[table].full_after
         if not isinstance(asks, _StatesRecreate) or after is None or after.why != "held_past_cap":
-            return heard
+            return
         states = None if after.judge is not None else _reload_states(self._tables[table], after.scopes)
         if states is None or after.token is None:
-            return heard
+            return
         answer = await asks.full_of_states(table, states, after.token)
         _FULL_ASKS.labels(table=table, outcome=answer.partition(":")[0]).inc()
-        if answer != heard:
+        # read and replaced after the ask, with no await between: the writer's last answer, logged only when it changes
+        if answer != self._states_asked.get(table):
+            self._states_asked = with_entry(self._states_asked, table, answer)
             log.warning(
                 "a copy waiting for the full of the states it held past its cap asked the writer to fold them",
                 extra={"extra_data": {"table": table, "states": len(states), "at": after.token, "answer": answer}},
             )
-        return answer
 
     async def _past_floor(self, table: FollowedTable, batches: Sequence[Any], floor: str, after: _FullAfter) -> Any:
         """the keys heard of a table while it waited, at the epochs the full it reloaded from does not hold: applied
