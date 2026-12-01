@@ -2043,6 +2043,57 @@ def _apply_table(
     return _TableApplied(frozen(after), _concat(schema, gone), touched)
 
 
+def _scope_tiers(
+    rule: PartRule, rows: pa.Table, merges: _Merges, row_bytes: float
+) -> list[tuple[str, pa.Table]] | None:
+    """one scope's rows of a whole change in the tiers :func:`_whole_run_parts` gives them, each in key order, for a
+    per-run table whose key runs scope, then run: the scope's rows put in key order once, each tier then a slice of
+    them (its runs are a range, and key order is run order within a scope). None for any other table, which
+    :func:`_cut` cuts.
+
+    **Why** (0.96.2): a scope at a time, :func:`_cut` named every row's part as text (the scope's text, a code a
+    (scope, run) pair, a name a row), hashed the names again to slice them (a take), and each part was sorted (a second
+    take): a start of the night's 2,009 runs (1,024,590 rows, 51 states) ran 1.33-1.6x the table held whole against
+    0.96.1's 1.08-1.31x (``test_copy_tier_bound``), the table held whole having lost its own take (:func:`_settled`'s
+    rows as staged). Here the runs alone are read, as numbers, and the rows are taken once.
+
+    :param rule: the table's rule
+    :ptype rule: PartRule
+    :param rows: one scope's rows (every row the same scope value)
+    :ptype rows: pa.Table
+    :param merges: the merges a whole change's runs land in
+    :ptype merges: _Merges
+    :param row_bytes: a row's bytes over the whole change (:func:`_whole_run_parts`)
+    :ptype row_bytes: float
+    :return: each tier's name and rows, in key order; None where :func:`_cut` cuts
+    :rtype: list[tuple[str, pa.Table]] | None
+    """
+    scope_column, run_column, key = rule.scope_column, rule.run_column, list(rule.key)
+    if not rule.split or scope_column is None or run_column is None or not rows.num_rows:
+        return None
+    if scope_column not in key or [column for column in key if column != scope_column][:1] != [run_column]:
+        return None
+    runs_column = rows[run_column]
+    if runs_column.null_count:
+        return None
+    scope = str(parts_of_keys(rule, rows.slice(0, 1).select([scope_column]))[0].as_py())
+    ordered = _in_key_order(rows, key)
+    runs = np.asarray(pc.cast(ordered[run_column], pa.int64()).to_numpy(), dtype=np.int64)
+    distinct, counts = np.unique(runs, return_counts=True)
+    tiers = _merged_tiers(rule, merges, scope, distinct.tolist())
+    if tiers is None or len(tiers) >= TIER_MERGE_AT:
+        tiers = _folded(scope, distinct, counts, row_bytes)
+    firsts = np.array([tier[0] for tier in tiers], dtype=np.int64)
+    bounds = np.searchsorted(runs, firsts, side="left").tolist() + [len(runs)]
+    if bounds[0] != 0:
+        return None  # a run before the first tier: no part, as _cut refuses it
+    return [
+        (tier[3], ordered.slice(start, stop - start))
+        for tier, start, stop in zip(tiers, bounds, bounds[1:], strict=False)
+        if stop > start
+    ]
+
+
 #: the most bytes of a whole change's scopes taken together out of rows that interleave them (:func:`_block_end`)
 _SCOPE_BLOCK_BYTES: Final[int] = 128 << 20
 
@@ -2124,6 +2175,11 @@ def _whole_by_scope(
     filled = 0
 
     def own(scope_rows: pa.Table) -> None:
+        tiered = _scope_tiers(rule, scope_rows, tables.merging, row_bytes)
+        if tiered is not None:
+            for part, part_rows in tiered:
+                after.append((part, result.write(table, part, part_rows)))
+            return
         for part, part_rows in _cut(rule, scope_rows, (), tables.merging, row_bytes).items():
             after.append((part, result.write(table, part, _in_key_order(part_rows, rule.key))))
 
