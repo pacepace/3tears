@@ -139,8 +139,9 @@ and no bundler, can use it.
   and time go on.
 - **W2 Nothing old is chosen.** When the text changes the highlight goes back to the box, where the keys mean what they
   mean in a plain field, and rows of the earlier text cannot be reached or pressed, only seen, marked old.
-- **W3 Escape** closes the list and sends `stop`; a late answer does not open it again, and a composition that ends with
-  the text it had asks nothing. With the list closed, Escape is the browser's.
+- **W3 Escape** with the list open closes it and sends `stop`, and is the picker's alone. With the list closed and a
+  question waiting or out, it sends `stop` too, so a late answer opens nothing, and is also the browser's. Otherwise it
+  is the browser's. A composition that ends with the text it had asks nothing.
 - **W4 Finishing is said.** A choice, a submit, and focus going elsewhere send `stop`; a blur while a pointer is down on
   the list, or that only puts the keyboard away, does not. Leaving the page is `stop` too.
 - **W5 Composition.** Text being composed is asked as any other, since some keyboards hold a whole word in it. Keys
@@ -150,7 +151,7 @@ and no bundler, can use it.
   picker made, unique on the page. The highlighted option has `aria-selected` true, the others false. The row is scrolled
   into view, and the box is never blurred by it.
 - **W7 Roles**: the input is a `combobox` with `aria-autocomplete="list"`, `aria-expanded` and `aria-controls`; the list
-  is a `listbox` of `option`s, named, placed outside any label and after the input. Roles and attributes are set last,
+  is a `listbox` of `option`s, named, placed after the input, or after the label that holds it. Roles and attributes are set last,
   when everything else has worked. The label, the detail and `via` are each one element with `dir="auto"`, a label's
   pieces plain spans inside its one. The app gives each row its accessible name, since a screen reader hears nothing of
   links or buttons inside an option.

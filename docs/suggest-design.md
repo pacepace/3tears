@@ -208,6 +208,11 @@ and stops, and left a question stuck in a third of them. A model of these, drive
 holds on 3,000: none stuck, none cancelled late, none sent before its time, none after a stop, and no rows of an earlier
 text. Dropping any of three of the rules breaks one of these.
 
+A throwaway picker of these rules was run in Chromium 148 and Firefox 150, and each rule's test fails with the rule
+switched off. It found two faults in the rules that reading had not: an Escape pressed while a question waited, and a
+list that landed inside the label. Chromium's own input-method pipeline was used for composition. **Not tried**: WebKit,
+a phone, a screen reader.
+
 A loaded list is a source that answers at once, by the text layer, near fallback included.
 
 ## 5. Files and packages
