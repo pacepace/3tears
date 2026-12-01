@@ -2024,7 +2024,13 @@ def _whole_by_scope(
 
     for start, stop in zip(starts.tolist(), stops.tolist(), strict=True):
         scope = str(names[int(rank[codes[order[start]]])])
-        scope_rows = rows.take(pa.array(order[start:stop]))
+        first, last = int(order[start]), int(order[stop - 1])
+        # a scope whose rows lie together, in order (a full's part a state, staged in order): a slice of the change's
+        # own rows, never taken again
+        if last - first == stop - start - 1:
+            scope_rows = rows.slice(first, stop - start)
+        else:
+            scope_rows = rows.take(pa.array(order[start:stop]))
         size = scope_rows.nbytes
         if not packing or size >= tables.pack_below:
             own(scope_rows)

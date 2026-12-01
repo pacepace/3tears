@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -105,14 +106,21 @@ async def test_a_whole_change_of_nine_million_rows_keeps_the_apply_workers_priva
         store, {_TABLE: SCHEMA}, {_TABLE: _RULE}, merges=copy_hooks.MergesNone(), preload=(copy_hooks.__name__,)
     )
     try:
+        began = time.monotonic()
         await backend.apply(pages, whole={_TABLE})
+        took = time.monotonic() - began
         peak = backend.worker_private_peak
         current = store.current
         assert current is not None
         with read_version(store.root, current.name) as mapped:
             held = mapped.tables[_TABLE].num_rows
-        print(f"{_ROWS:,} rows, {table_bytes / 2**30:.2f} GiB: the apply worker's peak private {peak / 2**30:.2f} GiB")
+        print(
+            f"{_ROWS:,} rows, {table_bytes / 2**30:.2f} GiB: the apply worker's peak private {peak / 2**30:.2f} GiB, "
+            f"{took:.1f} s"
+        )
         assert held == sum(page.rows.num_rows for page in pages)
-        assert peak < _PEAK_BOUND, f"the apply worker peaked at {peak / 2**30:.2f} GiB private, bound 1 GiB"
+        assert peak < _PEAK_BOUND, (
+            f"the apply worker peaked at {peak / 2**30:.2f} GiB private, bound 1 GiB (the apply took {took:.1f} s)"
+        )
     finally:
         await backend.close()
