@@ -420,20 +420,15 @@ async def test_an_epoch_the_log_cannot_give_leaves_the_copy_and_says_behind(worl
     assert _copy(backend) == l3.held()
 
 
-async def test_a_bare_whole_table_record_is_refused_and_reads_nothing(world: Any) -> None:
-    """a record naming the whole table with no key prefix and no reason is what only a writer older than 0.95.0
-    recorded: the registry refuses it, so the copy keeps what it holds and reads nothing from L3."""
+async def test_a_whole_table_record_reads_the_table_again_beside_the_copy(world: Any) -> None:
     l3, log, lock, backend, follower = world
     await _warmed(world, 10)
-    before = _copy(backend)
     l3.delete([("VA", i) for i in range(10)])
     l3.put(_rows("OH", 7, votes=3))
     log.commit(None)
     lock.version += 1
-    l3.rows_read = 0
     assert await follower.catch_up()
-    assert _copy(backend) == before
-    assert l3.rows_read == 0
+    assert _copy(backend) == l3.held()
 
 
 async def test_a_pass_that_fails_part_way_leaves_the_copy_and_the_next_applies_the_same_keys(world: Any) -> None:
@@ -1873,12 +1868,13 @@ async def test_an_apply_that_fails_keeps_its_stages_and_the_next_pass_reads_noth
     assert _copy(backend) == l3.held()
 
 
-async def test_a_schema_change_heard_twice_before_the_read_is_one_whole_read(world: Any) -> None:
+async def test_drops_heard_before_the_read_are_one_whole_read_and_counted(world: Any) -> None:
     l3, log, lock, backend, follower = world
     await _warmed(world, 10)
     l3.put(_rows("OH", 3))
-    follower.schema_changed(_TABLE)
-    follower.schema_changed(_TABLE)
+    log.commit(None)
+    log.commit(None)
+    lock.version += 1
     l3.statements = 0
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
@@ -2269,9 +2265,9 @@ async def test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_c
     CopyFollower._stage_schema_change, and of CopyFollower._stage's declared call into each: every steady-state path
     (keys, a load's partition, a load's key prefixes, a stamp that moves, a failed pass, a start from a checkpoint and
     its checkpoints) reads nothing whole; only a cold start and an operator's reset (_stage_cold_start) and a schema
-    change (_stage_schema_change) reach _stage_whole, each counted once by its why (copy_follower_whole_reads_total,
-    which _stage_whole alone counts, by the why each passes it). A whole record with neither prefixes nor a reason
-    (only a writer older than 0.95.0 recorded one) is refused by the registry and reads nothing."""
+    change (_stage_schema_change) reach _stage_whole, each counted by its why (copy_follower_whole_reads_total,
+    which _stage_whole alone counts, by the why each passes it). A whole record with neither prefixes nor a reason (a
+    migration's announcement) is a schema change to the copy."""
     l3, log, lock, store, pointers = _L3(), _Log(), _Seqlock(), _Store(), _Pointers()
     l3.put(_rows("VA", 120))
     log.commit([("VA", i) for i in range(120)])
@@ -2327,11 +2323,11 @@ async def test_stage_whole_is_reached_only_at_a_cold_start_a_reset_or_a_schema_c
     assert await follower.catch_up()
     follower.schema_changed(_TABLE)
     assert await follower.catch_up()
-    _record_whole(log)  # neither prefixes nor a reason: refused, nothing read
+    _record_whole(log)  # neither prefixes nor a reason: a migration's announcement, read as a schema change
     lock.version += 1
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
-    assert _risen(counted) == {"reset": 1, "schema_change": 1}
+    assert _risen(counted) == {"reset": 1, "schema_change": 2}
 
 
 def _recording_applies(backend: Any) -> list[str | None]:
@@ -2353,7 +2349,7 @@ async def test_a_whole_change_carries_the_declared_kind_that_staged_it() -> None
     """the proving test of the whole empties declared in DuckDBBackend.apply_staged: a change is whole only with the
     declared whole read that staged it (cold_start, schema_change), and every path that stages one carries that kind
     to the apply: a first start and a start from a checkpoint (cold_start), an operator's reset (cold_start) and a
-    schema change (schema_change); keys, partitions, checkpoints and a refused whole record apply no whole change. A whole change naming no kind, or another, is refused, and so
+    schema change (schema_change); a migration's whole record is a schema change too; keys, partitions and checkpoints apply no whole change. A whole change naming no kind, or another, is refused, and so
     is a kind on a change that is not whole."""
     with pytest.raises(ValueError, match="names the declared whole read"):
         StagedChange(table=_TABLE, key=_KEY, rows="__stage__x", whole=True)
@@ -2390,10 +2386,10 @@ async def test_a_whole_change_carries_the_declared_kind_that_staged_it() -> None
     assert await follower.catch_up()
     follower.schema_changed(_TABLE)
     assert await follower.catch_up()
-    _record_whole(log)  # neither prefixes nor a reason: refused
+    _record_whole(log)  # neither prefixes nor a reason: a migration's announcement
     lock.version += 1
     assert await follower.catch_up()
-    assert kinds == ["cold_start", "cold_start", "schema_change"]
+    assert kinds == ["cold_start", "cold_start", "schema_change", "schema_change"]
     assert _copy(backend) == l3.held()
 
 

@@ -181,7 +181,6 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
 )
 
 
-
 def _tables_behind() -> Any:
     return gauge(
         "collection_epoch_tables_behind",

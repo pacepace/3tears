@@ -298,7 +298,9 @@ class NOfPolicy(_RequestPolicy):
 
 
 #: every policy a request may name, by its name
-_REGISTRY: Mapping[str, type[_RequestPolicy]] = frozen((policy.name, policy) for policy in (AnyPolicy, AllPolicy, NOfPolicy))
+_REGISTRY: Mapping[str, type[_RequestPolicy]] = frozen(
+    (policy.name, policy) for policy in (AnyPolicy, AllPolicy, NOfPolicy)
+)
 
 
 def _registered_policies() -> tuple[str, ...]:
