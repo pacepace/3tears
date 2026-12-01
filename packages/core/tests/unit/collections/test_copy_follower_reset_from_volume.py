@@ -434,7 +434,7 @@ def _too_big(
 def _parts_read(monkeypatch: pytest.MonkeyPatch, world: _World) -> list[str | None]:
     """the state of every full's part a reload or start loads off the volume, in order: read in the serving process
     (the in-process copy), or handed by its file to the apply worker, which reads it there (the worker backend, 0.96.2:
-    ``volume_fulls.StagesPartFiles``), its state named by the part's own metadata."""
+    as ``VolumeFulls.stage`` asks of it), its state named by the part's own metadata."""
     read: list[str | None] = []
     real = volume_fulls.read_full_part
 
@@ -1171,7 +1171,7 @@ class _SlowFull:
 
         monkeypatch.setattr(world.backend, "stage_rows", staged)
         if hasattr(world.backend, "stage_part_file"):
-            # the worker backend stages a full's part by its file (volume_fulls.StagesPartFiles, 0.96.2): held alike
+            # the worker backend stages a full's part by its file (as VolumeFulls.stage asks of it, 0.96.2): held alike
             stage_part_file = world.backend.stage_part_file
 
             def staged_file(stage: str, table: str, path: Path, **kwargs: Any) -> int:
@@ -2452,17 +2452,19 @@ async def test_a_table_past_its_held_cap_whose_states_are_not_known_asks_the_wri
     result_snapshots_by_id, its key naming no state, after a 1,076,850-row load) waits for the whole table's full and
     asks the writer for nothing: the writer's loads had nothing new to write, its fold never published the table, and
     every report answered empty for over ten minutes. The copy asks the writer to fold every state of it now
-    (``EVERY_STATE``), and ends equal to L3 once that full is published, with no restart and no L3 read."""
+    (``EVERY_STATE``), and ends equal to L3 once that full is published, with no restart and no L3 read.
+
+    Here the states go unnamed as the wait's own record leaves them: a load's intent whose key prefix names no state,
+    so the wait it holds the table for reaches every state (the same unnamed reach as a key naming none)."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
-    # the table's states cannot be named from its keys (its key names no state, copy_follower._reload_states)
-    named = getattr(copy_follower, "_reload_states")  # noqa: B009 -- the module's own rule, wrapped
-    monkeypatch.setattr(
-        copy_follower, "_reload_states", lambda table, scopes: None if table.name == _RESET else named(table, scopes)
-    )
     asks = _StatesAsks()
     world = _World(_volume, recreate=asks)
     await world.started()
-    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([{"state": "VA", "geo_id": 50, "votes": 5}], list(_NAMES))
+    world.log.intent(_RESET, [{"geo_id": "50"}], write_delta_file(_volume, delta, f"w{world.writes}"), _LOADER)
+    world.lock.commit("state:VA")
     await world.follower.catch_up()
     for geo in range(1, 5):
         world.write(_RESET, [("VA", geo, 900 + geo)])

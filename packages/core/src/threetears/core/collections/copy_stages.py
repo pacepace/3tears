@@ -241,8 +241,8 @@ class SharedCopyStages:
         return int(rows.num_rows)
 
     def stage_part_file(self, stage: str, table: str, path: Path, *, rows: int, nbytes: int) -> int:
-        """add one of a full's part files to ``stage`` (``volume_fulls.StagesPartFiles``): a page naming the file
-        (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
+        """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
+        file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
         at a time; the serving process reads none of it.
 
         Why (0.96.2, cobalt prod 2026-12-01): staged as rows, every zstd part of a table was decoded here and held

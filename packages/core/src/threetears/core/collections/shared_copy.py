@@ -188,7 +188,6 @@ __all__ = [
     "LEAVE",
     "MARK_TABLE",
     "PARTS",
-    "PART_FILES",
     "ROWS",
     "RUNS_SCHEMA",
     "Applied",
@@ -339,7 +338,7 @@ class ChangePage:
     """one page of a change, in the order staged.
 
     :ivar kind: :data:`ROWS` (upsert its rows), :data:`KEYS` (delete its keys), :data:`LEAVE` (leave its keys as
-        held: the change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`PART_FILES`:
+        held: the change's earlier pages of them are void) or :data:`PARTS` (a full's part files, :data:`_PART_FILES`:
         their rows upserted, read by the apply worker itself, :func:`part_files_page`)
     :ivar table: the table
     :ivar rows: its rows (every column of the table) or its keys (the key's columns, as text or typed)
@@ -361,8 +360,8 @@ class ChangePage:
     def __post_init__(self) -> None:
         if self.kind not in (ROWS, KEYS, LEAVE, PARTS):
             raise ValueError(f"a change's page is {ROWS!r}, {KEYS!r}, {LEAVE!r} or {PARTS!r}, not {self.kind!r}")
-        if self.kind == PARTS and not self.rows.schema.equals(PART_FILES):
-            raise ValueError(f"a page of part files holds {PART_FILES.names}, not {self.rows.schema.names}")
+        if self.kind == PARTS and not self.rows.schema.equals(_PART_FILES):
+            raise ValueError(f"a page of part files holds {_PART_FILES.names}, not {self.rows.schema.names}")
         if self.places and sum(rows for _place, rows in self.places) != self.rows.num_rows:
             raise ValueError(
                 f"a page's places name {sum(r for _p, r in self.places)} rows; it holds {self.rows.num_rows}"
@@ -371,7 +370,7 @@ class ChangePage:
 
 #: a page of part files' rows (:data:`PARTS`): each file's path (absolute, on the delta-files volume every pod mounts),
 #: the rows its manifest says it holds, and its bytes on the volume
-PART_FILES: Final = pa.schema([("file", pa.string()), ("rows", pa.int64()), ("bytes", pa.int64())])
+_PART_FILES: Final = pa.schema([("file", pa.string()), ("rows", pa.int64()), ("bytes", pa.int64())])
 
 
 def part_files_page(table: str, file: str, rows: int, nbytes: int) -> ChangePage:
@@ -395,7 +394,7 @@ def part_files_page(table: str, file: str, rows: int, nbytes: int) -> ChangePage
     """
     named = pa.Table.from_arrays(
         [pa.array([file], pa.string()), pa.array([rows], pa.int64()), pa.array([nbytes], pa.int64())],
-        schema=PART_FILES,
+        schema=_PART_FILES,
     )
     return ChangePage(PARTS, table, named)
 

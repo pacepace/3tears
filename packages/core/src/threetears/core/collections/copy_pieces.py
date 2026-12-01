@@ -20,8 +20,8 @@ __all__ = [
 ]
 
 #: a page of part files (``shared_copy.ChangePage``'s kind ``parts``): its rows name a full's part files on the volume,
-#: each one's rows and bytes (``shared_copy.PART_FILES``), which the apply worker reads itself. Here, the lowest of the
-#: copy's modules, so a piece is sized by the bytes the files hold, never the few the page itself does
+#: each one's rows and bytes (``shared_copy.part_files_page``), which the apply worker reads itself. Here, the lowest
+#: of the copy's modules, so a piece is sized by the bytes the files hold, never the few the page itself does
 PARTS: Final = "parts"
 
 

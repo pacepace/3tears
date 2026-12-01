@@ -611,9 +611,7 @@ def test_a_copy_reads_an_uncompressed_delta_without_its_bytes_in_the_pool(tmp_pa
     assert pa.total_allocated_bytes() - before > zstd.rows.nbytes // 2, "a zstd file decodes into the pool"
 
 
-def test_an_older_writer_s_zstd_delta_in_the_order_written_still_applies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_an_older_writer_s_zstd_delta_in_the_order_written_still_applies(tmp_path: Path) -> None:
     """Flips if a delta file written before 0.96.2 (zstd inside, its rows in the order written, nothing said of order)
     stops reading or applies otherwise than the same change written now: copies mid-upgrade apply both (expand and
     contract)."""
@@ -627,12 +625,15 @@ def test_an_older_writer_s_zstd_delta_in_the_order_written_still_applies(
         return delta
 
     new = write_delta_file(tmp_path, change(), "new")
-    with monkeypatch.context() as patched:
-        # the writer before 0.96.2: its rows as written, zstd inside
-        patched.setattr(delta_files, "_in_key_order", lambda joined, _key: (joined, False))
-        plain = delta_files.write_volume_file
-        patched.setattr(delta_files, "write_volume_file", lambda sink, t: plain(sink, t, compression="zstd"))
-        old = write_delta_file(tmp_path, change(), "old")
+    # the writer before 0.96.2: the same file with its rows in the order written (a key's in its order, as the stable
+    # sort keeps them: c and a, c's delete, b and c), nothing said of order, zstd inside
+    ordered = change().table("old")
+    assert ordered.column("geo_id").to_pylist() == ["a", "b", "c", "c", "c"]
+    written = ordered.take([2, 0, 3, 1, 4])
+    said = {k: v for k, v in (written.schema.metadata or {}).items() if k != delta_files.ORDERED_METADATA}
+    old = "results/old.arrow"
+    with (tmp_path / old).open("wb") as sink:
+        delta_files.write_volume_file(sink, written.replace_schema_metadata(said), compression="zstd")
     raw = (tmp_path / old).read_bytes()
     assert _ZSTD_MAGIC in raw
     read = read_volume_file(tmp_path / old)

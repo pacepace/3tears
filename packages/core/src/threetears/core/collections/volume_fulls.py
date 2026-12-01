@@ -124,7 +124,6 @@ __all__ = [
     "FullTable",
     "StagedFull",
     "StaleTermError",
-    "StagesPartFiles",
     "StatesNotSplitError",
     "VolumeFulls",
     "current_full_manifest",
@@ -159,7 +158,7 @@ FINGERPRINT_CHECK_SECONDS = histogram(
 #: a copy's checks of each part it loads from the full (:meth:`VolumeFulls.stage`), by outcome: ``ok`` (its checksum
 #: verified and its rows the count its manifest says), ``unreadable`` (damaged: its checksum failed), ``missing`` (not
 #: on the volume), ``rows_differ`` (another count of rows than its manifest says), ``handed`` (staged by its file for
-#: the copy's apply worker, which checks it as it loads it, :class:`StagesPartFiles`). Any of the three failures fails
+#: the copy's apply worker, which checks it as it loads it, :class:`_StagesPartFiles`). Any of the three failures fails
 #: the copy's start
 _PART_CHECKS = counter(
     "volume_fulls_part_checks_total",
@@ -1014,7 +1013,7 @@ def state_rows(connection: Any, args: Sequence[Any]) -> Any:
 
 
 @runtime_checkable
-class StagesPartFiles(Protocol):
+class _StagesPartFiles(Protocol):
     """a copy's backend that stages a full's part by its file, never its rows (``copy_stages.SharedCopyStages``): its
     apply worker maps the file and loads it as it is. Why (0.96.2, cobalt prod 2026-12-01): read here, every part of a
     table was decoded into the serving process's own memory and held there until the table's apply (2.6-3 GB of
@@ -1290,14 +1289,14 @@ class VolumeFulls:
 
     def _stage_part(self, backend: FollowerStages, stage: str, table: FollowedTable, part: FullPart) -> int:
         """one part read off the volume and staged, on the caller's worker thread; staged by its file alone for a
-        backend that loads it in its apply worker (:class:`StagesPartFiles`), which checks it there (its checksum,
+        backend that loads it in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum,
         then the rows its manifest says, raising as this does).
 
         :return: the rows staged
         :raises ValueError: when the part holds other than the rows its manifest says
         :raises FileNotFoundError: when it is not on the volume
         """
-        if isinstance(backend, StagesPartFiles):
+        if isinstance(backend, _StagesPartFiles):
             path = self.root / part.file
             try:
                 size = path.stat().st_size  # not on the volume (swept by a newer full): raised here, as a read would
