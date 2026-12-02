@@ -39,7 +39,7 @@ from threetears.core.testing.delta_files import apply_delta_row, read_delta_file
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.collections import delta_files, delta_fold  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
-from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
+from threetears.core.collections.delta_copy_beats import CopyBeat, CopyBeats  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.nats.errors import KvError  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -3266,3 +3266,63 @@ async def test_a_trickle_written_states_part_never_falls_behind_the_logs_retenti
     held = {(row["state"], row["geo_id"]): row["votes"] for row in _held(tmp_path, "votes")}
     assert [held[("GA", geo)] for geo in range(4)] == [50, 51, 52, 53], "state B's trickle folded into its part"
     await folds.close()
+
+
+class _Pins(SetCopies):
+    """copies' beats naming the full manifests they read now (``CopyBeat.fulls``): a copy's reload or start mid-read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pinned: tuple[str, ...] = ()
+
+    async def positions(self) -> Any:
+        self.reads += 1
+        from_set = await super().positions()
+        if from_set.refused is not None:
+            return from_set
+        return dataclasses.replace(
+            from_set, beats=(*from_set.beats, CopyBeat(copy="reloading", fulls=self.pinned)) if self.pinned else ()
+        )
+
+
+async def test_a_fold_keeps_every_file_of_a_full_a_copy_reads_however_many_publish_and_drops_them_once_it_is_done(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the fold's sweep deletes a part of a manifest a live copy's beat says it is reading (``CopyBeat.fulls``):
+    current and previous alone let a part go two publishes after it was replaced, and during the 2026-12-02 back fill
+    (cobalt prod, 79 manifests in 7 minutes) three reloads of lsf_feed_why failed on a part swept under them. Flips too
+    if the pinned files stay once the pin drops (the next round deletes them), or if a round whose read of the beats
+    fails deletes any file of the fulls (when in doubt, keep)."""
+    pins = _Pins()
+    _first_full(tmp_path, "votes")
+    writer = _Writer(
+        tmp_path,
+        _votes_schema(),
+        DeltaFolds(
+            tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="keep", workers=workers, copies=pins
+        ),
+    )
+    await writer.commit(_votes("GA", range(2000), 1))
+    await writer.commit(_votes("TX", range(3), 1) + _votes("GA", range(3), 2))
+    read = current_full_manifest(tmp_path)
+    tx1 = _part(tmp_path, "votes", "state:TX")
+    assert read is not None and tx1 is not None
+    pins.pinned = (read.name,)
+    for votes in (3, 4, 5, 6):
+        await writer.commit(_votes("TX", range(3), votes))
+    now = current_full_manifest(tmp_path)
+    assert now is not None and now.name != read.name and now.previous != read.name, "the fold published past it"
+    assert (tmp_path / tx1.file).exists(), "a part of a manifest a copy reads was swept under it"
+    assert (tmp_path / ".fulls" / "manifests" / read.name).exists()
+    assert pins.reads >= 4, "the fold read the copies' pins once a round"
+
+    pins.refuse("read_failed")
+    await writer.commit(_votes("TX", range(3), 7))
+    assert (tmp_path / tx1.file).exists(), "a round whose read of the beats failed deleted a file of the fulls"
+
+    pins.set({})
+    pins.pinned = ()
+    await writer.commit(_votes("TX", range(3), 8))
+    assert not (tmp_path / tx1.file).exists(), "the pin dropped and the next round left its part on the volume"
+    assert not (tmp_path / ".fulls" / "manifests" / read.name).exists()
+    await writer.folds.close()

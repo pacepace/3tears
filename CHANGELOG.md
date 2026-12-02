@@ -8,6 +8,29 @@ packages (bumped in lock-step).
 
 ## v0.97.0 -- 2026-12-02
 
+### core: the writer never sweeps a full's files a live copy is reading; a later record ends a load's intent wait before the cap counts
+
+**Fixed:** a copy's reload or start from the volume could read a full whose parts the writer's fold swept under it: the
+sweep (`volume_fulls.deletable_full_files`) kept only the current manifest and the one before it, and during a back fill
+a manifest lived 5-10 s while a reload of one table read its parts for ~25 s (cobalt prod 2026-12-02 10:50-10:52 UTC:
+three reloads of lsf_feed_why failed on `FileNotFoundError`). Now a copy names the manifest it reads in its beat
+(`CopyBeat.fulls`, `CopyBeats.pin_full` / `unpin_full`) and the fold keeps every file a pinned manifest names
+(`deletable_full_files(pinned=)`, read once a round through `CopyPositions.pinned_fulls`); a gone copy's pins go with
+its beat (the existing stale-beat recovery), never by a timer. A round whose read of the beats fails deletes no full file
+(`delta_fold_full_deletes_kept_total`). Bound: at most one full's bytes per pinned manifest. Rolling: a beat without
+`fulls` pins nothing and an older writer ignores it, so either side alone behaves as before.
+
+**Fixed:** a table waiting for a load's intent file counted the changes of the later record that applies that same file
+(and of the records after it) as held behind it, so the held cap tripped and states were reloaded whole though the wait
+was over (cobalt prod 2026-12-02 10:49:16: 510,720 held, 46 states of lsf_feed_why reloaded). The registry now tells a
+copy the file an epoch is applied from (`DerivedCacheRegistration.on_file_read`, `register_derived_cache(on_file_read=)`)
+before its keys, and the copy ends an earlier intent's wait there, as the writer's `superseded` does. The cap is unchanged:
+a wait that never ends still stops holding at it.
+
+**Hosts:** a fold that keeps its delta files (`retention="keep"`) must now be given the copies' beats too, and each copy a
+beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
+at each pin, never one a change). With no beats both sides behave as before.
+
 ### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
 
 **Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout

@@ -2201,6 +2201,21 @@ class _FileWantedHeard:
     file: WantedFile
 
 
+@dataclass(frozen=True, slots=True)
+class _FileReadHeard:
+    """a message for the owner: the registry applies an epoch from its delta file (``on_file_read``), told before
+    anything of the epoch.
+
+    :ivar table: the table
+    :ivar file: the file, as the record names it
+    :ivar epoch: the epoch applied from it
+    """
+
+    table: str
+    file: str
+    epoch: str
+
+
 class _StagesLostError(LookupError):
     """a pass's stages were lost with the worker holding them: forgotten, and the change is read again."""
 
@@ -2721,6 +2736,12 @@ class CopyFollower:
 
         return wanted
 
+    def _on_file_read(self, table: str) -> Callable[[str, str], None]:
+        def read(file: str, epoch: str) -> None:
+            self._post(_FileReadHeard(table=table, file=file, epoch=epoch))
+
+        return read
+
     def _on_caught_up(self) -> None:
         self._poked.set()
 
@@ -2899,6 +2920,8 @@ class CopyFollower:
             self._wait_for_reload(message.table, message.why, message.token, bar=message.bar)
         elif isinstance(message, _FileWantedHeard):
             self._file_wanted(message.table, message.file)
+        elif isinstance(message, _FileReadHeard):
+            self._read_by_later_record(message.table, message.file, message.epoch)
         else:  # pragma: no cover - every message type is listed above
             raise TypeError(f"a copy follower got a message it does not know: {type(message).__name__}")
 
@@ -2949,6 +2972,36 @@ class CopyFollower:
         :rtype: None
         """
         self._put(table, self._states[table].heard_ahead(batches, sum(batch.num_rows for batch in batches)))
+
+    def _read_by_later_record(self, table: str, file: str, epoch: str) -> None:
+        """the registry applies ``file`` at ``epoch`` (``on_file_read``), told before anything of the epoch: a wait for
+        that file under an earlier epoch, a load's intent record named unconfirmed, ends here, as the writer's
+        ``superseded`` ends it (:meth:`_file_looked`): the later record applies the file alone, once, and nothing of the
+        intent is heard. So what that record and the records after it bring is never counted as held behind the file.
+
+        Why (0.97.0, cobalt prod 2026-12-02 10:49:14-16 UTC): lsf_feed_why waited for a load's intent file; its next
+        walk applied the hub's later record naming that same file and the back fill's next two loads, and every one of
+        their keys counted as held: 510,720 past the 500,000 cap, two seconds into a wait the writer answered
+        ``superseded`` 0.17 s later. The cap forgot what it held and reloaded 46 states whole from the full. The cap
+        itself is unchanged: while a wait stands, every change held behind it counts, so its memory bound still holds
+        for a wait that never ends. No time is judged: the wait ends on the record, never on how long it stood.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file the epoch is applied from
+        :ptype file: str
+        :param epoch: the epoch
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        wait = self._states[table].file_waits.get(file)
+        if wait is None or wait.why != UNCONFIRMED_FILE_WAIT:
+            return
+        waited, applied = split_generation_token(wait.epoch), split_generation_token(epoch)
+        if waited is None or applied is None or waited[0] != applied[0] or waited[1] >= applied[1]:
+            return  # only a later record of the same log supersedes the intent
+        self._file_read(table, file, why="a later record of the table names the file")
 
     def _held_while_waiting(self, table: str, count: int) -> None:
         """count changes heard while ``table`` waits for a delta file; past :data:`HELD_WHILE_WAITING_CAP` stop
@@ -3457,17 +3510,22 @@ class CopyFollower:
             try:
                 # a wait past the held cap first names the states its forgotten keys touch, in the worker
                 await self._judge_held_states(table)
-                manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
-                # the reload replaces the copy's table whole from the writer's full on the volume, never from L3: its
-                # apply (DuckDBBackend.apply_staged, two calls down) is declared there under the kind its stage carries
-                done = await whole_read(
-                    self._reload_from_volume(table, fulls, manifest),
-                    kind="recovery",
-                    reason="a table waiting for the writer's full (a reset, a schema change, a lost epoch log or delta file) is reloaded whole from the full on the volume, never from L3",
-                    ruling="Pace 2026-11-26: recovery reloads stay, but are never silent (each counted, collection_whole_reloads_total{why}, said at WARNING; a replay fails on any)",
-                    proof="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_its_full",
-                    speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
-                )
+                # pinned in the copy's beat until the reload is done: the writer sweeps no part of it meanwhile
+                manifest = await self._taken_full(fulls.root)
+                try:
+                    # the reload replaces the copy's table whole from the writer's full on the volume, never from L3:
+                    # its apply (DuckDBBackend.apply_staged, two calls down) is declared there under the kind its
+                    # stage carries
+                    done = await whole_read(
+                        self._reload_from_volume(table, fulls, manifest),
+                        kind="recovery",
+                        reason="a table waiting for the writer's full (a reset, a schema change, a lost epoch log or delta file) is reloaded whole from the full on the volume, never from L3",
+                        ruling="Pace 2026-11-26: recovery reloads stay, but are never silent (each counted, collection_whole_reloads_total{why}, said at WARNING; a replay fails on any)",
+                        proof="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_its_full",
+                        speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
+                    )
+                finally:
+                    await self._let_full_go(manifest)
                 if not done:
                     await self._ask_for_states(table)
                     await self._ask_for_recovery(table)
@@ -3486,6 +3544,66 @@ class CopyFollower:
 
         # the platform's never-give-up loop (threetears.observe), at the volume's own pace: a look every poll_seconds
         await retry_until_done(looked, first_delay=fulls.poll_seconds, max_delay=fulls.poll_seconds)
+
+    async def _taken_full(self, root: Path) -> FullManifest | None:
+        """the current full, pinned in this copy's beat (``CopyBeats.pin_full``) so the writer's fold deletes no file it
+        names until :meth:`_let_full_go`; with no beat, read as before 0.97.0.
+
+        **Why the read after the pin.** The fold reads the copies' pins once a round, before the round publishes
+        (``DeltaFolds._pinned_fulls``), so a round whose read came before this pin landed does not know it. Such a round
+        publishes one manifest and keeps that one and the one before it: so a manifest still current once the pin has
+        landed is kept by it, and every later round reads the pin. A manifest no longer current then may already be
+        swept: its pin is dropped and the new current one taken the same way. Each turn costs one L2 put; a second turn
+        happens only when the writer published between this copy's read and its put (milliseconds, against a manifest
+        every ~5 s during a back fill, cobalt prod 2026-12-02).
+
+        A pin that cannot be put is contained and the full read unpinned, as before 0.97.0: a part swept meanwhile
+        fails the look, which looks again (the start's ``FullAbsent``, the reload's next look).
+
+        :param root: the delta files' root
+        :ptype root: Path
+        :return: the manifest taken (pinned when the copy beats), or None when none is published
+        :rtype: FullManifest | None
+        """
+        manifest = await asyncio.to_thread(current_full_manifest, root)
+        beats = self._beats
+        while manifest is not None and beats is not None:
+            try:
+                await beats.pin_full(manifest.name)
+            except asyncio.CancelledError:
+                await self._let_full_go(manifest)
+                raise
+            except Exception as exc:  # noqa: BLE001 - a pin not put leaves the read as it was before 0.97.0
+                contain(exc, log=log, what="a copy could not pin the full it reads; it reads it unpinned")
+                return manifest
+            try:
+                now = await asyncio.to_thread(current_full_manifest, root)
+            except BaseException:
+                await self._let_full_go(manifest)
+                raise
+            if now is None or now.name == manifest.name:
+                return manifest
+            await self._let_full_go(manifest)
+            manifest = now
+        return manifest
+
+    async def _let_full_go(self, manifest: FullManifest | None) -> None:
+        """drop this copy's pin of ``manifest`` (:meth:`_taken_full`): the writer's next round may sweep what only it
+        named. A put that fails is contained: the pin is dropped from the beat's state, so the next beat says so.
+
+        :param manifest: the manifest taken; None for none
+        :ptype manifest: FullManifest | None
+        :return: nothing
+        :rtype: None
+        """
+        if manifest is None or self._beats is None:
+            return
+        try:
+            await self._beats.unpin_full(manifest.name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the next interval's beat says the pin is gone
+            contain(exc, log=log, what="a copy could not say it is done with a full; its next beat says so")
 
     async def _reload_from_volume(self, table: str, fulls: VolumeFulls, manifest: FullManifest | None) -> bool:
         """reload ``table`` alone from ``manifest`` in its own change: its parts staged beside the copy and applied in
@@ -4453,6 +4571,7 @@ class CopyFollower:
                 on_file_prefixes=self._on_file_prefixes(name) if self._tables[name].delta_files else None,
                 on_file_wanted=self._on_file_wanted(name) if self._tables[name].delta_files else None,
                 on_keys=self._on_keys(name),
+                on_file_read=self._on_file_read(name) if self._tables[name].delta_files else None,
             )
             self._removers = (*self._removers, remover)
         if self._stamp_table is not None:
@@ -4718,7 +4837,8 @@ class CopyFollower:
             nonlocal staged, said, heard
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
-            manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+            # pinned in the copy's beat for the look: the writer sweeps no part of it while the start reads it
+            manifest = await self._taken_full(fulls.root)
 
             def done(table: str, backfill: Any) -> None:
                 if manifest is not None:
@@ -4740,6 +4860,8 @@ class CopyFollower:
                 )
             except FileNotFoundError as exc:
                 found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
+            finally:
+                await self._let_full_go(manifest)
             if isinstance(found, StagedFull):
                 staged = replace(found, backfill=frozen(backfills))
                 return True

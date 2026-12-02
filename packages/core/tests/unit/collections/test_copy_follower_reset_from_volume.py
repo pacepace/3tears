@@ -75,6 +75,8 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullPart,
     FullTable,
     VolumeFulls,
+    current_full_manifest,
+    deletable_full_files,
     publish_full_manifest,
     write_full_part,
 )
@@ -2585,3 +2587,126 @@ async def test_a_pass_past_its_bound_says_the_rest_waits_for_the_next_pass_not_a
     assert isinstance(status.stamp, PartialStamp), "a pass past its bound holds scopes back"
     assert "write in progress" not in status.detail, status.detail
     assert "left for the next pass (backlog bound)" in status.detail, status.detail
+
+
+async def test_a_reload_pins_its_full_so_a_writer_publishing_past_it_sweeps_no_part_it_reads_until_it_is_done(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy's reload from the volume reads a full the writer's sweep may delete under it: its beat must name
+    the manifest it took (``CopyBeat.fulls``) from before its first part is read until its swap is done. Cobalt prod
+    2026-12-02 10:50-10:52 UTC: during an LSF back fill the writer published a manifest every ~5 s and kept only the
+    current one and the one before it, while ggvbk's reload of lsf_feed_why read its parts for ~25 s; three reloads
+    failed on ``FileNotFoundError`` of a part swept under them, the fourth won by 0.4 s. Here the writer publishes three
+    fulls past the one taken, sweeping after each as its fold rounds do, while the reload stages: no part it reads goes,
+    and once it is done the next sweep deletes them."""
+    nats = FakeNatsClient()
+    reader = CopyBeats(KVLease(nats, pod_id="reports"))
+    world = _World(_volume, beats=CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a"))
+    await world.started()
+    world.l3.reset(_RESET, _AFTER_RESET)
+    reset_at = world.log.reset(_RESET)
+    world.lock.commit("state:VA", "state:IL", "state:TX")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+
+    def full(term: int) -> None:
+        publish_full_manifest(
+            _volume,
+            term=term,
+            tables={
+                _RESET: _entry(_volume, _RESET, _AFTER_RESET, reset_at),
+                _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+            },
+        )
+
+    published: list[int] = []
+    missed: list[str] = []
+    real = volume_fulls.VolumeFulls.stage
+
+    async def staging(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("whole_kind") == "recovery" and not published:
+            # the writer's back fill: a fold round publishes past the full the reload took, then sweeps with the pins
+            # it read, three times before the reload reads its first part
+            for term in (3, 4, 5):
+                full(term)
+                pins = (await reader.positions()).pinned_fulls()
+                for file in deletable_full_files(_volume, pinned=pins):
+                    (_volume / file).unlink(missing_ok=True)
+                published.append(term)
+        try:
+            return await real(self, *args, **kwargs)
+        except FileNotFoundError as exc:
+            missed.append(str(exc))
+            raise
+
+    full(2)
+    taken = current_full_manifest(_volume)
+    assert taken is not None
+    monkeypatch.setattr(volume_fulls.VolumeFulls, "stage", staging)
+    await world.reloaded(_RESET)
+    assert published == [3, 4, 5]
+    assert missed == [], f"a part of the full the reload took was swept under it: {missed}"
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+
+    pins = (await reader.positions()).pinned_fulls()
+    assert pins == (), f"the reload is done and its pin is still in the beat: {pins}"
+    listed = deletable_full_files(_volume, pinned=pins)
+    assert f".fulls/manifests/{taken.name}" in listed, "the reload is done and the sweep still keeps its full"
+    assert {part.file for part in taken.tables[_RESET].parts} <= set(listed)
+    world.follower.stop()
+
+
+async def test_a_later_record_applying_a_loads_intent_file_ends_its_wait_before_its_changes_count_toward_the_cap(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a table waiting for a load's intent file counts the changes of the later record that applies that same
+    file, and of the records after it, as held behind the file: the cap trips and the states are reloaded whole from
+    the full though the wait was over. Cobalt prod 2026-12-02 10:49:14-16 UTC: lsf_feed_why waited 2 s for an intent
+    the writer answered ``superseded``; the walk between applied the hub's later record naming the file and the back
+    fill's next loads, 510,720 held past the 500,000 cap, and 46 states were reloaded whole. The later record ends the
+    wait as it is heard, before its keys: nothing is held, nothing read from L3 or the full."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    world = _World(_volume)
+    await world.started()
+    loaded = [("VA", 50 + geo, geo) for geo in range(4)]
+    _intent(world, _RESET, "VA", loaded)
+    file = world.log.records[(_RESET, f"inc:{world.log.count[_RESET]}")].delta_file
+    assert file is not None
+    await world.follower.catch_up()
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
+
+    # one walk: the hub's confirmed record naming the same file, then the back fill's next load of the state
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", ["VA"])  # noqa: S608
+    world.l3.put(_RESET, loaded)
+    world.log.clear(_RESET, [{"state": "VA"}], file)
+    world.lock.commit("state:VA")
+    world.write(_RESET, [("VA", 60 + geo, 9) for geo in range(4)])
+    assert await world.follower.catch_up()
+
+    assert _RESET not in world.follower.status().waiting_for_full, "the cap tripped on a wait a later record ended"
+    assert not world.follower.status().waiting_for_file
+    assert not REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _RESET})
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_its_cap(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the held cap's memory bound gives way for a load's intent wait that never ends (no later record names
+    its file, the writer never answers): past the cap it must stop holding and wait for the writer's full, as every
+    wait does (the bound the cap exists for: each held change is kept in memory until the file reads, with no end if it
+    never does)."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    world = _World(_volume)
+    await world.started()
+    _intent(world, _RESET, "VA", [("VA", 50, 5)])
+    await world.follower.catch_up()
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
+    for geo in range(4):
+        world.write(_RESET, [("VA", 60 + geo, 9)])
+        await world.follower.catch_up()
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    assert world.l3.statements[_RESET] == 0

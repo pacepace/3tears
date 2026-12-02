@@ -1140,10 +1140,22 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
     return manifest
 
 
-def deletable_full_files(root: Path, *, covered_deltas: Collection[str] = ()) -> list[str]:
-    """the files of the fulls the writer may delete: every manifest but the current one and its previous, every
-    part neither names, every temporary file left by a write that died, and each delta in ``covered_deltas`` neither
-    names (a delta named as a part is kept, decision 16). Blocking: run it on a thread.
+def deletable_full_files(
+    root: Path, *, covered_deltas: Collection[str] = (), pinned: Collection[str] | None = ()
+) -> list[str]:
+    """the files of the fulls the writer may delete: every manifest but the current one, its previous and each one a
+    live copy is reading (``pinned``), every part none of them names, every temporary file left by a write that died,
+    and each delta in ``covered_deltas`` none names (a delta named as a part is kept, decision 16). Blocking: run it on
+    a thread.
+
+    **Pinned** (0.97.0): the manifests the copies' beats name as read now
+    (:meth:`~threetears.core.collections.delta_copy_beats.CopyPositions.pinned_fulls`), read by the writer before the
+    round that calls this. Why: current and previous alone let a part go two publishes after it was replaced, 5-10 s
+    during a back fill, while a copy's reload of one table read its parts for ~25 s (cobalt prod 2026-12-02, three
+    reloads of lsf_feed_why failed on a part swept under them). A pin holds at most what its manifest names that newer
+    ones replaced: never more than one full's bytes a manifest pinned, however many publish meanwhile, and the first
+    round after the pin drops deletes it as any other. A pinned name no longer on the volume pins nothing. None (the
+    beats could not be read) lists nothing at all that round: when in doubt, keep.
 
     Call it only from the writer, after its own publish and before it writes the next full's parts: a part written for
     a manifest not yet published is named by none. With no manifest published nothing is listed (a rebuild's parts
@@ -1154,17 +1166,27 @@ def deletable_full_files(root: Path, *, covered_deltas: Collection[str] = ()) ->
     :param covered_deltas: delta files (``<table>/<write>.arrow``) the current full covers, to delete too; empty from a
         fold that keeps its delta files (decision 51), so then no delta file is listed
     :ptype covered_deltas: Collection[str]
+    :param pinned: the manifests live copies read now, kept with every file each names; None when they could not be
+        read, which lists nothing
+    :ptype pinned: Collection[str] | None
     :return: the files, relative to ``root``
     :rtype: list[str]
     """
+    if pinned is None:
+        return []
     current = current_full_manifest(root)
     if current is None:
         return []
     kept_manifests = {current.name}
     kept_files = current.files()
-    if current.previous is not None and (_manifests_dir(root) / current.previous).is_file():
-        kept_manifests.add(current.previous)
-        kept_files |= _read_manifest(root, current.previous).files()
+    # a name is a manifest's own file name, never a path: a beat cannot make the writer read anywhere else
+    held = {name for name in pinned if name != current.name and name == PurePosixPath(name).name}
+    if current.previous is not None:
+        held.add(current.previous)
+    for name in sorted(held):
+        if (_manifests_dir(root) / name).is_file():
+            kept_manifests.add(name)
+            kept_files |= _read_manifest(root, name).files()
     deletable: list[str] = []
     manifests = _manifests_dir(root)
     for path in sorted(manifests.iterdir()):
