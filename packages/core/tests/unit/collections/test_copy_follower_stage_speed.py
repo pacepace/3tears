@@ -13,21 +13,31 @@ record: 23 s / 560 = 41 ms). The night it holds is 2,000 scopes; the load rewrit
 each. The contract this pins:
 
 - the pass reads the change records of all its epochs in one read of the log a table, never one a record;
-- the pass stages and applies the load within :data:`_SECONDS_PER_1K_ROWS` a 1,000 rows, every row of it as L3 holds
-  it.
+- the pass stages and applies the load at wire speed: within :data:`_WIRE_MULTIPLE` times the bare wire work for the
+  same rows, every row of it as L3 holds it.
 
-What the second bounds is the pass's cost, not the wall clock it took: the CPU its processes spent (this one and the
-copy's workers, :func:`~threetears.core.testing.calibrate.tree_cpu_seconds`), plus the log's round trips it waited on,
-counted (:data:`_ROUND_TRIP` each). The pass is CPU-bound in the copy's workers (2026-12-02, a 24-CPU Linux host at
-load ~12: 23.7-27.8 s of CPU over 24.0-27.5 s of wall, under 1 s of it this process's), so on a quiet host the two read
-alike; on a busy one the wall clock adds the time the workers waited for a core, the host's load and no cost of the
-code. A CPU second, and a counted round trip, cost the same on a busy host as on a quiet one, so nothing here asks
-whether the host was quiet (no idle-loop window to distrust, never "could not measure").
+The bare wire work is the least a copy can do with the load: its 174,720 rows applied as one change, one bulk upsert,
+by the same apply worker into a copy holding the same night (:func:`_bare_copy`), with no log, no epochs, no delta files
+and no follower. Everything the pass adds to that -- reading the 560 records, the 560 files, merging each key's epochs,
+staging -- is what "at wire speed" bounds. Both are measured the same way, turn about over :data:`_ROUNDS` rounds, each
+side its least: the CPU of this process and the copy's workers
+(:func:`~threetears.core.testing.calibrate.tree_cpu_seconds`), the pass's plus the round trips it waited on, counted
+(:data:`_ROUND_TRIP` each). A CPU second and a counted round trip cost the same on a busy host as on a quiet one, and
+the bare, measured on the same host in the same run, carries the host's speed for this work (its cores, caches, its
+DuckDB and Arrow) into the bound, where a fixed figure in seconds scaled by a host-wide probe did not: brooks-nas, quiet
+in the exclusive suite, ran this pass at 2.1x the reference while the probe rated it 1.4x, and failed 13 of 13 runs
+(2026-11-29 to 12-02).
+
+Measured 2026-12-02: the pass 2.58-2.62x its bare on the pool (bare 2.7-3.1 s of CPU, three runs), 2.3x on a 24-CPU
+Linux host (pass 25.9-29.1 s, bare 11.4-12.7 s), and 2.3x there again with a CPU burner on every core (wall 4x, CPU
+unchanged). The bound is 3.5x: a third over the worst seen. The pass's guarded regression, one read of the log an epoch
+(560 round trips at 40 ms, 22.4 s), read 5.2x there (a scratch edit, 2026-12-02) and would read about 10x on the pool.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import logging
 import resource
@@ -87,8 +97,9 @@ _LOADED = _LOAD_SCOPES * _LOAD_ROWS
 #: ms a record, each its state read and a named consumer made, read and deleted; this is under it)
 _ROUND_TRIP = 0.040
 
-#: WIRE_MULTIPLE_DOC
-_WIRE_MULTIPLE = 1000.0
+#: the most the pass may cost against the bare wire work for its rows (the module's docstring): 2.3-2.6x measured, a third
+#: of headroom over it, under the 5.2x (a 24-CPU Linux host) to ~10x (the pool) a read of the log an epoch costs
+_WIRE_MULTIPLE = 3.5
 
 #: rounds of the pass and its bare, turn about; each side is judged on its least
 _ROUNDS = 3
@@ -337,6 +348,11 @@ async def test_a_pass_reads_its_epochs_change_records_in_one_read_of_the_log(_vo
         await shared.close()
 
 
+def _load_rows(round_: int) -> Any:
+    """load ``round_``'s rows, every scope's, as one table: what the bare wire work applies in one change."""
+    return pa.concat_tables([_load_of(at, _LOAD_ROWS, round_) for at in range(_LOAD_SCOPES)])
+
+
 async def _bare_copy() -> SharedCopy:
     """the wire's own copy: a shared copy of the followed table holding the same night, no follower over it."""
     shared = await SharedCopy([_FOLLOWED]).started()
@@ -390,12 +406,8 @@ async def test_a_pass_stages_and_applies_a_load_of_many_epochs_at_wire_speed(
             reads = dict(log.reads)
             log.round_trip = 0.0
             passes.append((spent + sum(reads.values()) * _ROUND_TRIP, spent, reads, lines.seconds))
-            rows = await asyncio.to_thread(
-                lambda round_=round_: pa.concat_tables(
-                    [_load_of(at, _LOAD_ROWS, round_) for at in range(_LOAD_SCOPES)]
-                )
-            )
-            spent, _ = await _tree_cpu(lambda rows=rows: bare.copy.backend.apply([ChangePage(ROWS, _TABLE, rows)]))
+            rows = await asyncio.to_thread(_load_rows, round_)
+            spent, _ = await _tree_cpu(functools.partial(bare.copy.backend.apply, [ChangePage(ROWS, _TABLE, rows)]))
             bares.append(spent)
         same = await asyncio.to_thread(lambda: shared.rows(_TABLE, _NAMES) == _rows_as_copy(l3.held()))
         bare_same = await asyncio.to_thread(lambda: bare.rows(_TABLE, _NAMES) == _rows_as_copy(l3.held()))

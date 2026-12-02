@@ -21,7 +21,8 @@ awaitable run before each run of the pair.
 - `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
   runs a side turn about; a host paging to disk no longer leaves it unmeasured.
 - `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
-  against the same host-scaled budget.
+  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
+  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
 - `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
   neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
 
