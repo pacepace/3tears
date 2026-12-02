@@ -10,7 +10,8 @@ The contract this pins (``volume_fulls``, ``shared_copy``'s as-is load):
 - an older writer's full (zstd, its rows in any order) still loads, every row held;
 - the serving process never reads a part's rows: they are the apply worker's to map;
 - at 9,000,000 rows of lsf_projections' shape, the serving process's and the apply worker's private memory while the
-  full loads stay about a part's, and the load is faster than 94b42fefc's (measured below).
+  full loads stay about a part's, and the load's CPU, its processes' together, is within a multiple of the bare work
+  for its rows, under what a load that decodes each part in the serving process costs (measured below).
 
 Why (cobalt prod 2026-12-01): a reports pod reached 24-32 GiB and was OOMKilled. The serving process decoded each zstd
 part into its own memory and held the whole table (2.6-3 GB) until its apply; the apply worker then took, cut and
@@ -20,10 +21,13 @@ sorted it again (``design-copy-memory.md`` in the reports repo).
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import os
+import shutil
 import threading
-import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -54,9 +58,12 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullTable,
     VolumeFulls,
     publish_full_manifest,
+    read_full_part,
     write_full_part,
 )
-from threetears.core.shared_arrow import SharedArrowStore, private_bytes, read_version  # noqa: E402
+from threetears.core.shared_arrow import Parts, SharedArrowStore, private_bytes, read_version  # noqa: E402
+from threetears.core.testing.calibrate import tree_cpu_seconds  # noqa: E402
+from threetears.core.testing.loop_lateness import TimesApart  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 
 _TABLE = "votes"
@@ -247,8 +254,34 @@ _SERVING_BOUND = 64 << 20
 #: the apply worker's peak private memory while it loads the table: its start (the fork server's copy-on-write pages,
 #: most of the 131 MiB) and about a part's scratch
 _WORKER_BOUND = 192 << 20
-#: the load's seconds at most: under 94b42fefc's 8.5 s with room for a busy pool (0.96.2 took 1.8-2.0 s)
-_SECONDS_BOUND = 5.0
+#: the most a full's load may cost in its processes' CPU against the bare work for its rows (:func:`_bare_load`),
+#: each side its least over :data:`_ROUNDS` rounds run turn about.
+#:
+#: Why a multiple of a bare measured beside it, not seconds: the bound was 5.0 s of wall time (0.96.2 took 1.8-2.0 s on
+#: the pool), and brooks-14th-mbp, a loaded laptop in the unit suite, took 6.7 s (PR #1386, 2026-12-02); a CPU burner
+#: on every core of a 24-CPU Linux host took it to 5.2-6.9 s. Nor seconds of CPU: the same burners stretched the load's
+#: CPU from 2.7-3.1 s to 4.0 s (cores shared), past what a load that decodes each part in the serving process costs on
+#: the quiet host (5.1-5.9 s), so no figure in seconds holds both. The bare does the same bytes' plainest work on the
+#: same host in the same run -- each part's checksum verified, its rows read off the volume and written into a shared
+#: Arrow version -- so a host that stretches one stretches the other.
+#:
+#: Measured 2026-12-02 on a 24-CPU Linux host, this test: the load 1.8-2.2x its bare quiet (load 3.2 s of CPU, bare
+#: 1.4-1.8 s; three runs), 2.4-2.6x with a CPU burner on every core (two runs; the load's processes stretch more than
+#: the bare's one thread). A scratch edit that decodes every part in the serving process and stages its rows (the
+#: backend's rows path, as 94b42fefc staged them, its parts uncompressed) read 3.6x and 4.4x quiet, 5.3x under the
+#: burners, and failed each run; 94b42fefc itself, its parts zstd, took 4.3-4.7x 0.96.2's wall time on the pool. The
+#: bound sits between: over the worst load seen, under the cheapest regression seen.
+_BARE_MULTIPLE = 3.0
+#: rounds of the load and its bare, turn about; each side is judged on its least
+_ROUNDS = 3
+
+_LSF_FOLLOWED = FollowedTable(
+    name=_LSF,
+    key=_LSF_KEY,
+    columns=tuple(Column(name=name, column_type=STRING_TYPE) for name in _LSF_SCHEMA.names),
+    scope=("state", "state:"),
+    delta_files=True,
+)
 
 
 def _lsf_rows(state: int, rows: int) -> Any:
@@ -287,6 +320,65 @@ def _lsf_full(root: Path) -> tuple[FullPart, ...]:
     return tuple(parts)
 
 
+async def _lsf_volume(root: Path) -> tuple[tuple[FullPart, ...], Any]:
+    """the full written on the volume at ``root`` and its manifest published: its parts and the manifest."""
+    parts = await asyncio.to_thread(_lsf_full, root)
+    return parts, publish_full_manifest(root, term=1, tables={_LSF: FullTable(version="inc:1", parts=parts)})
+
+
+@asynccontextmanager
+async def _lsf_copy(shm: Path) -> AsyncIterator[tuple[SharedArrowStore, SharedCopyBackend, SharedCopyStages]]:
+    """a copy of lsf_projections on the worker backend, started, its store at ``shm``; closed after."""
+    store = SharedArrowStore(shm, max_bytes=8 << 30)
+    backend = SharedCopyBackend(
+        store, {_LSF: _LSF_SCHEMA}, {_LSF: _LSF_RULE}, merges=copy_hooks.MergesNone(), preload=(copy_hooks.__name__,)
+    )
+    copy = SharedCopyStages(backend)
+    try:
+        await copy.start()
+        yield store, backend, copy
+    finally:
+        await copy.close()
+
+
+async def _load(root: Path, manifest: Any, copy: SharedCopyStages) -> None:
+    """the full of ``manifest`` loaded into ``copy`` a table at a time, as a start loads it."""
+
+    async def apply_each(change: StagedChange) -> None:
+        await copy.apply_staged([change])
+
+    staged = await VolumeFulls(root, [_LSF_FOLLOWED]).stage(copy, manifest=manifest, apply_each=apply_each)
+    assert not isinstance(staged, volume_fulls.FullAbsent)
+
+
+def _held_rows(store: SharedArrowStore) -> int:
+    """the rows of lsf_projections the store's current version holds."""
+    current = store.current
+    assert current is not None
+    with read_version(store.root, current.name) as mapped:
+        return int(mapped.tables[_LSF].num_rows)
+
+
+def _bare_load(root: Path, parts: tuple[FullPart, ...], shm: Path) -> int:
+    """the least a full's load can do with its rows, on one thread of this process: each part's checksum verified and
+    its rows read off the volume (:func:`read_full_part`), then written into a shared Arrow version a part at a time --
+    no copy, no apply worker, no key order checked, no state cut out.
+
+    :return: the rows written
+    """
+    read: list[int] = []
+
+    def rows_of(part: FullPart) -> Any:
+        rows = read_full_part(root, part)
+        read.append(rows.num_rows)
+        return rows
+
+    store = SharedArrowStore(shm, max_bytes=8 << 30)
+    by_state = {str(part.scope).removeprefix("state:"): functools.partial(rows_of, part) for part in parts}
+    store.publish("bare", {_LSF: Parts(schema=_LSF_SCHEMA, parts=by_state)})
+    return sum(read)
+
+
 class _PeakPrivate:
     """this process's peak private memory (``private_bytes``: Linux ``RssAnon``) sampled every 2 ms on a thread."""
 
@@ -314,54 +406,58 @@ async def test_a_nine_million_row_full_loads_with_about_a_part_of_private_memory
     tmp_path: Path,
 ) -> None:
     """Flips if a full's load holds the table privately in the serving process (94b42fefc decoded every part there and
-    held them until the table's apply) or in the apply worker (it took each state's rows, cut and sorted them), or if
-    the load is no faster than 94b42fefc's (measured on the test pool, numbers below)."""
-    parts = await asyncio.to_thread(_lsf_full, tmp_path / "volume")
-    manifest = publish_full_manifest(
-        tmp_path / "volume", term=1, tables={_LSF: FullTable(version="inc:1", parts=parts)}
-    )
-    followed = FollowedTable(
-        name=_LSF,
-        key=_LSF_KEY,
-        columns=tuple(Column(name=name, column_type=STRING_TYPE) for name in _LSF_SCHEMA.names),
-        scope=("state", "state:"),
-        delta_files=True,
-    )
-    store = SharedArrowStore(tmp_path / "shm", max_bytes=8 << 30)
-    backend = SharedCopyBackend(
-        store, {_LSF: _LSF_SCHEMA}, {_LSF: _LSF_RULE}, merges=copy_hooks.MergesNone(), preload=(copy_hooks.__name__,)
-    )
-    copy = SharedCopyStages(backend)
-    try:
-        await copy.start()
-
-        async def apply_each(change: StagedChange) -> None:
-            await copy.apply_staged([change])
-
+    held them until the table's apply) or in the apply worker (it took each state's rows, cut and sorted them). Its
+    speed is bounded apart, against its bare (the test below)."""
+    parts, manifest = await _lsf_volume(tmp_path / "volume")
+    async with _lsf_copy(tmp_path / "shm") as (store, backend, copy):
         gc.collect()
         pa.default_memory_pool().release_unused()
         before = private_bytes()
-        began = time.monotonic()
         with _PeakPrivate() as serving:
-            staged = await VolumeFulls(tmp_path / "volume", [followed]).stage(
-                copy, manifest=manifest, apply_each=apply_each
-            )
-        took = time.monotonic() - began
+            await _load(tmp_path / "volume", manifest, copy)
         worker = backend.worker_private_peak
-        assert not isinstance(staged, volume_fulls.FullAbsent)
-        current = store.current
-        assert current is not None
-        with read_version(store.root, current.name) as mapped:
-            held = mapped.tables[_LSF].num_rows
+        held = await asyncio.to_thread(_held_rows, store)
         grew = serving.peak - before
         said = (
-            f"{_ROWS:,} rows: the load took {took:.1f} s; the serving process grew {grew / 2**20:.0f} MiB private "
-            f"(peak {serving.peak / 2**20:.0f} MiB), the apply worker peaked at {worker / 2**20:.0f} MiB private"
+            f"{_ROWS:,} rows: the serving process grew {grew / 2**20:.0f} MiB private (peak {serving.peak / 2**20:.0f} "
+            f"MiB), the apply worker peaked at {worker / 2**20:.0f} MiB private"
         )
         print(said)
         assert held == _ROWS // _STATES * _STATES, said
         assert grew < _SERVING_BOUND, said
         assert worker < _WORKER_BOUND, said
-        assert took < _SECONDS_BOUND, said
-    finally:
-        await copy.close()
+
+
+# bounds a cost against its bare, measured beside it: run apart, never beside other work (tests/timing_suite.py)
+@pytest.mark.loop_timing
+async def test_a_nine_million_row_full_loads_within_a_multiple_of_the_bare_work_for_its_rows(tmp_path: Path) -> None:
+    """Flips if a full's load costs over :data:`_BARE_MULTIPLE` times the bare work for its rows (:func:`_bare_load`)
+    in its processes' CPU (:func:`tree_cpu_seconds`: the apply worker's with the serving process's): a load that
+    decodes each part in the serving process and stages its rows costs 3.6-5.3x (measured above), 94b42fefc more."""
+    TimesApart.check("a full's load's and its bare's tree CPU")
+    root = tmp_path / "volume"
+    parts, manifest = await _lsf_volume(root)
+    loads: list[float] = []
+    bares: list[float] = []
+    for round_ in range(_ROUNDS):
+        gc.collect()
+        began = tree_cpu_seconds()
+        bare_rows = await asyncio.to_thread(_bare_load, root, parts, tmp_path / f"bare{round_}")
+        bares.append(tree_cpu_seconds() - began)
+        await asyncio.to_thread(shutil.rmtree, tmp_path / f"bare{round_}")
+        async with _lsf_copy(tmp_path / f"shm{round_}") as (store, _, copy):
+            gc.collect()
+            began = tree_cpu_seconds()
+            await _load(root, manifest, copy)
+            loads.append(tree_cpu_seconds() - began)
+            held = await asyncio.to_thread(_held_rows, store)
+        await asyncio.to_thread(shutil.rmtree, tmp_path / f"shm{round_}")
+        assert held == bare_rows == _ROWS // _STATES * _STATES, "the load and its bare did not write the same rows"
+    load, bare = min(loads), min(bares)
+    said = (
+        f"{_ROWS:,} rows: the load {load:.2f} s of CPU, {load / bare:.1f}x its bare's {bare:.2f} s (at most "
+        f"{_BARE_MULTIPLE}x); every round: loads {[round(each, 2) for each in loads]}, bares "
+        f"{[round(each, 2) for each in bares]}"
+    )
+    print(said)
+    assert load < _BARE_MULTIPLE * bare, said

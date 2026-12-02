@@ -694,14 +694,23 @@ class TestANewVersionMapsOnlyWhatChanged:
     def test_a_workers_kept_version_lends_the_next_its_files(
         self, store: SharedArrowStore, mapped_files: list[str]
     ) -> None:
+        """Flips if the worker's read of v2 maps a file v1's kept mapping lends it.
+
+        v1 stays leased (a reader still on it) until v2 is read: the sweep v2's publish runs then finds v1 read-held,
+        not held only cached, so it does not revoke v1, and the kept mapping's revoke thread does not move it onto v2
+        meanwhile (:class:`_KeptVersions`). Unleased, that move raced the read: on a loaded host it mapped t@S0 before
+        the list below was cleared and the read found v2 kept, mapping nothing (#1374)."""
         store.publish("v1", {TABLE: _parts({f"S{index}": index for index in range(10)})})
-        with store.lease("v1"), read_version(store.root, "v1") as mapped:
-            assert mapped.tables[TABLE].num_rows == 10_000
-        store.publish("v2", {TABLE: Parts(schema=_table(0, rows=0).schema, parts={"S0": _table(7, 1_000)})}, base="v1")
-        mapped_files.clear()
-        with store.lease("v2"), read_version(store.root, "v2") as mapped:
-            column = mapped.tables[TABLE].column("a")
-            assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
+        with store.lease("v1"):
+            with read_version(store.root, "v1") as mapped:
+                assert mapped.tables[TABLE].num_rows == 10_000
+            store.publish(
+                "v2", {TABLE: Parts(schema=_table(0, rows=0).schema, parts={"S0": _table(7, 1_000)})}, base="v1"
+            )
+            mapped_files.clear()
+            with store.lease("v2"), read_version(store.root, "v2") as mapped:
+                column = mapped.tables[TABLE].column("a")
+                assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
         assert sorted(mapped_files) == ["t@S0.arrow"], "only the changed files were mapped"
 
 
