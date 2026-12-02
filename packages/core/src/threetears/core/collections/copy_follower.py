@@ -144,6 +144,8 @@ from threetears.core.collections.copy_key_work import (
     joined_ipc,
     leaving_keys_job,
     leaving_keys_of,
+    as_is_answer,
+    as_is_job,
     merged_answer,
     merged_job,
     newest_by_scope_job,
@@ -1058,6 +1060,19 @@ def _merge_ipc(
     )
 
 
+@runtime_checkable
+class _StagesDeltaFiles(Protocol):
+    """a copy's backend whose apply worker reads a delta file it is handed by name (``copy_stages.SharedCopyStages``):
+    what a file applied as it is (``copy_key_work.as_is_of``) is staged by, its rows never read here."""
+
+    def stage_delta_file(
+        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, checked: CheckedFile | None = None
+    ) -> int:
+        """stage the delta file at ``path`` (``rows`` rows, ``nbytes`` bytes) under ``stage``, its rows upserted after
+        the stage's pages before it; the rows staged."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
     """a pass's rows of one opted-in table, merged from its epochs' files onto the copy's rows (on a thread).
@@ -1067,6 +1082,9 @@ class _FromFiles:
     :ivar from_l3: per key, read from L3 by key instead (a fallback, counted)
     :ivar fallbacks: the keys read from L3, by why: their count and the files named (one a file, never one a key)
     :ivar applied: how many changes were applied from the files
+    :ivar as_is: the files applied as they are (``copy_key_work.as_is_of``): each one's name, as its job verified it
+        (``delta_files.CheckedFile.as_plain``) and its rows; staged by name after the pass's pages, so their rows are
+        the last word on their keys (whose keys pages the pass stages with every other key's)
     """
 
     rows: Any
@@ -1074,6 +1092,7 @@ class _FromFiles:
     from_l3: Any
     fallbacks: Mapping[str, tuple[int, frozenset[str]]]
     applied: int
+    as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -5251,6 +5270,12 @@ class CopyFollower:
             except LookupError as exc:
                 self._stages_lost()
                 raise _StagesLostError(f"the stages were lost applying the change: {exc}") from exc
+            except FileNotFoundError as exc:
+                # a delta file staged by name (_stage_as_is) left the volume before the apply read it: every stage is
+                # forgotten and the change read again, where a missing file is the wait it is (decision 29); kept,
+                # the apply would fail on it every pass
+                self._stages_lost()
+                raise _StagesLostError(f"a file staged by name left the volume before the apply: {exc}") from exc
             applied_at = time.monotonic()
             log.info(
                 "copy follower pass applied",
@@ -6934,9 +6959,33 @@ class CopyFollower:
             )
             await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
             staged[chunk_positions] = True
+        if from_files is not None and from_files.as_is:
+            await asyncio.to_thread(self._stage_as_is, table, rows_stage, from_files.as_is)
         if fallbacks:
             self._fell_back(table, fallbacks)
         return await self._staged_now(table, take, staged, left_out, row_scopes)
+
+    def _stage_as_is(
+        self,
+        table: FollowedTable,
+        rows_stage: str,
+        files: Sequence[tuple[str, tuple[int, int, int, int, int, bytes] | None, int]],
+    ) -> None:
+        """the pass's files applied as they are, staged by name after its pages (``shared_copy.part_files_page``): the
+        apply worker reads each (its hash skipped while it is the file the as-is job verified) and upserts its rows,
+        the last word on their keys, whose keys pages the pass staged with every other key's. Blocking: on a thread.
+
+        :raises FileNotFoundError: when a file left the volume since its job read it
+        """
+        backend = self._backend
+        assert isinstance(backend, _StagesDeltaFiles)  # noqa: S101 -- _as_is answers files only for such a backend
+        root = delta_files_root()
+        assert root is not None  # noqa: S101 -- as _as_is
+        for name, plain, count in files:
+            checked = None if plain is None else CheckedFile.from_plain(plain)
+            path = root / name
+            size = path.stat().st_size if checked is None else checked.size
+            backend.stage_delta_file(rows_stage, table.name, path, rows=count, nbytes=size, checked=checked)
 
     async def _staged_now(
         self, table: FollowedTable, take: _Take, staged: Any, left_out: Any, row_scopes: Sequence[Any]
@@ -7240,6 +7289,12 @@ class CopyFollower:
         read here on a thread (IO). The keys' epochs are the owner's snapshot (immutable batches), so nothing heard
         meanwhile can change them.
 
+        A file whose rows are whole and final for every key it holds this pass (``copy_key_work.as_is_of``) is applied as
+        it is: its keys are neither merged nor read from the copy, and the file is staged by name after the pass's pages
+        (:meth:`_stage_as_is`). Measured at election-night size (2026-12-02, ``test_copy_start_newest_first_budget``,
+        a local run): of the catch-up's 75.7 s over 51 passes, 31.9 s was this read of the copy's rows and 14.1 s the
+        merge, for files that held new runs and whole offices loaded again.
+
         :param table: the table
         :ptype table: FollowedTable
         :param take: the pass's keys at their epochs
@@ -7269,10 +7324,23 @@ class CopyFollower:
                 whys[epoch] = "no_file_named"
             else:
                 named[epoch] = record.delta_file
-        # the copy's rows of every key (a local read, IO): a key read from L3 instead is held and left out at the end
-        held = await self._held_arrow(table, take.keys)
-        keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
         root = delta_files_root()
+        # the files applied as they are, and the keys they hold: no held row read for them, and no merge
+        flags, as_is = await self._as_is(table, take, plan, named, whys, root)
+        if flags is not None and bool(flags.all()):
+            empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
+            return _FromFiles(
+                rows=empty,
+                at=np.zeros(0, dtype=np.int64),
+                from_l3=np.zeros(take.keys.num_rows, dtype=bool),
+                fallbacks=frozen(),
+                applied=sum(rows for _, _, rows in as_is),
+                as_is=as_is,
+            )
+        # the copy's rows of every other key (a local read, IO): a key read from L3 instead is held and left out at
+        # the end
+        held = await self._held_arrow(table, take.keys if flags is None else take.keys.filter(pa.array(~flags)))
+        keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
         wait, rows, at, from_l3, fell_back, applied = merged_answer(
             await self._workers.run(
                 merged_job,
@@ -7285,6 +7353,7 @@ class CopyFollower:
                 tuple(sorted(named.items())),
                 tuple(sorted(whys.items())),
                 None if root is None else str(root),
+                b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
             )
         )
         if wait is not None:
@@ -7305,8 +7374,51 @@ class CopyFollower:
             at=at,
             from_l3=from_l3,
             fallbacks=frozen({why: (count, frozenset(files)) for why, count, files in fell_back}),
-            applied=applied,
+            applied=applied + sum(rows for _, _, rows in as_is),
+            as_is=as_is,
         )
+
+    async def _as_is(
+        self,
+        table: FollowedTable,
+        take: _Take,
+        plan: _EpochPlan,
+        named: Mapping[str, str],
+        whys: Mapping[str, str],
+        root: Path | None,
+    ) -> tuple[Any, tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]]:
+        """the pass's files applied as they are and the keys they hold (``copy_key_work.as_is_of``), found in the
+        copy's worker process: none for a backend whose apply worker does not read a file by name, a table whose scope
+        is in its rows alone (its held scopes are read off each key's row), or an epoch naming no file.
+
+        :return: per key, whether a file applied as it is holds it (None: none is), and those files
+        :rtype: tuple[numpy.ndarray | None, tuple[tuple[str, tuple | None, int], ...]]
+        """
+        if (
+            root is None
+            or whys
+            or not named
+            or not isinstance(self._backend, _StagesDeltaFiles)
+            or (table.scope is not None and table.scope_in_key is None)
+        ):
+            return None, ()
+        keys_ipc, _, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, take.keys.slice(0, 0), plan)
+        flags, as_is = as_is_answer(
+            await self._workers.run(
+                as_is_job,
+                table.name,
+                tuple(table.key),
+                frozenset(table.instant_keys),
+                tuple(self._reads[table.name].types),
+                keys_ipc,
+                plan_bytes,
+                tuple(sorted(named.items())),
+                str(root),
+            )
+        )
+        if not as_is or flags is None:
+            return None, ()
+        return flags, as_is
 
     async def _epoch_plan(self, take: _Take) -> _EpochPlan:
         """which keys each epoch names, and which keys no epoch orders

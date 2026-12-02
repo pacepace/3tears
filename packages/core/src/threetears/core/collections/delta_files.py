@@ -133,6 +133,7 @@ __all__ = [
     "part_rows_of",
     "read_delta_file_keys",
     "read_delta_table",
+    "read_delta_table_checked",
     "read_volume_file",
     "text_key_batch",
     "sweep_orphan_delta_files",
@@ -869,6 +870,7 @@ class DeltaTable:
     :ivar sets: the distinct column sets the rows' writes set
     :ivar prefixes: the key prefixes the write cleared before them, as text (:func:`_prefix_text`)
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`)
+    :ivar ordered: its writer wrote it in the table's key order, each key once (:data:`ORDERED_METADATA`)
     """
 
     table: str
@@ -880,6 +882,25 @@ class DeltaTable:
     sets: tuple[frozenset[str], ...]
     prefixes: tuple[dict[str, str], ...] = ()
     confirmed: bool = False
+    ordered: bool = False
+
+    def whole_rows(self, columns: Collection[str]) -> bool:
+        """whether applying this file leaves each key it holds exactly its row here, whatever a copy held of it: in key
+        order each key once, no delete marker, every one of ``columns`` in the file, and every row's write set every
+        one of them (a held row keeps nothing). Such a file is applied as it is, by its rows, no held row read and no merge
+        (``copy_key_work.as_is_of``).
+
+        :param columns: the copy's columns of the table
+        :ptype columns: Collection[str]
+        :return: whether it is
+        :rtype: bool
+        """
+        if not self.ordered or not self.rows.num_rows or bool(pc.any(self.deleted).as_py()):
+            return False
+        if not frozenset(columns) <= frozenset(self.rows.column_names):
+            return False
+        used = pc.unique(self.written).to_pylist()  # one a write set (a handful), never one a row
+        return all(frozenset(columns) <= self.sets[int(at)] for at in used)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1271,6 +1292,8 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
                 raise IndexError(f"a row names written set {high.as_py()} of the file's {len(sets)}")
         rows = read.drop_columns([_DELETED_COLUMN, _WRITTEN_COLUMN])
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
+        said = metadata.get(ORDERED_METADATA)
+        ordered = said is not None and tuple(json.loads(said)) == key
     return DeltaTable(
         table=named,
         write=write,
@@ -1281,7 +1304,25 @@ def read_delta_table(path: Path, *, table: str | None = None) -> DeltaTable:
         sets=sets,
         prefixes=prefixes,
         confirmed=confirmed,
+        ordered=ordered,
     )
+
+
+def read_delta_table_checked(path: Path, *, table: str | None = None) -> tuple[DeltaTable, CheckedFile | None]:
+    """:func:`read_delta_table`, and the file as it was verified (:class:`CheckedFile`; None when it changed while it
+    was read): what a copy hands its apply worker with the file's name, so the worker skips the hash while the file is
+    still that one. Blocking.
+
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: as :func:`read_delta_table`
+    """
+    before = os.stat(path)
+    delta = read_delta_table(path, table=table)
+    after = os.stat(path)
+    _, digest = _mapped_with_trailer(path)
+    identity = CheckedFile.of(after, digest)
+    same = CheckedFile.of(before, digest) == identity == CheckedFile.of(os.stat(path), digest)
+    return delta, identity if same else None
 
 
 def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
@@ -1603,6 +1644,10 @@ class HeldDeltaRows:
         )
         self._held = np.zeros(self._count, dtype=bool)
         self.applied = 0
+
+    def positions_of(self, rows: Any) -> Any:
+        """each row's key's position among the keys; -1 for a key not among them (:meth:`_positions`)."""
+        return self._positions(rows)
 
     def _positions(self, rows: Any) -> Any:
         """each row's key's position among the keys; -1 for a key not among them.

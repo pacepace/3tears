@@ -291,6 +291,35 @@ class SharedCopyStages:
             self._added(_named(stage), table, [page])
         return int(rows) if lengths is None else int(pa.array(lengths, pa.int64()).to_numpy().sum())
 
+    def stage_delta_file(
+        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, checked: CheckedFile | None = None
+    ) -> int:
+        """add a delta file applied as it is (``copy_key_work.as_is_of``: its rows whole, each key once) to ``stage``:
+        a page naming the file (``shared_copy.part_files_page``), after the stage's pages, its rows upserted. The apply
+        worker reads it (its hash skipped while it is the file ``checked`` names); the serving process reads none of it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param path: the file on the delta-files volume
+        :ptype path: Path
+        :param rows: its rows (it holds no delete marker)
+        :ptype rows: int
+        :param nbytes: its bytes on the volume
+        :ptype nbytes: int
+        :param checked: the file as the as-is job verified it; None verifies it
+        :ptype checked: CheckedFile | None
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        page = part_files_page(table, str(path.absolute()), rows, nbytes, checked=checked)
+        with self._lock:
+            self._added(_named(stage), table, [page])
+        return int(rows)
+
     def stage_keys(
         self,
         stage: str,
