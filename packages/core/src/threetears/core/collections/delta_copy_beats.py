@@ -257,6 +257,8 @@ class CopyBeats(CopyPositionsReader):
     :ptype copy_id: str | None
     :param stale_seconds: how long a beat goes unrenewed before the recovery removes it
     :ptype stale_seconds: float
+    :param beat_seconds: how often the copy renews its beat (:attr:`beat_seconds`); the writers' interval by default
+    :ptype beat_seconds: float
     :param clock: wall-clock seconds since the epoch
     :ptype clock: Callable[[], float]
     :param marks: whether the beat says the copy's marks (a fold that deletes its delta files reads them); False beats
@@ -271,13 +273,15 @@ class CopyBeats(CopyPositionsReader):
         *,
         copy_id: str | None = None,
         stale_seconds: float = _STALE_SECONDS,
+        beat_seconds: float = _BEAT_SECONDS,
         clock: Callable[[], float] = time.time,
         marks: bool = True,
     ) -> None:
         if copy_id is not None and not copy_id.replace("-", "").replace("_", "").isalnum():
             raise ValueError(f"a copy id is one NATS token: {copy_id!r}")
-        if stale_seconds <= _BEAT_SECONDS:
+        if stale_seconds <= beat_seconds:
             raise ValueError("a copy is stale only after more than one beat was missed")
+        self._beat_seconds = beat_seconds
         self._lease = lease
         self._copy = copy_id
         self._stale_seconds = stale_seconds
@@ -300,7 +304,7 @@ class CopyBeats(CopyPositionsReader):
         :return: seconds
         :rtype: float
         """
-        return _BEAT_SECONDS
+        return self._beat_seconds
 
     def _key(self, copy: str) -> str:
         return self._lease.stored_key(f"{_COPY_BEAT_SCOPE}.{copy}")

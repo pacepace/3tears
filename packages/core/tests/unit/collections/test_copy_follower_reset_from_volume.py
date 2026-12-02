@@ -55,7 +55,6 @@ from threetears.core.collections.copy_follower import (  # noqa: E402
 )
 from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
-import threetears.core.collections.delta_copy_beats as delta_copy_beats  # noqa: E402
 from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_volume_file, write_delta_file  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
@@ -2722,11 +2721,14 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
     its reload was reading, and the busy copy never ran the recovery itself. Flips too if the beat is put once a change
     rather than about once an interval, busy or quiet. Scaled: an interval of 0.2 s, a stale time of 1 s, a change
     every 0.05 s."""
-    monkeypatch.setattr(delta_copy_beats, "_BEAT_SECONDS", 0.2)
     nats = FakeNatsClient()
-    beats = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a", stale_seconds=1.0, marks=False)
-    quiet = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-b", stale_seconds=1.0, marks=False)
-    reader = CopyBeats(KVLease(nats, pod_id="reports"), stale_seconds=1.0)
+    beats = CopyBeats(
+        KVLease(nats, pod_id="reports"), copy_id="copy-a", stale_seconds=1.0, beat_seconds=0.2, marks=False
+    )
+    quiet = CopyBeats(
+        KVLease(nats, pod_id="reports"), copy_id="copy-b", stale_seconds=1.0, beat_seconds=0.2, marks=False
+    )
+    reader = CopyBeats(KVLease(nats, pod_id="reports"), stale_seconds=1.0, beat_seconds=0.2)
     puts: list[float] = []
     recoveries: list[float] = []
     lease = KVLease(nats, pod_id="reports")
