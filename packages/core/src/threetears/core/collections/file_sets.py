@@ -28,7 +28,10 @@ only hands and waits; the hand-off is released whichever way the job ends.
 **What it answers.** Each call answers the version's record (:class:`FileSetVersion`): the files it wrote and the live
 chain (the newest full and every file after it, and the live version's first view), which :func:`live_files` gives in
 the SDK's ``files`` block shape. Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path`
-names it. :meth:`FileSetWriter.record_at` answers the record that was live at a given time.
+names it. Each cut keeps an index over its versions' times, in immutable blocks named from ``live.json``
+(:meth:`FileSetWriter.live` with ``with_times``, shaped by :func:`live_files`), so a reader finds the files for a
+chosen time with at most two fetches of immutable files and no server work. :meth:`FileSetWriter.record_at` answers
+the record that was live at a given time for tooling, from the records themselves.
 """
 
 from __future__ import annotations
@@ -198,13 +201,22 @@ def live_files(live: Mapping[str, Any], url_prefix: str) -> dict[str, Any]:
 
     :param live: a record's live chain (:attr:`FileSetVersion.live`, or :meth:`FileSetWriter.live`)
     :ptype live: Mapping[str, Any]
+    When ``live`` carries the time index (:meth:`FileSetWriter.live` with ``with_times``), the entry carries it too,
+    under ``times``: ``{blocks: [{kind: "times", from, to, path, earliest}], open: [{version, data_time}]}``, each
+    block's path ``<url_prefix>/times/<from>-<to>``, naming ``times/<from>-<to>.json`` (its gzip beside it,
+    :func:`file_set_gzip_path` with kind ``times``). A reader finds a time's version from it with at most one block's
+    fetch, then that version's record, ``versions/<v>.json``, names its chain
+    (:mod:`~threetears.core.collections.file_set_files`, "The time index").
+
+    :param live: a record's live chain (:attr:`FileSetVersion.live`, or :meth:`FileSetWriter.live`)
+    :ptype live: Mapping[str, Any]
     :param url_prefix: where the cut's files are served, without a trailing ``/``: the caller's, one per set and cut
         (two sets of one report are served from two prefixes, as their files are two directories)
     :ptype url_prefix: str
     :return: the entry
     :rtype: dict[str, Any]
     """
-    return {
+    shaped: dict[str, Any] = {
         "version": str(live["version"]),
         "files": [
             {
@@ -216,6 +228,22 @@ def live_files(live: Mapping[str, Any], url_prefix: str) -> dict[str, Any]:
             for entry in live["files"]
         ],
     }
+    times = live.get("times")
+    if times is not None:
+        shaped["times"] = {
+            "blocks": [
+                {
+                    "kind": block["kind"],
+                    "from": block["from"],
+                    "to": block["to"],
+                    "path": f"{url_prefix}/{str(block['name']).removesuffix('.json')}",
+                    "earliest": block["earliest"],
+                }
+                for block in times["blocks"]
+            ],
+            "open": [{"version": entry["version"], DATA_TIME_KEY: entry[DATA_TIME_KEY]} for entry in times["open"]],
+        }
+    return shaped
 
 
 class FileSetWriter:
@@ -394,23 +422,27 @@ class FileSetWriter:
         body = await asyncio.to_thread(read_version_record, self._root, set_name, cut, version)
         return None if body is None else FileSetVersion.decode(json.dumps(body))
 
-    async def live(self, set_name: str, cut: str) -> Mapping[str, Any] | None:
+    async def live(self, set_name: str, cut: str, *, with_times: bool = False) -> Mapping[str, Any] | None:
         """the cut's live chain, or None before its first full: what :func:`live_files` shapes for the index.
 
         :param set_name: the set, one to four plain segments joined by ``/``
         :ptype set_name: str
         :param cut: the cut
         :ptype cut: str
-        :return: ``{version, files}``
+        :param with_times: add the cut's time index under ``times``, from the same read
+            (:func:`~threetears.core.collections.file_set_files.read_live_record`)
+        :ptype with_times: bool
+        :return: ``{version, data_time, files}``, and ``times`` with ``with_times``
         :rtype: Mapping[str, Any] | None
         :raises ValueError: when the set's name or the cut is not well formed
         """
-        return await asyncio.to_thread(read_live_record, self._root, set_name, cut)
+        return await asyncio.to_thread(read_live_record, self._root, set_name, cut, with_times=with_times)
 
     async def record_at(self, set_name: str, cut: str, at: datetime) -> FileSetVersion | None:
         """the record of the version that was live at ``at``: the newest version whose data's time is at or before
-        it, or None when there is none. Reads the version records newest first until one fits, no index kept
-        (:func:`~threetears.core.collections.file_set_files.read_record_at`, which says the cost).
+        it, or None when there is none. Reads the version records newest first until one fits, not the time index
+        (:func:`~threetears.core.collections.file_set_files.read_record_at`, which says the cost). For tooling only,
+        never a request path: a reader finds a time from the index :func:`live_files` gives.
 
         :param set_name: the set, one to four plain segments joined by ``/``
         :ptype set_name: str

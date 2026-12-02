@@ -32,7 +32,7 @@ from threetears.core.collections.file_sets import (
     file_set_gzip_path,
     live_files,
 )
-from threetears.core.collections.file_set_files import file_set_dir
+from threetears.core.collections.file_set_files import file_set_dir, file_set_time
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore
 
@@ -926,6 +926,177 @@ async def test_a_record_without_a_time_still_loads(writer: FileSetWriter, root: 
     assert newer.data_time == _at(2)
     found = await writer.record_at(spec.set_name, spec.cut, _at(5))
     assert found is not None and found.version == 2
+
+
+#: a night long enough for two filled time blocks and an open one, whatever the block size up to 128
+_TIMED_VERSIONS = 300
+
+
+async def _timed_night(
+    writer: FileSetWriter, spec: FileSetSpec, versions: int, *, reset: tuple[int, int] | None = None
+) -> list[FileSetVersion]:
+    """a full at 0 and a version a minute after each other to ``versions``; with ``reset`` ``(after, at)``, the
+    versions after ``after`` stop and a reset's new full lands at ``at``, versions resuming after it."""
+    night = _Night(21, races=2, counties=2)
+    records = [await writer.write_full(spec, 0, night.tables(), data_time=_at(0))]
+    version = 0
+    while version < versions:
+        version += 1
+        if reset is not None and version == reset[0] + 1:
+            version = reset[1]
+            records.append(await writer.write_full(spec, version, night.tables(), data_time=_at(version)))
+            continue
+        rows, deletes = night.step()
+        records.append(await writer.write_version(spec, version, rows, deletes, data_time=_at(version)))
+    return records
+
+
+def _time_block(root: Path, spec: FileSetSpec, block: Any) -> list[dict[str, Any]]:
+    """a time block as a browser fetches it: its stored gzip, at the address its index entry names."""
+    start, end = block["path"].rsplit("/", 1)[1].split("-")
+    stored = file_set_gzip_path(root, spec.set_name, spec.cut, "times", start, end)
+    body = json.loads(gzip.decompress(stored.read_bytes()))
+    return list(body["versions"])
+
+
+def _browser_version_at(root: Path, spec: FileSetSpec, index: Any, at: datetime) -> tuple[int | None, int]:
+    """the version live at ``at`` as a browser finds it from the index's ``times`` alone, and how many immutable files
+    it fetched for that: the newest open entry at or before it; else the newest named block whose earliest time is at
+    or before it, fetched, and its newest entry at or before it. Times compare as their fixed-width strings."""
+    wanted = file_set_time(at)
+    times = index["times"]
+    held = [entry for entry in times["open"] if entry["data_time"] is not None and entry["data_time"] <= wanted]
+    if held:
+        return max(int(entry["version"]) for entry in held), 0
+    for block in reversed(times["blocks"]):
+        if block["earliest"] is not None and block["earliest"] <= wanted:
+            entries = _time_block(root, spec, block)
+            found = [entry for entry in entries if entry["data_time"] is not None and entry["data_time"] <= wanted]
+            return max(int(entry["version"]) for entry in found), 1
+    return None, 0
+
+
+def _probe_times(records: list[FileSetVersion]) -> list[datetime]:
+    """before the first version, exactly on and between versions at each block's edges and a spread between, and
+    after the last."""
+    versions = [record.version for record in records]
+    picked = {*versions[:3], *versions[-3:], *random.Random(4).sample(versions, k=12)}
+    for edge in (126, 127, 128, 129, 130, 254, 255, 256, 257):
+        picked |= {version for version in versions if version == edge}
+    times = [_at(versions[0]) - timedelta(microseconds=1), _at(versions[-1] + 10_000)]
+    for version in sorted(picked):
+        times += [_at(version), _at(version) + timedelta(seconds=30), _at(version) - timedelta(microseconds=1)]
+    return times
+
+
+async def _lookup_matches_record_at(
+    writer: FileSetWriter, root: Path, spec: FileSetSpec, records: list[FileSetVersion]
+) -> None:
+    """for every probe time: the block lookup's version and that version's stored record answer what ``record_at``
+    does, in at most two fetches of immutable files (a block, then the record)."""
+    live = await writer.live(spec.set_name, spec.cut, with_times=True)
+    assert live is not None
+    index = live_files(live, "/x")
+    for at in _probe_times(records):
+        expected = await writer.record_at(spec.set_name, spec.cut, at)
+        version, fetched = _browser_version_at(root, spec, index, at)
+        assert fetched <= 1
+        if expected is None:
+            assert version is None, at
+            continue
+        assert version == expected.version, at
+        stored = json.loads((file_set_dir(root, spec.set_name, spec.cut) / "versions" / f"{version}.json").read_bytes())
+        assert stored["live"] == dict(expected.live), at
+        assert await writer.record(spec.set_name, spec.cut, version) == expected
+
+
+@pytest.mark.parametrize("set_name", ["timeline", "cat/s1/r"])
+async def test_a_time_found_by_its_block_and_record_is_what_record_at_finds(
+    writer: FileSetWriter, root: Path, set_name: str
+) -> None:
+    """a night of filled time blocks and an open one: for a time before the first version, exactly on one, between two
+    and after the last, the index's open entries or one fetched block name the version, and its record the chain,
+    exactly as ``record_at`` answers; a nested set's name works as a one-segment one. Each version's stored record
+    names the chain live at it."""
+    spec = _spec(set_name, full_share=1e9)
+    records = await _timed_night(writer, spec, _TIMED_VERSIONS)
+    for record in records:
+        stored = json.loads(
+            (file_set_dir(root, set_name, spec.cut) / "versions" / f"{record.version}.json").read_bytes()
+        )
+        assert stored["live"] == dict(record.live)
+    live = await writer.live(set_name, spec.cut, with_times=True)
+    assert live is not None
+    times = live_files(live, f"/files/{set_name}")["times"]
+    sizes = {len(_time_block(root, spec, block)) for block in times["blocks"]}
+    assert len(times["blocks"]) >= 2 and len(sizes) == 1, "every filled block holds the same number of versions"
+    (size,) = sizes
+    assert 2 <= size and len(times["open"]) < size
+    for block in times["blocks"]:
+        assert set(block) == {"kind", "from", "to", "path", "earliest"}
+        assert block["kind"] == "times"
+        assert block["path"] == f"/files/{set_name}/times/{block['from']}-{block['to']}"
+        entries = _time_block(root, spec, block)
+        assert (entries[0]["version"], entries[-1]["version"]) == (block["from"], block["to"])
+        assert block["earliest"] == min(entry["data_time"] for entry in entries)
+        stored = file_set_dir(root, set_name, spec.cut) / "times" / f"{block['from']}-{block['to']}.json"
+        assert (
+            gzip.decompress(
+                file_set_gzip_path(root, set_name, spec.cut, "times", block["from"], block["to"]).read_bytes()
+            )
+            == stored.read_bytes()
+        )
+    # every version in order, each once, with its data's time: the filled blocks then the open entries
+    listed = [entry for block in times["blocks"] for entry in _time_block(root, spec, block)] + times["open"]
+    assert listed == [
+        {"version": str(record.version), "data_time": file_set_time(_at(record.version))} for record in records
+    ]
+    await _lookup_matches_record_at(writer, root, spec, records)
+
+
+async def test_a_written_time_block_never_changes(writer: FileSetWriter, root: Path) -> None:
+    """a time block's bytes and its gzip's, once written, are the same after every later version; the index names
+    each block it named before, unchanged, and a block is never named before it fills."""
+    spec = _spec("blocks-kept", full_share=1e9)
+    night = _Night(22, races=2, counties=2)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    seen: dict[str, tuple[bytes, bytes]] = {}
+    named: list[Any] = []
+    directory = file_set_dir(root, spec.set_name, spec.cut)
+    for version in range(1, _TIMED_VERSIONS):
+        await writer.write_version(spec, version, *night.step(), data_time=_at(version))
+        live = await writer.live(spec.set_name, spec.cut, with_times=True)
+        assert live is not None
+        blocks = live_files(live, "/x")["times"]["blocks"]
+        assert blocks[: len(named)] == named
+        named = blocks
+        for block in blocks:
+            plain = directory / "times" / f"{block['from']}-{block['to']}.json"
+            packed = file_set_gzip_path(root, spec.set_name, spec.cut, "times", block["from"], block["to"])
+            now = (plain.read_bytes(), packed.read_bytes())
+            assert seen.setdefault(block["path"], now) == now
+        on_disk = (
+            sorted(path.name for path in (directory / "times").glob("*.json")) if (directory / "times").exists() else []
+        )
+        assert on_disk == sorted(f"{block['from']}-{block['to']}.json" for block in blocks)
+    assert len(seen) >= 2
+
+
+async def test_a_resets_full_continues_the_time_blocks(writer: FileSetWriter, root: Path) -> None:
+    """a reset's new full, at a later version after a gap, is one more entry in the blocks: the blocks before it stay
+    named, the next block holds versions from both sides of it, and the lookup still answers as ``record_at``."""
+    spec = _spec("reset-times", full_share=1e9)
+    records = await _timed_night(writer, spec, _TIMED_VERSIONS, reset=(140, 150))
+    versions = [record.version for record in records]
+    assert 141 not in versions and 150 in versions
+    live = await writer.live(spec.set_name, spec.cut, with_times=True)
+    assert live is not None
+    times = live_files(live, "/x")["times"]
+    listed = [entry for block in times["blocks"] for entry in _time_block(root, spec, block)] + times["open"]
+    assert [int(entry["version"]) for entry in listed] == versions
+    spanning = [block for block in times["blocks"] if int(block["from"]) <= 140 and int(block["to"]) >= 150]
+    assert len(spanning) == 1
+    await _lookup_matches_record_at(writer, root, spec, records)
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:

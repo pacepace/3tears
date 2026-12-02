@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's cut keeps an index over its versions' times, in immutable blocks
+
+**New:** as each version goes live, the file-set writer adds `{version, data_time}` to the cut's time index. Every
+128 versions fill a block, written once as `times/<first>-<last>.json` (`{format, versions: [...]}`) with its gzip
+beside it (`file_set_gzip_path(..., "times", first, last)`) and never changed; the open block's entries ride in
+`live.json`, which names the filled blocks with each one's `earliest` time. A reset's new full carries the blocks on.
+`read_live_record(..., with_times=True)` and `FileSetWriter.live(..., with_times=True)` give the index from the same
+read, and `live_files` then adds `times: {blocks: [{kind, from, to, path, earliest}], open: [{version,
+data_time}]}`. A reader finds the version live at a time from the open entries or one block's fetch, then reads
+`versions/<v>.json` for its chain: at most two fetches of immutable files, nothing listed or computed by a server.
+`FileSetWriter.record_at` stays, for tooling only.
+
+**Consumers:** additive; without `with_times`, `live_files` and the live chain are as before. A cut whose
+`live.json` predates the index starts it at its next version.
+
 ### core: an edge-cacheable read may gate its scopes by a further namespace node
 
 **New:** `RestAffordance.scope_gate_node`, beside `scope_node` and `scope_qualifier_node`. Its child tool nodes are

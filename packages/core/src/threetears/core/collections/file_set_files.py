@@ -46,7 +46,8 @@ delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so n
 files is ever it; a set named by a path, ``<s1>/<s2>/<s3>``, nests each further segment under ``.sets``:
 ``.file-sets/<s1>/.sets/<s2>/.sets/<s3>/<cut>/``, :func:`file_set_dir`): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
 files it wrote, and the live chain at it), ``firsts/<version>.json`` for a version's first view (its entry, written once
-after the version's record, which is never rewritten), and ``live.json`` (the newest record's live chain). A record and
+after the version's record, which is never rewritten), ``times/<first>-<last>.json`` for each filled block of the time
+index (below), and ``live.json`` (the newest record's live chain, and the time index). A record and
 the live chain are answered with the version's first view folded in (:func:`read_version_record`,
 :func:`read_live_record`): the record's ``written`` and live ``files`` end with it, and ``live.json`` names it while its
 version is live. ``live.json`` itself never holds a first view, so a newer version's chain, built from it, never carries
@@ -58,9 +59,23 @@ one or the other: stale is fine, missing is never). Older files are the history 
 
 **Each version's time.** A full and a version are written with the time of their data (:func:`file_set_time`), which
 their record and the live chain carry as an ISO-8601 UTC string under :data:`DATA_TIME_KEY`
-(``2026-11-03T23:01:00.000000Z``: fixed width, so the strings sort as the times do). It is so a browser can find the
-files for a chosen time with no back end work; :func:`read_record_at` is the same lookup here. A record written before
-times were recorded has no such key and is treated as having no time.
+(``2026-11-03T23:01:00.000000Z``: fixed width, so the strings sort as the times do). A record written before times
+were recorded has no such key and is treated as having no time.
+
+**The time index: a chosen time's files with no back end work.** Each version, as ``live.json`` moves to it, is added
+to the cut's time index, ``{version, data_time}``, oldest first. The index's entries go in blocks of
+:data:`_TIMES_BLOCK` versions: while a block is open its entries ride in ``live.json`` under ``times.open``; when it
+fills it is written once, ``times/<first>-<last>.json`` (``{format, versions: [{version, data_time}, ...]}``, its
+gzip beside it as every served file's), never changed again, and named in ``live.json`` under ``times.blocks``
+(``{kind: "times", from, to, name, bytes, gzip_bytes, earliest}``, ``earliest`` the least time in it). A reset's new
+full is one more version in it, so the blocks carry on across it. :func:`read_live_record` gives the index with
+``with_times``, and ``file_sets.live_files`` shapes it for a reader. A reader finds the version live at a time
+``t`` (the newest whose time is at or before ``t``) as: the newest open entry at or before ``t``; else the newest
+block whose ``earliest`` is at or before ``t``, fetched, and its newest entry at or before ``t``; else none. Then
+that version's record, ``versions/<v>.json``, names the chain live at it. At most two fetches, both of files that
+never change, and nothing listed or computed by a server. :func:`read_record_at` answers the same by reading the
+records, for tooling. A cut whose ``live.json`` was written before the index was kept starts its index at its next
+version; its earlier versions are not in it.
 """
 
 from __future__ import annotations
@@ -160,6 +175,22 @@ _GZIP_SUFFIX: Final = ".gz"
 _GZIP_LEVEL: Final = 7
 #: a file's kind as it may become a directory, and a version as it may become a name
 _KINDS: Final = frozenset({"full", "first", "d", "b1", "b2"})
+#: a time block's kind and directory: ``times/<first>-<last>.json`` (:func:`_saved_times`)
+_TIMES: Final = "times"
+_JSON_SUFFIX: Final = ".json"
+#: the versions a time block holds. Fixed: every filled block holds exactly this many, so a block's name says where it
+#: starts and ends, and changing it changes only blocks filled after the change (each is written once).
+#:
+#: Why 128: two costs pull against each other. Every block a cut has filled is named in ``live.json`` and so in every
+#: index a server builds from it (about 170 bytes an entry in :func:`~threetears.core.collections.file_sets.
+#: live_files`' shape, path included), and the open block's entries ride there too (about 60 bytes each, half a block
+#: on average). For a night of V versions that is about ``170 * V / N + 60 * N / 2`` bytes per cut, least near
+#: ``N = sqrt(170 * V / 30)``: 168 for V = 5,000, 130 for 3,000. At 128 a 5,000-version night names 39 blocks and
+#: holds at most 127 open entries, about 6.6 + 3.8 KB per cut on average (7.6 KB open at worst), within 10% of the
+#: least either way of V; one block is about 8 KB of JSON and about 1-2 KB as its gzip, a single small fetch. 64 would
+#: double the names (13 KB a cut at 5,000), 256 double the open entries (up to 15 KB) for no fewer fetches: a time
+#: is found in one block's fetch at any size.
+_TIMES_BLOCK: Final = 128
 _VERSION: Final = re.compile(r"^[0-9]+$")
 _PARTIAL: Final = ".partial"
 _VERSIONS: Final = "versions"
@@ -238,7 +269,8 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :ptype set_name: str
     :param cut: the cut
     :ptype cut: str
-    :param kind: ``full``, ``first``, ``d``, ``b1`` or ``b2``
+    :param kind: ``full``, ``first``, ``d``, ``b1`` or ``b2``; or ``times``, a time block, whose gzip is
+        ``times/<from>-<to>.json.gz`` (``from`` and ``to`` its first and last version)
     :ptype kind: str
     :param start: the file's ``from`` version, a number or a record's digits
     :ptype start: int | str
@@ -247,17 +279,19 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :return: the path
     :rtype: Path
     :raises ValueError: when the set is not one to four plain segments or the cut not one (:func:`file_set_dir`), the
-        kind is not one of the five, or a version is not a non-negative whole number
+        kind is not one of the six, or a version is not a non-negative whole number
     """
     directory = file_set_dir(root, set_name, cut)
-    if kind not in _KINDS:
-        raise ValueError(f"a file set file's kind is one of {sorted(_KINDS)}, got {kind!r}")
+    if kind not in _KINDS and kind != _TIMES:
+        raise ValueError(f"a file set file's kind is one of {sorted({*_KINDS, _TIMES})}, got {kind!r}")
     versions = []
     for what, version in (("from", start), ("to", end)):
         text = str(version)
         if isinstance(version, bool) or not _VERSION.match(text):
             raise ValueError(f"a file set file's {what} is a non-negative whole number, got {version!r}")
         versions.append(int(text))
+    if kind == _TIMES:
+        return directory / f"{_times_name(versions[0], versions[1])}{_GZIP_SUFFIX}"
     return directory / f"{_file_name(kind, versions[0], versions[1])}{_GZIP_SUFFIX}"
 
 
@@ -526,13 +560,81 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return body
 
 
+def _times_name(start: int, end: int) -> str:
+    return f"{_TIMES}/{start}-{end}{_JSON_SUFFIX}"
+
+
+def _saved_times(directory: Path, entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """write a filled time block once, then its gzip once beside it (as :func:`_saved` does a file), and name it as
+    ``live.json`` does: ``{kind, from, to, name, bytes, gzip_bytes, earliest}``, ``earliest`` the least time its
+    entries carry (None when none carries one). The bytes are the entries' alone, so every writer of the block makes
+    the same ones; a block already there is named as it stands. Blocking.
+
+    :param directory: the cut's directory
+    :ptype directory: Path
+    :param entries: the block's ``{version, data_time}`` entries, oldest first
+    :ptype entries: Sequence[Mapping[str, Any]]
+    :return: the block's entry
+    :rtype: dict[str, Any]
+    """
+    start, end = int(entries[0]["version"]), int(entries[-1]["version"])
+    path = directory / _times_name(start, end)
+    data = json.dumps({"format": _RECORD_FORMAT, "versions": list(entries)}, sort_keys=True).encode()
+    if not _write_once(path, data):
+        data = path.read_bytes()
+    packed = path.parent / f"{path.name}{_GZIP_SUFFIX}"
+    if not packed.exists():
+        _write_once(packed, _gzipped(data))
+    times = [entry[DATA_TIME_KEY] for entry in entries if entry[DATA_TIME_KEY] is not None]
+    return {
+        "kind": _TIMES,
+        "from": str(start),
+        "to": str(end),
+        "name": _times_name(start, end),
+        "bytes": path.stat().st_size,
+        "gzip_bytes": packed.stat().st_size,
+        "earliest": min(times, default=None),
+    }
+
+
+def _advanced_times(directory: Path, held: Mapping[str, Any] | None, record: Mapping[str, Any]) -> dict[str, Any]:
+    """the cut's time index with ``record``'s version added: its ``{version, data_time}`` appended to the open
+    entries, and when they reach :data:`_TIMES_BLOCK`, the block written (:func:`_saved_times`) and named, the open
+    entries emptied. A ``live.json`` from before the index was kept has none, so the index starts at this version.
+    Blocking.
+
+    :param directory: the cut's directory
+    :ptype directory: Path
+    :param held: ``live.json`` as it stands, or None before the cut's first version
+    :ptype held: Mapping[str, Any] | None
+    :param record: the version's record
+    :ptype record: Mapping[str, Any]
+    :return: ``{blocks, open}``
+    :rtype: dict[str, Any]
+    """
+    index = None if held is None else held.get(_TIMES)
+    blocks = [] if index is None else list(index["blocks"])
+    entries = [] if index is None else list(index["open"])
+    entries.append({"version": str(record["version"]), DATA_TIME_KEY: record.get(DATA_TIME_KEY)})
+    if len(entries) >= _TIMES_BLOCK:
+        blocks.append(_saved_times(directory, entries))
+        entries = []
+    return {"blocks": blocks, "open": entries}
+
+
 def _publish_live(directory: Path, record: Mapping[str, Any]) -> None:
-    """move ``live.json`` to ``record``'s live chain, unless it already names that version or a newer one: renamed
-    whole over the old (``atomic_write_sync``), so a reader sees one or the other. Blocking."""
+    """move ``live.json`` to ``record``'s live chain and its time index on by its version (:func:`_advanced_times`,
+    which writes a block that fills), unless it already names that version or a newer one: renamed whole over the old
+    (``atomic_write_sync``), so a reader sees one or the other. Blocking."""
     held = _read_json(directory / _LIVE)
     if held is not None and int(held["live"]["version"]) >= int(record["version"]):
         return
-    body = {"format": _RECORD_FORMAT, "version": record["version"], "live": record["live"]}
+    body = {
+        "format": _RECORD_FORMAT,
+        "version": record["version"],
+        "live": record["live"],
+        _TIMES: _advanced_times(directory, held, record),
+    }
     atomic_write_sync(directory / _LIVE, json.dumps(body, sort_keys=True).encode(), mode=0o644)
 
 
@@ -876,8 +978,9 @@ def write_file_set_first_job(
     return json.dumps(_with_first(directory, record), sort_keys=True)
 
 
-def read_live_record(root: Path, set_name: str, cut: str) -> dict[str, Any] | None:
-    """the cut's live chain as ``live.json`` holds it, or None when it has none yet. Blocking.
+def read_live_record(root: Path, set_name: str, cut: str, *, with_times: bool = False) -> dict[str, Any] | None:
+    """the cut's live chain as ``live.json`` holds it, or None when it has none yet; with ``with_times``, its time
+    index too, from the same read. Blocking: one file read (two when the live version has a first view), no listing.
 
     :param root: the delta files' root
     :ptype root: Path
@@ -885,14 +988,23 @@ def read_live_record(root: Path, set_name: str, cut: str) -> dict[str, Any] | No
     :ptype set_name: str
     :param cut: the cut
     :ptype cut: str
+    :param with_times: add the time index under ``times``
+    :ptype with_times: bool
     :return: ``{version, data_time, files}``, each file ``{kind, from, to, name, bytes, gzip_bytes}`` (no
         ``gzip_bytes`` in a record written before gzips were stored, no ``data_time`` before times were); the live
-        version's first view, when one was written, last
+        version's first view, when one was written, last. With ``with_times``, ``times``: ``{blocks, open}``, each
+        block ``{kind: "times", from, to, name, bytes, gzip_bytes, earliest}``, each open entry ``{version,
+        data_time}``, oldest first; both empty for a cut whose ``live.json`` predates the index
     :rtype: dict[str, Any] | None
     """
     directory = file_set_dir(root, set_name, cut)
     body = _read_json(directory / _LIVE)
-    return None if body is None else _live_with_first(directory, body["live"])
+    if body is None:
+        return None
+    live = _live_with_first(directory, body["live"])
+    if with_times:
+        live[_TIMES] = body.get(_TIMES) or {"blocks": [], "open": []}
+    return live
 
 
 def read_version_record(root: Path, set_name: str, cut: str, version: int) -> dict[str, Any] | None:
@@ -917,12 +1029,14 @@ def read_version_record(root: Path, set_name: str, cut: str, version: int) -> di
 
 def read_record_at(root: Path, set_name: str, cut: str, at: datetime) -> dict[str, Any] | None:
     """the record of the version that was live at ``at``: the newest version whose data's time is at or before it, or
-    None when there is none (no version yet, every one later, or none with a time). Blocking.
+    None when there is none (no version yet, every one later, or none with a time). Blocking. For tooling and tests
+    only, never a request path: a reader finds a time from the time index instead (the module's "Each version's
+    time"), with no listing and at most two fetches of immutable files.
 
     **Cost.** One listing of the cut's ``versions/`` directory, then one record read per version from the newest back
     until one's time is at or before ``at``: a time near the live one reads one or two records, the night's first
-    version reads them all (a few thousand small JSON files on the night). No index is kept; a record without a time
-    (written before times were recorded) is passed over.
+    version reads them all (a few thousand small JSON files on the night). It reads the records themselves, not the
+    time index; a record without a time (written before times were recorded) is passed over.
 
     :param root: the delta files' root
     :ptype root: Path
