@@ -622,8 +622,9 @@ def toyhost_measurements(
         records none, which says nothing was measured rather than that anything was zero.
     :ptype covariates: Mapping[str, float] | None
     :param accuracy_by_document: This batch's own field-accuracy offset on each document it names. Every batch shares
-        the documents' offsets, so two batches differ by one amount on every document, which no test of a mean calls
-        separated; a batch that improves some documents more than others states it here. None for none.
+        the documents' offsets, so two batches differ by one amount on every document, which the engine reads by the
+        bounded test alone (never a t-test on a rounding residue); a batch that improves some documents more than
+        others states it here. None for none.
     :ptype accuracy_by_document: Mapping[str, float] | None
     :return: Thirty-six observations — three repeats × twelve documents.
     :rtype: list[EvalResult]

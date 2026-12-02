@@ -834,6 +834,28 @@ class TestTheRegressionWatch:
         ]
         assert all(f"past its read budget of {BUDGET}" in item.reason for item in reading.unchecked)
 
+    def test_a_refused_tier_read_costs_only_the_judged_measures_on_a_named_step(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A schedule's step reads its two runs alone, so the history fits; the judges' tiers read the subject's runs,
+        which are past the budget. Cost is still checked and alerts, and each judged measure is reported unchecked
+        with the refusal, the second without reading again."""
+        watch, _ = off_loop(_watched)
+        judged = RegressionWatch(
+            host=watch.host,
+            sink=_RecordingSink(),
+            measures=("cost_usd", TRANSCRIPT_DIM_ID, "composite"),
+            min_absolute_change=0.01,
+        )
+        hold_every_reader_to(monkeypatch, BUDGET)
+
+        reading = judged.read("run-b", SCOPE, against=["run-a"])
+
+        assert [alert.measure for alert in reading.alerts] == ["cost_usd"]
+        assert [item.measure for item in reading.unchecked] == [TRANSCRIPT_DIM_ID, "composite"]
+        assert all(item.reason.startswith("its judges' tiers could not be read") for item in reading.unchecked)
+        assert reading.unchecked[0].reason == reading.unchecked[1].reason
+
 
 class TestTheRegressionWatchsJudgedTiersAreHeldToTheBudget:
     """A judged step's evidence tiers read the subject's results whole, so they are held to the budget as its history
