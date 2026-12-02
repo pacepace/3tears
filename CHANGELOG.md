@@ -15,12 +15,19 @@ result read as its own case: Wilson on a rate, the mean interval on a value, dec
 One `bars` outcome (`ScheduleOutcome.bars`, each a `ScheduleBarVerdict`) hands on each verdict `bars.fail_on` names
 (`missed`, `undecided-bar`) and each bar it could not check (`unchecked`: judges not calibrated, or a bar no result can
 carry); a short window reads every bar `undecided`, saying how many of its runs it holds since when, and a slot whose
-bars cleared sends nothing. `bars_propose` takes `schedule=` (the action's `schedule`) to seed bars from that window on
-the same reading; `BarProposals` gains `schedule`, `window_run_ids` and `window_size`, and its `campaign_id` is `None`
-for a schedule. On ten cases near a 0.8 pass rate a window-seeded bar catches a 15-point drop about 80% of the time at
-14 runs (k=1) or 5 (k=3), at under 5% false alarms (seeded simulation in `tests/test_schedule_bars.py`).
+bars cleared sends nothing, and one whose behaviour no longer has a registered bar says so. A judged bar's judges are
+tiered as a campaign tiers them, their stored profiles included. `bars_propose` takes `schedule=` (the action's
+`schedule`) to seed bars from a full window on the same reading; `BarProposals` gains `schedule`, `window_run_ids` and
+`window_size`, and its `campaign_id` is `None` for a schedule. On ten cases near a 0.8 pass rate a window-seeded bar
+reads `missed` after a 15-point drop about 80% of the time at 14 runs (k=1) or 5 (k=3), and on a steady behaviour under
+5% of the time; a steady behaviour reads `undecided` about 80% of the time, so `missed` is the gate and
+`undecided-bar` only says "not shown cleared". A campaign-seeded bar catches the same drop 7% to 40% of the time.
+Seeded simulations in `tests/test_schedule_bars.py`. The reading assumes runs independent of each other: a shock to a
+whole run (a slow provider, a drifting judge) raises false alarms, most on latency and cost bars. A drop can take up to
+a window of slots to read `missed`; the per-deploy catch is the schedule's `watch`.
 
-**For hosts:** a sink that matches outcome kinds exhaustively gains `bars`. `BarProposals.campaign_id` and
+**For hosts:** fail a run on `missed`, not on `undecided-bar`, and expect every run after a boundary to read
+`undecided` until its window fills. A sink that matches outcome kinds exhaustively gains `bars`. `BarProposals.campaign_id` and
 `analysis.BaselineBarProposals.campaign_id` are now `str | None`: a reader that assumed a campaign checks
 `schedule` first. Declare `bars` only once every process that ticks runs this build: an older ticker reads no bar, and
 a slot it settles is not read again. `schedule_create` and `schedule_update` refuse an unknown `fail_on` token, a
