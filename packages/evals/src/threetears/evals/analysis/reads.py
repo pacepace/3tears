@@ -124,7 +124,7 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.storage import EvalStorage
     from threetears.evals.kernel.campaign import EvalCampaign
     from threetears.evals.kernel.judge_profiles import EvalJudgeProfile
-    from threetears.evals.schema.models import CalibrationRating, EvalResult, EvalRun, EvalTemplate
+    from threetears.evals.schema.models import CalibrationRating, EvalResult, EvalRun, EvalTemplate, RubricScale
 
 log = get_logger(__name__)
 
@@ -1147,6 +1147,7 @@ def history(
     subject_id: str | None = None,
     status: str | None = "completed",
     profile: HostProfile,
+    rubric_dimensions: Mapping[str, RubricScale] | None = None,
 ) -> HistoryResult:
     """Series one measure over time per contestant, flagging real regressions.
 
@@ -1174,6 +1175,8 @@ def history(
     :param status: Raw run-status filter, defaulting to ``"completed"`` for the
         same reason as :func:`pivot`. ``"all"`` series over every run.
     :param profile: The host whose vocabulary this reads.
+    :param rubric_dimensions: Judged dimensions ``metric`` may name beside those the scope's results were scored on,
+        as :func:`~threetears.evals.analysis.lenses.history.compute_history` takes them.
     :return: The :class:`~threetears.evals.analysis.lenses.history.HistoryResult`.
     :raises ValidationFailedError: The metric is not one this surface can series,
         or ``status`` is neither ``"all"`` nor a status a run can carry —
@@ -1212,6 +1215,7 @@ def history(
             known_run_ids={run.id for run in all_runs},
             archived_run_ids=archived_run_ids,
             profile=profile,
+            rubric_dimensions=rubric_dimensions,
         )
     except HistoryError as e:
         _observe_read("history", scope_id, started, len(all_runs), len(results), None, refused=True, read=read)

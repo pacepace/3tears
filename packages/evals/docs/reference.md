@@ -866,7 +866,7 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`schedules_list`** · *host contract* · async function · Every schedule in a scope, oldest first.
   <br>`schedules_list(host: OpsHost, scope_id: str) -> list[EvalSchedule]`
 - **`scope_history`** · *host contract* · function · One measure over time for each contestant in the scope, with its regressions flagged.
-  <br>`scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed') -> HistoryResult`
+  <br>`scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed', rubric_dimensions: Mapping[str, RubricScale] | None = None) -> HistoryResult`
 - **`spend_by_mode`** · *host contract* · async function · What a scope's runs recorded spending, totalled by the mode their launch stated.
   <br>`spend_by_mode(host: OpsHost, scope_id: str, *, since: str | None = None) -> SpendByMode`
 - **`start_action_job`** · async function · Start a host action's work as a job whose record (`EvalActionJob`) holds its result.

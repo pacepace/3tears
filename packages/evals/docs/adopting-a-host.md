@@ -1734,13 +1734,19 @@ and the two runs of the step, and carries the history's flag whole: the verdict,
 thresholds. It also states whether code or a judge graded the measure, and the judges' evidence tier.
 
 A judged measure fires only when every judge behind the step's scores is `calibrated` (see
-[Judges and calibration](judges-and-calibration.md)). A run that ended any other way than `completed` is
+[Judges and calibration](judges-and-calibration.md)). For the composite that is the judge of every dimension it
+averages, so one uncalibrated dimension withholds it. To watch one behaviour, name its rubric dimension instead
+(`"dj.greeting"`, as the template declares it): a dimension's step is tiered by its own judges alone. Pass the
+template's rubric as `rubric_dimensions={dim.name: dim.scale for dim in template.rubric}`, so a dimension no run is
+scored on yet is admitted and a misspelt one is refused when the watch is built; a schedule's watch does this from
+its template. `watch.watch_run` also returns each measure it did not check, with why (`WatchReading.unchecked`),
+and logs it. A run that ended any other way than `completed` is
 not a point on the history, so it is never checked. The engine ships no delivery: with no watch, nothing
 is checked. A sink that raises is logged, the next alert is still delivered, and the run's status never
 changes. The watch reads the history of the run's own subject, so a scope past `READING_BUDGET` is still
 checked wherever that subject fits; a judged alert then carries `narrowed_read_disclosure`, saying its judges were
 tiered on that subject's results alone. When the subject alone is past the budget, the watch checks nothing on the
-run and logs it at ERROR (`eval.regression watch checked nothing on run=...`), saying nothing narrower exists
+run and logs it at ERROR (`eval.regression watch of measures=[...] checked nothing on run=...`), saying nothing narrower exists
 (#996). Called directly, `watch.check` raises the refusal.
 
 ### Running a schedule unattended

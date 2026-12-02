@@ -57,10 +57,10 @@ from threetears.evals.schema import (
     MeasureThreshold,
     ScheduledLaunch,
 )
-from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult
+from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult, RubricDim
 from threetears.evals.schema.schedule import FireState, schedule_doc_id
 from threetears.evals.storage import InMemoryDocumentStore
-from packages.evals.tests.factories import make_eval_result, make_eval_run
+from packages.evals.tests.factories import declared, make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template, toyhost_test_cases
@@ -1163,6 +1163,23 @@ async def test_a_written_cadence_that_could_not_be_read_is_refused() -> None:
         with pytest.raises(ValidationFailedError, match=match):
             await schedule_update(host, declaration, TOYHOST_SCOPE, version=stored.version)
     assert [schedule.declaration.name for schedule in await schedules_list(host, TOYHOST_SCOPE)] == ["nightly"]
+
+
+async def test_a_watch_may_name_a_judged_dimension_of_its_template_and_no_other() -> None:
+    """A dimension is admitted by the template's rubric before any run is scored on it, and a name the rubric does not
+    declare is refused where the schedule is written, naming where a dimension comes from."""
+    host = _host(_Clock(_START))
+    dimension = "extraction.layout_fidelity"
+    watching = _declaration().model_copy(update={"watch": ScheduleWatch(measures=[dimension])})
+
+    with pytest.raises(ValidationFailedError, match=dimension) as refused:
+        await schedule_create(host, watching, TOYHOST_SCOPE, created_by="ops")
+    assert "template's rubric" in (refused.value.remedy or "")
+
+    rubric = [declared(RubricDim(name=dimension, description="keeps the layout", scale="ordinal"))]
+    off_loop(host.eval_host.storage.save_template, _TEMPLATE.model_copy(update={"rubric": rubric}))
+    stored = await schedule_create(host, watching, TOYHOST_SCOPE, created_by="ops")
+    assert stored.declaration.watch.measures == [dimension]
 
 
 async def test_a_stored_watch_naming_a_measure_two_ways_reads_is_ticked_and_is_checked_at_the_pair() -> None:

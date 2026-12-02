@@ -89,6 +89,7 @@ from threetears.evals.run.runner import StoredCell
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import (
+    RubricScale,
     SPEND_MODES,
     TERMINAL_RUN_STATUSES,
     EvalRun,
@@ -316,6 +317,13 @@ def _unstated_metered_ceiling(settings: LaunchSettings, schedule: ScheduleDeclar
     )
 
 
+def _template_rubric(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str) -> dict[str, RubricScale]:
+    """The judged rubric dimensions of the template the schedule plays, with each one's scale: the dimensions its
+    watch may name. Empty when the template is not stored, so a dimension is then refused as unknown."""
+    template = host.eval_host.storage.load_template(declaration.launch.template_id, scope_id)
+    return {} if template is None else {dimension.name: dimension.scale for dimension in template.rubric}
+
+
 def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str) -> None:
     """Refuse a declaration its host's monitoring figures would refuse at every tick, a cadence or a watch that cannot
     run.
@@ -370,11 +378,16 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
         )
     if every := [*named, *own]:
         try:
-            RegressionWatch(host=host.eval_host, sink=_deliver_nothing, measures=every)
+            RegressionWatch(
+                host=host.eval_host,
+                sink=_deliver_nothing,
+                measures=every,
+                rubric_dimensions=_template_rubric(host, declaration, scope_id),
+            )
         except ValueError as unseriesable:
             raise ValidationFailedError(
                 f"schedule {declaration.name!r} watches a measure its runs cannot be checked on: {unseriesable}",
-                remedy="name measures scope_history accepts",
+                remedy="name measures scope_history accepts, or a judged dimension of the schedule's template's rubric",
             ) from unseriesable
 
 
@@ -1146,6 +1159,7 @@ class ScheduleTicker:
         if self.regressions is None:
             return
         unchecked: list[UncheckedMeasure] = []
+        rubric = await _off(self.host, _template_rubric, self.host, schedule.declaration, fire.scope_id)
         # Measures held to the same figures share one watch, so the judged results it tiers are read once for them all.
         for (absolute, relative), measures in stated.watched().items():
             try:
@@ -1155,6 +1169,7 @@ class ScheduleTicker:
                     measures=measures,
                     min_absolute_change=absolute,
                     min_relative_change=relative,
+                    rubric_dimensions=rubric,
                 )
             except ValueError as unbuildable:
                 # A stored measure the host no longer declares: the write path refused it once, the host moved since.

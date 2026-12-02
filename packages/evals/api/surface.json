@@ -7398,7 +7398,7 @@
     },
     "threetears.evals.ops.RegressionWatch": {
       "kind": "dataclass",
-      "signature": "RegressionWatch(host: EvalHost, sink: RegressionSink, measures: Sequence[str], min_absolute_change: float = 0.0, min_relative_change: float = 0.0)",
+      "signature": "RegressionWatch(host: EvalHost, sink: RegressionSink, measures: Sequence[str], min_absolute_change: float = 0.0, min_relative_change: float = 0.0, rubric_dimensions: Mapping[str, RubricScale] = dict())",
       "tier": "stable"
     },
     "threetears.evals.ops.report_read": {
@@ -7613,7 +7613,7 @@
     },
     "threetears.evals.ops.scope_history": {
       "kind": "function",
-      "signature": "scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed') -> HistoryResult",
+      "signature": "scope_history(host: EvalHost, scope_id: str, *, metric: str | None = None, min_absolute_change: float = 0.0, min_relative_change: float = 0.0, subject_id: str | None = None, status: str | None = 'completed', rubric_dimensions: Mapping[str, RubricScale] | None = None) -> HistoryResult",
       "tier": "host-contract"
     },
     "threetears.evals.ops.scope_out_of_run_spend": {

@@ -51,8 +51,8 @@ began (:class:`~threetears.evals.run.jobs.RunEndHook`).
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Protocol
 
@@ -68,7 +68,13 @@ from threetears.evals.analysis.agreement import (
 )
 from threetears.evals.analysis import reads as read_tier
 from threetears.evals.analysis.reads import hold_to_read_budget, narrowed_read_disclosure
-from threetears.evals.analysis.reporting import METRIC_COMPOSITE, METRIC_OUTCOME, METRIC_TRANSCRIPT
+from threetears.evals.analysis.reporting import (
+    METRIC_COMPOSITE,
+    METRIC_COST_USD,
+    METRIC_OUTCOME,
+    METRIC_TOTAL_MS,
+    METRIC_TRANSCRIPT,
+)
 from threetears.evals.analysis.lenses.history import (
     HistoryError,
     HistoryResult,
@@ -86,7 +92,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.lenses import scope_history
 from threetears.evals.run.reads import list_runs
 from threetears.evals.schema.logs import contain, get_logger
-from threetears.evals.schema.models import EvalRun
+from threetears.evals.schema.models import EvalRun, RubricScale
 
 log = get_logger(__name__)
 
@@ -97,6 +103,10 @@ _JUDGED_MEASURES: dict[str, str | None] = {
     METRIC_TRANSCRIPT: METRIC_TRANSCRIPT,
     METRIC_OUTCOME: METRIC_OUTCOME,
 }
+
+#: Every measure the history series by its own name; any other name a history carries is a host measure or a judged
+#: rubric dimension.
+_HISTORY_MEASURES: frozenset[str] = frozenset({*_JUDGED_MEASURES, METRIC_COST_USD, METRIC_TOTAL_MS})
 
 
 class RegressionAlert(EvalBaseModel):
@@ -165,20 +175,33 @@ class RegressionSink(Protocol):
 
 
 def _graded_by(history: HistoryResult, host: EvalHost) -> GradedBy:
-    """Who produced the measure's numbers: a judge for the judged history measures, else the measure's family."""
-    if history.metric in _JUDGED_MEASURES:
+    """Who produced the measure's numbers: a judge for the judged history measures and a rubric dimension, else the
+    measure's family."""
+    if history.metric in _JUDGED_MEASURES or _is_rubric_dimension(history, host):
         return "judge"
     return "code" if is_code_graded(history.measure, host.profile.measures) else "judge"
 
 
-def _step_judges(metric: str, results: Iterable[ResultView]) -> set[JudgeKey]:
-    """Every judge behind ``metric`` on ``results``: every scored dimension for the composite, else its own axis."""
-    dimension = _JUDGED_MEASURES.get(metric)
+def _step_judges(metric: str, results: Iterable[ResultView], *, dimension: bool = False) -> set[JudgeKey]:
+    """Every judge behind ``metric`` on ``results``: every scored dimension for the composite, its own axis for a dual
+    axis, the dimension's own judges for a rubric dimension (``dimension``), and none for any other measure."""
+    if dimension:
+        dims: list[str] | None = [metric]
+    elif metric in _JUDGED_MEASURES:
+        axis = _JUDGED_MEASURES[metric]
+        dims = None if axis is None else [axis]
+    else:
+        return set()
     keys: set[JudgeKey] = set()
     for result in results:
-        dims = [score.dim for score in result.judge_scores()] if dimension is None else [dimension]
-        keys.update(key for dim in dims if (key := judge_key(result, dim)) is not None)
+        scored = [score.dim for score in result.judge_scores()] if dims is None else dims
+        keys.update(key for dim in scored if (key := judge_key(result, dim)) is not None)
     return keys
+
+
+def _is_rubric_dimension(history: HistoryResult, host: EvalHost) -> bool:
+    """Whether the history series a judged rubric dimension: a name neither this surface's own measure nor the host's."""
+    return history.metric not in _HISTORY_MEASURES and host.profile.measures.get(history.metric) is None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -195,6 +218,10 @@ class RegressionWatch:
         when empty or when one cannot be seriesed, here rather than at the first completed run.
     :ivar min_absolute_change: The smallest move a regression counts, in the measure's unit, as the history takes it.
     :ivar min_relative_change: The smallest move relative to the baseline a regression counts, as a fraction.
+    :ivar rubric_dimensions: Judged rubric dimensions a measure may name, with the scale each is answered on: the rubric
+        of the template the watched runs play (a schedule's), so a dimension no run is scored on yet is admitted here
+        and a misspelt one is refused. A run's step on a dimension is tiered by that dimension's own judges, never by
+        the others'. Empty admits only the measures :func:`~threetears.evals.ops.scope_history` takes by name.
     """
 
     host: EvalHost
@@ -202,6 +229,7 @@ class RegressionWatch:
     measures: Sequence[str]
     min_absolute_change: float = 0.0
     min_relative_change: float = 0.0
+    rubric_dimensions: Mapping[str, RubricScale] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         """Refuse a watch that tracks nothing, a measure the history cannot series, or a negative threshold.
@@ -215,7 +243,14 @@ class RegressionWatch:
         object.__setattr__(self, "measures", tuple(self.measures))
         for measure in self.measures:
             try:
-                compute_history([], [], metric=measure, archived_run_ids=None, profile=self.host.profile)
+                compute_history(
+                    [],
+                    [],
+                    metric=measure,
+                    archived_run_ids=None,
+                    profile=self.host.profile,
+                    rubric_dimensions=self.rubric_dimensions,
+                )
             except HistoryError as e:
                 raise ValueError(f"a regression watch cannot track {measure!r}: {e}") from e
 
@@ -347,6 +382,7 @@ class RegressionWatch:
                     min_absolute_change=self.min_absolute_change,
                     min_relative_change=self.min_relative_change,
                     subject_id=subject_id,
+                    rubric_dimensions=self.rubric_dimensions,
                 )
             else:
                 history = self._step_history(step, measure, subject_id)
@@ -380,7 +416,9 @@ class RegressionWatch:
                         for result in results
                         if result.eval_run_id in (previous_run_id, run_id) and result.variant_key == series.variant_key
                     ]
-                    judges = _step_judges(history.metric, step_results) if history.metric in _JUDGED_MEASURES else set()
+                    judges = _step_judges(
+                        history.metric, step_results, dimension=_is_rubric_dimension(history, self.host)
+                    )
                     tier = tier_for_judges(tiers, judges) if judges else "undetermined"
                     if tier != "calibrated":
                         log.info(
@@ -427,13 +465,19 @@ class RegressionWatch:
                         ),
                     )
                 )
-            if not stepped_any and history.contended_latency_disclosure is not None:
+            # A step read over named runs always has a run to compare with, so a measure with no valued step into the
+            # run there was not compared; on the subject's whole history a contestant's first run has no step, and only
+            # a withheld latency is said.
+            if not stepped_any and (step is not None or history.contended_latency_disclosure is not None):
                 unchecked.append(
                     UncheckedMeasure(
                         measure=measure,
                         run_id=run_id,
                         reason=f"{history.contended_latency_disclosure} So no step into this run was compared; "
-                        "declare measure_latency on the launch for latency to be read serially",
+                        "declare measure_latency on the launch for latency to be read serially"
+                        if history.contended_latency_disclosure is not None
+                        else "no step into this run was compared: it, or the run it is compared with, carries no "
+                        "value of it",
                     )
                 )
         return WatchReading(alerts=alerts, unchecked=unchecked)
@@ -461,6 +505,7 @@ class RegressionWatch:
                 known_run_ids={run.id for run in step.runs},
                 archived_run_ids=set(),
                 profile=self.host.profile,
+                rubric_dimensions=self.rubric_dimensions,
             )
         except HistoryError as refused:
             raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused

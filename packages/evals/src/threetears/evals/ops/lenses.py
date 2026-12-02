@@ -88,7 +88,7 @@ from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
 
-from threetears.evals.schema.models import EvalRun, EvalTemplate
+from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale
 from threetears.evals.schema.store_port import GroupMeasure
 
 
@@ -195,17 +195,21 @@ def scope_history(
     min_relative_change: float = 0.0,
     subject_id: str | None = None,
     status: str | None = "completed",
+    rubric_dimensions: Mapping[str, RubricScale] | None = None,
 ) -> HistoryResult:
     """One measure over time for each contestant in the scope, with its regressions flagged.
 
     :param host: The host whose store and vocabulary are read.
     :param scope_id: The scope.
-    :param metric: The measure: the composite, spend, latency, a judged axis, or a numeric measure the host
-        declares (a quick-path scorer's name); ``None`` or blank takes the composite.
+    :param metric: The measure: the composite, spend, latency, a judged axis, a numeric measure the host
+        declares (a quick-path scorer's name), or a judged rubric dimension by its name; ``None`` or blank takes the
+        composite.
     :param min_absolute_change: The smallest move a regression flag counts, in the measure's unit.
     :param min_relative_change: The smallest move relative to the baseline a flag counts, as a fraction.
     :param subject_id: Only this subject's observations.
     :param status: Only runs with this status; ``"all"`` reads every run.
+    :param rubric_dimensions: Judged dimensions ``metric`` may name beside those the scope's results were scored on,
+        with the scale each is answered on: a template's rubric, for a dimension no result is scored on yet.
     :return: The series.
     :raises ValidationFailedError: The metric cannot be seriesed, or the status is no run's, or the scope is past
         :data:`~threetears.evals.analysis.reads.READING_BUDGET` and ``subject_id`` does not narrow it to runs that fit.
@@ -220,6 +224,7 @@ def scope_history(
         subject_id=subject_id,
         status=status,
         profile=host.profile,
+        rubric_dimensions=rubric_dimensions,
     )
 
 
