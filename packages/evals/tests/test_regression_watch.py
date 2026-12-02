@@ -7,6 +7,8 @@ baseline run is stored, a second run's job writes its results and completes, and
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
@@ -18,11 +20,14 @@ from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.schema import RubricScore
 from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult, EvalRun
 from threetears.evals.kernel import ValidationFailedError
+from threetears.evals.kernel.host.measures import MeasureRegistry
+from threetears.evals.kernel.metrics import MeasureFamily, MetricDescriptor
 from threetears.evals.ops import RegressionAlert, RegressionSink, RegressionWatch, scope_history
 from threetears.evals.run.launch import LaunchHost
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_calibration_rating, make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host, with_registry
+from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.off_loop import off_loop
 
@@ -339,3 +344,64 @@ def test_a_watch_admits_a_dimension_its_template_declares_before_any_run_is_scor
     RegressionWatch(host=host, sink=_RecordingSink(), measures=(_GREETING,), rubric_dimensions={_GREETING: "ordinal"})
     with pytest.raises(ValueError, match="dj.greeting"):
         RegressionWatch(host=host, sink=_RecordingSink(), measures=(_GREETING,))
+
+
+_JUDGED_FAMILY = MeasureFamily(name="reviewer_judged", graded_by="judge", description="A judge's reading.")
+
+
+def _judge_graded_host_measure() -> MetricDescriptor:
+    """A host measure a judge grades: numeric, higher better, in a family the host declares judge-graded."""
+    return MetricDescriptor.model_validate(
+        {
+            "name": "tidiness",
+            "reader_name": "Tidiness",
+            "data_type": "numeric",
+            "family": _JUDGED_FAMILY.name,
+            "transferability_class": "judge_mediated",
+            "attribution_scope": "subsystem",
+            "description": "How tidy a judge reads the output.",
+            "higher_is_better": True,
+        }
+    )
+
+
+def test_a_judge_graded_host_measure_is_reported_as_never_checkable_not_as_uncalibrated() -> None:
+    """It names no rubric dimension a judge can be looked up by, so no rating could ever calibrate it: the report says
+    so, rather than sending an operator to rate it."""
+    storage = EvalStorage(InMemoryDocumentStore())
+    for order, run_id in enumerate(("run-a", "run-b")):
+        off_loop(
+            storage.save_eval_run,
+            make_eval_run(
+                id=run_id,
+                scope_id=_SCOPE,
+                test_case_ids=_CASES,
+                status="completed",
+                created_at=f"2026-10-0{order + 1}T00:00:00Z",
+            ),
+        )
+        for index, case in enumerate(_CASES):
+            off_loop(
+                storage.save_eval_result,
+                make_eval_result(
+                    id=f"{run_id}-{case}",
+                    eval_run_id=run_id,
+                    scope_id=_SCOPE,
+                    test_case_id=case,
+                    host_measures={"tidiness": (0.9 if order == 0 else 0.3) + 0.01 * (index % (3 + order))},
+                ),
+            )
+    profile = toyhost_profile()
+    measures = MeasureRegistry(
+        (*TOYHOST_MEASURES, _judge_graded_host_measure()),
+        families=(*profile.measures.families, _JUDGED_FAMILY),
+    )
+    host = toyhost_host(storage=storage, profile=replace(profile, measures=measures))
+    watch = RegressionWatch(host=host, sink=_RecordingSink(), measures=("tidiness",), min_absolute_change=0.01)
+
+    reading = watch.read("run-b", _SCOPE)
+
+    assert reading.alerts == []
+    (unchecked,) = reading.unchecked
+    assert unchecked.measure == "tidiness"
+    assert "can never be checked" in unchecked.reason and "calibrat" not in unchecked.reason

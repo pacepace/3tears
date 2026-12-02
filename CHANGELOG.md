@@ -6,6 +6,33 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a schedule's watch says what it did not check, follows one judged dimension, and proposes judged bars
+
+**Added:** a schedule's watch (and `scope_history`, `RegressionWatch`) may name a judged rubric dimension by its
+template name (`"<context>.<dim>"`), seriesed as the mean of its counted scores. Its alert is tiered by that
+dimension's own judges, so calibrating one dimension makes it alert while others are uncalibrated; the composite keeps
+its every-dimension rule. A watch built outside a schedule takes the template's rubric as `rubric_dimensions`.
+`bars_propose` proposes a judged bar on each judged dimension of the baseline's cell (`ProposedBar.judged`; register it
+with `judged=True`), seeded and read for vacuity on the dimension's 1-5 or pass/fail scale.
+
+**Changed:** a watched measure that was not checked on a completed scheduled run reaches the outcome sink as one
+`unwatched` outcome (`ScheduleOutcome.unchecked`, each an `UncheckedMeasure` with why), where it passed in silence: a
+step on judges that are not calibrated (reported whether or not it moved), a latency withheld as read under
+concurrency, a measure with no valued step, a refused read, or a failed group. Each group of measures held to one pair
+of figures is checked on its own (#1362). `RegressionWatch.watch_run` returns the `WatchReading`. Writing a schedule
+now refuses a cadence `model_copy` built against its rules (#1363) and a host measure a judge grades (it names no
+dimension whose judges can be looked up), and warns of a `total_ms` watch without `launch.measure_latency` (#1366).
+
+**Fixed (#1356):** a move of one amount on every case, apart from float rounding of its operands, read `separated` by
+a t-test on the rounding residue. It now reads as the uniform move it is: `not_separated` with no declared range, the
+bounded test within one. A per-case mean in a history is taken with a correctly rounded sum.
+
+**For hosts:** a sink that matches outcome kinds exhaustively gains `unwatched`, and hears one on every slot while a
+watched judged measure's judges are uncalibrated. A fixture or recorded campaign whose arms differ by one amount on
+every case may now read `not_separated` where it read `improved` or `regressed`: give each case its own amount. A
+stored watch naming a rubric dimension is refused by a build from before this change, which then checks none of that
+schedule's measures; roll back only after removing such watches.
+
 ### evals: a judge repeat is an action
 
 **Added:** `judge_repeat` and `judge_repeat_estimate` in the engine's action catalogue, shaped like `judge_second`

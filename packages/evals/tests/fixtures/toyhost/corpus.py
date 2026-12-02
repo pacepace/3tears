@@ -561,9 +561,13 @@ _ACCURACY_BAR = 0.92
 _ACCURACY_CHECK = f"{FIELD_ACCURACY} >= {_ACCURACY_BAR}"
 
 
-def _observed_accuracy(field_accuracy: float, document: str, repeat: int) -> float:
-    """One observation's field accuracy: the batch's setting, the document's offset and the repeat's spread."""
-    return round(field_accuracy + _DOCUMENT_PROFILE[document][0] + 0.01 * (repeat - 2), 6)
+def _observed_accuracy(
+    field_accuracy: float, document: str, repeat: int, accuracy_by_document: Mapping[str, float] | None = None
+) -> float:
+    """One observation's field accuracy: the batch's setting, the document's offset, the batch's own offset on the
+    document where it states one, and the repeat's spread."""
+    own = (accuracy_by_document or {}).get(document, 0.0)
+    return round(field_accuracy + _DOCUMENT_PROFILE[document][0] + own + 0.01 * (repeat - 2), 6)
 
 
 def _document_cost(cost_usd: float, document: str) -> float:
@@ -580,6 +584,7 @@ def toyhost_measurements(
     field_accuracy: float,
     layout_fidelity: int | None = None,
     covariates: Mapping[str, float] | None = None,
+    accuracy_by_document: Mapping[str, float] | None = None,
 ) -> list[EvalResult]:
     """The observations one toy-host batch produced — three repeats over each document.
 
@@ -616,6 +621,10 @@ def toyhost_measurements(
         by the engine's covariate names (``context_tokens_in``, ``reasoning_ratio``). ``None``
         records none, which says nothing was measured rather than that anything was zero.
     :ptype covariates: Mapping[str, float] | None
+    :param accuracy_by_document: This batch's own field-accuracy offset on each document it names. Every batch shares
+        the documents' offsets, so two batches differ by one amount on every document, which no test of a mean calls
+        separated; a batch that improves some documents more than others states it here. None for none.
+    :ptype accuracy_by_document: Mapping[str, float] | None
     :return: Thirty-six observations — three repeats × twelve documents.
     :rtype: list[EvalResult]
     """
@@ -659,7 +668,7 @@ def toyhost_measurements(
             goal_state_outcomes=[
                 GoalStateOutcome(
                     expression=_ACCURACY_CHECK,
-                    passed=_observed_accuracy(field_accuracy, document, repeat) >= _ACCURACY_BAR,
+                    passed=_observed_accuracy(field_accuracy, document, repeat, accuracy_by_document) >= _ACCURACY_BAR,
                 )
             ],
             # Per DOCUMENT as well as per repeat. A longer, less legible document costs more and
@@ -672,7 +681,7 @@ def toyhost_measurements(
             # the coverage floor exists to stop exactly that being compared. `repeat` is
             # 1..3, so the offsets are -0.01, 0, +0.01 and the mean is unchanged. The document
             # offset is the second axis, and the one that makes the arms' spread real.
-            host_measures={FIELD_ACCURACY: _observed_accuracy(field_accuracy, document, repeat)},
+            host_measures={FIELD_ACCURACY: _observed_accuracy(field_accuracy, document, repeat, accuracy_by_document)},
             candidate_kind=TOY_EXTRACTOR_KIND,
             # What a completed cell's capture states: it ran to the end, its spend is the
             # candidate's alone (no judge, no simulator, no background work) — one priced

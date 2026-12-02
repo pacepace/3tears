@@ -47,10 +47,22 @@ HELD_OUT = CaseSetRef(name="writer-held-out", version=1)
 SCORING_JUDGE = "google/gemini-flash"
 
 #: What the control measures on each document.
+#: A candidate's own accuracy offset on each document, so it improves some documents more than others: a move of one
+#: amount on every document is never called separated by any test of a mean.
+SPREAD_IMPROVEMENT: dict[str, float] = {
+    document: 0.005 * (index % 3) for index, document in enumerate(TOYHOST_DOCUMENTS)
+}
+
 CONTROL: dict[str, Any] = {"cost_usd": 0.02, "total_ms": 900.0, "field_accuracy": 0.78, "layout_fidelity": None}
 
 #: A candidate shown better than the control on every reading: cheaper, faster, more accurate.
-BETTER: dict[str, Any] = {"cost_usd": 0.01, "total_ms": 600.0, "field_accuracy": 0.99, "layout_fidelity": None}
+BETTER: dict[str, Any] = {
+    "cost_usd": 0.01,
+    "total_ms": 600.0,
+    "field_accuracy": 0.99,
+    "layout_fidelity": None,
+    "accuracy_by_document": SPREAD_IMPROVEMENT,
+}
 
 #: The candidate the read is asked about: the arm addressed from the wide batch, by its label.
 CANDIDATE = "1024tok"

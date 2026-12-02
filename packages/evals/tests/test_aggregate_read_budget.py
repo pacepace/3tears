@@ -814,9 +814,25 @@ class TestTheRegressionWatch:
         assert line.levelno == logging.ERROR
         message = line.getMessage()
         assert f"checked nothing on run=run-b scope_id={SCOPE}" in message
+        assert f"measures=['cost_usd', '{TRANSCRIPT_DIM_ID}']" in message, "the ERROR names the measures not checked"
         assert f"holds about 24 results, past its read budget of {BUDGET}" in message
         assert "nothing an operator can narrow, since the watch already reads that subject alone" in message
         assert "subject_filter" not in message and "subject_id" not in message
+
+    async def test_a_refused_read_reports_every_measure_of_the_watch_unchecked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watch, sink = off_loop(_watched)
+        hold_every_reader_to(monkeypatch, BUDGET)
+
+        reading = await watch.watch_run("run-b", SCOPE)
+
+        assert sink.alerts == [] and reading.alerts == []
+        assert [(item.measure, item.run_id) for item in reading.unchecked] == [
+            ("cost_usd", "run-b"),
+            (TRANSCRIPT_DIM_ID, "run-b"),
+        ]
+        assert all(f"past its read budget of {BUDGET}" in item.reason for item in reading.unchecked)
 
 
 class TestTheRegressionWatchsJudgedTiersAreHeldToTheBudget:

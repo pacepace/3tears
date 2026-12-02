@@ -362,6 +362,7 @@ class RegressionWatch:
         """
         alerts: list[RegressionAlert] = []
         unchecked: list[UncheckedMeasure] = []
+        judged_refusal: str | None = None
         tiers = None
         results: list[ResultView] | None = None
         # Every series the watch alerts on is one of this run's contestants, all of the run's own subject, so the
@@ -396,6 +397,27 @@ class RegressionWatch:
                 previous_run_id, flag = stepped
                 tier: JudgedEvidenceTier | None = None
                 if graded_by == "judge":
+                    dimension = _is_rubric_dimension(history, self.host)
+                    if history.metric not in _JUDGED_MEASURES and not dimension:
+                        # A host measure a judge grades names no rubric dimension a judge can be looked up by, so no
+                        # rating can ever calibrate it: said so, and never as a calibration gap.
+                        unchecked.append(
+                            UncheckedMeasure(
+                                measure=measure,
+                                run_id=run_id,
+                                variant_key=series.variant_key,
+                                reason="a judge grades it, but it names no rubric dimension whose judges can be looked "
+                                "up, so it can never be checked; watch the rubric dimension it is read from instead",
+                            )
+                        )
+                        continue
+                    if judged_refusal is not None:
+                        unchecked.append(
+                            UncheckedMeasure(
+                                measure=measure, run_id=run_id, variant_key=series.variant_key, reason=judged_refusal
+                            )
+                        )
+                        continue
                     if results is None:
                         # The read the history made: the whole scope when it fit the budget, else the subject's runs
                         # alone, which the history found within it. A step read over named runs read no scope, so its
@@ -404,7 +426,27 @@ class RegressionWatch:
                             narrowed = history.narrowed_read_disclosure
                         elif subject_id is not None and not self._scope_fits(scope_id):
                             narrowed = "the subject's runs alone"
-                        results = self._judged_results(scope_id, subject_id, narrowed=narrowed)
+                        try:
+                            results = self._judged_results(scope_id, subject_id, narrowed=narrowed)
+                        except ValidationFailedError as refused:
+                            # The judges' tiers are past the read budget: this judged measure is not checked, and the
+                            # code-graded measures beside it still are.
+                            judged_refusal = f"its judges' tiers could not be read: {refused.message}"
+                            log.error(
+                                "eval.regression judged tiers refused run=%s measure=%s: %s",
+                                run_id,
+                                measure,
+                                refused.message,
+                            )
+                            unchecked.append(
+                                UncheckedMeasure(
+                                    measure=measure,
+                                    run_id=run_id,
+                                    variant_key=series.variant_key,
+                                    reason=judged_refusal,
+                                )
+                            )
+                            continue
                     if tiers is None:
                         tiers = judge_evidence_tiers(
                             judge_agreement(self.host.storage.query_calibration_ratings(scope_id), results),
@@ -416,9 +458,7 @@ class RegressionWatch:
                         for result in results
                         if result.eval_run_id in (previous_run_id, run_id) and result.variant_key == series.variant_key
                     ]
-                    judges = _step_judges(
-                        history.metric, step_results, dimension=_is_rubric_dimension(history, self.host)
-                    )
+                    judges = _step_judges(history.metric, step_results, dimension=dimension)
                     tier = tier_for_judges(tiers, judges) if judges else "undetermined"
                     if tier != "calibrated":
                         log.info(

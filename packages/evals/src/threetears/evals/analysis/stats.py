@@ -92,6 +92,13 @@ EQUIVALENCE_NEEDS_RANGE = (
 )
 
 
+#: How many units in the last place of the largest operand two exact values may differ by and still be one amount when
+#: the spread is decided: each float operand carries up to half a unit of rounding, a difference carries two such, and
+#: a per-case mean taken with a correctly rounded sum (``math.fsum``) adds about one more. Far below any spread a
+#: reading means: a spread of sixteen units is read as a spread.
+_ROUNDING_ULPS: Final = 4
+
+
 #: Why a move with no spread on a reading with no declared range is read ``not_separated``: no test of the mean can
 #: call it. Names the remedy, as :data:`EQUIVALENCE_NEEDS_RANGE` does.
 #:
@@ -99,11 +106,6 @@ EQUIVALENCE_NEEDS_RANGE = (
 #: check's ``undecided_reason``) and its fingerprint and evidence digest read it: a new word here moves every stored
 #: campaign carrying it, and a host regenerates its reports for a wording change. A page rewords it at render time
 #: (:func:`~threetears.evals.analysis.report.words.reason_words`).
-#: How many units in the last place of the largest operand two exact values may differ by and still be one amount when
-#: the spread is decided: each float operand carries up to half a unit of rounding, a difference carries two such, and
-#: the arithmetic that made the operands (a sum, a mean) can add a little more. Far below any spread a reading means.
-_ROUNDING_ULPS: Final = 4
-
 UNIFORM_MOVE_NEEDS_RANGE = (
     "declare value_range on this measure for a uniform move to be tested: every case moved by the same amount, and "
     "with no declared range no test of a mean can call that separated (the exact sign-flip test asks whether the "

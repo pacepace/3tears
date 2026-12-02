@@ -8,6 +8,7 @@ values computed with scipy: ``2 * scipy.stats.t.sf(abs(t), df)``.
 from __future__ import annotations
 
 import math
+import random
 from fractions import Fraction
 from typing import Any
 
@@ -550,6 +551,32 @@ class TestPairedChange:
 
         assert verdict.not_separated_reason is None
         assert verdict.p_value is not None
+
+    def test_a_spread_of_sixteen_units_in_the_last_place_is_a_spread(self) -> None:
+        """The tolerance is a few units of rounding, never more: one case moved sixteen units past the rest reads as a
+        spread, so a looser tolerance would fail here."""
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [x + 0.04 for x in baseline]
+        current[5] += 16 * math.ulp(max(current))
+
+        assert separation_test(baseline, current, paired=True).refusal is None
+
+    def test_a_uniform_move_of_per_case_means_over_repeats_is_one_amount(self) -> None:
+        """Per-case means over several repeats, each repeat moved by one amount and each mean taken with a correctly
+        rounded sum, as the history takes them: seeded draws of 12 cases at 3 to 12 repeats all read the move as one
+        amount, so a tolerance tighter than their rounding would fail here."""
+        rng = random.Random(7)
+        for _ in range(200):
+            repeats = rng.choice((3, 5, 8, 12))
+            shift = rng.choice((0.04, 0.1, 0.003, 1.7))
+            before = [[rng.uniform(0.001, 2.0) for _ in range(repeats)] for _ in range(12)]
+            after = [[value + shift for value in case] for case in before]
+            test = separation_test(
+                [math.fsum(case) / repeats for case in before],
+                [math.fsum(case) / repeats for case in after],
+                paired=True,
+            )
+            assert test.refusal == UNIFORM_MOVE_NEEDS_RANGE, (repeats, shift)
 
     def test_values_equal_but_for_rounding_read_identical(self) -> None:
         """``0.1 + 0.2`` against ``0.3`` on every case: no move at all, so p is 1, not a uniform move."""

@@ -636,7 +636,9 @@ def _per_case_means(
         if value is not None:
             by_case.setdefault(result.test_case_id, []).append(float(value))
     n_observations = sum(len(values) for values in by_case.values())
-    per_case = {case_id: sum(values) / len(values) for case_id, values in by_case.items()}
+    # A correctly rounded sum, so a case's mean carries about one rounding however many repeats it averages: the
+    # no-spread test reads two runs' per-case differences within a few units in the last place as one amount.
+    per_case = {case_id: math.fsum(values) / len(values) for case_id, values in by_case.items()}
     return per_case, n_observations
 
 

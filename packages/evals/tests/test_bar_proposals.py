@@ -379,18 +379,20 @@ class TestAJudgedDimensionIsProposedOn:
     """Done when: each judged dimension of the baseline's cell with a mean and an interval gets a judged bar, seeded
     on the interval its verdict will be read on, vacuity read against its own scale."""
 
+    # Each baseline is built when its test runs, never at import: a run built at import stamps the clock then.
     @pytest.mark.parametrize(
-        "baseline",
+        "build",
         [
-            _judged(),
+            _judged,
             # Pass on the first two repeats of each document, fail on the third: a pass rate of 2/3, on 0-1.
-            _rescored(_judged(), lambda result: int(result.k_iteration != 3), scale="pass_fail"),
+            lambda: _rescored(_judged(), lambda result: int(result.k_iteration != 3), scale="pass_fail"),
         ],
         ids=["1-5", "pass/fail"],
     )
     def test_the_seed_is_the_verdict_s_own_mean_moved_by_its_own_interval(
-        self, baseline: tuple[EvalRun, list[EvalResult]]
+        self, build: Callable[[], tuple[EvalRun, list[EvalResult]]]
     ) -> None:
+        baseline = build()
         verdict = _verdict(baseline)
         assert verdict.value is not None and verdict.ci_low is not None and verdict.ci_high is not None
 

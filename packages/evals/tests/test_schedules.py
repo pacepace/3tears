@@ -10,6 +10,8 @@ as apparatus, and the regression check of a completed run with the boundary a mo
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import asyncio
 import logging
 import threading
@@ -22,6 +24,9 @@ from pydantic import ValidationError
 
 from threetears.evals.analysis.contention import CONCURRENT, EXECUTION_MODE
 from threetears.evals.kernel import EvalStorage, StorageError, ValidationFailedError
+from threetears.evals.kernel.host.measures import MeasureRegistry
+from threetears.evals.kernel.host.profile import HostProfile
+from threetears.evals.kernel.metrics import MeasureFamily, MetricDescriptor
 from threetears.evals.ops import (
     CaseSetMint,
     LaunchArguments,
@@ -63,6 +68,7 @@ from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import declared, make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
+from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template, toyhost_test_cases
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import ops_fixture, settled
@@ -134,14 +140,20 @@ class _Alerts(RegressionSink):
 
 
 def _host(
-    clock: _Clock, *, store: InMemoryDocumentStore | None = None, settings: LaunchSettings = _MONITORING
+    clock: _Clock,
+    *,
+    store: InMemoryDocumentStore | None = None,
+    settings: LaunchSettings = _MONITORING,
+    profile: HostProfile | None = None,
 ) -> OpsHost:
     """The toy operations host over ``store``, its clock the test's, its template's cases stored and frozen."""
-    return off_loop(_built_host, clock, store, settings)
+    return off_loop(_built_host, clock, store, settings, profile)
 
 
-def _built_host(clock: _Clock, store: InMemoryDocumentStore | None, settings: LaunchSettings) -> OpsHost:
-    fixture = ops_fixture(generation=False, settings=settings, store=store, clock=clock)
+def _built_host(
+    clock: _Clock, store: InMemoryDocumentStore | None, settings: LaunchSettings, profile: HostProfile | None
+) -> OpsHost:
+    fixture = ops_fixture(generation=False, settings=settings, store=store, clock=clock, profile=profile)
     storage = fixture.host.eval_host.storage
     for case in toyhost_test_cases(_TEMPLATE):
         storage.save_test_case(case)
@@ -989,6 +1001,80 @@ async def test_a_watched_group_the_host_no_longer_declares_is_named_and_the_next
     (unwatched,) = outcomes.outcomes
     assert [(item.measure, item.run_id) for item in unwatched.unchecked] == [("no_longer_declared", "run-b")]
     assert "could not be built" in unwatched.unchecked[0].reason
+
+
+async def test_a_watched_measure_neither_run_carries_is_reported_unwatched() -> None:
+    """``field_accuracy`` is a measure the host declares and neither run's results carry: on the schedule's step there
+    is nothing to compare, and the outcome says so, while cost still alerts."""
+    alerts, outcomes = await _settle_watched(measures=("cost_usd", "field_accuracy"), later_judge="judge-a")
+
+    assert [alert.measure for alert in alerts.alerts] == ["cost_usd"]
+    (unwatched,) = outcomes.outcomes
+    assert [(item.measure, item.run_id) for item in unwatched.unchecked] == [("field_accuracy", "run-b")]
+    assert "no step into this run was compared" in unwatched.unchecked[0].reason
+
+
+class _TemplateUnreadable(InMemoryDocumentStore):
+    """Fails every read of one template once armed, as a store whose partition holding it is down."""
+
+    armed = False
+
+    def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
+        if self.armed and doc_id == _TEMPLATE.id:
+            raise StorageError("the partition holding the template did not answer")
+        return super().get(doc_id, scope_id)
+
+
+async def test_a_template_that_cannot_be_read_costs_only_the_watched_dimensions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Without the rubric a watched dimension cannot be checked and is named; cost, held to the same figures, is still
+    checked and alerts, and nothing promises the settled slot a retry."""
+    store = _TemplateUnreadable()
+    dimension = "extraction.layout_fidelity"
+    clock = _Clock(_START.replace(hour=6, minute=40))
+    host = _host(clock, store=store)
+    storage = host.eval_host.storage
+    schedule = off_loop(_watched_schedule, storage, ("cost_usd", dimension), {})
+    off_loop(_completed_slots, storage, schedule, later_judge="judge-a")
+    alerts, outcomes = _Alerts(), _Outcomes()
+    ticker = ScheduleTicker(
+        host=host, environment=_ENV, scope_ids=[_WATCH_SCOPE], outcomes=outcomes, regressions=alerts
+    )
+    store.armed = True
+
+    with caplog.at_level(logging.ERROR, logger="threetears.evals.ops.schedules"):
+        await ticker.tick()
+
+    assert [alert.measure for alert in alerts.alerts] == ["cost_usd"]
+    (unwatched,) = outcomes.outcomes
+    assert [item.measure for item in unwatched.unchecked] == [dimension]
+    assert "could not read its template's rubric" in caplog.text
+    assert "next tick" not in caplog.text
+
+
+async def test_a_judge_graded_host_measure_is_refused_where_a_watch_is_written() -> None:
+    judged = MeasureFamily(name="reviewer_judged", graded_by="judge", description="A judge's reading.")
+    tidiness = MetricDescriptor.model_validate(
+        {
+            "name": "tidiness",
+            "reader_name": "Tidiness",
+            "data_type": "numeric",
+            "family": judged.name,
+            "transferability_class": "judge_mediated",
+            "attribution_scope": "subsystem",
+            "description": "How tidy a judge reads the output.",
+            "higher_is_better": True,
+        }
+    )
+    profile = toyhost_profile()
+    measures = MeasureRegistry((*TOYHOST_MEASURES, tidiness), families=(*profile.measures.families, judged))
+    host = _host(_Clock(_START), profile=replace(profile, measures=measures))
+    watching = _declaration().model_copy(update={"watch": ScheduleWatch(measures=["cost_usd", "tidiness"])})
+
+    with pytest.raises(ValidationFailedError, match="tidiness") as refused:
+        await schedule_create(host, watching, TOYHOST_SCOPE, created_by="ops")
+    assert "rubric dimension" in (refused.value.remedy or "")
 
 
 async def test_a_latency_watch_on_runs_read_under_concurrency_says_it_compared_nothing() -> None:

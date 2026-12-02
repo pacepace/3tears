@@ -68,8 +68,10 @@ from threetears.evals.kernel.errors import (
     AdmissionRefusedError,
     ConflictError,
     NotFoundError,
+    StorageError,
     ValidationFailedError,
 )
+from threetears.evals.kernel.metrics import is_code_graded
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.ops.host import OpsHost
@@ -375,6 +377,18 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
             f"schedule {declaration.name!r} states a regression figure that is not a size of move: {bad}",
             remedy="state each min_absolute_change and min_relative_change as 0 or more",
             details={"figures": bad},
+        )
+    if judge_graded := sorted(
+        measure
+        for measure in [*named, *own]
+        if (descriptor := host.eval_host.profile.measures.get(measure)) is not None
+        and not is_code_graded(descriptor, host.eval_host.profile.measures)
+    ):
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} watches {judge_graded}, host measures a judge grades: such a measure names "
+            "no rubric dimension whose judges can be looked up, so it could never be checked",
+            remedy="watch the rubric dimension the measure is read from, by its name, instead",
+            details={"measures": judge_graded},
         )
     if every := [*named, *own]:
         try:
@@ -1159,33 +1173,24 @@ class ScheduleTicker:
         if self.regressions is None:
             return
         unchecked: list[UncheckedMeasure] = []
-        rubric = await _off(self.host, _template_rubric, self.host, schedule.declaration, fire.scope_id)
+        try:
+            rubric = await _off(self.host, _template_rubric, self.host, schedule.declaration, fire.scope_id)
+        except StorageError as unread:
+            # Without the rubric a watched dimension's group cannot be built and is named below; every other group is
+            # still checked. The slot is settled, so nothing here may promise a retry.
+            log.error(
+                "eval.schedule watch of schedule=%s slot=%s could not read its template's rubric (%s: %s); a watched "
+                "rubric dimension is not checked for this slot, and every other measure still is",
+                schedule.id,
+                fire.slot,
+                type(unread).__name__,
+                unread,
+            )
+            rubric = {}
         # Measures held to the same figures share one watch, so the judged results it tiers are read once for them all.
         for (absolute, relative), measures in stated.watched().items():
-            try:
-                watch = RegressionWatch(
-                    host=self.host.eval_host,
-                    sink=self.regressions,
-                    measures=measures,
-                    min_absolute_change=absolute,
-                    min_relative_change=relative,
-                    rubric_dimensions=rubric,
-                )
-            except ValueError as unbuildable:
-                # A stored measure the host no longer declares: the write path refused it once, the host moved since.
-                why = f"its watch could not be built: {unbuildable}"
-                log.error(
-                    "eval.schedule watch of schedule=%s slot=%s checked none of measures=%s: %s",
-                    schedule.id,
-                    fire.slot,
-                    measures,
-                    why,
-                )
-                unchecked += [
-                    UncheckedMeasure(measure=measure, run_id=run_id, reason=why)
-                    for run_id in fire.run_ids
-                    for measure in measures
-                ]
+            watch = self._buildable_watch(measures, absolute, relative, rubric, schedule, fire, unchecked)
+            if watch is None:
                 continue
             for run_id in fire.run_ids:
                 try:
@@ -1195,8 +1200,8 @@ class ScheduleTicker:
                         failed,
                         log=log,
                         what=f"eval.schedule watch of schedule={schedule.id} slot={fire.slot} run={run_id} failed on "
-                        f"measures={measures}; the other measures are still checked, and these are not checked for "
-                        "this slot",
+                        f"measures={list(watch.measures)}; the other measures are still checked, and these are not "
+                        "checked for this slot",
                         level="error",
                     )
                     unchecked += [
@@ -1206,7 +1211,7 @@ class ScheduleTicker:
                             reason=f"checking it failed ({type(failed).__name__}: {failed}), and a settled slot is not "
                             "checked again",
                         )
-                        for measure in measures
+                        for measure in watch.measures
                     ]
                     continue
                 unchecked += reading.unchecked
@@ -1230,6 +1235,55 @@ class ScheduleTicker:
                     unchecked=unchecked,
                 )
             )
+
+    def _buildable_watch(
+        self,
+        measures: list[str],
+        absolute: float,
+        relative: float,
+        rubric: dict[str, RubricScale],
+        schedule: EvalSchedule,
+        fire: EvalScheduleFire,
+        unchecked: list[UncheckedMeasure],
+    ) -> RegressionWatch | None:
+        """The watch over every measure of one group that can be watched, each other measure named in ``unchecked``.
+
+        A stored measure the host no longer declares, or a dimension whose template's rubric could not be read, cannot
+        be watched; the write path refused it once, and the host or the store moved since. It costs only itself: the
+        group's other measures are still watched at the group's figures.
+        """
+        assert self.regressions is not None, "_watch returns before any group when no regression sink is set"
+        sink = self.regressions
+
+        def built(named: list[str]) -> RegressionWatch:
+            return RegressionWatch(
+                host=self.host.eval_host,
+                sink=sink,
+                measures=named,
+                min_absolute_change=absolute,
+                min_relative_change=relative,
+                rubric_dimensions=rubric,
+            )
+
+        # Each measure is checked for watchability on its own (building a watch reads nothing), so one that cannot be
+        # watched is named and the rest are still watched together.
+        watchable: list[str] = []
+        for measure in measures:
+            try:
+                built([measure])
+            except ValueError as unbuildable:
+                why = f"its watch could not be built: {unbuildable}"
+                log.error(
+                    "eval.schedule watch of schedule=%s slot=%s cannot check measure=%s: %s",
+                    schedule.id,
+                    fire.slot,
+                    measure,
+                    why,
+                )
+                unchecked += [UncheckedMeasure(measure=measure, run_id=run_id, reason=why) for run_id in fire.run_ids]
+                continue
+            watchable.append(measure)
+        return built(watchable) if watchable else None
 
     async def _suspended_if_stuck(
         self, schedule: EvalSchedule, recent: Sequence[EvalScheduleFire], report: ScheduleTick

@@ -18,6 +18,7 @@ import pytest
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_DOCUMENTS, TOYHOST_SCOPE
 from packages.evals.tests.writer_promotion_support import (
     BETTER,
+    SPREAD_IMPROVEMENT,
     CANDIDATE,
     CONTROL,
     HELD_OUT,
@@ -37,7 +38,13 @@ from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion,
 #: A candidate shown more accurate and shown worse on cost and time. Its accuracy rises by 0.21 on every document, as
 #: ``BETTER``'s does: field accuracy lies on 0 to 1, where the engine reads it by the bounded test, and twelve documents
 #: show a rise that large (one of 0.13 they do not).
-_TRADE: dict[str, Any] = {"cost_usd": 0.03, "total_ms": 1400.0, "field_accuracy": 0.99, "layout_fidelity": None}
+_TRADE: dict[str, Any] = {
+    "cost_usd": 0.03,
+    "total_ms": 1400.0,
+    "field_accuracy": 0.99,
+    "layout_fidelity": None,
+    "accuracy_by_document": SPREAD_IMPROVEMENT,
+}
 
 
 def _writer(
