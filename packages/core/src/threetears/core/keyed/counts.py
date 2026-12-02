@@ -223,19 +223,25 @@ async def holds_any(
 
 
 def _probed(conn: Any, table: str) -> str:
-    """the ``SELECT`` :func:`empty_tables` asks ``EXISTS`` of for a table: a versioned L3 table's first version that is
-    its key's newest live one (:func:`~threetears.interfaces.keyed.keys.newest_exists`: no ``DISTINCT ON`` or sort
-    of the table); else the first row, quoted, a stamped one's live guard beside it.
+    """what :func:`empty_tables` reads a table it probes as, ``r``: a versioned L3 table's first version that is its
+    key's newest live one, as a subquery (:func:`~threetears.interfaces.keyed.keys.newest_exists`: no ``DISTINCT ON``
+    or sort of the table); else the table quoted, a stamped one's live guard after it
+    (:func:`~threetears.core.keyed.live_read`). The ``SELECT 1 ... LIMIT 1`` over it is written in
+    :func:`empty_tables`, so the probe reads one row a table whatever relation it reads.
 
     WHY not the newest relation for a versioned table (reports, prod 2026-12-02): its ``DISTINCT ON ... ORDER BY``
     with nothing pinned sorted every version before the ``LIMIT 1``, and on a 1.08M-row table exceeded the 5 s read
-    deadline in ten loads."""
+    deadline in ten loads.
+
+    WHY the relation, not the whole ``SELECT``: the live guard is the one 3tears adds beside every read of a stamped
+    table at run time, as :func:`holds_any`'s is; written into a ``SELECT`` here it was a predicate the no-whole-reads
+    gate cannot see (``unknown-predicate``, 2026-12-02), where the probe it belongs to reads one row."""
     versioned = versioned_table(table, l3=reads_l3(conn))
     if versioned is not None:
-        return newest_exists(versioned, table)
+        return f"({newest_exists(versioned, table)}) AS r"
     _, live = live_read(conn, table, row="r")
     guards = " AND ".join(fragment.sql for fragment in live)
-    return f"SELECT 1 FROM {quote_identifier(table)} AS r" + (f" WHERE {guards}" if guards else "") + " LIMIT 1"
+    return f"{quote_identifier(table)} AS r" + (f" WHERE {guards}" if guards else "")
 
 
 async def empty_tables(conn: Any, tables: Sequence[str]) -> list[str]:
@@ -252,7 +258,9 @@ async def empty_tables(conn: Any, tables: Sequence[str]) -> list[str]:
         return []
     # a versioned table holding only "gone" markers (or rows under a newer run marker), or a stamped one holding only
     # gone rows, holds no row a read sees: its probe reads past them to the first live one
-    probes = ", ".join(f"NOT EXISTS ({_probed(conn, table)}) AS e{index}" for index, table in enumerate(tables))
+    probes = ", ".join(
+        f"NOT EXISTS (SELECT 1 FROM {_probed(conn, table)} LIMIT 1) AS e{index}" for index, table in enumerate(tables)
+    )
     rows = await bounded_sent(conn, *tables).fetch(f"SELECT {probes}")
     answer = rows[0]
     return [table for index, table in enumerate(tables) if answer[f"e{index}"]]
