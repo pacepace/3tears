@@ -5,6 +5,14 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-02.** On the flaky timing and speed tests (#1374), asked whether to keep waiving them case by case: "No fix
+them i am tired of this bleeding. We have to stop the flaky timing tests. So fix the ones causing you issues". So no
+more waivers for these: each test keeps the property it proves and measures it in a way a host's load cannot move. On
+the off-loop tests' 5 ms loop-hold bound, where the measurement showed the loop really was held: "Fix the code". The
+refill and keyed-read bound stays at 5 ms and production is fixed instead of the bound loosened (a long reply decoded in
+turns, a returning delete's records let go of off the loop); the settle's own bound, max(20 ms, a record build's half),
+is unchanged, its records now made taking turns. Lands on `fix/flaky-timing-tests` (PR #1386).
+
 **2026-11-26** (relayed by the Discodon session). On Discodon's no-spend diagnosis of discodon #3526: "Agreed on all
 recommendations". Two package issues are filed. One redesigns the claim extractor's `restates` pointer so it is
 verifiable, resolved by the quoted earlier excerpt rather than a list position, and scores the tag against the

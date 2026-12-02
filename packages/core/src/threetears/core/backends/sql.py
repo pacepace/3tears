@@ -71,7 +71,7 @@ from threetears.core.backends.protocol import (
     parse_rowcount,
 )
 from threetears.core.declared import whole_read
-from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_in_turns, stepped
 from threetears.core.ddl.ddl_lock import database_ddl_lock
 from threetears.core.ddl.row_epoch import (
     EPOCH_COLUMN,
@@ -1100,7 +1100,14 @@ def _key_led_groups(
             token = json.dumps(list(fixed), default=schema_sql.json_default, sort_keys=True)
             groups.setdefault(token, (fixed, []))[1].append(key[index])
         if best is None or len(groups) < len(best[1]):
+            if best is not None and turns is not None:
+                emptied_in_turns([best[1]], turns)
             best = (index, list(groups.values()))
+        if turns is not None:
+            # the column's grouping let go of a slice at a time: its texts (and, for a column not kept, its groups)
+            # are this pass's alone, and dropped whole at the next column 33,786 keys' held the loop 6 ms on a busy
+            # host (2026-12-02)
+            emptied_in_turns([groups], turns)
     if best is None:
         raise ValueError(f"{schema.name}: no key column of {schema.pk_columns} has an array form to delete by")
     return best

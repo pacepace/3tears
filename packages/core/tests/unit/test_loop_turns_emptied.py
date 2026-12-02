@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 import threetears.core.loop_turns as loop_turns
-from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_off_loop
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_in_turns, emptied_off_loop
 
 #: items enough for several slices
 _ITEMS = STEP_ITEMS * 5 + 3
@@ -47,6 +47,16 @@ def test_a_set_is_emptied_in_place_a_turn_every_step(looks: list[int]) -> None:
     emptied([keys])
     assert keys == set()
     assert len(looks) == _expected_looks(_ITEMS)
+
+
+def test_a_thread_s_own_turns_empty_a_dict_and_a_list_as_emptied_does(looks: list[int]) -> None:
+    """Flips if ``emptied_in_turns`` leaves any of what it is given, or frees it without looking at the turns it was
+    handed every ``STEP_ITEMS`` items (a list a slice at a time)."""
+    groups: dict[Any, Any] = {str(index): ((index,), [index]) for index in range(_ITEMS)}
+    kept: list[Any] = list(groups.values())
+    emptied_in_turns([groups, kept], LoopTurns(None))
+    assert groups == {} and kept == []
+    assert len(looks) == 2 * _expected_looks(_ITEMS)
 
 
 def test_a_dict_is_emptied_in_place_a_turn_every_step(looks: list[int]) -> None:

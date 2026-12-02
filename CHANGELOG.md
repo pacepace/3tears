@@ -6,6 +6,59 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: speed tests bound work done, not the host's load (#1374)
+
+**Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
+from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
+`best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
+work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
+awaitable run before each run of the pair. `threetears.core.testing.loop_lateness.cpu_gaps_while(work, every=)`, the gaps
+between an event loop's ticks while `work()`'s awaitable runs, each as a `Gap` (its wall seconds and the process's
+CPU seconds over it), and `longest_hold(gaps)`, the gap the process spent the most CPU over: a loop hold that a host's
+load cannot lengthen.
+
+**Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
+
+- `test_shared_arrow_publish_cost`: the publish, at N and 10N parts, and its bare write, on the publishing thread's
+  own CPU clock (it runs wholly on that thread), never "could not measure".
+- `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
+  runs a side turn about; a host paging to disk no longer leaves it unmeasured.
+- `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
+  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
+  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
+- `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
+  neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
+
+### core: a long reply, a returning delete and a commit's settle no longer hold the event loop for milliseconds at a time
+
+**Fixed:** the work these already did on worker threads held the serving loop past a GIL switch interval (5 ms), in
+stretches the thread never handed it a turn in. Measured as the process's CPU while the loop waited, on a Linux host,
+33,786 rows each, quiet and with every core busy:
+
+- A reply read on a thread (`fetch`, `fetchrow`, `fetch_page`, a transaction's `tx.fetch`) was made text in one C call
+  before its decode took a turn: a 12 MB reply's pages faulted in, 3-9 ms, 26-30 ms with every core busy. It is now
+  made text and decoded a quarter megabyte at a time (`threetears.core.backends.json_in_turns.loads_in_turns`), with
+  `json.loads`' answer and, for a reply that is not JSON, its exact error. A keyed read now holds the loop 1.6 ms, a
+  refill 2.0 ms.
+- A returning delete's restated keys, and a commit's enrollments a restatement replaced, were freed whole by whichever
+  thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
+  settle. A key-led delete's per-column grouping is let go of a slice at a time
+  (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
+- A settle's change records were made on a thread that took no turns (11-18 ms with the collector held), and a shared
+  advance's records were freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and
+  let go of off the loop: 10-11 ms held now with the collector held (one instance advancing; 6-11 ms for two sharing
+  an advance). Taking turns does not shorten the garbage collector's walk of the new records, one C call: a process
+  that leaves its collector running through a settle of this size is held by that walk, 30-40 ms for two instances
+  sharing an advance with the transaction's rows frozen out of its reach and about 215 ms with nothing frozen, before
+  this change and after it (measured 2026-12-02).
+
+Rows, values, order and errors are unchanged. Part of #1374.
+
+**Fixed:** a `SharedArrowPool` job given to a pool whose worker had died between jobs could fail with
+`BrokenProcessPool` though it never reached a worker, when the executor had not yet heard the death on its own thread.
+The pool now keeps its workers' process ids, and a pool one of whose workers' process is gone is replaced before the
+job is given, as `run()` says. Part of #1374.
+
 ### web: @3tears/web-suggest, suggestions while typing (a pre-release)
 
 **Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
@@ -658,6 +711,32 @@ moment"), which `trusted()` does not catch. Seen in a port of this helper on ano
 now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.3 -- 2026-12-01
+
+### core: a copy's start tells its listeners once its whole settle ends
+
+**Fixed:** a `CopyFollower`'s start told its listeners at its catch-up pass, before the settle that fills its derived
+tables. With no later change nothing told them again, so a product waiting on a listener's word (reports' calls gate)
+waited 17 minutes for an idle writer's next change (dev). The copy now tells every listener once more when the whole
+settle ends, at the stamp it holds then. Hosts need do nothing but take the release.
+
+### core: the quiet pass re-folds a trickle-written state before the log's retention passes its part
+
+**Fixed:** a fold round folds a state only at half its part, and the quiet pass moved a full only when nothing of the
+table was written after its floor. A state written a row at a time kept a part version the epoch log aged past, so
+every copy started from that full was judged `aged_out` (dev). `DeltaFolds`' quiet pass now finds each table's parts in
+the older half of the log's window (from the manifest alone, in the worker) and asks the next round to fold those
+states whatever their share; the pass after it moves the table to the log's head. No L3 read or write. Counted by
+`delta_fold_quiet_refolds_total` (new, by table). Hosts need do nothing but take the release.
+
+### core: a copy that finds a table's log aged out asks the writer, which recovers it at once
+
+**Fixed:** a copy started from the volume whose full of a quiet table had a floor the log's retention passed waited for
+the writer's next quiet pass (a quarter of the retention, ~19 minutes on dev) to recover it. The copy now asks the
+writer once a wait, through the existing ask for a table's full; the writer's fold answers it by running its quiet pass
+at once (`DeltaFolds.full_owed`), which recovers the table. An answer of `no_writer` or `failed` is asked again at the
+next look. Never L3.
 
 ## v0.96.2 -- 2026-12-01
 
