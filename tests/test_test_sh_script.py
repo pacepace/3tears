@@ -1002,9 +1002,12 @@ class TestTheTestamentVersion:
         assert f"is {found}, and this repo needs 0.86.0 or later" in run.stderr
         assert "uv tool install --force" in run.stderr
 
-    @pytest.mark.parametrize("version", ["", "testament", "testament dev", "something else 1.2.3"])
+    @pytest.mark.parametrize(
+        "version",
+        ["", "testament", "testament dev", "something else 1.2.3", "testament 0.86.0rc1", "testament 0.86.0.dev3"],
+    )
     def test_a_testament_that_names_no_version_fails_loudly(self, repo: Path, version: str) -> None:
-        """a version the script cannot read is not taken for a new enough one.
+        """a version the script cannot read is not taken for a new enough one, nor is a pre-release of one.
 
         :param repo: the miniature repo root
         :ptype repo: Path
@@ -1128,6 +1131,23 @@ class TestTheUnitSuiteReport:
         run = _run(repo, args, testament=testament, env=env)
         assert run.returncode == 0, run.stderr
         assert run.argv[:3] == ["uv", "run", "pytest"]
+        assert not report.exists() and not scope.exists()
+
+    @pytest.mark.parametrize("pool_exit", [2, 75])
+    def test_a_pool_run_with_no_result_leaves_no_earlier_report(self, repo: Path, pool_exit: int) -> None:
+        """a pool that stops the run before testament writes a report leaves none, not the earlier run's.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param pool_exit: testament's exit status: no verdict (2), or the pool could not serve the run (75)
+        :ptype pool_exit: int
+        :return: nothing
+        :rtype: None
+        """
+        report, scope = self._earlier_report(repo)
+        run = _run(repo, [], testament_exit=pool_exit)
+        assert run.returncode == 2
+        assert run.argv == [*_POOL, "--"]
         assert not report.exists() and not scope.exists()
 
     def test_another_suite_leaves_the_unit_suite_s_report_alone(self, repo: Path) -> None:

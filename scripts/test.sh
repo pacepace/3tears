@@ -27,6 +27,7 @@ cd "$REPO_ROOT"
 # A testament on PATH must be 0.86.0 or later: .testament.toml marks its unit suite `in_full_run`, a key an older
 # client refuses, so every run of an older one would end in "bad manifest". It fails here instead, before anything
 # runs, whichever route this run would take, and says how to upgrade. No testament on PATH is fine: runs go local.
+# Only a bare release reads as a version: a pre-release (`0.86.0rc1`) may lack the key, so it is refused as unreadable.
 TESTAMENT_MIN="0.86.0"
 
 # version_at_least <have> <need>: whether dotted version <have> is <need> or later
@@ -42,7 +43,7 @@ version_at_least() {
 }
 
 if command -v testament >/dev/null 2>&1; then
-    testament_version="$(testament --version 2>/dev/null | sed -n 's/^testament \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)" ||
+    testament_version="$(testament --version 2>/dev/null | sed -n 's/^testament \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | head -n 1)" ||
         testament_version=""
     if [ -z "$testament_version" ] || ! version_at_least "$testament_version" "$TESTAMENT_MIN"; then
         echo "test.sh: the testament on PATH ($(command -v testament)) is ${testament_version:-of a version it would not say}, and this repo needs ${TESTAMENT_MIN} or later: an older one refuses .testament.toml. Nothing ran. Upgrade it (docs/testing.md: uv tool install --force --python 3.14 git+ssh://git@github.com/brookstalley/testament@v<version>), or take it off PATH to run locally." >&2
@@ -237,8 +238,9 @@ fi
 # A unit-suite run on the pool writes its JUnit report here, for `prawduct-hook test-evidence record --from-junit
 # .prawduct/.test-report.xml`, and testament writes the scope record beside it: `full` for the whole unit suite (the
 # manifest's `in_full_run`), `partial` with its reason for anything narrower, and neither when the run reaches no
-# result. A unit-suite run that writes no report of its own (a local one, or one whose arguments name their own
-# report) takes away an earlier run's, so that never stands in for it. Another suite leaves the unit suite's alone.
+# result. Every unit-suite run takes away an earlier run's first, so that never stands in for it: a local run writes
+# none, nor does one whose arguments name their own report, nor a pool run that stops before testament writes one.
+# Another suite leaves the unit suite's alone.
 # Relative to the repo root, where this script runs (`cd "$REPO_ROOT"` above): testament records it absolute.
 REPORT=".prawduct/.test-report.xml"
 own_report=""
@@ -294,7 +296,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
         echo "test.sh: via testament, pool only, suite ${SUITE} (if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
     fi
     pool_status=0
-    [ ${#JUNIT_ARGS[@]} -gt 0 ] || retire_report
+    retire_report
     if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
         testament run --suite "$SUITE" ${JUNIT_ARGS+"${JUNIT_ARGS[@]}"} ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" \
             ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?

@@ -50,9 +50,10 @@ After a whole run, record it instead of running the suite again, before you run 
 prawduct-hook test-evidence record --from-junit .prawduct/.test-report.xml
 ```
 
-The recorder refuses a `partial` record. A local unit-suite run writes no report and takes away the
-earlier one, and so does a run whose arguments name their own report; a run of another suite
-leaves it alone. A run that reaches no result leaves none.
+The recorder refuses a `partial` record. Every unit-suite run takes the earlier report away before
+it starts, so a local run, one whose arguments name their own report, and a pool run that reaches no
+result leave none; a run of another suite leaves it alone. `full` covers the unit suite: the
+`loop_timing` tests are their own gate (CI runs them serially), as the integration suite is.
 
 `check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
@@ -174,9 +175,12 @@ to the shards or a GitHub runner: with the pool down a release waits for it (`do
   `TESTAMENT_OFF_REASON="no pool here" ./scripts/ci-unit-tests.sh`, and the rest of `check-all.sh`'s
   steps by hand (`lint.sh`, `typecheck.sh`, `test-mcp-floor.sh -q`, `test-otel-floor.sh -q`,
   `test-sidecar.sh`).
-- With testament installed but not enrolled, holding a revoked key, or older than 0.86.0, every
-  run exits 2. Run named files with `TESTAMENT=off TESTAMENT_OFF_REASON="..."`, or upgrade (above)
-  and enrol (`testament login --console <the pool's console address>`).
+- With testament older than 0.86.0 on PATH, every `test.sh` run exits 2 before it runs anything,
+  `TESTAMENT=off` included, naming the version found. Upgrade it (above), or take it off PATH to run
+  locally.
+- With testament installed but not enrolled, or holding a revoked key, every pool run exits 2. Run
+  named files with `TESTAMENT=off TESTAMENT_OFF_REASON="..."`, or enrol (`testament login --console
+  <the pool's console address>`).
 
 **Agents** stop and tell the person. They never rerun a unit-suite package or the whole unit suite
 with `TESTAMENT=off`, never run `ci-unit-tests.sh` or raw `pytest`, and never edit `.testament.toml`.

@@ -225,3 +225,5 @@ pin, paid pass, the owner's human review.
 asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
 claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
 and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
+
+**2026-12-03.** On `chore/suite-report` (in_full_run, and test.sh needing testament 0.86.0): (1) verify-resolutions may run with `--force` past the four red tests in the saved evidence, none from this change (3 fail on develop because v0.96.4 is not merged into it; 1 is a flake in models test_pooled_chat_failover): "yes force"; (2) file the flake as a backlog issue: "Yes file".
