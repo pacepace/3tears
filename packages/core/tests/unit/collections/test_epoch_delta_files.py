@@ -311,9 +311,10 @@ async def test_a_delete_of_a_table_keyed_without_its_state_carries_the_state_or_
     async with CallerTransaction(conn) as transaction:
         await results.delete_rows([("VA-S", "c0"), ("VA-G", "c1")], conn=conn, delta_scope="VA")
     markers = read_delta_file(tmp_path / transaction.delta_files["ap_results"]).changes
+    # in key order (0.96.2: a delta file is written in its table's key order)
     assert [(c.deleted, c.row["office_key"], c.row["candidate"], c.row["join_state_code"]) for c in markers] == [
-        (True, "VA-S", "c0", "VA"),
         (True, "VA-G", "c1", "VA"),
+        (True, "VA-S", "c0", "VA"),
     ]
     for delete in (results.delete_rows, results.delete_arrow):
         refused = _CountingConn()

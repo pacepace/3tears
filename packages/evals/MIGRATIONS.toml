@@ -59,10 +59,28 @@
 
 [[release]]
 version = "0.97.0"
-since = "v0.96.1"
+since = "v0.96.3"
 summary = """
 The conversation request system, the turn line, written tool calls and the 0.97.0 contract step only. No public name
 of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.3"
+since = "v0.96.2"
+summary = """
+Core copy-follower and delta-fold fixes only. No public name of 3tears-evals moved or was removed, and no judge wording
+changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.2"
+since = "v0.96.1"
+summary = """
+Core copy-follower and delta-fold fixes only. No public name of 3tears-evals moved or was removed, and no judge wording
+changed.
 """
 notes = []
 

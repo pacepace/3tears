@@ -76,6 +76,37 @@ def require_plain(value: Any, *, what: str) -> None:
         )
 
 
+def _private_bytes() -> int:
+    """this process's private memory: its anonymous resident pages (Linux ``RssAnon``), never the shared files it maps;
+    0 where there is no ``/proc`` (a laptop: nothing judged). As ``shared_arrow.private_bytes`` reads it.
+
+    :return: bytes
+    :rtype: int
+    """
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        # NOSILENT: no /proc: nothing to judge a worker by
+        pass
+    return 0
+
+
+def _measured_call(job: Callable[..., Any], args: tuple[Any, ...]) -> tuple[Any, int]:
+    """:func:`_plain_call`, with the worker's private memory after the job (:func:`_private_bytes`).
+
+    :param job: the job, a module function
+    :ptype job: Callable[..., Any]
+    :param args: its arguments
+    :ptype args: tuple[Any, ...]
+    :return: its answer, and the worker's private bytes after it
+    :rtype: tuple[Any, int]
+    """
+    return _plain_call(job, args), _private_bytes()
+
+
 def _plain_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
     """run a job in a worker, refusing an answer that is not plain data.
 
@@ -103,18 +134,29 @@ class ProcessWorkers:
         on Linux (:func:`~threetears.core.processes.name_process`, cut to 15 bytes): every worker the fork server
         forks has its command line, so this tells this pool's workers from another's; None keeps the server's
     :ptype process_name: str | None
+    :param private_bytes: a worker holding more private memory (``RssAnon``) than this after a job is replaced before
+        the next: the pool is let go (its jobs running end first) and a fresh one made, so what a job's scratch
+        allocated goes back to the system. None judges none
+    :ptype private_bytes: int | None
     """
 
-    def __init__(self, *, workers: int, name: str, process_name: str | None = None) -> None:
+    def __init__(
+        self, *, workers: int, name: str, process_name: str | None = None, private_bytes: int | None = None
+    ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
         self._workers = workers
         self._name = name
         self._process_name = process_name
+        self._private_bytes = private_bytes
         #: held while a thread makes, replaces or shuts the pool: never by the event loop
         self._lock = threading.Lock()
         self._pool: ProcessPoolExecutor | None = None
         self._broken = False
+        #: a worker held past ``private_bytes`` after a job: the pool is replaced at the next job. Set on the loop
+        self._stale = False
+        #: pools replaced for a worker past ``private_bytes``: a diagnostic, written under ``_lock``
+        self.retired = 0
 
     @property
     def workers(self) -> int:
@@ -165,7 +207,7 @@ class ProcessWorkers:
             return []
         futures = await asyncio.to_thread(self._submitted, job, list(argument_sets))
         try:
-            return list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
+            answers = list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
         except BrokenProcessPool as error:
             if not self._broken:
                 log.warning(
@@ -178,6 +220,16 @@ class ProcessWorkers:
                 f"a worker process of the {self._name!r} pool died running {job.__qualname__} (killed, or a crash in "
                 "native code: its stderr holds the fault's traceback); the pool is replaced at the next job"
             ) from error
+        if self._private_bytes is None:
+            return answers
+        held = max(private for _, private in answers)
+        if held > self._private_bytes and not self._stale:
+            log.info(
+                "a worker process held past its private memory after a job; its pool is replaced at the next job",
+                extra={"extra_data": {"pool": self._name, "private_bytes": held, "bound": self._private_bytes}},
+            )
+            self._stale = True
+        return [answer for answer, _ in answers]
 
     def _submitted(self, job: Callable[..., Any], argument_sets: list[tuple[Any, ...]]) -> list[Future[Any]]:
         """submit each run to the pool, made (or replaced, after a worker died) first: on a thread.
@@ -190,9 +242,13 @@ class ProcessWorkers:
         :rtype: list[Future[Any]]
         """
         with self._lock:
-            if self._pool is not None and self._broken:
+            if self._pool is not None and (self._broken or self._stale):
+                # a stale pool's jobs running end first (shutdown without waiting lets them); none is given to it again
                 self._pool.shutdown(wait=False)
                 self._pool = None
+                if self._stale:
+                    self.retired += 1
+                self._stale = False
             if self._pool is None:
                 # the CPUs this process may use, read here (the workers share its cgroup and affinity) and handed to
                 # each worker, which bounds its native pools by them before any job imports one (start_pool_worker)
@@ -205,7 +261,8 @@ class ProcessWorkers:
                 )
                 self._broken = False
             pool = self._pool
-            return [pool.submit(_plain_call, job, args) for args in argument_sets]
+            call = _plain_call if self._private_bytes is None else _measured_call
+            return [pool.submit(call, job, args) for args in argument_sets]
 
     async def close(self, *, wait: bool = True) -> None:
         """shut the workers down; the next job starts a fresh pool.

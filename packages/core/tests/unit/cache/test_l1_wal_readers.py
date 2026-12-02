@@ -3,14 +3,20 @@
 The L1 was a memdb database, whose lock covers the whole database: a reader that met a writer on another thread slept
 in SQLite's busy handler, 11-36 ms an overlap, and a writer that never paused starved readers for seconds (2,552 ms
 p50 on Linux tmpfs, 5,202 ms on macOS; bench_opts_linux.log, bench_opts.log). The L1 is now a WAL file: a reader reads
-the last commit while one writer writes, measured at 0.86-3.45 ms max read with the same writers. The bound here is
-wall clock, never the reader thread's CPU (a reader waiting on a lock sleeps and uses none: turn_holds cannot see it).
+the last commit while one writer writes.
+
+The property is about a lock, so it is asserted on the lock, not on a clock. A writer that never pauses is, at every
+instant a reader can meet it, a writer holding the write lock in an open transaction; the test holds a writer exactly
+there, for as long as the reader reads, and gives the reader no busy handler at all (``busy_timeout=0``): a read that
+would have waited on the writer fails with ``SQLITE_BUSY`` instead of sleeping. A probe proves the writer held the
+lock before and after the reads. Nothing is timed, so a loaded host or a preempted thread cannot fail it; it once
+bounded each read at 15 ms of wall clock, which a scheduler preemption on a shared runner crossed (#1374).
 """
 
 from __future__ import annotations
 
+import select
 import sqlite3
-import statistics
 import subprocess
 import sys
 import time
@@ -26,15 +32,12 @@ from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 _ROWS = 10_000
 _PAD = "x" * 400
-#: the longest one point read may take while a writer rewrites 10k keys back to back: the WAL file's measured max was
-#: 1.59 ms (Linux tmpfs) and 1.64 ms (macOS); memdb's was 2,770 ms and 5,202 ms. 15 ms leaves a loaded runner room
-#: and is still two orders under what memdb did.
-#:
-#: The writer is another process writing the same file (WAL works across processes), so what is measured is SQLite's
-#: wait alone. A writer THREAD in the reader's process adds the interpreter lock's handoffs (up to the 5 ms switch
-#: interval for each call into SQLite that gives the lock up): up to 31 ms measured on a laptop with a writer doing
-#: Python work per row, which no storage choice removes; CPU work belongs in a worker process.
-_READ_MAX_SECONDS = 0.015
+#: transactions the writer holds open in turn, each committed before the next begins
+_ROUNDS = 3
+#: point reads made while each one is held
+_READS_A_ROUND = 500
+#: a hang guard on each reply from the writer process, never a bound on how fast anything is
+_REPLY_SECONDS = 120.0
 #: a write may cost this much more on the file than on memdb: measured 0.4-1.3x on tmpfs, 1.2-1.9x on macOS APFS
 _WRITE_RATIO_MAX = 2.5
 
@@ -66,6 +69,10 @@ def _rewrite(conn: object, deletes: list[tuple[str]], rows: list[tuple[str, str,
     conn.execute("COMMIT")  # type: ignore[attr-defined]
 
 
+#: the writer: another process on the same file (WAL works across processes), so the reader's process holds no lock
+#: of its own that could stand in for SQLite's. Each ``next`` on stdin commits what it holds (nothing, the first time),
+#: begins the next transaction, rewrites every key as an eviction then a pull-through do, and answers with the tag it
+#: wrote while that transaction is still open: it holds the write lock until the following command.
 _WRITER = """
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], isolation_level=None)
@@ -73,54 +80,106 @@ conn.execute("PRAGMA busy_timeout=5000")
 conn.execute("PRAGMA synchronous=OFF")
 keys = [f"k{i:08d}" for i in range(int(sys.argv[2]))]
 deletes = [(key,) for key in keys]
-rows = [(key, "w", "x" * 400) for key in keys]
-print("writing", flush=True)
-while True:
+held = 0
+for line in sys.stdin:
+    if held:
+        conn.execute("COMMIT")
+    if line.strip() == "stop":
+        print("stopped", flush=True)
+        break
+    held += 1
     conn.execute("BEGIN IMMEDIATE")
     conn.executemany("DELETE FROM wal_rows WHERE id = ?", deletes)
-    conn.executemany("INSERT INTO wal_rows VALUES (?,?,?)", rows)
-    conn.execute("COMMIT")
-    print("w", flush=True)
+    conn.executemany("INSERT INTO wal_rows VALUES (?,?,?)", [(key, f"w{held}", "x" * 400) for key in keys])
+    print(f"holding w{held}", flush=True)
 """
 
 
-@pytest.mark.loop_timing
+def _reply(writer: subprocess.Popen[str]) -> str:
+    """the writer's answer to the last command; the deadline only turns a wedged writer into a failure, not a hang."""
+    assert writer.stdout is not None
+    ready, _, _ = select.select([writer.stdout], [], [], _REPLY_SECONDS)
+    assert ready, f"the writer gave no reply in {_REPLY_SECONDS:.0f} s"
+    return writer.stdout.readline().strip()
+
+
+def _command(writer: subprocess.Popen[str], command: str) -> str:
+    assert writer.stdin is not None
+    writer.stdin.write(f"{command}\n")
+    writer.stdin.flush()
+    return _reply(writer)
+
+
+def _writer_holds_the_lock(path: Path) -> bool:
+    """whether another connection, asking for the write lock without waiting, is refused it: the writer holds it."""
+    probe = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        probe.execute("PRAGMA busy_timeout=0")
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            return True
+        probe.execute("ROLLBACK")
+        return False
+    finally:
+        probe.close()
+
+
 class TestAReaderNeverWaitsOutAWriter:
     @pytest.mark.parametrize("reader", ["statement", "backend"])
-    def test_point_reads_stay_fast_while_a_writer_never_pauses(self, tmp_path: Path, reader: str) -> None:
+    def test_point_reads_never_wait_on_a_writer_that_never_pauses(self, tmp_path: Path, reader: str) -> None:
         backend = _backend(tmp_path)
+        path = backend.file_path
+        assert path is not None
         keys = [f"k{i:08d}" for i in range(_ROWS)]
+        own = backend.get_connection()
+        # no busy handler on this thread's connection, the one select_by_id reads through too: a read that meets the
+        # writer's lock raises SQLITE_BUSY at once rather than sleeping, so waiting is an error, not a duration
+        own.execute("PRAGMA busy_timeout=0")
         writer = subprocess.Popen(
-            [sys.executable, "-c", _WRITER, str(backend.file_path), str(_ROWS)], stdout=subprocess.PIPE, text=True
+            [sys.executable, "-c", _WRITER, str(path), str(_ROWS)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
         )
+        committed = "p"
         try:
-            assert writer.stdout is not None and writer.stdout.readline().strip() == "writing"
-            own = backend.get_connection()
-            reads: list[float] = []
-            end = time.perf_counter() + 2.0
-            index = 0
-            while time.perf_counter() < end:
-                key = keys[(index * 7919) % _ROWS]
-                started = time.perf_counter()
-                if reader == "statement":
-                    own.execute("SELECT * FROM wal_rows WHERE id = ?", (key,)).fetchall()
-                else:
-                    backend.select_by_id("wal_rows", key)
-                reads.append(time.perf_counter() - started)
-                index += 1
-                time.sleep(0.0005)
+            for round_ in range(1, _ROUNDS + 1):
+                assert _command(writer, "next") == f"holding w{round_}"
+                assert _writer_holds_the_lock(path), "the writer answered without holding the write lock"
+                for index in range(_READS_A_ROUND):
+                    key = keys[(round_ * _READS_A_ROUND + index) * 7919 % _ROWS]
+                    try:
+                        if reader == "statement":
+                            rows = own.execute("SELECT member_id FROM wal_rows WHERE id = ?", (key,)).fetchall()
+                            seen = rows[0][0] if rows else None
+                        else:
+                            row = backend.select_by_id("wal_rows", key)
+                            seen = row["member_id"] if row is not None else None
+                    except sqlite3.OperationalError as exc:
+                        if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                            raise
+                        pytest.fail(
+                            f"read {index} of round {round_} met the writer's lock: it would have waited ({exc})"
+                        )
+                    # the last commit, never the open transaction's rows and never a miss mid-rewrite
+                    assert seen == committed, f"read {key} as {seen!r}, the last commit wrote {committed!r}"
+                # the writer still held the lock after every read returned: the reads ran inside its transaction
+                assert _writer_holds_the_lock(path), "the writer let the lock go while the reader read"
+                committed = f"w{round_}"
+            assert _command(writer, "stop") == "stopped"
+            writer.wait(timeout=_REPLY_SECONDS)
         finally:
-            writer.kill()
-            out, _ = writer.communicate(timeout=30)
+            if writer.poll() is None:
+                writer.kill()
+            writer.communicate(timeout=_REPLY_SECONDS)
+        # the reader's own connection sees the writer's final commit
+        assert [tuple(row) for row in own.execute("SELECT DISTINCT member_id FROM wal_rows")] == [(committed,)]
         backend.reset()
-        writes = out.count("w")
-        assert writes >= 3, f"the writer wrote {writes} times: it did not run beside the reader"
-        # starved, memdb gave 4 reads in 4 s; a reader that never waits makes one every 0.5 ms sleep or so
-        assert len(reads) > 500, f"only {len(reads)} reads in 2 s: the reader was starved"
-        assert max(reads) < _READ_MAX_SECONDS, (
-            f"a read waited {max(reads) * 1000:.1f} ms behind the writer (p50 {statistics.median(reads) * 1000:.3f} ms)"
-        )
 
+    @pytest.mark.loop_timing
     def test_a_write_costs_about_what_it_did_on_memdb(self, tmp_path: Path) -> None:
         backend = _backend(tmp_path)
         keys = [f"k{i:08d}" for i in range(_ROWS)]

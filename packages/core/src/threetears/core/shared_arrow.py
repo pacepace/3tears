@@ -167,6 +167,7 @@ __all__ = [
     "SharedLease",
     "SharedVersion",
     "VersionFile",
+    "WriteStep",
     "column_print",
     "epochs_version",
     "serving_fallback_counted",
@@ -674,6 +675,17 @@ class _Place:
         """
         return self._directory / file_name
 
+    def path_of(self, file_name: str) -> Path:
+        """where a file of the place's written whole is now (a piece's file stays where it was written until the
+        place ends).
+
+        :param file_name: its name
+        :ptype file_name: str
+        :return: the path
+        :rtype: Path
+        """
+        return self._directory / file_name
+
     def wrote(self, size: int) -> None:
         """a file was written whole: its bytes count against the room.
 
@@ -683,6 +695,50 @@ class _Place:
         :rtype: None
         """
         self.written += size
+
+
+class WriteStep:
+    """a result's write step (:meth:`SegmentSlot.writing`, :meth:`PiecedSlot.writing`): called with tables, it writes
+    them and returns the bytes written; :meth:`mapped` maps a table it wrote whole back, read-only, its pages the
+    store's.
+
+    Why (0.96.2): the copy's apply kept every part it wrote as its own private rows for the hooks after it (3.72 GB of
+    a 1.10 GB table's whole change, measured 2026-12-01); mapped back, a part written is the store's pages, never the
+    worker's memory.
+
+    :param place: where the step writes
+    :ptype place: _Place
+    """
+
+    def __init__(self, place: _Place) -> None:
+        self._place = place
+        #: the names written so far: this step's own, one writer (the worker's job)
+        self._names: set[str] = set()
+
+    def __call__(self, tables: Mapping[str, Any]) -> int:
+        _once_each(self._names, tables)
+        return _write_tables(self._place, tables)
+
+    @property
+    def wrote_any(self) -> bool:
+        """whether any step wrote a table.
+
+        :return: whether
+        :rtype: bool
+        """
+        return bool(self._names)
+
+    def mapped(self, name: str) -> Any:
+        """a table this step wrote whole, mapped read-only: call it right after the step that wrote it (a piece's
+        files keep their place until the next piece begins; the map outlives a move).
+
+        :param name: the table's name in the result
+        :ptype name: str
+        :return: its rows
+        :rtype: pyarrow.Table
+        """
+        with pa.memory_map(str(self._place.path_of(f"{name}{_TABLE_SUFFIX}")), "r") as source:
+            return ipc.open_file(source).read_all()
 
 
 def _write_tables(place: _Place, tables: Mapping[str, Any]) -> int:
@@ -2153,7 +2209,7 @@ class SegmentSlot:
         return written
 
     @contextlib.contextmanager
-    def writing(self) -> Iterator[Callable[[Mapping[str, Any]], int]]:
+    def writing(self) -> Iterator[WriteStep]:
         """write the result's tables in steps (in the worker): each step's tables written as it is given, so the
         worker holds one step's rows at a time, never the whole result's. Staged as :meth:`write` stages, the slot's
         ``max_bytes`` bounding every step together, and renamed into the slot whole as the block ends; a block that
@@ -2166,16 +2222,10 @@ class SegmentSlot:
         :raises ValueError: when a step names a table an earlier step wrote
         :raises FileExistsError: when the slot was written already
         """
-        names: set[str] = set()
         with self._staged() as (staging, target):
-            place = _Place(staging, lambda: self.max_bytes)
-
-            def step(tables: Mapping[str, Any]) -> int:
-                _once_each(names, tables)
-                return _write_tables(place, tables)
-
+            step = WriteStep(_Place(staging, lambda: self.max_bytes))
             yield step
-            if names:
+            if step.wrote_any:
                 os.rename(staging, target)
             else:
                 remove_tree(staging, log=log, what="an empty result's staging directory")
@@ -2322,7 +2372,7 @@ class PiecedSlot:
             return step(tables)
 
     @contextlib.contextmanager
-    def writing(self) -> Iterator[Callable[[Mapping[str, Any]], int]]:
+    def writing(self) -> Iterator[WriteStep]:
         """write the result's tables in steps (in the worker), as :meth:`SegmentSlot.writing` does, a piece at a time.
         A block that raises keeps nothing; one whose steps wrote no table leaves the slot unwritten.
 
@@ -2333,16 +2383,11 @@ class PiecedSlot:
         :raises ValueError: when a step names a table an earlier step wrote
         """
         _require_arrow()
-        names: set[str] = set()
         pieces = _Pieces(self)
         try:
-
-            def step(tables: Mapping[str, Any]) -> int:
-                _once_each(names, tables)
-                return _write_tables(pieces, tables)
-
+            step = WriteStep(pieces)
             yield step
-            pieces.finish(written=bool(names))
+            pieces.finish(written=step.wrote_any)
         except BaseException:
             pieces.abandon()
             raise
@@ -4734,6 +4779,59 @@ def private_bytes() -> int:
     return peak if os.uname().sysname == "Darwin" else peak * 1024
 
 
+#: how often a worker samples its private memory while a job runs (:class:`_PrivatePeak`), seconds
+_PEAK_SAMPLE_SECONDS: Final = 0.02
+
+
+class _PrivatePeak:
+    """a job's peak private memory (:func:`private_bytes`), sampled on a thread of the worker while the job runs, so a
+    worker is judged by the most it held during the job, never only by what it held after (its scratch let go by
+    then, or a job's peak past the pool's bound unseen). Where there is no ``/proc`` the process's peak resident memory
+    already is a peak, read once at the end.
+
+    Why (0.96.2, cobalt prod 2026-12-01): the copy's apply worker was judged only after a job; one whole-table apply
+    of lsf_projections (7.9M rows) reached 9.1 GiB of private memory within 30 s (per-second ``/proc`` sampling),
+    against its 2 GiB bound, and the pod hit its 24 GiB limit before any judgment ran.
+
+    :param limit: the private bytes past which the job is said at WARNING as it crosses (once a job); None says none
+    :ptype limit: int | None
+    """
+
+    def __init__(self, limit: int | None = None) -> None:
+        self._limit = limit
+        self._stop = threading.Event()
+        #: written only by the sampling thread until it is joined (:meth:`peak`), then read
+        self._seen = private_bytes()
+        self._thread: threading.Thread | None = None
+        if os.path.exists("/proc/self/status"):
+            self._thread = threading.Thread(target=self._sample, name="private-peak", daemon=True)
+            self._thread.start()
+
+    def _sample(self) -> None:
+        said = False
+        while not self._stop.wait(_PEAK_SAMPLE_SECONDS):
+            now = private_bytes()
+            if now > self._seen:
+                self._seen = now
+            if not said and self._limit is not None and now > self._limit:
+                said = True
+                log.warning(
+                    "a shared Arrow job's worker passed its private memory while the job runs",
+                    extra={"extra_data": {"private_bytes": now, "limit": self._limit}},
+                )
+
+    def peak(self) -> int:
+        """stop sampling: the most private memory seen, the end's own among it.
+
+        :return: bytes
+        :rtype: int
+        """
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        return max(self._seen, private_bytes())
+
+
 def _sendable(error: BaseException) -> BaseException:
     """an error as a worker sends it back: itself when it pickles, else its text with its type named.
 
@@ -4757,6 +4855,7 @@ def _run_job(
     job: Callable[..., Any],
     args: tuple[Any, ...],
     handed: HandedTables | None = None,
+    private_limit: int | None = None,
 ) -> tuple[Any, BaseException | None, int, int, tuple[int, int]]:
     """a worker's job: ``job(context, *args)``, over the version leased for it, the tables handed to it, and with the
     slot reserved for it.
@@ -4773,13 +4872,18 @@ def _run_job(
     :ptype args: tuple[Any, ...]
     :param handed: the tables the serving process handed it; None for none
     :ptype handed: HandedTables | None
-    :return: its value; what it raised (None for nothing); this worker's private bytes after; its process id; and
+    :param private_limit: the pool's bound on a worker's private memory, said at WARNING as a job crosses it; None for
+        none
+    :ptype private_limit: int | None
+    :return: its value; what it raised (None for nothing); this worker's peak private bytes while it ran
+        (:class:`_PrivatePeak`); its process id; and
         whether its version was found kept, as (hits, misses) this job added (the serving process counts them)
     :rtype: tuple[Any, BaseException | None, int, int, tuple[int, int]]
     """
     value: Any = None
     error: BaseException | None = None
     hits, misses = _KEPT_VERSIONS.counts()
+    watch = _PrivatePeak(private_limit)
     try:
         with contextlib.ExitStack() as held:
             tables = None if handed is None else held.enter_context(handed.mapped())
@@ -4789,7 +4893,25 @@ def _run_job(
         contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
         error = _sendable(exc)
     after_hits, after_misses = _KEPT_VERSIONS.counts()
-    return value, error, private_bytes(), os.getpid(), (after_hits - hits, after_misses - misses)
+    # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
+    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
+
+
+def _process_exists(pid: int) -> bool:
+    """whether process ``pid`` is still there (running, or dead and not yet reaped): a signal 0 finds it.
+
+    :param pid: the process id
+    :ptype pid: int
+    :return: whether it is
+    :rtype: bool
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _spawned() -> int:
@@ -5134,9 +5256,15 @@ class SharedArrowPool:
         #: job holds up no other pool's shutdown. never taken under ``_lock``. These four are held weakly and replaced
         #: whole under ``_reaping_lock``.
         self._shutdown_locks: FrozenWeakKeys[ProcessPoolExecutor, threading.Lock] = FrozenWeakKeys()
+        #: the current pool and its workers' process ids, as each worker's first task answered them
+        #: (:meth:`_worker_started`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a death
+        #: the executor may not have heard yet (:meth:`_current`)
+        self._worker_pids: tuple[ProcessPoolExecutor | None, frozenset[int]] = (None, frozenset())
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
+        #: the last job's worker's peak private memory while it ran (:class:`_PrivatePeak`): a diagnostic
+        self._last_private = 0
 
     @property
     def jobs(self) -> int:
@@ -5146,6 +5274,16 @@ class SharedArrowPool:
         :rtype: int
         """
         return self._jobs
+
+    @property
+    def last_private(self) -> int:
+        """the last job's worker's peak private memory while the job ran (:class:`_PrivatePeak`): a diagnostic,
+        written only by this object.
+
+        :return: bytes; 0 before any job
+        :rtype: int
+        """
+        return self._last_private
 
     @property
     def replaced(self) -> int:
@@ -5205,7 +5343,8 @@ class SharedArrowPool:
         :raises ValueError: when both ``result_bytes`` and ``result_pieces`` are named
         :raises Exception: what the job raised; ``BrokenProcessPool`` when its worker died (the pool is replaced).
             A pool whose worker died before the job was given to it (idle between jobs, or killed by another's job)
-            refuses it: it is replaced then, and the job given to the fresh one
+            refuses it, or, its process gone before the executor heard of it, is found broken: it is replaced then,
+            and the job given to the fresh one
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
@@ -5240,6 +5379,7 @@ class SharedArrowPool:
             # callback (:meth:`_reap_if_broken`), before this await hears it
             value, error, private, worker, (hits, misses) = await asyncio.wrap_future(future)
             self._jobs += 1
+            self._last_private = private
             if hits:
                 HITS.labels(tier=_TIER, name=self._store.name).inc(hits)
             if misses:
@@ -5318,6 +5458,7 @@ class SharedArrowPool:
                     job,
                     args,
                     run.handed,
+                    self._private_bytes,
                 )
                 with self._lock:
                     try:
@@ -5370,6 +5511,13 @@ class SharedArrowPool:
             pool = self._pool
             with self._reaping_lock:
                 broken = pool in self._reaping
+                owner, pids = self._worker_pids
+            if not broken and owner is pool and not all(map(_process_exists, pids)):
+                # a worker died between jobs and its process is gone, but the executor hears a death on a thread of
+                # its own and may not have yet: a job submitted now would be failed with the worker it never reached.
+                # Its death is said here instead, and the job goes to a fresh pool
+                self._broken(pool)
+                broken = True
             if broken or self._stale:
                 if not broken:
                     try:
@@ -5391,10 +5539,30 @@ class SharedArrowPool:
             )
             with self._reaping_lock:
                 self._shutdown_locks = self._shutdown_locks.with_entry(self._pool, threading.Lock())
+                self._worker_pids = (self._pool, frozenset())
             self._stale = False
             for _ in range(self._workers):
-                self._pool.submit(_spawned)
+                self._pool.submit(_spawned).add_done_callback(functools.partial(self._worker_started, self._pool))
         return self._pool
+
+    def _worker_started(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
+        """a worker's first task's callback: its process id, kept while ``pool`` is the current one (:meth:`_current`
+        asks whether each is still there).
+
+        :param pool: the pool the task was given to
+        :ptype pool: ProcessPoolExecutor
+        :param future: the task's future, done
+        :ptype future: Future[Any]
+        :return: nothing
+        :rtype: None
+        """
+        if future.cancelled() or future.exception() is not None:
+            return
+        pid = future.result()
+        with self._reaping_lock:
+            owner, pids = self._worker_pids
+            if owner is pool:
+                self._worker_pids = (pool, pids | {pid})
 
     def _reap_if_broken(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
         """a job's (or a retiring pool's probe's) future's callback: when its worker died, say so, and sweep once

@@ -16,8 +16,16 @@ The contracts pinned here:
   in its newest tier (renamed to cover it) and nothing else rewritten; the copy's own merge brings it back to
   ``TIER_TARGET``, and every row is the one written;
 - a one-run change rewrites its state's one tier holding the run, under ``TIER_BYTES`` and one run;
-- a start takes at most 1.5x the start of the same rows held whole (one part), the layout before per-run tiers
-  (2f060316b's whole part).
+- a start costs at most 1.5x the start of the same rows held whole (one part), the layout before per-run tiers
+  (2f060316b's whole part), in the CPU of this process and the copy's workers together
+  (:func:`~threetears.core.testing.calibrate.best_tree_cpu_interleaved`).
+
+Why CPU, not the wall clock: a start is the copy's apply worker's work and this process's, and the wall clock read a
+host's moment as much as the code. The same tree read 1.28-2.0x held whole over 24 runs on markpace-mbp, and its
+wall-clock bound failed there and on three other runners; on a host paging to disk no window was trusted at all ("the
+process waited on the disk for 860 pages", CouldNotMeasure, 2026-12-01). CPU does not advance while a process waits
+for a core or for a page read back from the disk: 1.10-1.31x over five runs a side on a 24-CPU Linux host at load ~12
+(2026-12-02).
 """
 
 from __future__ import annotations
@@ -51,7 +59,7 @@ from threetears.core.collections.shared_copy import (
     held_parts,
 )
 from threetears.core.shared_arrow import SharedArrowStore, read_version, version_files
-from threetears.core.testing.calibrate import best_seconds_interleaved, budget_problem
+from threetears.core.testing.calibrate import best_tree_cpu_interleaved, budget_problem
 
 SCHEMA = pa.schema(
     [
@@ -73,6 +81,10 @@ _RUNS = 2_009
 #: a real LSF run id's digits (14)
 _FIRST_RUN = 17_937_446_339_260
 _ROWS_A_RUN = 30
+
+#: runs of each start the timed test takes, turn about (:func:`best_tree_cpu_interleaved`): a start's CPU varied by
+#: up to 40% run to run on a busy host (0.82-1.19 s held whole), and each side is judged on its least
+_START_RUNS = 5
 
 #: a start's files: a tier a state at most ``TIER_TARGET``, and the version's mark
 _START_FILES = len(_STATES) * TIER_TARGET + 1
@@ -314,13 +326,14 @@ async def test_a_one_run_change_rewrites_its_states_tier_holding_the_run_alone(s
         await backend.close()
 
 
-# times against the host's quiet (best_seconds_interleaved): run apart, never beside other work (tests/timing_suite.py)
+# a CPU measurement of this process's tree (best_tree_cpu_interleaved): run apart, never beside other work, which a
+# shared core's caches still add to (tests/timing_suite.py)
 @pytest.mark.loop_timing
 async def test_a_start_of_the_nights_runs_takes_at_most_half_again_the_table_held_whole(tmp_path: Path) -> None:
     """Flips if a start's tiers cost a file a (state, run) (34c258ddb, merges none: 23 s against 0.6 s held whole)
     or the ~22 tiers a state merges by count leave (1.26 s against 0.28 s, 4.5x): a start of the night's 2,009 runs
-    (a fresh copy, its whole change applied and published, the version mapped) takes at most 1.5x the same start of
-    the rows held as one part, the layout before per-run tiers (2f060316b). Measured 2026-11-29 on macOS: 0.33 s
+    (a fresh copy, its whole change applied and published, the version mapped) costs at most 1.5x the CPU of the same
+    start of the rows held as one part, the layout before per-run tiers (2f060316b). Measured 2026-11-29 on macOS: 0.33 s
     against 0.26 s, 1.27x, 103 files against 2."""
     rows = await _rows_of(range(_RUNS))
     starts = 0
@@ -347,7 +360,7 @@ async def test_a_start_of_the_nights_runs_takes_at_most_half_again_the_table_hel
 
     # the fork server started before either is timed: a replica's start pays it once, whatever the layout
     assert await start(WHOLE)() == rows.num_rows
-    baseline, took = await best_seconds_interleaved(start(WHOLE), start(TIERED))
-    print(f"a start of {_RUNS} runs: tiered {took:.3f} s, held whole {baseline:.3f} s ({took / baseline:.2f}x)")
+    baseline, took = await best_tree_cpu_interleaved(start(WHOLE), start(TIERED), runs=_START_RUNS)
+    print(f"a start of {_RUNS} runs, CPU: tiered {took:.3f} s, held whole {baseline:.3f} s ({took / baseline:.2f}x)")
     problem = budget_problem(f"a start of {_RUNS} runs over {len(_STATES)} states", took, baseline, factor=1.5)
     assert problem is None, problem

@@ -33,6 +33,7 @@ from threetears.core.collections import scope_epochs as scope_epochs_module
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled
 from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.collections.schema_backed import IndexDef
 from threetears.core.collections.scope_epochs import (
     EpochSnapshot,
     ScopeEpochs,
@@ -41,10 +42,12 @@ from threetears.core.collections.scope_epochs import (
     scope_epochs_schema,
 )
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.ddl.row_epoch import touch_lane_marks
+from threetears.core.sql_fragments import quote_identifier
 from threetears.core.coordination.lease import LeaseHolding
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.testing.calibrate import best_seconds_interleaved, budget_problem
-from threetears.core.testing.plans import PlanRecorder, StatementPlan, plan_uses_index
+from threetears.core.testing.plans import PlanRecorder, StatementPlan, explain_write, on_yugabyte, plan_uses_index
 
 pytestmark = pytest.mark.integration
 
@@ -91,7 +94,7 @@ class _Lease:
         return LeaseHolding(holder="pod-a", acquired_at=datetime.now(UTC)) if self.holding else None
 
 
-async def _schema_pool(db_container: str) -> asyncpg.Pool:
+async def _schema_pool(db_container: str, *, skip: frozenset[str] = frozenset()) -> asyncpg.Pool:
     schema = f"epochs_{uuid.uuid4().hex[:8]}"
     admin = await asyncpg.connect(db_container)
     try:
@@ -104,11 +107,14 @@ async def _schema_pool(db_container: str) -> asyncpg.Pool:
     table = scope_epochs_schema(_TABLE).to_sqlalchemy_table(MetaData())
     await pool.execute(str(CreateTable(table).compile(dialect=pg_dialect())))
     for index in table.indexes:
-        await pool.execute(str(CreateIndex(index).compile(dialect=pg_dialect())))
+        if index.name not in skip:
+            await pool.execute(str(CreateIndex(index).compile(dialect=pg_dialect())))
     return pool
 
 
-def _reader(pool: asyncpg.Pool, *, page_size: int | None = None, writer: Any = None) -> tuple[ScopeEpochs, _CountingL3]:
+def _reader(
+    pool: asyncpg.Pool, *, page_size: int | None = None, writer: Any = None, lanes: tuple[str, ...] = ()
+) -> tuple[ScopeEpochs, _CountingL3]:
     registry = CollectionRegistry()
     l1 = SQLiteBackend(db_name=f"epochs_{uuid.uuid4().hex[:8]}")
     collection_class = scope_epochs_collection(_TABLE)
@@ -119,6 +125,8 @@ def _reader(pool: asyncpg.Pool, *, page_size: int | None = None, writer: Any = N
     registry.configure(l1_backend=l1, l3_pool=l3, kv_key_scope="epochs-pod")
     collection = collection_class(registry, DefaultCoreConfig(), None)
     kwargs: dict[str, Any] = {} if page_size is None else {"page_size": page_size}
+    if lanes:
+        kwargs["lanes"] = lanes
     return ScopeEpochs(collection, writer=writer, **kwargs), l3
 
 
@@ -449,7 +457,7 @@ async def test_read_whole_speed_at_real_size(pool: asyncpg.Pool) -> None:
 _PLANNED_SCOPES = 20_000
 
 
-async def _seeded(pool: asyncpg.Pool) -> ScopeEpochs:
+async def _seeded(pool: asyncpg.Pool, *, lanes: tuple[str, ...] = ()) -> ScopeEpochs:
     """a table of many scopes, every one moved at version 2, and a writer over it."""
     now = datetime.now(UTC)
     await pool.copy_records_to_table(
@@ -459,7 +467,7 @@ async def _seeded(pool: asyncpg.Pool) -> ScopeEpochs:
         columns=["scope", "epoch", "previous_epoch", "writing", "pending", "date_created", "date_updated"],
     )
     await pool.execute(f"ANALYZE {_TABLE}")
-    writer, _ = _reader(pool)
+    writer, _ = _reader(pool, lanes=lanes)
     return writer
 
 
@@ -519,6 +527,121 @@ async def test_the_pending_scopes_are_read_through_their_partial_index(pool: asy
         **{f"race:r{index:05d}": 2 for index in range(_PLANNED_SCOPES)},
         **dict.fromkeys(touched, version),
     }
+
+
+class _SentTouch:
+    """a load's connection that keeps the touch statement it is sent, sending nothing."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.sent.append((sql, args))
+        return "INSERT 0 0"
+
+
+async def test_a_lane_s_pending_marks_are_read_through_their_c_ordered_index(pool: asyncpg.Pool) -> None:
+    """Flips if a lane commit's read of its pending marks (ScopeEpochs._pending_rows, a code-point range of the lane's
+    key prefix) or a lane load's check for its write's withheld marks (the late-load fence in touch_lane_marks) stops
+    planning through scope_epochs_pending_c: five of a lane's marks pending among 20,000 scopes, beside five scopes of
+    the default lane pending."""
+    writer = await _seeded(pool, lanes=("ap",))
+    other: int = await _in_transaction(pool, lambda conn: writer.begin(conn=conn))
+    await _in_transaction(
+        pool, lambda conn: writer.touch(other, {f"race:r{index:05d}" for index in range(200, 205)}, conn=conn)
+    )
+    version: int = await _in_transaction(pool, lambda conn: writer.begin(conn=conn, lane="ap"))
+    touched = {f"race:r{index:05d}" for index in range(100, 105)}
+    await _in_transaction(pool, lambda conn: writer.touch(version, touched, conn=conn, lane="ap"))
+    await pool.execute(f"ANALYZE {_TABLE}")
+
+    # the late-load fence: the touch a load of the lane's write sends, planned as sent
+    sent = _SentTouch()
+    await touch_lane_marks(
+        sent, quote_identifier(_TABLE), lane="ap", version=version, scopes=sorted(touched), stamp=9, batch=500
+    )
+    [(statement, params)] = sent.sent
+    async with pool.acquire() as conn:
+        touch = await explain_write(conn, statement, *params)
+    assert plan_uses_index(touch, "scope_epochs_pending_c", partial=True), touch.plan
+
+    async with pool.acquire() as conn:
+        recorder = _ReadsPlanned(conn)
+        async with CallerTransaction(recorder):
+            await writer.commit(version, (), conn=recorder, lane="ap")
+    [plan] = [plan for plan in recorder.recorder.plans if 'COLLATE "C"' in plan.sql]
+    assert plan_uses_index(plan, "scope_epochs_pending_c", partial=True), plan.plan
+
+
+#: the indexes 0.96.1 declared on a scope epochs table: an owner's table created then holds exactly these
+_INDEXES_0_96_1 = (
+    IndexDef("scope_epochs_pending", ("scope",), where="pending IS NOT NULL", asc=("scope",)),
+    IndexDef("scope_epochs_epoch", ("epoch", "scope"), asc=("epoch",)),
+    IndexDef("scope_epochs_last_epoch", ("last_epoch", "scope"), asc=("last_epoch",)),
+)
+
+
+async def _index_defs(conn: Any) -> dict[str, tuple[str, bool]]:
+    """each index of the epochs table: its definition as the database holds it, and whether it is valid."""
+    rows = await conn.fetch(
+        "SELECT c.relname AS name, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid AS valid "
+        "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace WHERE t.relname = $1 AND n.nspname = current_schema()",
+        _TABLE,
+    )
+    return {str(row["name"]): (str(row["definition"]), bool(row["valid"])) for row in rows}
+
+
+async def test_an_epochs_table_of_0_96_1_gains_the_c_ordered_pending_index_online(db_container: str) -> None:
+    """Flips if 0.96.2's declaration redefines an index 0.96.1 declared rather than only adding
+    scope_epochs_pending_c (a data-space upgrade adds indexes online and refuses a redefinition), or if an owner's
+    table created at 0.96.1, rows and a lane's pending marks in it, cannot gain the new index as an upgrade builds one:
+    online (CONCURRENTLY on PostgreSQL; YugabyteDB builds online by default), a second run a no-op, valid, the old
+    indexes left exactly as they were, and a lane's five pending marks then read through it beside fifty scopes of the
+    default lane pending."""
+    declared = scope_epochs_schema(_TABLE).indexes
+    assert tuple(index for index in declared if index.name != "scope_epochs_pending_c") == _INDEXES_0_96_1
+    pool = await _schema_pool(db_container, skip=frozenset({"scope_epochs_pending_c"}))
+    try:
+        writer = await _seeded(pool, lanes=("ap",))
+        # the default lane's write pending beside the lane's, as on a night: every pending scope is not the lane's
+        other: int = await _in_transaction(pool, lambda conn: writer.begin(conn=conn))
+        await _in_transaction(
+            pool, lambda conn: writer.touch(other, {f"race:r{index:05d}" for index in range(1000, 1050)}, conn=conn)
+        )
+        version: int = await _in_transaction(pool, lambda conn: writer.begin(conn=conn, lane="ap"))
+        touched = {f"race:r{index:05d}" for index in range(300, 305)}
+        await _in_transaction(pool, lambda conn: writer.touch(version, touched, conn=conn, lane="ap"))
+        async with pool.acquire() as conn:
+            before = await _index_defs(conn)
+            assert "scope_epochs_pending_c" not in before
+            yugabyte = await on_yugabyte(conn)
+            [index] = [
+                index
+                for index in scope_epochs_schema(_TABLE).to_sqlalchemy_table(MetaData()).indexes
+                if index.name == "scope_epochs_pending_c"
+            ]
+            statement = str(CreateIndex(index).compile(dialect=pg_dialect()))
+            online = "CREATE INDEX IF NOT EXISTS " if yugabyte else "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+            assert statement.startswith("CREATE INDEX "), statement
+            upgrade = online + statement.removeprefix("CREATE INDEX ")
+            for _ in range(2):
+                # outside any transaction, as an online build must run; the second is the upgrade run again
+                await conn.execute(upgrade)
+            after = await _index_defs(conn)
+        assert {name: after[name] for name in before} == before
+        definition, valid = after["scope_epochs_pending_c"]
+        assert valid, definition
+        assert 'COLLATE "C"' in definition and "pending IS NOT NULL" in definition, definition
+        await pool.execute(f"ANALYZE {_TABLE}")
+        async with pool.acquire() as conn:
+            recorder = _ReadsPlanned(conn)
+            async with CallerTransaction(recorder):
+                await writer.commit(version, (), conn=recorder, lane="ap")
+        [plan] = [plan for plan in recorder.recorder.plans if 'COLLATE "C"' in plan.sql]
+        assert plan_uses_index(plan, "scope_epochs_pending_c", partial=True), plan.plan
+    finally:
+        await pool.close()
 
 
 async def test_the_scopes_moved_past_a_version_are_read_through_the_epoch_index(pool: asyncpg.Pool) -> None:

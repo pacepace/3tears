@@ -216,7 +216,7 @@ async def test_a_start_loads_every_part_and_reports_each_parts_version(tmp_path:
     assert staged.versions == {_TABLE: {None: "inc:6", "state:VA": "inc:7", "state:IL": "inc:4"}}
     assert staged.marks == {_TABLE: "inc:4"}
     assert staged.rows == 5
-    # a part is Arrow IPC with zstd inside, closed by its checksum
+    # a part is Arrow IPC, closed by its checksum
     part = read_volume_file(tmp_path / va.file)
     assert part.schema.metadata[b"threetears.full.version"] == b"inc:7"
     assert part.num_rows == 3

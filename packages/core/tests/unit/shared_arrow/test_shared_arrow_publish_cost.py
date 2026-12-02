@@ -2,9 +2,10 @@
 
 The contracts. A publish of k changed parts on a version of N parts (``publish(base=)``, :class:`Parts`) does the same
 file-system work at N parts and at 10N: counted, not timed, as the calls this process makes (an audit hook, and every
-``os.stat``), on the publishing thread, and again with the sweep it leaves behind run to its end. Timed, it takes as
-long at 10N as at N (within 1.5x), and within a calibrated multiple of writing the k parts' bytes bare, measured in
-the test beside it.
+``os.stat``), on the publishing thread, and again with the sweep it leaves behind run to its end. Timed, it costs as
+much at 10N as at N (within 1.5x), and within a calibrated multiple of writing the k parts' bytes bare, measured in
+the test beside it -- each on the publishing thread's own CPU clock (``time.thread_time``), the time it spent working
+(the kernel's file work on its behalf included) and never the time it waited for a core.
 
 Why: the reports pod applies a commit to its copy (140k rows into 9.5M, 2026-11-09) in 0.49 s against a bare DuckDB
 upsert's 0.14 s; 0.20 s of it was the publish, which hard-linked every unchanged part (about 600) into the new
@@ -30,7 +31,7 @@ import pyarrow.ipc as ipc
 import pytest
 
 from threetears.core.shared_arrow import Parts, SharedArrowStore
-from threetears.core.testing.loop_lateness import quietly
+from threetears.core.testing.loop_lateness import TimesApart
 
 TABLE = "t"
 
@@ -243,15 +244,15 @@ class TestAPublishDoesWhatItChanges:
 
 
 def _bare_write(directory: Path, tables: list[pa.Table]) -> float:
-    """the seconds writing ``tables`` takes bare: each an uncompressed Arrow IPC file in a fresh directory, beside an
+    """the CPU seconds writing ``tables`` costs this thread bare: each an uncompressed Arrow IPC file in a fresh directory, beside an
     empty schema file and a small text file, the directory renamed into place -- a version's own file work, with no
     store around it.
 
-    :return: seconds
+    :return: the thread's CPU seconds
     :rtype: float
     """
     staging = directory / f".bare-{uuid.uuid4().hex}"
-    started = time.perf_counter()
+    started = time.thread_time()
     staging.mkdir()
     options = ipc.IpcWriteOptions(compression=None)
     for index, table in enumerate(tables):
@@ -263,12 +264,10 @@ def _bare_write(directory: Path, tables: list[pa.Table]) -> float:
         pass
     (staging / "names").write_text("x" * 64)
     os.rename(staging, directory / f"done-{uuid.uuid4().hex}")
-    return time.perf_counter() - started
+    return time.thread_time() - started
 
 
-#: rounds of each measure, after one to warm: each side is judged on its fastest (a few ms each, about 0.1 s for all).
-#: Nine left a whole loop_timing session (2026-11-16, 1 of 19) with every publish round stretched half again (fastest
-#: 2.2-2.4 ms against 1.5) on a host busy for the whole window; more rounds spread over a longer one leave fewer such
+#: rounds of each measure, after one to warm: each side is judged on its least (a few ms each, about 0.1 s for all)
 ROUNDS = 19
 
 #: the most a publish at ten times the parts may take against one at the parts
@@ -278,20 +277,12 @@ FLAT = 1.5
 #: and the version made current
 BARE_MULTIPLE = 2.0
 
-#: the most the host's own idle loop may be late over the rounds for them to judge the store: a host busier than that
-#: stretches the sizes and the bare write unevenly (:func:`~threetears.core.testing.loop_lateness.quietly`)
-HOST_MAY_BE_LATE = 0.020
-
-#: the rounds run on one thread, judged only when a performance core was free for it before and after them
-#: (``quietly(threads=)``): a host whose fast cores are taken runs it on a slow one, every round alike, while a 1 ms
-#: idle loop stays on time
-ROUND_THREADS = 1
-
 
 def _timed_rounds(small: _Copy, large: _Copy, bare_dir: Path) -> dict[str, list[float]]:
-    """each round's publish at N parts, at ten N, and the bare write, measured in turn, after one round to warm.
+    """each round's publish at N parts, at ten N, and the bare write, measured in turn on this thread's CPU clock,
+    after one round to warm.
 
-    :return: the seconds of each, by ``n``, ``ten_n`` and ``bare``
+    :return: the CPU seconds of each, by ``n``, ``ten_n`` and ``bare``
     :rtype: dict[str, list[float]]
     """
     times: dict[str, list[float]] = {"n": [], "ten_n": [], "bare": []}
@@ -299,9 +290,9 @@ def _timed_rounds(small: _Copy, large: _Copy, bare_dir: Path) -> dict[str, list[
         for key, copy in (("n", small), ("ten_n", large)):
             change = copy.change()
             copy.swept()
-            started = time.perf_counter()
+            started = time.thread_time()
             copy.publish(change)
-            elapsed = time.perf_counter() - started
+            elapsed = time.thread_time() - started
             copy.swept()
             if round_:
                 times[key].append(elapsed)
@@ -313,9 +304,17 @@ def _timed_rounds(small: _Copy, large: _Copy, bare_dir: Path) -> dict[str, list[
 
 @pytest.mark.loop_timing
 class TestAPublishTakesAsLongAsWhatItChanges:
-    """timed: run apart and serially, as the ``loop_timing`` suite runs its tests, since a bound on wall-clock time is
-    a bound on the machine beside it too. The two sizes, and the bare write, are measured in turn, round by round, so
-    whatever else the machine does falls on each alike."""
+    """timed on the publishing thread's own CPU clock, run apart and serially as the ``loop_timing`` suite runs its
+    tests. The two sizes, and the bare write, are measured in turn, round by round, so what a busy machine still adds
+    to a CPU second (a shared core's caches, a slower core) falls on each alike.
+
+    Why CPU and not the wall clock: the wall clock bounds the machine beside the test as much as the publish. Measured
+    2026-11-16 on a host at load ~3, the publish's CPU time was 1.5-1.6x the bare write's in every run of 9 rounds (50
+    runs) while its wall time read up to 2.5x on the median of 9 -- each such run's publish rounds 1-2 ms off the CPU
+    (wall 2.8-3.3 ms against CPU 1.6-1.7 ms), the bare write's not; the fastest wall round still read 2.07x on a GitHub
+    runner (2026-12-01, the pool unreachable). The publish runs wholly on the calling thread (its file work is counted
+    there, above), so its thread's CPU is its whole cost, and waiting for a core adds none of it: no idle loop need
+    judge the host, and no run is ever "could not measure"."""
 
     def test_a_publish_at_ten_n_parts_takes_as_long_as_at_n_and_near_its_bare_write(
         self, copies: tuple[_Copy, _Copy], tmp_path: Path
@@ -323,23 +322,17 @@ class TestAPublishTakesAsLongAsWhatItChanges:
         small, large = copies
         bare_dir = tmp_path / "bare"
         bare_dir.mkdir()
-        times = quietly(
-            lambda: _timed_rounds(small, large, bare_dir), host_may_be_late=HOST_MAY_BE_LATE, threads=ROUND_THREADS
-        )
-        # each side's fastest round, as best_seconds_interleaved judges a path against its bare: the host only ever
-        # adds time to a round (a thread taken off its core for a few ms, which a 20 ms idle-loop limit does not see),
-        # and adds it unevenly; the fastest round is the closest each side comes to its own cost. Measured 2026-11-16
-        # on a host at load ~3: the publish's CPU time was 1.5-1.6x the bare write's in every run of 9 rounds (50
-        # runs), its wall time up to 2.5x on the median of 9 -- each such run's publish rounds 1-2 ms off the CPU (wall
-        # 2.8-3.3 ms against CPU 1.6-1.7 ms), the bare write's not. Over 60 runs the median of 9 read 1.57x typical,
-        # 3.38x worst, 7 runs past 2x; the fastest round 1.60x typical, 1.73x worst. (Before the publish kept its
-        # base's schema file, 80 runs: fastest 1.75x typical, 2.11x worst -- the publish's own cost, not noise.)
+        TimesApart.check("the publish's CPU rounds")
+        times = _timed_rounds(small, large, bare_dir)
+        # each side's least round: the host only ever adds to a round (a collection, a shared core's caches), and adds
+        # it unevenly; the least is the closest each side comes to its own cost. (Before the publish kept its base's
+        # schema file, 80 runs on the wall clock: fastest 1.75x typical, 2.11x worst -- the publish's own cost.)
         n, ten_n, bare = (min(times[key]) for key in ("n", "ten_n", "bare"))
         print(
-            f"publish of {CHANGED} parts: {PARTS} parts {n * 1000:.2f} ms; {TEN_TIMES} parts {ten_n * 1000:.2f} ms; "
-            f"bare write {bare * 1000:.2f} ms; ratio {ten_n / bare:.2f} (medians: "
+            f"publish of {CHANGED} parts, thread CPU: {PARTS} parts {n * 1000:.2f} ms; {TEN_TIMES} parts "
+            f"{ten_n * 1000:.2f} ms; bare write {bare * 1000:.2f} ms; ratio {ten_n / bare:.2f} (medians: "
             + "; ".join(f"{key} {statistics.median(times[key]) * 1000:.2f} ms" for key in ("n", "ten_n", "bare"))
             + ")"
         )
-        assert ten_n <= FLAT * n, f"a publish at {TEN_TIMES} parts took {ten_n / n:.2f}x one at {PARTS}"
-        assert ten_n <= BARE_MULTIPLE * bare, f"a publish took {ten_n / bare:.2f}x its bare write"
+        assert ten_n <= FLAT * n, f"a publish at {TEN_TIMES} parts cost {ten_n / n:.2f}x one at {PARTS}"
+        assert ten_n <= BARE_MULTIPLE * bare, f"a publish cost {ten_n / bare:.2f}x its bare write"
