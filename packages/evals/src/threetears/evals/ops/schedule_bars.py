@@ -19,7 +19,7 @@ set aside with why, for a judged bar whose judges are not calibrated (tiered as 
 tiers them, its judges' stored profiles included), and none, withheld, for an arm whose window is split on a coordinate
 a campaign's cells keep apart. One :class:`~threetears.evals.ops.ScheduleOutcome` ``bars`` per slot hands on each verdict ``fail_on``
 names (``undecided-bar`` covering ``undecided``, ``no_interval`` and ``no_data``, as a campaign's gate maps them),
-and every one set aside or withheld; a slot whose only news is cleared delivers nothing, and a slot whose behaviour has
+and every one not counted (set aside, withheld, or not available); a slot whose only news is cleared delivers nothing, and a slot whose behaviour has
 no bar a schedule reads (the host dropped its bars after the schedule was written) delivers one saying so.
 
 **``missed`` is the gate; ``undecided`` is not.** A bar seeded from a window sits under the seeding mean by about two
