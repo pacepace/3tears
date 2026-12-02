@@ -25,7 +25,8 @@ import pytest
 from threetears.core.backends.protocol import LoadFile
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
-from threetears.core.collections.scope_epochs import WHOLE, ScopeEpochs
+from threetears.core.collections.complete_copy import Unsettled
+from threetears.core.collections.scope_epochs import WHOLE, ScopeEpochs, WriterLease
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import (
     EPOCH_COLUMN,
@@ -175,8 +176,11 @@ async def test_a_lane_s_load_sends_as_many_touch_statements_as_a_default_load(tm
     since = len(db.sent)
     await _load(pool, _file(tmp_path, ["TX", "AZ", "GA"]), stamp, lane=LSF, write_version=version)
     [(_, sql, params)] = db.statements(since)
-    assert params == (stamp, ["*lane:lsf|lsf:state:AZ", "*lane:lsf|lsf:state:GA", "*lane:lsf|lsf:state:TX"], version)
+    marks = ["*lane:lsf|lsf:state:AZ", "*lane:lsf|lsf:state:GA", "*lane:lsf|lsf:state:TX"]
+    # the lane's record, and its marks' key range: the withheld marks read by key, never a filter over the table
+    assert params == (stamp, marks, version, "*lane:lsf", "*lane:lsf|", "*lane:lsf}")
     assert sql.startswith(f"INSERT INTO {_QUOTED} ") and "pending = GREATEST" in sql
+    assert "WHERE scope = $4::text" in sql and '"scope" COLLATE "C" >= $5 AND "scope" COLLATE "C" < $6' in sql
     # the marks locked first, in key order, inside the one statement (two touches of the same marks otherwise
     # deadlock on YugabyteDB: row_epoch.touch_last_epoch_sql says why)
     assert "ORDER BY scope FOR UPDATE) AS locked) >= 0" in sql
@@ -248,3 +252,54 @@ async def test_a_lane_load_names_the_lane_s_write() -> None:
     with pytest.raises(ValueError, match="lane's name"):
         await store.load_files(_RESULTS, [], lane="LSF|x", write_version=1, **arguments)
     assert db.sent == []
+
+
+class _Lease:
+    """a lease factory whose keys are held or free as a test says."""
+
+    def __init__(self) -> None:
+        self.held_keys: set[str] = {"writer"}
+
+    async def held(self, key: str) -> str | None:
+        return "pod-a" if key in self.held_keys else None
+
+
+async def test_a_load_of_a_write_begun_withheld_that_lands_after_its_abandon_is_never_moved(tmp_path: Path) -> None:
+    """Flips if a load of a write begun withheld whose writer died, still landing in L3 after a reader abandoned the
+    write (a hub's ``load_files`` request in flight when the pod died: its touch has no fence), marks its scopes pending
+    by the write, so the lane's next commit moves them and readers are shown rows the dead write left part way. Both a
+    scope the dead write touched before the abandon and one it had not are held; the next write's own scopes move."""
+    db = EpochsDb()
+    lease = _Lease()
+    writer = ScopeEpochs(
+        EpochsCollection(db),  # type: ignore[arg-type]
+        lanes=(AP, LSF),
+        writer=WriterLease(lease, "writer"),  # type: ignore[arg-type]
+    )
+    pool = _LoadPool(db)
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        dead = await writer.begin(conn=conn, lane=LSF, withheld=True)
+    await _load(pool, _file(tmp_path, ["TX"], "before.parquet"), next_epoch(), lane=LSF, write_version=dead)
+    lease.held_keys.clear()  # the writer died: its lease lapsed, and a reader abandons its write
+    reader = ScopeEpochs(EpochsCollection(db), writer=WriterLease(lease, "writer"))  # type: ignore[arg-type]
+    abandoned = await reader.settled()
+    assert not isinstance(abandoned, Unsettled) and abandoned.withheld == {"lsf:state:TX"}
+
+    # the dead write's request still in flight lands its files after the abandon: a scope it touched, and a new one
+    await _load(pool, _file(tmp_path, ["TX", "NV"], "after.parquet"), next_epoch(), lane=LSF, write_version=dead)
+    marks = db.rows()
+    assert {int(marks[f"*lane:lsf|lsf:state:{state}"]["pending"]) for state in ("TX", "NV")} == {-dead}, (
+        "a load of the abandoned write landed its marks pending by the write: the next commit moves them"
+    )
+
+    lease.held_keys.add("writer")
+    version = await _begin(db, writer, LSF)
+    await _load(pool, _file(tmp_path, ["GA"], "next.parquet"), next_epoch(), lane=LSF, write_version=version)
+    committed = await _commit(db, writer, version, LSF)
+    snapshot = await reader.snapshot()
+    assert snapshot.epoch("lsf:state:GA") == committed
+    assert snapshot.epoch("lsf:state:TX") == 0 and snapshot.epoch("lsf:state:NV") == 0, (
+        "the next commit moved a scope only the abandoned write's late load wrote"
+    )
+    assert snapshot.withheld == {"lsf:state:TX", "lsf:state:NV"}

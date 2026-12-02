@@ -93,7 +93,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-from threetears.interfaces.keyed.filters import Fragment
+from threetears.interfaces.keyed.filters import Fragment, prefix_conditions
 
 __all__ = [
     "AppendOnlyWriteError",
@@ -517,12 +517,13 @@ def lane_mark(lane: str, scope: str) -> str:
     return f"{LANE_PREFIX}{_checked_lane(lane)}{LANE_MARK_SEPARATOR}{scope}"
 
 
-def _lane_touch_sql(quoted_table: str) -> str:
+def _lane_touch_sql(quoted_table: str, lane: str) -> tuple[str, list[Any]]:
     """the statement a load under a writer lane touches its scopes with, before its rows commit: each scope's lane
     mark marked pending by the write (as ``ScopeEpochs.touch(..., lane=...)`` marks it) and its ``last_epoch`` raised to
     the load's stamp (as the transaction's touch raises a lane's marks), the mark made when it has none.
 
-    ``$1`` is the stamp, ``$2`` the marks (``text[]``), ``$3`` the write's version, unnested in the select list. The
+    ``$1`` is the stamp, ``$2`` the marks (``text[]``), ``$3`` the write's version, unnested in the select list; ``$4``
+    the lane's record and ``$5``, ``$6`` its marks' key range, the values returned beside the statement. The
     marks' rows are locked first, sorted, as :func:`touch_last_epoch_sql` locks the scopes' (the same deadlock: loads of
     one lane run at once, each raising the same marks' ``last_epoch`` to its own stamp). WHY the marks and not the scopes' own rows: a lane's commit moves exactly
     the scopes its marks name (a scope with no row yet made then) and folds their ``last_epoch`` into the version row,
@@ -534,19 +535,43 @@ def _lane_touch_sql(quoted_table: str) -> str:
     leaves its marks pending, so the lane's next commit moves its scopes: its rows are heard either way, as ``touch``'s
     "a write that dies after committing some of its rows leaves them covered by the next write's epochs".
 
+    **A load of a write begun withheld whose writer is gone** (``ScopeEpochs``' "A write begun withheld") marks its
+    scopes withheld, never pending by the write: its marks land as the version negated, so no commit moves them. Such a
+    load is still landing after the write was abandoned or superseded (a hub's ``load_files`` request in flight when
+    its pod died), when the write is no longer the lane's write in progress and the lane holds marks the write's
+    abandon or the next ``begin`` withheld (``pending`` the version negated). Read in the statement itself: no statement
+    is added, and a load of any other write marks its scopes exactly as before (``GREATEST`` of a positive version and
+    what the mark holds). A mark another write holds pending keeps it; one withheld keeps the highest withholding.
+
+    Both reads are keyed: the lane's record by its key, and the withheld marks through the pending scopes' partial index
+    over the lane's marks' key range (``prefix_conditions``, ``COLLATE "C"``), as ``ScopeEpochs`` reads a lane's
+    pending marks; never a filter over the table's rows.
+
     :param quoted_table: the scope epochs table, quoted
     :ptype quoted_table: str
-    :return: the statement
-    :rtype: str
+    :param lane: the lane
+    :ptype lane: str
+    :return: the statement, and the values of ``$4`` on
+    :rtype: tuple[str, list[Any]]
+    :raises ValueError: when ``lane`` is not a lane's name
     """
     t = quoted_table
     read_lock = _scopes_locked_first(t, "$2")
-    return (
+    # the marks' key range in code-point order, as prefix_conditions writes it: its bounds are $5 and $6
+    _, bounds = prefix_conditions({"scope": lane_mark(lane, "")}, first=5)
+    gone_withheld = (
+        f"(NOT EXISTS (SELECT 1 FROM {t} WHERE scope = $4::text AND writing = $3::bigint) "
+        f'AND EXISTS (SELECT 1 FROM {t} WHERE pending IS NOT NULL AND "scope" COLLATE "C" >= $5 '
+        'AND "scope" COLLATE "C" < $6 AND pending = -$3::bigint))'
+    )
+    statement = (
         f"INSERT INTO {t} (scope, epoch, pending, last_epoch, date_created, date_updated) "  # noqa: S608 - a quoted identifier
-        f"SELECT unnest($2::text[]), 0, $3::bigint, $1::bigint, now(), now() {read_lock} ON CONFLICT (scope) DO UPDATE SET "
-        f"pending = GREATEST(COALESCE({t}.pending, 0), EXCLUDED.pending), "
+        f"SELECT unnest($2::text[]), 0, CASE WHEN {gone_withheld} THEN -$3::bigint ELSE $3::bigint END, $1::bigint, "
+        f"now(), now() {read_lock} ON CONFLICT (scope) DO UPDATE SET "
+        f"pending = GREATEST(COALESCE({t}.pending, EXCLUDED.pending), EXCLUDED.pending), "
         f"last_epoch = GREATEST(COALESCE({t}.last_epoch, 0), EXCLUDED.last_epoch), date_updated = now()"
     )
+    return statement, [lane_record(lane), *bounds]
 
 
 async def touch_lane_marks(
@@ -581,10 +606,10 @@ async def touch_lane_marks(
     :rtype: None
     :raises ValueError: when ``lane`` is not a lane's name
     """
-    statement = _lane_touch_sql(quoted_table)
+    statement, keyed = _lane_touch_sql(quoted_table, lane)
     for start in range(0, len(scopes), batch):
         marks = [lane_mark(lane, scope) for scope in scopes[start : start + batch]]
-        await conn.execute(statement, stamp, marks, version)
+        await conn.execute(statement, stamp, marks, version, *keyed)
 
 
 #: a stamped table's declaration: one row a key, carrying its last write's epoch

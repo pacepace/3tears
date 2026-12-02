@@ -8306,3 +8306,65 @@ def test_a_scope_page_read_is_bound_only_by_a_declared_state_column(tmp_path: Pa
     assert "Recovery.state_rows" not in functions, found
     assert any(f == "Recovery.undeclared_column" and s.startswith("unknown-schema") for f, s in found), found
     assert "Recovery.hand_written" in functions, found
+
+
+_EPOCHS_TABLE = """
+    from threetears.core.collections.schema_backed import Index, TableSchema
+
+
+    def epochs_schema(name: str = "epochs") -> TableSchema:
+        return TableSchema(
+            name=name,
+            primary_key="scope",
+            columns=[],
+            indexes=(
+                Index(
+                    f"{name}_pending",
+                    "scope",
+                    where="pending IS NOT NULL",
+                    asc="scope",
+                    collate={"scope": "C"},
+                    purpose="src/pkg/touch.py::keyed",
+                    plan_test="tests/test_plans.py::test_pending",
+                    reason="the scopes a write touched and no commit moved",
+                ),
+            ),
+        )
+"""
+
+_RAW_ON_A_PARAMETER = """
+    def keyed(quoted_table: str) -> str:
+        t = quoted_table
+        return (
+            f"INSERT INTO {t} (scope, last_epoch) SELECT unnest($2::text[]), $1::bigint "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {t} WHERE scope = $3::text AND writing = $1::bigint) "
+            f'AND EXISTS (SELECT 1 FROM {t} WHERE pending IS NOT NULL AND "scope" COLLATE "C" >= $4 '
+            'AND "scope" COLLATE "C" < $5) ON CONFLICT (scope) DO UPDATE SET '
+            f"last_epoch = GREATEST({t}.last_epoch, EXCLUDED.last_epoch)"
+        )
+
+    def unkeyed(quoted_table: str) -> str:
+        return f"SELECT scope FROM {quoted_table} WHERE pending = $1::bigint"
+
+    def undeclared(quoted_table: str) -> str:
+        return f"SELECT scope FROM {quoted_table} WHERE scope = $1::text"
+"""
+
+
+def test_a_raw_statement_over_a_declared_parameter_is_judged_against_each_declared_table(tmp_path: Path) -> None:
+    """Flips if a raw SQL statement interpolating a ``str`` parameter declared to its tables (``declared_parameters``)
+    stays ``unknown-schema`` when it reads each by key (``keyed``, declared to a module's template table: its key bound
+    through a name the function binds once from the parameter, and a C-ordered range through its purposed partial
+    index), if one off the key on the same declaration passes (``unkeyed``), or if an undeclared parameter is judged
+    rather than left unknown (``undeclared``)."""
+    modules = {"pkg/tables.py": _EPOCHS_TABLE, "pkg/touch.py": _RAW_ON_A_PARAMETER}
+    # the template the tables module builds (``TableSchema(name=<parameter>)``): its key, and its C-ordered pending index
+    template = f"{walker.TEMPLATE_VALUE}src/pkg/tables.py"
+    declared = {"keyed.quoted_table": (template,), "unkeyed.quoted_table": (template,)}
+    found = _symbols(_config(tmp_path / "declared", modules, declared_parameters=declared))
+    assert not any(function == "keyed" for function, _ in found), found
+    assert ("unkeyed", "non-key-where {}") in found, found
+    assert ("undeclared", "unknown-schema {}") in found, found
+    # undeclared, the keyed statement is unknown too: the declaration, not the statement's shape, keys it
+    found = _symbols(_config(tmp_path / "bare", modules))
+    assert ("keyed", "unknown-schema {}") in found, found

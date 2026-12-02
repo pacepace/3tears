@@ -34,6 +34,7 @@ from threetears.core.collections.epoch_change import (
     EpochWalk,
     complete_scopes,
     key_text,
+    superseded_intents,
     walk_by_count,
 )
 from threetears.core.collections.generation import (
@@ -1217,6 +1218,16 @@ class CollectionRegistry:
         hole: tuple[str, str] | None = None if walk.complete else (walk.first_missing or token, walk.reason)
         reached: str | None = None
         applied_any = False
+        # a load's intent record whose file a later record of this walk names is applied by that record alone: never
+        # told as a wait for the writer's confirmation, which a start with no writer (data updates frozen) waited out
+        # until the held cap tripped (superseded_intents' why: 1,627 such waits, 17.5 min to Ready, 2026-12-01)
+        superseded = superseded_intents(walk.changes)
+        if superseded:
+            log.info(
+                "a catch-up skipped load intent records a later record of the walk names the file of: each is applied "
+                "by that record alone",
+                extra={"extra_data": {"table": table_name, "intents": len(superseded)}},
+            )
         for index, change in enumerate(walk.changes):
             if index:
                 # a walk of many records yields between them, so the loop answers everything else between: each
@@ -1230,6 +1241,13 @@ class CollectionRegistry:
                 # no epoch, each re-read from L3). Safe only because a cleanup commit is ONLY cleanup: a transaction
                 # mixing a cleanup delete with any other write is refused on both sides (CallerTransaction, the hub's
                 # broker; broker_generation.cleanup_mix_refusal)
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
+                continue
+            if change.token in superseded and not marks.heard_in_full(table_name, change.token):
                 if hole is None:
                     reached = change.token
                 marks.applied(table_name, change.token)
@@ -1328,14 +1346,21 @@ class CollectionRegistry:
             for registration in batched:
                 registration.on_keys(keys, change.token)  # type: ignore[misc]  # narrowed by _key_batch_takers
         others = len(self._derived_caches.get(change.table, ())) > len(batched)
-        if change.rows and not others and change.table not in self._collections:
+        if change.rows and not others:
             # no cache here needs a row message (the copy, told the batch, is the table's only one, or none is): the
-            # scans the table's rows feed drop, as a row's message would drop them, and none is built. Why: a row
-            # message a key on the loop held it 2.3 s for a commit of 150 records of 4,000 keys, and a pydantic message
-            # a row for nobody held it 1.38 s over a 600,000-key commit's records (test_copy_follower_loop_stall; the
-            # loop-stall guard, 2026-11-25), as :meth:`_tell_keys` and :meth:`_tell_noted_page` already avoid for a
-            # file's or the notes' keys
-            self.drop_local_scans(change.table)
+            # scans the table's rows feed drop, as a row's message would drop them, this process's collection of the
+            # table (when it holds one) evicts the record's rows at once, and none is built. Why: a row message a key on
+            # the loop held it 2.3 s for a commit of 150 records of 4,000 keys, and a pydantic message a row for nobody
+            # held it 1.38 s over a 600,000-key commit's records (test_copy_follower_loop_stall; the loop-stall guard,
+            # 2026-11-25), as :meth:`_tell_keys` and :meth:`_tell_noted_page` already avoid for a file's or the notes'
+            # keys
+            changed = change.rows
+            await self._evict_collection_keys(
+                change.table,
+                len(changed),
+                len(changed[0].ids),
+                lambda start, stop: [(row.ids, row.l2_current_scope) for row in changed[start:stop]],
+            )
             return
         for index, row in enumerate(change.rows):
             if index and not index % _NOTED_ROWS_PER_YIELD:
@@ -1515,10 +1540,18 @@ class CollectionRegistry:
             for registration in batched:
                 registration.on_keys(positional, token)  # type: ignore[misc]  # narrowed by _key_batch_takers
         others = len(self._derived_caches.get(table_name, ())) > len(batched)
-        if not others and table_name not in self._collections:
+        if not others:
             # no cache here needs a row message: the scans the table's rows feed still drop, as a row's would, through
-            # the one local scan drop every write path takes (a cached scan names no keys to drop it by)
-            self.drop_local_scans(table_name)
+            # the one local scan drop every write path takes (a cached scan names no keys to drop it by), and this
+            # process's collection of the table (when it holds one) evicts the file's keys at once. Why: a row message
+            # a key here was 707,699 _apply_row_message calls, 9.4 s of the writer's own serving process, over a 12-run
+            # LSF load applying its own commits' files (reports evidence-2026-12-01-lsf-load)
+            await self._evict_collection_keys(
+                table_name,
+                keys.num_rows,
+                keys.num_columns,
+                lambda start, stop: _key_runs(keys, start, stop),
+            )
             return
         count = keys.num_rows
         for start in range(0, count, _NOTED_ROWS_PER_YIELD):
@@ -1668,8 +1701,16 @@ class CollectionRegistry:
                 # the notes name no epoch a key: the keys are heard as a row message names them, with none
                 registration.on_keys(keys, None)  # type: ignore[misc]  # narrowed by _key_batch_takers
         others = len(self._derived_caches.get(table_name, ())) > len(batched)
-        if batched and not others and table_name not in self._collections:
-            self.drop_local_scans(table_name)
+        if not others:
+            # no cache here needs a row message: the scans drop, and this process's collection of the table (when it
+            # holds one) evicts the page's keys at once
+            noted = page.keys
+            await self._evict_collection_keys(
+                table_name,
+                len(noted),
+                len(noted[0]) if noted else 0,
+                lambda start, stop: [(ids, None) for ids in noted[start:stop]],
+            )
             return
         columns = page.columns or (None,) * len(page.keys)
         for index, (ids, held) in enumerate(zip(page.keys, columns, strict=True)):
@@ -2333,10 +2374,18 @@ class CollectionRegistry:
             for registration in batched:
                 registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
         takes_rows = any(registration.on_keys is None for registration in self._derived_caches.get(table, ()))
-        if not takes_rows and table not in self._collections:
+        if not takes_rows:
             # nothing here applies a row one at a time (the copy, told the batch, is the table's only cache, or none
-            # is): the scans the table feeds drop, as each row's message would drop them, and no message a row is built
-            self.drop_local_scans(table)
+            # is): the scans the table feeds drop, as each row's message would drop them, this process's collection of
+            # the table (when it holds one) evicts the message's rows at once, and no message a row is built.
+            # Counted once everything has run to the end: an eviction that raised leaves the message uncounted
+            scope = message.l2_current_scope
+            await self._evict_collection_keys(
+                table,
+                rows.count,
+                len(rows.keys),
+                lambda start, stop: [(ids, scope) for ids in row_ids(rows, start, stop)],
+            )
             if generation is not None and bump_rows is not None:
                 self._generation_marks.hear(table, generation, bump_rows, rows=rows.count)
             return
@@ -2358,6 +2407,80 @@ class CollectionRegistry:
         finally:
             if applied and generation is not None and bump_rows is not None:
                 self._generation_marks.hear(table, generation, bump_rows, rows=applied)
+
+    async def _evict_collection_keys(
+        self,
+        table_name: str,
+        count: int,
+        width: int,
+        run: Callable[[int, int], Sequence[tuple[Sequence[str], str | None]]],
+    ) -> None:
+        """apply ``count`` changed rows of ``table_name`` at once, where no cache here takes a row message: what
+        :meth:`_apply_row_message` does a row, done once for them all. The table's scans drop once; this process's
+        collection of the table, when it holds one, deletes each row's L2 entry it may hold and then evicts every row
+        from L1 in one eviction (:meth:`BaseCollection.evict_many_from_cache`: every key fenced before the one delete).
+
+        A key's Python values are made only for a tier that holds the table, a run at a time (``run(start, stop)``:
+        each row's key texts and the L2 scope its writer left current, or None): a collection with no L2 and no L1
+        table of it (an LSF table on a reports pod, whose copy is its cache) makes none, whatever the count.
+
+        Why: one row message a row, applied one at a time, was 707,699 :meth:`_apply_row_message` calls (9.4 s) and as
+        many scan drops, L2 probes and L1 checks in the writer's own serving process over a 12-run LSF load of 722,000
+        rows, each its own commit's file keys (reports evidence-2026-12-01-lsf-load). Ordering is kept: scans first,
+        then L2, then L1, as a row's message does; a read in flight is fenced by the one L1 eviction, so it never
+        caches a row the batch overtook. An eviction that raises leaves the caller's count of the rows unmade.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :param count: how many rows
+        :ptype count: int
+        :param width: how many values each row's key names
+        :ptype width: int
+        :param run: rows ``start`` to ``stop``, each its key's values as text and its L2 current scope
+        :ptype run: Callable[[int, int], Sequence[tuple[Sequence[str], str | None]]]
+        :return: nothing
+        :rtype: None
+        """
+        self.drop_local_scans(table_name)
+        collection = self._collections.get(table_name)
+        if collection is None or not count:
+            # unknown-table receipts are expected during partial rollouts, as for a row message
+            return
+        pk_cols = collection.primary_key_columns
+        if width != len(pk_cols):
+            log.warning(
+                "Invalidation pk arity mismatch",
+                extra={
+                    "extra_data": {
+                        "table": table_name,
+                        "expected_columns": list(pk_cols),
+                        "received_values": width,
+                        "rows": count,
+                    },
+                },
+            )
+            return
+        evicts_l2 = collection.evicts_l2()
+        l1 = self.get_l1_backend(table_name)
+        # as _evict_collection_row: no L1 here, or one never initialised with the table, holds no row of it
+        holds_l1 = l1 is not None and not (hasattr(l1, "has_table") and not l1.has_table(table_name))
+        if not evicts_l2 and not holds_l1:
+            return
+        # function-local: the rows' keys for the one L1 eviction below, only when L1 holds the table
+        evicted: list[tuple[str, ...]] = []
+        for start in range(0, count, _NOTED_ROWS_PER_YIELD):
+            if start:
+                # many rows yield between runs of them, so the loop answers everything else between
+                await asyncio.sleep(0)
+            for ids, l2_current_scope in run(start, start + _NOTED_ROWS_PER_YIELD):
+                entity_id = tuple(ids)
+                # skipped as for a row message: a revision-fenced writer left this scope's key current
+                if evicts_l2 and (l2_current_scope is None or l2_current_scope != self._kv_key_scope):
+                    await collection.delete_l2_entry(entity_id)
+                if holds_l1:
+                    evicted.append(entity_id)
+        if evicted:
+            await collection.evict_many_from_cache(evicted)
 
     async def _apply_row_message(self, message: CacheInvalidationMessage, *, batched: bool = False) -> None:
         """evict one changed row from everything this process holds of it: scans, derived caches, L2, L1.
@@ -2778,3 +2901,22 @@ class CollectionRegistry:
         self._derived_caches = frozen()
         self._generation_marks = GenerationMarks()
         self._watching = frozen()
+
+
+def _key_runs(keys: Any, start: int, stop: int) -> list[tuple[list[str], None]]:
+    """rows ``start`` to ``stop`` of an Arrow key table (a delta file's keys, each column's values as text), each its
+    key's values and no L2 current scope: made only for a tier that holds the table
+    (:meth:`CollectionRegistry._evict_collection_keys`), a run at a time.
+
+    :param keys: the keys, one column a key column
+    :ptype keys: pyarrow.Table
+    :param start: the first row
+    :ptype start: int
+    :param stop: the row after the last
+    :ptype stop: int
+    :return: the run's rows
+    :rtype: list[tuple[list[str], None]]
+    """
+    run = keys.slice(start, max(0, stop - start))
+    columns = [run.column(at).to_pylist() for at in range(run.num_columns)]
+    return [(list(values), None) for values in zip(*columns, strict=True)]

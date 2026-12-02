@@ -10,7 +10,19 @@ from typing import Any, Final, Protocol
 
 from threetears.core.frozen_state import EMPTY
 
-__all__ = ["APPLY_PIECE_BYTES", "APPLY_PIECE_MINIMUM_BYTES", "apply_piece_bytes", "reload_piece_bytes"]
+__all__ = [
+    "APPLY_PIECE_BYTES",
+    "APPLY_PIECE_MINIMUM_BYTES",
+    "PARTS",
+    "apply_piece_bytes",
+    "paged_bytes",
+    "reload_piece_bytes",
+]
+
+#: a page of part files (``shared_copy.ChangePage``'s kind ``parts``): its rows name a full's part files on the volume,
+#: each one's rows and bytes (``shared_copy.part_files_page``), which the apply worker reads itself. Here, the lowest
+#: of the copy's modules, so a piece is sized by the bytes the files hold, never the few the page itself does
+PARTS: Final = "parts"
 
 
 class _PagedRows(Protocol):
@@ -75,6 +87,20 @@ _APPLY_STORE_SHARE: Final = 4
 _RELOAD_STORE_SHARE: Final = 4
 
 
+def paged_bytes(page: _PagedRows) -> int:
+    """the bytes a page's rows stand for: its rows' Arrow ``nbytes``, or for a page of part files (:data:`PARTS`) the
+    bytes its files hold on the volume. No row read.
+
+    :param page: the page
+    :ptype page: _PagedRows
+    :return: bytes
+    :rtype: int
+    """
+    if getattr(page, "kind", None) == PARTS:
+        return sum(int(size) for size in page.rows.column("bytes").to_pylist())  # one a file, never one a row
+    return int(page.rows.nbytes)
+
+
 def apply_piece_bytes(max_bytes: int, pages: Sequence[_PagedRows], held: Mapping[str, int] = EMPTY) -> int:
     """the bytes a change's result piece is reserved at: over the tables it changes, the largest of a table's largest
     file the version holds and the change's rows of that table, and an eighth more, at least
@@ -92,7 +118,7 @@ def apply_piece_bytes(max_bytes: int, pages: Sequence[_PagedRows], held: Mapping
     """
     by_table: dict[str, int] = {}
     for page in pages:
-        by_table[page.table] = by_table.get(page.table, 0) + page.rows.nbytes
+        by_table[page.table] = by_table.get(page.table, 0) + paged_bytes(page)
     largest = max((held.get(table, 0) + rows for table, rows in by_table.items()), default=0)
     wanted = largest + largest // _APPLY_PIECE_SLACK_DIVISOR + APPLY_PIECE_MINIMUM_BYTES
     bound = min(APPLY_PIECE_BYTES, max(APPLY_PIECE_MINIMUM_BYTES, max_bytes // _APPLY_STORE_SHARE))
@@ -113,7 +139,7 @@ def reload_piece_bytes(max_bytes: int, pages: Sequence[_PagedRows]) -> int:
     """
     by_table: dict[str, int] = {}
     for page in pages:
-        by_table[page.table] = by_table.get(page.table, 0) + page.rows.nbytes
+        by_table[page.table] = by_table.get(page.table, 0) + paged_bytes(page)
     largest = max(by_table.values(), default=0)
     wanted = largest + largest // _RELOAD_PIECE_SLACK_DIVISOR + APPLY_PIECE_MINIMUM_BYTES
     bound = min(APPLY_PIECE_BYTES, max(APPLY_PIECE_MINIMUM_BYTES, max_bytes // _RELOAD_STORE_SHARE))

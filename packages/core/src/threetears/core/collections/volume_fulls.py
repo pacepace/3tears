@@ -6,12 +6,25 @@ keeps every change on the shared volume, and nothing there expires on a timer, s
 Object Store (decision 7): a copy loads the full, then applies every delta newer than each part. L3 is never read
 whole by a copy: with no full on the volume it waits for the writer to publish one (decision 14).
 
-**Parts and a manifest** (decision 8). A full is one Arrow IPC file (zstd inside, decision 18) per (table, state), its
+**Parts and a manifest** (decision 8). A full is one Arrow IPC file per (table, state), its
 rows the table's columns typed as the L3 rail answers them, plus a manifest naming, per table, each part's file and the
 version (the table's generation token, ``{incarnation}:{count}``) the part is current to, and the version the table as
 a whole is current to (a state with no part holds no rows at it). A delta file may be named as a part (decision 16):
 its delete markers are dropped as it loads, and any column beyond the table's own is left out. Files never change once
 written; a new full is new parts for the states that changed plus a new manifest naming every part.
+
+**Uncompressed, each key once, in key order** (0.96.2, Pace 2026-12-01: "I don't care at all about EFS space in this
+regard"). A part is written with no codec inside (:func:`write_full_part`), so a copy's apply worker maps it and
+copies it into the shared store as it is, never decoding it into its own memory: Arrow reads an uncompressed IPC file
+off a memory map zero-copy, and a compressed one only by decoding every buffer into new memory. Its rows are each key
+once, in the table's key order, and its metadata says so (:data:`ORDERED_METADATA`, the key they are ordered by), so
+the copy cuts a state into its parts by slices and checks the order rather than sorting it. Why: cobalt prod
+2026-12-01, a reports pod's serving process decoded every zstd part of a table into its own memory and held it until
+the table's apply (2.6-3 GB), and the apply worker took, cut and sorted it again; pods reached 24-32 GiB. An older
+writer's part (zstd, its rows in the order folded, nothing said of order) and an older delta file named as a part
+(decision 16, zstd before 0.96.2) still load: decoded, and put in key order, a part at a time in the apply worker. A
+delta file is written so too from 0.96.2 (``delta_files.build_file_table``), so a delta named as a part is uncompressed
+and in key order like any part, and says so when its rows are each key once.
 
 **Fenced by term** (decision 15). Every manifest is named by the writer's term (its write lease's, only ever going up
 across handovers) and a sequence within the term: ``full-<term>-<seq>.json``. Readers take the highest term, then the
@@ -56,17 +69,21 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Final
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, histogram
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
 from threetears.core.collections.delta_files import (
+    ORDERED_METADATA,
     DeltaFileUnreadableError,
     delta_file_version,
+    in_key_order,
+    one_batch,
     read_volume_file,
     write_volume_file,
 )
@@ -99,6 +116,7 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a fingerprint n
 
 __all__ = [
     "FINGERPRINT_CHECK_SECONDS",
+    "ORDERED_METADATA",
     "FINGERPRINT_FORMAT",
     "FullAbsent",
     "FullManifest",
@@ -139,11 +157,14 @@ FINGERPRINT_CHECK_SECONDS = histogram(
 
 #: a copy's checks of each part it loads from the full (:meth:`VolumeFulls.stage`), by outcome: ``ok`` (its checksum
 #: verified and its rows the count its manifest says), ``unreadable`` (damaged: its checksum failed), ``missing`` (not
-#: on the volume), ``rows_differ`` (another count of rows than its manifest says). Any but ``ok`` fails the copy's start
+#: on the volume), ``rows_differ`` (another count of rows than its manifest says), ``handed`` (staged by its file for
+#: the copy's apply worker, which checks it as it loads it, :class:`_StagesPartFiles`). Any of the three failures fails
+#: the copy's start
 _PART_CHECKS = counter(
     "volume_fulls_part_checks_total",
     description="a copy's checks of each part of the full it loads (checksum, then the row count its manifest says), "
-    "by outcome: ok, unreadable, missing, rows_differ; any but ok fails the start",
+    "by outcome: ok, unreadable, missing, rows_differ, handed (checked by the copy's apply worker as it loads it); "
+    "unreadable, missing or rows_differ fails the start",
     label_names=("outcome",),
 )
 #: each such check's seconds (the part read off the volume and verified), by outcome, on the copy's worker thread
@@ -186,6 +207,7 @@ _DELETED_COLUMN: Final = "_3tears_deleted"
 _TABLE_METADATA: Final = b"threetears.full.table"
 _SCOPE_METADATA: Final = b"threetears.full.scope"
 _VERSION_METADATA: Final = b"threetears.full.version"
+
 #: how often a copy with no full to load looks for one again (seconds): one listing of the manifests' directory
 _DEFAULT_POLL_SECONDS: Final = 1.0
 #: the kinds a fingerprint renders a column's value by, one an Arrow type the L3 rail answers
@@ -695,9 +717,17 @@ def _write_renamed(final: Path, write: Any) -> None:
     _fsync_directory(final.parent)
 
 
-def write_full_part(root: Path, table: str, scope: str | None, rows: Any, version: str) -> FullPart:
-    """save one (table, state) part of a full under ``root``: Arrow IPC with zstd inside, under a new name, written
-    and renamed into place. Blocking: run it on a thread.
+def write_full_part(
+    root: Path, table: str, scope: str | None, rows: Any, version: str, *, key: Sequence[str] | None = None
+) -> FullPart:
+    """save one (table, state) part of a full under ``root``: uncompressed Arrow IPC (module docstring), under a new
+    name, written and renamed into place. Blocking: run it on a thread (the writer's fold runs it in its worker
+    process).
+
+    Given ``key``, the rows are written in its order (sorted here when they are not: the fold leaves the rows it kept,
+    then the keys it merged), each key once, and the part says so (:data:`ORDERED_METADATA`). Why here: the writer
+    holds one part's rows at a time already, in a worker process; a copy that sorted them would do it for every part
+    of every table at every start, in its apply worker (2026-12-01).
 
     :param root: the delta files' root
     :ptype root: Path
@@ -709,9 +739,12 @@ def write_full_part(root: Path, table: str, scope: str | None, rows: Any, versio
     :ptype rows: pyarrow.Table
     :param version: the generation token the rows are current to
     :ptype version: str
+    :param key: the table's key columns, in key order: the rows are written in its order, each key once; None writes
+        them in the order given, saying nothing of order
+    :ptype key: Sequence[str] | None
     :return: the part, to name in a manifest
     :rtype: FullPart
-    :raises ValueError: when the table is not an identifier
+    :raises ValueError: when the table is not an identifier, or a key names more than one of the rows
     :raises ImportError: without pyarrow
     """
     if not _PYARROW:
@@ -722,13 +755,35 @@ def write_full_part(root: Path, table: str, scope: str | None, rows: Any, versio
     metadata = {_TABLE_METADATA: table.encode(), _VERSION_METADATA: version.encode()}
     if scope is not None:
         metadata[_SCOPE_METADATA] = scope.encode()
-    held = rows.replace_schema_metadata(metadata)
+    if key is not None:
+        rows = _in_key_order(table, scope, rows, tuple(key))
+        metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
+    held = one_batch(rows.replace_schema_metadata(metadata))
 
-    # closed by its checksum, as a delta file is: a damaged part is refused, never staged as other rows
+    # closed by its checksum, as a delta file is: a damaged part is refused, never staged as other rows. Uncompressed:
+    # a copy maps it in place (module docstring)
     _write_renamed(root / file, lambda sink: write_volume_file(sink, held))
     # its rows' fingerprint, taken here where they are written (the fold's worker process): what a copy compares its
     # own rows of the state with (decision 32)
     return FullPart(scope=scope, file=file, version=version, rows=held.num_rows, fingerprint=rows_fingerprint(rows))
+
+
+def _in_key_order(table: str, scope: str | None, rows: Any, key: tuple[str, ...]) -> Any:
+    """a part's rows in strictly ascending ``key`` order: as given when they are, else sorted (one part, in the
+    writer's worker). A null in the key, or a key named twice, is refused: a part holds each key once.
+
+    :raises ValueError: when a key is null or named twice
+    """
+    if rows.num_rows < 2:
+        return rows
+    if not in_key_order(rows, key):
+        rows = rows.sort_by([(column, "ascending") for column in key])
+        if not in_key_order(rows, key):
+            raise ValueError(
+                f"a full's part of {table} {scope} names a key more than once, or a null in its key {list(key)}: "
+                "a part holds each key once"
+            )
+    return rows
 
 
 def read_full_part(root: Path, part: FullPart) -> Any:
@@ -957,6 +1012,19 @@ def state_rows(connection: Any, args: Sequence[Any]) -> Any:
     )
 
 
+@runtime_checkable
+class _StagesPartFiles(Protocol):
+    """a copy's backend that stages a full's part by its file, never its rows (``copy_stages.SharedCopyStages``): its
+    apply worker maps the file and loads it as it is. Why (0.96.2, cobalt prod 2026-12-01): read here, every part of a
+    table was decoded into the serving process's own memory and held there until the table's apply (2.6-3 GB of
+    lsf_projections); a copy's own staging tables (the in-process DuckDB copy) still take the rows.
+    """
+
+    def stage_part_file(self, stage: str, table: str, path: Path, *, rows: int, nbytes: int) -> int:
+        """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``; the rows staged."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class StagedFull:
     """what :meth:`VolumeFulls.stage` staged beside the copy from the current full.
@@ -971,6 +1039,8 @@ class StagedFull:
         held (``keys``, which leave) and their parts' rows. Empty when each table's was applied as it was staged
         (:meth:`VolumeFulls.stage`'s ``apply_each``)
     :ivar rows: the rows staged
+    :ivar entries: the manifest's entry of each table staged (read-only): what the full covers by name
+        (:meth:`FullTable.covers`), so a copy that loaded it waits for no file it covers (0.96.2)
     """
 
     manifest: str
@@ -978,6 +1048,7 @@ class StagedFull:
     marks: Mapping[str, str]
     changes: list[StagedChange]
     rows: int
+    entries: Mapping[str, FullTable] = field(default_factory=lambda: MappingProxyType({}))
 
 
 class VolumeFulls:
@@ -1010,6 +1081,7 @@ class VolumeFulls:
         reads: CopyReads | None = None,
         whole_kind: WholeKind = "cold_start",
         apply_each: Callable[[StagedChange], Awaitable[Any]] | None = None,
+        loaded: Mapping[str, FullTable] | None = None,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -1043,23 +1115,34 @@ class VolumeFulls:
             full was staged; a table at a time, its peak is the copy so far plus one table. None returns every change,
             to apply in one transaction
         :ptype apply_each: Callable[[StagedChange], Awaitable[Any]] | None
+        :param loaded: tables an earlier look of the same start applied already (``apply_each``), each with its entry in
+            the manifest it was loaded from: none is staged or applied again; each is returned at that entry's versions
+            and marks, so the copy catches each table up from its own full. Why (0.96.2, cobalt prod 2026-12-01): a
+            start that met a part a newer full had swept (the writer's folds publish while a start applies table by
+            table, and only the current manifest and its previous keep their parts) began the whole full again: the
+            restarted pod applied the same tables three times, lsf_projections (9,040,089 rows) each time, 30-72 s and
+            6 GiB of the apply worker a time. Empty for a first look
+        :ptype loaded: Mapping[str, FullTable] | None
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
         :raises StatesNotSplitError: staged by state, when a table's rows are not split by state (reload it whole)
         :raises ValueError: staged by state, when a state is not one of a table's scopes
         """
+        loaded = MappingProxyType({}) if loaded is None else loaded
         if manifest is None:
             manifest = await asyncio.to_thread(current_full_manifest, self.root)
         if manifest is None:
             return FullAbsent("no full on the volume yet; the writer publishes one", lacking=tuple(sorted(self.tables)))
-        missing = sorted(set(self.tables) - set(manifest.tables))
+        missing = sorted(set(self.tables) - set(manifest.tables) - set(loaded))
         if missing:
             return FullAbsent(
                 f"full {manifest.name} does not hold {missing} yet; the writer publishes one that does",
                 lacking=tuple(missing),
             )
         for name, table in self.tables.items():
+            if name in loaded:
+                continue  # applied by an earlier look, from the full it was loaded from
             # a table whose columns changed in place (decision 12): its parts hold the old columns, so the copy waits
             # for the writer's fresh full, as for a missing one, never reading L3
             kinds = table.l3_kinds or tuple((column.name, column.column_type) for column in table.columns)
@@ -1077,14 +1160,20 @@ class VolumeFulls:
             return await self._stage_states(backend, reads, manifest, stage_name, frozenset(states))
         versions: dict[str, dict[str | None, str]] = {}
         marks: dict[str, str] = {}
+        entries: dict[str, FullTable] = {}
         changes: list[StagedChange] = []
         rows = 0
         for name, table in self.tables.items():
-            entry = manifest.tables[name]
+            entry = loaded.get(name, manifest.tables.get(name))
+            assert entry is not None  # noqa: S101 -- every table not loaded is in the manifest (missing, above)
+            entries[name] = entry
             marks[name] = full_table_floor(name, entry)
             held: dict[str | None, str] = {None: entry.version}
             held.update((part.scope, part.version) for part in entry.parts)
             versions[name] = held
+            if name in loaded:
+                # applied already by an earlier look of this start: the copy holds it at that full's versions
+                continue
             stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
             await asyncio.to_thread(backend.drop_stage, stage)
             try:
@@ -1115,10 +1204,18 @@ class VolumeFulls:
                     "tables": len(self.tables),
                     "rows": rows,
                     "applied_each": apply_each is not None,
+                    "loaded_before": len(loaded),
                 }
             },
         )
-        return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
+        return StagedFull(
+            manifest=manifest.name,
+            versions=versions,
+            marks=marks,
+            changes=changes,
+            rows=rows,
+            entries=MappingProxyType(entries),
+        )
 
     async def _stage_states(
         self,
@@ -1181,14 +1278,33 @@ class VolumeFulls:
                 "extra_data": {"manifest": manifest.name, "tables": len(changes), "states": len(states), "rows": rows}
             },
         )
-        return StagedFull(manifest=manifest.name, versions=versions, marks=marks, changes=changes, rows=rows)
+        return StagedFull(
+            manifest=manifest.name,
+            versions=versions,
+            marks=marks,
+            changes=changes,
+            rows=rows,
+            entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
+        )
 
     def _stage_part(self, backend: FollowerStages, stage: str, table: FollowedTable, part: FullPart) -> int:
-        """one part read off the volume and staged, on the caller's worker thread.
+        """one part read off the volume and staged, on the caller's worker thread; staged by its file alone for a
+        backend that loads it in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum,
+        then the rows its manifest says, raising as this does).
 
         :return: the rows staged
         :raises ValueError: when the part holds other than the rows its manifest says
+        :raises FileNotFoundError: when it is not on the volume
         """
+        if isinstance(backend, _StagesPartFiles):
+            path = self.root / part.file
+            try:
+                size = path.stat().st_size  # not on the volume (swept by a newer full): raised here, as a read would
+            except FileNotFoundError:
+                _PART_CHECKS.labels(outcome="missing").inc()
+                raise
+            _PART_CHECKS.labels(outcome="handed").inc()
+            return int(backend.stage_part_file(stage, table.name, path, rows=part.rows, nbytes=size))
         # its checksum verified first: a damaged part raises DeltaFileUnreadableError, never stages other rows
         began = time.monotonic()
         outcome = "ok"

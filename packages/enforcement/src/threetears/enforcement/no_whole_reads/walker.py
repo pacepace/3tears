@@ -218,6 +218,14 @@ _MAX_PARAMETER_COMBINATIONS: Final[int] = 16
 #: relation or column of a family the repo names, judged in turn, so a family is linear, never a cross of sites
 _MAX_DECLARED_COMBINATIONS: Final[int] = 512
 
+#: a ``declared_parameters`` value naming a module's template table (``TableSchema(name=<parameter>)``,
+#: ``{}@<repo-relative path>``) rather than one table: a raw statement over the parameter is judged as that module's own
+#: generic reads are (``FROM {table}``), against the template's keys and indexes
+TEMPLATE_VALUE: Final[str] = "{}@"
+
+#: the scope key carrying the template a declared value names (:data:`TEMPLATE_VALUE`): no Python name holds it
+_TEMPLATE_SCOPE_KEY: Final[str] = "\x00template"
+
 #: how many calls up a parameter's value is followed (``run`` -> ``_write`` -> ``_held`` -> the helper)
 _PARAMETER_DEPTH: Final[int] = 6
 
@@ -2534,6 +2542,8 @@ class _ModuleWalk(ast.NodeVisitor):
         self._envs: list[dict[str, str]] = [{}]
         #: per function on the stack, the scopes of its if/else branch bindings (:meth:`_branch_envs`)
         self._branch_scopes: list[list[dict[str, str]]] = [[]]
+        #: per function on the stack, one scope per value of its declared ``str`` parameters (:meth:`_declared_envs`)
+        self._declared_scopes: list[list[dict[str, str]]] = [[]]
         # made per walk, never kept for the scan (kept_for): every module's map held to the scan's end is 64 MB on
         # 3tears' tree, for under a second saved across the forwarder rounds (profiled 2026-11-15)
         self._parents: dict[ast.AST, ast.AST] = _parent_map(tree)
@@ -2894,10 +2904,12 @@ class _ModuleWalk(ast.NodeVisitor):
             passed = env.get(_PARAMETER_TEMPLATE.format(node.name, argument.arg))
             if passed is not None:
                 env[argument.arg] = passed
+        declared = self._declared_envs(node, env)
         branches = self._branch_envs(node.body, env)
         self._bind(node.body, env)
         self._envs.append(env)
         self._branch_scopes.append(branches)
+        self._declared_scopes.append(declared)
         self._ctes.append(_function_ctes(node.body))
         owner = self._classes[-1] if self._classes and self._function.startswith(f"{self._classes[-1]}.") else ""
         self._classes.append(owner)
@@ -2905,10 +2917,53 @@ class _ModuleWalk(ast.NodeVisitor):
         self._classes.pop()
         self._envs.pop()
         self._branch_scopes.pop()
+        self._declared_scopes.pop()
         self._ctes.pop()
         self._function_nodes.pop()
         self._source.pop()
         self._stack.pop()
+
+    def _declared_envs(self, node: ast.FunctionDef | ast.AsyncFunctionDef, env: dict[str, str]) -> list[dict[str, str]]:
+        """the function's scopes once per value of its ``str`` parameters the repo declares (``declared_parameters``),
+        each parameter bound to the value's table and the function's own bindings (and if/else branches) read over it:
+        a raw statement interpolating one (``FROM {quoted_table}``, or a name bound once from it) is judged against each
+        declared table's own key and indexes, as a keyed helper handed one is (:meth:`_declared_calls`). Empty when it
+        declares none, or past :data:`_MAX_DECLARED_COMBINATIONS`: the statement is then judged as written, its relation
+        unknown. A collection parameter's values bind a loop, never a raw statement's name, so only ``str`` ones count.
+
+        :param node: the function
+        :ptype node: ast.FunctionDef | ast.AsyncFunctionDef
+        :param env: its scope before its own bindings are read (its parameters' passed texts)
+        :ptype env: dict[str, str]
+        :return: each declared value's scopes, in order
+        :rtype: list[dict[str, str]]
+        """
+        one = {
+            name: [value for value in values if isinstance(value, str)]
+            for name, (values, how) in _declared_of(node, self._function, self._declared).items()
+            if how == "one"
+        }
+        if not one or not all(one.values()):
+            return []
+        scopes: list[dict[str, str]] = []
+        for chosen in itertools.product(*one.values()):
+            if len(scopes) >= _MAX_DECLARED_COMBINATIONS:
+                return []
+            # a template's value binds the parameter to its own placeholder, the template carried beside it
+            templates = [value.removeprefix(TEMPLATE_VALUE) for value in chosen if value.startswith(TEMPLATE_VALUE)]
+            bound = {
+                name: "{}" if value.startswith(TEMPLATE_VALUE) else value
+                for name, value in zip(one, chosen, strict=True)
+            }
+            if len(set(templates)) > 1 or (templates and templates[0] not in self._schema.templates):
+                # two templates at once, or one no module declares: judged as written, its relation unknown
+                return []
+            each = {**env, **bound}
+            branches = self._branch_envs(node.body, each)
+            self._bind(node.body, each)
+            for scope in branches or [each]:
+                scopes.append({**scope, _TEMPLATE_SCOPE_KEY: templates[0]} if templates else scope)
+        return scopes
 
     def _mark_operator(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """record the function's operator mark, if it carries one (``@operator_reset(...)``).
@@ -3092,13 +3147,15 @@ class _ModuleWalk(ast.NodeVisitor):
         # the function's scope, or one per if/else branch choice when it has them (a statement built from a name each
         # branch binds is judged as each writes it; every other name is bound in each as in the function's); a finding
         # counts once
-        for scope in self._branch_scopes[-1] or [self._envs[-1]]:
+        # a declared parameter's values (``declared_parameters``): one scope each, the statement judged per table
+        for scope in self._declared_scopes[-1] or self._branch_scopes[-1] or [self._envs[-1]]:
             env = {**scope, **{name: f"__cte_{name}" for name in cte_params}} if cte_params else scope
             text = (
                 _string_text(node, env, self._produced_by, self._key_expression) if self._maximal_string(node) else None
             )
+            template = scope.get(_TEMPLATE_SCOPE_KEY)
             for each in self._instances(node, text):
-                self._judge_text(node, each, judged)
+                self._judge_text(node, each, judged, template)
 
     def _instances(self, node: ast.expr, text: str | None) -> list[str | None]:
         """``text`` as it is judged: once per entry of the closed map a declared template ranges over
@@ -3143,7 +3200,9 @@ class _ModuleWalk(ast.NodeVisitor):
                 WrittenStatement(self.path, getattr(node, "lineno", 0), self._function, text, self._reader(node))
             )
 
-    def _judge_text(self, node: ast.expr, text: str | None, judged: set[tuple[str, str]]) -> None:
+    def _judge_text(
+        self, node: ast.expr, text: str | None, judged: set[tuple[str, str]], template: str | None = None
+    ) -> None:
         """record the findings of ``node``'s statement as one scope reads it, each finding once.
 
         :param node: the expression
@@ -3152,10 +3211,16 @@ class _ModuleWalk(ast.NodeVisitor):
         :ptype text: str | None
         :param judged: the findings already recorded for ``node``, as (kind, table); updated in place
         :ptype judged: set[tuple[str, str]]
+        :param template: the module whose template table the scope's declared value names (:data:`TEMPLATE_VALUE`), its
+            ``{}`` judged against it; None for the statement's own module's
+        :ptype template: str | None
         :return: nothing
         :rtype: None
         """
-        for finding in judge_sql(text, self._reader(node)) if text is not None and is_sql(text) else []:
+        reader = self._reader(node)
+        if template is not None:
+            reader = replace(reader, template=self._schema.templates[template])
+        for finding in judge_sql(text, reader) if text is not None and is_sql(text) else []:
             if (finding.kind, finding.table) in judged:
                 continue
             judged.add((finding.kind, finding.table))

@@ -149,6 +149,7 @@ INHERITED_UNFILTERED: dict[str, str] = {
     "drop_cached_prefixes": "evicts this process's cached rows under key prefixes a change reached; reads and returns no row",
     "invalidate_cache": "evicts one key from the cache tiers; returns nothing",
     "invalidate_cache_many": "evicts many keys from the cache tiers; returns nothing",
+    "evict_many_from_cache": "evicts many keys from this process's L1 in one eviction; reads and returns no row",
     "l2_cas_mutate": "a compare-and-set on one L2 cache entry the writer holds; no SQL read",
     "announce_flushed": "publishes that a write reached L3; returns nothing",
     "table_drops_settled": "waits for this process's table drops to finish deleting from L1; reads and returns no row",
