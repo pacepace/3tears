@@ -52,6 +52,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
     EpochWalk,
+    quiet_pass_interval,
     walk_by_count,
 )
 from threetears.core.collections.noted_keys import NotedKeysCursor, NotedKeysPage  # noqa: E402
@@ -3112,4 +3113,70 @@ async def test_an_idle_writer_keeps_its_quiet_fulls_inside_the_retention_on_the_
     assert l3.statements == Counter({"votes": 1, "runs": 1}), "the pass reads no L3"
     await _retention_passes(bus, stamp)
     await _copy_current_from_full(bus, tmp_path, "votes")
+    await folds.close()
+
+
+# --- a copy starting past the retention never waits for the writer's quiet pass (dev 2026-12-02) --------------------
+# A copy started from the volume while a running writer's full of a quiet table had a floor the log's retention had
+# passed (mark 140180, log aged past it): the registry judged it aged_out, CopyFollower._wait_for_recovery waited for a
+# recovered full, and the writer recovered the table only at its next quiet pass (DeltaFolds._quiet_passes, every
+# quiet_pass_interval = retention / 4). Calls opened about 19 minutes after the pod started; prod 0.96.1 logs show the
+# same aged_out.
+
+
+async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_current_without_a_quiet_pass(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy starting from the volume, while a running writer's full of a quiet table has a floor the epoch
+    log's retention already passed, has to wait for the writer's next quiet pass before the table is current.
+
+    Arranged: the writer started and stamped its fulls at the log's head; then other tables' writes moved the log on
+    and retention took every record past that stamp, with no fold round and no quiet pass between (the interval is
+    10 s). A copy then starts: it loads the full (its mark the full's floor, as CopyFollower._load_full adopts it) and
+    catches up; judged aged_out, it waits for a full it can walk from, as CopyFollower._wait_for_recovery does. The
+    contract: the table is current, and answers, within a bound far under the quiet pass interval."""
+    retention = timedelta(seconds=40)
+    bus, source = await _aged_out_log(retention)
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    stamp = await _head(bus)
+    assert await _versions(tmp_path, "votes") == {stamp}, "the writer's start stamped its full at the log's head"
+    state = await bus.change_log(EPOCH_CHANGES_BUCKET).state()
+    interval = quiet_pass_interval(state).total_seconds()
+    assert interval == 10.0, "the writer's next quiet pass is a full interval away"
+    # other tables written, then retention passes the full's floor: no round of votes or runs, no quiet pass yet
+    await _elsewhere(source)
+    await _retention_passes(bus, stamp)
+    passes = _quiet_passes()
+
+    reader = EpochGenerationReader(bus)
+    bound = 2.0
+    began = time.monotonic()
+    registry: CollectionRegistry | None = None
+    judged: list[str] = []
+    while True:
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        candidate = CollectionRegistry()
+        candidate.follow_generation("votes")
+        candidate.generation_marks.adopt_generation("votes", full_table_floor("votes", manifest.tables["votes"]))
+        await candidate.catch_up_generation("votes", await reader.read("votes"), changes=reader)
+        if not candidate.behind_on("votes"):
+            registry = candidate
+            break
+        judged.append(f"{manifest.name}: floor {full_table_floor('votes', manifest.tables['votes'])}")
+        if time.monotonic() - began > bound:
+            break
+        await asyncio.sleep(0.05)
+    waited = time.monotonic() - began
+    assert registry is not None, (
+        f"a copy started from the volume was still aged_out on 'votes' after {waited:.1f} s: the writer's full keeps a "
+        f"floor the log aged past, and the copy waits for the writer's next quiet pass (DeltaFolds._quiet_passes, every "
+        f"{interval:.0f} s = retention / 4; in prod ~19 min) to recover it (CopyFollower._wait_for_recovery). Quiet "
+        f"passes run meanwhile: {_quiet_passes() - passes:.0f}. Fulls judged: {judged[:1]} .. {judged[-1:]}"
+    )
+    assert registry.generation_marks.recorded("votes") is not None
+    # and it answers: the full it loaded holds the table's rows
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
     await folds.close()
