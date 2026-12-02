@@ -1,11 +1,11 @@
 ---
 artifact: build-plan
-version: 2
+version: 3
 scope: search-extract-off-loop
 branch: fix/search-extract-off-loop
 depends_on: []
 partition: "serial -- one module (packages/search extract.py) and its tests; a second agent would cost more in coordination than it saves"
-last_validated: 2026-11-24
+last_validated: 2026-12-02
 ---
 
 ## Requirements Confidence
@@ -41,15 +41,16 @@ pipeline. Flagged to the owner as a follow-up, not dropped.
   of the 24 pages, and all 3 are wrong: a citation date in the article body (en-academic,
   2005-05-29), "In 1999/2000" in running text (fodderstompf), and a 2024 that appears nowhere as
   a date in the page (scaruffi). Titles were identical on all 24 | user can veto]
-- [DECISION: the executor is one optional keyword, `executor: concurrent.futures.Executor | None`,
-  on `extract()` | it is the stdlib's own seam, and `loop.run_in_executor` takes any Executor,
-  so a thread pool and a process pool both work with nothing new to learn | user can veto]
+- [DECISION, superseded 2026-12-02: the executor was one optional keyword, `executor:
+  concurrent.futures.Executor | None`, on `extract()`. Develop's 707edb512 moved the same work into
+  `page_read` behind `workers: PageWorkers`, and the owner ruled "Converge on develop": develop's seam
+  stands and goals 2 and 3 are carried onto it (owner-rulings.md, 2026-12-02)]
 - [DECISION: the thin-page frame scan (decode plus `HTMLParser`) runs on the same executor |
   it is the same kind of CPU work on the same bytes | user can veto]
 
 ## Chunks
 
-### Chunk 01: extract CPU stage off the loop, single parse
+### Chunk 01: extract CPU stage off the loop, single parse (built 2026-11-24 on `executor=`)
 
 Critic mode: cumulative
 
@@ -61,3 +62,15 @@ the URL date, the metadata-failure note on the new seam); and updated docstrings
 Done when: the search package's tests pass on the pool, lint and the search typecheck are
 clean, the benchmark shows the CPU drop on the 24 pages, the cumulative Critic is clean, and
 the PR is open into develop.
+
+### Chunk 02: converge on develop's page_read (owner ruling 2026-12-02)
+
+Critic mode: cumulative
+
+Delivers: develop merged in; `extract()` on develop's `workers=`; one `page_read.page_article` job per page from
+one parse (text, title, date), `page_facts` removed; htmldate's ordinary search given the answering address; what a
+worker job absorbed recorded once in the caller's process; a dead worker's read told apart from a page with no text,
+pinned by a test; #1306's tests ported to `workers=`.
+
+Done when: the search package's tests and agent-tools' web_fetch tests pass on the pool, lint and the whole-tree
+typecheck are clean, an independent review passes, and PR #1306 carries it into develop.
