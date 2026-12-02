@@ -36,6 +36,18 @@ the recovery itself. Now one put and one recovery pass an interval, busy or quie
 beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
 at each pin, never one a change). With no beats both sides behave as before.
 
+### core: quiet cleanup keeps each table's newest reset marker
+
+**Fixed:** quiet cleanup (`QuietCleanup._clear_resets`, versioned and stamped tables alike) deleted every reset marker
+below the floor F, the newest included, so a reader whose change log aged out (24 h retention: a freeze or an idle day)
+could not ask the markers whether a table was emptied since it last looked and took every such table for emptied (cobalt
+prod 2026-12-02 14:08 and 14:20 UTC: three AP race tables, seen :15492/:15507/:15524 and the log at :0, reloaded cold).
+Now each table's newest marker stays, one row per table ever reset: older ones go in one delete by the key
+`(table_name, scope)` bounded below the newest found, the kept one too once a newer marker is below F. The progress still
+moves to F, so no later round reads the kept marker again. It hides nothing more: every version older than it is gone,
+and reads already cut at the newest marker (`reset_cut`). Rolling: a cleanup older than 0.96.4 still deletes every
+marker below F while it runs.
+
 ### core: a migration's announcement records a reset
 
 **Changed:** `generation.announce_unheard_writes` records a migration's write as a reset (`RESET_REASON`), the
