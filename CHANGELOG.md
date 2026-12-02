@@ -11,7 +11,7 @@ packages (bumped in lock-step).
 ### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
 
 **Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
-(`volume_fulls.STORE_LAYOUT`: one state, key order, column tokens stamped); its manifest entry carries `layout` and
+(layout `store-1`: one state, key order, column tokens stamped); its manifest entry carries `layout` and
 `part`. A copy's start takes such a file as its part as it is: one byte copy volume to store (`WriteStep.copy`, hashed as
 it passes), no read, no settle, no re-cut. Counted by `parts_adopted` on `copy applied a change`. Additive: a manifest
 part without `layout` loads as before, and a copy older than this ignores the new fields. `DeltaFolds` writes the layout
@@ -20,7 +20,7 @@ for every scoped table.
 ### core: a per-run table's full is written cut into run-range pieces, newest first; a copy serves them as cut
 
 **Added:** `FoldedTable.runs` (the table's `FollowedTable.runs`). With it the writer also writes each state's part cut
-into pieces (`volume_fulls.FullPiece`, listed in `FullPart.pieces`): contiguous run-number ranges, highest first, each up
+into pieces (listed in `FullPart.pieces`): contiguous run-number ranges, highest first, each up
 to `piece_bytes` (the state's bytes over `copy_parts.TIER_TARGET`, at least `TIER_BYTES`), a run never split, each named
 as the copy's tier of its range and flagged when it holds a group's newest run. A copy's start plans from the manifest
 alone, loads the flagged pieces before readers come in and back fills the rest newest first, each adopted as the writer's

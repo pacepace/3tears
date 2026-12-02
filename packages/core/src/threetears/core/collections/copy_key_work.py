@@ -46,7 +46,6 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 __all__ = [
     "as_is_answer",
     "as_is_job",
-    "as_is_of",
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
     "heard_split",

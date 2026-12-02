@@ -201,7 +201,6 @@ __all__ = [
     "LEAVE",
     "MARK_TABLE",
     "PARTS",
-    "PART_RUNS_SCHEMA",
     "ROWS",
     "RUNS_SCHEMA",
     "Applied",
