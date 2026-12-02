@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import functools
 import math
-import random
 import sys
 from collections.abc import Collection, Hashable, Mapping, Sequence
 from fractions import Fraction
@@ -42,6 +41,7 @@ from statistics import NormalDist
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple
 
+from threetears.evals.analysis.seeded_draw import SeededDraw
 from threetears.evals.kernel.surface import GuardrailDecision
 
 # Two-sided p-value below which a composite delta is called significant.
@@ -2253,24 +2253,17 @@ def bet_order(n: int) -> tuple[int, ...]:
     case ids). A reader that stops early judges the planned cases in this order, so each reading is a prefix of one
     bet (:func:`bounded_mean_p`'s ``planned_n``), whatever order the cases were launched or finished in.
 
-    **The shuffle is the package's own**, not ``random.shuffle``, whose algorithm Python does not promise to keep: a
-    Fisher-Yates walk from the last place down, each place swapped with one drawn below it by rejection over the
-    generator's bits, seeded by a string: the order ``random.shuffle`` gives on Python 3.14, where it was taken from,
-    so no reading already made moves. ``tests/test_bet_fixed_for_n.py`` pins it for several counts, so a Python
-    that changed the generator's bits would turn that test red rather than move a recorded bet.
+    **The shuffle is the package's own** (:class:`~threetears.evals.analysis.seeded_draw.SeededDraw`), not
+    ``random.shuffle``, whose algorithm Python does not promise to keep: the order ``random.shuffle`` gives on Python
+    3.14 from the same string seed, where it was taken from, so no reading already made moves.
+    ``tests/test_bet_fixed_for_n.py`` pins it for several counts, so a change to the package's generator turns that
+    test red rather than moving a recorded bet.
 
     :param n: The cases planned.
     :return: The order, a permutation of ``range(n)``.
     """
     order = list(range(n))
-    drawn = random.Random(f"bounded-mean-bet-order-{n}")
-    for place in reversed(range(1, n)):
-        below = place + 1
-        bits = below.bit_length()
-        swap = drawn.getrandbits(bits)
-        while swap >= below:
-            swap = drawn.getrandbits(bits)
-        order[place], order[swap] = order[swap], order[place]
+    SeededDraw(f"bounded-mean-bet-order-{n}").shuffle(order)
     return tuple(order)
 
 
@@ -3215,7 +3208,7 @@ def _repeated_reach(
     pairs = sorted(zip(control, contrast)) if paired else None
     reaches = []
     for seed in range(PROJECTION_ORDERS):
-        shuffle = random.Random(f"projection-order-{seed}-{n_cases}").shuffle
+        shuffle = SeededDraw(f"projection-order-{seed}-{n_cases}").shuffle
         if pairs is not None:
             repeated = [pairs[index % len(pairs)] for index in range(n_cases)]
             shuffle(repeated)

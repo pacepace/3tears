@@ -70,6 +70,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol
 
+from threetears.evals.analysis.seeded_draw import SeededDraw
 from threetears.evals.kernel.candidate_kind import (
     CandidateKind,
     CandidateKindDefect,
@@ -4638,9 +4639,10 @@ def cell_execution_order(
             return hashlib.sha256(f"{seed}\x00{cell[0]}\x00{cell[1].id}".encode()).digest()
 
         return sorted(cells, key=place)
-    # ``random.Random(str)`` seeds off a hash of the string that does not depend on
-    # PYTHONHASHSEED, so the same run id gives the same order in every process.
-    (rng or random.Random(run.id)).shuffle(cells)
+    # The package's own generator, seeded off the run id as ``random.Random(run.id)`` seeds (a hash of the string
+    # that does not depend on PYTHONHASHSEED), so the same run id gives the same order in every process, and the
+    # order reads nothing but the id.
+    (rng or SeededDraw(run.id)).shuffle(cells)
     return cells
 
 
