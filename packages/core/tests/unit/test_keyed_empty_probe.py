@@ -1,5 +1,5 @@
 """the empty probe of a versioned L3 table (``keyed.empty_tables``) answers as the newest relation does, without
-choosing every key's newest version (``keys.newest_exists``).
+choosing every key's newest version (``counts._newest_exists``).
 
 WHY (reports, prod 2026-12-02): the probe read the table through ``newest_relation``, whose ``DISTINCT ON (key) ...
 ORDER BY key, epoch DESC`` with nothing pinned sorts every version of the table before its ``LIMIT 1``; on a

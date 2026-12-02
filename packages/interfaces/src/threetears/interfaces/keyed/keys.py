@@ -81,7 +81,7 @@ __all__ = [
     "NEWEST_LIVE",
     "NEWEST_VERSIONS",
     "key_pins_within",
-    "newest_exists",
+    "marker_seek",
     "newest_lateral",
     "newest_page_statement",
     "newest_relation",
@@ -89,6 +89,7 @@ __all__ = [
     "next_newest_keys",
     "prefix_text",
     "register_versioned_table",
+    "reset_cut",
     "registered_generation",
     "versioned_table",
     "declared_columns",
@@ -827,7 +828,7 @@ class VersionedTable:
         marker's write casts it
     :ivar resets: the run-marker table's bare name, in the table's own schema, where the table's reset markers are
         (``threetears.core.ddl.run_markers.TABLE_RESET_SCOPE``, an empty prefix): every read hides each version older
-        than the newest (:func:`_reset_cut`). None for a table read with no reset cut. Apart from :attr:`markers`: a
+        than the newest (:func:`reset_cut`). None for a table read with no reset cut. Apart from :attr:`markers`: a
         table whose key names no scope takes no run marker, and is reset all the same
     :ivar fixed: the columns past the key that every version of a key holds alike, so a read's condition on them (and
         the key) is judged inside the relation's ``DISTINCT ON`` as a condition on the key is (:meth:`judged_within`):
@@ -1087,11 +1088,10 @@ def _key_only(condition: str, key: Sequence[str], *, alias: str | None = None) -
     return named
 
 
-def _marker_join(table: VersionedTable, row: str, read_as: str) -> str:
-    """the run markers' ``LEFT JOIN`` naming a row of ``table`` read as ``row``: ``gone_run.table_name IS NULL`` when no
-    run marker of a prefix of its key is newer than it. WHY a join on the one row kept and never ``NOT EXISTS`` in the
-    select list: there it is a SubPlan, a storage request a row on YugabyteDB (19,821 requests for a 20,000-key fill,
-    31.8 s, measured 2026-11-25); joined, the table's markers are read once (one request, a hash join)."""
+def _marker_parts(table: VersionedTable, row: str, read_as: str) -> tuple[str, str, str, str, str]:
+    """what names the run markers of the key of ``table``'s row read as ``row``: the markers' table (quoted, in
+    ``read_as``'s schema), the table's name as a literal, the scope's text, each prefix's text (a list), and the row's
+    epoch, for :func:`_marker_join` and :func:`marker_seek` to write the markers' keyed condition with."""
 
     def column(name: str) -> str:
         return f"{row}.{quote_identifier(name)}"
@@ -1104,14 +1104,35 @@ def _marker_join(table: VersionedTable, row: str, read_as: str) -> str:
         for length in range(table.scope_at + 1, len(texts) + 1)
     )
     literal = "'" + table.name.replace("'", "''") + "'"
+    return quoted_table(schema + table.markers), literal, texts[table.scope_at], prefixes, column(table.epoch)
+
+
+def _marker_join(table: VersionedTable, row: str, read_as: str) -> str:
+    """the run markers' ``LEFT JOIN`` naming a row of ``table`` read as ``row``: ``gone_run.table_name IS NULL`` when no
+    run marker of a prefix of its key is newer than it. WHY a join on the one row kept and never ``NOT EXISTS`` in the
+    select list: there it is a SubPlan, a storage request a row on YugabyteDB (19,821 requests for a 20,000-key fill,
+    31.8 s, measured 2026-11-25); joined, the table's markers are read once (one request, a hash join)."""
+    markers, literal, scope, prefixes, epoch = _marker_parts(table, row, read_as)
     return (
-        f"LEFT JOIN {quoted_table(schema + table.markers)} AS gone_run ON gone_run.table_name = {literal} "
-        f"AND gone_run.scope = {texts[table.scope_at]} AND gone_run.prefix IN ({prefixes}) "
-        f"AND gone_run.epoch > {column(table.epoch)}"
+        f"LEFT JOIN {markers} AS gone_run ON gone_run.table_name = {literal} AND gone_run.scope = {scope} "
+        f"AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch}"
     )
 
 
-def _reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
+def marker_seek(table: VersionedTable, row: str, read_as: str) -> str:
+    """the run markers' ``LEFT JOIN LATERAL`` naming a row of ``table`` read as ``row``: ``gone_hit.hit IS NULL`` when
+    no run marker of a prefix of its key is newer than it, found by one seek of the markers' key ``(table_name, scope,
+    prefix, epoch)``, ``LIMIT 1``. For a read judging one key or a few (``threetears.core.keyed.counts.newest_exists``),
+    where :func:`_marker_join`'s join let YugabyteDB hash the table's markers (2026-12-02)."""
+    markers, literal, scope, prefixes, epoch = _marker_parts(table, row, read_as)
+    return (
+        f"LEFT JOIN LATERAL (SELECT 1 AS hit FROM {markers} AS gone_run WHERE gone_run.table_name = {literal} "
+        f"AND gone_run.scope = {scope} AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch} LIMIT 1) "
+        f"AS gone_hit ON true"
+    )
+
+
+def reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
     """the condition a version of ``table`` read as ``row`` passes when no reset marker of the table is newer than it:
     its epoch at or above the newest reset marker's (a marker hides only what is older than itself, as a run marker
     does, so rows a transaction appends after its reset, stamped newer, stay). None for a table read with no reset cut
@@ -1146,7 +1167,7 @@ def _reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
 
 def _live(table: VersionedTable, row: str, read_as: str) -> str:
     """the condition a kept newest version passes: not a gone marker and no newer run marker joined. The table's reset
-    floor (:func:`_reset_cut`) is judged inside, before each key's newest version is chosen (:func:`newest_relation`,
+    floor (:func:`reset_cut`) is judged inside, before each key's newest version is chosen (:func:`newest_relation`,
     :func:`newest_lateral`): a version it hides never reaches here, and judged once a statement the marker is read once.
     """
     del read_as  # the reset floor's: judged inside the chosen relation
@@ -1239,7 +1260,7 @@ def newest_relation(
     # older reads as hidden either way; one with a newer version keeps that one). WHY: judged only after, every version
     # from before a reset was read and sorted to be dropped, so a rebuild of a reset table read the whole hidden table
     # page by page (replay of 2026-11-03, run 2026-11-27: latest_results_candidates_by_id, pages of 4.5 s on YugabyteDB)
-    floor = _reset_cut(table, alias, read_as)
+    floor = reset_cut(table, alias, read_as)
     inside = [*within, floor] if floor is not None else list(within)
     where = f" WHERE {' AND '.join(inside)}" if inside else ""
     cut = f" LIMIT {limit}" if limit is not None else ""
@@ -1248,44 +1269,6 @@ def newest_relation(
         f"ORDER BY {distinct}, {epoch} DESC{cut}) AS n"
     )
     return _kept(table, read_as, chosen, flagged=flagged)
-
-
-def newest_exists(table: VersionedTable, read_as: str, *, alias: str = "r") -> str:
-    """the ``SELECT`` answering one row when ``table`` holds any key whose newest version a read sees, none when it
-    holds none: what an existence probe asks ``EXISTS`` of. The same answer as a row of :func:`newest_relation` (each
-    key's newest version at or above the reset cut, not a gone marker, no newer run marker), found without choosing
-    every key's newest: a version passing the reset cut, live, and with no newer version of its key
-    (``NOT EXISTS``, a seek of the stored key ``(key..., epoch)``) is its key's newest, and the first one found
-    answers (``LIMIT 1``). No ``DISTINCT ON``, no ``ORDER BY``.
-
-    WHY (reports, prod 2026-12-02): the empty probe read the table through :func:`newest_relation`, whose
-    ``DISTINCT ON (key) ... ORDER BY key, epoch DESC`` with nothing pinned sorts every version of the table before its
-    ``LIMIT 1``: on a 1.08M-row versioned table it exceeded the 5 s read deadline (``QUERY_TIMEOUT``) in ten loads.
-    The plan expected: a nested-loop anti-join from the first versions read, each a seek of its key's newer versions,
-    stopping at the first live one (integration: ``test_empty_probe_plan_live``).
-
-    :param table: the declaration
-    :ptype table: VersionedTable
-    :param read_as: the table as the read names it (``schema.table`` or bare)
-    :ptype read_as: str
-    :param alias: the alias the version probed is read by
-    :ptype alias: str
-    :return: the ``SELECT``
-    :rtype: str
-    """
-    newer = "newer_version"
-    same_key = " AND ".join(
-        f"{newer}.{quote_identifier(column)} = {alias}.{quote_identifier(column)}" for column in table.key
-    )
-    epoch = quote_identifier(table.epoch)
-    newest = (
-        f"NOT EXISTS (SELECT 1 FROM {quoted_table(read_as)} AS {newer} WHERE {same_key} "
-        f"AND {newer}.{epoch} > {alias}.{epoch})"
-    )
-    floor = _reset_cut(table, alias, read_as)
-    conditions = [*([floor] if floor is not None else []), _live(table, alias, read_as), newest]
-    joined = "" if table.markers is None else " " + _marker_join(table, alias, read_as)
-    return f"SELECT 1 FROM {quoted_table(read_as)} AS {alias}{joined} WHERE {' AND '.join(conditions)} LIMIT 1"
 
 
 def newest_lateral(
@@ -1330,7 +1313,7 @@ def newest_lateral(
         raise ValueError(f"a batch of {table.name!r} names a leading part of its key {table.key}, not {named}")
     conditions = [f"{alias}.{quote_identifier(column)} = {source}" for column, source in joined]
     # the reset floor inside the seek too, as newest_relation judges it (the same answer, no hidden version read)
-    floor = _reset_cut(table, alias, read_as)
+    floor = reset_cut(table, alias, read_as)
     where = " AND ".join([*conditions, *within, *([floor] if floor is not None else [])])
     epoch = f"{alias}.{quote_identifier(table.epoch)}"
     rest = ", ".join(f"{alias}.{quote_identifier(column)}" for column in table.key[len(named) :])

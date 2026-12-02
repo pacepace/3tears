@@ -118,6 +118,7 @@ from threetears.enforcement.no_whole_reads.walker import (
     DEFAULT_PAGER_CALLS,
     DeclaredWhole,
     OperatorMark,
+    PROBE_KINDS,
     WholeReadHit,
     WholeReadScan,
     WrittenStatement,
@@ -736,6 +737,10 @@ def declaration_defects(repo_root: Path, declared: DeclaredWhole) -> list[str]:
     if proof is not None:
         defects.append(f"the proof {proof}")
     defects.extend(_until_defects(repo_root, declared))
+    if declared.kind in PROBE_KINDS and _LIVE_PLAN_TESTS not in f"/{declared.proof.partition('::')[0]}":
+        defects.append(
+            f"a probe's proof is a live plan test under {_LIVE_PLAN_TESTS.strip('/')}, not {declared.proof!r}"
+        )
     if declared.kind in DECLARED_SPEED_KINDS and not (declared.kind in _BARE_OPERATIONS and not declared.speed):
         # a backup_verification or schema_change with no speed test is judged once its statements are known
         speed = _proving_test_defect(repo_root, line, test=declared.speed, calls="budget_problem")
@@ -933,8 +938,16 @@ class _Declared:
             return _BARE_DELETE.match(hit.statement) is not None and _declared_relation_outside(hit, schema)
         if declared.kind in DECLARED_OUTSIDE_KINDS and hit.kind != "calls-whole-read":
             return _declared_relation_outside(hit, schema)
+        if declared.kind in PROBE_KINDS and hit.kind != "calls-whole-read":
+            return _ONE_ROW.search(hit.statement) is not None
         return True
 
+
+#: a statement asking at most one row: it ends ``LIMIT 1``, the one shape a ``probe`` may declare (Pace 2026-12-02)
+_ONE_ROW: Final = re.compile(r"\bLIMIT\s+1\s*;?\s*$", re.IGNORECASE)
+
+#: where a ``probe``'s proof lives: a live plan test, run against the real engines (Pace 2026-12-02)
+_LIVE_PLAN_TESTS: Final = "/tests/integration/"
 
 #: a ``DELETE FROM`` one relation and nothing after it (no ``WHERE``, no ``RETURNING``): the one statement an
 #: ``l1_table_drop`` may hold

@@ -49,6 +49,7 @@ from threetears.core.keyed._filters import (
 )
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import L3AnswerCutError
+from threetears.core.declared import whole_read
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.counts import (
     NO_MARK_FLOOR,
@@ -64,7 +65,8 @@ from threetears.interfaces.keyed.counts import (
     rows_affected,
 )
 from threetears.interfaces.keyed.filters import SQL_TYPE
-from threetears.interfaces.keyed.keys import newest_exists, versioned_table
+from threetears.interfaces.keyed.filters import quoted_table
+from threetears.interfaces.keyed.keys import VersionedTable, marker_seek, reset_cut, versioned_table
 from threetears.interfaces.keyed.page import Sort
 
 __all__ = [
@@ -222,10 +224,92 @@ async def holds_any(
     return bool(rows)
 
 
+def _newest_exists(table: VersionedTable, read_as: str, *, alias: str = "r") -> str:
+    """the ``SELECT`` answering one row when ``table`` holds any key whose newest version a read sees, none when it
+    holds none: what an existence probe asks ``EXISTS`` of. The same answer as a row of
+    :func:`~threetears.interfaces.keyed.keys.newest_relation` (each key's newest version at or above the reset cut, not
+    a gone marker, no newer run marker), found without choosing every key's newest. Any version read (``alias``, past
+    the reset cut and not a gone marker) names a key; that key's
+    newest version is sought (``LATERAL``, a seek of the stored key ``(key..., epoch)``: its live versions, each with
+    no newer version, ``NOT EXISTS``, ``LIMIT 1``) and judged against the run markers (``LATERAL``, a seek of the
+    markers' key, ``LIMIT 1``), and the first key whose newest is live answers (``LIMIT 1``). No ``DISTINCT ON``, no
+    ``ORDER BY``, no hash.
+
+    WHY a key's newest is sought from any of its versions, and not each version asked whether it is the newest: a
+    versioned table is appended to, so in storage order a key's older versions come before its newest. Asked of each
+    version (ad2f50e90's anti-join), PostgreSQL's planner chose a sequential scan whenever the probe was a subquery
+    (c84f98eff) and read every superseded version first: 160,002 rows for 20,000 keys of 5 versions, all live
+    (``test_empty_probe_plan_live``, 2026-12-02; the merge anti-join ad2f50e90 got was a planner choice, not a bound).
+    Sought from the first version read, the probe stops at the first key whose newest is live, whatever the storage
+    order and whatever the superseded versions: 11 rows read on PostgreSQL (a key's versions, walked oldest first,
+    and a seek of each one's newer ones), 7 on YugabyteDB (its stored key holds the newest first). What it still reads
+    past: the versions of keys whose newest is gone or under a run marker that it meets first, each key once
+    (PostgreSQL memoizes the seek a key).
+
+    WHY the run markers are a ``LATERAL ... LIMIT 1`` here (:func:`~threetears.interfaces.keyed.keys.marker_seek`) and
+    the keys module's ``LEFT JOIN`` elsewhere (``_marker_join``): a read of every key judges them a key at a time,
+    where YugabyteDB's hash of the table's markers is one request; this probe
+    judges one key's newest, or a few, and joined YugabyteDB hashed the markers all the same (2026-12-02).
+
+    WHY (reports, prod 2026-12-02): the empty probe read the table through ``newest_relation``, whose
+    ``DISTINCT ON (key) ... ORDER BY key, epoch DESC`` with nothing pinned sorts every version of the table before its
+    ``LIMIT 1``: on a 1.08M-row versioned table it exceeded the 5 s read deadline (``QUERY_TIMEOUT``) in ten loads.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare)
+    :ptype read_as: str
+    :param alias: the alias the version probed is read by
+    :ptype alias: str
+    :return: the ``SELECT``
+    :rtype: str
+    """
+    relation = quoted_table(read_as)
+    kept, newer, chosen = "kept", "newer_version", "n"
+    epoch, gone = quote_identifier(table.epoch), quote_identifier(table.gone)
+    kept_key = " AND ".join(
+        f"{kept}.{quote_identifier(column)} = {alias}.{quote_identifier(column)}" for column in table.key
+    )
+    newer_key = " AND ".join(
+        f"{newer}.{quote_identifier(column)} = {kept}.{quote_identifier(column)}" for column in table.key
+    )
+    # the key's newest live version: its versions (the key pinned), the one with no newer version, if it is not gone
+    newest = (
+        f" CROSS JOIN LATERAL (SELECT {kept}.* FROM {relation} AS {kept} WHERE {kept_key} "
+        f"AND NOT {kept}.{gone} AND NOT EXISTS (SELECT 1 FROM {relation} AS {newer} WHERE {newer_key} "
+        f"AND {newer}.{epoch} > {kept}.{epoch}) LIMIT 1) AS {chosen}"
+    )
+    marked = ""
+    conditions = [f"NOT {alias}.{gone}"]
+    if table.markers is not None:
+        marked = " " + marker_seek(table, chosen, read_as)
+        conditions.append("gone_hit.hit IS NULL")
+    # the reset cut on the version read: a key's newest is at or above it when any of its versions is
+    floor = reset_cut(table, alias, read_as)
+    conditions = [*([floor] if floor is not None else []), *conditions]
+    # DECLARED a probe (Pace 2026-12-02, "declare it"): the no-whole-reads gate cannot bound a read that steps past
+    # gone or superseded versions to the first key whose newest is live (an unknown-predicate to it), so its bound is
+    # the live plan test on PostgreSQL and YugabyteDB, never a key it pins
+    return whole_read(
+        f"SELECT 1 FROM {relation} AS {alias}{newest}{marked} WHERE {' AND '.join(conditions)} LIMIT 1",
+        kind="probe",
+        reason=(
+            "the empty-table probe asks one row; stepping past gone rows it has no worst-case bound and stops at "
+            "the first key whose newest version is live: PostgreSQL 160,002 -> 11 rows, YugabyteDB 7 rows on "
+            "100,000 versions; prod table 1.08M rows, 5 s read deadline"
+        ),
+        ruling="Pace 2026-12-02: the empty-table probe is declared a probe, proven by the live plan test on PG and YB",
+        proof=(
+            "packages/core/tests/integration/test_empty_probe_plan_live.py::"
+            "test_the_empty_probe_stops_at_the_first_live_version_and_never_sorts_or_hashes_the_table"
+        ),
+    )
+
+
 def _probed(conn: Any, table: str) -> str:
     """what :func:`empty_tables` reads a table it probes as, ``r``: a versioned L3 table's first version that is its
-    key's newest live one, as a subquery (:func:`~threetears.interfaces.keyed.keys.newest_exists`: no ``DISTINCT ON``
-    or sort of the table); else the table quoted, a stamped one's live guard after it
+    key's newest live one, as a subquery (:func:`_newest_exists`: no ``DISTINCT ON`` or sort of the table); else the
+    table quoted, a stamped one's live guard after it
     (:func:`~threetears.core.keyed.live_read`). The ``SELECT 1 ... LIMIT 1`` over it is written in
     :func:`empty_tables`, so the probe reads one row a table whatever relation it reads.
 
@@ -238,7 +322,7 @@ def _probed(conn: Any, table: str) -> str:
     gate cannot see (``unknown-predicate``, 2026-12-02), where the probe it belongs to reads one row."""
     versioned = versioned_table(table, l3=reads_l3(conn))
     if versioned is not None:
-        return f"({newest_exists(versioned, table)}) AS r"
+        return f"({_newest_exists(versioned, table)}) AS r"
     _, live = live_read(conn, table, row="r")
     guards = " AND ".join(fragment.sql for fragment in live)
     return f"{quote_identifier(table)} AS r" + (f" WHERE {guards}" if guards else "")
