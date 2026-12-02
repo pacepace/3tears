@@ -16,7 +16,10 @@ F is removed after every row of its run older than it; until then the marker sta
 A table's reset marker (``TABLE_RESET_SCOPE``: written before a ``TRUNCATE``, or alone in a transaction by
 ``SchemaBackedCollection.reset_table``) hides every version of the table older than itself; below F, those versions are
 removed (a scope's walk then starts at the oldest version, each version below the marker removing every version of its
-key below it), and the marker after them, by its key: no restore reads it once its rows are gone.
+key below it), and every OLDER marker of the table after them. The table's newest marker stays, one row per table ever
+reset: a reader whose change log aged out (reports' ``table_resets``, prod 2026-12-02) asks it whether the table was
+emptied since it last looked, and a deleted marker would answer "never". Kept, it hides nothing more: every version
+older than it is gone, and every read already cuts at it (``reset_cut``, the newest marker).
 
 WHY the window holds for superseded versions too: a restore folds each version it reads into the key and its declared
 invalidation columns, and an older version's columns (a row that moved scope, a group it left) are what a follower
@@ -662,7 +665,7 @@ class QuietCleanup:
                 _BACKLOG.labels(table=schema.name).set(len(behind) - left - 1)
             if stopped:
                 break
-            # every scope's versions below the newest marker are gone: the markers go after them
+            # every scope's versions below the newest marker are gone: the older markers go after them, the newest stays
             removed += await self._clear_resets(schema.name, resets, floor)
         unfinished = False
         if not stopped:
@@ -744,11 +747,21 @@ class QuietCleanup:
         return tuple((str(marker["prefix"]), int(marker[EPOCH_COLUMN])) for marker in markers)
 
     async def _clear_resets(self, table: str, resets: Sequence[tuple[str, int]], floor: int) -> int:
-        """remove ``table``'s reset markers below ``floor`` (:meth:`_resets_below`), each deleted by its whole key, then
-        record the progress scope :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE` at ``floor``, so a round
-        whose floor has not moved reads none. Only once every version they hide is gone: a versioned table's scopes
-        were each walked from their oldest version this round (:meth:`_clean_to`), and a ``TRUNCATE`` emptied the
-        rest. A reset marker below F is read by no restore (each reads from its own floor, at or above F).
+        """remove ``table``'s reset markers OLDER than the newest of ``resets`` (:meth:`_resets_below`): the ones
+        among them and any kept by an earlier round, in ONE delete by the key ``(table_name, scope)`` bounded below
+        that newest epoch; then record the progress scope :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`
+        at ``floor``, so a round whose floor has not moved reads none. Only once every version they hide is gone: a
+        versioned table's scopes were each walked from their oldest version this round (:meth:`_clean_to`), and a
+        ``TRUNCATE`` emptied the rest.
+
+        WHY the newest stays: a reader whose change log aged out (24 h retention; a freeze or an idle day) asks the
+        markers whether the table was emptied since it last looked (reports' ``CollectionTableStore.table_resets``).
+        Prod 2026-12-02: three AP race tables, seen :15492/:15507/:15524 and the log at :0, were taken for emptied
+        and reloaded cold because nothing could say otherwise; deleting the newest marker would make a real emptying
+        answer "never". One row per table ever reset, read by no restore (each reads from its own floor, at or above
+        F) and hiding nothing (every version older than it is gone; reads already cut at the newest, ``reset_cut``).
+        The progress still moves to ``floor``: the kept marker is below it, so no later round reads it again, and a
+        newer marker found later removes it by the bound, unread.
 
         :param table: the table cleaned
         :ptype table: str
@@ -762,13 +775,15 @@ class QuietCleanup:
         if self._run_markers is None:
             return 0
         removed = 0
-        for prefix, epoch in resets:
+        newest = max((epoch for _, epoch in resets), default=None)
+        if newest is not None:
             gone = await delete_keyed(
                 self._pool,
                 self._run_markers,
-                by={"table_name": table, "scope": TABLE_RESET_SCOPE, "prefix": prefix, EPOCH_COLUMN: epoch},
+                by={"table_name": table, "scope": TABLE_RESET_SCOPE},
+                where=[Fragment(f'"{EPOCH_COLUMN}" < $1', (newest,))],
             )
-            removed += gone.count
+            removed = gone.count
         _REMOVED.labels(table=table, kind="reset_marker").inc(removed)
         await self._record(table, TABLE_RESET_SCOPE, floor)
         return removed

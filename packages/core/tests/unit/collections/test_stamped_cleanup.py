@@ -39,6 +39,7 @@ from threetears.core.collections.quiet_cleanup import STAMPED_SCOPE, LoadGate, Q
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
 from threetears.core.collections.stamped_cleanup import clear_stamped_gone
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, table_reset_marker_sql
 from threetears.core.ddl.row_epoch import ROW_STAMPED, AppendOnlyWriteError, row_versions
 from threetears.core.keyed import Fragment, ThreadedDuckDB, delete_keyed
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
@@ -189,6 +190,35 @@ async def test_quiet_cleanup_clears_a_stamped_tables_gone_rows_and_records_its_p
     again = await _quiet(pool, 100).clean()
     assert again.finished and again.removed == 0
     assert not [sql for sql in pool.statements if f'"{_TABLE}"' in sql or f" {_TABLE} " in sql], pool.statements
+
+
+async def test_quiet_cleanup_keeps_a_stamped_tables_newest_reset_marker(db: duckdb.DuckDBPyConnection) -> None:
+    """Flips if the stamped path deletes a table's NEWEST reset marker below F (prod 2026-12-02: a reader whose change
+    log aged out asks it whether the table was emptied), keeps an older one, or keeps it once a newer one is below F."""
+    db.execute(
+        f"CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name VARCHAR, scope VARCHAR, cleaned_to BIGINT, "
+        "PRIMARY KEY (table_name, scope))"
+    )
+    db.execute(f"CREATE TABLE {RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT)")
+    for epoch in (10, 20):
+        db.execute(table_reset_marker_sql(), [_TABLE, epoch])
+
+    def cleanup(floor: int) -> QuietCleanup:
+        async def window() -> int | None:
+            return floor
+
+        return QuietCleanup(_L3(db), (_RUNS,), LoadGate(cast(ScopeEpochs, _Epochs())), window)
+
+    def markers() -> list[int]:
+        return [row[0] for row in db.execute(f"SELECT epoch FROM {RUN_MARKERS_TABLE} ORDER BY epoch").fetchall()]
+
+    assert (await cleanup(100).clean()).finished
+    assert markers() == [20]
+    assert (await cleanup(110).clean()).finished
+    assert markers() == [20]
+    db.execute(table_reset_marker_sql(), [_TABLE, 130])
+    assert (await cleanup(200).clean()).finished
+    assert markers() == [130]
 
 
 async def test_cleanups_own_keyed_delete_is_taken_inside_cleanup_deleting(db: duckdb.DuckDBPyConnection) -> None:
