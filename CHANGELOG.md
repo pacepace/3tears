@@ -35,6 +35,17 @@ not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded`
 rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
 retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
 
+### web: @3tears/web-suggest, suggestions while typing (a pre-release)
+
+**Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
+
+- A specification (`spec/spec.txt`) with JSON Schemas and recorded cases for the contract and the session.
+- `contract`, `session` and `picker` as ES modules, and `picker.bundle.js`, the three in one file with no dependencies.
+- `spec/check.py` (Python 3.12 or later, standard library only), which asks a host's own route the recorded questions
+  and says where an answer breaks the contract. It never prints what was typed or sent back.
+
+It may change until a second, different app uses it. Part of #1357.
+
 ### nats, registry, core: a tool pod's own events reach the agents granted that pod, kept while they are away
 
 **Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`

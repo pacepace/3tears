@@ -1,0 +1,30 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "A suggest question, as a client sends it",
+ "type": "object",
+ "required": [
+  "v",
+  "ask",
+  "text"
+ ],
+ "properties": {
+  "v": {
+   "const": 1
+  },
+  "ask": {
+   "const": "suggest"
+  },
+  "text": {
+   "type": "string",
+   "maxLength": 256
+  },
+  "limit": {
+   "type": "integer",
+   "minimum": 1,
+   "maximum": 100
+  },
+  "context": {
+   "type": "object"
+  }
+ }
+}

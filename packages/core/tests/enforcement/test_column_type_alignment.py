@@ -32,9 +32,13 @@ design:
   repeating the columns as a SQL literal. Such a table has one
   declaration and cannot drift, but it leaves no literal for the
   regexes to read, so the check moves onto the renderer's type map,
-  which must send ``DATETIMETZ_TYPE`` to ``TIMESTAMPTZ``. A renderer
-  with a wrong or missing map fails, and so does every table it
-  renders.
+  which must send ``DATETIMETZ_TYPE`` to ``TIMESTAMPTZ``. The map
+  checked is the one in the module that DEFINES the renderer the
+  migration calls, resolved from the migration's own import of it
+  (following re-exports), not the module that declares the rendered
+  collection -- the two need not be the same module. A renderer with
+  a wrong or missing map fails, and so does every table it renders;
+  a render call whose renderer cannot be resolved fails too.
 - exemptions: tables tracked only via inline raw SQL (no Column
   declaration anywhere) live in ``_column_type_alignment_exemptions.txt``
   with a ``# rationale: ...`` line per entry, matching the underscore-
@@ -581,50 +585,291 @@ _EXEMPTION_FILE = Path(__file__).resolve().parent / "_column_type_alignment_exem
 # instead of repeating the columns as a SQL literal. Such a table cannot drift -- there is one
 # declaration -- but it also has no literal for the regexes above to read. The check does not go
 # away: it moves onto the renderer's own type map, which must send DATETIMETZ_TYPE to TIMESTAMPTZ
-# for every table it renders. Anything else (a renderer that maps it to TIMESTAMP, or a rendered
-# table whose renderer declares no map) is a violation, same as a mismatched literal.
+# for every table it renders. Anything else (a renderer that maps it to TIMESTAMP, a renderer
+# module that declares no map, or a render call whose renderer cannot be located) is a violation,
+# same as a mismatched literal.
 _RENDERER_FUNCTION = "table_def_for"
 _RENDERER_TYPE_MAP = "_DDL_TYPES"
 
+# how far a renderer import may be followed through re-exports (``from a import table_def_for`` in
+# a module that itself imports it from ``b``) before the chain counts as unresolvable.
+_MAX_RENDERER_REEXPORTS = 8
 
-def _rendered_schema_sets(migration_roots: list[Path]) -> set[str]:
-    """the names of the schema collections a migration actually renders.
+
+@dataclass(frozen=True)
+class ImportBinding:
+    """one name an import statement binds in a module.
+
+    :cvar module: the dotted module named by the import (empty for ``from . import x``)
+    :cvar level: the relative-import level (``0`` for an absolute import)
+    :cvar attr: the imported attribute for ``from module import attr``, ``None`` for ``import module``
+    """
+
+    module: str
+    level: int
+    attr: str | None
+
+
+@dataclass(frozen=True)
+class RenderSite:
+    """one migration loop that renders a schema collection through a resolved renderer.
+
+    :cvar migration: the migration file holding the render loop
+    :cvar collection: the module-level collection name the loop iterates
+    :cvar renderer: source path of the module that defines the renderer the loop calls
+    """
+
+    migration: Path
+    collection: str
+    renderer: Path
+
+
+def _import_bindings(tree: ast.Module) -> dict[str, ImportBinding]:
+    """every name a module's import statements bind, keyed by the name (dotted for bare imports).
+
+    ``import a.b`` binds the dotted name ``a.b`` (so ``a.b.table_def_for`` resolves against it),
+    ``import a.b as m`` binds ``m``, and ``from a import f as g`` binds ``g``.
+
+    :param tree: parsed module
+    :ptype tree: ast.Module
+    :return: local name -> binding
+    :rtype: dict[str, ImportBinding]
+    """
+    bindings: dict[str, ImportBinding] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = ImportBinding(module=alias.name, level=0, attr=None)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bindings[alias.asname or alias.name] = ImportBinding(
+                    module=node.module or "", level=node.level, attr=alias.name
+                )
+    return bindings
+
+
+def _module_source(module: str, level: int, importer: Path, src_roots: list[Path]) -> Path | None:
+    """the source file an import names, or ``None`` when no walked root holds it.
+
+    :param module: dotted module name (may be empty for a relative ``from . import x``)
+    :ptype module: str
+    :param level: relative-import level; ``0`` searches every source root
+    :ptype level: int
+    :param importer: the file holding the import, the anchor for a relative one
+    :ptype importer: Path
+    :param src_roots: package source roots to search for an absolute import
+    :ptype src_roots: list[Path]
+    :return: the module's ``.py`` file or package ``__init__.py``
+    :rtype: Path | None
+    """
+    parts = module.split(".") if module else []
+    if level:
+        base = importer.parent
+        for _ in range(level - 1):
+            base = base.parent
+        bases = [base]
+    else:
+        bases = src_roots
+    for base in bases:
+        stem = base.joinpath(*parts)
+        for candidate in (stem.parent / f"{stem.name}.py", stem / "__init__.py") if parts else (stem / "__init__.py",):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _parse_module(path: Path) -> ast.Module | None:
+    """parse a source file, or ``None`` when it cannot be read or parsed.
+
+    :param path: source file
+    :ptype path: Path
+    :return: the parsed module
+    :rtype: ast.Module | None
+    """
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except OSError, SyntaxError:
+        return None
+
+
+def _defines_renderer(tree: ast.Module) -> bool:
+    """whether a module defines the renderer function at module level.
+
+    :param tree: parsed module
+    :ptype tree: ast.Module
+    :return: ``True`` when ``def table_def_for`` is a top-level statement
+    :rtype: bool
+    """
+    return any(
+        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == _RENDERER_FUNCTION
+        for node in tree.body
+    )
+
+
+def _renderer_definition(module_path: Path, src_roots: list[Path]) -> Path | None:
+    """follow a module that exposes the renderer to the module that DEFINES it.
+
+    A module that only re-exports the renderer (``from x import table_def_for``) is followed to
+    ``x``; the type map that matters is the one beside the function body that reads it.
+
+    :param module_path: source file the renderer was imported from
+    :ptype module_path: Path
+    :param src_roots: package source roots to resolve re-exports against
+    :ptype src_roots: list[Path]
+    :return: the defining module's source path, or ``None`` when the chain cannot be resolved
+    :rtype: Path | None
+    """
+    seen: set[Path] = set()
+    current: Path | None = module_path
+    while current is not None and current not in seen and len(seen) < _MAX_RENDERER_REEXPORTS:
+        seen.add(current)
+        tree = _parse_module(current)
+        if tree is None:
+            return None
+        if _defines_renderer(tree):
+            return current
+        binding = _import_bindings(tree).get(_RENDERER_FUNCTION)
+        if binding is None or binding.attr != _RENDERER_FUNCTION:
+            return None
+        current = _module_source(binding.module, binding.level, current, src_roots)
+    return None
+
+
+def _dotted_name(node: ast.expr) -> str | None:
+    """flatten ``a.b.c`` (a chain of attribute accesses on a name) into ``"a.b.c"``.
+
+    :param node: expression
+    :ptype node: ast.expr
+    :return: the dotted name, or ``None`` when the expression is not a plain name chain
+    :rtype: str | None
+    """
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        head = _dotted_name(node.value)
+        return None if head is None else f"{head}.{node.attr}"
+    return None
+
+
+def _is_render_call(func: ast.expr, bindings: dict[str, ImportBinding]) -> bool:
+    """whether a call's callee is the renderer, under any spelling the module can reach it by.
+
+    :param func: the call's ``func`` expression
+    :ptype func: ast.expr
+    :param bindings: the calling module's import bindings
+    :ptype bindings: dict[str, ImportBinding]
+    :return: ``True`` for ``table_def_for(...)``, an aliased ``f(...)`` imported as it, or ``m.table_def_for(...)``
+    :rtype: bool
+    """
+    if isinstance(func, ast.Name):
+        binding = bindings.get(func.id)
+        return func.id == _RENDERER_FUNCTION or (binding is not None and binding.attr == _RENDERER_FUNCTION)
+    return isinstance(func, ast.Attribute) and func.attr == _RENDERER_FUNCTION
+
+
+def _render_call_source(
+    func: ast.expr,
+    tree: ast.Module,
+    bindings: dict[str, ImportBinding],
+    migration: Path,
+    src_roots: list[Path],
+) -> Path | None:
+    """the source path of the module that defines the renderer a render call reaches.
+
+    :param func: the render call's ``func`` expression
+    :ptype func: ast.expr
+    :param tree: the parsed migration
+    :ptype tree: ast.Module
+    :param bindings: the migration's import bindings
+    :ptype bindings: dict[str, ImportBinding]
+    :param migration: the migration file
+    :ptype migration: Path
+    :param src_roots: package source roots to resolve imports against
+    :ptype src_roots: list[Path]
+    :return: the defining module, or ``None`` when it cannot be located
+    :rtype: Path | None
+    """
+    if isinstance(func, ast.Name):
+        binding = bindings.get(func.id)
+        if binding is None:
+            return migration if _defines_renderer(tree) and func.id == _RENDERER_FUNCTION else None
+        if binding.attr != _RENDERER_FUNCTION:
+            return None
+        source = _module_source(binding.module, binding.level, migration, src_roots)
+        return None if source is None else _renderer_definition(source, src_roots)
+    if not isinstance(func, ast.Attribute):
+        return None
+    owner = _dotted_name(func.value)
+    if owner is None:
+        return None
+    binding = bindings.get(owner)
+    if binding is None:
+        return None
+    if binding.attr is None:
+        source = _module_source(binding.module, binding.level, migration, src_roots)
+    else:
+        # ``from pkg import mod`` then ``mod.table_def_for``: the bound name is a submodule.
+        submodule = f"{binding.module}.{binding.attr}" if binding.module else binding.attr
+        source = _module_source(submodule, binding.level, migration, src_roots)
+    return None if source is None else _renderer_definition(source, src_roots)
+
+
+def _rendered_schema_sets(migration_roots: list[Path], src_roots: list[Path]) -> tuple[list[RenderSite], list[str]]:
+    """the schema collections migrations render, each paired with the renderer that renders it.
 
     Keyed on the render CALL SITE, not on module co-location: a migration that renders
-    ``for schema in COORDINATION_TABLE_SCHEMAS: ... table_def_for(schema)`` names that
-    collection, and only the tables inside it are covered by the renderer's type map. A fifth
-    table declared in the same module but left out of the rendered set is then still checked
-    against a SQL literal, which is the drift this gate exists for.
+    ``for schema in LEDGER_TABLE_SCHEMAS: ... table_def_for(schema)`` names that collection, and
+    only the tables inside it are covered by a type map. A table declared beside them but left
+    out of the rendered set is then still checked against a SQL literal, which is the drift this
+    gate exists for.
+
+    The type map that covers a collection is the one in the module that DEFINES the renderer the
+    loop calls, resolved from the migration's own import (``from x import table_def_for``, an
+    alias of it, ``import x`` + ``x.table_def_for``, or a relative import), following re-exports
+    to the definition. The module that declares the collection is irrelevant: the collection
+    and its renderer need not live together. A render call whose renderer cannot be located is
+    a violation, never a pass.
 
     :param migration_roots: package migration roots to walk
     :ptype migration_roots: list[Path]
-    :return: the module-level names iterated at a render call site
-    :rtype: set[str]
+    :param src_roots: package source roots to resolve renderer imports against
+    :ptype src_roots: list[Path]
+    :return: one site per (migration, collection, renderer), and a violation per unresolvable renderer
+    :rtype: tuple[list[RenderSite], list[str]]
     """
-    rendered: set[str] = set()
+    sites: list[RenderSite] = []
+    violations: list[str] = []
     for root in migration_roots:
         if not root.exists():
             continue
-        for path in root.rglob("*.py"):
-            try:
-                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            except OSError, SyntaxError:
+        for path in sorted(root.rglob("*.py")):
+            tree = _parse_module(path)
+            if tree is None:
                 continue
+            bindings = _import_bindings(tree)
             for loop in ast.walk(tree):
                 if not isinstance(loop, ast.For):
                     continue
                 if not isinstance(loop.target, ast.Name) or not isinstance(loop.iter, ast.Name):
                     continue
-                renders_the_loop_variable = any(
-                    isinstance(call, ast.Call)
-                    and isinstance(call.func, ast.Name)
-                    and call.func.id == _RENDERER_FUNCTION
-                    and any(isinstance(arg, ast.Name) and arg.id == loop.target.id for arg in call.args)
-                    for call in ast.walk(loop)
-                )
-                if renders_the_loop_variable:
-                    rendered.add(loop.iter.id)
-    return rendered
+                for call in ast.walk(loop):
+                    if not (
+                        isinstance(call, ast.Call)
+                        and _is_render_call(call.func, bindings)
+                        and any(isinstance(arg, ast.Name) and arg.id == loop.target.id for arg in call.args)
+                    ):
+                        continue
+                    renderer = _render_call_source(call.func, tree, bindings, path, src_roots)
+                    if renderer is None:
+                        violations.append(
+                            f"{path}:{call.lineno}: renders {loop.iter.id} through "
+                            f"{ast.unparse(call.func)}, but the module defining that renderer cannot be "
+                            f"resolved from this migration's imports, so its {_RENDERER_TYPE_MAP} cannot "
+                            f"be checked"
+                        )
+                        continue
+                    sites.append(RenderSite(migration=path, collection=loop.iter.id, renderer=renderer))
+    return (sites, violations)
 
 
 def _renderer_maps_datetimetz_correctly(module: ast.Module) -> bool:
@@ -715,41 +960,50 @@ def _tables_in_rendered_sets(tree: ast.Module, rendered_sets: set[str]) -> set[s
 def _rendered_tables(src_roots: list[Path], migration_roots: list[Path]) -> tuple[set[str], list[str]]:
     """tables whose DDL a migration renders from their own schema, and any renderer violations.
 
-    A rendered table's columns are checked through the renderer's type map rather than through a
-    SQL literal, so a renderer with a wrong or missing map fails here instead of silently
-    exempting every table it renders.
+    A rendered table's columns are checked through the type map of the renderer its migration
+    actually calls, rather than through a SQL literal, so a renderer with a wrong or missing map
+    fails here -- naming every table it renders -- instead of silently exempting them, and a
+    render call whose renderer cannot be resolved fails too.
 
     :param src_roots: package source roots to walk
     :ptype src_roots: list[Path]
     :param migration_roots: package migration roots to walk
     :ptype migration_roots: list[Path]
-    :return: rendered table names, and violation messages for bad renderers
+    :return: rendered table names, and violation messages for bad or unresolvable renderers
     :rtype: tuple[set[str], list[str]]
     """
     rendered: set[str] = set()
-    violations: list[str] = []
-    rendered_sets = _rendered_schema_sets(migration_roots)
-    if not rendered_sets:
+    sites, violations = _rendered_schema_sets(migration_roots, src_roots)
+    if not sites:
         return (rendered, violations)
+    collections_by_renderer: dict[Path, set[str]] = {}
+    migrations_by_renderer: dict[Path, set[Path]] = {}
+    for site in sites:
+        collections_by_renderer.setdefault(site.renderer, set()).add(site.collection)
+        migrations_by_renderer.setdefault(site.renderer, set()).add(site.migration)
+    modules: list[ast.Module] = []
     for src_root in src_roots:
         if not src_root.exists():
             continue
-        for path in src_root.rglob("*.py"):
-            try:
-                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            except OSError, SyntaxError:
-                continue
-            tables = _tables_in_rendered_sets(tree, rendered_sets)
-            if not tables:
-                continue
-            if not _renderer_maps_datetimetz_correctly(tree):
-                violations.append(
-                    f"{path}: declares {len(tables)} table(s) a migration renders "
-                    f"({', '.join(sorted(tables))}), but its {_RENDERER_TYPE_MAP} does not map "
-                    f"DATETIMETZ_TYPE to {_EXPECTED_SQL_TYPE['DATETIMETZ_TYPE']}"
-                )
-                continue
-            rendered |= tables
+        for path in sorted(src_root.rglob("*.py")):
+            tree = _parse_module(path)
+            if tree is not None:
+                modules.append(tree)
+    for renderer, collections in sorted(collections_by_renderer.items()):
+        tables: set[str] = set()
+        for tree in modules:
+            tables |= _tables_in_rendered_sets(tree, collections)
+        renderer_tree = _parse_module(renderer)
+        if renderer_tree is None or not _renderer_maps_datetimetz_correctly(renderer_tree):
+            migrations = ", ".join(sorted(m.name for m in migrations_by_renderer[renderer]))
+            violations.append(
+                f"{renderer}: renders {len(tables)} table(s) for {migrations} "
+                f"({', '.join(sorted(tables)) or 'none resolved'}; via {', '.join(sorted(collections))}), "
+                f"but its {_RENDERER_TYPE_MAP} does not map DATETIMETZ_TYPE to "
+                f"{_EXPECTED_SQL_TYPE['DATETIMETZ_TYPE']}"
+            )
+            continue
+        rendered |= tables
     return (rendered, violations)
 
 
@@ -991,3 +1245,148 @@ class TestColumnTypeAlignmentWalker:
         path.write_text("side_table:date_legacy\n", encoding="utf-8")
         with pytest.raises(ValueError, match="rationale"):
             parse_column_exemptions(path)
+
+
+# ---------------------------------------------------------------------------
+# rendered-migration renderer resolution self-tests
+# ---------------------------------------------------------------------------
+
+_LEDGER_SCHEMAS_MODULE = (
+    "from x import Column, TableSchema, DATETIMETZ_TYPE\n"
+    "class LedgerCollection:\n"
+    "    schema = TableSchema(name='ledger', columns=[Column('date_created', DATETIMETZ_TYPE)])\n"
+    "LEDGER_SCHEMAS = (LedgerCollection.schema,)\n"
+)
+
+
+def _renderer_module(sql_type: str | None) -> str:
+    """source for a module defining the renderer, with ``DATETIMETZ_TYPE`` mapped to ``sql_type``.
+
+    :param sql_type: the SQL type the map sends ``DATETIMETZ_TYPE`` to; ``None`` declares no map
+    :ptype sql_type: str | None
+    :return: module source
+    :rtype: str
+    """
+    type_map = "" if sql_type is None else f"_DDL_TYPES = {{DATETIMETZ_TYPE: {sql_type!r}}}\n"
+    return f"from x import DATETIMETZ_TYPE\n{type_map}def table_def_for(schema):\n    return schema\n"
+
+
+def _migration_module(import_line: str, call: str = "table_def_for") -> str:
+    """source for a migration that renders ``LEDGER_SCHEMAS`` through ``call``.
+
+    :param import_line: how the migration imports its renderer
+    :ptype import_line: str
+    :param call: the callee spelling inside the render loop
+    :ptype call: str
+    :return: module source
+    :rtype: str
+    """
+    return (
+        "from pkg.schemas import LEDGER_SCHEMAS\n"
+        f"{import_line}\n"
+        "async def create(store):\n"
+        "    for schema in LEDGER_SCHEMAS:\n"
+        f"        table = {call}(schema)\n"
+    )
+
+
+class TestRenderedMigrationResolution:
+    """the type map checked for a rendered collection is the renderer's, wherever that renderer lives."""
+
+    @staticmethod
+    def _tree(tmp_path: Path, renderer: str, migration: str) -> tuple[list[Path], list[Path]]:
+        """lay out a source root whose collection, renderer and migration are three modules.
+
+        :param tmp_path: pytest temp dir
+        :ptype tmp_path: Path
+        :param renderer: source of ``pkg/render.py``
+        :ptype renderer: str
+        :param migration: source of ``pkg/migrations/v001_create.py``
+        :ptype migration: str
+        :return: the source roots and migration roots to walk
+        :rtype: tuple[list[Path], list[Path]]
+        """
+        src = tmp_path / "src"
+        pkg = src / "pkg"
+        migrations = pkg / "migrations"
+        migrations.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "schemas.py").write_text(_LEDGER_SCHEMAS_MODULE, encoding="utf-8")
+        (pkg / "render.py").write_text(renderer, encoding="utf-8")
+        (migrations / "__init__.py").write_text("", encoding="utf-8")
+        (migrations / "v001_create.py").write_text(migration, encoding="utf-8")
+        return ([src], [migrations])
+
+    def test_renderer_in_another_module_with_a_correct_map_passes(self, tmp_path: Path) -> None:
+        """the collection's own module has no map; the renderer's correct map covers its tables."""
+        src_roots, migration_roots = self._tree(
+            tmp_path, _renderer_module("timestamptz"), _migration_module("from pkg.render import table_def_for")
+        )
+        assert _rendered_tables(src_roots, migration_roots) == ({"ledger"}, [])
+
+    @pytest.mark.parametrize(
+        ("import_line", "call"),
+        [
+            ("import pkg.render", "pkg.render.table_def_for"),
+            ("import pkg.render as render", "render.table_def_for"),
+            ("from pkg import render", "render.table_def_for"),
+            ("from pkg.render import table_def_for as render_table", "render_table"),
+            ("from ..render import table_def_for", "table_def_for"),
+        ],
+    )
+    def test_every_import_spelling_resolves_to_the_renderer(self, tmp_path: Path, import_line: str, call: str) -> None:
+        """module imports, aliases and relative imports all reach the defining module."""
+        src_roots, migration_roots = self._tree(
+            tmp_path, _renderer_module("timestamptz"), _migration_module(import_line, call)
+        )
+        sites, violations = _rendered_schema_sets(migration_roots, src_roots)
+        assert violations == []
+        assert [(s.collection, s.renderer) for s in sites] == [("LEDGER_SCHEMAS", src_roots[0] / "pkg" / "render.py")]
+
+    def test_a_re_export_is_followed_to_the_definition(self, tmp_path: Path) -> None:
+        """importing the renderer through a module that re-exports it checks the defining module's map."""
+        src_roots, migration_roots = self._tree(
+            tmp_path, _renderer_module("timestamp"), _migration_module("from pkg.facade import table_def_for")
+        )
+        (src_roots[0] / "pkg" / "facade.py").write_text(
+            "from pkg.render import table_def_for\n_DDL_TYPES = {DATETIMETZ_TYPE: 'timestamptz'}\n", encoding="utf-8"
+        )
+        rendered, violations = _rendered_tables(src_roots, migration_roots)
+        assert rendered == set()
+        assert len(violations) == 1
+        assert "render.py" in violations[0]
+
+    @pytest.mark.parametrize("sql_type", ["timestamp", None])
+    def test_renderer_in_another_module_with_a_wrong_or_missing_map_fails(
+        self, tmp_path: Path, sql_type: str | None
+    ) -> None:
+        """a wrong or absent map fails, names the renderer and every table, and exempts none of them."""
+        src_roots, migration_roots = self._tree(
+            tmp_path, _renderer_module(sql_type), _migration_module("from pkg.render import table_def_for")
+        )
+        rendered, violations = _rendered_tables(src_roots, migration_roots)
+        assert rendered == set()
+        assert len(violations) == 1
+        assert str(src_roots[0] / "pkg" / "render.py") in violations[0]
+        assert "ledger" in violations[0]
+        assert _RENDERER_TYPE_MAP in violations[0]
+
+    @pytest.mark.parametrize(
+        ("import_line", "call"),
+        [
+            ("from pkg.missing import table_def_for", "table_def_for"),
+            ("import pkg.missing as render", "render.table_def_for"),
+            ("", "table_def_for"),
+            ("from pkg.schemas import table_def_for", "table_def_for"),
+        ],
+    )
+    def test_an_unresolvable_renderer_fails(self, tmp_path: Path, import_line: str, call: str) -> None:
+        """a render call whose defining module cannot be found fails loudly instead of passing."""
+        src_roots, migration_roots = self._tree(
+            tmp_path, _renderer_module("timestamptz"), _migration_module(import_line, call)
+        )
+        rendered, violations = _rendered_tables(src_roots, migration_roots)
+        assert rendered == set()
+        assert len(violations) == 1
+        assert "v001_create.py" in violations[0]
+        assert "cannot be resolved" in violations[0]

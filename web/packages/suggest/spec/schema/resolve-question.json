@@ -1,0 +1,31 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "A resolve question, as a client sends it",
+ "type": "object",
+ "required": [
+  "v",
+  "ask",
+  "text"
+ ],
+ "properties": {
+  "v": {
+   "const": 1
+  },
+  "ask": {
+   "const": "resolve"
+  },
+  "text": {
+   "type": "string",
+   "maxLength": 256
+  },
+  "kinds": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "context": {
+   "type": "object"
+  }
+ }
+}

@@ -1,0 +1,30 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "A failure, as an answerer sends it",
+ "type": "object",
+ "required": [
+  "error"
+ ],
+ "properties": {
+  "error": {
+   "type": "object",
+   "required": [
+    "code"
+   ],
+   "properties": {
+    "code": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 64
+    },
+    "message": {
+     "type": "string"
+    },
+    "retry_after_ms": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  }
+ }
+}
