@@ -3180,3 +3180,70 @@ async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_
     # and it answers: the full it loaded holds the table's rows
     assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
     await folds.close()
+
+
+# --- a trickle-written state's part keeps up with the log (Pace 2026-12-02, option A, fold side) ---------------------
+# A fold round folds a state only once its deltas reach half its part (decision 10), and the quiet pass moved a full
+# only when nothing of the table was written after its floor. A state written a row at a time never reached half, its
+# table always had a write after the floor, so its part kept a version the log's retention passed: every copy starting
+# from that full was judged aged_out (dev 2026-12-02).
+
+
+def _floor_seq(root: Path, table: str) -> int:
+    manifest = current_full_manifest(root)
+    assert manifest is not None
+    entry = manifest.tables[table]
+    return min(int(version.rpartition(":")[2]) for version in (entry.version, *(part.version for part in entry.parts)))
+
+
+async def test_a_trickle_written_states_part_never_falls_behind_the_logs_retention(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a state written below half its part each commit (decision 10 never folds it) keeps its part's version
+    while the log moves on and its retention passes that version: the table's floor ages out, and a copy starting from
+    the full waits for a recovery. The quiet pass folds such a state from the volume once its part is in the older half
+    of the log's window, so the table's lowest part version stays inside the log."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.version = 13
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+
+    async def commit(rows: Sequence[Mapping[str, Any]]) -> str:
+        file = writer.save(rows)
+        first = rows[0]
+        token = await source.advance_with_change(
+            "votes", [ChangedRow(ids=[first["state"], str(first["geo_id"])])], delta_file=file
+        )
+        folds.committed({"votes": file}, {"votes": token}, version=writer.version, in_flight_from=None)
+        await folds.wait()
+        return token
+
+    # state B grown to 2,000 rows (folded: past half its part), so a row's commit is far under half of it
+    await commit(_votes("GA", range(2000), 4))
+    # state A written past half its part: folded at its round
+    written = await commit(_votes("TX", range(5), 9))
+    tx = _part(tmp_path, "votes", "state:TX")
+    assert tx is not None and tx.version == written, "state A folded"
+    ga = _part(tmp_path, "votes", "state:GA")
+    assert ga is not None
+    for window in range(4):
+        for each in range(6):
+            await source.advance_with_change("elsewhere", [ChangedRow(ids=[f"w{window}e{each}"])])
+        # state B: one row, far under half its part's 2,000
+        await commit(_votes("GA", range(window, window + 1), 50 + window))
+        state = await log.state()
+        assert state is not None
+        log.age_out(state.last_seq - 4)  # retention takes the window's older records
+        state = await log.state()
+        assert state is not None
+        floor = _floor_seq(tmp_path, "votes")
+        assert floor >= state.first_seq, (
+            f"window {window}: the full's lowest part version {floor} fell behind the log's oldest epoch "
+            f"{state.first_seq}: a copy starting from it is judged aged_out"
+        )
+    assert l3.statements == Counter({"votes": 1, "runs": 1}), "the start's reads alone: the pass reads no L3"
+    held = {(row["state"], row["geo_id"]): row["votes"] for row in _held(tmp_path, "votes")}
+    assert [held[("GA", geo)] for geo in range(4)] == [50, 51, 52, 53], "state B's trickle folded into its part"
+    await folds.close()
