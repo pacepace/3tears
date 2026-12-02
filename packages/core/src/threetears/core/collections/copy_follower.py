@@ -2444,6 +2444,9 @@ class CopyFollower:
         #: by table, the writer's last answer to the ask for the states a wait past the held cap reloads
         #: (:meth:`_ask_for_states`): read-only, replaced whole, logged only when it changes
         self._states_asked: Mapping[str, str] = frozen()
+        #: by table, the lost-log wait the writer was asked to recover it for (:meth:`_ask_for_recovery`): one ask a
+        #: wait. Read-only, replaced whole, the owner's
+        self._recovery_asked: Mapping[str, _FullAfter] = frozen()
         #: each table's mark the copy holds every key of, at or below it: what a checkpoint of the copy records. A table
         #: whose keys a write in progress holds (left pending) keeps the mark it was last current at, so a start from
         #: that checkpoint walks the log from there and hears those keys again
@@ -3391,6 +3394,7 @@ class CopyFollower:
                 )
                 if not done:
                     await self._ask_for_states(table)
+                    await self._ask_for_recovery(table)
                 return done
             except asyncio.CancelledError:
                 raise
@@ -3579,6 +3583,37 @@ class CopyFollower:
                 "a copy waiting for the full of the states it held past its cap asked the writer to fold them",
                 extra={"extra_data": {"table": table, "states": len(states), "at": after.token, "answer": answer}},
             )
+
+    async def _ask_for_recovery(self, table: str) -> None:
+        """ask the writer, once a wait, to recover now a table whose epoch log the copy cannot walk from its mark
+        (:meth:`_wait_for_recovery`), through the ask for its full
+        (:meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.full`): the writer's fold judges its
+        full against the log at once (``DeltaFolds.full_owed``) and recovers a table whose floor the log aged past. An
+        answer the copy can wait out (``no_writer``, ``failed``) is asked again at the next look. Never L3.
+
+        Why (dev 2026-12-02): a copy started from the volume while the writer's full of a quiet table had a floor the
+        log's retention passed was judged ``aged_out``, and waited for the writer's next quiet pass (a quarter of the
+        log's retention) to recover it: calls opened ~19 min after the pod started.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        asks = self._recreate
+        after = self._states[table].full_after
+        if not isinstance(asks, _FullRecreate) or after is None or after.why != "lost epoch log":
+            return
+        if self._recovery_asked.get(table) == after:
+            return
+        answer = await self._ask_full(asks, table)
+        if answer.partition(":")[0] in ("no_writer", "failed"):
+            return
+        self._recovery_asked = with_entry(self._recovery_asked, table, after)
+        log.warning(
+            "a copy that cannot walk a table's epoch log from its mark asked the writer to recover it now",
+            extra={"extra_data": {"table": table, "full_after": after.token, "answer": answer}},
+        )
 
     async def _past_floor(self, table: FollowedTable, batches: Sequence[Any], floor: str, after: _FullAfter) -> Any:
         """the keys heard of a table while it waited, at the epochs the full it reloaded from does not hold: applied

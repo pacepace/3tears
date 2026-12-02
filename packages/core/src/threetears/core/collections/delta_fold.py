@@ -1396,6 +1396,13 @@ class DeltaFolds:
             raise KeyError(table)
         lacking = await self.lacking()
         if table not in lacking:
+            if self.started:
+                # the full holds the table, but a copy asks for it only while it waits: a copy whose mark the log
+                # aged past (CopyFollower._ask_for_recovery) waits for a recovered full. The quiet pass runs now, not
+                # at its interval, and owes a recovery of a table whose floor the log's retention passed. Why (dev
+                # 2026-12-02): that copy waited for the interval's pass (a quarter of the retention), ~19 min. Cost:
+                # one pass a copy's ask, never per change: the log's state and newest epochs (NATS, by key), no L3
+                self._post(_Quiet())
             return False
         if self.started:
             self._post(_Recheck())
