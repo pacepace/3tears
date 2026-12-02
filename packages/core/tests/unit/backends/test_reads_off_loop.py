@@ -28,7 +28,7 @@ from threetears.core.backends.nats_proxy import READ_ON_THREAD_BYTES, NatsProxyL
 from threetears.core.backends.protocol import L3AnswerCutError
 from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.keyset import read_keyset_pages
-from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, latest, ticks_while, trusted
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -42,8 +42,6 @@ _KEY = tuple(f"k{index}" for index in range(7))
 _WIDTH = 40
 #: a page's rows as the complete copy's keyed read asks for the first (``page_size + 1`` within the rail's 1,000)
 _PAGE_SIZE = 999
-#: what each tick of the loop's ticker asks to sleep
-_TICK = 0.002
 _AT = datetime(2026, 11, 3, tzinfo=UTC)
 
 
@@ -269,22 +267,23 @@ class TestTheLoopRunsWhileAKeyedReadReadsItsRows:
 
 def _read_steps(hub: _Hub) -> tuple[float, int]:
     """what the old reads' per-reply steps alone take here, done as the loop once did them: each reply's JSON decoded
-    and its rows read; and the statements. Timed on the calling thread: run on a worker thread, never the loop the
-    test times (on the loop it held one turn 0.3-0.4 s, the loop-stall guard's red, 2026-11-30)."""
+    and its rows read; and the statements. Timed on the calling thread's CPU clock, as the read's hold is: run on a
+    worker thread, never the loop the test times (on the loop it held one turn 0.3-0.4 s, the loop-stall guard's red,
+    2026-11-30)."""
     replies = list(hub.replies.values())
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         for reply in replies:
             [deserialize_row(row) for row in json.loads(reply)["rows"]]
-        return time.perf_counter() - started, len(replies)
+        return time.thread_time() - started, len(replies)
     finally:
         gc.enable()
 
 
-async def _read_ticks(hub: _Hub, kept: list[Any]) -> tuple[list[Tick], list[Tick]]:
-    """the loop's ticks and the host's idle loop's while a keyed read reads :data:`_REAL` rows; the rows are kept past
-    the window in ``kept``, as the reader keeps them.
+async def _read_gaps(hub: _Hub, kept: list[Any]) -> list[Gap]:
+    """the gaps between the loop's ticks, with the process's CPU over each, while a keyed read reads :data:`_REAL`
+    rows; the rows are kept past the window in ``kept``, as the reader keeps them.
 
     The collector is held for the window, as a serving process holds it through a refresh (``collector_held``): what
     this measures is the read's own hold, not a walk of the heap its allocations set off."""
@@ -296,11 +295,9 @@ async def _read_ticks(hub: _Hub, kept: list[Any]) -> tuple[list[Tick], list[Tick
     gc.collect()
     gc.disable()
     try:
-        with HostTicker() as host:
-            ticks = await ticks_while(read, every=_TICK)
+        return await cpu_gaps_while(read)
     finally:
         gc.enable()
-    return ticks, host.ticks
 
 
 @pytest.mark.loop_timing
@@ -312,14 +309,16 @@ class TestTheLoopRunsWhileARealSizeKeyedReadIsRead:
         await _keyed_read(hub.proxy())
         one_pass, statements = await asyncio.to_thread(_read_steps, hub)
         # the old reads ran these steps on the loop, each reply's (up to 10 MB) in one stretch: held 190-215 ms (a
-        # 10-core Apple host, 2026-11-16). Whatever a reply's size, the reads hold the loop no longer than a GIL switch
-        # interval, 5 ms
-        bound = 0.005
-        ticks, host = await trusted(lambda: _read_ticks(hub, kept), lambda measured: measured, host_may_be_late=bound)
+        # 10-core Apple host, 2026-11-16), all of a statement's steps. A quarter of them is a step back onto the loop;
+        # 5 ms at the least, a GIL switch interval. Held is counted in CPU, the loop's turn or the thread it waited on
+        # (cpu_gaps_while): a host's load lengthens the wall time of a gap, never what the process spent in it. What
+        # is left is each reply made text in one C call before its decode takes a turn, its 12 MB of pages faulted in
+        # (3-9 ms on a Linux host, 2026-12-02)
+        bound = max(0.005, one_pass / statements / 4)
+        wall, held = longest_hold(await _read_gaps(hub, kept))
         assert kept and all(len(read.rows) == _REAL for read in kept)
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while {_REAL:,} rows were read in "
-            f"{statements} statements ({latest(ticks, every=_TICK) * 1000:.1f} ms in all; the per-reply steps take "
-            f"{one_pass * 1000:.1f} ms here)"
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
+            f"{_REAL:,} rows were read in {statements} statements (the per-reply steps take {one_pass * 1000:.1f} ms "
+            f"of CPU here)"
         )

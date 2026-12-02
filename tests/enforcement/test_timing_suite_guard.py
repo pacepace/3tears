@@ -112,11 +112,15 @@ import asyncio
 import pytest
 
 from threetears.core.testing.calibrate import best_cpu_seconds, best_seconds
-from threetears.core.testing.loop_lateness import turn_holds
+from threetears.core.testing.loop_lateness import cpu_gaps_while, turn_holds
 
 
 async def _nothing():
     return None
+
+
+def test_an_unmarked_hold_bound():
+    asyncio.run(cpu_gaps_while(_nothing))
 
 
 def test_an_unmarked_turn_bound():
@@ -159,6 +163,11 @@ def test_a_marked_turn_bound():
 
 
 @pytest.mark.loop_timing
+def test_a_marked_hold_bound():
+    asyncio.run(cpu_gaps_while(_nothing))
+
+
+@pytest.mark.loop_timing
 class TestMarked:
     def test_a_best_of_n(self):
         asyncio.run(best_seconds(_nothing))
@@ -169,7 +178,8 @@ class TestMarked:
 
 
 def test_only_a_test_that_times_apart_may_bound_its_own_time_on_the_host(pytester: pytest.Pytester) -> None:
-    """Flips if an unmarked test may time a loop turn (turn_holds, in its body or a fixture), a best-of-N
+    """Flips if an unmarked test may time a loop turn (turn_holds, in its body or a fixture), a loop's holds
+    (cpu_gaps_while), a best-of-N
     (best_seconds) or a CPU bound on a real clock (best_cpu_seconds), an integration test as much as a unit one, or if
     a marked test, or best_cpu_seconds on a scripted clock, may not."""
     pytester.makeconftest('pytest_plugins = ["tests.timing_suite"]')
@@ -183,6 +193,7 @@ def test_only_a_test_that_times_apart_may_bound_its_own_time_on_the_host(pyteste
     }
     expected = {
         "test_an_unmarked_turn_bound": "turn_holds()",
+        "test_an_unmarked_hold_bound": "cpu_gaps_while()",
         "test_an_unmarked_fixture_that_times_turns": "turn_holds()",
         "test_an_unmarked_best_of_n": "best_seconds()",
         "test_an_unmarked_cpu_bound": "best_cpu_seconds()",
@@ -196,6 +207,7 @@ def test_only_a_test_that_times_apart_may_bound_its_own_time_on_the_host(pyteste
     assert sorted(report.nodeid.rsplit("::", 1)[-1] for report in passed) == [
         "test_a_best_of_n",
         "test_a_cpu_bound",
+        "test_a_marked_hold_bound",
         "test_a_marked_turn_bound",
         "test_a_scripted_cpu_clock",
     ]

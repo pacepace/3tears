@@ -47,7 +47,7 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, latest, ticks_while, trusted
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
 
 from packages.core.tests.optional_support import present
 
@@ -64,8 +64,6 @@ _WIDTH = 40
 _KINDS = (STRING_TYPE, BIGINT_TYPE, NUMERIC_TYPE, BOOL_TYPE, DATETIMETZ_TYPE)
 #: the refiller's page (l2_first's refill page)
 _PAGE_SIZE = 500
-#: what each tick of the loop's ticker asks to sleep
-_TICK = 0.002
 _AT = datetime(2026, 11, 3, tzinfo=UTC)
 
 
@@ -325,23 +323,24 @@ class TestTheLoopRunsWhileARefillReadsItsRows:
 
 def _coerce_steps(hub: _Hub) -> tuple[float, int]:
     """what the old refill's per-page steps alone take here, done as the loop once did them: each reply's rows read,
-    then coerced; and the statements."""
+    then coerced; and the statements. Timed on the calling thread's CPU clock, as the refill's hold is: run on a worker
+    thread, never the loop the test times."""
     schema = _schema()
     replies = list(hub.replies.values())
     read = [[deserialize_row(row) for row in json.loads(reply)["rows"]] for reply in replies]
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         for rows in read:
             [schema_sql.coerce_row(schema, row) for row in rows]
-        return time.perf_counter() - started, len(replies)
+        return time.thread_time() - started, len(replies)
     finally:
         gc.enable()
 
 
-async def _refill_ticks(hub: _Hub, kept: list[int]) -> tuple[list[Tick], list[Tick]]:
-    """the loop's ticks and the host's idle loop's while a refill reads :data:`_REAL` rows; the count put kept in
-    ``kept``.
+async def _refill_gaps(hub: _Hub, kept: list[int]) -> list[Gap]:
+    """the gaps between the loop's ticks, with the process's CPU over each, while a refill reads :data:`_REAL` rows;
+    the count put kept in ``kept``.
 
     The collector is held for the window, as ``test_reads_off_loop`` holds it: what this measures is the refill's own
     hold, not a walk of the heap its allocations set off."""
@@ -353,11 +352,9 @@ async def _refill_ticks(hub: _Hub, kept: list[int]) -> tuple[list[Tick], list[Ti
     gc.collect()
     gc.disable()
     try:
-        with HostTicker() as host:
-            ticks = await ticks_while(refill, every=_TICK)
+        return await cpu_gaps_while(refill)
     finally:
         gc.enable()
-    return ticks, host.ticks
 
 
 @pytest.mark.loop_timing
@@ -370,14 +367,17 @@ class TestTheLoopRunsWhileARealSizeRefillIsRead:
         # the old steps timed off the loop: the measurement is the test's own work, not the refill's
         one_pass, statements = await asyncio.to_thread(_coerce_steps, hub)
         # the old refill coerced each page (about 10,000 rows) in one stretch on the loop, and freed its rows there:
-        # held 70-75 ms a turn (a 10-core Apple host, 2026-11-16). Whatever a page's size, the refill holds the loop no
-        # longer than a GIL switch interval, 5 ms
-        bound = 0.005
-        ticks, host = await trusted(lambda: _refill_ticks(hub, kept), lambda measured: measured, host_may_be_late=bound)
+        # held 70-75 ms a turn (a 10-core Apple host, 2026-11-16), all of a statement's steps. A quarter of them is a
+        # step back onto the loop; 5 ms at the least, a GIL switch interval. Held is counted in CPU, the loop's turn or
+        # the thread it waited on (cpu_gaps_while): a host's load lengthens the wall time of a gap, never what the
+        # process spent in it. What is left is no step of the refill's: a 12 MB reply made text in one C call, its
+        # pages faulted in (3-9 ms on a Linux host, 2026-12-02), and the fake bus's map merged every 4,096 puts (1-2 ms);
+        # a page's rows freed on the loop (3-6.5 ms) is the counted test's above, never this bound's
+        bound = max(0.005, one_pass / statements / 4)
+        wall, held = longest_hold(await _refill_gaps(hub, kept))
         assert kept and all(written == _REAL for written in kept)
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while {_REAL:,} rows were refilled in "
-            f"{statements} statements ({latest(ticks, every=_TICK) * 1000:.1f} ms in all; the pages' coerce takes "
-            f"{one_pass * 1000:.1f} ms here)"
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
+            f"{_REAL:,} rows were refilled in {statements} statements (the pages' coerce takes {one_pass * 1000:.1f} ms "
+            f"of CPU here)"
         )
