@@ -22,6 +22,7 @@ pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
+import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from packages.core.tests.unit.collections.test_copy_start_budget import (  # noqa: E402
     _FIRST_RUN,
@@ -268,3 +269,117 @@ async def test_edits_still_merge_and_a_cleared_prefix_still_deletes_beside_whole
         truth = _sorted(night.truth[table], table)
         assert held[table].num_rows == truth.num_rows, f"{table}: {held[table].num_rows} rows, L3 {truth.num_rows}"
         assert held[table].equals(truth), f"{table}: the copy holds other rows than L3"
+
+
+class _SweptOnceStaged:
+    """the volume losing each delta file just after the catch-up staged it by name, before the apply reads it (a fold
+    and the cleanup after it, between the stage and the apply); the writer, asked, writes it back."""
+
+    def __init__(self, copy: Any) -> None:
+        self.stage = copy.stage_delta_file
+        self.swept: dict[Path, bytes] = {}
+        self.asked: list[str] = []
+
+    def stage_delta_file(self, stage: str, table: str, path: Path, **kwargs: Any) -> int:
+        rows = int(self.stage(stage, table, path, **kwargs))
+        if path not in self.swept:
+            self.swept[path] = path.read_bytes()
+            path.unlink()
+        return rows
+
+    async def recreate(self, table: str, file: str, epoch: str) -> str:
+        self.asked.append(file)
+        for path, raw in self.swept.items():
+            if path.name == Path(file).name and not path.exists():
+                await asyncio.to_thread(path.write_bytes, raw)
+                return "recreated"
+        return "present"
+
+
+async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_read_again_and_every_row_lands(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a delta file staged by name (applied as it is) that leaves the volume before the apply reads it fails
+    every pass after (its stage kept and the apply tried again on a file that is gone) instead of the stages being
+    forgotten and the change read again, waited for until the writer writes the file back; or if a reader meanwhile
+    sees a state's new run partly applied, or the copy ends holding other rows than L3."""
+    # the wait for the lost file looks again at once, not every few seconds
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01)
+    night = _Night(_volume)
+    before = _sorted(night.truth[_LSF], _LSF)
+    night.new_runs()
+    after = _sorted(night.truth[_LSF], _LSF)
+    l3 = _L3()
+    shared = SharedCopy(list(_TABLES), rules=dict(_RULES))
+    swept = _SweptOnceStaged(shared.copy)
+    monkeypatch.setattr(shared.copy, "stage_delta_file", swept.stage_delta_file)
+    registry = CollectionRegistry()
+    for table in _TABLES:
+        registry.follow_generation(table.name)
+    follower = CopyFollower(
+        registry,
+        list(_TABLES),
+        shared.copy,
+        l3,
+        settled=night.lock.settled,
+        generation=night.log.current,
+        changes=night.log,
+        page_size=50_000,
+        stamp_table="scope_epochs",
+        fulls=VolumeFulls(night.volume, list(_TABLES), poll_seconds=0.05),
+        drift_workers=COPY_WORKERS,
+        queries=shared.queries,
+        recreate=swept.recreate,
+    )
+
+    def held() -> Any:
+        current = shared.store.current
+        assert current is not None
+        with read_version(shared.store.root, current.name) as mapped:
+            return _sorted(mapped.tables[_LSF], _LSF)
+
+    def by_state(rows: Any) -> dict[str, Any]:
+        return {
+            _state(state): rows.filter(pc.equal(rows.column("state"), _state(state))).combine_chunks()
+            for state in range(_STATES)
+        }
+
+    lost: list[str] = []
+    seen: list[Any] = []
+    try:
+        follower.register()
+        await shared.started()
+        await follower.start()
+        for _ in range(200):
+            try:
+                caught = await follower.catch_up()
+            except Exception as exc:  # noqa: BLE001 -- the pass the lost file failed: said, then the next pass
+                lost.append(f"{type(exc).__name__}: {exc}")
+                seen.append(await asyncio.to_thread(held))
+                continue
+            seen.append(await asyncio.to_thread(held))
+            status = follower.status()
+            if (
+                caught
+                and not isinstance(status.stamp, PartialStamp)
+                and getattr(status.stamp, "epochs", None) == night.lock.epochs
+                and not status.pending
+                and not status.waiting_for_full
+                and not status.waiting_for_file
+            ):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError(f"not current after the file left the volume: {follower.status()}; passes {lost}")
+    finally:
+        follower.stop()
+        await shared.close()
+    assert swept.swept, "no delta file was staged by name"
+    assert lost and all("staged by name left the volume" in line for line in lost), lost
+    assert swept.asked, "the writer was never asked for the lost file"
+    assert l3.statements == 0
+    old, new = by_state(before), by_state(after)
+    for version in seen:
+        for state, rows in by_state(version).items():
+            assert rows.equals(old[state]) or rows.equals(new[state]), f"{state}: a new run served partly applied"
+    assert seen[-1].equals(after), "the copy holds other rows than L3"
