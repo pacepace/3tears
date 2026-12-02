@@ -52,6 +52,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     ChangedRow,
     EpochChange,
     EpochWalk,
+    quiet_pass_interval,
     walk_by_count,
 )
 from threetears.core.collections.noted_keys import NotedKeysCursor, NotedKeysPage  # noqa: E402
@@ -3112,4 +3113,141 @@ async def test_an_idle_writer_keeps_its_quiet_fulls_inside_the_retention_on_the_
     assert l3.statements == Counter({"votes": 1, "runs": 1}), "the pass reads no L3"
     await _retention_passes(bus, stamp)
     await _copy_current_from_full(bus, tmp_path, "votes")
+    await folds.close()
+
+
+# --- a copy starting past the retention never waits for the writer's quiet pass (dev 2026-12-02) --------------------
+# A copy started from the volume while a running writer's full of a quiet table had a floor the log's retention had
+# passed (mark 140180, log aged past it): the registry judged it aged_out, CopyFollower._wait_for_recovery waited for a
+# recovered full, and the writer recovered the table only at its next quiet pass (DeltaFolds._quiet_passes, every
+# quiet_pass_interval = retention / 4). Calls opened about 19 minutes after the pod started; prod 0.96.1 logs show the
+# same aged_out.
+
+
+async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_current_without_a_quiet_pass(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy starting from the volume, while a running writer's full of a quiet table has a floor the epoch
+    log's retention already passed, has to wait for the writer's next quiet pass before the table is current.
+
+    Arranged: the writer started and stamped its fulls at the log's head; then other tables' writes moved the log on
+    and retention took every record past that stamp, with no fold round and no quiet pass between (the interval is
+    10 s). A copy then starts: it loads the full (its mark the full's floor, as CopyFollower._load_full adopts it) and
+    catches up; judged aged_out, it asks the writer once for the table's full (CopyFollower._ask_for_recovery, served
+    by DeltaFolds.full_owed) and waits for a full it can walk from, as CopyFollower._wait_for_recovery does. The
+    contract: the table is current, and answers, within a bound far under the quiet pass interval."""
+    retention = timedelta(seconds=40)
+    bus, source = await _aged_out_log(retention)
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    await folds.wait()
+    stamp = await _head(bus)
+    assert await _versions(tmp_path, "votes") == {stamp}, "the writer's start stamped its full at the log's head"
+    state = await bus.change_log(EPOCH_CHANGES_BUCKET).state()
+    interval = quiet_pass_interval(state).total_seconds()
+    assert interval == 10.0, "the writer's next quiet pass is a full interval away"
+    # other tables written, then retention passes the full's floor: no round of votes or runs, no quiet pass yet
+    await _elsewhere(source)
+    await _retention_passes(bus, stamp)
+    passes = _quiet_passes()
+
+    reader = EpochGenerationReader(bus)
+    bound = 2.0
+    began = time.monotonic()
+    registry: CollectionRegistry | None = None
+    judged: list[str] = []
+    while True:
+        manifest = current_full_manifest(tmp_path)
+        assert manifest is not None
+        candidate = CollectionRegistry()
+        candidate.follow_generation("votes")
+        candidate.generation_marks.adopt_generation("votes", full_table_floor("votes", manifest.tables["votes"]))
+        await candidate.catch_up_generation("votes", await reader.read("votes"), changes=reader)
+        if not candidate.behind_on("votes"):
+            registry = candidate
+            break
+        judged.append(f"{manifest.name}: floor {full_table_floor('votes', manifest.tables['votes'])}")
+        if len(judged) == 1:
+            # the copy's one ask a wait (CopyFollower._ask_for_recovery), as the writer's recreate server answers it
+            assert await folds.full_owed("votes") is False, "the full holds the table: answered present"
+        if time.monotonic() - began > bound:
+            break
+        await asyncio.sleep(0.05)
+    waited = time.monotonic() - began
+    assert registry is not None, (
+        f"a copy started from the volume was still aged_out on 'votes' after {waited:.1f} s: the writer's full keeps a "
+        f"floor the log aged past, and the copy waits for the writer's next quiet pass (DeltaFolds._quiet_passes, every "
+        f"{interval:.0f} s = retention / 4; in prod ~19 min) to recover it (CopyFollower._wait_for_recovery). Quiet "
+        f"passes run meanwhile: {_quiet_passes() - passes:.0f}. Fulls judged: {judged[:1]} .. {judged[-1:]}"
+    )
+    assert registry.generation_marks.recorded("votes") is not None
+    # and it answers: the full it loaded holds the table's rows
+    assert _held(tmp_path, "votes") == _sorted(_VOTES_ROWS)
+    await folds.close()
+
+
+# --- a trickle-written state's part keeps up with the log (Pace 2026-12-02, option A, fold side) ---------------------
+# A fold round folds a state only once its deltas reach half its part (decision 10), and the quiet pass moved a full
+# only when nothing of the table was written after its floor. A state written a row at a time never reached half, its
+# table always had a write after the floor, so its part kept a version the log's retention passed: every copy starting
+# from that full was judged aged_out (dev 2026-12-02).
+
+
+def _floor_seq(root: Path, table: str) -> int:
+    manifest = current_full_manifest(root)
+    assert manifest is not None
+    entry = manifest.tables[table]
+    return min(int(version.rpartition(":")[2]) for version in (entry.version, *(part.version for part in entry.parts)))
+
+
+async def test_a_trickle_written_states_part_never_falls_behind_the_logs_retention(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a state written below half its part each commit (decision 10 never folds it) keeps its part's version
+    while the log moves on and its retention passes that version: the table's floor ages out, and a copy starting from
+    the full waits for a recovery. The quiet pass folds such a state from the volume once its part is in the older half
+    of the log's window, so the table's lowest part version stays inside the log."""
+    bus, source = await _aged_out_log()
+    l3, folds = _l3(), _folds(tmp_path, workers)
+    await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    writer.version = 13
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+
+    async def commit(rows: Sequence[Mapping[str, Any]]) -> str:
+        file = writer.save(rows)
+        first = rows[0]
+        token = await source.advance_with_change(
+            "votes", [ChangedRow(ids=[first["state"], str(first["geo_id"])])], delta_file=file
+        )
+        folds.committed({"votes": file}, {"votes": token}, version=writer.version, in_flight_from=None)
+        await folds.wait()
+        return token
+
+    # state B grown to 2,000 rows (folded: past half its part), so a row's commit is far under half of it
+    await commit(_votes("GA", range(2000), 4))
+    # state A written past half its part: folded at its round
+    written = await commit(_votes("TX", range(5), 9))
+    tx = _part(tmp_path, "votes", "state:TX")
+    assert tx is not None and tx.version == written, "state A folded"
+    ga = _part(tmp_path, "votes", "state:GA")
+    assert ga is not None
+    for window in range(4):
+        for each in range(6):
+            await source.advance_with_change("elsewhere", [ChangedRow(ids=[f"w{window}e{each}"])])
+        # state B: one row, far under half its part's 2,000
+        await commit(_votes("GA", range(window, window + 1), 50 + window))
+        state = await log.state()
+        assert state is not None
+        log.age_out(state.last_seq - 4)  # retention takes the window's older records
+        state = await log.state()
+        assert state is not None
+        floor = _floor_seq(tmp_path, "votes")
+        assert floor >= state.first_seq, (
+            f"window {window}: the full's lowest part version {floor} fell behind the log's oldest epoch "
+            f"{state.first_seq}: a copy starting from it is judged aged_out"
+        )
+    assert l3.statements == Counter({"votes": 1, "runs": 1}), "the start's reads alone: the pass reads no L3"
+    held = {(row["state"], row["geo_id"]): row["votes"] for row in _held(tmp_path, "votes")}
+    assert [held[("GA", geo)] for geo in range(4)] == [50, 51, 52, 53], "state B's trickle folded into its part"
     await folds.close()
