@@ -188,6 +188,7 @@ __all__ = [
     "LEAVE",
     "MARK_TABLE",
     "PARTS",
+    "PART_RUNS_SCHEMA",
     "ROWS",
     "RUNS_SCHEMA",
     "Applied",
@@ -214,6 +215,7 @@ __all__ = [
     "file_name",
     "held_parts",
     "part_files_page",
+    "part_runs_job",
 ]
 
 log = get_logger(__name__)
@@ -369,11 +371,27 @@ class ChangePage:
 
 
 #: a page of part files' rows (:data:`PARTS`): each file's path (absolute, on the delta-files volume every pod mounts),
-#: the rows its manifest says it holds, and its bytes on the volume
-_PART_FILES: Final = pa.schema([("file", pa.string()), ("rows", pa.int64()), ("bytes", pa.int64())])
+#: the rows its manifest says it holds, its bytes on the volume, and the row ranges of it the change takes (each
+#: range's first row and its rows, ascending; null for the whole file): a start from the volume takes a per-run table's
+#: part a few runs at a time (``copy_follower.START_SEGMENT_ROWS``), each run's rows one range of the part
+_PART_FILES: Final = pa.schema(
+    [
+        ("file", pa.string()),
+        ("rows", pa.int64()),
+        ("bytes", pa.int64()),
+        ("starts", pa.list_(pa.int64())),
+        ("lengths", pa.list_(pa.int64())),
+    ]
+)
+
+#: a part file's ranges a change takes (:data:`_PART_FILES`): each range's first row and its rows, ascending; None for
+#: the whole file
+_Ranges = tuple[np.ndarray, np.ndarray] | None
 
 
-def part_files_page(table: str, file: str, rows: int, nbytes: int) -> ChangePage:
+def part_files_page(
+    table: str, file: str, rows: int, nbytes: int, *, starts: Any = None, lengths: Any = None
+) -> ChangePage:
     """a page naming one of a full's part files (``volume_fulls``): the apply worker maps the file and loads its rows
     as they are, a part at a time (:func:`_loaded_as_is`), so the serving process never reads them.
 
@@ -389,11 +407,26 @@ def part_files_page(table: str, file: str, rows: int, nbytes: int) -> ChangePage
     :ptype rows: int
     :param nbytes: its bytes on the volume
     :ptype nbytes: int
+    :param starts: the first row of each range of it the change takes, ascending; None takes the whole file
+    :ptype starts: pyarrow.Array | None
+    :param lengths: each range's rows (with ``starts``)
+    :ptype lengths: pyarrow.Array | None
     :return: the page
     :rtype: ChangePage
+    :raises ValueError: when ``starts`` and ``lengths`` are not given together, of one length
     """
+    if (starts is None) != (lengths is None) or (starts is not None and len(starts) != len(lengths)):
+        raise ValueError("a part file's ranges name a first row and a length each, both or neither")
+    ranges = (
+        (pa.nulls(1, pa.list_(pa.int64())), pa.nulls(1, pa.list_(pa.int64())))
+        if starts is None
+        else (
+            pa.ListArray.from_arrays(pa.array([0, len(starts)], pa.int32()), pa.array(starts, pa.int64())),
+            pa.ListArray.from_arrays(pa.array([0, len(lengths)], pa.int32()), pa.array(lengths, pa.int64())),
+        )
+    )
     named = pa.Table.from_arrays(
-        [pa.array([file], pa.string()), pa.array([rows], pa.int64()), pa.array([nbytes], pa.int64())],
+        [pa.array([file], pa.string()), pa.array([rows], pa.int64()), pa.array([nbytes], pa.int64()), *ranges],
         schema=_PART_FILES,
     )
     return ChangePage(PARTS, table, named)
@@ -2360,23 +2393,46 @@ def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Tabl
     )
 
 
-def _part_files(page: pa.Table) -> list[tuple[str, int]]:
-    """a page of part files' paths and their manifests' rows (one Python object a file, never a row)."""
-    return list(zip(page.column("file").to_pylist(), page.column("rows").to_pylist(), strict=True))
+def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges]]:
+    """a page of part files' paths, their manifests' rows and the ranges of each the change takes (one Python object a
+    file, its ranges numpy arrays: never one a row or a run)."""
+    found: list[tuple[str, int, _Ranges]] = []
+    starts, lengths = page.column("starts").combine_chunks(), page.column("lengths").combine_chunks()
+    for at, (file, rows) in enumerate(
+        zip(page.column("file").to_pylist(), page.column("rows").to_pylist(), strict=True)
+    ):
+        ranges: _Ranges = None
+        if starts[at].is_valid:
+            ranges = (
+                starts.values.slice(starts.offsets[at].as_py(), len(starts[at])).to_numpy(),
+                lengths.values.slice(lengths.offsets[at].as_py(), len(lengths[at])).to_numpy(),
+            )
+        found.append((file, rows, ranges))
+    return found
 
 
-def _part_read(file: str, rows: int, body: pa.Buffer | None = None) -> pa.Table:
-    """one part file's rows: its checksum verified (unless ``body``, its bytes checked already, is given), mapped in
-    place when uncompressed, decoded when zstd, its manifest's count of rows held to.
+def _part_read(file: str, rows: int, body: pa.Buffer | None = None, ranges: _Ranges = None) -> pa.Table:
+    """one part file's rows, or the ranges of them a change takes: its checksum verified (unless ``body``, its bytes
+    checked already, is given), mapped in place when uncompressed, decoded when zstd, its manifest's count of rows held
+    to. A range is a slice of the mapped rows (no row copied), the ranges in the part's order.
 
     :raises FileNotFoundError: when it is not on the volume (a newer full swept it: the start looks again)
     :raises DeltaFileUnreadableError: when it is damaged
-    :raises ValueError: when it holds other than the rows its manifest says
+    :raises ValueError: when it holds other than the rows its manifest says, or a range is past its rows
     """
     read = part_rows_of(checked_volume_body(Path(file)) if body is None else body)
     if read.num_rows != rows:
         raise ValueError(f"part {file} holds {read.num_rows} rows, its manifest says {rows}")
-    return read
+    if ranges is None:
+        return read
+    starts, lengths = ranges
+    if len(starts) and (int(starts.min()) < 0 or int((starts + lengths).max()) > rows):
+        raise ValueError(f"part {file}: a range past its {rows} rows")
+    # one slice a range (a run's rows): a Python object a run, never a row
+    return pa.concat_tables(
+        [read.slice(int(start), int(length)) for start, length in zip(starts, lengths, strict=True)]
+        or [read.schema.empty_table()]
+    )
 
 
 def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Table]]:
@@ -2389,7 +2445,7 @@ def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Tab
         if kind != PARTS:
             read.append((kind, page))
             continue
-        read.extend((ROWS, _part_read(file, rows)) for file, rows in _part_files(page))
+        read.extend((ROWS, _part_read(file, rows, ranges=ranges)) for file, rows, ranges in _part_files(page))
     return read
 
 
@@ -2407,6 +2463,10 @@ class _ScannedPart:
     nbytes: int
     #: whether its writer wrote it in the table's key order, each key once (``delta_files.ORDERED_METADATA``)
     ordered: bool
+    #: the ranges of it the change takes; None for the whole file
+    ranges: _Ranges = None
+    #: the rows the change takes of it: its rows, or its ranges'
+    taken: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -2438,14 +2498,16 @@ def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]])
     found: list[_ScannedPart] = []
     times: dict[str, pa.Table] = {}  # function-local: each scope's runs, a part's at a time
     for _, page in pages:
-        for file, count in _part_files(page):
+        for file, count, ranges in _part_files(page):
             body = checked_volume_body(Path(file))
-            read = _part_read(file, count, body)
+            read = _part_read(file, count, body, ranges)
             said = (read.schema.metadata or {}).get(ORDERED_METADATA)
             ordered = said is not None and tuple(json.loads(said)) == tuple(rule.key)
             rows = _in_columns(read, schema)
             scopes = tuple(str(name) for name in pc.unique(parts_of_keys(rule, rows)).to_pylist())
-            found.append(_ScannedPart(file, count, body, tuple(sorted(scopes)), rows.nbytes, ordered))
+            found.append(
+                _ScannedPart(file, count, body, tuple(sorted(scopes)), rows.nbytes, ordered, ranges, rows.num_rows)
+            )
             if spec is not None and rows.num_rows:
                 for scope, runs in _runs_by_scope(rows, spec).items():
                     if scope in times:
@@ -2530,7 +2592,7 @@ def _loaded_as_is(
     """
     rule, schema = tables.rules[table], tables.schemas[table]
     key = rule.key
-    total = sum(part.rows for part in scanned.parts)
+    total = sum(part.taken for part in scanned.parts)
     # a row's bytes over the whole change, as a whole cut of every scope together sees them (_whole_run_parts)
     row_bytes = sum(part.nbytes for part in scanned.parts) / max(total, 1)
     packing = tables.packing(table)
@@ -2557,7 +2619,9 @@ def _loaded_as_is(
         packed_into.extend([name] * len(group))
 
     for scanned_part in scanned.parts:
-        rows = _in_columns(_part_read(scanned_part.file, scanned_part.rows, scanned_part.body), schema)
+        rows = _in_columns(
+            _part_read(scanned_part.file, scanned_part.rows, scanned_part.body, scanned_part.ranges), schema
+        )
         if rows.num_rows > 1 and not _ascending(rows, key):
             if scanned_part.ordered:
                 raise ValueError(
@@ -2881,6 +2945,83 @@ def _seconds(values: pa.ChunkedArray | pa.Array) -> pa.Array:
     micros = pc.cast(pc.cast(stamps, pa.timestamp("us")), pa.int64())
     seconds: pa.Array = pc.divide(pc.cast(micros, pa.float64()), 1e6)
     return seconds
+
+
+#: a part's runs as :func:`part_runs_job` finds them: each run once, in the part's order, with its newest time
+#: (seconds since the epoch; -inf for none), its first row and its rows in the part, and whether it holds some key's
+#: newest row (the key without its run column, by the rows' time)
+PART_RUNS_SCHEMA: Final = pa.schema(
+    [
+        pa.field("run", pa.int64(), nullable=False),
+        pa.field("at", pa.float64(), nullable=False),
+        pa.field("start", pa.int64(), nullable=False),
+        pa.field("length", pa.int64(), nullable=False),
+        pa.field("newest", pa.bool_(), nullable=False),
+    ]
+)
+
+
+def part_runs_job(file: str, rows: int, key: tuple[str, ...], run_column: str, time_column: str) -> bytes | None:
+    """a per-run table's part's runs (:data:`PART_RUNS_SCHEMA`), as Arrow IPC stream bytes, in the copy's worker
+    process: what a start from the volume plans its steps by (``volume_fulls.VolumeFulls.stage``). The part mapped
+    (its checksum verified), only its key and time columns read; a Python object a run at most, never a row.
+
+    A run's rows are one range of the part when its writer ordered it by a key whose run column follows its scope
+    column (``volume_fulls.write_full_part``). A run's time is its rows' newest; a run is ``newest`` when one of its
+    rows is its key's newest (the key without the run column), ties all newest, so the runs flagged hold every key's
+    newest row: what a reader of each key's newest sees in full.
+
+    :param file: the part's file, absolute
+    :ptype file: str
+    :param rows: the rows its manifest says it holds
+    :ptype rows: int
+    :param key: the table's key columns
+    :ptype key: tuple[str, ...]
+    :param run_column: its run column (a key column)
+    :ptype run_column: str
+    :param time_column: its column of the run's time
+    :ptype time_column: str
+    :return: the runs; None when a run's rows are not one range of the part (it is then loaded whole)
+    :rtype: bytes | None
+    :raises FileNotFoundError: when it is not on the volume
+    :raises DeltaFileUnreadableError: when it is damaged
+    :raises ValueError: when it holds other than the rows its manifest says
+    """
+    read = _part_read(file, rows)
+    sink = pa.BufferOutputStream()
+    if not read.num_rows:
+        with ipc.new_stream(sink, PART_RUNS_SCHEMA) as writer:
+            writer.write_table(PART_RUNS_SCHEMA.empty_table())
+        return bytes(sink.getvalue())
+    runs = pc.cast(read.column(run_column).combine_chunks(), pa.int64())
+    encoded = pc.run_end_encode(runs)
+    values = encoded.values
+    if len(pc.unique(values)) != len(values):
+        return None
+    ends = encoded.run_ends.to_numpy().astype(np.int64)
+    starts = np.concatenate([[0], ends[:-1]]).astype(np.int64)
+    at = pc.fill_null(_seconds(read.column(time_column)), -np.inf)
+    rest = [column for column in key if column != run_column]
+    keyed = read.select(rest).append_column("__run", runs).append_column("__at", at)
+    if rest:
+        newest_at = keyed.group_by(rest).aggregate([("__at", "max")])
+        joined = keyed.join(newest_at, rest)
+        holding = joined.filter(pc.equal(joined.column("__at"), joined.column("__at_max"))).column("__run")
+    else:
+        holding = keyed.filter(pc.equal(keyed.column("__at"), pc.max(keyed.column("__at")))).column("__run")
+    times = pa.table({"__run": runs, "__at": at}).group_by("__run").aggregate([("__at", "max")])
+    found = pa.table(
+        {
+            "run": values,
+            "at": times.column("__at_max").take(pc.index_in(values, value_set=times.column("__run"))),
+            "start": pa.array(starts),
+            "length": pa.array(ends - starts),
+            "newest": pc.is_in(values, value_set=pc.unique(holding.combine_chunks())),
+        }
+    ).cast(PART_RUNS_SCHEMA)
+    with ipc.new_stream(sink, PART_RUNS_SCHEMA) as writer:
+        writer.write_table(found)
+    return bytes(sink.getvalue())
 
 
 # -- what a product's hooks let go ---------------------------------------------------------------------------------

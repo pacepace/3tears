@@ -108,6 +108,7 @@ from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import Annotated, Any, Final, Literal, Protocol, TYPE_CHECKING, runtime_checkable
 
 from threetears.interfaces.keyed.keys import versioned_table
@@ -186,7 +187,9 @@ from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.registry import UNCONFIRMED_FILE_WAIT, CacheInvalidationMessage, WantedFile
 from threetears.core.collections.scope_epochs import ScopeEpochs
 from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, WHOLE_RELOADS
+from threetears.core.collections.shared_copy import part_runs_job
 from threetears.core.collections.volume_fulls import (
+    START_PLAN_ORDER,
     FullAbsent,
     FullManifest,
     FullPart,
@@ -195,6 +198,7 @@ from threetears.core.collections.volume_fulls import (
     StatesNotSplitError,
     VolumeFulls,
     current_full_manifest,
+    take_segment,
     FINGERPRINT_CHECK_SECONDS,
     FINGERPRINT_FORMAT,
     fingerprint_columns,
@@ -460,6 +464,14 @@ KEPT_STAGE_ROWS: Final = 1_000_000
 #: 2026-12-02): taken whole, one state's 740k keys were one pass, and the copy worker reached 1.19-1.76 GB against its
 #: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: "we loaded in segments based on size not on states"
 PASS_STAGE_KEYS: Final = 250_000
+
+#: the most rows of a per-run table (:attr:`FollowedTable.runs`) one step of a start from the volume stages and
+#: applies: the newest runs before readers are let in, then the older runs newest to oldest while the copy serves
+#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: "we load the newest
+#: first and work back", "we can't do a full load", "we loaded in segments based on size not on states"): a start
+#: loaded every table whole before it served (lsf_projections 9,040,089 rows on cobalt prod, 2026-12-01). Sized as
+#: :data:`PASS_STAGE_KEYS` is, for the same copy worker and its 1 GiB (:data:`_COPY_PRIVATE_BYTES`)
+START_SEGMENT_ROWS: Final = 250_000
 
 #: the suffix of the stage that holds, through an apply, the keys of scopes left out of it (:meth:`CopyFollower._leave_out`)
 _KEPT_STAGE_SUFFIX: Final = "__kept"
@@ -1436,8 +1448,20 @@ class FollowedTable:
     #: row the copy holds, never read from L3 (``docs/design-pod-delta-files.md``, decisions 3, 4 and 19). A missing or
     #: unreadable file is waited for while the writer recreates it, never read from L3 (decision 29)
     delta_files: bool = False
+    #: a per-run table's ``(run column, time column)``: its rows are runs' (the run column a key column), each row
+    #: carrying its run's time. A start from the volume then loads it newest first: each key's newest run (by the
+    #: time, never the run's number) of every state before readers are let in, then the older runs, newest to oldest,
+    #: in segments of at most :data:`START_SEGMENT_ROWS` while the copy serves (:meth:`CopyFollower._back_fill`).
+    #: None: the table loads whole at the start
+    runs: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
+        if self.runs is not None:
+            run, at = self.runs
+            if run not in self.key:
+                raise ValueError(f"{self.name}: its run column {run!r} must be a key column")
+            if at not in {column.name for column in self.columns}:
+                raise ValueError(f"{self.name}: the copy must hold its runs' time column {at!r}")
         versions = versioned_table(self.name, l3=True)
         if versions is not None and tuple(self.key) != versions.key:
             # every read of it the follower makes (keyed, a prefix's pages, a whole read) answers each logical key's
@@ -2448,6 +2472,10 @@ class CopyFollower:
         #: unapplied (:meth:`_deferred_scopes`): the next pass stages its next slice before any other scope. Replaced
         #: whole each pass, never edited; empty when none is
         self._part_staged: frozenset[str] = frozenset()
+        #: each per-run table's older runs a start from the volume left to load (``volume_fulls.START_PLAN_SCHEMA``,
+        #: newest first): each pass loads one step of them (:meth:`_back_fill`) until none is left, then follows.
+        #: Replaced whole, never edited; empty when none is left
+        self._backfill: Mapping[str, Any] = frozen()
         #: the mark of the last change applied, and the stamp of each recent one (a reader's snapshot names its mark)
         self._mark = 0
         #: the mark of the change the copy holds now (the last apply that succeeded); None before the first. A pass
@@ -3538,6 +3566,18 @@ class CopyFollower:
                     self._backend.drop_stage,
                     *(stage for change in found.changes for stage in (change.rows, change.keys) if stage),
                 )
+        if swapped and table in self._backfill:
+            # the reload loaded the table (or these states) whole from a newer full: nothing of it is left to back fill
+            plan = self._backfill[table]
+            rest = (
+                plan.slice(0, 0)
+                if states is None
+                else plan.filter(
+                    pc.invert(pc.is_in(plan.column("scope"), value_set=pa.array(sorted(states), pa.string())))
+                )
+            )
+            others = [(name, held) for name, held in self._backfill.items() if name != table]
+            self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
         self._poked.set()
         return done
 
@@ -4599,16 +4639,24 @@ class CopyFollower:
             {name: frozen(held) for name, held in full.versions.items() if marks.get(name) == full.marks.get(name)}
         )
         self._loaded_entries = frozen(full.entries)
+        # a table a checkpoint moved past the full holds the checkpoint's rows: the full's older runs are not its
+        self._backfill = frozen(
+            (name, plan)
+            for name, plan in full.backfill.items()
+            if plan.num_rows and marks.get(name) == full.marks.get(name)
+        )
         for name, mark in marks.items():
             self._registry.generation_marks.adopt_generation(name, mark)
         for name in sorted(full.marks):
             WHOLE_RELOADS.count("cold_start", table=name)
         if missing:
             await self._warm_tables(missing)
+        left = sum(int(pc.sum(plan.column("length")).as_py() or 0) for plan in self._backfill.values())
         self._say(
             FollowerPhase.FOLLOWING,
-            f"loaded full {full.manifest} from the volume ({full.rows} rows, {len(full.marks)} tables) and "
-            f"{len(marks) - len(full.marks)} tables from a checkpoint ({len(missing)} read whole); catching up",
+            f"loaded full {full.manifest} from the volume ({full.rows} rows, {len(full.marks)} tables, "
+            f"{left} rows of older runs to back fill) and {len(marks) - len(full.marks)} tables from a checkpoint "
+            f"({len(missing)} read whole); catching up",
         )
         self._poked.set()
         return False
@@ -4635,6 +4683,9 @@ class CopyFollower:
         #: one twice (``VolumeFulls.stage``'s ``loaded``): the restarted cobalt prod pod (2026-12-01) applied the same
         #: tables three times, lsf_projections' 9,040,089 rows each, while the writer's folds swept the parts it read
         loaded: dict[str, FullTable] = {}
+        #: function-local, this start's alone: each per-run table's older runs left to back fill, kept across looks with
+        #: ``loaded`` (a table loaded newest first by an earlier look is not staged again, its back fill still due)
+        backfills: dict[str, Any] = {}
 
         async def looked() -> bool:
             nonlocal staged, said, heard
@@ -4642,18 +4693,28 @@ class CopyFollower:
                 return True
             manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
 
-            async def applied(change: StagedChange) -> None:
-                await self._apply_from_full(change)
+            def done(table: str, backfill: Any) -> None:
                 if manifest is not None:
-                    loaded[change.table] = manifest.tables[change.table]
+                    loaded[table] = manifest.tables[table]
+                if backfill is not None:
+                    backfills[table] = backfill
 
             try:
-                # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full
-                found = await fulls.stage(self._backend, manifest=manifest, apply_each=applied, loaded=frozen(loaded))
+                # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full;
+                # a per-run table newest first, in steps of START_SEGMENT_ROWS, its older runs left to _back_fill
+                found = await fulls.stage(
+                    self._backend,
+                    manifest=manifest,
+                    apply_each=self._apply_from_full,
+                    loaded=frozen(loaded),
+                    part_runs=self._part_runs,
+                    segment_rows=START_SEGMENT_ROWS,
+                    on_loaded=done,
+                )
             except FileNotFoundError as exc:
                 found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
             if isinstance(found, StagedFull):
-                staged = found
+                staged = replace(found, backfill=frozen(backfills))
                 return True
             if found.reason != said:
                 said = found.reason
@@ -4681,6 +4742,126 @@ class CopyFollower:
         # the platform's never-give-up loop (threetears.observe), at the volume's own pace: a look every poll_seconds
         await retry_until_done(looked, first_delay=fulls.poll_seconds, max_delay=fulls.poll_seconds)
         return staged
+
+    async def _part_runs(self, table: FollowedTable, part: FullPart, path: Path) -> Any:
+        """a per-run table's part's runs (``shared_copy.part_runs_job``), found in the copy's worker process: the part
+        mapped there, never read here.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param part: its part
+        :ptype part: FullPart
+        :param path: the part's file
+        :ptype path: Path
+        :return: its runs (``shared_copy.PART_RUNS_SCHEMA``); None when its runs are not ranges of it
+        :rtype: pyarrow.Table | None
+        """
+        assert table.runs is not None  # noqa: S101 -- asked only of a per-run table
+        found = await self._workers.run(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
+        return None if found is None else from_ipc(found)
+
+    async def _back_fill(self) -> bool:
+        """one step of a start's back fill, as the owner (under the pass lock): the per-run table whose next older run
+        is newest by its time gets its next :data:`START_SEGMENT_ROWS` rows of older runs, staged from the full's parts
+        (by their files and ranges) and applied, adding to what the copy serves; never a row taken away.
+
+        **Why the log waits for it.** The full's older runs are rows at each part's version; a change after it (a run
+        replaced, a key deleted) applied before them would be undone when they land. So the catch-up of the log starts
+        once every run of the full is in the copy, exactly as after a whole load: readers meanwhile see every state's
+        newest runs (stale, never missing). The settle of derived tables is deferred through it
+        (:meth:`start`, ``_SettlesWhole``) and done once, whole, after the first pass that labels the copy.
+
+        A part a newer full swept meanwhile (:meth:`_replan`) is planned again from the current full's part of its
+        state: its runs still to load are taken from there.
+
+        :return: False: the copy is not caught up while runs are left
+        :rtype: bool
+        """
+        fulls = self._fulls
+        assert fulls is not None  # noqa: S101 -- a back fill is left only by a start from the volume
+        async with self._lock:
+            await self._drained()
+            # the table whose next run is newest: one Python object a table, never a run
+            name = max(sorted(self._backfill), key=lambda table: self._backfill[table].column("at")[0].as_py())
+            plan = self._backfill[name]
+            segment, rest = take_segment(plan, START_SEGMENT_ROWS)
+            try:
+                change, staged = await fulls.stage_segment(self._backend, name, segment)
+            except FileNotFoundError as exc:
+                # NOSILENT: a newer full swept a part: its runs still to load are planned from the current full
+                await self._replan(name, exc)
+                self._poked.set()
+                return False
+            try:
+                self._mark += 1
+                await self._backend.apply_staged([change], mark=self._mark)
+            except BaseException:
+                await asyncio.to_thread(self._backend.drop_stage, *(stage for stage in (change.rows,) if stage))
+                raise
+            self._applied_mark = self._mark
+            self._stamp(self._mark, None, self._current_marks)
+            others = [(table, held) for table, held in self._backfill.items() if table != name]
+            self._backfill = frozen([*others, (name, rest)] if rest.num_rows else others)
+            left = sum(int(pc.sum(held.column("length")).as_py() or 0) for held in self._backfill.values())
+        log.info(
+            "a copy back filled a step of a per-run table's older runs",
+            extra={
+                "extra_data": {
+                    "table": name,
+                    "segment_rows": staged,
+                    "runs": segment.num_rows,
+                    "left": left,
+                    "bound": START_SEGMENT_ROWS,
+                }
+            },
+        )
+        self._say(FollowerPhase.FOLLOWING, f"back filling older runs from the full: {left} rows left")
+        self._poked.set()
+        return False
+
+    async def _replan(self, name: str, exc: FileNotFoundError) -> None:
+        """a back fill's plan of ``name`` with each part no longer on the volume planned again from the current full's
+        part of its state: the runs still to load of it, as that part holds them (a run the writer let go since is
+        gone there too). A state the current full holds no part of loads nothing more; the log's catch-up holds what
+        the writer does.
+
+        :param name: the table
+        :ptype name: str
+        :param exc: what the stage met
+        :ptype exc: FileNotFoundError
+        :return: nothing
+        :rtype: None
+        """
+        fulls = self._fulls
+        assert fulls is not None  # noqa: S101 -- as _back_fill
+        plan = self._backfill[name]
+        files = pc.unique(plan.column("file")).to_pylist()  # one a part (a state), never a run
+        gone = [file for file in files if not await asyncio.to_thread((fulls.root / file).is_file)]
+        manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+        entry = None if manifest is None else manifest.tables.get(name)
+        kept = [plan.filter(pc.invert(pc.is_in(plan.column("file"), value_set=pa.array(gone, pa.string()))))]
+        for file in gone:
+            lost = plan.filter(pc.equal(plan.column("file"), file))
+            scope = lost.column("scope")[0].as_py()
+            part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
+            found = None if part is None else await fulls.part_plan(fulls.tables[name], part, self._part_runs)
+            if found is None:
+                log.error(
+                    "a copy's back fill met a part a newer full swept, and the current full holds no part of its state "
+                    "it can take runs from; its older runs are not back filled",
+                    extra={"extra_data": {"table": name, "scope": scope, "file": file, "runs": lost.num_rows}},
+                )
+                continue
+            runs = pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run")))
+            taken = found.filter(runs)
+            kept.append(taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_))))
+        replanned = pa.concat_tables(kept).sort_by(START_PLAN_ORDER)
+        others = [(table, held) for table, held in self._backfill.items() if table != name]
+        self._backfill = frozen([*others, (name, replanned)] if replanned.num_rows else others)
+        log.warning(
+            "a copy's back fill met a part a newer full swept; its runs still to load are planned from the current full",
+            extra={"extra_data": {"table": name, "gone": gone, "missing": exc.filename, "runs": replanned.num_rows}},
+        )
 
     @staticmethod
     async def _ask_full(asks: _FullRecreate, table: str) -> str:
@@ -4750,7 +4931,9 @@ class CopyFollower:
         :rtype: bool
         """
         try:
-            done = await self._catch_up()
+            # a start's older runs first, a step a pass, while the copy serves: the log's changes after the full apply
+            # once every run the full holds is in the copy (_back_fill's why)
+            done = await self._back_fill() if self._backfill else await self._catch_up()
             if done and self._whole_settle:
                 await self._settled_whole()
         except asyncio.CancelledError, KeyboardInterrupt:
@@ -7711,7 +7894,8 @@ class CopyFollower:
         :return: each part's outcome, by (table, state)
         :rtype: dict[tuple[str, str | None], str]
         """
-        if self._fulls is None:
+        if self._fulls is None or self._backfill:
+            # a start's back fill still loading older runs: no state of a per-run table is its part's whole yet
             return {}
         manifest = await asyncio.to_thread(current_full_manifest, self._fulls.root)
         if manifest is None:

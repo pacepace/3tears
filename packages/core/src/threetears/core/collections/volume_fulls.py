@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     from threetears.core.collections.copy_reads import CopyReads
 
 try:
+    import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -122,6 +123,8 @@ __all__ = [
     "FullManifest",
     "FullPart",
     "FullTable",
+    "START_PLAN_ORDER",
+    "START_PLAN_SCHEMA",
     "StagedFull",
     "StaleTermError",
     "StatesNotSplitError",
@@ -133,6 +136,7 @@ __all__ = [
     "fingerprint_kinds",
     "full_table_floor",
     "other_columns_parts",
+    "take_segment",
     "publish_full_manifest",
     "read_full_part",
     "row_digests",
@@ -1020,8 +1024,11 @@ class _StagesPartFiles(Protocol):
     lsf_projections); a copy's own staging tables (the in-process DuckDB copy) still take the rows.
     """
 
-    def stage_part_file(self, stage: str, table: str, path: Path, *, rows: int, nbytes: int) -> int:
-        """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``; the rows staged."""
+    def stage_part_file(
+        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, starts: Any = None, lengths: Any = None
+    ) -> int:
+        """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``, or only its
+        ranges (``starts``, ``lengths``: each range's first row and rows, ascending); the rows staged."""
         ...
 
 
@@ -1049,6 +1056,72 @@ class StagedFull:
     changes: list[StagedChange]
     rows: int
     entries: Mapping[str, FullTable] = field(default_factory=lambda: MappingProxyType({}))
+    #: each per-run table's older runs still to load (:data:`START_PLAN_SCHEMA`, newest first), read-only: what the
+    #: copy back fills while it serves (``CopyFollower._back_fill``); empty when every table loaded whole
+    backfill: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+
+#: a start's plan of a per-run table's runs (:meth:`VolumeFulls.start_plan`): a row a run of a part, a run's rows one
+#: range of its part's file (``shared_copy.PART_RUNS_SCHEMA``): its state, its file (relative to the root), the rows
+#: and bytes its manifest and the volume say the file holds, the run, its time (seconds), its range, and whether it
+#: holds some key's newest row
+START_PLAN_SCHEMA: Final[Any] = (
+    pa.schema(
+        [
+            pa.field("scope", pa.string()),
+            pa.field("file", pa.string(), nullable=False),
+            pa.field("rows", pa.int64(), nullable=False),
+            pa.field("bytes", pa.int64(), nullable=False),
+            pa.field("run", pa.int64(), nullable=False),
+            pa.field("at", pa.float64(), nullable=False),
+            pa.field("start", pa.int64(), nullable=False),
+            pa.field("length", pa.int64(), nullable=False),
+            pa.field("newest", pa.bool_(), nullable=False),
+        ]
+    )
+    if _PYARROW
+    else None
+)
+
+#: a start's plan in the order it loads: the newest runs first (by their time, then their number), a state's runs of
+#: one time together
+START_PLAN_ORDER: Final = [("at", "descending"), ("run", "descending"), ("scope", "ascending"), ("start", "ascending")]
+
+
+def take_segment(plan: Any, bound: int) -> tuple[Any, Any]:
+    """the plan's first ranges up to ``bound`` rows, a range that crosses it cut there, and the rest: one step of a
+    start (``copy_follower.START_SEGMENT_ROWS``). Arrow and numpy over the plan's runs, never a row.
+
+    :param plan: a start's plan (:data:`START_PLAN_SCHEMA`), in the order it loads
+    :ptype plan: pyarrow.Table
+    :param bound: the most rows the step takes
+    :ptype bound: int
+    :return: the step's ranges and the plan's rest, each in the plan's order
+    :rtype: tuple[pyarrow.Table, pyarrow.Table]
+    :raises ValueError: when ``bound`` is not positive
+    """
+    if bound <= 0:
+        raise ValueError(f"a start's step takes a positive number of rows, not {bound}")
+    plan = plan.combine_chunks()
+    if not plan.num_rows:
+        return plan, plan
+    ends = np.cumsum(plan.column("length").to_numpy())
+    whole = int(np.searchsorted(ends, bound, side="right"))
+    taken = int(ends[whole - 1]) if whole else 0
+    if whole == plan.num_rows or taken == bound:
+        return plan.slice(0, whole), plan.slice(whole)
+    # the range that crosses the bound: its first rows to this step, the others to the next
+    crossing = plan.slice(whole, 1)
+    left = bound - taken
+    start, length = crossing.column("start")[0].as_py(), crossing.column("length")[0].as_py()
+    starts, lengths = plan.schema.field("start"), plan.schema.field("length")
+    head = crossing.set_column(6, starts, pa.array([start], pa.int64())).set_column(
+        7, lengths, pa.array([left], pa.int64())
+    )
+    tail = crossing.set_column(6, starts, pa.array([start + left], pa.int64())).set_column(
+        7, lengths, pa.array([length - left], pa.int64())
+    )
+    return pa.concat_tables([plan.slice(0, whole), head]), pa.concat_tables([tail, plan.slice(whole + 1)])
 
 
 class VolumeFulls:
@@ -1082,6 +1155,9 @@ class VolumeFulls:
         whole_kind: WholeKind = "cold_start",
         apply_each: Callable[[StagedChange], Awaitable[Any]] | None = None,
         loaded: Mapping[str, FullTable] | None = None,
+        part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]] | None = None,
+        segment_rows: int = 0,
+        on_loaded: Callable[[str, Any], None] | None = None,
     ) -> StagedFull | FullAbsent:
         """stage each table's parts of the current full beside the copy, a part at a time; :class:`FullAbsent` when no
         full is published, or the current one does not hold every table.
@@ -1123,6 +1199,19 @@ class VolumeFulls:
             restarted pod applied the same tables three times, lsf_projections (9,040,089 rows) each time, 30-72 s and
             6 GiB of the apply worker a time. Empty for a first look
         :ptype loaded: Mapping[str, FullTable] | None
+        :param part_runs: with ``apply_each``, each per-run table's (:attr:`FollowedTable.runs`) part's runs
+            (``shared_copy.PART_RUNS_SCHEMA``, found in the copy's worker; None when its runs are not ranges of it): the
+            table is then loaded newest first, never whole: the runs holding each key's newest row, of every state, in
+            steps of at most ``segment_rows`` (the first whole, emptying the table), and its older runs are left to the
+            caller's back fill (``on_loaded``). Why (Pace, 2026-12-02): "we load the newest first and work back", "we
+            can't do a full load". None loads every table whole
+        :ptype part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[pyarrow.Table | None]] | None
+        :param segment_rows: the most rows a step of a per-run table stages (with ``part_runs``)
+        :ptype segment_rows: int
+        :param on_loaded: with ``apply_each``, told each table once every step of it this look stages is applied, with
+            its older runs left to load (:data:`START_PLAN_SCHEMA`, newest first; None for a table loaded whole): what
+            the caller keeps across looks (``loaded``) and back fills
+        :ptype on_loaded: Callable[[str, pyarrow.Table | None], None] | None
         :return: what was staged, or why nothing was
         :rtype: StagedFull | FullAbsent
         :raises FileNotFoundError: when a part the manifest names is not on the volume
@@ -1174,6 +1263,15 @@ class VolumeFulls:
             if name in loaded:
                 # applied already by an earlier look of this start: the copy holds it at that full's versions
                 continue
+            plan = None
+            if apply_each is not None and part_runs is not None and table.runs is not None:
+                plan = await self.start_plan(table, entry, part_runs)
+            if plan is not None and apply_each is not None:
+                # newest first, never the whole table: its older runs are the caller's back fill
+                rows += await self._newest_first(backend, table, plan, stage_name, whole_kind, apply_each, segment_rows)
+                if on_loaded is not None:
+                    on_loaded(name, plan.filter(pc.invert(plan.column("newest"))).sort_by(START_PLAN_ORDER))
+                continue
             stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
             await asyncio.to_thread(backend.drop_stage, stage)
             try:
@@ -1196,6 +1294,8 @@ class VolumeFulls:
             except BaseException:
                 await asyncio.to_thread(backend.drop_stage, stage)
                 raise
+            if on_loaded is not None:
+                on_loaded(name, None)
         log.info(
             "full staged from the volume",
             extra={
@@ -1216,6 +1316,166 @@ class VolumeFulls:
             rows=rows,
             entries=MappingProxyType(entries),
         )
+
+    async def _newest_first(
+        self,
+        backend: FollowerStages,
+        table: FollowedTable,
+        plan: Any,
+        stage_name: Callable[[str], str] | None,
+        whole_kind: WholeKind,
+        apply_each: Callable[[StagedChange], Awaitable[Any]],
+        bound: int,
+    ) -> int:
+        """a per-run table's newest runs (each key's newest row's run, of every state) staged and applied in steps of
+        at most ``bound`` rows, the first whole (it empties the table, as a whole load's change does), each applied
+        before the next is staged.
+
+        :return: the rows staged
+        """
+        rest = plan.filter(plan.column("newest")).sort_by(START_PLAN_ORDER)
+        rows = 0
+        first = True
+        while first or rest.num_rows:
+            segment, rest = take_segment(rest, bound)
+            change, staged = await self.stage_segment(
+                backend, table.name, segment, stage_name=stage_name, whole_kind=whole_kind if first else None
+            )
+            rows += staged
+            log.info(
+                "a start staged a step of a per-run table's newest runs",
+                extra={
+                    "extra_data": {
+                        "table": table.name,
+                        "segment_rows": staged,
+                        "runs": segment.num_rows,
+                        "left": int(pc.sum(rest.column("length")).as_py() or 0),
+                        "whole": first,
+                    }
+                },
+            )
+            try:
+                await apply_each(change)
+            except BaseException:
+                await asyncio.to_thread(backend.drop_stage, *(stage for stage in (change.rows,) if stage))
+                raise
+            first = False
+        return rows
+
+    async def start_plan(
+        self,
+        table: FollowedTable,
+        entry: FullTable,
+        part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]],
+    ) -> Any | None:
+        """a per-run table's runs over every part of its entry (:data:`START_PLAN_SCHEMA`), in the parts' order.
+
+        :return: the plan; None when a part's runs are not ranges of it (the table loads whole)
+        :raises FileNotFoundError: when a part is not on the volume
+        """
+        plans: list[Any] = []  # function-local: a plan a part (a state), never a row
+        for part in entry.parts:
+            found = await self.part_plan(table, part, part_runs)
+            if found is None:
+                log.warning(
+                    "a per-run table's part does not hold each run as one range; it loads whole",
+                    extra={"extra_data": {"table": table.name, "part": part.file}},
+                )
+                return None
+            plans.append(found)
+        return pa.concat_tables(plans) if plans else START_PLAN_SCHEMA.empty_table()
+
+    async def part_plan(
+        self,
+        table: FollowedTable,
+        part: FullPart,
+        part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[Any]],
+    ) -> Any | None:
+        """one part's runs as a start's plan (:data:`START_PLAN_SCHEMA`), found in the copy's worker (``part_runs``).
+
+        :return: its plan; None when its runs are not ranges of it
+        :raises FileNotFoundError: when it is not on the volume
+        """
+        path = self.root / part.file
+        size = (await asyncio.to_thread(path.stat)).st_size
+        runs = await part_runs(table, part, path)
+        if runs is None:
+            return None
+        count = runs.num_rows
+        return pa.Table.from_arrays(
+            [
+                pa.repeat(pa.scalar(part.scope, pa.string()), count),
+                pa.repeat(pa.scalar(part.file, pa.string()), count),
+                pa.repeat(pa.scalar(part.rows, pa.int64()), count),
+                pa.repeat(pa.scalar(size, pa.int64()), count),
+                *(runs.column(column) for column in ("run", "at", "start", "length", "newest")),
+            ],
+            schema=START_PLAN_SCHEMA,
+        )
+
+    async def stage_segment(
+        self,
+        backend: FollowerStages,
+        name: str,
+        segment: Any,
+        *,
+        stage_name: Callable[[str], str] | None = None,
+        whole_kind: WholeKind | None = None,
+    ) -> tuple[StagedChange, int]:
+        """one step of a start (:func:`take_segment`) staged beside the copy: each part's ranges of it, in the part's
+        order, by its file alone for a backend that loads it in its apply worker (no row read here).
+
+        :param backend: the copy
+        :ptype backend: FollowerStages
+        :param name: the table
+        :ptype name: str
+        :param segment: the step's ranges (:data:`START_PLAN_SCHEMA`)
+        :ptype segment: pyarrow.Table
+        :param stage_name: the table's stage name; None its rows stage
+        :ptype stage_name: Callable[[str], str] | None
+        :param whole_kind: the declared whole read a whole step is staged under (it empties the table first); None for
+            a step that adds its rows to what the copy holds
+        :ptype whole_kind: WholeKind | None
+        :return: the change and the rows staged
+        :rtype: tuple[StagedChange, int]
+        :raises FileNotFoundError: when a part is not on the volume (a newer full swept it)
+        """
+        table = self.tables[name]
+        stage = f"{STAGE_PREFIX}{name}__rows" if stage_name is None else stage_name(name)
+        await asyncio.to_thread(backend.drop_stage, stage)
+        rows = 0
+        try:
+            await asyncio.to_thread(backend.stage_rows, stage, name, pa.table({}), table.key)
+            ordered = segment.sort_by([("file", "ascending"), ("start", "ascending")]).combine_chunks()
+            if ordered.num_rows:
+                encoded = pc.run_end_encode(ordered.column("file").combine_chunks())
+                ends = encoded.run_ends.to_numpy()
+                begin = 0
+                # one part (a state's file) at a time: a Python object a part, its ranges numpy arrays
+                for end in ends:
+                    group = ordered.slice(begin, int(end) - begin)
+                    part = FullPart(
+                        scope=group.column("scope")[0].as_py(),
+                        file=str(group.column("file")[0].as_py()),
+                        version="",
+                        rows=int(group.column("rows")[0].as_py()),
+                    )
+                    rows += await asyncio.to_thread(
+                        self._stage_part,
+                        backend,
+                        stage,
+                        table,
+                        part,
+                        group.column("start").to_numpy(),
+                        group.column("length").to_numpy(),
+                    )
+                    begin = int(end)
+        except BaseException:
+            await asyncio.to_thread(backend.drop_stage, stage)
+            raise
+        if whole_kind is not None:
+            return StagedChange(table=name, key=table.key, rows=stage, whole=True, whole_kind=whole_kind), rows
+        return StagedChange(table=name, key=table.key, rows=stage), rows
 
     async def _stage_states(
         self,
@@ -1287,10 +1547,19 @@ class VolumeFulls:
             entries=MappingProxyType({name: manifest.tables[name] for name in versions if name in manifest.tables}),
         )
 
-    def _stage_part(self, backend: FollowerStages, stage: str, table: FollowedTable, part: FullPart) -> int:
-        """one part read off the volume and staged, on the caller's worker thread; staged by its file alone for a
-        backend that loads it in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum,
-        then the rows its manifest says, raising as this does).
+    def _stage_part(
+        self,
+        backend: FollowerStages,
+        stage: str,
+        table: FollowedTable,
+        part: FullPart,
+        starts: Any = None,
+        lengths: Any = None,
+    ) -> int:
+        """one part read off the volume and staged, on the caller's worker thread, or only its ranges (``starts``,
+        ``lengths``: each range's first row and rows, ascending); staged by its file alone for a backend that loads it
+        in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum, then the rows its
+        manifest says, raising as this does).
 
         :return: the rows staged
         :raises ValueError: when the part holds other than the rows its manifest says
@@ -1304,7 +1573,11 @@ class VolumeFulls:
                 _PART_CHECKS.labels(outcome="missing").inc()
                 raise
             _PART_CHECKS.labels(outcome="handed").inc()
-            return int(backend.stage_part_file(stage, table.name, path, rows=part.rows, nbytes=size))
+            return int(
+                backend.stage_part_file(
+                    stage, table.name, path, rows=part.rows, nbytes=size, starts=starts, lengths=lengths
+                )
+            )
         # its checksum verified first: a damaged part raises DeltaFileUnreadableError, never stages other rows
         began = time.monotonic()
         outcome = "ok"
@@ -1322,4 +1595,10 @@ class VolumeFulls:
         finally:
             _PART_CHECKS.labels(outcome=outcome).inc()
             _PART_CHECK_SECONDS.labels(outcome=outcome).observe(time.monotonic() - began)
+        if starts is not None:
+            # a slice a range (a run's rows), never a row copied here
+            rows = pa.concat_tables(
+                [rows.slice(int(start), int(length)) for start, length in zip(starts, lengths, strict=True)]
+                or [rows.schema.empty_table()]
+            )
         return int(backend.stage_rows(stage, table.name, rows, table.key)) if rows.num_rows else 0
