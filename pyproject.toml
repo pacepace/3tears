@@ -766,6 +766,7 @@ module = [
     "packages.core.tests.unit.collections.test_copy_computed_columns",
     "packages.core.tests.unit.collections.test_delta_files",
     "packages.core.tests.unit.collections.test_delta_fold",
+    "packages.core.tests.unit.collections.test_file_sets",
     "packages.core.tests.unit.collections.test_save_arrow",
     "packages.core.tests.unit.collections.test_volume_fulls",
     "packages.core.tests.unit.shared_arrow.jobs",
