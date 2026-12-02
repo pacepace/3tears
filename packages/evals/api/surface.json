@@ -7578,7 +7578,7 @@
     },
     "threetears.evals.ops.ScheduleBarVerdict": {
       "kind": "model",
-      "signature": "ScheduleBarVerdict(behavior: str, measure: str, threshold: float, direction: Literal['higher_is_better', 'lower_is_better'], margin: float | None, variant_key: str, value: float | None, ci_low: float | None, ci_high: float | None, n: int, outcome: Literal['cleared', 'missed', 'undecided', 'unchecked'], reason: str, window_run_ids: list[str], window_runs: int, window_size: int)",
+      "signature": "ScheduleBarVerdict(behavior: str, measure: str, threshold: float, direction: Literal['higher_is_better', 'lower_is_better'], margin: float | None, variant_key: str, value: float | None, ci_low: float | None, ci_high: float | None, n: int, decision: BarDecision | None, state: StateOf | None, reason: str, window_run_ids: list[str], window_runs: int, window_size: int)",
       "tier": "host-contract"
     },
     "threetears.evals.ops.ScheduleOutcome": {
