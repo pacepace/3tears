@@ -3,9 +3,16 @@ the first live version on a real database, and never sorts or hashes the table.
 
 WHY (reports, prod 2026-12-02): the probe read the table through ``newest_relation``'s ``DISTINCT ON (key) ... ORDER
 BY key, epoch DESC`` with nothing pinned, a sort of every version before its ``LIMIT 1``: past the 5 s read deadline on
-a 1.08M-row table, ten loads. The plan expected: a nested-loop anti-join whose outer side reads versions in storage
-order and whose inner side seeks each one's newer versions by the primary key ``(key..., epoch)``, the ``LIMIT``
-stopping at the first live one. A hash anti-join (the inner side hashed whole) or a sort of the table fails here.
+a 1.08M-row table, ten loads. The plan expected: the outer side reads versions in storage order, and each version read
+names a key whose newest live version is sought by a ``LATERAL`` seek of the primary key ``(key..., epoch)`` (the key
+pinned, ``NOT EXISTS`` a newer version, ``LIMIT 1``), the run markers judged by a ``LATERAL`` seek of their own key;
+the outer ``LIMIT 1`` stops at the first key whose newest version is live. A sort or a hash of the table fails here.
+
+WHY a seek from any version, not each version asked whether it is its key's newest (the anti-join this test first
+held): a versioned table is appended to, so in storage order a key's older versions come first, and asked of each
+version PostgreSQL's planner read every superseded version before the first newest one (160,002 rows for 20,000 keys
+of 5 versions, 2026-12-02). Sought from the first version read, the probe read 11 rows on PostgreSQL and 7 on
+YugabyteDB.
 
 Against the session ``db_container``: Postgres in the ``integration`` suite, YugabyteDB in ``integration_yugabyte``.
 """
