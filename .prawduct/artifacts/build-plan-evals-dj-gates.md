@@ -28,8 +28,7 @@ name (the name a template declares and a judged `Bar.measure` already uses), not
 
 ## Requirements Confidence
 
-**Level:** High for 01 to 03 (filed issues with repro and acceptance; owner go). Medium for 04: the window reading
-waits on an owner ruling. Measured 2026-12-02 by simulating the engine's own `proportion_interval`, `bar_seed` and
+**Level:** High for 01 to 03 (filed issues with repro and acceptance; owner go). High for 04 since the owner's window ruling (2026-12-02). Measured 2026-12-02 by simulating the engine's own `proportion_interval`, `bar_seed` and
 `interval_clears`: under today's case-clustered interval no pooled window of the same 10 cases resolves +/-15 points
 (half-width 0.16 to 0.23 at 1 to 20 runs; power to catch a 15-point drop at most 12%). Read conditional on the frozen
 cases, 14 runs give about 80% power at a false-alarm rate under 5%. Put to the owner through Discodon: read on these
@@ -60,10 +59,32 @@ interval is in `not_proposed` with why; host measures unchanged.
 Critic mode: chunk
 
 ### Chunk 04: E1, bar verdicts on scheduled runs
-Waits on the owner's window ruling. Files: ops/schedules.py, schema/schedule.py, ops/regressions.py or a new sink
-protocol, docs.
-Acceptance (draft): a schedule declares `fail_on` (gate tokens `missed`, `undecided-bar`); a settled completed slot
-reads the behaviour's bars over the pooled window of the schedule's own completed runs since its last boundary; each
-verdict named in `fail_on` reaches the host's sink with the bar, the interval and the window; fewer runs than the
-window reads as undecided and says so.
+Owner ruling 2026-12-02 ("Yes to all recommendations"): a scheduled bar is read on the schedule's frozen cases,
+pooled over its recent completed runs; 14 runs at k=1, per-deploy runs at k=3 (about 5 runs); suites stay at 10
+cases; the per-dimension watch stays the fast per-deploy catch.
+Files: schema/schedule.py (durable minor, as `thresholds` was: c0c087f3a), ops/schedules.py, a new ops module for the
+window read if schedules.py would pass ~1,500 lines, analysis/bar_proposals.py (window seeding), the ops/MCP surface,
+docs/adopting-a-host.md, CHANGELOG, api/surface.json, docs/reference.md.
+Design:
+- `ScheduleDeclaration.bars: ScheduleBars` with `fail_on` (`missed`, `undecided-bar`; empty reads no bar) and
+  `window: int | None` (completed runs pooled, >= 2; None = ceil(14 / launch.k_runs)). Refused where written: an
+  unknown token; fail_on naming no bar the template's behaviour is held to (registered for it).
+- Read on every completed slot, after the boundary decision. The window: the schedule's own completed slots since its
+  latest boundary (a boundary slot starts it), newest `window` of them, this one included; per arm (variant_key).
+- The frozen-case reading: the window's results read as independent draws (each its own case), so the interval is
+  the existing certified one with no case clustering: Wilson on a rate, the mean interval on a value. Faulted results,
+  classifier failures as misses and contended latency are treated as the assembly treats them, and bars are resolved
+  and adjudicated by the bundle's own `bar_adjudications` rules, so a schedule and a campaign read one bar alike.
+- A window short of its size: every bar `undecided`, saying "n of W runs since <start>".
+- A judged bar whose window's judges are not calibrated is not delivered as missed or undecided: it is reported
+  `unchecked` with why, as the watch does.
+- Delivery: one ScheduleOutcome `bars` per slot carrying each verdict named in fail_on: bar (behaviour, measure,
+  threshold, direction, margin), arm, value, interval, n, outcome, reason, the window's run ids and size. Cleared
+  verdicts are not delivered.
+- Seeding: a bar meant to gate a schedule is proposed from the schedule's own window on the same frozen reading
+  (`bar_seed` on its interval). A campaign-seeded bar (case-clustered interval, half-width 0.16 to 0.23 on 10 cases)
+  sits so low that a 15-point drop is caught about a third of the time; window-seeded, about 80% at 14 runs.
+Acceptance: each design line above has a test; a seeded simulation over the reading pins, at p0 = 0.8 on 10 frozen
+cases with spread case rates, power >= 0.75 to catch a 15-point drop at the default window with a window-seeded bar,
+and false alarms <= 5% on an unchanged behaviour, at k=1 (14 runs) and k=3 (5 runs).
 Critic mode: cumulative

@@ -685,6 +685,24 @@ def test_a_behaviour_whose_bars_were_dropped_after_the_schedule_was_written_says
     assert f"registers no bar for behaviour {_BEHAVIOR!r}" in outcome.reason
 
 
+def test_a_bar_on_a_measure_the_schedule_s_runs_never_record_is_handed_on_unchecked_with_why() -> None:
+    """The host declares manual review and registers a bar on it, but this schedule's runs never record it: the bar
+    reads unchecked, saying no verdict can be read on it, beside the bar its runs do carry."""
+    review = Bar(
+        behavior=_BEHAVIOR,
+        measure="manual_review_rate",
+        threshold=0.2,
+        higher_is_better=False,
+        rationale="past this the review queue backs up",
+    )
+    _, outcomes = _settled([_Slot(passed=10)] * 3, bars=_GATED, profile=_profile(_ACCURACY, review))
+
+    (outcome,) = outcomes
+    (verdict,) = outcome.bars
+    assert (verdict.measure, verdict.outcome) == ("manual_review_rate", "unchecked")
+    assert "no verdict can be read on it" in verdict.reason
+
+
 def test_a_window_that_cannot_be_read_hands_on_that_no_bar_was_read() -> None:
     _, outcomes = _settled([_Slot(passed=10)] * 3, bars=_GATED, profile=_profile(_ACCURACY), store=_ResultReadsFail())
 
@@ -872,5 +890,5 @@ def test_a_campaign_seeded_bar_catches_the_same_drop_far_less_often(k: int, runs
             dropped = _frozen_interval(_window_draw(rng, [max(0.0, rate - _DROP) for rate in rates], runs, k))[1]
             caught += interval_clears(dropped, seed, margin=None, higher_is_better=True) is False
         powers.append(caught / sims)
-    assert max(powers) <= 0.45, f"a campaign-seeded bar caught the drop {powers} of the time at k={k}"
-    assert min(powers) <= 0.20, f"alike cases still caught the drop {powers} of the time at k={k}"
+    assert 0.30 <= max(powers) <= 0.45, f"a campaign-seeded bar caught the drop {powers} of the time at k={k}"
+    assert 0.03 <= min(powers) <= 0.20, f"alike cases caught the drop {powers} of the time at k={k}"

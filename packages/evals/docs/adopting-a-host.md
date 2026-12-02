@@ -1956,7 +1956,9 @@ the interval, `n`, the outcome and why, and the window's run ids and size. The o
   window fills again. Its reason says "n of W runs since <slot>".
 - `unchecked` with why. A judged bar whose judges are not calibrated is never delivered as missed or undecided. Its
   judges are tiered as a campaign over the window's runs tiers them, their stored profiles included, so a judge
-  `judge_profiles_list` shows calibrated decides its bar here too. Neither is a bar no result can carry.
+  `judge_profiles_list` shows calibrated decides its bar here too. Neither is a bar no result can carry. A bar on a
+  measure this schedule's template never records reads `unchecked` on every run, saying no verdict can be read on
+  it: register bars for the behaviour this template measures.
 
 Your outcome sink hears one `bars` outcome per slot, its `bars` holding each verdict `fail_on` names (`missed`,
 `undecided-bar`) and every `unchecked` one. A slot whose bars all cleared, or whose verdicts `fail_on` does not name,
