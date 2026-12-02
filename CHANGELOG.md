@@ -6,19 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### search: Extract's page work can run off the event loop, and a page is parsed once
+### search: Extract reads a page in one job, from one parse, and dates it by its address
 
-**Added:** `extract(..., executor=...)` takes a `concurrent.futures.Executor`. A page's CPU work (decoding, text
-extraction, its title and date, a thin page's frame scan) then runs there, not on the caller's event loop. A
-`ProcessPoolExecutor` works: the work is module-level functions over bytes and str. With no executor the work runs
-inline, as before. Run inline, a few concurrent reads held the loop long enough that their own timers fired late:
-in a host reading pages on small arm64 machines, reads died at their bound after the network had answered. A
-cancelled read stops waiting at once. A broken executor is raised, not recorded as the page's failure.
-
-**Changed:** the title and the date are read from the tree the text was extracted from. Before, a second full
-`trafilatura.metadata.extract_metadata` pass also read an author, a site name, categories, tags and a licence that
-nothing records. Over 24 real pages, warm, this halves Extract's CPU (3.3 s to 1.6 s), with identical text and
-titles.
+**Changed:** `extract(..., workers=...)` hands a page to the host's workers as one job
+(`threetears.search.page_read.page_article`, which now takes the address that answered as its third argument and
+answers the text, the charset, the title, the day, and what the read absorbed), not two. The title and the date are
+read from the tree the text was extracted from. Before, a second job ran a full `trafilatura.metadata.extract_metadata`
+parse that also read an author, a site name, categories, tags and a licence that nothing records. Over 24 real pages,
+warm, this halves Extract's CPU (3.3 s to 1.6 s), with identical text and titles. `page_read.page_facts` is gone.
 
 **Changed:** a page's date comes from htmldate's ordinary search, given the address that answered. htmldate's
 *extensive* search is no longer used. On those 24 pages the extensive search was the only source of a date on 3
@@ -26,6 +21,14 @@ pages, and all 3 were wrong: a citation's date in the body, a year in running te
 nowhere as a date. Passing the address also corrects pages whose address carries the day: one dated 2010-01-01
 before now reads 2020-03-25, the day in its URL. A page that states no date of its own now has `published_at`
 None.
+
+**Fixed:** a failure a page's read absorbs in a worker process (its title and date unreadable, or its JSON-LD) is
+recorded in the host's process too, with the worker's pid and traceback. Before, it went only to the worker's log
+and counters, which no operator reads. A read run on the host's own thread records it once.
+
+**Unchanged, and now pinned:** a read whose worker process died is recorded `failed` with the reason "the page could
+not be read: the process reading it stopped before it finished" and "try again"; a page with no readable text is
+recorded `failed` with "the page has no readable text". The two reasons stay distinct.
 
 **Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
 

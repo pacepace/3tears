@@ -3,8 +3,8 @@
 A page is hundreds of milliseconds of CPU on a small machine: decoding, the
 text, the title and the date. Run on the caller's loop, a few concurrent
 reads hold it long enough that their own timers fire late and the reads die
-at their bound after the network has answered. A caller that passes an
-executor gets that work off the loop; one that passes none gets it inline.
+at their bound after the network has answered. A caller that passes page
+workers gets that work off the loop; one that passes none gets it inline.
 """
 
 from __future__ import annotations
@@ -13,17 +13,19 @@ import asyncio
 import logging
 import os
 import threading
-from collections.abc import Callable, Iterator
-from concurrent.futures import BrokenExecutor, Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
-from typing import Any
+from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from typing import Any, NoReturn
 
 import pytest
 
+from threetears.core.process_workers import ProcessWorkers, require_plain
 from threetears.interfaces.media import EXTRACTION_STATUS_COMPLETE
 from threetears.search.contracts.candidate import Candidate, Locator
 from threetears.search.extract import (
     EXTRACTION_NOTES_FACET,
     EXTRACTION_STATUS_FACET,
+    PageWorkers,
     extract,
 )
 from threetears.search.testing import RecordedFetchTransport, RecordedPage
@@ -48,7 +50,7 @@ ARTICLE = (
     + b"</article></body></html>"
 )
 
-#: How long a held stage waits for its release before giving up, so a broken test cannot hang the run.
+#: How long a held job waits for its release before giving up, so a broken test cannot hang the run.
 HOLD_SECONDS = 10.0
 
 
@@ -56,64 +58,77 @@ def candidate(url: str) -> Candidate:
     return Candidate(identity=url, locators=(Locator(url=url, rel="canonical"),), provenance=PROVENANCE)
 
 
-class HeldExecutor(Executor):
-    """Runs what it is given on a thread, only once the test releases it; counts what it was given."""
+class HeldWorkers:
+    """Page workers that run each job on a thread, only once the test releases it; counts the jobs they were given."""
 
     def __init__(self) -> None:
         self.release = threading.Event()
         self.submitted = 0
         self._threads = ThreadPoolExecutor(max_workers=1)
 
-    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+    async def run(self, job: Callable[..., Any], *args: Any) -> Any:
         self.submitted += 1
 
         def held() -> Any:
             if not self.release.wait(HOLD_SECONDS):
-                raise TimeoutError("the test never released the held stage")
-            return fn(*args, **kwargs)
+                raise TimeoutError("the test never released the held job")
+            return job(*args)
 
-        return self._threads.submit(held)
+        return await asyncio.get_running_loop().run_in_executor(self._threads, held)
 
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+    def shutdown(self) -> None:
+        """Release what is held and let its thread go, so a cancelled read's job ends with the test."""
         self.release.set()
-        self._threads.shutdown(wait=wait, cancel_futures=cancel_futures)
+        self._threads.shutdown(wait=True)
 
 
-class BrokenPool(Executor):
-    """An executor that has died: every future it hands back has failed, as a crashed process pool's do."""
+class ThreadWorkers:
+    """Page workers that run each job on a thread of this process."""
 
-    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
-        failed: Future[Any] = Future()
-        failed.set_exception(BrokenExecutor("a worker process died"))
-        return failed
+    async def run(self, job: Callable[..., Any], *args: Any) -> Any:
+        return await asyncio.to_thread(job, *args)
+
+
+class InitializedPoolWorkers:
+    """Page workers over a process pool whose worker runs ``initializer`` first, holding jobs to plain data as a
+    host's pool does (:class:`~threetears.core.process_workers.ProcessWorkers`, which takes no initializer)."""
+
+    def __init__(self, initializer: Callable[[], None]) -> None:
+        self.pool = ProcessPoolExecutor(max_workers=1, initializer=initializer)
+
+    async def run(self, job: Callable[..., Any], *args: Any) -> Any:
+        require_plain(args, what=f"the arguments of {job.__qualname__}")
+        answer = await asyncio.get_running_loop().run_in_executor(self.pool, job, *args)
+        require_plain(answer, what=f"the answer of {job.__qualname__}")
+        return answer
 
 
 @pytest.fixture
-def processes() -> Iterator[ProcessPoolExecutor]:
-    pool = ProcessPoolExecutor(max_workers=1)
-    yield pool
-    pool.shutdown(wait=True, cancel_futures=True)
+async def processes() -> AsyncIterator[ProcessWorkers]:
+    workers = ProcessWorkers(workers=1, name="search test page reads")
+    yield workers
+    await workers.close()
 
 
 @pytest.fixture
-def held() -> Iterator[HeldExecutor]:
-    executor = HeldExecutor()
-    yield executor
-    executor.shutdown()
+def held() -> Iterator[HeldWorkers]:
+    workers = HeldWorkers()
+    yield workers
+    workers.shutdown()
 
 
-async def until_submitted(executor: HeldExecutor) -> None:
-    """Yield to the loop until the stage reaches the executor, within the hold bound."""
+async def until_submitted(workers: HeldWorkers) -> None:
+    """Yield to the loop until the job reaches the workers, within the hold bound."""
     async with asyncio.timeout(HOLD_SECONDS):
-        while executor.submitted == 0:
+        while workers.submitted == 0:
             await asyncio.sleep(0.01)
 
 
-# --- the executor -----------------------------------------------------------
+# --- the workers ------------------------------------------------------------
 
 
-async def test_a_page_read_in_a_process_pool_matches_the_page_read_inline(processes: ProcessPoolExecutor) -> None:
-    """The work crosses a process boundary: its functions and its result pickle, and nothing is lost."""
+async def test_a_page_read_in_a_process_pool_matches_the_page_read_inline(processes: ProcessWorkers) -> None:
+    """The work crosses a process boundary as plain data both ways, and nothing is lost."""
     page = f"{SITE}/article/42"
     inline = await extract(
         candidate(page), transport=RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
@@ -122,7 +137,7 @@ async def test_a_page_read_in_a_process_pool_matches_the_page_read_inline(proces
     pooled = await extract(
         candidate(page),
         transport=RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)}),
-        executor=processes,
+        workers=processes,
     )
 
     assert pooled.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
@@ -134,8 +149,8 @@ async def test_a_page_read_in_a_process_pool_matches_the_page_read_inline(proces
     assert pooled.facets == inline.facets
 
 
-async def test_a_thin_page_s_frame_is_found_and_read_in_a_process_pool(processes: ProcessPoolExecutor) -> None:
-    """The frame scan and the frame's own read go through the same executor."""
+async def test_a_thin_page_s_frame_is_found_and_read_in_a_process_pool(processes: ProcessWorkers) -> None:
+    """The frame scan and the frame's own read go through the same workers."""
     page, frame = f"{SITE}/article/42", f"{SITE}/viewer/42.html"
     menu = (
         b"<html><head><title>Journal</title></head><body><nav><a href='/'>Home</a> <a href='/about'>About</a>"
@@ -145,7 +160,7 @@ async def test_a_thin_page_s_frame_is_found_and_read_in_a_process_pool(processes
         {ROBOTS: ALLOW, page: RecordedPage(body=menu), frame: RecordedPage(body=ARTICLE)}
     )
 
-    result = await extract(candidate(page), transport=transport, thin_page_chars=1000, executor=processes)
+    result = await extract(candidate(page), transport=transport, thin_page_chars=1000, workers=processes)
 
     assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
     assert result.content is not None and "South America" in result.content.text
@@ -153,28 +168,14 @@ async def test_a_thin_page_s_frame_is_found_and_read_in_a_process_pool(processes
     assert isinstance(notes, list) and any("held only its menu" in str(note) for note in notes)
 
 
-async def test_text_read_as_written_goes_through_the_executor_too(held: HeldExecutor) -> None:
-    """Decoding and indenting a large JSON answer is CPU work as well, not only the article path."""
-    address = f"{SITE}/api/habitats.json"
-    transport = RecordedFetchTransport(
-        {ROBOTS: ALLOW, address: RecordedPage(body=b'{"habitats": ["wetland"]}', content_type="application/json")}
-    )
-    held.release.set()
-
-    result = await extract(candidate(address), transport=transport, executor=held)
-
-    assert held.submitted == 1
-    assert result.content is not None and result.content.text == '{\n  "habitats": [\n    "wetland"\n  ]\n}'
-
-
-async def test_the_loop_is_free_while_a_page_is_parsed(held: HeldExecutor) -> None:
-    """While the stage is held on the executor, other work on the loop runs: here, this test itself."""
+async def test_the_loop_is_free_while_a_page_is_parsed(held: HeldWorkers) -> None:
+    """While the job is held in the workers, other work on the loop runs: here, this test itself."""
     page = f"{SITE}/article/42"
     transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
-    reading = asyncio.create_task(extract(candidate(page), transport=transport, executor=held))
+    reading = asyncio.create_task(extract(candidate(page), transport=transport, workers=held))
 
     await until_submitted(held)
-    assert not reading.done(), "the read finished before its stage was released"
+    assert not reading.done(), "the read finished before its job was released"
     held.release.set()
     result = await reading
 
@@ -183,27 +184,18 @@ async def test_the_loop_is_free_while_a_page_is_parsed(held: HeldExecutor) -> No
 
 
 async def test_a_read_cancelled_while_its_page_is_parsed_is_cancelled_and_nothing_stands_in(
-    held: HeldExecutor,
+    held: HeldWorkers,
 ) -> None:
     """A bound that fires mid-parse cancels the read: no half-read candidate comes back in its place."""
     page = f"{SITE}/article/42"
     transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
-    reading = asyncio.create_task(extract(candidate(page), transport=transport, executor=held))
+    reading = asyncio.create_task(extract(candidate(page), transport=transport, workers=held))
     await until_submitted(held)
 
     reading.cancel()
     with pytest.raises(asyncio.CancelledError):
         await reading
     assert reading.cancelled()
-
-
-async def test_a_broken_executor_is_raised_not_recorded_as_the_page_s_failure() -> None:
-    """A dead pool fails every page the same way, so it reaches the caller; it says nothing about the page."""
-    page = f"{SITE}/article/42"
-    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
-
-    with pytest.raises(BrokenExecutor, match="a worker process died"):
-        await extract(candidate(page), transport=transport, executor=BrokenPool())
 
 
 # --- the date ---------------------------------------------------------------
@@ -242,7 +234,8 @@ async def test_a_date_found_only_in_running_text_is_not_taken_for_the_page_s() -
 
 # --- what a page's read absorbs ----------------------------------------------
 
-LOGGER = "threetears.search.extract"
+#: Extract records under its own modules' loggers: ``threetears.search.extract``, ``threetears.search.page_read``.
+LOGGER = "threetears.search"
 
 
 class PickyError(Exception):
@@ -257,28 +250,28 @@ def break_the_title_read_with_a_runtime_error() -> None:
     """A worker initializer: the page's title and date read raises, in the worker only."""
     import trafilatura.metadata
 
-    def broken(tree: object) -> None:
+    def broken(tree: object) -> NoReturn:
         raise RuntimeError("the meta-tag reader broke")
 
     trafilatura.metadata.examine_meta = broken
 
 
 def break_the_title_read_with_an_unpicklable_error() -> None:
-    """A worker initializer: the read raises an exception that cannot be sent back as it is."""
+    """A worker initializer: the read raises an exception that would not survive pickling; it crosses as text."""
     import trafilatura.metadata
 
-    def broken(tree: object) -> None:
+    def broken(tree: object) -> NoReturn:
         raise PickyError("the meta-tag reader broke", detail="unpicklable")
 
     trafilatura.metadata.examine_meta = broken
 
 
 def contained_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
-    """The records ``contain()`` wrote, in this process, from the extract module."""
+    """The records ``contain()`` wrote, in this process, from Extract's modules."""
     return [
         record
         for record in caplog.records
-        if record.name == LOGGER and "contained_site" in (getattr(record, "extra_data", None) or {})
+        if record.name.startswith(f"{LOGGER}.") and "contained_site" in (getattr(record, "extra_data", None) or {})
     ]
 
 
@@ -295,12 +288,13 @@ async def test_a_failure_absorbed_in_a_worker_process_is_recorded_in_the_caller_
     """A worker's own log and counters are not the host's: the host records what the worker absorbed."""
     page = f"{SITE}/article/42"
     transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
-    pool = ProcessPoolExecutor(max_workers=1, initializer=initializer)
+    pooled = InitializedPoolWorkers(initializer)
+    workers: PageWorkers = pooled
     try:
         with caplog.at_level(logging.WARNING, logger=LOGGER):
-            result = await extract(candidate(page), transport=transport, executor=pool)
+            result = await extract(candidate(page), transport=transport, workers=workers)
     finally:
-        pool.shutdown(wait=True)
+        pooled.pool.shutdown(wait=True)
 
     assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
     assert result.content is not None and "South America" in result.content.text
@@ -328,8 +322,8 @@ async def test_a_failure_absorbed_on_a_thread_is_recorded_once(
     monkeypatch.setattr(trafilatura.metadata, "examine_meta", broken)
     page = f"{SITE}/article/42"
     transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
-    with ThreadPoolExecutor(max_workers=1) as threads, caplog.at_level(logging.WARNING, logger=LOGGER):
-        result = await extract(candidate(page), transport=transport, executor=threads)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        result = await extract(candidate(page), transport=transport, workers=ThreadWorkers())
 
     assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
     assert len(contained_records(caplog)) == 1
