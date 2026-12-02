@@ -6,6 +6,41 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
+
+**Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
+(0.2.9) passes the `openrouter` SDK no retry setting at `0`, and the SDK (0.10.8) reads none as its own default, a
+backoff bounded by an hour. The factory now sends `retries=None` with each call at `max_retries=0` (in `model_kwargs`,
+unless the caller put a `retries` there), so a 5XX is sent once and raised. The docstring states the contract:
+`max_retries=n` is a backoff budget of `n * 150` seconds on a 5XX or a failed connection, not a count (the default `2`
+may retry one call for about 300 s), and a caller-passed `client=` owns its own retries, `max_retries` not applied.
+(#776, and #965 item 3)
+
+**Consumers:** a host that worked around this with `model_kwargs={"retries": None}` can drop it; it still works. A
+host passing its own `client=` sets that client's `retry_config`.
+
+### models: an OpenRouter error mid-stream raises instead of ending the answer
+
+**Fixed:** OpenRouter reports a failure mid-stream as a chunk whose choice finishes with `"error"`, the failure in a
+top-level `error` object. `langchain-openrouter` (0.2.9) raises only when that chunk has no choices, so with the
+documented shape the stream ended and the caller took the text so far for the whole answer. The factory's model now
+raises `ModelProviderError` (provider `OpenRouter`, `status` the reported code, `detail` its message, `reason` its
+`error_type` when sent) on `stream`, `astream` and an `ainvoke` that streams, or `ModelRateLimitError` for a 429. A
+chunk finishing with `"error"` and no `error` object raises too (`reason="error"`). The no-choices shape still raises
+LangChain's own `ValueError`, as before. (#1311)
+
+**Consumers:** a caller that treated a short streamed answer as complete now gets the error; `is_provider_error`,
+`is_provider_answer` and `is_rate_limit` already classify it.
+
+### models: a capability override sets prompt-cache prices
+
+**Added:** `CapabilityOverride(cost_per_cache_read_token=..., cost_per_cache_write_token=...)`, applied by
+`get_capabilities` and `list_capabilities` like the other cost fields. Before, an override had no field for either, so
+a model priced only through `register_capability_override` carried no cache prices, and a cost function falling back
+to the input rate overcounted cache reads and undercounted cache writes. (#1315)
+
+**Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
+
 ### enforcement: a gate that no erasure path deletes audit rows
 
 **Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
