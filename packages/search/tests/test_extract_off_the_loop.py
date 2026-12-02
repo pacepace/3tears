@@ -266,6 +266,31 @@ def break_the_title_read_with_an_unpicklable_error() -> None:
     trafilatura.metadata.examine_meta = broken
 
 
+def break_the_title_read_with_an_attribute_error() -> None:
+    """A worker initializer: the read raises a built-in programming error, in the worker only."""
+    import trafilatura.metadata
+
+    def broken(tree: object) -> NoReturn:
+        raise AttributeError("the meta-tag reader broke")
+
+    trafilatura.metadata.examine_meta = broken
+
+
+def break_the_json_ld_and_then_the_date_read() -> None:
+    """A worker initializer: the JSON-LD read raises, and then the date read raises too, in the worker only."""
+    import htmldate
+    import trafilatura.metadata
+
+    def broken_json(tree: object, metadata: object) -> NoReturn:
+        raise RuntimeError("the JSON-LD reader broke")
+
+    def broken_date(*args: object, **kwargs: object) -> NoReturn:
+        raise RuntimeError("the date reader broke")
+
+    trafilatura.metadata.extract_meta_json = broken_json
+    htmldate.find_date = broken_date
+
+
 def contained_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     """The records ``contain()`` wrote, in this process, from Extract's modules."""
     return [
@@ -308,6 +333,54 @@ async def test_a_failure_absorbed_in_a_worker_process_is_recorded_in_the_caller_
     assert extra["exc_type"] == exc_type
     assert extra["stage_pid"] != os.getpid()
     assert raised in extra["stage_traceback"] and "the meta-tag reader broke" in extra["stage_traceback"]
+
+
+@pytest.mark.expect_contained(AttributeError, why="a worker's built-in failure is recorded in the host as itself")
+async def test_a_built_in_failure_absorbed_in_a_worker_is_recorded_in_the_caller_s_as_its_own_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The host's record counts a worker's AttributeError as an AttributeError, so a programming error reads as one."""
+    page = f"{SITE}/article/42"
+    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
+    pooled = InitializedPoolWorkers(break_the_title_read_with_an_attribute_error)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            result = await extract(candidate(page), transport=transport, workers=pooled)
+    finally:
+        pooled.pool.shutdown(wait=True)
+
+    assert result.facets[EXTRACTION_NOTES_FACET] == [
+        "The page's own title and date could not be read (AttributeError); it was read without them."
+    ]
+    [record] = contained_records(caplog)
+    assert record.extra_data["exc_type"] == "AttributeError"  # type: ignore[attr-defined]
+    assert record.exc_info is not None and isinstance(record.exc_info[1], AttributeError)
+    assert str(record.exc_info[1]) == "the meta-tag reader broke"
+
+
+async def test_every_failure_a_worker_absorbed_reading_one_page_is_recorded_in_the_caller_s(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A JSON-LD failure the read survived is not lost when the date read then fails the title and date as a whole."""
+    page = f"{SITE}/article/42"
+    transport = RecordedFetchTransport({ROBOTS: ALLOW, page: RecordedPage(body=ARTICLE)})
+    pooled = InitializedPoolWorkers(break_the_json_ld_and_then_the_date_read)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            result = await extract(candidate(page), transport=transport, workers=pooled)
+    finally:
+        pooled.pool.shutdown(wait=True)
+
+    assert result.content is not None and "South America" in result.content.text
+    assert result.title is None and result.published_at is None
+    records = contained_records(caplog)
+    assert [record.getMessage() for record in records] == [
+        "a page's JSON-LD could not be read; its title is read from its other markup",
+        "a page's metadata could not be read; the page is read without it",
+    ]
+    traces = [record.extra_data["stage_traceback"] for record in records]  # type: ignore[attr-defined]
+    assert "the JSON-LD reader broke" in traces[0] and "the date reader broke" in traces[1]
+    assert all(record.extra_data["stage_host"] for record in records)  # type: ignore[attr-defined]
 
 
 async def test_a_failure_absorbed_on_a_thread_is_recorded_once(
