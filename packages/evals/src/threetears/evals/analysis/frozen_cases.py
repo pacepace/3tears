@@ -8,8 +8,11 @@ are pooled (a half-width of 0.16 to 0.23 on a rate near 0.8, at 1 to 20 runs), a
 
 **A scheduled bar asks a narrower question, and that is what makes the narrower interval valid.** The estimand is
 these frozen cases' rate on further runs: whether the behaviour, played on this suite, has moved. Conditional on the
-cases, the only randomness left is each run's own draw on each case, and those draws are independent across runs and
-cases. So each pooled result is read as its own case (:func:`frozen_case_reading` relabels its ``test_case_id`` to
+cases, the randomness left is each run's own draw on each case, and the reading **assumes** those draws independent
+across runs and cases. That is an assumption, not a fact: a shock to one whole run (a provider slow or degraded for
+its hour, a judge drifting, contention on the rig) moves its results together, which narrows the interval below what
+the data supports and raises the false-alarm rate. It bites hardest on a value bar read off the rig or the provider,
+latency and cost above all, and least on a rate a deterministic check decides. So each pooled result is read as its own case (:func:`frozen_case_reading` relabels its ``test_case_id`` to
 its own id), and the certified interval rules then take their unclustered form: Wilson on a rate
 (:func:`~threetears.evals.analysis.stats.proportion_interval` with every case observed once), the mean interval on a
 value. Its width is never narrower than the within-case spread alone gives. With case rates ``p_c`` the pooled

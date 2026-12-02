@@ -12,15 +12,21 @@ certified one with no case clustering: Wilson on a rate, the mean interval on a 
 bars are resolved and adjudicated by the bundle's own rules, so a schedule and a campaign read one bar alike.
 
 **What each verdict comes to** (:class:`ScheduleBarVerdict`): ``cleared``, ``missed`` or ``undecided`` by the bar's
-three-valued rule; every one ``undecided`` while the window is short of its size, saying how many of its runs it
-holds since when; ``unchecked``, with why, for a judged bar whose judges are not calibrated (as the watch withholds an
-alert on them) and for a bar no result can carry. One :class:`~threetears.evals.ops.ScheduleOutcome` ``bars`` per slot
-hands on each verdict ``fail_on`` names, and every ``unchecked`` one; a slot whose only news is cleared delivers
-nothing.
+three-valued rule; every one ``undecided`` while the window is short of its size (so every window after a boundary,
+until it fills), saying how many of its runs it holds since when; ``unchecked``, with why, for a judged bar whose
+judges are not calibrated (tiered as a campaign over the window's runs tiers them, its judges' stored profiles
+included) and for a bar no result can carry. One :class:`~threetears.evals.ops.ScheduleOutcome` ``bars`` per slot hands on each verdict ``fail_on``
+names, and every ``unchecked`` one; a slot whose only news is cleared delivers nothing, and a slot whose behaviour has
+no bar a schedule reads (the host dropped its bars after the schedule was written) delivers one saying so.
+
+**``missed`` is the gate; ``undecided`` is not.** A bar seeded from a window sits under the seeding mean by about two
+fifths of the window's half-width, so a steady behaviour's next window straddles it most of the time and reads
+``undecided`` (about 80% at the default window), while it reads ``missed`` under 5% of the time.
+``undecided-bar`` is for a host that wants to hear "not shown cleared", never a failure.
 
 **A bar meant to gate a schedule is seeded from its window** (:func:`schedule_window_proposals`), on the same reading:
-a campaign-seeded bar, read on ten cases' clustered interval, sits so low that a 15-point drop is caught about a third
-of the time.
+a bar seeded from a ten-case campaign's case-clustered interval sits so low that the window catches a 15-point drop
+only 7% to 40% of the time, by how alike the cases are.
 """
 
 from __future__ import annotations
@@ -34,16 +40,14 @@ from pydantic import Field
 from threetears.evals.analysis import reads as read_tier
 from threetears.evals.analysis.bar_proposals import BaselineBarProposals, propose_bars_on_window
 from threetears.evals.analysis.frozen_cases import frozen_case_reading
+from threetears.evals.analysis.judge_profiles import judges_tiers
 from threetears.evals.analysis.reads import hold_to_read_budget
 from threetears.evals.analysis.stats import interval_clears
 from threetears.evals.kernel.analysis_measures import BarAdjudication, BarVerdict
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
-from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
-from threetears.evals.kernel.host import BarRegistry, EvalHost
-from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
+from threetears.evals.kernel.host import Bar, BarRegistry, EvalHost
 from threetears.evals.kernel.numbers import format_number
 from threetears.evals.kernel.result_reading import ResultView
-from threetears.evals.ops.regressions import judge_tiers_read
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.models import EvalRun
 from threetears.evals.schema.schedule import (
@@ -109,12 +113,14 @@ class ScheduleBarReading:
     :ivar size: The completed runs the window pools when full.
     :ivar start: The slot the window's series starts at (its boundary, or the schedule's first completed slot), or
         the window's oldest slot when it is full.
+    :ivar unread: Why no bar was read at all, where the behaviour has no bar a schedule reads; None otherwise.
     """
 
     verdicts: tuple[ScheduleBarVerdict, ...]
     window: tuple[EvalScheduleFire, ...]
     size: int
     start: str
+    unread: str | None = None
 
     def delivered(self, fail_on: Sequence[str]) -> list[ScheduleBarVerdict]:
         """The verdicts a sink is handed: each whose outcome a token of ``fail_on`` names, and every ``unchecked``
@@ -217,18 +223,23 @@ def read_schedule_bars(host: EvalHost, schedule: EvalSchedule, through: EvalSche
         raise ValueError(f"schedule {schedule.declaration.name!r} names no behaviour for its bars")
     behavior = stated.behavior
     size = stated.window_for(schedule.declaration.launch.k_runs)
+    readable = _registered_bars(behavior, host.profile.bars)
+    if not readable:
+        return ScheduleBarReading(
+            verdicts=(),
+            window=(),
+            size=size,
+            start=through.slot,
+            unread=f"the host registers no bar for behaviour {behavior!r}, so no bar was read on "
+            "this run; register one (bars_propose seeds it from the schedule's window), or empty bars.fail_on",
+        )
     window, start = _schedule_window(host, schedule, through)
     runs, results = _window_results(host, through.scope_id, window)
     reading = frozen_case_reading(runs, results, profile=host.profile)
-    tiers: list[JudgeEvidenceTier] = []
-    tier_refusal: str | None = None
-    narrowed = False
-    if any(bar.judged for bar in host.profile.bars.bars if bar.behavior == behavior):
-        subject_id = runs[0].subject_snapshot.subject_id if runs else None
-        try:
-            tiers, narrowed = judge_tiers_read(host, through.scope_id, subject_id)
-        except ValidationFailedError as refused:
-            tier_refusal = f"its judges' tiers could not be read: {refused.message}"
+    # Tiered as a campaign over the window's runs tiers its judges: their agreement with people's ratings and with
+    # themselves on these results, and, where that decides nothing, their stored profiles. Read on the window's own
+    # results, which are held to the read budget above.
+    tiers = judges_tiers(host.storage, through.scope_id, runs, results) if any(bar.judged for bar in readable) else []
     adjudications = reading.adjudications(behavior, tiers=tiers, profile=host.profile)
     run_ids_by_arm = {
         key[0]: [run.id for run in runs if any(result.eval_run_id == run.id for result in members)]
@@ -246,8 +257,6 @@ def read_schedule_bars(host: EvalHost, schedule: EvalSchedule, through: EvalSche
             variant_key,
             verdict,
             shortfall=shortfall,
-            tier_refusal=tier_refusal,
-            narrowed=narrowed,
             window_run_ids=run_ids_by_arm.get(variant_key, []),
             window_runs=len(window),
             window_size=size,
@@ -256,6 +265,16 @@ def read_schedule_bars(host: EvalHost, schedule: EvalSchedule, through: EvalSche
         for variant_key, verdict in _verdicts_of(adjudication, list(run_ids_by_arm))
     ]
     return ScheduleBarReading(verdicts=tuple(verdicts), window=tuple(window), size=size, start=start)
+
+
+def _registered_bars(behavior: str, registry: BarRegistry) -> list[Bar]:
+    """The bars registered for ``behavior``, in registration order.
+
+    None is on pass^k, which only a frontier reads: the engine declares that measure, a host may declare no measure of
+    its name, and a host's bar must name a measure it declares or a judged dimension, so no registered bar can be on
+    it. A campaign's own declared bar can, and a schedule reads none of those.
+    """
+    return [bar for bar in registry.bars if bar.behavior == behavior]
 
 
 def _verdicts_of(adjudication: BarAdjudication, arms: Sequence[str]) -> list[tuple[str, BarVerdict | None]]:
@@ -273,8 +292,6 @@ def _verdict(
     verdict: BarVerdict | None,
     *,
     shortfall: str | None,
-    tier_refusal: str | None,
-    narrowed: bool,
     window_run_ids: list[str],
     window_runs: int,
     window_size: int,
@@ -292,15 +309,7 @@ def _verdict(
     )
     outcome: _Outcome
     if verdict is None:
-        outcome = "unchecked"
-        reason = (
-            f"{FRONTIER_RANKING_MEASURE} is a rate over a contestant's cases that no single result carries, and a "
-            "schedule reads no frontier, so a bar on it is not read on scheduled runs"
-            if adjudication.measure_id == FRONTIER_RANKING_MEASURE
-            else f"no verdict can be read on it: {adjudication.reason or adjudication.state}"
-        )
-    elif tier_refusal is not None and tier is not None:
-        outcome, reason = "unchecked", tier_refusal
+        outcome, reason = "unchecked", f"no verdict can be read on it: {adjudication.reason or adjudication.state}"
     elif tier is not None and tier != "calibrated":
         outcome = "unchecked"
         reason = (
@@ -327,8 +336,6 @@ def _verdict(
             outcome, reason = "missed", f"its interval {span} lies wholly on the bad side of {format_number(line)}"
         else:
             outcome, reason = "undecided", f"its interval {span} straddles {format_number(line)}"
-    if narrowed and tier is not None and outcome != "unchecked":
-        reason += "; its judges were tiered on the subject's results alone, the scope being past the read budget"
     return ScheduleBarVerdict(
         behavior=behavior,
         measure=adjudication.measure_id,
@@ -379,7 +386,7 @@ def refuse_unreadable_bars(declaration: ScheduleDeclaration, registry: BarRegist
             f"schedule {name!r} fails its runs on {stated.fail_on} but names no behaviour whose bars they are held to",
             remedy="state bars.behavior: the behaviour whose registered bars the schedule's runs are held to",
         )
-    if not any(bar.behavior == stated.behavior for bar in registry.bars):
+    if not _registered_bars(stated.behavior, registry):
         raise ValidationFailedError(
             f"schedule {name!r} fails its runs on {stated.fail_on}, but the host registers no bar for behaviour "
             f"{stated.behavior!r}, so no verdict could ever be read",
@@ -401,8 +408,9 @@ def schedule_window_proposals(host: EvalHost, name: str, scope_id: str) -> Basel
     :param scope_id: The scope it lives in.
     :return: The proposals, and every reading none could be proposed on, with why; the window's runs and size.
     :raises NotFoundError: No schedule of that name.
-    :raises ValidationFailedError: The schedule names no behaviour for its bars, has no completed slot, its window
-        holds more than one arm, or its results are past the read tier's budget.
+    :raises ValidationFailedError: The schedule names no behaviour for its bars, has no completed slot, its latest
+        window is short of its size, its window holds more than one arm, or its results are past the read tier's
+        budget.
     """
     schedule, _ = host.storage.load_schedule_with_etag(schedule_doc_id(name), scope_id)
     if schedule is None:
@@ -427,7 +435,15 @@ def schedule_window_proposals(host: EvalHost, name: str, scope_id: str) -> Basel
             "measure",
             remedy="propose once the schedule has completed runs, or from a baseline campaign",
         )
-    window, _ = _schedule_window(host, schedule, latest)
+    size = schedule.declaration.bars.window_for(schedule.declaration.launch.k_runs)
+    window, start = _schedule_window(host, schedule, latest)
+    if len(window) < size:
+        raise ValidationFailedError(
+            f"schedule {name!r}'s latest window holds {len(window)} of {size} completed runs since {start}, and a bar "
+            "seeded on fewer runs than it is read on sits too low to catch the drop it is sized for",
+            remedy="propose once the window is full, or state a smaller bars.window on the schedule",
+            details={"schedule": name, "window_runs": len(window), "window_size": size},
+        )
     runs, results = _window_results(host, scope_id, window)
     return propose_bars_on_window(
         host,
@@ -435,7 +451,8 @@ def schedule_window_proposals(host: EvalHost, name: str, scope_id: str) -> Basel
         schedule=name,
         reading=frozen_case_reading(runs, results, profile=host.profile),
         window_run_ids=[run.id for run in runs],
-        window_size=schedule.declaration.bars.window_for(schedule.declaration.launch.k_runs),
+        window_size=size,
+        frozen_cases=len({result.test_case_id for result in results}),
     )
 
 

@@ -1265,7 +1265,7 @@ class ScheduleTicker:
         a ``bars`` outcome saying no bar was read for this slot, rather than nothing.
         """
         stated = schedule.declaration.bars
-        if not stated.fail_on or stated.behavior is None:
+        if self.outcomes is None or not stated.fail_on or stated.behavior is None:
             return
         try:
             reading: ScheduleBarReading = await _off(self.host, read_schedule_bars, self.host.eval_host, schedule, fire)
@@ -1287,6 +1287,21 @@ class ScheduleTicker:
                     outcome="bars",
                     reason=f"no bar was read on this run: reading its window failed ({type(failed).__name__}: "
                     f"{failed}), and a settled slot is not read again",
+                    launch_id=fire.launch_id,
+                    run_ids=list(fire.run_ids),
+                )
+            )
+            return
+        if reading.unread is not None:
+            await self._deliver(
+                ScheduleOutcome(
+                    scope_id=fire.scope_id,
+                    schedule_id=schedule.id,
+                    schedule_name=schedule.declaration.name,
+                    schedule_version=fire.schedule_version,
+                    slot=fire.slot,
+                    outcome="bars",
+                    reason=reading.unread,
                     launch_id=fire.launch_id,
                     run_ids=list(fire.run_ids),
                 )

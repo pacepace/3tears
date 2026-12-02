@@ -78,8 +78,8 @@ SUSPENDING_OUTCOMES: Final[frozenset[str]] = frozenset(
 SCHEDULE_BAR_GATES: Final[tuple[str, ...]] = ("missed", "undecided-bar")
 
 #: The runs a schedule's bar is read on at one repeat of each case, where it states no window: about 80% power to
-#: catch a 15-point drop from a pass rate of 0.8 on ten frozen cases, at a false-alarm rate under 5%, against a bar
-#: seeded from a window of as many runs (``tests/test_schedule_bars.py`` pins it by seeded simulation).
+#: catch a 15-point drop from a pass rate of 0.8 on ten frozen cases, missing a steady behaviour under 5% of the time,
+#: against a bar seeded from a window of as many runs (``tests/test_schedule_bars.py`` pins it by seeded simulation).
 _DEFAULT_BAR_WINDOW: Final = 14
 
 _LOCAL_TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")

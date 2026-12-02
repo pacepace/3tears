@@ -168,7 +168,12 @@ def propose_bars(
 
 
 def _propose_on_measures(
-    host: EvalHost, behavior: str, summaries: Sequence[MeasureSummary], *, measured_in: str
+    host: EvalHost,
+    behavior: str,
+    summaries: Sequence[MeasureSummary],
+    *,
+    measured_in: str,
+    frozen_cases: int | None = None,
 ) -> tuple[list[BarProposal], dict[str, str]]:
     """Propose a bar on each declared measure with a better end the incumbent's summaries seed, or say why none.
 
@@ -176,6 +181,9 @@ def _propose_on_measures(
     :param behavior: The behavior the proposals govern.
     :param summaries: The incumbent's measure summaries, each over its own population.
     :param measured_in: Where the incumbent was measured, as a rationale names it.
+    :param frozen_cases: For a schedule's window, how many frozen cases its results answered: each result is read as
+        its own case, so a summary's own case count is its results', and the rationale names the true one. None for a
+        campaign.
     :return: The proposals, in summary order, and ``{measure: why}`` for each declared measure with a better end
         none was proposed on, and each summary of a measure the host does not declare or that has no better end.
     """
@@ -212,8 +220,13 @@ def _propose_on_measures(
                 measures=measures,
                 rationale=(
                     f"the incumbent's measured baseline in {measured_in}: a mean of "
-                    f"{format_number(summary.mean)} over {summary.n} observations of {summary.n_independent} "
-                    f"cases, moved √2 − 1 of the way to the {'low' if higher_is_better else 'high'} end of its "
+                    f"{format_number(summary.mean)} over {summary.n} observations of "
+                    + (
+                        f"{summary.n_independent} cases"
+                        if frozen_cases is None
+                        else f"{frozen_cases} frozen cases, each read as its own case"
+                    )
+                    + f", moved √2 − 1 of the way to the {'low' if higher_is_better else 'high'} end of its "
                     f"{spell_share(INTERVAL_LEVEL)} interval "
                     f"({format_number(summary.ci_low if higher_is_better else summary.ci_high)}) "
                     f"to {format_number(seed)}, so its own measurement error misses an unchanged incumbent only at "
@@ -239,15 +252,17 @@ def propose_bars_on_window(
     reading: FrozenCaseReading,
     window_run_ids: Sequence[str],
     window_size: int,
+    frozen_cases: int,
 ) -> BaselineBarProposals:
     """Propose a bar on every measure and judged dimension a schedule's window measured, read on its frozen cases.
 
     A bar meant to gate a schedule is read on the schedule's window, each pooled result its own case
     (:mod:`~threetears.evals.analysis.frozen_cases`), so it is seeded on that same reading: :func:`bar_seed` on the
-    window's interval, as :func:`propose_bars` seeds on a campaign's. Seeded on a campaign's case-clustered interval
-    instead (a half-width of 0.16 to 0.23 on a rate near 0.8 over ten cases), a bar sits so low that a 15-point drop
-    is caught about a third of the time; seeded on a full default window, about 80% of the time, at a false-alarm
-    rate under 5% (``tests/test_schedule_bars.py`` pins both by seeded simulation).
+    window's interval, as :func:`propose_bars` seeds on a campaign's. Seeded on a ten-case campaign's case-clustered
+    interval instead (a half-width of 0.16 to 0.23 on a rate near 0.8), a bar sits so low that the window catches a
+    15-point drop only 7% to 40% of the time, by how alike the cases are; seeded on a full default window, about 80%
+    of the time, missing a steady behaviour under 5% of the time (``tests/test_schedule_bars.py`` pins each by seeded
+    simulation).
 
     Every other rule is :func:`propose_bars`': a measure's summary over the arm's non-faulted results, a judged
     dimension's reading off its bar adjudication, vacuity flagged, nothing registered, and one arm only.
@@ -258,6 +273,7 @@ def propose_bars_on_window(
     :param reading: The window's results, prepared and relabelled (:func:`~threetears.evals.analysis.frozen_cases.frozen_case_reading`).
     :param window_run_ids: The window's runs, oldest first.
     :param window_size: How many completed runs the window pools when full.
+    :param frozen_cases: How many distinct cases the window's results answered, as each rationale names them.
     :return: The proposals, and every reading none could be proposed on, with why.
     :raises ValidationFailedError: The window holds no arm, or more than one: which of several is the incumbent is a
         person's choice.
@@ -275,8 +291,12 @@ def propose_bars_on_window(
         "its own case"
     )
     summaries = measure_collection(members, profile=host.profile, undeclared="scored").measures
-    proposals, not_proposed = _propose_on_measures(host, behavior, summaries, measured_in=measured_in)
-    judged_proposals, judged_not_proposed = _propose_on_window_judged(host, behavior, reading, measured_in=measured_in)
+    proposals, not_proposed = _propose_on_measures(
+        host, behavior, summaries, measured_in=measured_in, frozen_cases=frozen_cases
+    )
+    judged_proposals, judged_not_proposed = _propose_on_window_judged(
+        host, behavior, reading, measured_in=measured_in, frozen_cases=frozen_cases
+    )
     proposals.extend(judged_proposals)
     for dimension, why in judged_not_proposed.items():
         not_proposed[dimension] = f"{not_proposed[dimension]}; {why}" if dimension in not_proposed else why
@@ -303,7 +323,7 @@ def propose_bars_on_window(
 
 
 def _propose_on_window_judged(
-    host: EvalHost, behavior: str, reading: FrozenCaseReading, *, measured_in: str
+    host: EvalHost, behavior: str, reading: FrozenCaseReading, *, measured_in: str, frozen_cases: int
 ) -> tuple[list[BarProposal], dict[str, str]]:
     """Propose a bar on each judged dimension a window's one arm was scored on, seeded on the reading a bar on it is
     adjudicated by, or say why none.
@@ -364,7 +384,8 @@ def _propose_on_window_judged(
                 rationale=(
                     f"the incumbent's judged baseline in {measured_in}: "
                     f"{'a pass rate' if scale == 'pass_fail' else 'a mean 1-5 score'} of "
-                    f"{format_number(verdict.value)} over {verdict.n} scores, moved √2 − 1 of the way to the low end "
+                    f"{format_number(verdict.value)} over {verdict.n} scores of {frozen_cases} frozen cases, each read as its "
+                    f"own case, moved √2 − 1 of the way to the low end "
                     f"of its {spell_share(INTERVAL_LEVEL)} interval ({format_number(verdict.ci_low)}) to "
                     f"{format_number(seed)}, so its own measurement error misses an unchanged incumbent only at the "
                     "interval's nominal rate"

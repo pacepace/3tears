@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -24,28 +24,40 @@ from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis.contention import CONCURRENT, EXECUTION_MODE
 from threetears.evals.analysis.frozen_cases import frozen_case_reading
 from threetears.evals.analysis.stats import bar_seed, interval_clears, proportion_interval, wilson_interval
-from threetears.evals.kernel import EvalStorage, ValidationFailedError
-from threetears.evals.kernel.host import Bar, BarRegistry
+from threetears.evals.kernel import (
+    JUDGE_KIND,
+    EvalStorage,
+    JudgeCaseLabel,
+    StorageError,
+    ValidationFailedError,
+)
+from threetears.evals.kernel.judge_cases import JudgeTrial, judge_criterion_digest
+from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
+from threetears.evals.kernel.host import Bar, BarRegistrationError, BarRegistry
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.ops import (
     BarProposals,
     CaseSetMint,
+    JudgeProfilesRecord,
     OpsHost,
     ScheduleOutcome,
     ScheduleSink,
     ScheduleTicker,
     bars_propose,
     case_set_mint,
+    judge_profiles_record,
     schedule_create,
     schedule_update,
 )
 from threetears.evals.run import EvalLaunch
 from threetears.evals.schema import (
+    DEFAULT_JUDGE_TEMPERATURE,
     EvalResult,
     EvalRun,
     EvalSchedule,
     EvalScheduleFire,
     LatencyMetrics,
+    RubricDim,
     RubricScore,
     ScheduleBars,
     ScheduleCadence,
@@ -53,8 +65,9 @@ from threetears.evals.schema import (
     ScheduledLaunch,
 )
 from threetears.evals.schema.schedule import schedule_doc_id
-from packages.evals.tests.factories import make_eval_result, make_eval_run
-from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
+from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.factories import make_eval_result, make_eval_run, make_template
+from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSION, TOYHOST_SCOPE, TOYHOST_SUBJECT
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template, toyhost_test_cases
@@ -93,6 +106,33 @@ _TONE_BAR = Bar(
     judged=True,
 )
 
+#: The judge a stored profile calibrates on the layout criterion, at the default temperature.
+_JUDGE = "judge/model-a"
+
+#: The layout criterion the schedule's template words and the judge's profile froze.
+_LAYOUT = RubricDim(
+    name=TOYHOST_JUDGED_DIMENSION,
+    description="The extracted record keeps the invoice's layout: fields in their sections, in order.",
+    scale="ordinal",
+)
+
+_LAYOUT_BAR = Bar(
+    behavior=_BEHAVIOR,
+    measure=TOYHOST_JUDGED_DIMENSION,
+    threshold=3.0,
+    higher_is_better=True,
+    rationale="a record out of layout is re-keyed by hand",
+    judged=True,
+)
+
+_PASS_K = Bar(
+    behavior=_BEHAVIOR,
+    measure=FRONTIER_RANKING_MEASURE,
+    threshold=0.5,
+    higher_is_better=True,
+    rationale="half the documents must come out right on every attempt",
+)
+
 _MONITORING = TOYHOST_LAUNCH_SETTINGS.model_copy(
     update={
         "monitoring_max_cost_usd": 1.0,
@@ -128,9 +168,9 @@ def _profile(*bars: Bar) -> HostProfile:
     return replace(toyhost_profile(), bars=BarRegistry(bars))
 
 
-def _host(profile: HostProfile, clock: _Clock | None = None) -> OpsHost:
+def _host(profile: HostProfile, clock: _Clock | None = None, store: InMemoryDocumentStore | None = None) -> OpsHost:
     def built() -> OpsHost:
-        fixture = ops_fixture(generation=False, settings=_MONITORING, clock=clock, profile=profile)
+        fixture = ops_fixture(generation=False, settings=_MONITORING, clock=clock, profile=profile, store=store)
         storage = fixture.host.eval_host.storage
         for case in toyhost_test_cases(_TEMPLATE):
             storage.save_test_case(case)
@@ -175,10 +215,17 @@ class _Slot:
     boundary: tuple[str, ...] = ()
     other_arm_passed: int | None = None
     faulted: int = 0
+    missed: bool = False
+    #: The judged dimension's score on every case, served by the profiled judge; None scores the default tone alone.
+    layout: tuple[int, int] | None = None
 
 
-def _results(run: EvalRun, passed: int, *, model: str, faulted: int) -> list[EvalResult]:
-    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted."""
+def _results(
+    run: EvalRun, passed: int, *, model: str, faulted: int, layout: tuple[int, int] | None = None
+) -> list[EvalResult]:
+    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted. With
+    ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
+    turn."""
     return [
         make_eval_result(
             id=f"{run.id}-{case}",
@@ -187,20 +234,49 @@ def _results(run: EvalRun, passed: int, *, model: str, faulted: int) -> list[Eva
             test_case_id=case,
             model=model,
             host_measures={"field_accuracy": 1.0 if index < passed else 0.0, "fields_stripped": 0.0},
-            rubric_scores=[RubricScore(dim=_TONE, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)],
+            rubric_scores=[RubricScore(dim=_TONE, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)]
+            if layout is None
+            else [
+                RubricScore(
+                    dim=TOYHOST_JUDGED_DIMENSION,
+                    score=layout[index % 2],
+                    scale="ordinal",
+                    axis="capability",
+                    served_model=_JUDGE,
+                    judge_temperature=DEFAULT_JUDGE_TEMPERATURE,
+                )
+            ],
             infra_error="the rig dropped the document" if index >= len(_CASES) - faulted else None,
         )
         for index, case in enumerate(_CASES)
     ]
 
 
-def _store_window(storage: EvalStorage, schedule: EvalSchedule, slots: Sequence[_Slot]) -> None:
-    """Each slot on its own day ending at ``_LAST_DAY``: every one settled completed but the last, which is launched
-    with its launch completed, so the next tick settles it."""
+def _store_window(
+    storage: EvalStorage, schedule: EvalSchedule, slots: Sequence[_Slot], *, template_id: str = "tpl-1"
+) -> None:
+    """Each slot on its own day ending at ``_LAST_DAY``: every one settled completed (or missed) but the last, which is
+    launched with its launch completed, so the next tick settles it."""
     base: dict[str, Any] = dict(scope_id=_SCOPE, schedule_id=schedule.id, schedule_version=1)
     for index, slot in enumerate(slots):
         day = (_LAST_DAY - timedelta(days=len(slots) - 1 - index)).date().isoformat()
         at = f"{day}T06:00:00+00:00"
+        if slot.missed:
+            storage.save_schedule_fire(
+                EvalScheduleFire(
+                    id=f"{schedule.id}:daily:{day}",
+                    slot=f"daily:{day}",
+                    due_at=at,
+                    decided_at=at,
+                    day=day,
+                    state="settled",
+                    outcome="missed",
+                    reason="no tick came while it was due",
+                    settled_at=at,
+                    **base,
+                )
+            )
+            continue
         arms = [("sonnet", slot.passed)] + (
             [("haiku", slot.other_arm_passed)] if slot.other_arm_passed is not None else []
         )
@@ -212,11 +288,12 @@ def _store_window(storage: EvalStorage, schedule: EvalSchedule, slots: Sequence[
                 test_case_ids=_CASES,
                 status="completed",
                 candidate_model=model,
+                template_id=template_id,
                 launch_group_id=f"launch-{day}",
                 created_at=at,
             )
             storage.save_eval_run(run)
-            for result in _results(run, passed, model=model, faulted=slot.faulted):
+            for result in _results(run, passed, model=model, faulted=slot.faulted, layout=slot.layout):
                 storage.save_eval_result(result)
             run_ids.append(run.id)
         last = index == len(slots) - 1
@@ -277,14 +354,22 @@ def _settled(
     *,
     bars: ScheduleBars,
     profile: HostProfile,
+    store: InMemoryDocumentStore | None = None,
+    profiled_judge: bool = False,
 ) -> tuple[OpsHost, list[ScheduleOutcome]]:
     """Store a schedule and its window, tick once as its latest slot's launch has completed, and return what the
-    host's sink heard."""
+    host's sink heard. With ``profiled_judge``, the runs are judged against a stored template whose layout criterion
+    the judge's stored profile calibrates."""
     clock = _Clock(_LAST_DAY.replace(hour=6, minute=40))
-    host = _host(profile, clock)
+    host = _host(profile, clock, store)
     storage = host.eval_host.storage
     schedule = off_loop(_stored_schedule, storage, bars)
-    off_loop(_store_window, storage, schedule, slots)
+    template_id = "tpl-1"
+    if profiled_judge:
+        template_id = off_loop(_profiled_judge, host)
+    off_loop(_store_window, storage, schedule, slots, template_id=template_id)
+    if isinstance(store, _ResultReadsFail):
+        store.armed = True
     outcomes = _Outcomes()
     ticker = ScheduleTicker(host=host, environment=_ENV, scope_ids=[_SCOPE], outcomes=outcomes)
     asyncio.run(ticker.tick())
@@ -292,6 +377,90 @@ def _settled(
 
 
 _GATED = ScheduleBars(fail_on=["missed", "undecided-bar"], behavior=_BEHAVIOR, window=3)
+
+
+def _profiled_judge(host: OpsHost) -> str:
+    """A template wording the layout criterion, and a stored profile calibrating ``_JUDGE`` on it from a judge
+    campaign of thirty frozen cases its labels agree on; returns the template's id."""
+    storage = host.eval_host.storage
+    template = make_template(
+        id="tpl-layout",
+        scope_id=_SCOPE,
+        rubric=[_LAYOUT],
+        created_at="2026-03-01T00:00:00+00:00",
+        updated_at="2026-03-01T00:00:00+00:00",
+    )
+    storage.save_template(template)
+    cases = 30
+    run = make_eval_run(
+        id="judge-arm",
+        scope_id=_SCOPE,
+        template_id="judge-template",
+        candidate_kind=JUDGE_KIND,
+        candidate_model=_JUDGE,
+        k_runs=2,
+        test_case_ids=[f"jc-{case}" for case in range(cases)],
+        status="completed",
+    )
+    storage.save_eval_run(run)
+    digest = judge_criterion_digest(TOYHOST_JUDGED_DIMENSION, "ordinal", _LAYOUT)
+    for case in range(cases):
+        label = 2 + case % 4
+        trial = JudgeTrial(
+            test_case_id=f"jc-{case}",
+            dim=TOYHOST_JUDGED_DIMENSION,
+            scale="ordinal",
+            axis="capability",
+            criterion_digest=digest,
+            case_digest=f"digest-{case}",
+            source_result_id=f"src-{case}",
+            labels=[JudgeCaseLabel(rater="ana", score=label, reason="read it", rating_id=f"rating-{case}")],
+            outcome="scored",
+            score=label,
+            reasoning="read against the invoice",
+            served_model=_JUDGE,
+            judge_temperature=DEFAULT_JUDGE_TEMPERATURE,
+        ).model_dump(mode="json")
+        for repeat in (1, 2):
+            storage.save_eval_result(
+                make_eval_result(
+                    id=f"trial-{case}-{repeat}",
+                    scope_id=_SCOPE,
+                    eval_run_id=run.id,
+                    test_case_id=f"jc-{case}",
+                    k_iteration=repeat,
+                    candidate_kind=JUDGE_KIND,
+                    model=_JUDGE,
+                    rubric_scores=[],
+                    goal_state_outcomes=[],
+                    kind_payload=trial,
+                    scored_at=f"2026-10-0{repeat}T12:00:00+00:00",
+                )
+            )
+    judge_profiles_record(host.eval_host, JudgeProfilesRecord(judge_run_ids=[run.id]), _SCOPE)
+    return template.id
+
+
+class _ResultReadsFail(InMemoryDocumentStore):
+    """Fails every read of results once armed, as a store that drops them."""
+
+    armed = False
+
+    def iter_narrowed(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        exclude: Sequence[str] = (),
+        exclude_in_items: Mapping[str, Sequence[str]] = {},
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> Iterator[dict[str, Any]]:
+        if doc_type == "eval_result" and self.armed:
+            raise StorageError("the store dropped the read")
+        return super().iter_narrowed(
+            doc_type, scope_id, exclude=exclude, exclude_in_items=exclude_in_items, field_in=field_in, **field_eq
+        )
 
 
 # --- the declaration --------------------------------------------------------------------------------------------
@@ -322,6 +491,12 @@ def test_bars_a_tick_could_never_read_are_refused_where_a_schedule_is_written(ba
         asyncio.run(schedule_create(host, _declaration(bars), TOYHOST_SCOPE, created_by="ops"))
 
     assert words in str(refused.value)
+
+
+def test_no_registered_bar_can_be_on_pass_k_which_only_a_frontier_reads() -> None:
+    """Why a schedule needs no rule of its own for a bar on pass^k: a host cannot register one."""
+    with pytest.raises(BarRegistrationError, match="pass_hat_k names a measure this host does not declare"):
+        _profile(_PASS_K)
 
 
 def test_a_schedule_s_bars_are_stored_round_trip_and_an_edit_is_refused_as_a_create_is() -> None:
@@ -388,6 +563,7 @@ def test_the_frozen_case_reading_is_wilson_on_the_pooled_results_never_clustered
     (verdict,) = outcomes[0].bars
     assert (verdict.ci_low, verdict.ci_high) == wilson_interval(12, 30)
     clustered = proportion_interval([index < 4 for _ in range(3) for index in range(10)], _CASES * 3)
+    assert verdict.ci_low is not None and verdict.ci_high is not None
     assert clustered is not None and clustered[1] - clustered[0] > 1.5 * (verdict.ci_high - verdict.ci_low)
 
 
@@ -423,7 +599,9 @@ def test_the_window_is_prepared_as_the_assembly_prepares_a_campaign_then_each_re
     ((_, members),) = reading.results_by_cell.items()
     by_id = {result.id: result for result in members}
     assert by_id["r0-again"].host_measures == {"match": False}, "a refusal on a classified case is a miss"
-    assert all(by_id[result.id].latency is None or by_id[result.id].latency.total_ms is None for result in classified)
+    for result in classified:
+        latency = by_id[result.id].latency
+        assert latency is None or latency.total_ms is None, "latency read side by side is withheld"
     assert all(result.test_case_id == result.id for result in members)
     assert reading.records and all(record.test_case_id == record.result_id for record in reading.records)
 
@@ -497,6 +675,54 @@ def test_an_undecided_bar_is_handed_on_only_where_fail_on_names_it() -> None:
     assert unnamed == []
 
 
+def test_a_behaviour_whose_bars_were_dropped_after_the_schedule_was_written_says_so_on_every_run() -> None:
+    _, outcomes = _settled(
+        [_Slot(passed=10)] * 3, bars=_GATED, profile=_profile(replace(_ACCURACY, behavior="summarise"))
+    )
+
+    (outcome,) = outcomes
+    assert outcome.outcome == "bars" and outcome.bars == []
+    assert f"registers no bar for behaviour {_BEHAVIOR!r}" in outcome.reason
+
+
+def test_a_window_that_cannot_be_read_hands_on_that_no_bar_was_read() -> None:
+    _, outcomes = _settled([_Slot(passed=10)] * 3, bars=_GATED, profile=_profile(_ACCURACY), store=_ResultReadsFail())
+
+    (outcome,) = outcomes
+    assert outcome.outcome == "bars" and outcome.bars == []
+    assert "no bar was read on this run: reading its window failed (StorageError" in outcome.reason
+
+
+@pytest.mark.parametrize(("layout", "outcome"), [((4, 5), "cleared"), ((1, 2), "missed")])
+def test_a_judged_bar_on_a_judge_its_stored_profile_calibrates_is_decided_by_the_bar_s_rule(
+    layout: tuple[int, int], outcome: str
+) -> None:
+    """The window's own evidence decides no tier for the judge; its stored profile does, as a campaign reads it."""
+    slots = [_Slot(passed=10, layout=layout)] * 3
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_LAYOUT_BAR), profiled_judge=True)
+    _, read_without = _settled(slots, bars=_GATED, profile=_profile(_LAYOUT_BAR))
+
+    if outcome == "cleared":
+        assert outcomes == []
+    else:
+        (verdict,) = outcomes[0].bars
+        assert (verdict.measure, verdict.outcome, verdict.value) == (TOYHOST_JUDGED_DIMENSION, "missed", 1.5)
+    (unprofiled,) = read_without[0].bars
+    assert unprofiled.outcome == "unchecked", "without the profile the same judge is not calibrated"
+
+
+def test_the_window_is_found_past_the_latest_two_hundred_slots_when_they_hold_too_few_completed_runs() -> None:
+    """The oldest completed run lies behind two hundred missed days: the window still pools it."""
+    slots = [_Slot(passed=0), *[_Slot(passed=0, missed=True)] * 200, _Slot(passed=10), _Slot(passed=10)]
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
+
+    (verdict,) = outcomes[0].bars
+    assert (verdict.window_runs, verdict.outcome) == (3, "undecided")
+    assert verdict.value == pytest.approx(20 / 30)
+    first_day = (_LAST_DAY - timedelta(days=len(slots) - 1)).date().isoformat()
+    assert verdict.window_run_ids[0] == f"run-{first_day}-sonnet"
+
+
 # --- seeding from the window -------------------------------------------------------------------------------------
 
 
@@ -513,6 +739,18 @@ def test_a_bar_proposed_from_a_schedule_s_window_is_seeded_on_the_reading_it_wil
     assert interval is not None
     assert accuracy.threshold == pytest.approx(bar_seed(0.8, interval, higher_is_better=True))
     assert "schedule nightly's window of 3 of 3 completed runs" in accuracy.rationale
+    assert "over 30 observations of 10 frozen cases, each read as its own case" in accuracy.rationale
+    assert "moved √2 − 1 of the way to the low end of its 95% interval" in accuracy.rationale
+
+
+def test_a_bar_is_not_proposed_from_a_short_window_or_one_of_two_arms() -> None:
+    short, _ = _settled([_Slot(passed=8)] * 2, bars=_GATED, profile=_profile(_ACCURACY))
+    two_arms, _ = _settled([_Slot(passed=8, other_arm_passed=5)] * 3, bars=_GATED, profile=_profile(_ACCURACY))
+
+    with pytest.raises(ValidationFailedError, match="holds 2 of 3 completed runs since daily:2026-11-28"):
+        bars_propose(short.eval_host, None, _SCOPE, schedule="nightly")
+    with pytest.raises(ValidationFailedError, match="window holds 2 arms"):
+        bars_propose(two_arms.eval_host, None, _SCOPE, schedule="nightly")
 
 
 def test_the_bars_propose_action_takes_a_schedule_and_refuses_neither_or_both() -> None:
@@ -582,7 +820,7 @@ def test_a_window_seeded_bar_catches_a_fifteen_point_drop_at_the_default_window_
     assert ScheduleBars().window_for(k) == runs
     rng = random.Random(20261202 + k)
     sims = 2000
-    caught = alarmed = 0
+    caught = alarmed = straddled = 0
     profile = _profile(replace(_ACCURACY, threshold=0.5))
     for sim in range(sims):
         seed_outcomes = _window_draw(rng, _CASE_RATES, runs, k)
@@ -591,13 +829,48 @@ def test_a_window_seeded_bar_catches_a_fifteen_point_drop_at_the_default_window_
         dropped = _frozen_interval(_window_draw(rng, [rate - _DROP for rate in _CASE_RATES], runs, k))[1]
         steady = _frozen_interval(_window_draw(rng, _CASE_RATES, runs, k))[1]
         caught += interval_clears(dropped, seed, margin=None, higher_is_better=True) is False
-        alarmed += interval_clears(steady, seed, margin=None, higher_is_better=True) is False
+        steady_verdict = interval_clears(steady, seed, margin=None, higher_is_better=True)
+        alarmed += steady_verdict is False
+        straddled += steady_verdict is None
         if sim < 3:
             built_runs, results = _window_results(seed_outcomes, runs, k)
             reading = frozen_case_reading(built_runs, results, profile=profile)
             (adjudication,) = reading.adjudications(_BEHAVIOR, tiers=[], profile=profile)
             (verdict,) = adjudication.verdicts
             assert (verdict.value, verdict.ci_low, verdict.ci_high) == pytest.approx((mean, *interval))
-    power, false_alarms = caught / sims, alarmed / sims
+    power, false_alarms, undecided = caught / sims, alarmed / sims, straddled / sims
     assert power >= 0.75, f"caught a 15-point drop {power:.1%} of the time at k={k} over {runs} runs"
     assert false_alarms <= 0.05, f"failed a steady behaviour {false_alarms:.1%} of the time at k={k} over {runs} runs"
+    # The seed sits about two fifths of the window's half-width under its mean, so a steady window mostly straddles
+    # it: `undecided` is "not shown cleared", never a gate (measured 0.80 at both depths).
+    assert 0.70 <= undecided <= 0.90, f"a steady behaviour read undecided {undecided:.1%} of the time at k={k}"
+
+
+def _campaign_case_rates(rng: random.Random, *, icc: float) -> list[float]:
+    """Ten case rates around 0.8 whose likeness is ``icc``: drawn from a beta of that intraclass correlation."""
+    alpha, beta = 0.8 * (1 / icc - 1), 0.2 * (1 / icc - 1)
+    return [rng.betavariate(alpha, beta) for _ in range(len(_CASE_RATES))]
+
+
+@pytest.mark.parametrize(("k", "runs"), [(1, 14), (3, 5)])
+def test_a_campaign_seeded_bar_catches_the_same_drop_far_less_often(k: int, runs: int) -> None:
+    """A bar seeded from one ten-case campaign at depth ``k`` (its case-clustered interval), read on the next default
+    window, catches a 15-point drop 7% to 40% of the time by how alike the cases are: never near a window-seeded
+    bar's 80%."""
+    rng = random.Random(20261203 + k)
+    sims = 2000
+    powers = []
+    for icc in (0.05, 0.5, 0.8):
+        caught = 0
+        for _ in range(sims):
+            rates = _campaign_case_rates(rng, icc=icc)
+            campaign = [rng.random() < rate for rate in rates for _ in range(k)]
+            cases = [case for case in range(len(rates)) for _ in range(k)]
+            interval = proportion_interval(campaign, cases)
+            assert interval is not None
+            seed = bar_seed(sum(campaign) / len(campaign), interval, higher_is_better=True)
+            dropped = _frozen_interval(_window_draw(rng, [max(0.0, rate - _DROP) for rate in rates], runs, k))[1]
+            caught += interval_clears(dropped, seed, margin=None, higher_is_better=True) is False
+        powers.append(caught / sims)
+    assert max(powers) <= 0.45, f"a campaign-seeded bar caught the drop {powers} of the time at k={k}"
+    assert min(powers) <= 0.20, f"alike cases still caught the drop {powers} of the time at k={k}"
