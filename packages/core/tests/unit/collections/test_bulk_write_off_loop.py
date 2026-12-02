@@ -236,7 +236,9 @@ async def _written(
         async with backend.acquire() as conn, CallerTransaction(conn):
             await save(collection, conn)
 
-    gc.collect()
+    # the heap collected on a thread before the window: on the loop, beside the test's setup, a whole collection
+    # held one turn past the loop-stall guard's 0.25 s on a busy host (2026-12-02)
+    await asyncio.to_thread(gc.collect)
     gc.disable()
     try:
         return await cpu_gaps_while(write)
@@ -351,10 +353,16 @@ class _Holder:
             await self._builder
 
 
+#: the holders listening to the real-size listened write: four scope snapshots' two each. Enough that hearing every key
+#: in one stretch, as the old write did, is several times the write's other holds (3-5 ms, 10 ms seen once on a busy
+#: Linux host, 2026-12-02), so the bound in proportion to it tells the two apart
+_HOLDERS = 8
+
+
 def _heard_keys(count: int) -> float:
-    """what hearing ``count`` keys alone takes here, two :class:`_Holder`'s calls a key as the loop once made them;
-    from a coroutine."""
-    listeners = [_on_change(_Holder().changed), _on_change(_Holder().changed)]
+    """what hearing ``count`` keys alone takes here, :data:`_HOLDERS` :class:`_Holder`'s calls a key as the loop once
+    made them; from a coroutine."""
+    listeners = [_on_change(_Holder().changed) for _ in range(_HOLDERS)]
     gc.disable()
     try:
         started = time.thread_time()
@@ -618,7 +626,9 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
     async def test_a_ticker_is_never_held_while_33786_rows_are_written(self, how: str) -> None:
         rows = await asyncio.to_thread(_rows)
         table = await asyncio.to_thread(_table, rows)
-        one_pass = _loop_steps(rows, stamped=how == "save_rows")
+        # timed on a thread, the test's own setup: on the loop it held one turn past the loop-stall guard's 0.25 s
+        # beside the window's setup on a busy host (2026-12-02)
+        one_pass = await asyncio.to_thread(_loop_steps, rows, stamped=how == "save_rows")
         # the old write ran these steps, and more, in one stretch on the loop (save_arrow 10-11 ms held against 5 ms
         # of them, save_rows 43-46 ms against 17-20 ms, a 10-core Apple host, 2026-11-16); a stretch of half of them is a
         # step back onto the loop. 5 ms at the least, a GIL switch interval: the new write holds it 1.6-1.9 ms
@@ -639,8 +649,8 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
 
     async def test_a_ticker_is_never_held_while_33786_keys_are_deleted(self) -> None:
         rows = await asyncio.to_thread(_rows)
-        keys = [_key(row) for row in range(_REAL)]
-        one_pass = _delete_steps(rows)
+        keys = await asyncio.to_thread(lambda: [_key(row) for row in range(_REAL)])
+        one_pass = await asyncio.to_thread(_delete_steps, rows)
         # the old delete ran these steps, and more (each key's values bound, the keys grouped into statements a JSON
         # text a key column a key), in one stretch on the loop; 5 ms at the least, a GIL switch interval
         bound = max(0.005, one_pass / 2)
@@ -661,7 +671,7 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         # the old write called the listeners a key at a time on the loop, every key in one stretch, as the write
         # evicted it and again as the commit settled it; 5 ms at the least, a GIL switch interval
         bound = max(0.005, one_pass / 2)
-        holders = (_Holder(), _Holder())
+        holders = tuple(_Holder() for _ in range(_HOLDERS))
 
         async def save(collection: Any, conn: Any) -> None:
             await collection.save_arrow(table, conn=conn)

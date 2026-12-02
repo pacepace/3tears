@@ -349,7 +349,9 @@ async def _refill_gaps(hub: _Hub, kept: list[int]) -> list[Gap]:
     async def refill() -> None:
         kept.append((await _refill(backend))[1])
 
-    gc.collect()
+    # the heap collected on a thread before the window: on the loop, beside the test's setup, a whole collection
+    # held one turn past the loop-stall guard's 0.25 s on a busy host (2026-12-02)
+    await asyncio.to_thread(gc.collect)
     gc.disable()
     try:
         return await cpu_gaps_while(refill)

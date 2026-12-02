@@ -4,7 +4,6 @@ process spent while the loop could not run, never by how long the host kept it w
 from __future__ import annotations
 
 import asyncio
-import random
 import threading
 import time
 
@@ -50,8 +49,8 @@ async def test_a_turn_that_spends_cpu_on_the_loop_is_one_gap_of_at_least_its_cpu
 async def test_a_thread_holding_the_interpreter_lock_is_counted_as_the_loop_held() -> None:
     """Flips if only the loop thread's CPU is counted: a worker in one C call that keeps the interpreter lock (a sort
     of 300,000 values in no order) keeps the loop from running for as long, and the gap carries the worker's CPU."""
-    values = list(range(300_000))
-    random.Random(1374).shuffle(values)
+    # in no order, made on a thread: a step a value on the loop held it past the loop-stall guard's 0.25 s on the pool
+    values = await asyncio.to_thread(lambda: [index * 7_919 % 300_007 for index in range(300_000)])
     taken: list[float] = []
 
     async def work() -> None:
