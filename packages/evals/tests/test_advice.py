@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -366,7 +366,7 @@ def test_undo_is_stored_on_the_aspect_only_where_hard() -> None:
 
 def test_an_unknown_undo_is_refused() -> None:
     with pytest.raises(ValueError, match='undo= is "easy"'):
-        _eval(_HALF, _HALF, "refused", question=_QUESTION, undo="maybe")  # type: ignore[arg-type]
+        _eval(_HALF, _HALF, "refused", question=_QUESTION, undo="maybe")
 
 
 def test_a_comparison_continued_with_another_undo_is_a_new_comparison(tmp_path: Path) -> None:
@@ -387,7 +387,9 @@ def test_an_engine_campaign_gives_no_advice_and_says_why() -> None:
     cases = [_HALF * 2, [1, 1, 1, 1, 1, 1, 0, 1, 1, 1] * 2]
 
     async def engine() -> tuple[list[str], list[Any]]:
-        quick = await _eval(*cases, "engine", question=_QUESTION).run(store=":memory:")
+        quick = await _eval(*cast("tuple[list[int], list[int]]", cases), "engine", question=_QUESTION).run(
+            store=":memory:"
+        )
         filed = await quick.against("v1", created_by="an operator")
         return filed.render().splitlines()[:2], [row["advice"] for row in filed.contrasts()]
 

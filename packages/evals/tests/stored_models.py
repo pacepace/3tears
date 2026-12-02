@@ -16,7 +16,7 @@ import json
 import pkgutil
 from pathlib import Path
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import threetears.evals
 from packages.evals.tests.clock_support import frozen_clock
@@ -53,6 +53,7 @@ from threetears.evals.schema.blind_read import (
     BlindAgreement,
     BlindAnswer,
     BlindArm,
+    BlindSlot,
     BlindDraw,
     BlindItem,
     BlindOutput,
@@ -486,7 +487,7 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
                 case_id="case-1",
                 outputs=[
                     BlindOutput(
-                        slot=slot,
+                        slot=cast(BlindSlot, slot),
                         arm=arm,
                         run_id=run_id,
                         result_id=result_id,

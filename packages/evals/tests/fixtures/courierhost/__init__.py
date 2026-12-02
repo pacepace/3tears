@@ -78,6 +78,7 @@ from threetears.evals.kernel.host import (
     HostProfile,
     KindContract,
     MeasureRegistry,
+    PersonOperation,
     SeedRefused,
     Sweepable,
     TemplateChecks,
@@ -331,10 +332,10 @@ COURIER_DISPATCH_DESK = "courier:dispatch-desk"
 
 
 #: The operations the courier's dispatch desk relays a dispatcher's word through.
-_COURIER_RELAYS: Final = frozenset({"blind_read_answer", "campaign_record"})
+_COURIER_RELAYS: Final[frozenset[PersonOperation]] = frozenset({"blind_read_answer", "campaign_record"})
 
 
-def courier_attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+def courier_attests(*, scope_id: str, caller: str, person: str, operation: PersonOperation) -> str | None:
     """Whether the courier vouches that ``caller`` relays ``person``'s blind-read answer or campaign call.
 
     Only its dispatch desk does, only in its depot's scope, only for those two operations (``blind_read_answer``,

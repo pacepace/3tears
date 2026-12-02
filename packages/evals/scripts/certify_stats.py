@@ -1,15 +1,16 @@
 """Certify the evals reading's error-rate claims under the null, and write ``packages/evals/tests/fixtures/stats_certificate.json``.
 
 Dev tooling for ``3tears-evals``: it lives beside the package, not in it, and is not installed. Run it from the
-repository's root whenever ``test_stats_certificate.py`` says the certificate is stale:
+repository's root whenever ``test_stats_certificate.py`` says the certificate is stale, and once on the code of every
+tag, whatever changed (``docs/testing.md``):
 
     uv run python packages/evals/scripts/certify_stats.py
 
 It runs every shard of every claim (``packages/evals/tests/stats_certificate.py``), restated or through the product, on
 the testament pool as one request of the ``simulation`` suite (``test_certified_simulations.py``), and reads each
 shard's counts back from the metrics it records under this run's key. Nothing runs here but the request. Then it writes
-the certificate (every claim, its count, its Clopper-Pearson bounds, its seeds and the digest of the files that decide
-it) and exits 1 if any claim does not clear its target. Commit the certificate it writes.
+the certificate (every claim, its count, its Clopper-Pearson bounds, its seeds and the digest of every file it
+imported) and exits 1 if any claim does not clear its target. Commit the certificate it writes.
 
 It never hangs silently. It prints, as it goes, its start, the pool request's id once testament accepts it, the
 request's progress every minute, the metrics it reads back and the end of each phase. A ``testament run`` past
@@ -597,9 +598,16 @@ def counts_of(
     counts: dict[str, dict[str, int]] = {}
     short = dict(names)
     waited_from = time.monotonic()
+
+    def ask(name: str) -> list[Any]:
+        series = metrics(name, testament=testament)
+        # each answer is progress: every call at its own limit would together outlast the stall limit
+        watchdog.beat()
+        return series
+
     while True:
         with ThreadPoolExecutor(max_workers=4) as asking:
-            answers = dict(zip(short, asking.map(lambda name: metrics(name, testament=testament), short), strict=True))
+            answers = dict(zip(short, asking.map(ask, short), strict=True))
         for name, series in answers.items():
             field = names[name][0]
             for each in series:
@@ -609,7 +617,6 @@ def counts_of(
             for name, (field, shard_ids) in short.items()
             if any(field not in counts.get(item_id(shard_id), {}) for shard_id in shard_ids)
         }
-        watchdog.beat()
         missing = {
             shard.id: [field for field in cert.recorded_fields(shard) if field not in counts.get(item_id(shard.id), {})]
             for shard in cert.SHARDS

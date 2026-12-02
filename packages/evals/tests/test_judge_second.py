@@ -27,6 +27,8 @@ Mutations that turn this file red (each made in a scratch copy, the file restore
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -68,9 +70,12 @@ from threetears.evals.run.launch import build_judge_service
 from threetears.evals.run.runner import RunnerOptions, run_one_result
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.kernel import EvalStorage
+from packages.evals.tests.bound_client_support import ClientDouble
 from packages.evals.tests.factories import make_eval_run, make_campaign
+from threetears.evals.schema.completion import StopReason
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.random_watch import random_calls
 
 _SCOPE = "scope-second"
 _KIND = "second-probe"
@@ -93,8 +98,9 @@ class _Completion:
     content: str
     model: str
     served_model: str
-    stop_reason: str = "end_turn"
+    stop_reason: StopReason = "end_turn"
     temperature: float | None = None
+    price_source: str | None = None
     input_tokens: int = 10
     output_tokens: int = 5
     reasoning_tokens: int | None = None
@@ -102,7 +108,7 @@ class _Completion:
 
 
 @dataclass
-class _ScriptedJudge:
+class _ScriptedJudge(ClientDouble):
     """A judge that scores each case by its party number, shifted per dim — a judge whose answers are known.
 
     Score ``2 + party % 4 + shift[dim]``, held to 1-5: twenty parties carry first scores across 2-5, so a kappa is
@@ -140,6 +146,7 @@ class _Kind:
     """A kind rendering :data:`_EVIDENCE` for its one output."""
 
     judged_artifact = JudgedArtifact.DOCUMENT
+    max_concurrent_cells: int | None = 1
 
     async def prepare(
         self,
@@ -299,6 +306,27 @@ class TestASecondJudgeOnHalfTheResults:
                 assert (judging.pass_id, judging.sample_fraction, judging.sample_seed) == (first.pass_id, 0.5, 7)
         assert {result.id for result in off_loop(_results, host, run_id) if result.judge_seconds} == set(first.sampled)
 
+    async def test_the_sample_reads_nothing_but_its_seed_and_draws_what_random_drew(self) -> None:
+        """No call on ``random.Random`` (a result cache counts one as an entropy read, seeded or not), and the share
+        drawn is the one ``random.Random(seed).sample`` drew over the sorted judged results, so no pass moves."""
+        judges = _Judges(first=_ScriptedJudge(_FIRST), second=_ScriptedJudge(_SECOND))
+        host, run_id = await _judged_run(judges)
+
+        with random_calls() as calls:
+            report = await estimate_second_judge(
+                host,
+                run_id,
+                _SCOPE,
+                judge=SecondJudge(model=_SECOND),
+                out_of_run_cap_usd=10.0,
+                sample_fraction=0.5,
+                seed=7,
+            )
+
+        assert calls == []
+        judged = sorted(result.id for result in off_loop(_results, host, run_id) if result.judge_scores())
+        assert list(report.sampled) == sorted(random.Random(7).sample(judged, math.ceil(0.5 * len(judged))))
+
     async def test_an_undefined_kappa_says_why_and_is_never_zero(self) -> None:
         judges = _Judges(first=_ScriptedJudge(_FIRST, constant=4), second=_ScriptedJudge(_SECOND, constant=4))
         host, run_id = await _judged_run(judges, cases=6)
@@ -345,6 +373,7 @@ class TestThePassIsItsOwnRecord:
         assert {judging.pass_id for result in off_loop(_results, host, run_id) for judging in result.judge_seconds} == {
             report.pass_id
         }
+        assert work.discard is not None
         await work.discard()  # an admitted pass never run releases the clients it was admitted on
 
     async def test_a_refused_admission_spends_nothing_and_releases_its_clients(self) -> None:
@@ -405,7 +434,7 @@ class TestDriftAcrossAJudgeChange:
         moved, steady = drift[_SHIFTED], drift[_STEADY]
         assert moved.verdict == "separated" and moved.delta is not None and moved.delta > 0
         assert moved.interval is not None and moved.interval[0] > 0, "the interval on the movement excludes 0"
-        assert (moved.n_cases, moved.interval_level) == (_CASES, pytest.approx(1 - 0.05 / 2))
+        assert moved.n_cases == _CASES and moved.interval_level == pytest.approx(1 - 0.05 / 2)
         assert steady.verdict == "not_separated" and steady.delta == 0
         after = off_loop(_results, host, run_id)
         assert [result.rubric_scores for result in after] == [result.rubric_scores for result in before], (

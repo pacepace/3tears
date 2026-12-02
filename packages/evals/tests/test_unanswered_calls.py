@@ -67,7 +67,7 @@ from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel import EvalStorage, RoleUsageLedger, UsageReading
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host.sweepables import SHARED_CORE
-from threetears.evals.kernel.result_reading import SharedValues
+from threetears.evals.kernel.result_reading import ResultView, SharedValues
 from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 from threetears.evals.kernel.usage_capture import blended_cost
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
@@ -259,6 +259,7 @@ class _FakeCountingKind:
     another model that counted nothing."""
 
     judged_artifact = JudgedArtifact.UNJUDGED
+    max_concurrent_cells: int | None = 1
 
     async def prepare(
         self,
@@ -713,7 +714,7 @@ def test_a_row_answers_nothing_only_where_it_counts_unanswered_calls_and_nothing
     carries its value, so a reader of readings reads a row as no answer exactly where the stored row says."""
     row = RoleUsage.model_validate(fields)
     assert row.answers_nothing is expected
-    assert UsageReading.of(row, SharedValues()).answers_nothing is expected
+    assert UsageReading.of(row, SharedValues(), {}).answers_nothing is expected
 
 
 def test_a_row_that_answered_nothing_names_no_call_whose_served_model_went_unrecorded() -> None:
@@ -767,7 +768,7 @@ def test_a_model_that_answered_nothing_is_no_level_of_the_lever_its_role_is_read
     profile = replace(toyhost_profile(tunable_retrieval=True), observed_model_levers={_OBSERVED: "inner_agent"})
     run = make_eval_run()
     lost = RoleUsage(role="inner_agent", model="research-model-1", unanswered_lost=1)
-    results = [make_eval_result(eval_run_id=run.id, usage=[_ANSWERED_CANDIDATE, lost])]
+    results: list[ResultView] = [make_eval_result(eval_run_id=run.id, usage=[_ANSWERED_CANDIDATE, lost])]
     assert exercised([run], {run.id: results}, profile=profile) == {_OBSERVED: {run.id: 0}}
     assert _OBSERVED not in effective_config(run, results, profile=profile)
 

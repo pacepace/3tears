@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis import judge_agreement
@@ -434,7 +434,7 @@ async def test_the_person_s_own_label_after_a_confirmed_draft_stands_beside_it()
             handle=handle,
             person=PERSON,
             verdicts={f"A/{DIM.name}": "4"},
-            **extra,
+            **cast("dict[str, Any]", extra),
         )
         assert not rated.is_error, rated.text
     assert sorted(rating.labelled_by for rating in _ratings(host)) == ["confirmed_draft", "person"]
@@ -491,6 +491,7 @@ async def test_a_blind_read_s_pair_item_round_trips_through_the_queue() -> None:
         "replaced": None,
     }
     read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    assert read is not None
     (answer,) = read.answers
     assert (answer.item, answer.rater, answer.made_by, answer.prefer) == (pair["handle"], PERSON, "person", "B")
     assert answer.collected_by == CALLER.identity
@@ -510,6 +511,7 @@ async def test_a_blind_read_s_answer_is_refused_unattested_and_a_closed_read_is_
     )
     assert refused.is_error and refused.refusal.status == 403, refused.text
     read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    assert read is not None
     assert read.answers == []
 
     closed = await _call(host, "blind_read_close", read_id=read_id)
@@ -543,6 +545,7 @@ async def test_a_host_vouching_one_operation_and_not_another_refuses_the_first_a
         assert refused.is_error and refused.refusal.status == 403, refused.text
         assert "label_queue_rate" in refused.text, "the refusal names the operation refused"
     read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    assert read is not None
     assert _ratings(host) == [] and read.answers == [], "nothing is written for the refused operation"
 
     rated = await _call(
@@ -555,13 +558,16 @@ async def test_a_host_vouching_one_operation_and_not_another_refuses_the_first_a
         person=PERSON,
         rating_source="review-desk",
     )
-    answered = await _call(host, "blind_read_answer", read_id=read_id, item=item["handle"], person=PERSON, **answer)
+    answered = await _call(
+        host, "blind_read_answer", read_id=read_id, item=item["handle"], person=PERSON, **cast("dict[str, Any]", answer)
+    )
 
     assert not rated.is_error, rated.text
     assert not answered.is_error, answered.text
     (rating,) = _ratings(host)
     assert (rating.result_id, rating.rater, rating.rater_kind) == (judged.id, PERSON, "person")
     read, _ = off_loop(host.eval_host.storage.load_blind_read_with_etag, read_id, TOYHOST_SCOPE)
+    assert read is not None
     (recorded,) = read.answers
     assert (recorded.item, recorded.rater, recorded.collected_by) == (item["handle"], PERSON, CALLER.identity)
 
@@ -593,7 +599,7 @@ async def test_a_person_s_own_session_labels_through_the_queue_where_a_relay_may
 async def test_the_source_is_exactly_one_of_a_campaign_runs_or_a_read() -> None:
     host, fixture = _world()
     for source in ({}, {"campaign_id": fixture.campaign.id, "run_ids": fixture.campaign.run_ids}):
-        outcome = await _call(host, "label_queue_list", **source)
+        outcome = await _call(host, "label_queue_list", **cast("dict[str, Any]", source))
         assert outcome.is_error and outcome.refusal.status == 422, outcome.text
     by_runs = await _queue(host, run_ids=fixture.campaign.run_ids, limit=200)
     by_campaign = await _queue(host, campaign_id=fixture.campaign.id, limit=200)

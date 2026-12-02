@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Column, MetaData, Numeric, String, Table
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
@@ -28,7 +29,13 @@ from threetears.core.cache.duckdb import DuckDBBackend, arrow_rows, query_arrow 
 @pytest.fixture()
 def backend() -> Any:
     metadata = MetaData()
-    Table("shares", metadata, Column("id", String, primary_key=True), Column("share", Numeric(12, 4)))
+    Table(
+        "shares",
+        metadata,
+        Column("id", String, primary_key=True),
+        Column("share", Numeric(12, 4)),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
+    )
     made = DuckDBBackend()
     made.initialize(metadata)
     connection = made.get_connection()
@@ -119,7 +126,7 @@ def test_execute_arrow_lets_go_of_the_interpreter_lock() -> None:
 
 def test_a_text_numeric_is_stored_as_its_dict_row_is(backend: Any) -> None:
     """the rail answers a NUMERIC as its digits; typed in Arrow, it stores what the same row as a dict stores."""
-    rows = [
+    rows: list[dict[str, str | None]] = [
         {"id": "a", "share": "0.5000"},
         {"id": "b", "share": "1.5"},
         {"id": "c", "share": "2.12345"},
@@ -129,6 +136,25 @@ def test_a_text_numeric_is_stored_as_its_dict_row_is(backend: Any) -> None:
     as_dicts = [None if row["share"] is None else stored_decimal(row["share"], 4) for row in rows]
     assert stored.column("share").to_pylist() == as_dicts
     assert stored.column("share").to_pylist() == [Decimal("0.5000"), Decimal("1.5000"), Decimal("2.1235"), None]
+
+
+def test_the_last_row_of_each_key_is_stored_in_row_order(backend: Any) -> None:
+    """Flips if storage_arrow keeps any row but the last of a key, or reorders the rows it keeps, as a batch of dict
+    rows keeps them (by Arrow's hash kernels: threetears.core.arrow_keys.last_rows, never an Acero group_by)."""
+    rows = pa.Table.from_pylist(
+        [
+            {"id": "a", "share": "1"},
+            {"id": "b", "share": "2"},
+            {"id": "a", "share": "3"},
+            {"id": "c", "share": "4"},
+            {"id": "b", "share": "5"},
+        ]
+    )
+    _, stored = backend.storage_arrow("shares", rows, "id")
+    assert stored.column("id").to_pylist() == ["a", "c", "b"]
+    assert stored.column("share").to_pylist() == [Decimal("3.0000"), Decimal("4.0000"), Decimal("5.0000")]
+    _, unique = backend.storage_arrow("shares", rows, "id", unique_keys=True)
+    assert unique.num_rows == 5
 
 
 def test_text_numerics_the_cast_takes_are_typed_in_arrow(backend: Any) -> None:

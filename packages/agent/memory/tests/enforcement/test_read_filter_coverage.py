@@ -29,11 +29,25 @@ _COLLECTIONS_SRC = (
     Path(__file__).resolve().parent.parent.parent / "src" / "threetears" / "agent" / "memory" / "collections.py"
 )
 
-#: the call a filtered method of each collection makes, so a chunk read cannot filter on its own tags
-_APPLIES = {
-    MemoriesCollection: ('filter_clause(self.read_filter, "memories.tags"', 'filter_clause(self.read_filter, "m.tags"'),
-    MemoryChunkCollection: ("_chunk_parent_clause(self.read_filter",),
-    MediaContentCollection: ("_media_parent_clause(self.read_filter",),
+#: the call a filtered method of each collection makes, so a chunk read cannot filter on its own tags: the clause
+#: spliced into a hand-written statement, or the same clause as a keyed helper's ``where=`` guards (its row ``t``)
+_APPLIES: dict[type, tuple[str, ...]] = {
+    MemoriesCollection: (
+        'filter_clause(self.read_filter, "memories.tags"',
+        'filter_clause(self.read_filter, "m.tags"',
+        'filter_guards(self.read_filter, "t.tags"',
+        'clause_guards(filter_clause, self.read_filter, "t.tags"',
+    ),
+    MemoryChunkCollection: (
+        "_chunk_parent_clause(self.read_filter",
+        "_chunk_parent_guards(self.read_filter",
+        "clause_guards(_chunk_parent_clause, self.read_filter",
+    ),
+    MediaContentCollection: (
+        "_media_parent_clause(self.read_filter",
+        "_media_parent_guards(self.read_filter",
+        "clause_guards(_media_parent_clause, self.read_filter",
+    ),
 }
 
 FILTERED: dict[type, frozenset[str]] = {
@@ -83,7 +97,6 @@ UNFILTERED: dict[type, dict[str, str]] = {
         "mark_retracted": "a write by id; its callers (the memory tools, extraction) find the memory through "
         "find_for_recall first",
         "clear_retracted": "a write by id; memory_restore finds the memory through find_for_recall first",
-        "decay_salience": "a maintenance sweep over every row; returns only a count",
         "set_salience": "a write by id set; returns nothing",
         "bump_salience": "reinforces ids an already-filtered retrieval surfaced; returns nothing",
         "mark_superseded": "points sources at a gist; a write that returns nothing",
@@ -108,26 +121,39 @@ INHERITED_UNFILTERED: dict[str, str] = {
     "save_entity": "a write of an entity the caller already holds; it returns no other row",
     "save_to_store": "the L3 leg of save_entity; writes the caller's own entity",
     "save_ordered_to_store": "the ordered L3 write behind save_entity; writes the caller's own entities",
+    "save_many_to_store": (
+        "the L2-first saver's many-row L3 upsert of rows already committed and announced at L2; returns no row"
+    ),
     "save_rows": "a bulk write of rows the caller supplies; it returns no stored row",
+    "save_arrow": "save_rows for rows the caller supplies as an Arrow table; it returns a count, no stored row",
     "persist_to_store": "the write-buffer flush of entities callers already saved",
     "delete": "a delete by key must reach the row whether or not this task may read it",
     "delete_from_store": "the L3 leg of delete; must reach the row whatever the filter says",
     "delete_rows": "a bulk delete by key; must reach every named row whatever the filter says",
+    "delete_arrow": "delete_rows for keys the caller supplies as an Arrow table; must reach every named row",
+    "delete_from_store_on": "delete_from_store on the caller's transaction; must reach the row whatever the filter says",
+    "mark_gone_in_store": "a stamped table's delete by key, marking the row gone; must reach it whatever the filter says",
+    "delete_cascaded": (
+        "reads the child rows a delete's declared foreign-key actions reach, for that delete to take: every one, "
+        "whatever the filter says, or a child is left behind"
+    ),
     "truncate": "empties the whole table, as an operator's clear; reads and returns no row",
+    "reset": "an operator's reset: empties the whole table; reads and returns no row",
+    "reset_table": "a versioned table's reset on the caller's transaction: one reset marker; reads and returns no row",
+    "settle_reset": "drops the caches and advances the generation after a reset_table; reads and returns no row",
+    "clear_partition": "a bulk delete of key prefixes; must reach every row of them whatever the filter says",
     "load_files": "a bulk load of files the caller supplies into the table; it returns a count, no stored row",
+    "delete_prefixes": "a bulk delete of key prefixes in one statement; must reach every row of them whatever the filter says",
+    "settle_prefixes": "settles L1 and the copy for prefixes a delete removed; reads and returns no row",
     "delete_l2_entry": "drops one L2 cache entry by key; touches no stored row",
+    "drop_cached_prefixes": "evicts this process's cached rows under key prefixes a change reached; reads and returns no row",
     "invalidate_cache": "evicts one key from the cache tiers; returns nothing",
     "invalidate_cache_many": "evicts many keys from the cache tiers; returns nothing",
+    "evict_many_from_cache": "evicts many keys from this process's L1 in one eviction; reads and returns no row",
     "l2_cas_mutate": "a compare-and-set on one L2 cache entry the writer holds; no SQL read",
     "announce_flushed": "publishes that a write reached L3; returns nothing",
+    "table_drops_settled": "waits for this process's table drops to finish deleting from L1; reads and returns no row",
     "aclose": "shuts the collection down; reads nothing",
-    "carry_to_l3": "the L2-first saver's write of one committed key from L2 to L3; returns no row",
-    "refill_l2_from_l3": "the refiller's put-back of the table into L2 after NATS lost it; returns a count, no row",
-    "l2_complete": "reads the refiller's mark that L2 holds the table; reads no row",
-    "mark_l2_complete": "writes the refiller's mark; reads no row",
-    "read_l2_first_state": "reads one L2-first bookkeeping key (saver position, settled mark); reads no row",
-    "write_l2_first_state": "writes one L2-first bookkeeping key; reads no row",
-    "drop_l2_first_state": "removes one L2-first bookkeeping key; reads no row",
 }
 
 _CLASSES = list(FILTERED)

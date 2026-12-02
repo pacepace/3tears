@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -31,7 +31,15 @@ from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.run import quote_launch
 from threetears.evals.run.definition_digests import measured_template_digest, template_digest
 from threetears.evals.run.launch import TEMPLATE_FIELDS
-from threetears.evals.schema import CLAIM_LOSSES, ClaimCriterion, PageBudget, RepairBudget, Segment, WebBudget
+from threetears.evals.schema import (
+    CLAIM_LOSSES,
+    ClaimCriterion,
+    PageBudget,
+    ReferenceFact,
+    RepairBudget,
+    Segment,
+    WebBudget,
+)
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
     CLAIM_DOCUMENT_BYTES,
@@ -52,7 +60,6 @@ from threetears.evals.schema.models import (
     GradedClaim,
     JudgedArtifact,
     JudgeEvidence,
-    ReferenceFact,
     TextSpan,
     WebCheckRecord,
     WebWindow,
@@ -466,7 +473,7 @@ def test_documents_are_case_or_run_unique_by_id_and_capped_by_name() -> None:
     assert _evidence_of_claims(documents=()).documents == ()
     assert _evidence_of_claims(documents=None).documents is None
     with pytest.raises(ValidationError, match="literal_error"):
-        EvidenceDocument(id="x", provenance="web", title="t", text="t")
+        EvidenceDocument(id="x", provenance=cast(Any, "web"), title="t", text="t")
     with pytest.raises(ValidationError, match="more than once"):
         _evidence_of_claims(documents=(document, document))
     big = document.model_copy(update={"text": "x" * CLAIM_DOCUMENT_BYTES})

@@ -117,8 +117,11 @@ class TestTheRegistrationTakesTheWidth:
             register(MigrationRunner(), embedding_dim=width)
 
     def test_the_ledger_name_is_the_same_at_any_width(self) -> None:
-        assert register(MigrationRunner(), embedding_dim=1536).descriptions == {1: "create_intentions_table"}
-        assert register(MigrationRunner()).descriptions == {1: "create_intentions_table"}
+        assert register(MigrationRunner(), embedding_dim=1536).descriptions == {
+            1: "create_intentions_table",
+            3: "add_agent_user_index",
+        }
+        assert register(MigrationRunner()).descriptions == {1: "create_intentions_table", 3: "add_agent_user_index"}
 
     @pytest.mark.parametrize(("width", "expected"), [(None, 1024), (1536, 1536), (3072, 3072)])
     async def test_the_table_is_created_at_the_width(self, width: int | None, expected: int) -> None:
@@ -154,8 +157,12 @@ class TestTheCollectionTakesTheWidth:
             _collection(embedding_dim=16_001)
 
     def test_the_factory_takes_the_width_and_defaults_to_1024(self) -> None:
-        assert intentions_table(MetaData()).c.embedding.type.dim == 1024
-        assert intentions_table(MetaData(), embedding_dim=1536).c.embedding.type.dim == 1536
+        from pgvector.sqlalchemy import Vector
+
+        default = intentions_table(MetaData()).c.embedding.type
+        wide = intentions_table(MetaData(), embedding_dim=1536).c.embedding.type
+        assert isinstance(default, Vector) and default.dim == 1024
+        assert isinstance(wide, Vector) and wide.dim == 1536
 
     async def test_a_write_of_another_width_is_refused_before_any_statement(self) -> None:
         pool = _RecordingPool()

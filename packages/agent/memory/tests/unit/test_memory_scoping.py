@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
 from uuid import uuid7
 
+from threetears.core.testing.statement_pool import StatementPool
 from threetears.agent.memory.authorize import MemoryAuthorizerDependencies
 from threetears.agent.memory.collections import MediaContentCollection, MemoriesCollection
 from threetears.agent.memory.entities import MemoryEntity
@@ -16,8 +19,12 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing import entity_collection_stub
 
 
+#: the stand-in collection and the L1 rows it holds, keyed by the normalized pk tuple
+_MockCollection = tuple[MagicMock, dict[tuple[Any, ...], dict[str, Any]]]
+
+
 @pytest.fixture()
-def mock_collection():
+def mock_collection() -> _MockCollection:
     """Collection stub declaring the ``memories`` composite pk shape.
 
     ``memories`` is partitioned on ``agent_id`` with composite pk
@@ -29,7 +36,7 @@ def mock_collection():
     return entity_collection_stub(("agent_id", "memory_id"))
 
 
-def _sample_data() -> dict:
+def _sample_data() -> dict[str, Any]:
     """Build sample memory data dict with scoping fields."""
     return {
         "memory_id": uuid7(),
@@ -80,7 +87,7 @@ class TestMemoryEntityAgentId:
 
         assert entity.agent_id == new_agent
 
-    def test_agent_id_setter_with_collection(self, mock_collection: tuple) -> None:
+    def test_agent_id_setter_with_collection(self, mock_collection: _MockCollection) -> None:
         coll, cache = mock_collection
         data = _sample_data()
         # a new entity lives in L1, so its setters write through, addressed by the composite key.
@@ -141,7 +148,7 @@ class TestMemoryEntityCustomerId:
 
         assert entity.customer_id == new_customer
 
-    def test_customer_id_setter_with_collection(self, mock_collection: tuple) -> None:
+    def test_customer_id_setter_with_collection(self, mock_collection: _MockCollection) -> None:
         coll, cache = mock_collection
         data = _sample_data()
         # a new entity lives in L1, so its setters write through, addressed by the composite key.
@@ -195,7 +202,7 @@ class TestMemoryEntityScopingCoexistence:
         assert entity.customer_id == new_customer
         assert entity.user_id == new_user
 
-    def test_changes_track_scope_fields(self, mock_collection: tuple) -> None:
+    def test_changes_track_scope_fields(self, mock_collection: _MockCollection) -> None:
         coll, _ = mock_collection
         data = _sample_data()
         entity = MemoryEntity(data, is_new=False, collection=coll)
@@ -210,7 +217,7 @@ class TestMemoryEntityScopingCoexistence:
         assert changes["customer_id"] == new_customer
 
 
-class _RecordingPool:
+class _RecordingPool(StatementPool):
     """L3 pool stand-in that records every statement and its parameters, returning no rows."""
 
     def __init__(self) -> None:
@@ -247,7 +254,11 @@ class TestBuildScopeClause:
     """
 
     async def test_required_triple(self, permissive_memory_authorizer: MemoryAuthorizerDependencies) -> None:
-        """both legs emit the predicates in (agent, customer, user) order from $2, then the limit."""
+        """both legs pin the triple in (agent, customer, user) order from $1, and bind the limit last.
+
+        The limit is asserted as bound, not as the statement's last words: the vector leg is read_nearest's
+        ``SELECT .. FROM (<read> LIMIT $k) AS n ORDER BY distance`` (the HNSW relaxed-order re-sort, 6671015f2), so
+        its ``LIMIT $k`` sits inside the wrapper."""
         pool = _RecordingPool()
         registry, config = _registry(pool)
         user_id, agent_id, customer_id = uuid7(), uuid7(), uuid7()
@@ -258,13 +269,14 @@ class TestBuildScopeClause:
 
         assert len(pool.statements) == 2, "a vector leg and a keyword leg"
         for sql, params in pool.statements:
-            assert "WHERE agent_id = $2 AND customer_id = $3 AND user_id = $4" in sql
-            assert list(params[1:4]) == [agent_id, customer_id, user_id]
-            assert "LIMIT $5" in sql
-            assert params[4] == 7
+            assert 'WHERE t."agent_id" = $1 AND t."customer_id" = $2 AND t."user_id" = $3' in sql
+            assert list(params[0:3]) == [agent_id, customer_id, user_id]
+            assert re.search(rf"\bLIMIT \${len(params)}(?!\d)", sql), "the limit is the last bind and limits the read"
+            assert sql.count(f"${len(params)}") == 1, "the limit's bind is used only as the limit"
+            assert params[-1] == 7
 
     async def test_with_table_prefix(self) -> None:
-        """a joined search qualifies every scope predicate with its table alias."""
+        """a joined search pins the triple on its own rows (the file is read by key after it)."""
         pool = _RecordingPool()
         registry, config = _registry(pool)
         user_id, agent_id, customer_id = uuid7(), uuid7(), uuid7()
@@ -275,8 +287,8 @@ class TestBuildScopeClause:
 
         assert pool.statements
         for sql, params in pool.statements:
-            assert "mc.agent_id = $2 AND mc.customer_id = $3 AND mc.user_id = $4" in sql
-            assert list(params[1:4]) == [agent_id, customer_id, user_id]
+            assert 'WHERE t."agent_id" = $1 AND t."customer_id" = $2 AND t."user_id" = $3' in sql
+            assert list(params[0:3]) == [agent_id, customer_id, user_id]
 
     async def test_agent_id_required(self, permissive_memory_authorizer: MemoryAuthorizerDependencies) -> None:
         """omitting ``agent_id`` raises (no longer optional)."""
@@ -284,7 +296,7 @@ class TestBuildScopeClause:
         memories = MemoriesCollection(registry=registry, config=config, authorizer=permissive_memory_authorizer)
 
         with pytest.raises(TypeError):
-            await memories.hybrid_search(user_id=uuid7(), customer_id=uuid7(), **_SEARCH_KWARGS)  # type: ignore[call-arg]
+            await memories.hybrid_search(user_id=uuid7(), customer_id=uuid7(), **_SEARCH_KWARGS)
 
     async def test_customer_id_required(self, permissive_memory_authorizer: MemoryAuthorizerDependencies) -> None:
         """omitting ``customer_id`` raises (no longer optional)."""
@@ -292,4 +304,4 @@ class TestBuildScopeClause:
         memories = MemoriesCollection(registry=registry, config=config, authorizer=permissive_memory_authorizer)
 
         with pytest.raises(TypeError):
-            await memories.hybrid_search(user_id=uuid7(), agent_id=uuid7(), **_SEARCH_KWARGS)  # type: ignore[call-arg]
+            await memories.hybrid_search(user_id=uuid7(), agent_id=uuid7(), **_SEARCH_KWARGS)

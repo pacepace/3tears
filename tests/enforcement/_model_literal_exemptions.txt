@@ -76,3 +76,7 @@ packages/evals/tests/test_report_budget_fewest_turns.py::the 2026-11-06 acceptan
 # break the moment the default model moved: the judge stronger_eval's recording was made on, and the model reader
 # named on the shipped adjudication read.
 packages/evals/tests/test_rung_two_replies.py::rung 2 pins the recorded judge its stronger_eval replays were made on (claude-sonnet-5-5) and the model reader named on the shipped adjudication read (claude-fable-5-2); recorded-run facts under test, not a default
+
+# the capability registry's priced entries for the current models, checked by id: the ids are the registry keys
+# under test (each must resolve with its price), not a model a caller picks, and none has a DEFAULT_* constant.
+packages/models/tests/unit/models/test_current_model_prices.py::registry keys under test: each current model id must resolve with its OpenRouter price

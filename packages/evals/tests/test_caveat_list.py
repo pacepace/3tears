@@ -36,7 +36,7 @@ import random
 import statistics
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 import pytest
 
@@ -64,7 +64,13 @@ from threetears.evals.analysis.caveats import (
     screen,
 )
 from threetears.evals.analysis.checks import Check, Looks
-from threetears.evals.analysis.report.call import caveat_materiality, implied_caveats, report_caveats
+from threetears.evals.analysis.report.call import (
+    Caveat,
+    ImpliedCaveat,
+    caveat_materiality,
+    implied_caveats,
+    report_caveats,
+)
 from threetears.evals.analysis.report_input import (
     CaveatEntry,
     Gate,
@@ -77,7 +83,7 @@ from threetears.evals.analysis.report_input import (
 )
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel.declaration import CampaignCall
-from threetears.evals.schema.reading_states import REASONS_OF, ArmIdentity, StateOf
+from threetears.evals.schema.reading_states import REASONS_OF, ArmIdentity, Coordinate, ReadingState, Reason, StateOf
 
 BEFORE: dict[str, dict[str, Any]] = json.loads(PINS.read_text(encoding="utf-8"))
 
@@ -126,7 +132,10 @@ def test_the_thin_reads_are_the_list_s_stated_and_implied_entries_read_off_the_i
     read = {entry.id for entry in [*stated, *implied(held, stated)]}
     listed = [(entry.id, entry.reach) for entry in held.caveat_list if entry.id in read]
 
-    assert [(caveat.id, caveat.reach) for caveat in [*report_caveats(held), *implied_caveats(held)]] == listed
+    assert [
+        (caveat.id, caveat.reach)
+        for caveat in cast("list[Caveat | ImpliedCaveat]", [*report_caveats(held), *implied_caveats(held)])
+    ] == listed
     unjudged = held.model_copy(update={"judged": {}, "caveats": held.caveats.model_copy(update={"judge_tiers": {}})})
     assert "judge_uncalibrated" in {caveat.id for caveat in report_caveats(held)}
     assert "judge_uncalibrated" not in {caveat.id for caveat in report_caveats(unjudged)}
@@ -145,7 +154,7 @@ def _every_state() -> Iterator[tuple[str, str, str | None]]:
 
 @pytest.mark.parametrize(("state", "reason", "coordinate"), list(_every_state()))
 def test_a_reading_in_each_state_raises_one_caveat_with_its_class_reach_state_and_reason(
-    state: str, reason: str, coordinate: str | None
+    state: ReadingState, reason: Reason, coordinate: Coordinate | None
 ) -> None:
     stored = _inputs()["stored:report_inputs/r4/input.json"]
     contrast = stored.contrasts[0]
@@ -355,8 +364,9 @@ def test_the_list_and_the_first_screen_are_outside_the_input_s_digest() -> None:
 
 def test_the_campaign_bundle_holds_the_list_and_the_first_screen_its_input_computes() -> None:
     """The code page reads the bundle and the written page the input: both hold one value."""
-    from packages.evals.tests.test_hot_path_oracle import subject
     from threetears.evals.analysis.service import assemble_campaign_bundle
+
+    from packages.evals.tests.test_hot_path_oracle import subject
 
     read = subject("toyhost")
     bundle = assemble_campaign_bundle(read.host, read.campaign_id, read.scope_id)
@@ -589,8 +599,9 @@ def test_a_launch_repeats_the_arms_set_up_as_their_runs_were_launched() -> None:
     models and repeats the arms' runs were launched with, read off the runs themselves, and names every other setting
     that defines an arm, to be set as they were. An arm that moved a lever beyond its model takes a launch of its own,
     so no other arm runs at its settings."""
-    from packages.evals.tests.test_hot_path_oracle import subject
     from threetears.evals.analysis.service import assemble_campaign_bundle
+
+    from packages.evals.tests.test_hot_path_oracle import subject
 
     read = subject("scaled")
     bundle = assemble_campaign_bundle(read.host, read.campaign_id, read.scope_id)
@@ -725,7 +736,9 @@ def test_a_balanced_re_run_runs_every_arm_beside_the_control_on_the_stored_cases
     assert rerun.alike == ["reviewer_pool"] and "apparatus_settings" in rerun.as_launched
     every = {"run-b", "run-c1", "run-c2"}
     remove = next(part for part in rerun.then if part.action == "campaign_runs_remove")
-    assert set(remove.calls[0]["run_ids"]) == every, "every run the re-run replaces leaves, the control's too"
+    assert set(cast("list[str]", remove.calls[0]["run_ids"])) == every, (
+        "every run the re-run replaces leaves, the control's too"
+    )
     unheld = next_step("rerun_balanced", arms=["b"], readings=["accuracy/passed"], setup=_HELD)
     assert (unheld.action, unheld.no_action) == (None, "lift_not_shown"), "no dimension held alike, no call"
 

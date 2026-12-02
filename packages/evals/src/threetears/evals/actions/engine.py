@@ -71,6 +71,7 @@ from threetears.evals.ops import (
     InsightListing,
     JobsStarted,
     JobStatus,
+    JudgeRepeatAgreement,
     LaunchArguments,
     OpsHost,
     OutOfRunSpendReport,
@@ -115,6 +116,9 @@ from threetears.evals.ops import (
     job_resume,
     run_job_id,
     judge_drift_check,
+    judge_repeat,
+    judge_repeat_agreement,
+    judge_repeat_estimate,
     judge_second,
     judge_second_estimate,
     judge_temperature,
@@ -191,6 +195,7 @@ from threetears.evals.run.remeasure import attest_served_model
 from threetears.evals.run import (
     Attested,
     JudgeCaseFreezeReport,
+    JudgeRepeatEstimate,
     JudgeTemperatureEstimate,
     Regrade,
     Remeasure,
@@ -641,6 +646,20 @@ class CampaignParams(EvalBaseModel):
     campaign_id: CampaignId
 
 
+class BarsProposeParams(EvalBaseModel):
+    """``bars_propose``: one baseline, a campaign or a schedule's window."""
+
+    campaign_id: CampaignId | None = Field(
+        default=None, description="The baseline campaign, as campaigns_list names it; or name schedule instead."
+    )
+    schedule: str | None = Field(
+        default=None,
+        min_length=1,
+        description="A schedule whose latest window of completed runs is the baseline, by its name; or name "
+        "campaign_id instead.",
+    )
+
+
 class AnalysisArchiveParams(EvalBaseModel):
     """``analysis_archive``."""
 
@@ -1075,6 +1094,13 @@ ResultIds = Annotated[
 ]
 
 
+class JudgeRepeatParams(EvalBaseModel):
+    """``judge_repeat``, ``judge_repeat_estimate`` and ``judge_repeat_agreement``."""
+
+    run_id: RunId
+    result_ids: ResultIds = None
+
+
 class JudgeDriftParams(EvalBaseModel):
     """``judge_drift_check``."""
 
@@ -1468,9 +1494,15 @@ async def _analyst_gaps_list(host: OpsHost, caller: Caller, params: AnalystGapsL
     return await analyst_gaps_list(host, caller.scope_id, since=since)
 
 
-async def _bars_propose(host: OpsHost, caller: Caller, params: CampaignParams) -> BarProposals:
+async def _bars_propose(host: OpsHost, caller: Caller, params: BarsProposeParams) -> BarProposals:
     eval_host = host.eval_host
-    return await run_blocking(eval_host.blocking_executor, bars_propose, eval_host, params.campaign_id, caller.scope_id)
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(bars_propose, schedule=params.schedule),
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+    )
 
 
 async def _judge_template_create(host: OpsHost, caller: Caller, params: JudgeTemplateCreateParams) -> TemplateLine:
@@ -1820,6 +1852,25 @@ async def _judge_second_estimate(host: OpsHost, caller: Caller, params: JudgeSec
     )
 
 
+async def _judge_repeat(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JobsStarted:
+    return await judge_repeat(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
+async def _judge_repeat_estimate(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatEstimate:
+    return await judge_repeat_estimate(host, params.run_id, caller.scope_id, result_ids=params.result_ids)
+
+
+async def _judge_repeat_agreement(host: OpsHost, caller: Caller, params: JudgeRepeatParams) -> JudgeRepeatAgreement:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(judge_repeat_agreement, result_ids=params.result_ids),
+        eval_host,
+        params.run_id,
+        caller.scope_id,
+    )
+
+
 async def _judge_drift_check(host: OpsHost, caller: Caller, params: JudgeDriftParams) -> JobsStarted:
     return await judge_drift_check(
         host, params.run_id, caller.scope_id, judge=params.judge(), result_ids=params.result_ids
@@ -2068,6 +2119,10 @@ def _paired_campaign(
         created_by=created_by,
     )
     return campaign.id
+
+
+async def _judge_repeat_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    return {"run_id": await stage.finished_run()}
 
 
 async def _judge_temperature_path(stage: ConformanceStage) -> Mapping[str, Any]:
@@ -2650,6 +2705,62 @@ def _engine_actions() -> tuple[Action, ...]:
             detail="The pass's own collection, sample and admission, so would_start is judge_second's answer.",
         ),
         Action(
+            name="judge_repeat",
+            summary="Ask a finished run's own judge to score its results again, as a job, to measure its self-agreement.",
+            workflow=ANALYSE,
+            permission="spend",
+            params=JudgeRepeatParams,
+            result=JobsStarted,
+            handler=_judge_repeat,
+            long_running=True,
+            happy_path=_judge_repeat_path,
+            example={"run_id": run_id},
+            detail=(
+                "The same judge, prompt and request the run recorded, sent the evidence each result's judge first "
+                "read: every scored dim is asked again and the answer recorded beside the first score, which is "
+                "never changed. A judge that takes no temperature is asked as it was first, at its own default. "
+                "Every call, parse retries included, is priced and admitted against the host's out-of-run cap before "
+                "the first is sent, and ledgered under purpose judge. job_poll's result, once the job completes, is "
+                "the JudgeRepeatReport: the results repeated, the scores answered and unanswered, what was left out "
+                "and why, and the spend. result_get shows each result's repeats beside its scores, and the "
+                "separation tier reads the judge's self-agreement from them. Refused in the call, with nothing spent, "
+                "when the run cannot be repeated (still running, its judging not recorded or asked differently "
+                "today) or the cap refuses. judge_repeat_estimate prices it first without spending."
+            ),
+        ),
+        Action(
+            name="judge_repeat_estimate",
+            summary="Price repeating a run's judge scores against the host's out-of-run cap, without spending.",
+            workflow=ANALYSE,
+            permission="read",
+            params=JudgeRepeatParams,
+            result=JudgeRepeatEstimate,
+            handler=_judge_repeat_estimate,
+            render=render.render_model,
+            example={"run_id": run_id},
+            detail="The repeat's own collection and admission, so would_start is judge_repeat's answer.",
+        ),
+        Action(
+            name="judge_repeat_agreement",
+            summary="Read how a run's judge agreed with itself over its recorded repeats, per dimension; no call.",
+            workflow=ANALYSE,
+            permission="read",
+            params=JudgeRepeatParams,
+            result=JudgeRepeatAgreement,
+            handler=_judge_repeat_agreement,
+            render=render.render_model,
+            example={"run_id": run_id},
+            detail=(
+                "Reads the repeats judge_repeat recorded on the run's results (every result, or those named) and "
+                "returns, per dimension and judge, n, exact agreement and kappa (quadratic-weighted too on 1-5) — "
+                "the figures the separation tier reads — with the can't-tell repeats counted as disagreements, and "
+                "on a pass/fail dimension how many paired scores passed and failed on each side. A repeat whose "
+                "judge, config, temperature or request settings differ from its first score's is not paired and is "
+                "listed with why. No dimension means nothing was repeated: the judge's consistency is unmeasured, "
+                "not zero. Makes no model call."
+            ),
+        ),
+        Action(
             name="judge_drift_check",
             summary="Re-score every judged result of a run under a changed judge, as a job; read how far each moved.",
             workflow=ANALYSE,
@@ -2815,20 +2926,25 @@ def _engine_actions() -> tuple[Action, ...]:
         ),
         Action(
             name="bars_propose",
-            summary="Propose bars from a single-cell baseline campaign's measured incumbent; registers nothing.",
+            summary="Propose bars from a single-cell baseline campaign's or a schedule's measured incumbent; registers "
+            "nothing.",
             workflow=ANALYSE,
             permission="read",
-            params=CampaignParams,
+            params=BarsProposeParams,
             result=BarProposals,
             handler=_bars_propose,
             render=bar_proposals_text,
             example={"campaign_id": campaign_id},
             detail=(
                 "Measures the baseline campaign's one cell and proposes a bar on each host-declared measure with a "
-                "better end, seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
+                "better end and on each judged dimension (marked judged, on the dimension's 1-5 or pass/fail scale), "
+                "seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
                 "vacuous with why; every reading nothing could be proposed on is named with why. Nothing is "
                 "registered: a person adopts a bar by writing it into the host's registrations. A campaign of more "
-                "than one cell is refused, since which arm is the incumbent is a person's choice."
+                "than one cell is refused, since which arm is the incumbent is a person's choice. Name schedule "
+                "instead of campaign_id to seed bars that gate that schedule: its latest window of completed runs is "
+                "read on its frozen cases, each result its own case, as its bars are read, and the proposals go under "
+                "the behaviour its bars name; a window of more than one arm is refused the same way."
             ),
         ),
         Action(

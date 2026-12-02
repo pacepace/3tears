@@ -40,7 +40,7 @@ from threetears.evals.kernel.host import MeasureRegistrationError, MeasureRegist
 from threetears.evals.kernel.metrics import CLAIMS_FAMILY, CODE_GRADED_FAMILIES, is_code_graded, reader_name_defects
 from threetears.evals.run import admit_template, quote_launch
 from threetears.evals.run.authoring import update_template
-from threetears.evals.schema import ClaimCriterion, PageBudget, RepairBudget, Segment
+from threetears.evals.schema import ClaimCriterion, EvidenceProvenance, PageBudget, ReferenceFact, RepairBudget, Segment
 from threetears.evals.schema.models import (
     ClaimCall,
     ClaimCitation,
@@ -51,11 +51,13 @@ from threetears.evals.schema.models import (
     EvidenceDocument,
     EvidenceRef,
     GradedClaim,
-    ReferenceFact,
     TextSpan,
     WebCheckRecord,
     WebWindow,
 )
+
+#: The one provenance the arm's page reads, typed as the engine takes it.
+_RUN_ONLY: tuple[EvidenceProvenance, ...] = ("run",)
 
 _C = "guide.claims"
 _SHA = "b" * 64
@@ -182,7 +184,7 @@ _BASELINE = (_session(), _claim(1), _claim(2), _claim(3), _claim(4))
 def _readings(
     claims: tuple[GradedClaim, ...] = _BASELINE,
     *,
-    grounded_in: tuple[str, ...] | None = ("run",),
+    grounded_in: tuple[EvidenceProvenance, ...] | None = ("run",),
     documents: tuple[EvidenceDocument, ...] | None = (_CASE_DOCUMENT, _RUN_DOCUMENT),
     web: tuple[WebCheckRecord, ...] = (),
     session: dict[str, Any] | None = None,
@@ -497,7 +499,7 @@ def test_a_cell_whose_candidate_said_nothing_carries_no_reading_and_no_loss() ->
     count of 0 false claims, and no ``_lost``: it is no loss."""
     silent = ClaimEvidence(segmentation="guide-v1", segments=(), documents=None)
     grade = ClaimGrade(criterion_fingerprint=_SHA, claim_evidence_digest=_SHA, calls=())
-    tally = claim_tally(grade, silent, grounded_in=("run",))
+    tally = claim_tally(grade, silent, grounded_in=_RUN_ONLY)
 
     assert (tally.silent, tally.units, tally.session_claims, tally.by_judge, tally.ground_loss) == (
         True,
@@ -508,7 +510,7 @@ def test_a_cell_whose_candidate_said_nothing_carries_no_reading_and_no_loss() ->
     )
     assert claim_readings(_C, tally) == {}
     with pytest.raises(ValueError, match="said nothing lists no claim"):
-        claim_tally(grade, silent, grounded_in=("run",), ground_loss="documents_undeclared")
+        claim_tally(grade, silent, grounded_in=_RUN_ONLY, ground_loss="documents_undeclared")
 
 
 def test_a_lost_ground_step_gives_no_grounded_share_and_every_truth_reading_stands() -> None:
@@ -541,7 +543,7 @@ def test_groundedness_agrees_with_whether_it_was_asked_and_whether_its_step_was_
 
 
 def test_a_tally_that_lost_its_ground_step_counts_no_grounded_claim_and_stores_the_loss_only_when_set() -> None:
-    counts = claim_tally(_grade(_BASELINE), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=("run",)).by_judge
+    counts = claim_tally(_grade(_BASELINE), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY).by_judge
     with pytest.raises(ValueError, match="lost its ground step \\('cut_short'\\), which grounds none"):
         ClaimTally(
             criterion_fingerprint=_SHA,
@@ -556,13 +558,13 @@ def test_a_tally_that_lost_its_ground_step_counts_no_grounded_claim_and_stores_t
     lost = claim_tally(
         _grade(_ungrounded_by_none()),
         _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)),
-        grounded_in=("run",),
+        grounded_in=_RUN_ONLY,
         ground_loss="unreadable",
     )
 
     assert ClaimTally.model_validate(lost.model_dump(mode="json")) == lost
     assert "ground_loss" not in claim_tally(
-        _grade(_BASELINE), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=("run",)
+        _grade(_BASELINE), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY
     ).model_dump(mode="json")
 
 
@@ -628,7 +630,7 @@ def test_counts_from_two_judge_keys_are_summed_in_one_tally() -> None:
     tally = claim_tally(
         _grade(_swap(1, _false(1, decided_by=4)), calls=fallback),
         _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)),
-        grounded_in=("run",),
+        grounded_in=_RUN_ONLY,
     )
 
     assert sorted(entry.served_model or "" for entry in tally.by_judge) == ["judge-fallback", "judge-m"]
@@ -659,7 +661,7 @@ def test_a_cell_with_no_unit_and_no_claim_carries_no_rate() -> None:
 
 def test_readings_are_computed_from_a_stored_tally_alone() -> None:
     """What a result stores is enough: a tally read back from its document gives the readings its grade gave."""
-    tally = claim_tally(_grade(_swap(1, _false(1))), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=("run",))
+    tally = claim_tally(_grade(_swap(1, _false(1))), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
     stored = ClaimTally.model_validate(tally.model_dump(mode="json"))
 
     assert claim_readings(_C, stored, grounded=True) == _readings(_swap(1, _false(1)))

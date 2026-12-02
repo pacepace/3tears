@@ -33,6 +33,16 @@ from uuid import UUID, uuid7
 
 from threetears.agent.acl import AclCache
 from threetears.agent.tools.call_scope import current_scope, no_call_scope_message
+from threetears.core.keyed import (
+    Fragment,
+    Max,
+    Sort,
+    aggregate_keyed,
+    keyset_page,
+    read_row,
+    update_keyed,
+    with_options,
+)
 from threetears.core.namespaces import PLATFORM_RBAC_READ_NAMESPACE
 
 __all__ = [
@@ -43,6 +53,8 @@ __all__ = [
     "authorize_workspace",
     "authorize_workspace_file",
     "enrich_workspace_identity",
+    "next_journal_version",
+    "raise_workspace_version",
     "resolve_ref",
     "resolve_workspace",
     "workspace_audit_identity",
@@ -182,8 +194,7 @@ def workspace_audit_identity(workspace: Workspace) -> WorkspaceAuditIdentity:
 
 
 if TYPE_CHECKING:
-    from threetears.agent.tools.context import ToolContextManager
-
+    from threetears.agent.workspace.pin import PinContext
     from threetears.agent.workspace.collections import (
         WorkspaceCollection,
         WorkspaceFileCollection,
@@ -192,8 +203,8 @@ if TYPE_CHECKING:
     from threetears.agent.workspace.config import ValidatorEntry
     from threetears.agent.workspace.entities import Workspace
 
-from threetears.agent.workspace import pin as pin_module
 from threetears.agent.workspace import authorize as authorize_module
+from threetears.agent.workspace import pin as pin_module
 from threetears.agent.workspace.validators import dispatch_validators
 
 
@@ -288,7 +299,6 @@ class Sha256Mismatch(RuntimeError):
 #: other one -- the broker rewrites no table reference, so the statement can
 #: only fail there. What puts those tables on the path is the
 #: :data:`PLATFORM_RBAC_READ_NAMESPACE` binding the one caller passes.
-_SELECT_NAMESPACE_CUSTOMER_SQL = "SELECT customer_id FROM namespaces WHERE namespace_id = $1"
 
 
 async def authorize_workspace(
@@ -455,10 +465,13 @@ async def enrich_workspace_identity(
     :return: the same ``workspace`` instance (returned for chaining)
     :rtype: Workspace
     """
-    row = await db_pool.fetchrow(
-        _SELECT_NAMESPACE_CUSTOMER_SQL,
-        workspace.id,
-        namespace=PLATFORM_RBAC_READ_NAMESPACE,
+    row = await read_row(
+        with_options(db_pool, namespace=PLATFORM_RBAC_READ_NAMESPACE),
+        "namespaces",
+        # the row's key (agent_acl v007): one point read
+        by={"namespace_id": workspace.id},
+        columns=("customer_id",),
+        records=True,
     )
     if row is not None:
         raw = row["customer_id"] if isinstance(row, dict) else row["customer_id"]
@@ -468,7 +481,7 @@ async def enrich_workspace_identity(
 
 async def resolve_workspace(
     workspace_arg: str | None,
-    context: ToolContextManager,
+    context: PinContext,
     workspace_collection: WorkspaceCollection,
     agent_id: UUID,
 ) -> Workspace:
@@ -487,7 +500,7 @@ async def resolve_workspace(
     :param workspace_arg: explicit workspace name from tool kwargs, or None
     :ptype workspace_arg: str | None
     :param context: conversation-scoped context manager for pin lookup
-    :ptype context: ToolContextManager
+    :ptype context: PinContext
     :param workspace_collection: collection providing
         ``find_by_agent_and_name`` and ``find_by_id_and_agent``
     :ptype workspace_collection: WorkspaceCollection
@@ -518,16 +531,7 @@ async def resolve_workspace(
     return result
 
 
-_SELECT_HEAD_SQL = "SELECT content, sha256, version FROM workspace_files WHERE workspace_id = $1 AND relative_path = $2"
-
-_SELECT_JOURNAL_MAX_VERSION_SQL = (
-    "SELECT COALESCE(MAX(version), 0) AS max_version "
-    "FROM workspace_file_versions "
-    "WHERE workspace_id = $1 AND relative_path = $2"
-)
-
-
-async def _next_journal_version(
+async def next_journal_version(
     conn: Any,
     workspace_id: UUID,
     relative_path: str,
@@ -550,9 +554,15 @@ async def _next_journal_version(
     :return: next version number to use for an insert on this path
     :rtype: int
     """
-    row = await conn.fetchrow(_SELECT_JOURNAL_MAX_VERSION_SQL, workspace_id, relative_path)
-    max_version = 0 if row is None else int(row["max_version"])
-    return max_version + 1
+    # the largest version of the path, read off the UNIQUE (workspace_id, relative_path, version) by its prefix;
+    # a path with no journal row answers None (the hand-written COALESCE(MAX(version), 0) answered 0)
+    (row,) = await aggregate_keyed(
+        conn,
+        "workspace_file_versions",
+        aggregates={"max_version": Max('t."version"')},
+        by={"workspace_id": workspace_id, "relative_path": relative_path},
+    )
+    return int(row["max_version"] or 0) + 1
 
 
 _INSERT_WORKSPACE_FILE_VERSION_SQL = """
@@ -571,13 +581,6 @@ ON CONFLICT (workspace_id, relative_path) DO UPDATE SET
     sha256 = EXCLUDED.sha256,
     version = EXCLUDED.version,
     date_updated = EXCLUDED.date_updated
-"""
-
-_UPDATE_WORKSPACE_VERSION_SQL = """
-UPDATE workspaces
-SET current_version = GREATEST(current_version, $1),
-    date_updated = $2
-WHERE workspace_id = $3 AND agent_id = $4
 """
 
 
@@ -685,7 +688,13 @@ async def write_file_atomic(
     # NatsProxyL3Backend honors it.
     async with db_pool.acquire() as conn:
         async with conn.transaction(namespace=workspace.namespace_name):
-            head = await conn.fetchrow(_SELECT_HEAD_SQL, workspace.id, relative_path)
+            head = await read_row(
+                conn,
+                "workspace_files",
+                by={"workspace_id": workspace.id, "relative_path": relative_path},
+                columns=("content", "sha256", "version"),
+                records=True,
+            )
             current_sha: str | None = None if head is None else head["sha256"]
             if expected_sha256 is not None and current_sha != expected_sha256:
                 raise Sha256Mismatch(expected=expected_sha256, current=current_sha)
@@ -696,7 +705,7 @@ async def write_file_atomic(
             # action while leaving the journal intact. a later re-create
             # at the same path would otherwise collide on the
             # (workspace_id, relative_path, version) unique constraint.
-            new_version = await _next_journal_version(conn, workspace.id, relative_path)
+            new_version = await next_journal_version(conn, workspace.id, relative_path)
             await conn.execute(
                 _INSERT_WORKSPACE_FILE_VERSION_SQL,
                 uuid7(),
@@ -721,38 +730,25 @@ async def write_file_atomic(
                 new_version,
                 now,
             )
-            await conn.execute(
-                _UPDATE_WORKSPACE_VERSION_SQL,
-                new_version,
-                now,
-                workspace.id,
-                workspace.agent_id,
+            await raise_workspace_version(
+                conn, workspace_id=workspace.id, agent_id=workspace.agent_id, version=new_version, now=now
             )
     return new_version, new_sha256
 
 
-_SELECT_LATEST_VERSION_ROW_SQL = (
-    "SELECT version_id, workspace_id, relative_path, version, content, sha256, "
-    "action, label, actor_id, correlation_id, date_created "
-    "FROM workspace_file_versions "
-    "WHERE workspace_id = $1 AND relative_path = $2 "
-    "ORDER BY version DESC LIMIT 1"
-)
-
-_SELECT_VERSION_BY_NUMBER_SQL = (
-    "SELECT version_id, workspace_id, relative_path, version, content, sha256, "
-    "action, label, actor_id, correlation_id, date_created "
-    "FROM workspace_file_versions "
-    "WHERE workspace_id = $1 AND relative_path = $2 AND version = $3"
-)
-
-_SELECT_CHECKPOINT_ROW_SQL = (
-    "SELECT version_id, workspace_id, relative_path, version, content, sha256, "
-    "action, label, actor_id, correlation_id, date_created "
-    "FROM workspace_file_versions "
-    "WHERE workspace_id = $1 AND relative_path = $2 "
-    "AND action = 'checkpoint' AND label = $3 "
-    "ORDER BY version DESC LIMIT 1"
+#: the columns every journal-row read selects
+_VERSION_ROW_COLUMNS = (
+    "version_id",
+    "workspace_id",
+    "relative_path",
+    "version",
+    "content",
+    "sha256",
+    "action",
+    "label",
+    "actor_id",
+    "correlation_id",
+    "date_created",
 )
 
 
@@ -820,39 +816,105 @@ async def resolve_ref(
     kwargs: dict[str, Any] = {} if inside_tx or namespace_name is None else {"namespace": namespace_name}
     result: dict[str, Any] | None
     row: Any
-    if isinstance(ref, int):
-        row = await conn.fetchrow(
-            _SELECT_VERSION_BY_NUMBER_SQL,
-            workspace_id,
-            relative_path,
-            ref,
-            **kwargs,
+    if isinstance(ref, int) or ref.isdigit():
+        row = await read_row(
+            with_options(conn, **kwargs),
+            "workspace_file_versions",
+            by={"workspace_id": workspace_id, "relative_path": relative_path, "version": int(ref)},
+            columns=_VERSION_ROW_COLUMNS,
+            records=True,
         )
     elif ref == "head":
-        row = await conn.fetchrow(
-            _SELECT_LATEST_VERSION_ROW_SQL,
-            workspace_id,
-            relative_path,
-            **kwargs,
-        )
-    elif ref.isdigit():
-        row = await conn.fetchrow(
-            _SELECT_VERSION_BY_NUMBER_SQL,
-            workspace_id,
-            relative_path,
-            int(ref),
-            **kwargs,
+        row = next(
+            iter(
+                (
+                    await keyset_page(
+                        with_options(conn, **kwargs),
+                        "workspace_file_versions",
+                        columns=(
+                            "version_id",
+                            "workspace_id",
+                            "relative_path",
+                            "version",
+                            "content",
+                            "sha256",
+                            "action",
+                            "label",
+                            "actor_id",
+                            "correlation_id",
+                            "date_created",
+                        ),
+                        by={"workspace_id": workspace_id, "relative_path": relative_path},
+                        order=[Sort("version", descending=True)],
+                        limit=1,
+                        records=True,
+                    )
+                ).rows
+            ),
+            None,
         )
     else:
-        row = await conn.fetchrow(
-            _SELECT_CHECKPOINT_ROW_SQL,
-            workspace_id,
-            relative_path,
-            ref,
-            **kwargs,
+        row = next(
+            iter(
+                (
+                    await keyset_page(
+                        with_options(conn, **kwargs),
+                        "workspace_file_versions",
+                        columns=(
+                            "version_id",
+                            "workspace_id",
+                            "relative_path",
+                            "version",
+                            "content",
+                            "sha256",
+                            "action",
+                            "label",
+                            "actor_id",
+                            "correlation_id",
+                            "date_created",
+                        ),
+                        by={
+                            "workspace_id": workspace_id,
+                            "relative_path": relative_path,
+                            "action": "checkpoint",
+                            "label": ref,
+                        },
+                        order=[Sort("version", descending=True)],
+                        limit=1,
+                        records=True,
+                    )
+                ).rows
+            ),
+            None,
         )
     if row is None:
         result = None
     else:
         result = dict(row)
     return result
+
+
+async def raise_workspace_version(conn: Any, *, workspace_id: Any, agent_id: Any, version: int, now: Any) -> None:
+    """raise the workspace's current version to ``version`` (never lower it: ``GREATEST``), stamped ``now``.
+
+    The one statement every writer of a workspace's files ends with, a keyed write by the workspace's key.
+
+    :param conn: the caller's connection (in its transaction)
+    :ptype conn: Any
+    :param workspace_id: the workspace
+    :ptype workspace_id: Any
+    :param agent_id: its agent
+    :ptype agent_id: Any
+    :param version: the version the workspace now holds at least
+    :ptype version: int
+    :param now: the stamp
+    :ptype now: Any
+    :return: nothing
+    :rtype: None
+    """
+    await update_keyed(
+        conn,
+        "workspaces",
+        values={"current_version": Fragment("GREATEST(current_version, $1)", (version,)), "date_updated": now},
+        by={"workspace_id": workspace_id, "agent_id": agent_id},
+    )

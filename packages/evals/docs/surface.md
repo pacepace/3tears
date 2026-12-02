@@ -35,7 +35,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 105 names a host implements or hands the engine
+## The host's contract: 106 names a host implements or hands the engine
 
 ### Ports a host implements (21)
 
@@ -61,7 +61,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `ops.RunLauncher`: What starts a launch from its arguments: `run_launch`, which a `ScheduleTicker` calls unless it is built with another (a host's test hands it the kit's `RecordingLauncher`, which launches nothing).
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
-### What a host builds and hands the engine (84)
+### What a host builds and hands the engine (85)
 
 - `schema.CellTrace`: What one cell's tracing yielded — filled by the sink, read by the engine.
 - `schema.Clock`: What returns the current instant, timezone-aware (UTC).
@@ -71,6 +71,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `schema.ModelListing`: What a provider's own list of the models it serves said of one model, read as a launch was admitted.
 - `schema.ProviderFailure`: What eval is allowed to know about a completion call that raised.
 - `schema.RunDisclosure`: What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
+- `schema.ScheduleBars`: The bars a completed scheduled run is held to, and which of their verdicts fail it.
 - `schema.ScheduleCadence`: When a schedule is due.
 - `schema.ScheduleDeclaration`: What a person declares of a schedule: everything but its version and state.
 - `schema.ScheduledLaunch`: The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
@@ -117,7 +118,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `run.UnpricedCall`: A call an arm's cells are bound to make that the clients they call through cannot price before launch.
 - `storage.bridge_async_store`: Present `store` as the engine's synchronous `DocumentStore`.
 - `storage.DocTypeRoute`: Which store each document type is kept in, decided by one of its facts.
-- `storage.InMemoryDocumentStore`: A `DocumentStore` over one dict.
+- `storage.InMemoryDocumentStore`: A `DocumentStore` over frozen layers of writes.
 - `storage.RoutedDocumentStore`: One `DocumentStore` over several, each `doc_type` kept where its facts say.
 - `storage.SqliteDocumentStore`: A `DocumentStore` over one SQLite file.
 - `quick.HostCommand`: A subcommand a host adds beside the engine's own, mounted by `run_cli` under the same program.
@@ -148,7 +149,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 92
+## Functions a host's code calls: 96
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -253,11 +254,15 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `gen.plan_draft`: The one call a rubric proposal sends, on either axis, built before anything is priced or made.
 - `gen.propose_draft`: Make an admitted rubric proposal on `axis` and read its draft.
 
-### `ops` (5)
+### `ops` (9)
 
 - `ops.schedule_create`: Store a new schedule at version 1, active from now.
+- `ops.schedule_fires`: A schedule's latest slot records, the latest due first.
+- `ops.schedule_pause`: Pause a schedule: its ticks launch nothing, and record no missed day, until it is resumed.
 - `ops.schedule_resume`: Resume a paused or suspended schedule, active from now: no day before now is missed, and no outcome before now counts toward its next suspension.
 - `ops.schedule_run_now`: Run a schedule's stored launch now, by hand, as an `apparatus` launch.
+- `ops.schedule_update`: Edit a schedule: its declaration replaced, at the next version.
+- `ops.schedules_list`: Every schedule in a scope, oldest first.
 - `ops.spend_by_mode`: What a scope's runs recorded spending, totalled by the mode their launch stated.
 - `ops.start_paid_call`: Start a host action's one paid model call: admitted against its cap in the call, made in a job.
 
@@ -292,7 +297,7 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.scope_history`: One measure over time for each contestant in the scope, with its regressions flagged.
 - `ops.templates_list`: The scope's templates, each with its revision: a reset template's older revisions are archived, so the active listing shows each name once, at the revision a launch by name runs.
 
-## The action catalogue: 103 actions an agent calls
+## The action catalogue: 106 actions an agent calls
 
 `actions.eval_catalogue()` holds them; `transports.fastmcp.mount_fastmcp` serves them over MCP. An agent or
 an operator invokes each by its name, with no Python, and the action does the work.
@@ -320,7 +325,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `results_list`: List one run's results, a light row each — case, repeat, condition, headline measures — paged.
 - `result_get`: Read one stored result: its record, usage rows and condition, and one part of its trace.
 
-### Analyse and report (37)
+### Analyse and report (40)
 
 - `campaign_create`: Create a campaign: one question asked of its arms, measured on one or more aspects.
 - `campaign_update`: Rename or redescribe a campaign, or declare, amend or withdraw its declaration before its first run.
@@ -331,6 +336,9 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `analysis_estimate`: State the report budget a campaign's analysis generation would be held to, without spending.
 - `judge_second`: Ask a second judge to score a seeded share of a finished run's judged results, as a job; read agreement.
 - `judge_second_estimate`: Price a second judge's pass over a run against the host's out-of-run cap, without spending.
+- `judge_repeat`: Ask a finished run's own judge to score its results again, as a job, to measure its self-agreement.
+- `judge_repeat_estimate`: Price repeating a run's judge scores against the host's out-of-run cap, without spending.
+- `judge_repeat_agreement`: Read how a run's judge agreed with itself over its recorded repeats, per dimension; no call.
 - `judge_drift_check`: Re-score every judged result of a run under a changed judge, as a job; read how far each moved.
 - `judge_temperature`: Re-judge a run's borderline cases at temperature 0 and at the provider default, as a job; compare.
 - `judge_temperature_estimate`: Price a judge temperature comparison against the host's out-of-run cap, without spending.
@@ -340,7 +348,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `analyses_undescribable`: List the scope's analyses holding an arm whose levels this build cannot describe.
 - `report_read`: Read a campaign's report — its analysis, else its evidence alone — as Markdown, JSON or HTML.
 - `analyst_gaps_list`: List the capability gaps analysts noted, and code's notices, grouped and ranked as issue text.
-- `bars_propose`: Propose bars from a single-cell baseline campaign's measured incumbent; registers nothing.
+- `bars_propose`: Propose bars from a single-cell baseline campaign's or a schedule's measured incumbent; registers nothing.
 - `writer_template_create`: Write a report writer template, its scoring rubric seeded from the editor rubric this build ships.
 - `writer_case_mint`: Freeze a campaign's report evidence into a writer case, listed in its side's dev or held-out set.
 - `writer_promotion`: Read whether a report writer campaign's candidate arm should replace its control.
@@ -449,7 +457,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 281 values a reader is handed
+## Shapes: 285 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -494,7 +502,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.RunLine`: One run, as a listing shows it.
 - `ops.RunListing`: One page of a scope's runs, newest first by created_at and id.
 
-### Judges, graders and labels (23)
+### Judges, graders and labels (24)
 
 - `schema.CalibrationRating`: A rater's score for one judged dimension of one result — a person's, or an agent's.
 - `schema.CatalogRubricDim`: A reusable rubric dimension in the shared catalog.
@@ -519,6 +527,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.LabelItem`: One item as a blind page shows it: what to read, what to answer, and the handle to answer it by.
 - `ops.LabelQueue`: A page of the label queue: the items, in order, and how much of the queue the page holds.
 - `ops.LabelRecorded`: What a label given on the queue was recorded as.
+- `ops.ScheduleBarVerdict`: One registered bar read on one arm of a schedule's window: the bar, the reading, and what it came to.
 
 ### Campaigns and comparisons (27)
 
@@ -694,16 +703,19 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (14)
+### Other (17)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
 - `schema.ClaimEvidence`: What a cell's claims are listed from and graded against, as its kind rendered it.
+- `schema.EvalSchedule`: One schedule, as stored: its declaration at its current version, and whether it may launch.
+- `schema.EvalScheduleFire`: What one tick decided for one due slot of one schedule, and how its launch ended.
 - `schema.GradedClaim`: One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `schema.Segment`: One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
 - `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
+- `kernel.host.PersonOperation`: The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
 - `run.Regrade`: What re-grading one stored result found, and whether it was written.
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
 - `analysis.RegressionFlag`: A descriptive verdict on the change from the previous point in the series.
@@ -851,12 +863,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 111 | a host implements it or hands it to the engine |
+| `bound` | 112 | a host implements it or hands it to the engine |
 | `action` | 19 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 106 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 281 | a value someone is handed and reads |
+| `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
+| `received` | 285 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 548 | |
+| all | 557 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

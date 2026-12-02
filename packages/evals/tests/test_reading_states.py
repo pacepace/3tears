@@ -23,7 +23,7 @@ from __future__ import annotations
 import ast
 from itertools import product
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -188,7 +188,7 @@ def test_an_arm_s_identity_holds_a_state_for_every_coordinate() -> None:
     )
     assert ArmIdentity.model_validate(whole.model_dump(mode="json")) == whole
     with pytest.raises(ValidationError):
-        ArmIdentity(rig="pooled")
+        ArmIdentity(rig=cast(Any, "pooled"))
 
 
 # --- every state the designs in flight need -------------------------------------------------------------------------
@@ -313,8 +313,10 @@ def test_no_other_literal_in_the_package_holds_two_of_the_state_words() -> None:
 #: The words the table maps that are no closed set in code: a class, a field or a function that is itself the word.
 #: Read off the code, so a rename or a retirement fails here until its row follows.
 NAMED_WORDS: dict[str, set[str]] = {
-    "AnswerSplit": {"answer_split"} if "answer_splits" in CampaignReadings.model_fields and AnswerSplit else set(),
-    "StoppedShort": {stopped_short.__name__} if StoppedShort else set(),
+    "AnswerSplit": {"answer_split"}
+    if "answer_splits" in CampaignReadings.model_fields and cast(Any, AnswerSplit)
+    else set(),
+    "StoppedShort": {stopped_short.__name__} if cast(Any, StoppedShort) else set(),
     "RunSummary": {"ended_because"} & set(RunSummary.model_fields),
     "AnalysisContextBundle": {"latency_contended"} & set(AnalysisContextBundle.model_fields),
     "PredictionPoweredReading": {"unavailable_reason"} & set(PredictionPoweredReading.model_fields),

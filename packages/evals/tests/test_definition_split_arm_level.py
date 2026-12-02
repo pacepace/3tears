@@ -24,6 +24,7 @@ share no rig; the report input keeping one cell's figures under the arm's name.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any, cast
 
 import pytest
 
@@ -82,7 +83,7 @@ def _arms(labels: Sequence[str]) -> list[CampaignArm]:
             label=label,
             role="control" if index == 0 else "candidate",
             variant_key=fixture_variant_key(label),
-            **({"named_at": ASKED_AT} if index == 0 else {}),
+            **cast("dict[str, Any]", {"named_at": ASKED_AT} if index == 0 else {}),
         )
         for index, label in enumerate(labels)
     ]
@@ -255,7 +256,7 @@ _DOMINANCE_POOLS = (
     ids=["two-definitions", "none-recorded"],
 )
 def test_a_frontier_whose_contestants_were_read_under_different_definitions_says_dominance_still_reads_across_them(
-    definitions: dict[str, list[dict[str, str] | None]],
+    definitions: dict[str, Sequence[dict[str, str] | None]],
 ) -> None:
     read = _Read(definitions)
     frontier = read.bundle.frontier
@@ -286,7 +287,7 @@ def test_rewording_what_a_frontier_says_of_differing_definitions_moves_no_stored
 ) -> None:
     """The bundle stores the fact (``definitions_apart``); the sentence is rendered at read, so a wording change moves
     the text a reader sees and nothing stored: identity is over inputs and typed facts, never words."""
-    definitions = {_CONTROL: [_BEFORE], _CANDIDATE: [_AFTER]}
+    definitions: dict[str, Sequence[dict[str, str] | None]] = {_CONTROL: [_BEFORE], _CANDIDATE: [_AFTER]}
     before = _Read(definitions)
     reworded = "Contestants were read under other definitions; dominance still reads across them."
     for module in (frontier_module, lens_text_module, method_module):

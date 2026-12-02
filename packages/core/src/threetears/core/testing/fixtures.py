@@ -30,15 +30,24 @@ exactly once and we want to keep it that way.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Final
 
 import os
 
+import asyncpg
 import pytest
 
 from threetears.core.testing.containers import check_docker_available, stagger_container_start
-from threetears.core.testing.services import require_services, running_nats, running_postgres, running_s3
+from threetears.core.testing.services import (
+    require_services,
+    running_nats,
+    running_postgres,
+    running_s3,
+    running_yugabyte,
+)
 
 if TYPE_CHECKING:
     from testcontainers.core.container import DockerContainer
@@ -167,6 +176,12 @@ def nats_system_account() -> bool:
 #: exactly as before.
 _POSTGRES_URL_ENV = "THREETEARS_TEST_POSTGRES_URL"
 _NATS_URL_ENV = "THREETEARS_TEST_NATS_URL"
+#: the engine a run means its database to be (``yugabyte`` or ``postgres``): set, the session's server is checked
+#: against it before any test runs, and a run pointed at the other engine (or at none, so a local Postgres container
+#: would stand in) stops. A YugabyteDB plan test whose fixture quietly reached Postgres passes on Postgres's plan and
+#: is reported green on YugabyteDB; this makes that impossible.
+_ENGINE_ENV: Final = "THREETEARS_TEST_ENGINE"
+_ENGINES: Final[frozenset[str]] = frozenset({"yugabyte", "postgres"})
 _SEARXNG_URL_ENV = "THREETEARS_TEST_SEARXNG_URL"
 
 #: the NATS image a test server runs: an -alpine tag, for the shell that writes its configuration inside
@@ -179,9 +194,56 @@ _WRITE_NATS_CONF_AND_SERVE = (
 )
 
 
+def server_engine(url: str) -> str:
+    """the engine the server at ``url`` is: ``yugabyte`` when its ``version()`` says ``-YB-``, else ``postgres``.
+
+    Asked on a thread of its own, so a session fixture asks it whether or not an event loop runs.
+
+    :param url: an asyncpg connection URL
+    :ptype url: str
+    :return: ``yugabyte`` or ``postgres``
+    :rtype: str
+    """
+
+    async def version() -> str:
+        conn = await asyncpg.connect(url)
+        try:
+            return str(await conn.fetchval("SELECT version()"))
+        finally:
+            await conn.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        answered = pool.submit(asyncio.run, version()).result()
+    return "yugabyte" if "-YB-" in answered else "postgres"
+
+
+def check_engine(url: str | None) -> None:
+    """stop the session when the run names the engine it means (``THREETEARS_TEST_ENGINE``) and its database is
+    another: the server at ``url`` another engine, or no ``url`` for YugabyteDB (a local Postgres container would
+    stand in). Nothing is asked when the run names none.
+
+    :param url: the URL the run points at (``THREETEARS_TEST_POSTGRES_URL``), None when it points at none
+    :ptype url: str | None
+    :return: nothing
+    :rtype: None
+    """
+    expected = os.environ.get(_ENGINE_ENV)
+    if expected is None:
+        return
+    if expected not in _ENGINES:
+        pytest.exit(f"{_ENGINE_ENV}={expected!r}: name one of {sorted(_ENGINES)}", returncode=2)
+    if url is None:
+        if expected == "yugabyte":
+            pytest.exit(f"{_ENGINE_ENV}=yugabyte names no server: set {_POSTGRES_URL_ENV}", returncode=2)
+        return
+    server = server_engine(url)
+    if server != expected:
+        pytest.exit(f"{_ENGINE_ENV}={expected} but {_POSTGRES_URL_ENV} reaches {server}", returncode=2)
+
+
 @pytest.fixture(scope="session")
 def db_container(db_image: str) -> Iterator[str]:
-    """session-scoped postgres: a URL given, a child process, or a testcontainer.
+    """session-scoped postgres: a URL given, a child process, or a testcontainer; or YugabyteDB.
 
     yields the asyncpg-compatible connection URL (``postgresql://``,
     NOT ``postgresql+psycopg2://`` -- the testcontainers default
@@ -191,7 +253,11 @@ def db_container(db_image: str) -> Iterator[str]:
     one, as a child process under ``THREETEARS_TEST_SERVICES=process``
     (the image's major) or as a testcontainer of ``db_image``. without
     either, a fresh checkout gets a clean skip instead of a
-    connection-refused stack trace.
+    connection-refused stack trace. a run naming YugabyteDB
+    (``THREETEARS_TEST_ENGINE=yugabyte``) and no server gets a
+    one-node cluster of its own from
+    :func:`~threetears.core.testing.services.running_yugabyte`, in
+    process mode only (the pool's ``integration_yugabyte`` suites).
 
     the image defaults to ``pgvector/pgvector:pg16`` (see
     :func:`db_image`) so the shared session container is vector-capable
@@ -207,11 +273,21 @@ def db_container(db_image: str) -> Iterator[str]:
     """
     provided = os.environ.get(_POSTGRES_URL_ENV)
     if provided:
+        check_engine(provided)
         # An externally-managed Postgres (a CI service container). Yielded as-is: normalising
         # is testcontainers' suffix problem, not this one's.
         yield provided
         return
 
+    if os.environ.get(_ENGINE_ENV) == "yugabyte":
+        # the pool's YugabyteDB suites: a cluster of the test process's own, as child processes (outside process mode
+        # running_yugabyte stops the run, as check_engine does for a YugabyteDB run naming no server)
+        with running_yugabyte() as url:
+            check_engine(url)
+            yield url
+        return
+
+    check_engine(None)
     with running_postgres(db_image) as url:
         yield url
 

@@ -70,6 +70,7 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER, QUICK_PATH_KINDS
 from threetears.evals.kernel.declaration import AspectDesign
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.result_condition import runs_again
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.providers import ProviderError
@@ -360,8 +361,11 @@ async def test_a_comparison_run_again_runs_only_the_cases_appended_and_reads_eve
     assert len(paired.case_values[0]) == 30
     # Every case the first run ran is read as it ran: its answer on each arm is the first run's.
     for arm in "ab":
-        ran = {(result.case, result.answer) for result in first.arms[arm].case_results}
-        assert ran < {(result.case, result.answer) for result in second.arms[arm].case_results}
+        first_results = first.arms[arm].case_results
+        second_results = second.arms[arm].case_results
+        assert first_results is not None and second_results is not None
+        ran = {(result.case, result.answer) for result in first_results}
+        assert ran < {(result.case, result.answer) for result in second_results}
     places = {trial.case_place for trial in second.report.bundle.trials}
     assert places == set(range(1, 31))
 
@@ -444,7 +448,10 @@ async def test_what_changed_starts_a_new_comparison_that_runs_every_case_and_say
     cases = len(second.get("cases", _cases(25)))
     assert sum(calls.values()) - ran_first == 2 * cases * second.get("k", 1)
     assert _how_it_ran(result) == [new_comparison_sentence(changed)]
-    assert all(len(summary.case_results) == cases * second.get("k", 1) for summary in result.arms.values())
+    assert all(
+        summary.case_results is not None and len(summary.case_results) == cases * second.get("k", 1)
+        for summary in result.arms.values()
+    )
 
 
 async def test_kept_in_memory_a_comparison_says_running_it_again_is_a_new_one() -> None:
@@ -547,7 +554,11 @@ def _kinded_bundle(
         question="is the contrast better?",
         asked_at=asked,
         control=CampaignArm(
-            label="control", role="control", variant_key=fixture_variant_key("control-model"), named_at=asked
+            label="control",
+            role="control",
+            variant_key=fixture_variant_key("control-model"),
+            identity_version=IDENTITY_VERSION,
+            named_at=asked,
         ),
         scope_id=runs[0].scope_id,
         name="kinds",
@@ -819,7 +830,7 @@ async def test_an_interrupted_comparison_finishes_its_cells_in_flight_files_and_
 
     def interrupting(arm: str) -> Callable[[Mapping[str, Any]], Any]:
         async def run(case: Mapping[str, Any]) -> str:
-            answer = await coins[arm](case)
+            answer: str = await coins[arm](case)
             await asyncio.sleep(0.002)
             if arm == "b" and sum(count for (_, side), count in calls.items() if side == "b") >= 8 and running:
                 asyncio.get_running_loop().call_soon(running.pop().cancel, "interrupted")
@@ -868,7 +879,7 @@ async def test_a_comparison_interrupted_twice_cuts_its_cells_in_flight_runs_them
 
     def interrupting(arm: str) -> Callable[[Mapping[str, Any]], Any]:
         async def run(case: Mapping[str, Any]) -> str:
-            answer = await coins[arm](case)
+            answer: str = await coins[arm](case)
             # Each answer takes its own while, so the cells in flight end apart and a second interrupt finds some.
             await asyncio.sleep(0.05 + random.Random(f"twice-{case['n']}-{arm}").random() * 0.3)
             if sum(calls.values()) >= 9 and running:
@@ -951,7 +962,7 @@ async def test_a_call_the_account_refused_or_a_model_not_served_runs_again_when_
 
     def turned_away(arm: str) -> Callable[[Mapping[str, Any]], Any]:
         async def run(case: Mapping[str, Any]) -> str:
-            answer = await coins[arm](case)
+            answer: str = await coins[arm](case)
             if arm == "a" and case["n"] == 3 and calls[3, "a"] == 1:
                 raise ProviderError("openai", status, "turned away", body=body)
             return answer
@@ -1093,7 +1104,7 @@ async def test_a_continuation_that_records_a_refused_cell_counts_it_on_its_print
 
     def turned_away(arm: str) -> Callable[[Mapping[str, Any]], Any]:
         async def run(case: Mapping[str, Any]) -> str:
-            answer = await coins[arm](case)
+            answer: str = await coins[arm](case)
             # Arm a's account refuses once in each launch, on a case no launch refused before.
             if arm == "a" and len(refused) < len(launch) and case["n"] not in refused:
                 refused.append(case["n"])
@@ -1145,7 +1156,7 @@ def test_a_second_ctrl_c_arriving_as_keyboard_interrupt_cuts_files_and_raises_it
 
     def interrupting(arm: str) -> Callable[[Mapping[str, Any]], Any]:
         async def run(case: Mapping[str, Any]) -> str:
-            answer = await coins[arm](case)
+            answer: str = await coins[arm](case)
             await asyncio.sleep(0.05 + random.Random(f"keyboard-{case['n']}-{arm}").random() * 0.3)
             if sum(calls.values()) >= 9 and running:
                 monkeypatch.setattr(sys, "stderr", _SecondCtrlC())

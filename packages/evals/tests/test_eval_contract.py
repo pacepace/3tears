@@ -15,7 +15,7 @@ from collections.abc import Mapping
 import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import pytest
 from pydantic import BaseModel, Field
@@ -24,6 +24,7 @@ from threetears.evals import Eval, Example, Judge, Log, Model, Result, World, gr
 from threetears.evals.analysis import scope_out_of_run_spend
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.campaigns import get_campaign
+from threetears.evals.analysis.report.blocks import DisclosureBlock
 from threetears.evals.quick import as_host
 from threetears.evals.quick.graders import UNUSABLE_ANSWER
 from threetears.evals.quick.logged import NOT_LOGGED
@@ -38,10 +39,11 @@ from threetears.evals.kernel import EvalStorage
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.lease_support import T0
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.spend_support import spent
 from packages.evals.tests.recorded_model_support import CALL_COST_USD, record_model
 
 #: Tickets, each with its expected label, how urgent it is, and the kind of case it is.
-TICKETS = [
+TICKETS: list[dict[str, Any]] = [
     {"id": "refund", "text": "please refund me", "label": "billing", "urgent": False, "stratum": "plain"},
     {"id": "crash", "text": "the app crashes", "label": "bug", "urgent": True, "stratum": "plain"},
     {"id": "both", "text": "refund the crash", "label": "billing", "urgent": True, "stratum": "lookalike"},
@@ -205,9 +207,10 @@ async def test_grader_declares_a_margin_a_range_or_a_guard_on_its_reading() -> N
     )
     host = ev.host(":memory:")
 
-    assert host.profile.measures.get("rating").value_range == (1.0, 5.0)
+    rated = host.profile.measures.get("rating")
+    assert rated is not None and rated.value_range == (1.0, 5.0)
     guarded = host.profile.measures.get("short_label")
-    assert guarded.guardrail is True and guarded.materiality_threshold == 0.1
+    assert guarded is not None and guarded.guardrail is True and guarded.materiality_threshold == 0.1
     assert ev.plan.run_margins == {"accuracy": 0.25}
 
 
@@ -442,7 +445,9 @@ async def test_a_single_arm_s_first_line_says_what_its_page_says_of_the_trials_l
     # Half its trials were lost, so its page's verdict line is the setup gate's, and so is the print's first line;
     # the cause each lost trial records is the arm's excluded line, below it.
     rendered = result.render()
-    (verdict,) = [block.text for block in result.report.blocks if getattr(block, "source", None) == "verdict"]
+    (verdict,) = [
+        block.text for block in result.report.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"
+    ]
     assert rendered.splitlines()[0] == f"{result.name}: {verdict}"
     assert verdict.startswith("The test setup failed: it measured the setup instead of the models.")
     assert [line for line in rendered.splitlines() if line.strip().startswith("excluded: ") and NOT_LOGGED in line]
@@ -470,7 +475,7 @@ async def test_a_runner_calling_model_reports_its_spend_with_no_answer(
     result = await Eval(TICKETS, labeller, ["label"], k=2).run(store=":memory:")
 
     assert result.summary.total_cost_usd == pytest.approx(8 * CALL_COST_USD)
-    assert result.summary.role_spend("candidate").calls == 8
+    assert spent(result.summary, "candidate").calls == 8
     # With no recording and no key, the one Model is refused when it is built, naming the variable.
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     with pytest.raises(ValueError, match="no key for openrouter: pass api_key= or set OPENROUTER_API_KEY"):
@@ -626,7 +631,7 @@ async def test_an_older_to_label_sheet_still_reads_and_counts_as_not_drawn_at_ra
     again = await ev.run(store=":memory:")
 
     (calibration,) = again.calibrations
-    assert (calibration.labels, calibration.kappa) == (4, pytest.approx(1.0))
+    assert (calibration.labels, calibration.kappa) == (4, cast(Any, pytest.approx(1.0)))
     read, loose = _blind(again)
     assert len(loose) == 4 and read.report is not None and read.report.samples == []
     (reading,) = read.report.agreement
@@ -751,7 +756,7 @@ async def test_a_model_answers_the_blind_read_and_is_read_as_a_model_never_as_a_
         ("model", "not_separated", "exact_sign", 4)
     ]
     assert [(r.reviewer, r.calls, r.reused, r.cost_usd) for r in found.reviews] == [
-        ("scripted/reviewer", 8, 0, pytest.approx(0.0008))
+        ("scripted/reviewer", 8, 0, cast(Any, pytest.approx(0.0008)))
     ]
     # No person has read, so the person's first step leads, never dropped beside a model's read.
     assert result.calibration_lines()[0].startswith("judge: 0 of 8 cases read blind by a person: judge not checked (")

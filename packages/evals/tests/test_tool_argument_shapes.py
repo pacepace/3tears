@@ -288,7 +288,7 @@ class _Broken(EvalBaseModel):
     @field_validator("label")
     @classmethod
     def _sized(cls, value: str) -> str:
-        return value + len(value)  # type: ignore[operator]  # the defect under test
+        return value + len(value)  # type: ignore[operator, no-any-return]  # the defect under test
 
 
 class _Done(EvalBaseModel):

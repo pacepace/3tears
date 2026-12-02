@@ -63,7 +63,7 @@ from threetears.evals.kernel.claims.grading import claim_evidence_digest, criter
 from threetears.evals.kernel.claims.repeat import refuse_repeat_past_cap, repeat_ceiling, repeat_grade
 from threetears.evals.kernel.errors import ConflictError, EvalServiceError, NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.apparatus import ApparatusError
-from threetears.evals.kernel.host.eval_host import EvalHost
+from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.job_context import running_job
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, PlannedCall
@@ -99,7 +99,7 @@ log = get_logger(__name__)
 
 #: The catalogue action that records a person's claim-read answer: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
-CLAIM_READ_ANSWER_ACTION: Final = "claim_read_answer"
+CLAIM_READ_ANSWER_ACTION: Final[PersonOperation] = "claim_read_answer"
 
 #: Where a caller finds a read's id.
 FIND_CLAIM_READ: Final = "claim_reads_list names this scope's claim reads"

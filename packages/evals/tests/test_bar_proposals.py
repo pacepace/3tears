@@ -13,22 +13,28 @@ Mutations that turn this file red (each run against a saved copy and restored fr
   on a measure observed once, which has no interval.
 - ``BarRegistry._vacuity``: removing the permissive-end branch (a flat baseline then reads as a
   discriminating bar).
+- A judged dimension: putting it back in ``not_proposed``; seeding it off the cell's judged mean with no interval, or
+  off an interval other than its bar adjudication's; reading its vacuity against a measure's range or no range rather
+  than its scale's (a seed of 0.8 on 1-5 then discriminates); skipping the registered-bar check; proposing one a host
+  measure is named after.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 import pytest
 
 from threetears.evals.analysis import BaselineBarProposals, assemble_context_bundle, propose_bars
 from threetears.evals.kernel import NotFoundError, ValidationFailedError
-from threetears.evals.schema import EvalResult, EvalRun
+from threetears.evals.schema import EvalResult, EvalRun, RubricScale, RubricScore
 from threetears.evals.kernel import MetricDescriptor
 from threetears.evals.kernel.host import EvalHost, MeasureRegistry
-from threetears.evals.kernel.host.bars import BarRegistrationError
+from threetears.evals.analysis.stats import bar_seed
+from threetears.evals.kernel.analysis_measures import BarVerdict
+from threetears.evals.kernel.host.bars import Bar, BarProposal, BarRegistrationError, BarRegistry
 from packages.evals.tests.factories import memory_storage, make_campaign
 from packages.evals.tests.fixtures.toyhost.corpus import (
     TOYHOST_JUDGED_DIMENSION,
@@ -63,6 +69,7 @@ def _host(
     campaign_id: str = "baseline",
     *,
     extra_measures: Sequence[MetricDescriptor] = (),
+    extra_bars: Sequence[Bar] = (),
 ) -> EvalHost:
     storage, _ = memory_storage()
     for run, results in batches:
@@ -84,6 +91,8 @@ def _host(
     profile = toyhost_profile()
     if extra_measures:
         profile = replace(profile, measures=_measures(*extra_measures))
+    if extra_bars:
+        profile = replace(profile, bars=BarRegistry((*profile.bars.bars, *extra_bars)))
     return toyhost_host(storage=storage, profile=profile)
 
 
@@ -257,16 +266,6 @@ class TestWhatAProposalReads:
         assert "a diagnostic" in result.not_proposed[FIELD_COUNT_ERROR]
         assert result.behavior == BEHAVIOR and result.campaign_id == "baseline"
 
-    def test_a_judged_dimension_the_cell_carries_is_named_never_silently_skipped(self) -> None:
-        batch = _batch(256)
-        results = toyhost_measurements(
-            batch, profile=toyhost_profile(), cost_usd=0.02, total_ms=900.0, field_accuracy=0.95, layout_fidelity=3
-        )
-        result = _proposals(_host([(batch, results)]))
-
-        assert TOYHOST_JUDGED_DIMENSION in result.not_proposed
-        assert "a judged dimension" in result.not_proposed[TOYHOST_JUDGED_DIMENSION]
-
     def test_nothing_is_registered(self) -> None:
         host = _host([_flat(256)])
         before = host.profile.bars.bars
@@ -311,6 +310,211 @@ class TestEachDirectionlessKindIsNamedForWhatItIs:
         result = _proposals(_host([(run, results)], extra_measures=(note,)))
 
         assert result.not_proposed[note.name] == "it is a text measure, with no better end to clear"
+
+
+def _judged() -> tuple[EvalRun, list[EvalResult]]:
+    """A baseline the reviewer pool scored on layout fidelity, 1-5, beside the same host measures :func:`_measured`
+    gives at 0.95: 2, 3 or 4 by document, and a point higher on each document's third repeat, a mean of 3 1/3.
+
+    The documents differ on purpose. Scores that differ only between repeats leave every case at one mean, and an
+    interval over cases with no spread between them has no width to seed from."""
+    batch = _batch(256)
+    results = toyhost_measurements(
+        batch, profile=toyhost_profile(), cost_usd=0.02, total_ms=900.0, field_accuracy=0.95, layout_fidelity=3
+    )
+    return _rescored(
+        (batch, results),
+        lambda result: 2 + int(result.test_case_id.removeprefix("doc-")) % 3 + int(result.k_iteration == 3),
+        scale="ordinal",
+    )
+
+
+def _rescored(
+    baseline: tuple[EvalRun, list[EvalResult]], score: Callable[[EvalResult], int], *, scale: RubricScale
+) -> tuple[EvalRun, list[EvalResult]]:
+    """``baseline`` with every result's judged dimension scored ``score(result)`` on ``scale``."""
+    run, results = baseline
+    return run, [
+        result.model_copy(
+            update={
+                "rubric_scores": [
+                    RubricScore(dim=TOYHOST_JUDGED_DIMENSION, score=score(result), scale=scale, axis="capability")
+                ]
+            }
+        )
+        for result in results
+    ]
+
+
+def _judged_bar(threshold: float) -> Bar:
+    """A registered bar on the toy host's judged dimension."""
+    return Bar(
+        behavior=BEHAVIOR,
+        measure=TOYHOST_JUDGED_DIMENSION,
+        threshold=threshold,
+        higher_is_better=True,
+        rationale="below this the reviewers rebuild the line items by hand",
+        judged=True,
+    )
+
+
+def _verdict(baseline: tuple[EvalRun, list[EvalResult]]) -> BarVerdict:
+    """The verdict a bar registered on the judged dimension gets on ``baseline``'s cell — what a proposal must be
+    seeded on, read off the bundle's own adjudication rather than recomputed."""
+    host = _host([baseline], extra_bars=[_judged_bar(1.5)])
+    campaign = host.storage.load_campaign("baseline", TOYHOST_SCOPE)
+    assert campaign is not None
+    bundle = assemble_context_bundle(campaign, storage=host.storage, profile=host.profile)
+    (adjudication,) = [bar for bar in bundle.bar_adjudications if bar.measure_id == TOYHOST_JUDGED_DIMENSION]
+    (verdict,) = adjudication.verdicts
+    return verdict
+
+
+def _on_the_dimension(result: BaselineBarProposals) -> BarProposal:
+    (proposal,) = [proposal for proposal in result.proposals if proposal.bar.measure == TOYHOST_JUDGED_DIMENSION]
+    return proposal
+
+
+class TestAJudgedDimensionIsProposedOn:
+    """Done when: each judged dimension of the baseline's cell with a mean and an interval gets a judged bar, seeded
+    on the interval its verdict will be read on, vacuity read against its own scale."""
+
+    # Each baseline is built when its test runs, never at import: a run built at import stamps the clock then.
+    @pytest.mark.parametrize(
+        "build",
+        [
+            _judged,
+            # Pass on the first two repeats of each document, fail on the third: a pass rate of 2/3, on 0-1.
+            lambda: _rescored(_judged(), lambda result: int(result.k_iteration != 3), scale="pass_fail"),
+        ],
+        ids=["1-5", "pass/fail"],
+    )
+    def test_the_seed_is_the_verdict_s_own_mean_moved_by_its_own_interval(
+        self, build: Callable[[], tuple[EvalRun, list[EvalResult]]]
+    ) -> None:
+        baseline = build()
+        verdict = _verdict(baseline)
+        assert verdict.value is not None and verdict.ci_low is not None and verdict.ci_high is not None
+
+        result = _proposals(_host([baseline]))
+        proposal = _on_the_dimension(result)
+
+        assert proposal.bar.judged and proposal.bar.higher_is_better and proposal.bar.behavior == BEHAVIOR
+        assert proposal.bar.threshold == pytest.approx(
+            bar_seed(verdict.value, (verdict.ci_low, verdict.ci_high), higher_is_better=True)
+        )
+        assert verdict.ci_low < proposal.bar.threshold < verdict.value, "neither end: the mean, moved by its own error"
+        assert not proposal.vacuous and proposal.reason == ""
+        assert TOYHOST_JUDGED_DIMENSION not in result.not_proposed
+        assert f"{verdict.n} scores of {verdict.n_independent} cases" in proposal.bar.rationale
+
+    def test_a_seed_at_the_floor_of_1_to_5_is_flagged_vacuous(self) -> None:
+        # Every score 1, the bottom of the scale: the seed is the floor, which every score clears.
+        proposal = _on_the_dimension(_proposals(_host([_rescored(_judged(), lambda _: 1, scale="ordinal")])))
+
+        assert proposal.bar.threshold == pytest.approx(1.0)
+        assert proposal.vacuous and "cleared by every value" in proposal.reason and "[1.0, 5.0]" in proposal.reason
+
+    def test_a_pass_rate_of_none_is_flagged_vacuous_at_the_pass_fail_floor(self) -> None:
+        # Every score a fail: a pass rate of 0, the floor of 0-1.
+        proposal = _on_the_dimension(_proposals(_host([_rescored(_judged(), lambda _: 0, scale="pass_fail")])))
+
+        assert proposal.bar.threshold == pytest.approx(0.0)
+        assert proposal.vacuous and "cleared by every value" in proposal.reason and "[0.0, 1.0]" in proposal.reason
+
+    def test_a_seed_below_a_registered_judged_bar_is_flagged_as_loosening_it(self) -> None:
+        # Registered at 4.5; the incumbent scores about 3.3, so its seed would lower the standard in force.
+        proposal = _on_the_dimension(_proposals(_host([_judged()], extra_bars=[_judged_bar(4.5)])))
+
+        assert proposal.vacuous
+        assert "already registered at 4.5" in proposal.reason and "does not tighten it" in proposal.reason
+
+    def test_a_seed_above_a_registered_judged_bar_tightens_it(self) -> None:
+        proposal = _on_the_dimension(_proposals(_host([_judged()], extra_bars=[_judged_bar(1.5)])))
+
+        assert not proposal.vacuous and proposal.reason == ""
+
+    def test_a_judged_dimension_scored_once_is_not_proposed_and_says_why(self) -> None:
+        run, results = _judged()
+
+        result = _proposals(_host([(run, results[:1])]))
+
+        assert not any(proposal.bar.judged for proposal in result.proposals)
+        assert result.not_proposed[TOYHOST_JUDGED_DIMENSION] == (
+            "it was scored 1 time(s), and a single score has no interval to seed a threshold from — nothing would "
+            "account for the seed's own error"
+        )
+
+    def test_a_judged_dimension_a_host_measure_is_named_after_is_refused_as_registration_refuses_it(self) -> None:
+        # A bar's name resolves to the measure first, so a bar on this name would never read the judged dimension.
+        namesake = MetricDescriptor.model_validate(
+            {
+                "name": TOYHOST_JUDGED_DIMENSION,
+                "reader_name": "Layout fidelity, computed",
+                "data_type": "numeric",
+                "family": TOYHOST_EXTRACTION_FAMILY.name,
+                "transferability_class": "mechanical",
+                "attribution_scope": "subsystem",
+                "description": "A host measure sharing the judged dimension's name.",
+                "higher_is_better": True,
+                "value_range": [0.0, 1.0],
+            }
+        )
+
+        result = _proposals(_host([_judged()], extra_measures=[namesake]))
+
+        assert not any(proposal.bar.judged for proposal in result.proposals)
+        assert "this host declares a measure by that name" in result.not_proposed[TOYHOST_JUDGED_DIMENSION]
+
+    def test_host_measure_proposals_are_unchanged_by_a_judged_dimension_beside_them(self) -> None:
+        plain = _proposals(_host([_measured(256, field_accuracy=0.95)]))
+        judged = _proposals(_host([_judged()]))
+
+        assert judged.proposals[: len(plain.proposals)] == plain.proposals, "the measures' proposals, first, unchanged"
+        assert [proposal.bar.measure for proposal in judged.proposals[len(plain.proposals) :]] == [
+            TOYHOST_JUDGED_DIMENSION
+        ]
+        assert judged.not_proposed == plain.not_proposed
+
+
+class TestTheRatchetOnAJudgedDimension:
+    """:meth:`BarRegistry.propose` given a judged dimension's scale: a judged bar, vacuity on that scale."""
+
+    @pytest.mark.parametrize(
+        ("scale", "observed", "vacuous"),
+        [
+            ("ordinal", 1.0, True),
+            ("ordinal", 0.8, True),
+            ("ordinal", 1.2, False),
+            ("pass_fail", 0.0, True),
+            ("pass_fail", 0.8, False),
+        ],
+    )
+    def test_vacuity_is_read_against_the_dimension_s_own_scale(
+        self, scale: RubricScale, observed: float, vacuous: bool
+    ) -> None:
+        proposal = toyhost_profile().bars.propose(
+            behavior=BEHAVIOR,
+            measure=TOYHOST_JUDGED_DIMENSION,
+            observed=observed,
+            measures=_measures(),
+            rationale="the incumbent's judged baseline",
+            scale=scale,
+        )
+
+        assert proposal.bar.judged and proposal.bar.higher_is_better
+        assert proposal.vacuous is vacuous
+
+    def test_a_host_measure_s_name_is_refused_as_a_judged_bar(self) -> None:
+        with pytest.raises(BarRegistrationError, match="this host declares a measure by that name"):
+            toyhost_profile().bars.propose(
+                behavior=BEHAVIOR,
+                measure="field_accuracy",
+                observed=0.9,
+                measures=_measures(),
+                rationale="a judged bar on a measure's name",
+                scale="pass_fail",
+            )
 
 
 class TestRefusals:

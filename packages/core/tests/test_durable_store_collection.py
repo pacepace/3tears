@@ -9,7 +9,7 @@ takes) runs the standard ``save_entity`` → evict → ``get`` (pull-through fro
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
@@ -24,6 +24,7 @@ from threetears.core.collections.flush import WriteBuffer, flush_pending
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 
 def _make_metadata() -> MetaData:
@@ -35,6 +36,7 @@ def _make_metadata() -> MetaData:
         Column("text", String(4096)),
         Column("date_created", DateTime),
         Column("date_updated", DateTime),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
     return metadata
 
@@ -62,11 +64,13 @@ class _InMemoryDurableStore:
         table: str,
         row: Mapping[str, Any],
         *,
-        pk: Sequence[str],
+        pk: Sequence[str] | None = None,
         on_conflict: str = "update",
         cas: datetime | None = None,
         conn: Any = None,
     ) -> int:
+        if pk is None:
+            raise ValueError("this store does not know a table's key: name the pk columns")
         t = self.tables.setdefault(table, {})
         key = tuple(row[c] for c in sorted(pk))
         if cas is not None and key in t and t[key].get("date_updated") != cas:
@@ -154,7 +158,7 @@ def _make_nats_mock() -> AsyncMock:
 
 
 @pytest.fixture()
-def l1_backend() -> SQLiteBackend:
+def l1_backend() -> Iterator[SQLiteBackend]:
     b = SQLiteBackend(db_name=f"test_durable_{uuid.uuid4().hex[:8]}")
     b.initialize(_make_metadata())
     yield b
@@ -232,12 +236,12 @@ class _TransactionalDurableStore(_InMemoryDurableStore):
         self.batches: list[list[tuple[str, dict[str, Any]]]] = []
         self.direct_writes: list[tuple[str, dict[str, Any]]] = []
 
-    async def upsert(  # type: ignore[override]
+    async def upsert(
         self,
         table: str,
         row: Mapping[str, Any],
         *,
-        pk: Sequence[str],
+        pk: Sequence[str] | None = None,
         on_conflict: str = "update",
         cas: datetime | None = None,
         conn: Any = None,

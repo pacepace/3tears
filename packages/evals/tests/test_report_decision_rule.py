@@ -434,7 +434,8 @@ async def _ruled(
     # no test reads, so the family is the rate alone.
     arms = {
         "production": _passing(control_passes, 0.0031, spread),
-        "candidate": _passing(candidate_passes, 0.0021, spread),
+        # Its own spread, so the two arms' costs differ case by case: one amount on every case is never separated.
+        "candidate": _passing(candidate_passes, 0.0021, 2 * spread),
     }
     comparison = await Eval(cases, arms, ["label"], k=3, name="ruled").run(store=":memory:")
     bundle = await _assembled(comparison, floors)

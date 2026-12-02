@@ -60,7 +60,7 @@ from threetears.evals.kernel.errors import (
     StorageError,
     ValidationFailedError,
 )
-from threetears.evals.kernel.host.eval_host import EvalHost
+from threetears.evals.kernel.host.eval_host import EvalHost, PersonOperation
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.job_context import running_job
 from threetears.evals.kernel.offload import run_blocking
@@ -101,7 +101,7 @@ log = get_logger(__name__)
 
 #: The catalogue action that records a person's blind-read answer: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
-BLIND_READ_ANSWER_ACTION: Final = "blind_read_answer"
+BLIND_READ_ANSWER_ACTION: Final[PersonOperation] = "blind_read_answer"
 
 #: Where a caller finds a read's id.
 FIND_BLIND_READ: Final = "blind_reads_list names this scope's blind reads"
@@ -745,7 +745,7 @@ def blind_read_answer(
     prefer: BlindPreferenceAnswer | None = None,
     skipped: bool = False,
     reason: str = "",
-    operation: str = BLIND_READ_ANSWER_ACTION,
+    operation: PersonOperation = BLIND_READ_ANSWER_ACTION,
 ) -> BlindReadLine:
     """Record a person's answer to one item, relayed by a caller the host attests for them.
 

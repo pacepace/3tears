@@ -8,11 +8,13 @@ values computed with scipy: ``2 * scipy.stats.t.sf(abs(t), df)``.
 from __future__ import annotations
 
 import math
+import random
 from fractions import Fraction
+from typing import Any
 
 import pytest
-
 from threetears.evals.analysis.stats import (
+    ChangeVerdict,
     EQUIVALENCE_NEEDS_RANGE,
     PAIRED_TEST_NAME,
     SIGNIFICANCE_ALPHA,
@@ -26,6 +28,7 @@ from threetears.evals.analysis.stats import (
     level_difference,
     paired_change,
     separation_p,
+    SeparationTest,
     separation_test,
     standard_error_of_mean,
     t_critical_two_sided,
@@ -60,7 +63,8 @@ class TestStandardErrorOfMean:
         """The population form would divide by n; ddof=1 divides by n-1 and is larger."""
         values = [1.0, 2.0, 3.0, 4.0]
         population_sem = math.sqrt(sum((v - 2.5) ** 2 for v in values) / len(values)) / math.sqrt(len(values))
-        assert standard_error_of_mean(values) > population_sem
+        sem = standard_error_of_mean(values)
+        assert sem is not None and sem > population_sem
 
 
 class TestStudentTPValue:
@@ -375,7 +379,7 @@ class TestPairedChange:
         assert verdict.not_separated_reason is None
 
     @pytest.mark.parametrize("n_pairs", [2, 3, 6, 40])
-    def test_a_uniform_move_on_a_measure_with_no_range_is_not_separated_and_says_why(self, n_pairs) -> None:
+    def test_a_uniform_move_on_a_measure_with_no_range_is_not_separated_and_says_why(self, n_pairs: int) -> None:
         """With no range no test of the mean can call a uniform move, at any n: not separated, naming the remedy.
 
         Never ``regressed`` (the sign-flip reading called six pairs that), and never ``untested`` either: the rule
@@ -477,7 +481,9 @@ class TestPairedChange:
             ([1.0] * 4, [0.0] * 4, "not_separated"),
         ],
     )
-    def test_a_label_no_t_test_produced_reports_no_p(self, baseline, current, expected_label) -> None:
+    def test_a_label_no_t_test_produced_reports_no_p(
+        self, baseline: list[float], current: list[float], expected_label: str
+    ) -> None:
         """The absence is the disclosure: it says the label did not come from a test."""
         verdict = paired_change(
             baseline, current, min_absolute_change=0.05, min_relative_change=0.0, higher_is_better=True
@@ -518,6 +524,64 @@ class TestPairedChange:
         assert (verdict.label, verdict.p_value, verdict.significant) == ("not_separated", None, False)
         assert verdict.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE
 
+    def test_a_shift_whose_floats_round_differently_is_still_one_amount(self) -> None:
+        """Twelve cases at ``0.01 + 0.0001i`` moved to ``0.05 + 0.0001i``: every case moved by 0.04.
+
+        The sums round, so the shortest decimals of the floats differ (``0.050100000000000006``), and their exact
+        differences come out 6e-18 apart. That is rounding of the operands, not a spread: read as one, the t-test
+        called it separated at p = 8e-177.
+        """
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [0.05 + 0.0001 * i for i in range(12)]
+        verdict = paired_change(
+            baseline, current, min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=False
+        )
+
+        assert (verdict.label, verdict.p_value, verdict.significant) == ("not_separated", None, False)
+        assert verdict.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE
+
+    def test_a_small_spread_well_past_rounding_is_tested_as_a_spread(self) -> None:
+        """The same shift with one case moved a millionth more: a real spread, however small, reads by the t-test."""
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [0.05 + 0.0001 * i for i in range(12)]
+        current[5] += 1e-6
+        verdict = paired_change(
+            baseline, current, min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=False
+        )
+
+        assert verdict.not_separated_reason is None
+        assert verdict.p_value is not None
+
+    def test_a_spread_of_sixteen_units_in_the_last_place_is_a_spread(self) -> None:
+        """The tolerance is a few units of rounding, never more: one case moved sixteen units past the rest reads as a
+        spread, so a looser tolerance would fail here."""
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [x + 0.04 for x in baseline]
+        current[5] += 16 * math.ulp(max(current))
+
+        assert separation_test(baseline, current, paired=True).refusal is None
+
+    def test_a_uniform_move_of_per_case_means_over_repeats_is_one_amount(self) -> None:
+        """Per-case means over several repeats, each repeat moved by one amount and each mean taken with a correctly
+        rounded sum, as the history takes them: seeded draws of 12 cases at 3 to 12 repeats all read the move as one
+        amount, so a tolerance tighter than their rounding would fail here."""
+        rng = random.Random(7)
+        for _ in range(200):
+            repeats = rng.choice((3, 5, 8, 12))
+            shift = rng.choice((0.04, 0.1, 0.003, 1.7))
+            before = [[rng.uniform(0.001, 2.0) for _ in range(repeats)] for _ in range(12)]
+            after = [[value + shift for value in case] for case in before]
+            test = separation_test(
+                [math.fsum(case) / repeats for case in before],
+                [math.fsum(case) / repeats for case in after],
+                paired=True,
+            )
+            assert test.refusal == UNIFORM_MOVE_NEEDS_RANGE, (repeats, shift)
+
+    def test_values_equal_but_for_rounding_read_identical(self) -> None:
+        """``0.1 + 0.2`` against ``0.3`` on every case: no move at all, so p is 1, not a uniform move."""
+        assert separation_test([0.1 + 0.2] * 4, [0.3] * 4, paired=True) == SeparationTest(1.0, "identical")
+
     def test_misaligned_samples_are_a_pairing_bug_not_missing_data(self) -> None:
         with pytest.raises(ValueError, match="aligned"):
             paired_change([0.8, 0.7], [0.6], min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=True)
@@ -539,7 +603,9 @@ class TestEquivalence:
     """The TOST against the measure's declared margin — the only route to a claim of no meaningful change (#592)."""
 
     @staticmethod
-    def _change(baseline: list[float], current: list[float], *, margin: float | None, gate: float = 0.0):
+    def _change(
+        baseline: list[float], current: list[float], *, margin: float | None, gate: float = 0.0
+    ) -> ChangeVerdict:
         return paired_change(
             baseline,
             current,
@@ -560,7 +626,7 @@ class TestEquivalence:
         ],
         ids=["centred", "near the edge", "noisy", "three pairs", "forty tight pairs"],
     )
-    def test_a_margin_with_no_declared_range_is_never_equivalent_and_names_the_remedy(self, diffs) -> None:
+    def test_a_margin_with_no_declared_range_is_never_equivalent_and_names_the_remedy(self, diffs: list[float]) -> None:
         """No test of a mean holds α without a range, so the margin is not tested at all (#695) — even forty pairs
         a hair apart, which the paired t TOST this replaced called equivalent, read no closer than not separated."""
         n = len(diffs)
@@ -617,7 +683,7 @@ class TestEquivalence:
 
     @pytest.mark.parametrize(("n_pairs", "label"), [(11, "not_separated"), (12, "equivalent")])
     def test_identical_samples_on_a_declared_range_are_equivalent_once_the_bounded_test_rejects(
-        self, n_pairs, label
+        self, n_pairs: int, label: str
     ) -> None:
         """On a 0-1 range at margin 0.25, a hidden full drop in one case of four survives n agreeing cases 0.75^n of
         the time; the bounded test needs twelve (any valid test, eleven)."""
@@ -649,19 +715,19 @@ class TestTCriticalTwoSided:
         [(1, 12.706), (2, 4.303), (5, 2.571), (10, 2.228), (30, 2.042), (1000, 1.962)],
         ids=["df1", "df2", "df5", "df10", "df30", "df1000"],
     )
-    def test_matches_the_published_95_percent_table(self, df, expected):
+    def test_matches_the_published_95_percent_table(self, df: int, expected: float) -> None:
         assert t_critical_two_sided(0.95, df) == pytest.approx(expected, abs=0.005)
 
-    def test_approaches_the_normal_multiplier_only_at_large_df(self):
+    def test_approaches_the_normal_multiplier_only_at_large_df(self) -> None:
         """The whole point: 1.96 is the limit, not the value at the n an eval arm produces."""
         assert t_critical_two_sided(0.95, 2) > 4.0
         assert t_critical_two_sided(0.95, 100000) == pytest.approx(1.96, abs=0.01)
 
-    def test_a_wider_interval_needs_a_larger_multiplier(self):
+    def test_a_wider_interval_needs_a_larger_multiplier(self) -> None:
         assert t_critical_two_sided(0.99, 10) > t_critical_two_sided(0.95, 10)
 
     @pytest.mark.parametrize(("confidence", "df"), [(0.95, 0), (0.95, -1), (0.0, 5), (1.0, 5)])
-    def test_rejects_inputs_with_no_answer(self, confidence, df):
+    def test_rejects_inputs_with_no_answer(self, confidence: float, df: int) -> None:
         with pytest.raises(ValueError):
             t_critical_two_sided(confidence, df)
 
@@ -767,7 +833,7 @@ class TestLevelDifference:
     def test_equivalence_needs_a_margin_a_declared_range_and_shared_cases(self) -> None:
         a = {f"c{i}": 0.05 + 0.09 * i for i in range(10)}
         b = {case: value + (0.01 if int(case[1:]) % 2 else -0.01) for case, value in a.items()}
-        on_range = {"equivalence_margin": 0.5, "value_range": (0.0, 1.0)}
+        on_range: dict[str, Any] = {"equivalence_margin": 0.5, "value_range": (0.0, 1.0)}
         assert level_difference(a, b).equivalent is None
         assert level_difference(a, b, **on_range).equivalent is True
         assert level_difference(a, b, equivalence_margin=0.5).equivalent is None, "no range, no test (#695)"

@@ -15,9 +15,11 @@ newcomers to bound. Running them through ``Eval.run`` on every build took hours,
   its whole committed path does (``null_newcomers.drained_held``), whose rate the ``horizon`` claims bound.
 
 Running the certification (:data:`COMMAND`, ``packages/evals/scripts/certify_stats.py``) writes
-:data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files that
-decide it (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
-those files has changed since; and fails on any claim whose count does not clear its target.
+:data:`CERTIFICATE`: each claim, its count, its Clopper-Pearson 95% bounds, its seeds, and the digest of the files it
+was certified on (:func:`closure`: every repository file the certification imports, derived from the code). ``test_stats_certificate.py`` fails, naming each stale claim and this command, when any of
+those that compute a reading or state a claim (:data:`DECIDES`) has changed since; and fails on any claim whose count
+does not clear its target. The rest of the closure (the runner, the engine, what they import) is held at a tag, all of
+it, by ``scripts/check-stats-certificate.py``.
 
 Every shard, restated or through the product, runs on the testament pool as one request
 (``test_certified_simulations.py``, the ``simulation`` suite), each recording its counts as metrics named by the run's
@@ -32,7 +34,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -70,6 +72,47 @@ ENTRY_POINTS = (
     "packages/evals/tests/stats_certificate.py",
     "packages/evals/tests/test_certified_simulations.py",
     "packages/evals/scripts/certify_stats.py",
+)
+
+
+_EVALS = "packages/evals/src/threetears/evals/"
+
+#: What makes the certificate stale between tags: the modules that compute a reading, and those that state the claims and
+#: draw what they are counted on. Every other file of the closure is held at a tag, so a change that could move a count
+#: only through one of those (a runner that drops a cell, say) is found there. Every package module one of these imports is
+#: listed here or given its reason to be held at a tag (``test_stats_certificate.py``), so a new one has to be placed.
+DECIDES = (
+    # every reading's arithmetic, the bets and the intervals
+    _EVALS + "analysis/stats.py",
+    _EVALS + "analysis/significance.py",
+    _EVALS + "analysis/permutation.py",
+    _EVALS + "kernel/seeded_draw.py",
+    # which readings a family is made of, over which cells and trials, in which committed order
+    _EVALS + "analysis/bundle/comparisons.py",
+    _EVALS + "analysis/bundle/measures.py",
+    _EVALS + "analysis/bundle/design.py",
+    _EVALS + "analysis/bundle/cell_reads.py",
+    _EVALS + "analysis/bundle/trials.py",
+    _EVALS + "analysis/cells.py",
+    _EVALS + "schema/hashing.py",
+    # which results count, and what a cell's figure is
+    _EVALS + "kernel/result_condition.py",
+    _EVALS + "kernel/metrics.py",
+    _EVALS + "kernel/scoring.py",
+    _EVALS + "kernel/claims/readings.py",
+    _EVALS + "analysis/reporting.py",
+    _EVALS + "analysis/confusion.py",
+    # a claim read's draw, interval and lean test
+    _EVALS + "analysis/claim_read.py",
+    # the claims, and what they are counted on
+    "packages/evals/tests/advice_nulls.py",
+    "packages/evals/tests/claim_loss_nulls.py",
+    "packages/evals/tests/claim_read_nulls.py",
+    "packages/evals/tests/claim_read_support.py",
+    "packages/evals/tests/engine_take_up.py",
+    "packages/evals/tests/null_newcomers.py",
+    "packages/evals/tests/simulation_support.py",
+    "packages/evals/tests/stats_certificate.py",
 )
 
 
@@ -140,44 +183,58 @@ def _imported(path: Path, name: str) -> set[str]:
     for listed in _IMPORT.findall(text):
         found.update(_names(listed))
     found.update(_NAMED.findall(text))
-    with_parents = set()
+    with_parents: set[str] = set()
     for module in found:
         parts = module.split(".")
         with_parents.update(".".join(parts[: index + 1]) for index in range(len(parts)))
     return with_parents
 
 
-def closure() -> list[str]:
-    """Every repository file the certification imports, from :data:`ENTRY_POINTS`, as paths from the repository's
-    root, in path order: what decides every claim. Computed from the code as it stands, at certify time and at check
-    time, so a module the reading comes to import joins the digest without anyone listing it."""
-    roots = _source_roots()
-    # Every module of the workspace's ``src`` trees, indexed once by name; ``packages.*`` is looked for under the root.
+def _module_index() -> dict[str, Path]:
+    """Every module of the workspace's ``src`` trees, by name; ``packages.*`` is looked for under the root instead."""
     indexed: dict[str, Path] = {}
-    for root in roots[:-1]:
+    for root in _source_roots()[:-1]:
         for found in root.rglob("*.py"):
             indexed.setdefault(_module_name(found, [root]), found)
+    return indexed
+
+
+def imported_files(paths: Sequence[str], *, deep: bool = False) -> list[str]:
+    """The repository files that ``paths`` import, as paths from the root in path order: those each imports itself, or,
+    ``deep``, at any depth and ``paths`` among them."""
+    roots = _source_roots()
+    index = _module_index()
+    resolved: dict[str, Path | None] = {}
 
     def module_file(module: str) -> Path | None:
-        if module.startswith("packages."):
-            return _module_file(module, [ROOT])
-        return indexed.get(module)
+        if module not in resolved:
+            resolved[module] = _module_file(module, [ROOT]) if module.startswith("packages.") else index.get(module)
+        return resolved[module]
 
-    resolved: dict[str, Path | None] = {}
-    seen: set[Path] = set()
-    pending = [(ROOT / entry, _module_name(ROOT / entry, roots)) for entry in ENTRY_POINTS]
+    read: set[Path] = set()
+    reached: set[Path] = set()
+    pending = [(ROOT / path, _module_name(ROOT / path, roots)) for path in paths]
+    if deep:
+        reached.update(path for path, _ in pending)
     while pending:
         path, name = pending.pop()
-        if path in seen:
+        if path in read:
             continue
-        seen.add(path)
+        read.add(path)
         for module in _imported(path, name):
-            if module not in resolved:
-                resolved[module] = module_file(module)
-            found = resolved[module]
-            if found is not None and found not in seen:
-                pending.append((found, module))
-    return sorted(str(path.relative_to(ROOT)) for path in seen)
+            found = module_file(module)
+            if found is not None:
+                reached.add(found)
+                if deep:
+                    pending.append((found, module))
+    return sorted(str(path.relative_to(ROOT)) for path in reached)
+
+
+def closure() -> list[str]:
+    """Every repository file the certification imports, from :data:`ENTRY_POINTS`, as paths from the repository's
+    root, in path order: what decides every claim. Computed from the code as it stands, so a module the reading comes
+    to import joins the digest without anyone listing it."""
+    return imported_files(ENTRY_POINTS, deep=True)
 
 
 def file_digest(path: str) -> str:
@@ -638,7 +695,7 @@ def run_restated(shard: Shard) -> dict[str, int]:
             worse=sum(c.strong_worse for c in came),
         )
     if shard.job == "small-planned":
-        planned = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
+        planned: dict[str, Any] = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
         came = [
             quick.came_to(quick.small_continued(args["null"], f"planned-{args['null']}-{s}-{i}", **planned))
             for s in args["shards"]
@@ -669,7 +726,11 @@ def run_restated(shard: Shard) -> dict[str, int]:
         )
     if shard.job in ("advice-margin", "advice-arms"):
         advised_of = advice.margin_advised if shard.job == "advice-margin" else advice.arms_advised
-        return advice.count_of(advised_of, args["family"], range(args["start"], args["start"] + args["count"]))
+        return advice.count_of(
+            cast("Callable[[str, int], dict[str, bool]]", advised_of),
+            args["family"],
+            range(args["start"], args["start"] + args["count"]),
+        )
     if shard.job == "small-cover":
         sides = [
             quick.missed_side(quick.small_covers(f"cover-{s}-{i}")) for s in args["shards"] for i in range(args["per"])
@@ -756,12 +817,18 @@ async def run_product(shard: Shard) -> dict[str, int]:
             tally["held"] += 1
         return tally
     if shard.job == "claim-loss":
-        withheld = [
-            claim_loss.withheld(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
-        ]
+        withheld = await asyncio.to_thread(
+            lambda: [
+                claim_loss.withheld(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
+            ]
+        )
         return _counts(len(withheld), sum(withheld))
     if shard.job == "claim-read":
-        outcomes = [claim_read.one(args["row"], index) for index in range(args["start"], args["start"] + args["count"])]
+        outcomes = await asyncio.to_thread(
+            lambda: [
+                claim_read.one(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
+            ]
+        )
         return _counts(
             len(outcomes),
             sum(outcome.leaned for outcome in outcomes),
@@ -790,7 +857,11 @@ async def _equivalence(flow: str, null: quick.Null | None, tags: Sequence[str]) 
             product, restated = await quick.small_continued_product(null, tag), quick.small_continued(null, tag)
         elif flow == "small-planned":
             assert null is not None
-            planned = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
+            planned: dict[str, Any] = {
+                "start": quick.PLANNED_START,
+                "reads": quick.PLANNED_READS,
+                "add": quick.PLANNED_ADD,
+            }
             product = await quick.small_continued_product(null, tag, **planned)
             restated = quick.small_continued(null, tag, **planned)
         elif flow in ("small-gate", "small-late", "small-gate-once", "small-late-once"):
@@ -814,7 +885,7 @@ async def _equivalence(flow: str, null: quick.Null | None, tags: Sequence[str]) 
 async def run(shard: Shard) -> dict[str, int]:
     """Run one shard, restated or through the product, inside a running event loop: the pool's test of each shard."""
     if shard.through == "restated":
-        return run_restated(shard)
+        return await asyncio.to_thread(run_restated, shard)
     return await run_product(shard)
 
 
@@ -1259,17 +1330,17 @@ def _claims() -> list[Claim]:
                 f"claim-loss-{row}-<index>, 0-{held.draws - 1} in shards of 100, through the bundle's judged measures",
             )
         )
-    for row, read in claim_read.ROWS.items():
+    for row, drawn in claim_read.ROWS.items():
         group = f"claim-read-{row}"
         seeds = (
-            f"claim-read-{row}-<index>, 0-{read.draws - 1} in shards of 100, through draw_claim_read and its reading"
+            f"claim-read-{row}-<index>, 0-{drawn.draws - 1} in shards of 100, through draw_claim_read and its reading"
         )
-        arms = len(read.arms)
+        arms = len(drawn.arms)
         if row.startswith("lopsided"):
             claims.append(
                 Claim(
                     f"claim-read.{row}.lean",
-                    f"A claim read of {read.planned} labels over two arms whose instrument catches 80% and 45% of their "
+                    f"A claim read of {drawn.planned} labels over two arms whose instrument catches 80% and 45% of their "
                     f"false claims reads a lean at least {CLAIM_READ_POWER_FLOOR:.0%} of the time. Power is certified "
                     "for two arms of one verdict mix only; on truth the test is conservative.",
                     group,
@@ -1284,9 +1355,9 @@ def _claims() -> list[Claim]:
             f"{arms} arms alike"
             if row.startswith("equal")
             else f"{arms} arms whose verdict mixes, base rates and cell sizes differ sharply, the instrument fair, on "
-            f"{'groundedness under the draw by truth verdict' if read.question == 'grounded' else 'truth'}"
+            f"{'groundedness under the draw by truth verdict' if drawn.question == 'grounded' else 'truth'}"
         )
-        common = f"At {arms_read}, {read.planned} labels and at most two claims a cell"
+        common = f"At {arms_read}, {drawn.planned} labels and at most two claims a cell"
         claims.extend(
             [
                 Claim(
@@ -1455,26 +1526,24 @@ def read(path: Path = CERTIFICATE) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(path.read_text()))
 
 
-def moved_files(document: Mapping[str, Any]) -> list[str]:
-    """The files of the closure, now or when certified, whose digest differs from the certificate's: changed, joined
-    the closure, or left it, each said so."""
-    now = current_files()
+def moved_statistics(document: Mapping[str, Any]) -> list[str]:
+    """The files of :data:`DECIDES` whose digest is not the certificate's, each gone or never certified said so."""
     then = document.get("files", {})
     moved = []
-    for path in sorted(set(now) | set(then)):
+    for path in DECIDES:
         if path not in then:
-            moved.append(f"{path} (now imported)")
-        elif path not in now:
-            moved.append(f"{path} (no longer imported)")
-        elif now[path] != then[path]:
+            moved.append(f"{path} (not certified)")
+        elif not (ROOT / path).is_file():
+            moved.append(f"{path} (gone)")
+        elif file_digest(path) != then[path]:
             moved.append(path)
     return moved
 
 
 def stale(document: Mapping[str, Any]) -> list[str]:
-    """The certificate's claims, by id, if any file of the closure moved since it was written: every claim rests on
-    the whole closure. Empty where the certificate is current."""
-    if not moved_files(document) and document.get("digest") == sources_digest(document.get("files", {})):
+    """The certificate's claims, by id, if a file of :data:`DECIDES` moved since it was written, or if its record of the
+    files it counted is not the one it was written with. Empty where the certificate is current."""
+    if not moved_statistics(document) and document.get("digest") == sources_digest(document.get("files", {})):
         return []
     return [entry["id"] for entry in document.get("claims", [])]
 
@@ -1531,8 +1600,9 @@ __all__ = [
     "FIELDS",
     "SHARDS",
     "ENTRY_POINTS",
+    "DECIDES",
     "closure",
-    "moved_files",
+    "moved_statistics",
     "Claim",
     "Shard",
     "certificate",

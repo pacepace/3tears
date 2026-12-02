@@ -52,7 +52,7 @@ from concurrent.futures import wait as wait_for_threads
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, Protocol
+from typing import IO, Any, Protocol, cast
 
 import docker
 import requests
@@ -263,7 +263,7 @@ def package_dir(image: str) -> str:
         raise IsolationUnavailable(f"could not ask the trial image {image}: {failed}") from failed
     finally:
         client.close()
-    stdout, stderr = out
+    stdout, stderr = cast("tuple[bytes | None, bytes | None]", out)
     answer = (stdout or b"").decode().strip()
     if code != 0 or not answer.startswith("/"):
         why = (stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [f"it answered {answer!r}"]
@@ -281,7 +281,7 @@ def copy_out_of_image(image: str, path: str, dest: Path) -> Path:
         container = client.containers.create(image, ["true"], network_mode="none", labels=dict(LABELS))
         try:
             dest.mkdir(parents=True)
-            _receive(client, container.id, f"{path}/.", dest, threading.Event())
+            _receive(client, cast("str", container.id), f"{path}/.", dest, threading.Event())
         finally:
             container.remove(force=True)
     except DOCKER_FAILURES as failed:
@@ -611,7 +611,9 @@ class Container:
         settings = self.settings(name, lifetime_s=int(timeout_s + 4 * SLACK_S), grading=grading)
         client = await asyncio.to_thread(_client)
         try:
-            container = await asyncio.to_thread(client.containers.run, detach=True, **settings)
+            container = await asyncio.to_thread(
+                cast("Callable[..., Any]", client.containers.run), detach=True, **settings
+            )
             try:
                 try:
                     await stoppable(lambda stop: _send(client, container.id, WORK, cwd, stop))

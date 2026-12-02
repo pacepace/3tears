@@ -22,8 +22,9 @@ from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.identity import case_set_fingerprint
-from threetears.evals.kernel.metrics import MetricDescriptor
+from threetears.evals.kernel.metrics import MetricDescriptor, describe_rubric_dim
 from threetears.evals.kernel.result_condition import (
+    counted_rubric_scores,
     counted_score,
     delivered_a_turn,
 )
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
     from threetears.evals.schema.models import (
         CaseSetRef,
         EvalRun,
+        RubricScale,
     )
 
 
@@ -159,15 +161,17 @@ def _unknown_history_metric(metric: str) -> HistoryError:
             "DIMENSION, and a series carries one value per contestant per run, so there is no single "
             "per-run score to plot",
             remedy=(
-                "for a per-dimension read use the pivot surface with 'rubric_dim' on an axis, which aggregates it "
-                f"as 'mean_score'; to track judged quality over time, series 'composite', or {METRIC_TRANSCRIPT!r} / "
+                "to series one dimension over time, name it (its '<context>.<dim>' name, as the template declares it); "
+                "to compare dimensions within a campaign use the pivot surface with 'rubric_dim' on an axis, which "
+                f"aggregates it as 'mean_score'; for judged quality as a whole, series 'composite', or {METRIC_TRANSCRIPT!r} / "
                 f"{METRIC_OUTCOME!r} to stay on the raw 1-5 scale — each of those is one value per result, which "
                 f"is what this surface can plot. For history, {expected}"
             ),
         )
     return HistoryError(
         f"unknown history metric {metric!r}",
-        remedy=f"{expected}, or a numeric measure the host declares (a scorer's name)",
+        remedy=f"{expected}, a numeric measure the host declares (a scorer's name), or a judged rubric dimension the "
+        "scope's results were scored on, by its name",
     )
 
 
@@ -476,6 +480,26 @@ class HistoryResult(EvalBaseModel):
     contended_latency_disclosure: str | None = None
 
 
+def _scored_dimensions(results: Sequence[ResultView]) -> dict[str, RubricScale]:
+    """Every judged rubric dimension the results were scored on, with its scale; the two reserved axes are not among
+    them, since this surface series each as a measure of its own."""
+    return {score.dim: score.scale for result in results for score in result.rubric_scores}
+
+
+def _rubric_dimension_value_of(dimension: str) -> Callable[[ResultView], float | None]:
+    """Read one judged rubric dimension off a result: what its score counts as, or None where it does not count."""
+
+    def dimension_value(result: ResultView) -> float | None:
+        """The dimension's counted score on ``result``; None when the judge could not tell, the cell faulted, or the
+        result was not scored on it."""
+        for score, counted in counted_rubric_scores(result) or ():
+            if score.dim == dimension:
+                return float(counted)
+        return None
+
+    return dimension_value
+
+
 def _history_value_of(metric: str) -> Callable[[ResultView], float | None]:
     """Pick the per-result value extractor for a history measure.
 
@@ -612,7 +636,9 @@ def _per_case_means(
         if value is not None:
             by_case.setdefault(result.test_case_id, []).append(float(value))
     n_observations = sum(len(values) for values in by_case.values())
-    per_case = {case_id: sum(values) / len(values) for case_id, values in by_case.items()}
+    # A correctly rounded sum, so a case's mean carries about one rounding however many repeats it averages: the
+    # no-spread test reads two runs' per-case differences within a few units in the last place as one amount.
+    per_case = {case_id: math.fsum(values) / len(values) for case_id, values in by_case.items()}
     return per_case, n_observations
 
 
@@ -662,6 +688,7 @@ def compute_history(
     known_run_ids: set[str] | None = None,
     archived_run_ids: set[str] | None,
     profile: HostProfile,
+    rubric_dimensions: Mapping[str, RubricScale] | None = None,
 ) -> HistoryResult:
     """Series one measure over time per contestant, flagging real regressions.
 
@@ -720,6 +747,13 @@ def compute_history(
         rather than under the caller's ``status`` filter. See
         :func:`place_results`.
     :param profile: The host whose vocabulary this reads.
+    :param rubric_dimensions: Judged dimensions ``metric`` may name beside those the results were scored on, with the
+        scale each is answered on: a template's rubric, where a caller names a dimension before any result is scored
+        on it (a schedule's watch is written before its first run). A dimension is seriesed as the mean of its counted
+        scores (:func:`~threetears.evals.kernel.result_condition.counted_rubric_scores`: a 1-5 score, or 1 and 0 on
+        pass/fail), so a can't-tell and a faulted cell are out of it. A name that is neither a measure this surface
+        series, a declared host measure, nor such a dimension is refused, so a typo never series as an unscored
+        dimension.
     :return: A :class:`HistoryResult` — one :class:`MeasureSeries` per contestant,
         sorted by subject then model then variant then identity version, plus corpus-level accounting.
     :raises HistoryError: ``metric`` is not one this surface can series — refused
@@ -735,12 +769,19 @@ def compute_history(
     requested = metric
     metric = resolve_measure_name(metric)
     declared = None if metric in _HISTORY_METRICS else profile.measures.get(metric)
+    dimension_scale: RubricScale | None = None
     if metric not in _HISTORY_METRICS and declared is None:
-        raise _unknown_history_metric(requested)
+        dimension_scale = {**_scored_dimensions(results), **(rubric_dimensions or {})}.get(requested)
+        if dimension_scale is None:
+            raise _unknown_history_metric(requested)
+        metric = requested
 
     if declared is not None:
         value_of = _host_measure_value_of(declared)
         descriptor = declared
+    elif dimension_scale is not None:
+        value_of = _rubric_dimension_value_of(metric)
+        descriptor = describe_rubric_dim(metric, scale=dimension_scale)
     else:
         value_of = _history_value_of(metric)
         descriptor = _describe_aggregate(metric, profile=profile)

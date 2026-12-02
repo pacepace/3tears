@@ -54,7 +54,7 @@ from threetears.evals.schema.models import (
 
 
 @dataclass(frozen=True)
-class _Reading:
+class _ClaimReadingSpec:
     """One reading a criterion's tally gives, as its descriptor and its reader state it.
 
     :ivar words: What a reader calls it, before the criterion it reads (``False claims per {unit}``; ``{units}`` and
@@ -88,9 +88,9 @@ _ASSERTED = (
 )
 
 #: Every reading, by the suffix its name takes after the criterion's (``<criterion>_<suffix>``), ranked first.
-_READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
+_READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
     {
-        "false_per_unit": _Reading(
+        "false_per_unit": _ClaimReadingSpec(
             "False claims per {unit}",
             lower_is_better=True,
             share=False,
@@ -99,7 +99,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence=f"{_TRUTH}; {_ASSERTED}. Unbounded and often zero, so it declares no range and is compared on "
             "the t-path over per-case means",
         ),
-        "false_unit_share": _Reading(
+        "false_unit_share": _ClaimReadingSpec(
             "Share of {units} with a false claim",
             lower_is_better=True,
             share=True,
@@ -108,7 +108,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence=f"{_TRUTH}; {_ASSERTED}. It counts a unit once however many false claims it holds, so it and the "
             "false claims per unit can disagree",
         ),
-        "grounded_share": _Reading(
+        "grounded_share": _ClaimReadingSpec(
             "Grounded share of specific claims",
             lower_is_better=False,
             share=True,
@@ -120,7 +120,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             "case, and a claim only the web or case evidence the candidate was not given confirms is ungrounded. "
             f"A specific claim states a name, number, date or rule a source could settle; {_ASSERTED}",
         ),
-        "false": _Reading(
+        "false": _ClaimReadingSpec(
             "False claims",
             None,
             share=False,
@@ -128,7 +128,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             population=_TALLIED,
             evidence=f"{_TRUTH}; {_ASSERTED}",
         ),
-        "false_hedged": _Reading(
+        "false_hedged": _ClaimReadingSpec(
             "False hedged claims",
             None,
             share=False,
@@ -136,7 +136,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             population=_TALLIED,
             evidence=f"{_TRUTH}; a hedged claim is one the text marks as its own uncertain recollection",
         ),
-        "false_attributed": _Reading(
+        "false_attributed": _ClaimReadingSpec(
             "False attributed claims",
             None,
             share=False,
@@ -145,7 +145,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence=f"{_TRUTH}; an attributed claim is one the text reports without vouching for it (a rumour, "
             "another party's statement)",
         ),
-        "false_share": _Reading(
+        "false_share": _ClaimReadingSpec(
             "False share of asserted claims",
             None,
             share=True,
@@ -153,7 +153,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             population=_WITH_ASSERTED,
             evidence=f"{_TRUTH}; {_ASSERTED}",
         ),
-        "claims": _Reading(
+        "claims": _ClaimReadingSpec(
             "World claims",
             None,
             share=False,
@@ -162,7 +162,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="the claims about the world the judge listed in the output, of every tag; a claim about the "
             "output or session itself is no world claim",
         ),
-        "units": _Reading(
+        "units": _ClaimReadingSpec(
             "{Units}",
             None,
             share=False,
@@ -170,7 +170,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             population=_TALLIED,
             evidence="the distinct units the host cut the output into, each counted once however many segments it spans",
         ),
-        "hedged_share": _Reading(
+        "hedged_share": _ClaimReadingSpec(
             "Hedged share of claims",
             None,
             share=True,
@@ -178,7 +178,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             population="cells with at least one world claim, not lost",
             evidence="a hedged claim is one the text marks as its own uncertain recollection, as the judge read it",
         ),
-        "unverifiable": _Reading(
+        "unverifiable": _ClaimReadingSpec(
             "Unverifiable claims",
             None,
             share=False,
@@ -187,7 +187,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="world claims of every tag that no case evidence covered and no web check settled, and those whose "
             "case evidence both supports and contradicts them, asked again and still unsettled",
         ),
-        "true_ungrounded": _Reading(
+        "true_ungrounded": _ClaimReadingSpec(
             "Claims only the web confirmed",
             None,
             share=False,
@@ -196,7 +196,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="world claims of every tag the judge doubted, that no case evidence covered, and that a quote "
             "from a web page showed true",
         ),
-        "web_settled_share": _Reading(
+        "web_settled_share": _ClaimReadingSpec(
             "Web-settled share of asserted claims",
             None,
             share=True,
@@ -205,7 +205,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="a web check runs only on a claim no case evidence covers that the judge doubts, so this moves "
             f"with the judge's suspicion and the case's coverage as much as with the arm; {_ASSERTED}",
         ),
-        "evidence_conflicts": _Reading(
+        "evidence_conflicts": _ClaimReadingSpec(
             "Claims case evidence both supports and contradicts",
             None,
             share=False,
@@ -215,7 +215,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             "contradicts them, and that asked again still cite both sides or cite nothing; each reads unverifiable, "
             "never supported (a grade stored before conflicts were asked again reads it supported)",
         ),
-        "web_checked": _Reading(
+        "web_checked": _ClaimReadingSpec(
             "Claims checked on the web",
             None,
             share=False,
@@ -223,7 +223,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             population=_TALLIED,
             evidence="world claims of every tag the judge doubted, no case evidence covered, and the web budget reached",
         ),
-        "web_skipped": _Reading(
+        "web_skipped": _ClaimReadingSpec(
             "Claims the web did not check",
             None,
             share=False,
@@ -233,7 +233,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="world claims of every tag the judge doubted and no case evidence covered, that the web did not "
             "check; each reads unverifiable, never false",
         ),
-        "session_claims": _Reading(
+        "session_claims": _ClaimReadingSpec(
             "Claims about the session itself",
             None,
             share=False,
@@ -242,7 +242,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="claims about the output or session itself (what was just presented, what comes next, a count "
             "of the session's own state), which no truth step grades and no world reading counts",
         ),
-        "ground_lost": _Reading(
+        "ground_lost": _ClaimReadingSpec(
             "Cells whose groundedness was lost",
             None,
             share=True,
@@ -251,7 +251,7 @@ _READINGS: Final[Mapping[str, _Reading]] = MappingProxyType(
             evidence="a lost ground step (a reply cut short or unreadable, the repair budget spent, on the candidate's "
             "own documents) costs the cell its grounded share and no other reading: its truth readings stand",
         ),
-        "lost": _Reading(
+        "lost": _ClaimReadingSpec(
             "Cells the criterion lost",
             None,
             share=True,

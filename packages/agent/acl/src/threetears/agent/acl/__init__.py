@@ -59,7 +59,8 @@ they were given. it, too, changes no evaluation.
 public surface — answers shared per access shape:
 
 - :class:`AccessShape` — a person's direct memberships, which is all of them
-  the evaluator reads; :class:`ShapeActors` evaluates as a shape rather than a
+  the evaluator reads; :class:`AccessShapeInterner` hands back one object per equal
+  shape; :class:`ShapeActors` evaluates as a shape rather than a
   person, and :func:`~threetears.agent.acl.access_shapes.access_footprint` names what an
   answer can reach.
 - :class:`AccessShapeAnswers` — one answer per shape in L1 and L2, derived once
@@ -90,12 +91,13 @@ public surface — persistence:
   rbac tables, GENERATED from the Collection schemas above. every
   process that evaluates locally needs it, and the hand-written
   copies drifted; see :mod:`threetears.agent.acl.tables`.
-- :func:`row_scope_for_customer` -- the ``row_scope`` partition rule
-  ``groups`` and ``namespaces`` share, stated once. both tables are
-  keyed on the composite ``(row_scope, <entity>_id)``, so a caller
-  addressing a row by ``get`` / ``delete`` / ``ensure`` needs the
-  partition value as well as the id, and this is where that value
-  comes from.
+- :func:`row_scope_for_customer` -- the ``row_scope`` rule ``groups``
+  and ``namespaces`` share, stated once. ``groups`` is keyed on the
+  composite ``(row_scope, group_id)``, so a caller addressing a group
+  by ``get`` / ``delete`` / ``ensure`` needs the partition value as
+  well as the id, and this is where that value comes from.
+  ``namespaces`` is keyed by ``namespace_id`` alone (agent_acl v007);
+  its ``row_scope`` is a moveable column a rescope changes in place.
 
 callers wire concrete loaders against their persistence layer (or
 use :class:`CollectionMembershipLoader` /
@@ -149,6 +151,7 @@ from threetears.agent.acl.builtin_roles import (
 )
 from threetears.agent.acl.access_shapes import (
     AccessShape,
+    AccessShapeInterner,
     ShapeActors,
 )
 from threetears.agent.acl.access_tables import ACCESS_TABLES, bind_acl_cache_to_access_tables
@@ -227,9 +230,14 @@ from threetears.agent.acl.loaders import (
 )
 from threetears.agent.acl.query_visibility import (
     caller_visible_customer_clause,
-    caller_visible_customers_query,
     customer_scope_visibility_clause,
     three_scope_visibility_clause,
+)
+from threetears.agent.acl.visible_customers import (
+    VISIBLE_LIST_PAGE,
+    VisibleCustomers,
+    visible_customers,
+    visible_rows,
 )
 from threetears.agent.acl.shape_answers import (
     AccessShapeAnswers,
@@ -263,6 +271,7 @@ from threetears.agent.acl.write_eviction import evict_after_rbac_write
 __all__ = [
     "AccessShape",
     "AccessShapeAnswers",
+    "AccessShapeInterner",
     "ShapeActors",
     "ShapeAnswer",
     "ShapeAnswerOutcome",
@@ -347,6 +356,8 @@ __all__ = [
     "ScopeType",
     "Trail",
     "UndeclaredPermission",
+    "VISIBLE_LIST_PAGE",
+    "VisibleCustomers",
     "WILDCARD_RESOURCE_TYPE",
     "WRITE_FILE_MATCHING_PREFIX",
     "authorize",
@@ -354,7 +365,6 @@ __all__ = [
     "authorize_on_entity",
     "authorize_with_trail",
     "caller_visible_customer_clause",
-    "caller_visible_customers_query",
     "customer_scope_visibility_clause",
     "enforce_declared_permissions",
     "enforce_within_held_permissions",
@@ -370,5 +380,7 @@ __all__ = [
     "resolve_held_permissions",
     "row_scope_for_customer",
     "three_scope_visibility_clause",
+    "visible_customers",
+    "visible_rows",
     "validate_permissions",
 ]

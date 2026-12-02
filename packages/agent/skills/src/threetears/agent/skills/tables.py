@@ -71,6 +71,10 @@ from threetears.agent.skills.migrations.v004_add_tool_call_columns import (
     PAYLOAD_CHECK,
 )
 
+from threetears.core.collections.schema_backed import register_sa_table_indexes
+from threetears.core.eviction import Declared, Policy
+from threetears.core.cache.l1_lru import L1_EVICTION_INFO
+
 __all__ = [
     "agent_skill_invocations_table",
     "agent_skills_table",
@@ -220,6 +224,9 @@ def agent_skills_table(metadata: MetaData) -> Table:
             "user_id",
             "enabled",
         ),
+        info={
+            L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
+        },
     )
 
 
@@ -295,15 +302,33 @@ def agent_skill_invocations_table(metadata: MetaData) -> Table:
             name="agent_skill_invocations_outcome_check",
         ),
         Index(
-            "idx_skill_invocations_skill_time",
+            "idx_skill_invocations_skill_time_key",
             "agent_id",
             "skill_id",
             sa_text("invoked_at DESC"),
+            sa_text("invocation_id DESC"),
         ),
         Index(
-            "idx_skill_invocations_conv",
+            "idx_skill_invocations_conv_key",
             "agent_id",
             "conversation_id",
             sa_text("invoked_at DESC"),
+            sa_text("invocation_id ASC"),
+            info={
+                "purpose": "packages/agent/skills/src/threetears/agent/skills/collections.py::AgentSkillInvocationCollection.list_for_conversation",
+                "plan_test": "packages/agent/skills/tests/integration/test_index_plans.py::test_skill_invocations_conv_key",
+            },
         ),
+        info={
+            L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills")
+        },
     )
+
+
+# the indexes and partial predicates these tables declare, registered with the keyed helpers on import, as a
+# TableSchema registers its own: a keyed read of them names its serving index to YugabyteDB and writes a predicate's
+# text as its literal (register_sa_table_indexes; 3tears #100: unregistered, YugabyteDB counted a conversation's 10
+# active wakes through the primary key, 400 rows read, on 6 of 6 fresh ANALYZEs)
+_REGISTERED = MetaData()
+for _declare in (agent_skills_table, agent_skill_invocations_table):
+    register_sa_table_indexes(_declare(_REGISTERED))

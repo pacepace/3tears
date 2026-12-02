@@ -114,6 +114,14 @@ def _template(*, named: bool) -> EvalTemplate:
     )
 
 
+def _arm_fields(index: int, label: str, *, named: bool) -> dict[str, Any]:
+    """What an arm states past its label, role and key: the control its naming time, a named arm its short name."""
+    return {
+        **({"named_at": ASKED_AT} if index == 0 else {}),
+        **({"short_name": ARM_SHORT_NAMES[label]} if named else {}),
+    }
+
+
 def _fixture(*, named: bool) -> dict[str, Any]:
     """The template, the runs, every aspect's bundle and the campaign bundle over them, each built from fixed ids."""
     template = _template(named=named)
@@ -122,8 +130,7 @@ def _fixture(*, named: bool) -> dict[str, Any]:
             label=label,
             role="control" if index == 0 else "candidate",
             variant_key=fixture_variant_key(label),
-            **({"named_at": ASKED_AT} if index == 0 else {}),
-            **({"short_name": ARM_SHORT_NAMES[label]} if named else {}),
+            **_arm_fields(index, label, named=named),
         )
         for index, label in enumerate(ARMS)
     ]
@@ -361,10 +368,10 @@ PINNED: dict[str, str] = {
     # first screen's declaration and call fields 17.2, a campaign's looks rule and an aspect's membership 17.3, the
     # blind read 17.4, a blind read's preference stored as counts the minor after it (#1236), an aspect's undo 17.6, a
     # case's reference key 17.7, the key's context tier 17.8, a template's claim criteria 17.9, the claim read 17.10, a
-    # rating's confirmed draft 17.11, the schedule 17.12, its per-measure thresholds 17.13.
+    # rating's confirmed draft 17.11, the schedule 17.12, its per-measure thresholds 17.13, its bars 17.14.
     # It is no part of what a run, cell, pool, pairing, analysis or
     # reporter case keys on.
-    "durable version": "17.13",
+    "durable version": "17.14",
     "measured_template_digest": "16e80e0cbd36ae4d39ca180c5f08bcb9d165afaab0e7e014ff42464f11e4f3df",
     "readings": "29f0e8ce68005f27cfc8ff7c76ef3623a174125af4a46b8e587bb7af7d88ebc9",
     "run-0-candidate case_set_fingerprint": "89df90840e5dc430494c9d36ab9ae0dff05c199d54ddf7027f3f339c44bcfe56",

@@ -33,7 +33,6 @@ Both are one operation, :func:`second_judge_work`, over the machinery a judge re
 from __future__ import annotations
 
 import math
-import random
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -43,6 +42,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from pydantic import Field, field_validator
 
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.job_leases import LeasedJobKind
 from threetears.evals.run.job_work import JobOutcome, JobRecorder, JobWork, end_record, leased_job_kind
@@ -218,7 +218,7 @@ def _sample(eligible: Sequence[str], fraction: float, seed: int) -> list[str]:
     """
     ordered = sorted(eligible)
     count = min(len(ordered), max(1, math.ceil(fraction * len(ordered))))
-    return sorted(random.Random(seed).sample(ordered, count))
+    return sorted(SeededDraw(seed).sample(ordered, count))
 
 
 def _collect(

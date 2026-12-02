@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
 
 from threetears.evals.kernel import RoleUsageLedger
+from threetears.evals.schema.completion import CompletionClient
 from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host import ApparatusError
@@ -137,7 +138,7 @@ _MILL_YEAR = _item(2, "The mill was built around 1901.", "around 1901", hedged=T
 
 
 def _extractor(client: _FakeScriptedClient, **options: Any) -> ClaimExtractor:
-    return ClaimExtractor(client=client, **options)
+    return ClaimExtractor(client=cast(CompletionClient, client), **options)
 
 
 async def test_the_claims_come_back_checked_with_each_excerpt_the_segments_own_slice() -> None:
@@ -957,7 +958,7 @@ async def test_a_ledger_of_another_role_is_refused() -> None:
 
 def test_a_client_that_names_no_model_is_refused() -> None:
     with pytest.raises(ValueError, match="names its model"):
-        ClaimExtractor(client=_FakeUnnamedClient())
+        ClaimExtractor(client=cast(CompletionClient, _FakeUnnamedClient()))
 
 
 # parity-with: threetears.evals.schema.completion.BoundCompletionClient
@@ -1026,10 +1027,12 @@ async def test_a_repair_naming_every_claim_before_it_costs_no_more_than_the_pric
         [_listing(*listed, restating), _repair("It is said again.", f"{shared} again", restates=None)]
     )
     budget = RepairBudget(rounds=1, max_items_per_cell=1)
-    extractor = ClaimExtractor(client=client, repairs=budget)
+    extractor = ClaimExtractor(client=cast(CompletionClient, client), repairs=budget)
 
     one = extractor.price_ceiling(cell)
-    two = ClaimExtractor(client=client, repairs=RepairBudget(rounds=1, max_items_per_cell=2)).price_ceiling(cell)
+    two = ClaimExtractor(
+        client=cast(CompletionClient, client), repairs=RepairBudget(rounds=1, max_items_per_cell=2)
+    ).price_ceiling(cell)
     claims = await extractor.extract(cell, ledger=RoleUsageLedger(role="judge"))
 
     assert one is not None and two is not None

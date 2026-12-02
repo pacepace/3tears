@@ -626,6 +626,8 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         # `CompletionClients` and the shipped factory's `defaults=`.
         "threetears.evals.schema.StopReason",
         "threetears.evals.kernel.host.CompletionRole",
+        # The operations a host's person check is asked about: its check names those it vouches for.
+        "threetears.evals.kernel.host.PersonOperation",
         "threetears.evals.schema.TraceSink",
         # What a host's log filter reads to stamp a record with the cell that wrote it, and the binder a host puts
         # that identity back with where a cell's work crosses a task boundary of its own (a fresh context).
@@ -668,14 +670,22 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         # Scheduled runs: the declaration a host stores, the ticker its trigger calls, what its sink is handed, and the
         # operations an operator reaches a schedule by (docs/adopting-a-host.md, "Running a schedule unattended").
         "threetears.evals.ops.ScheduleOutcome",
+        "threetears.evals.ops.ScheduleBarVerdict",
         "threetears.evals.ops.ScheduleTicker",
         "threetears.evals.ops.schedule_create",
+        "threetears.evals.ops.schedule_pause",
         "threetears.evals.ops.schedule_resume",
         "threetears.evals.ops.schedule_run_now",
+        "threetears.evals.ops.schedule_update",
+        "threetears.evals.ops.schedules_list",
+        "threetears.evals.ops.schedule_fires",
+        "threetears.evals.schema.EvalSchedule",
+        "threetears.evals.schema.EvalScheduleFire",
         "threetears.evals.ops.spend_by_mode",
         "threetears.evals.schema.ScheduleCadence",
         "threetears.evals.schema.ScheduleDeclaration",
         "threetears.evals.schema.MeasureThreshold",
+        "threetears.evals.schema.ScheduleBars",
         "threetears.evals.schema.ScheduleWatch",
         "threetears.evals.schema.ScheduledLaunch",
         # What a host's regressions sink is handed: the ticker's `regressions` and a RegressionWatch's `sink` each

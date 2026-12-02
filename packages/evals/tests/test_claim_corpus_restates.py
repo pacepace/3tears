@@ -15,7 +15,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from packages.evals.tests.claim_corpus_restates import (
     CorpusCell,
@@ -25,6 +25,7 @@ from packages.evals.tests.claim_corpus_restates import (
     score_restates,
 )
 from threetears.evals.kernel import RoleUsageLedger
+from threetears.evals.schema.completion import CompletionClient
 from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim
 from threetears.evals.kernel.claims.verbatim import VERBATIM_FOLD
 
@@ -177,7 +178,9 @@ async def test_the_score_over_the_corpus_gives_back_the_scripted_hits_misses_and
     nulled = 0
     for cell in cells:
         client = _FakeListingClient(_script(cell, turn, plan))
-        claims = await ClaimExtractor(client).extract(cell.segments, ledger=RoleUsageLedger(role="judge"))
+        claims = await ClaimExtractor(cast(CompletionClient, client)).extract(
+            cell.segments, ledger=RoleUsageLedger(role="judge")
+        )
         scored.append((cell, claims))
         nulled += client.nulled
 

@@ -1,11 +1,11 @@
-"""three-layer in-process cache for the rbac evaluator.
+"""four-layer in-process cache for the rbac evaluator.
 
 the evaluator is pure-functional: it never holds state across calls.
 this cache sits in front of the loaders the evaluator depends on so
 the production hot path serves authorization decisions from process
 memory most of the time.
 
-three explicit layers (do not unify; the layers exist so invalidation
+four explicit layers (do not unify; the layers exist so invalidation
 fans out correctly):
 
 - **membership layer** — keyed by ``("user", user_id)`` /
@@ -15,6 +15,18 @@ fans out correctly):
   deliberately its own key, never expanded into any actor's entry, so
   changing one group's parents invalidates exactly one key. invalidated
   by membership-change events.
+- **group-grants layer** — keyed by ``group_id``; value is EVERY grant
+  the group holds (whatever namespace it covers), the roles those grants
+  bind and the group's own row: read once, a group at a time on a miss,
+  so a check on any namespace computes the group's contribution in
+  process. invalidated by an assignment-change event naming the group,
+  a ``groups`` row for it, and a role-change event for any role it
+  binds. WHY (cobalt prod 2026-11-30): keyed only per (group, namespace),
+  each tool's first check in a process re-read every grant of the
+  caller's whole group set -- 65 groups and ~1,120 grants through
+  ``reports-bundle:14th``, ~18 report tools, ~18 paged reads a person a
+  process; per group, it is one read for the first check and none for
+  any later one, any caller sharing the groups included.
 - **assignment-per-namespace layer** — keyed by
   ``(group_id, namespace_id)``; value is the action set that group
   contributes for the specific namespace, plus the trail rows that
@@ -65,20 +77,22 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
+from threetears.core.frozen_state import EMPTY, frozen, with_newest, with_newest_entries, without_entries, without_entry
 from threetears.agent.acl.loader import GrantLoader, MembershipLoader
-from threetears.agent.acl.types import GroupMembership, Trail
+from threetears.agent.acl.types import Group, GroupMembership, Role, RoleAssignment, Trail
 from threetears.observe import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable, Mapping
 
 __all__ = [
     "AclCache",
     "ActorMembershipEntry",
     "ActorMembershipKey",
+    "GroupGrantsEntry",
     "GroupNamespaceEntry",
     "GroupNamespaceKey",
     "GroupTypeCustomerEntry",
@@ -86,6 +100,19 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
+
+#: the most entries each layer holds, the least recently stored dropped past it. Each layer is a read-only
+#: snapshot replaced whole on a store, so a reader never sees one change under it. The bound is the per-caller
+#: cache's (DEFAULT_CALLER_CACHE_MAX_ENTRIES): a layer is keyed per actor or per group and scope, the same order
+#: of count as callers; a dropped entry is simply loaded again on its next miss, never served stale.
+_ACL_CACHE_LAYER_MAX_ENTRIES: Final = 10_000
+
+#: the most groups the group-grants layer holds, the least recently stored dropped past it. WHY its own, larger than
+#: the other layers': an entry is one GROUP (not a pair, not a caller), so the layer is bounded by the groups table
+#: itself, and a dropped entry is a whole group's grants read again on its next check. A process sees every group
+#: of every tenant it serves; 100,000 is past any estate we run (cobalt prod: hundreds), so no live set of groups
+#: is ever dropped while in use -- the bound is a guard on memory, never a working-set limit.
+_ACL_GROUP_GRANTS_MAX_ENTRIES: Final = 100_000
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +183,24 @@ class ActorMembershipEntry:
 
 
 @dataclass(frozen=True)
+class GroupGrantsEntry:
+    """value stored in the group-grants layer: everything a group's contribution on any namespace is computed from.
+
+    :ivar assignments: every grant the group holds, whatever namespace it covers
+    :ivar roles: the roles those grants bind that exist (a grant whose role has no row is skipped, as on a read)
+    :ivar group: the group's own row, or ``None`` when it has none (its grants then count nowhere)
+    :ivar role_ids: every role the grants name, found or not, so an edit or creation of any of them evicts the entry
+    :ivar date_cached: utc moment the entry was minted; for diagnosis only, nothing expires on it
+    """
+
+    assignments: tuple[RoleAssignment, ...]
+    roles: Mapping[UUID, Role]
+    group: Group | None
+    role_ids: frozenset[UUID]
+    date_cached: datetime
+
+
+@dataclass(frozen=True)
 class GroupNamespaceEntry:
     """value stored in the per-namespace assignment layer.
 
@@ -203,17 +248,17 @@ class GroupTypeCustomerEntry:
 
 
 class AclCache:
-    """three-layer cache for the rbac evaluator, bundling loaders.
+    """four-layer cache for the rbac evaluator, bundling loaders.
 
     the cache carries the two loader handles the evaluator depends on
-    alongside its three in-process layers. production wiring (broker
+    alongside its four in-process layers. production wiring (broker
     + every agent pod) hands a single :class:`AclCache` instance to
     every authorization call site: the cache holds the entries, the
     loaders resolve misses, and the evaluator reads both through the
     public :attr:`membership_loader` + :attr:`grant_loader` attributes.
 
     layers are explicitly separated so invalidation can target one
-    layer without disturbing the others. all three layers share one
+    layer without disturbing the others. all four layers share one
     ``RLock`` so multi-step "lookup-or-insert" sequences run
     atomically without giving up the cache in the middle.
 
@@ -239,12 +284,10 @@ class AclCache:
     ) -> None:
         self.membership_loader = membership_loader
         self.grant_loader = grant_loader
-        self._membership: dict[ActorMembershipKey, ActorMembershipEntry] = {}
-        self._group_namespace: dict[GroupNamespaceKey, GroupNamespaceEntry] = {}
-        self._group_type_customer: dict[
-            GroupTypeCustomerKey,
-            GroupTypeCustomerEntry,
-        ] = {}
+        self._membership: Mapping[ActorMembershipKey, ActorMembershipEntry] = EMPTY
+        self._group_grants: Mapping[UUID, GroupGrantsEntry] = EMPTY
+        self._group_namespace: Mapping[GroupNamespaceKey, GroupNamespaceEntry] = EMPTY
+        self._group_type_customer: Mapping[GroupTypeCustomerKey, GroupTypeCustomerEntry] = EMPTY
         self._lock = RLock()
         # moved by every eviction; see :meth:`read_fence`
         self._evictions = 0
@@ -331,9 +374,10 @@ class AclCache:
         :rtype: None
         """
         self._evictions += 1
-        self._membership.clear()
-        self._group_namespace.clear()
-        self._group_type_customer.clear()
+        self._membership = EMPTY
+        self._group_grants = EMPTY
+        self._group_namespace = EMPTY
+        self._group_type_customer = EMPTY
 
     def _size_locked(self) -> int:
         """total entries; the caller holds the lock.
@@ -341,7 +385,12 @@ class AclCache:
         :return: the count
         :rtype: int
         """
-        return len(self._membership) + len(self._group_namespace) + len(self._group_type_customer)
+        return (
+            len(self._membership)
+            + len(self._group_grants)
+            + len(self._group_namespace)
+            + len(self._group_type_customer)
+        )
 
     # -----------------------------------------------------------------
     # the read fence
@@ -356,17 +405,19 @@ class AclCache:
         with self._lock:
             return self._evictions
 
-    def _fence_moved(self, fence: int | None) -> bool:
+    def _fence_moved(self, fence: int | None, stores: int = 1) -> bool:
         """whether an eviction landed since ``fence`` was taken. caller holds the lock.
 
         :param fence: from :meth:`read_fence`, or ``None`` when the caller took none
         :ptype fence: int | None
+        :param stores: the entries the caller would store, each counted as skipped when it moved
+        :ptype stores: int
         :return: ``True`` when the entry must not be stored
         :rtype: bool
         """
         moved = fence is not None and fence != self._evictions
         if moved:
-            self._fence_skipped_stores += 1
+            self._fence_skipped_stores += stores
             log.debug(
                 "acl cache entry not stored: an eviction landed while it was being computed",
                 extra={"extra_data": {"fence_skipped_stores": self._fence_skipped_stores}},
@@ -432,7 +483,7 @@ class AclCache:
         )
         with self._lock:
             if self._trusted_locked() and not self._fence_moved(fence):
-                self._membership[key] = entry
+                self._membership = with_newest(self._membership, key, entry, limit=_ACL_CACHE_LAYER_MAX_ENTRIES)
         return entry
 
     def invalidate_membership(self, key: ActorMembershipKey) -> None:
@@ -449,7 +500,7 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            self._membership.pop(key, None)
+            self._membership = without_entry(self._membership, key)
 
     def invalidate_membership_for_actor(
         self,
@@ -472,6 +523,39 @@ class AclCache:
         self.invalidate_membership(
             ActorMembershipKey(actor_kind=actor_kind, actor_id=actor_id),
         )
+
+    # -----------------------------------------------------------------
+    # group-grants layer
+    # -----------------------------------------------------------------
+
+    def get_group_grants(self, group_ids: Iterable[UUID]) -> dict[UUID, GroupGrantsEntry]:
+        """each of ``group_ids``' cached grants; a group the layer lacks is absent, as is every one while not trusted.
+
+        :param group_ids: the groups
+        :ptype group_ids: Iterable[UUID]
+        :return: the entries held, keyed by group (function-local, the caller's own)
+        :rtype: dict[UUID, GroupGrantsEntry]
+        """
+        with self._lock:
+            held = self._group_grants if self._trusted_locked() else EMPTY
+        return {group_id: entry for group_id in group_ids if (entry := held.get(group_id)) is not None}
+
+    def put_group_grants(self, entries: Mapping[UUID, GroupGrantsEntry], *, fence: int | None = None) -> None:
+        """store each group's grants, the layer's snapshot built once and replaced whole.
+
+        :param entries: each group's entry
+        :ptype entries: Mapping[UUID, GroupGrantsEntry]
+        :param fence: :meth:`read_fence` as taken before the rows were read; nothing is stored when an eviction has
+            landed since
+        :ptype fence: int | None
+        :return: nothing
+        :rtype: None
+        """
+        with self._lock:
+            if entries and self._trusted_locked() and not self._fence_moved(fence, len(entries)):
+                self._group_grants = with_newest_entries(
+                    self._group_grants, entries, limit=_ACL_GROUP_GRANTS_MAX_ENTRIES
+                )
 
     # -----------------------------------------------------------------
     # per-namespace layer
@@ -523,10 +607,31 @@ class AclCache:
             date_cached=datetime.now(UTC),
             role_ids=role_ids,
         )
-        with self._lock:
-            if self._trusted_locked() and not self._fence_moved(fence):
-                self._group_namespace[key] = entry
+        self.put_group_namespaces({key: entry}, fence=fence)
         return entry
+
+    def put_group_namespaces(
+        self, entries: Mapping[GroupNamespaceKey, GroupNamespaceEntry], *, fence: int | None = None
+    ) -> None:
+        """insert or replace many per-namespace entries, the layer's snapshot built once and replaced whole.
+
+        WHY a batch: an evaluation over many namespaces computes a pair per (group, namespace), and storing each with
+        its own :meth:`put_group_namespace` copied the whole layer per pair (quadratic: 300 namespaces held the loop
+        0.8-2.5 s). One copy for the batch keeps it linear.
+
+        :param entries: each pair's entry, in the order computed (the last newest)
+        :ptype entries: Mapping[GroupNamespaceKey, GroupNamespaceEntry]
+        :param fence: :meth:`read_fence` as taken before the rows were read; nothing is stored when an eviction has
+            landed since
+        :ptype fence: int | None
+        :return: nothing
+        :rtype: None
+        """
+        with self._lock:
+            if entries and self._trusted_locked() and not self._fence_moved(fence, len(entries)):
+                self._group_namespace = with_newest_entries(
+                    self._group_namespace, entries, limit=_ACL_CACHE_LAYER_MAX_ENTRIES
+                )
 
     def invalidate_group_namespace(self, key: GroupNamespaceKey) -> None:
         """drop a single per-namespace entry.
@@ -538,7 +643,7 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            self._group_namespace.pop(key, None)
+            self._group_namespace = without_entry(self._group_namespace, key)
 
     def invalidate_namespace(self, namespace_id: UUID) -> None:
         """drop every per-namespace entry whose key names ``namespace_id``.
@@ -554,12 +659,12 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            doomed = [key for key in self._group_namespace if key.namespace_id == namespace_id]
-            for key in doomed:
-                del self._group_namespace[key]
+            self._group_namespace = without_entries(
+                self._group_namespace, [key for key in self._group_namespace if key.namespace_id == namespace_id]
+            )
 
     def invalidate_group(self, group_id: UUID) -> None:
-        """drop every entry that names ``group_id`` in either assignment layer.
+        """drop every entry that names ``group_id`` in the assignment layers: its grants, and its pairs.
 
         a ``role_assignments`` row granting to the group reaches here,
         as does a ``groups`` row for it.
@@ -575,12 +680,14 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            ns_doomed = [ns_key for ns_key in self._group_namespace if ns_key.group_id == group_id]
-            for ns_key in ns_doomed:
-                del self._group_namespace[ns_key]
-            tc_doomed = [tc_key for tc_key in self._group_type_customer if tc_key.group_id == group_id]
-            for tc_key in tc_doomed:
-                del self._group_type_customer[tc_key]
+            self._group_grants = without_entry(self._group_grants, group_id)
+            self._group_namespace = without_entries(
+                self._group_namespace, [ns_key for ns_key in self._group_namespace if ns_key.group_id == group_id]
+            )
+            self._group_type_customer = without_entries(
+                self._group_type_customer,
+                [tc_key for tc_key in self._group_type_customer if tc_key.group_id == group_id],
+            )
 
     # -----------------------------------------------------------------
     # type+customer layer
@@ -631,7 +738,9 @@ class AclCache:
         )
         with self._lock:
             if self._trusted_locked() and not self._fence_moved(fence):
-                self._group_type_customer[key] = entry
+                self._group_type_customer = with_newest(
+                    self._group_type_customer, key, entry, limit=_ACL_CACHE_LAYER_MAX_ENTRIES
+                )
         return entry
 
     def invalidate_group_type_customer(
@@ -647,7 +756,7 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            self._group_type_customer.pop(key, None)
+            self._group_type_customer = without_entry(self._group_type_customer, key)
 
     # -----------------------------------------------------------------
     # bulk operations
@@ -707,8 +816,10 @@ class AclCache:
     def evict_role_row(self, role_id: UUID) -> None:
         """a ``roles`` row changed: evict every assignment entry whose resolution read that role.
 
-        an entry that did not record its roles is evicted too, as is every
-        type+customer entry, which records none.
+        the groups whose grants bind it lose their grants entry (and those
+        alone: a group binding other roles keeps its own); an entry that did
+        not record its roles is evicted too, as is every type+customer entry,
+        which records none.
 
         :param role_id: the role
         :ptype role_id: UUID
@@ -717,14 +828,16 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            doomed = [
-                key
+            self._group_grants = without_entries(
+                self._group_grants,
+                [group_id for group_id, held in self._group_grants.items() if role_id in held.role_ids],
+            )
+            self._group_namespace = frozen(
+                (key, entry)
                 for key, entry in self._group_namespace.items()
-                if entry.role_ids is None or role_id in entry.role_ids
-            ]
-            for key in doomed:
-                del self._group_namespace[key]
-            self._group_type_customer.clear()
+                if entry.role_ids is not None and role_id not in entry.role_ids
+            )
+            self._group_type_customer = EMPTY
 
     def evict_group_row(self, group_id: UUID) -> None:
         """a ``groups`` row changed: evict what was resolved through that group.
@@ -741,14 +854,15 @@ class AclCache:
         """
         with self._lock:
             self.invalidate_group(group_id)
-            self._membership.pop(ActorMembershipKey(actor_kind="group", actor_id=group_id), None)
-            doomed = [
-                key
-                for key, entry in self._membership.items()
-                if any(membership.group_id == group_id for membership in entry.memberships)
-            ]
-            for key in doomed:
-                del self._membership[key]
+            own = ActorMembershipKey(actor_kind="group", actor_id=group_id)
+            self._membership = without_entries(
+                self._membership,
+                [
+                    key
+                    for key, entry in self._membership.items()
+                    if key == own or any(membership.group_id == group_id for membership in entry.memberships)
+                ],
+            )
 
     def drop_membership_layer(self) -> None:
         """empty the membership layer, for a change to ``group_members`` whose reach is unknown.
@@ -758,22 +872,23 @@ class AclCache:
         """
         with self._lock:
             self._evictions += 1
-            self._membership.clear()
+            self._membership = EMPTY
 
     def drop_assignment_layers(self) -> None:
-        """empty both assignment layers, for a change to ``role_assignments`` or ``roles`` whose reach is unknown.
+        """empty the assignment layers, for a change to ``role_assignments`` or ``roles`` whose reach is unknown.
 
         :return: nothing
         :rtype: None
         """
         with self._lock:
             self._evictions += 1
-            self._group_namespace.clear()
-            self._group_type_customer.clear()
+            self._group_grants = EMPTY
+            self._group_namespace = EMPTY
+            self._group_type_customer = EMPTY
 
     @property
     def size(self) -> int:
-        """total entry count across the three layers.
+        """total entry count across every layer.
 
         :return: sum of layer sizes
         :rtype: int
@@ -791,6 +906,17 @@ class AclCache:
         """
         with self._lock:
             result = len(self._membership)
+        return result
+
+    @property
+    def group_grants_size(self) -> int:
+        """entry count for the group-grants layer only.
+
+        :return: the groups held
+        :rtype: int
+        """
+        with self._lock:
+            result = len(self._group_grants)
         return result
 
     @property

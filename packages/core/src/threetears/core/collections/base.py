@@ -21,38 +21,62 @@ import random
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, aclosing, asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, aclosing, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, NoReturn, TypeVar, cast
 from uuid import uuid7
 
 from sqlalchemy import Column, Float, MetaData, String, Table, Text
 
+from threetears.interfaces.keyed.rows import KeyColumn, KeyColumns
 from threetears.core._bridge import fire_and_forget, sync_await
-from threetears.core.backends.broker_generation import naming_changed_rows
-from threetears.core.backends.protocol import L3_RAIL_ROW_CAP, L3Backend
-from threetears.core.keyset import read_keyset_pages
+from threetears.core.loop_turns import LoopTurns, called_in_turns, stepped
+from threetears.core.backends.broker_generation import (
+    named_commit_generation,
+    naming_changed_rows,
+    naming_commit_s_min,
+)
+from threetears.core.backends.protocol import L3Backend, L3PoolLike
 from threetears.core.cache import MISSING
 from threetears.core.cache.base import NonFiniteNumericError
+from threetears.core import keyed
+from threetears.core.keyed import Fragment, Sort, inline_l1, run_inline
 from threetears.core.collections.tier_reads import ReadTier, record_tier_read
 from threetears.core.collections.bypassing_write import BypassingWrite
-from threetears.core.collections.caller_transaction import CallerTransaction, shared_advance_for
+from threetears.core.collections.caller_transaction import CallerTransaction, outcome_known, shared_advance_for
+from threetears.core.collections.delta_files import (
+    DeltaFileRefusedError,
+    TableDelta,
+    entity_key_batch,
+    packed_entity_keys,
+)
+from threetears.core.collections.invalidation_rows import invalidation_batches
 from threetears.core.collections.epoch_change import (
     EPOCH_CHANGE_MAX_AGE,
     ChangedRow,
     EpochChange,
-    advance_recording,
+    changed_row_runs,
+    WholeReach,
     epoch_change_record,
+    key_text,
     read_epoch_change,
+    records_changes,
 )
 from threetears.core.collections.delete_cascade import (
+    CascadedRows,
     DeleteCascade,
+    DeleteRestrict,
     announce_delete_cascade,
+    apply_delete_cascade,
     read_delete_cascade,
+    refuse_restricted_delete,
+    refuse_unappliable_cascade,
 )
 from threetears.core.collections.flush import FlushStrategy, WriteBuffer
+from threetears.core.ddl.tenant_moves import taken_moves
+from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy, rows_with_tenants, schema_tenant
 from threetears.core.collections.generation import (
     WRITE_GENERATION,
     WRITE_GENERATION_UNDECLARED,
@@ -61,15 +85,28 @@ from threetears.core.collections.generation import (
     UndeclaredWriteGeneration,
     WriteGeneration,
     WriteGenerationDeclaration,
+    advance_for_write,
     note_generation_class,
+    note_schema_class,
     note_l2_first_class,
+    note_tenancy_class,
     source_reads,
     split_generation_token,
     table_named_by_class,
     tables_with_write_generation,
 )
+from threetears.core import packed_keys
+from threetears.core.collections.l1_fence import KeyTicket, L1Fence, ScanReadTicket
 from threetears.core.collections.l2_degrade import degrade_l2
-from threetears.core.collections.l2_first import L2First, L2FirstEpochs, complete_mark
+from threetears.core.collections.l2_first import L2First, L2FirstEpochs, L2FirstSupport
+from threetears.core.collections.l2_shape import (
+    L2_CODEC_VERSION,
+    L2ShapeMismatch,
+    count_shape_mismatch,
+    shape_digest,
+    shape_header,
+    without_shape_header,
+)
 from threetears.core.collections.l2_order import (
     L2_ORDER_COLUMNS,
     L2Order,
@@ -79,10 +116,10 @@ from threetears.core.collections.l2_order import (
 )
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import CoreConfig
-from threetears.core.ddl.write_marks import WRITE_MARKS_TABLE
 from threetears.core.entities.base import BaseEntity, derive_addressing_id
 from threetears.core.exceptions import (
     L2LostError,
+    ChangeLogKeyRefusedError,
     ConcurrentModificationError,
     CorruptCacheEntry,
     GenerationNotCommittedError,
@@ -90,16 +127,20 @@ from threetears.core.exceptions import (
     L2EpochRegressedError,
     L2ScopeNotConfiguredError,
     L2WriteRefusedError,
+    SchemaTenantUnknownError,
 )
-from threetears.core.sql_fragments import quote_identifier
 from threetears.nats.errors import KvError
-from threetears.observe import contain, get_logger, set_span_attribute, traced
+from threetears.observe import BuildOnce, contain, get_logger, set_span_attribute, slow_path, traced
+from threetears.observe.metrics import counter
+from threetears.core.eviction import HITS, MISSES, Declared, Policy, Tier, policies_declared
+from threetears.core.cache.l1_lru import L1_EVICTION_INFO
 
 if TYPE_CHECKING:
     # annotation-only: importing these eagerly would load the NATS client into
     # every L1-only consumer of this module. the `isinstance` below tests the
     # local `_NatsClientFromRegistry` sentinel, not `NatsClient`.
-    from threetears.nats import NatsClient, NatsKvBucket
+    from threetears.nats import KvPublisher
+    from threetears.nats.kv import KvBucketLike
 
 __all__ = [
     "NATS_CLIENT_FROM_REGISTRY",
@@ -107,6 +148,7 @@ __all__ = [
     "BaseCollection",
     "CasMutation",
     "DeleteCascade",
+    "DeleteRestrict",
     "EntityT",
     "NoL2",
     "ScanReadTicket",
@@ -116,7 +158,151 @@ __all__ = [
 
 log = get_logger(__name__)
 
+#: tables whose class declares no tenancy and that already logged it: one WARNING per table per process
+_UNDECLARED_TENANCY_WARNED: BuildOnce[str, bool] = BuildOnce()
+
+
+def _undeclared_tenancy_records() -> Any:
+    # fetched where it is moved, never held at import: a fresh import of the package would register it twice
+    return counter(
+        "threetears_collection_tenancy_undeclared_records_total",
+        description=(
+            "change records of a table whose collection class declares no tenancy, so they go on the change log's "
+            "_all key (every reader of the table sees them); declare one (threetears.core.tenancy)"
+        ),
+        label_names=("table",),
+    )
+
+
+def _unnamed_schema_message(table: str) -> str:
+    """why a write to an agent-schema table with no schema named is refused.
+
+    :param table: the table
+    :ptype table: str
+    :return: the message
+    :rtype: str
+    """
+    return (
+        f"{table!r} is declared TENANT_BY_SCHEMA and this process records its writes' changes itself, but its "
+        f"registry names no schema: the records would go on _all, where none of the table's pods read it. Name the "
+        f"schema the registry's L3 writes land in with CollectionRegistry.set_l3_schema(...)"
+    )
+
+
+def _note_undeclared_tenancy(table: str) -> None:
+    """count one change record of a table with no tenancy declaration, and WARN once for the table.
+
+    :param table: the table
+    :ptype table: str
+    """
+    _undeclared_tenancy_records().labels(table=table).inc()
+    _UNDECLARED_TENANCY_WARNED.get(table, lambda: _warn_undeclared_tenancy(table))
+
+
+def _warn_undeclared_tenancy(table: str) -> bool:
+    """WARN, once per table (through :data:`_UNDECLARED_TENANCY_WARNED`), that it declares no tenancy.
+
+    :param table: the table
+    :ptype table: str
+    :return: True, the mark that it was said
+    :rtype: bool
+    """
+    log.warning(
+        "collection class declares no tenancy; its change records go on the change log's _all key, readable by "
+        "every reader of the table. Declare tenancy = TENANT_BY_SCHEMA, tenant_column(...) or no_tenant(reason)",
+        extra={"extra_data": {"table": table}},
+    )
+    return True
+
+
+#: tables whose change-log keys this process's pod was refused and that already said so: one ERROR per table
+_REFUSED_CHANGE_LOG_SAID: BuildOnce[str, bool] = BuildOnce()
+
+
+class PrefixNotLeadingError(ValueError):
+    """a slice clear named a key prefix that does not lead the table's key (an older writer's partition): refused,
+    never walked (decision 34 of ``docs/design-pod-delta-files.md``: old and new versions never run side by side, so no
+    writer names one). L1 has no index to read such a prefix by; walking every key it holds was a whole read.
+
+    :param table: the table
+    :ptype table: str
+    :param prefix: the prefix, its columns and their values as text
+    :ptype prefix: Mapping[str, str]
+    """
+
+    def __init__(self, table: str, prefix: Mapping[str, str]) -> None:
+        self.table = table
+        self.prefix = dict(prefix)
+        super().__init__(
+            f"{table}: a slice clear's prefix {self.prefix} does not lead the key; refused, never walked (decision 34)"
+        )
+
+
+def _refused_prefix_drops() -> Any:
+    # fetched where it is moved, never held at import: a fresh import of the package would register it twice
+    return counter(
+        "threetears_collection_prefix_drops_refused_total",
+        description=(
+            "slice clears refused because their key prefix does not lead the table's key (an older writer's "
+            "partition; decision 34: versions never run side by side), never walked through L1"
+        ),
+        label_names=("table",),
+    )
+
+
+def _refused_change_log_reads() -> Any:
+    # fetched where it is moved, never held at import: a fresh import of the package would register it twice
+    return counter(
+        "threetears_collection_change_log_refused_reads_total",
+        description=(
+            "write-generation reads of a table whose change-log keys this pod's tenants cannot read (a wiring error: "
+            "the pod's schema is not the one its host grants), each answered from L3 with absence caching off"
+        ),
+        label_names=("table",),
+    )
+
+
+def _note_refused_change_log(exc: ChangeLogKeyRefusedError) -> None:
+    """count a generation read refused for the pod's tenants, and say it at ERROR once for the table.
+
+    Not the outage path: no retry fixes it, and an operator reading a passing warning would wait for a broker
+    that is up. The line names the keys, the tenants the pod is wired with, and the fix.
+
+    :param exc: the refusal
+    :ptype exc: ChangeLogKeyRefusedError
+    """
+    _refused_change_log_reads().labels(table=exc.table).inc()
+    _REFUSED_CHANGE_LOG_SAID.get(exc.table, lambda: _say_refused_change_log(exc))
+
+
+def _say_refused_change_log(exc: ChangeLogKeyRefusedError) -> bool:
+    """say at ERROR, once per table (through :data:`_REFUSED_CHANGE_LOG_SAID`), that its change-log keys are refused.
+
+    :param exc: the refusal
+    :ptype exc: ChangeLogKeyRefusedError
+    :return: True, the mark that it was said
+    :rtype: bool
+    """
+    log.error(
+        "this pod cannot read the table's change-log keys, so its write generation is never readable and every "
+        "absence goes to L3. The host grants a tool pod s-<its schema>.> (and an agent's pod s-<its agent schema>.>); "
+        "check the pod's schema (PodTenants.schema) against the space its host granted",
+        extra={
+            "extra_data": {
+                "table": exc.table,
+                "keys": list(exc.keys),
+                "tenants": repr(exc.tenants),
+                "error": str(exc),
+            }
+        },
+    )
+    return True
+
+
 EntityT = TypeVar("EntityT", bound=BaseEntity)
+
+#: the L2 kind every collection's entries are held under (declared in :mod:`threetears.core.l2_sizes`)
+_L2_KIND: Final = "collections"
 
 #: the JetStream KV key grammar enforced by ``nats-server`` (``kv.go``).
 #: a key (or, here, a key *body*) that falls outside this character set
@@ -138,21 +324,42 @@ _ABSENT_MARKER_METADATA: Final = MetaData()
 Table(
     _ABSENT_MARKER_TABLE,
     _ABSENT_MARKER_METADATA,
+    # keyed by the collection's table first, so a table's markers (the drop on a generation move, the cap) are read
+    # by their key's prefix, never by a scan of every table's
+    Column("table_name", String, primary_key=True),
     Column("key", String, primary_key=True),
-    # the collection's table, so the per-table count and the drop on a generation move are one query
-    Column("table_name", String, nullable=False, index=True),
     Column("generation", Text, nullable=False),
     # monotonic seconds: this row is never shared across processes, so the local clock is the
     # only one that ever reads it. The cover for writers that predate the write marks, until the
     # recorded-absence age is contracted; nothing expires a marker by it.
     Column("deadline", Float, nullable=False),
+    info={
+        L1_EVICTION_INFO: Declared(Policy.EVICTABLE, "a recorded absence; a miss asks L3 again and records it again")
+    },
 )
 
+
+#: the most markers past its cap one write removes from a table (a lowered cap's excess goes over several writes)
+_ABSENT_MARKER_TRIM: Final = 1_000
+
+#: the keys one statement of a table-wide L1 drop reads (:meth:`BaseCollection._l1_keys`): a page of an in-process
+#: table along its primary key, so no statement holds the whole table
+L1_KEY_PAGE: Final = 1_000
+
+#: the key a recorded absence is read by: its table, then its own key
+_ABSENT_MARKER_PK: Final = ("table_name", "key")
 
 #: the default count of recorded absences one table may hold in a pod's L1
 #: (:attr:`BaseCollection.negative_cache_max_entries`).
 _ABSENT_MARKER_MAX_ENTRIES: Final = 10_000
 _GENERATION_WARNING_INTERVAL_SECONDS: Final = 60.0
+
+#: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a read that
+#: goes to L3 when a faster tier could have answered: a miss read from L3 because the table's write generation could
+#: not be read (L2 down, or a change log the pod may not read), so no recorded absence may answer it; and a row
+#: served from L3 because it holds a ``NUMERIC`` value an exact L1 cannot hold, so it is never kept in L1
+SLOW_NO_GENERATION_L3_READ: Final = "base.no_generation_l3_read"
+SLOW_NON_FINITE_NUMERIC_L3_READ: Final = "base.non_finite_numeric_l3_read"
 
 #: full-jitter bound between compare-and-swap rounds, seconds. Without it the losers of a round
 #: retry in lockstep and spend the whole budget on the same instant, which is exactly what a burst
@@ -162,10 +369,6 @@ _CAS_RETRY_BACKOFF_SECONDS: Final = 0.02
 
 #: compare-and-swap rounds an L2-first save takes on its key before it reports the key contended.
 _L2_FIRST_SWAP_ROUNDS: Final = 30
-
-#: how long the marker a dropped L2-first state key leaves lives: one settled epoch is one key, so a
-#: marker kept for ever would fill the bucket with one per epoch.
-_L2_FIRST_STATE_MARKER_TTL: Final = timedelta(seconds=5)
 
 #: compare-and-swap rounds an advance of an L2-kept write generation takes before it gives up
 _L2_GENERATION_CAS_ATTEMPTS: Final = 16
@@ -239,6 +442,19 @@ class _Bump:
 _NO_BUMP: Final = _Bump()
 
 
+def _reach_kw(reach: WholeReach | None) -> dict[str, Any]:
+    """a whole-table change's reach as :func:`~threetears.core.collections.generation.advance_for_write` takes it.
+
+    :param reach: the reach, or None
+    :ptype reach: WholeReach | None
+    :return: its keywords; none for no reach
+    :rtype: dict[str, Any]
+    """
+    if reach is None:
+        return {}
+    return {"prefixes": [dict(prefix) for prefix in reach.prefixes] or None, "reason": reach.reason}
+
+
 def _unadvanced_absence_error(table_name: str) -> GenerationUnavailableError:
     """the failure of an advance that moved nothing, for a table whose absences trust its generation.
 
@@ -251,6 +467,24 @@ def _unadvanced_absence_error(table_name: str) -> GenerationUnavailableError:
         f"the write generation of {table_name!r} was not advanced after a committed write (the broker "
         f"advanced nothing for it); absences recorded under the unmoved generation would stay trusted"
     )
+
+
+async def _completed[T](work: Awaitable[T]) -> T:
+    """await ``work`` to its end, even when the waiter is cancelled, and answer what it answered; the cancel is
+    raised after (:func:`_to_completion`, for work that answers something).
+
+    :param work: the work, already running or about to
+    :ptype work: Awaitable[T]
+    :return: what it answered
+    :rtype: T
+    """
+    answer: list[T] = []
+
+    async def run() -> None:
+        answer.append(await work)
+
+    await _to_completion(run())
+    return answer[0]
 
 
 async def _to_completion(work: Awaitable[None]) -> None:
@@ -294,214 +528,6 @@ class _L2BeforeWrite:
 
     fenced: bool
     revision: int | None
-
-
-@dataclass(slots=True)
-class _KeyActivity:
-    """what this process is doing to one key, tracked only while something is watching it.
-
-    :ivar changes: how many writes have begun on the key, and evictions of it have landed, since
-        it was first watched
-    :ivar writers: writes of the key in flight
-    :ivar holders: tickets outstanding on the key, reads and writes both; the entry is dropped when
-        the last is released, so the map holds only keys with work in flight
-    """
-
-    changes: int = 0
-    writers: int = 0
-    holders: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _KeyTicket:
-    """one read's or one write's claim on a key, taken before its first await.
-
-    :ivar key: the key, as the pk values' string forms
-    :ivar activity: the key's shared record
-    :ivar seen: ``activity.changes`` as this ticket left it
-    :ivar contended: whether a write of the key was already in flight when this ticket was taken
-    :ivar writing: whether the ticket is a write's
-    """
-
-    key: tuple[str, ...]
-    activity: _KeyActivity
-    seen: int
-    contended: bool
-    writing: bool
-
-
-@dataclass(frozen=True, slots=True)
-class ScanReadTicket:
-    """a scan's claim on its collection's L1, taken before the scan's first await (:meth:`BaseCollection.scan_ticket`).
-
-    A scan reads rows it cannot name in advance, so it cannot hold a ticket per key. It holds one
-    on the whole collection instead: the rows it read may enter L1 only while no write of any key
-    has begun, no eviction has landed, and no write was in flight when it was taken.
-
-    :ivar seen: the fence's count of writes begun and evictions landed, as the ticket left it
-    :ivar contended: whether a write of any key was in flight when the ticket was taken
-    """
-
-    seen: int
-    contended: bool
-
-
-class _L1Fence:
-    """orders this process's L1 writes of a key against every other write and eviction of it.
-
-    Every L1 write that follows an await -- a pull-through caching what L2 or L3 returned, a save
-    caching the row it committed -- is a claim that the row is still the newest, and the await is
-    where something newer can land: this process's own write of the key, or a peer's broadcast
-    evicting it. Caching after that leaves L1 behind the tier it was read from, with nothing left to
-    evict it. The L2 revision fences this between processes; this is the same fence inside one,
-    and the only one a collection with no L2 has.
-
-    A read or write takes a ticket before its first await and may cache only while no write of the
-    key began, and no eviction of it landed, since -- and, for a write, while no other write of the
-    key was in flight when it began. Two overlapping writes can reach L3 in either order, so neither
-    knows it is the later one; both drop the key, and the next read takes whichever row L3 kept.
-    The check and the L1 write run with no await between them.
-    """
-
-    __slots__ = ("_changes", "_keys", "_writers")
-
-    def __init__(self) -> None:
-        """start with no key watched.
-
-        :return: nothing
-        :rtype: None
-        """
-        self._keys: dict[tuple[str, ...], _KeyActivity] = {}
-        # every write begun and eviction landed on any key, and the writes in flight on any key:
-        # what a scan, which cannot name its keys before it reads, is fenced by
-        self._changes = 0
-        self._writers = 0
-
-    def begin(self, key: tuple[str, ...], *, writing: bool) -> _KeyTicket:
-        """take a ticket on ``key`` before the first await of a read or write of it.
-
-        :param key: the key, as the pk values' string forms
-        :ptype key: tuple[str, ...]
-        :param writing: whether the ticket is a write's, which every other ticket on the key sees
-        :ptype writing: bool
-        :return: the ticket
-        :rtype: _KeyTicket
-        """
-        activity = self._keys.get(key)
-        if activity is None:
-            activity = _KeyActivity()
-            self._keys[key] = activity
-        contended = activity.writers > 0
-        if writing:
-            activity.writers += 1
-            activity.changes += 1
-            self._writers += 1
-            self._changes += 1
-        activity.holders += 1
-        return _KeyTicket(key=key, activity=activity, seen=activity.changes, contended=contended, writing=writing)
-
-    @staticmethod
-    def still_newest(ticket: _KeyTicket) -> bool:
-        """whether the row ``ticket``'s holder is about to cache is still the newest this process knows.
-
-        :param ticket: the holder's ticket
-        :ptype ticket: _KeyTicket
-        :return: ``True`` when no write overlapped the ticket and no eviction landed since it was taken
-        :rtype: bool
-        """
-        return not ticket.contended and ticket.activity.changes == ticket.seen
-
-    @staticmethod
-    def unchanged_since(ticket: _KeyTicket) -> bool:
-        """whether no write of ``ticket``'s key began, and no eviction of it landed, since it was taken.
-
-        :meth:`still_newest` without its check that no write was in flight when the ticket was
-        taken: what a copy written after its check (:meth:`BaseCollection._cache_read_in_l1`) asks
-        once the write has landed.
-
-        :param ticket: the holder's ticket
-        :ptype ticket: _KeyTicket
-        :return: ``True`` when the key's record has not moved since the ticket was taken
-        :rtype: bool
-        """
-        return ticket.activity.changes == ticket.seen
-
-    def end(self, ticket: _KeyTicket) -> None:
-        """release ``ticket``, dropping the key's record once nothing holds it.
-
-        :param ticket: the ticket to release
-        :ptype ticket: _KeyTicket
-        :return: nothing
-        :rtype: None
-        """
-        activity = ticket.activity
-        if ticket.writing:
-            activity.writers -= 1
-            self._writers -= 1
-        activity.holders -= 1
-        if activity.holders == 0 and self._keys.get(ticket.key) is activity:
-            del self._keys[ticket.key]
-
-    def changed(self, key: tuple[str, ...]) -> None:
-        """record that ``key`` was evicted or rewritten, so no ticket taken before now may cache it.
-
-        :param key: the key, as the pk values' string forms
-        :ptype key: tuple[str, ...]
-        :return: nothing
-        :rtype: None
-        """
-        self._changes += 1
-        activity = self._keys.get(key)
-        if activity is not None:
-            activity.changes += 1
-
-    def changed_all(self) -> None:
-        """record that every key was evicted, so no ticket taken before now may cache what it read.
-
-        Only keys with work in flight are tracked, and only those can cache anything afterwards.
-
-        :return: nothing
-        :rtype: None
-        """
-        self._changes += 1
-        for activity in self._keys.values():
-            activity.changes += 1
-
-    def begin_scan(self) -> ScanReadTicket:
-        """take a ticket on every key, before the first await of a scan.
-
-        :return: the ticket
-        :rtype: ScanReadTicket
-        """
-        return ScanReadTicket(seen=self._changes, contended=self._writers > 0)
-
-    def scan_still_newest(self, ticket: ScanReadTicket) -> bool:
-        """whether the rows a scan read under ``ticket`` are still the newest this process knows.
-
-        :param ticket: the scan's ticket
-        :ptype ticket: ScanReadTicket
-        :return: ``True`` when no write was in flight when it was taken and no write began, and no
-            eviction landed, on any key since
-        :rtype: bool
-        """
-        return not ticket.contended and self._changes == ticket.seen
-
-    @contextmanager
-    def watching(self, key: tuple[str, ...], *, writing: bool) -> Iterator[_KeyTicket]:
-        """hold a ticket on ``key`` for the body, released however the body ends.
-
-        :param key: the key, as the pk values' string forms
-        :ptype key: tuple[str, ...]
-        :param writing: whether the ticket is a write's
-        :ptype writing: bool
-        :return: the ticket, for :meth:`still_newest`
-        :rtype: Iterator[_KeyTicket]
-        """
-        ticket = self.begin(key, writing=writing)
-        try:
-            yield ticket
-        finally:
-            self.end(ticket)
 
 
 class _NatsClientFromRegistry:
@@ -569,7 +595,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         rather than assuming presence.
     """
 
-    primary_key_column: str | tuple[str, ...] = "id"
+    primary_key_column: KeyColumn | KeyColumns = "id"
 
     #: Columns holding timestamps, declared rather than hand-rehydrated.
     #:
@@ -693,11 +719,23 @@ class BaseCollection(ABC, Generic[EntityT]):
     #: what the row was. A write that saw no row (an eviction naming only a key) carries none.
     invalidation_columns: ClassVar[tuple[str, ...]] = ()
 
+    #: which tenant this table's change records belong to (:mod:`threetears.core.tenancy`):
+    #: an agent-schema table's schema, a platform table's declared tenant column, or none (platform-wide,
+    #: with its reason). A tenant column joins :attr:`invalidation_columns`, so every record and change
+    #: note carries it. Undeclared, records go on ``_all`` and the collection census lists the table.
+    tenancy: ClassVar[Tenancy] = TENANCY_UNDECLARED
+
     #: Each foreign key that points at this table with ``ON DELETE CASCADE`` or ``ON DELETE SET
     #: NULL``. The database rewrites those rows where no collection sees it, and nothing in L1
     #: ages, so :meth:`delete` reads the rows each one will reach before deleting and invalidates
     #: them through their own collections after (:mod:`~threetears.core.collections.delete_cascade`).
     delete_cascades: ClassVar[tuple[DeleteCascade, ...]] = ()
+
+    #: Each foreign key that points at this table with ``ON DELETE RESTRICT`` or ``NO ACTION``. A stamped table's
+    #: delete marks its row gone (an ``UPDATE``), so the database's guard never runs: :meth:`delete` refuses itself
+    #: while a child table holds live rows naming the row
+    #: (:func:`~threetears.core.collections.delete_cascade.refuse_restricted_delete`).
+    delete_restricts: ClassVar[tuple[DeleteRestrict, ...]] = ()
 
     #: Whether this collection keeps a copy of its rows in the process's L1. ``False`` declares a
     #: collection that caches nowhere in L1 -- one whose rows are read from L2 every time, such as
@@ -735,16 +773,45 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         super().__init_subclass__(**kwargs)
         # the switch is the table's declaration (TableSchema.write_generation): a class over a
-        # switched-on schema is switched on, so every reader of ``write_generation`` -- this release's
+        # declaring schema carries its declaration, so every reader of ``write_generation`` -- this release's
         # and one before it -- sees what the schema says. A class that caches absences keeps that
         # path; its table is switched on through the absence cache already.
         schema = getattr(cls, "schema", None)
+        described = getattr(schema, "write_generation", None)
         if (
-            isinstance(getattr(schema, "write_generation", None), WriteGeneration)
+            isinstance(described, WriteGeneration | L2WriteGeneration | NoWriteGeneration)
             and cls.negative_cache_max_age is None
             and isinstance(cls.write_generation, UndeclaredWriteGeneration)
         ):
-            cls.write_generation = WRITE_GENERATION
+            # whichever the schema declares -- switched on, kept in L2, or opted out with its reason
+            cls.write_generation = described
+        declared_tenancy = getattr(schema, "tenancy", None)
+        if isinstance(declared_tenancy, Tenancy) and cls.tenancy.kind == "undeclared":
+            cls.tenancy = declared_tenancy
+        if not isinstance(cls.tenancy, Tenancy):
+            raise TypeError(f"{cls.__name__}.tenancy must be a Tenancy; got {cls.tenancy!r}")
+        schema_columns = getattr(schema, "invalidation_columns", ())
+        if isinstance(schema_columns, tuple) and isinstance(cls.invalidation_columns, tuple):
+            if getattr(schema, "row_epoch", None) is not None:
+                # a table carrying an epoch is restored from its own rows by the declaration its DDL writes, which
+                # reads the schema alone: a column only the class names would be missing from every restored record
+                # and every epoch-range read, a coarser eviction than its notes gave (Pace 2026-11-25)
+                unnamed = [
+                    column
+                    for column in cls.invalidation_columns
+                    if column not in schema_columns and column != cls.tenancy.column
+                ]
+                if unnamed:
+                    raise TypeError(
+                        f"{cls.__name__} declares invalidation_columns {unnamed!r} its schema "
+                        f"{getattr(schema, 'name', '?')!r} does not: a table carrying an epoch names them on its "
+                        f"TableSchema (invalidation_columns=...), so its restore declaration carries them"
+                    )
+            # the schema's declared invalidation columns ride with every changed row, as the class's own do
+            cls.invalidation_columns = tuple(dict.fromkeys((*cls.invalidation_columns, *schema_columns)))
+        if cls.tenancy.column is not None and cls.tenancy.column not in cls.invalidation_columns:
+            # the tenant column rides with every changed row, so its record and its note name the tenant
+            cls.invalidation_columns = (*cls.invalidation_columns, cls.tenancy.column)
         if not isinstance(
             cls.write_generation, WriteGeneration | L2WriteGeneration | NoWriteGeneration | UndeclaredWriteGeneration
         ):
@@ -790,6 +857,10 @@ class BaseCollection(ABC, Generic[EntityT]):
             note_l2_first_class(cls)
         if isinstance(cls.write_generation, WriteGeneration) or cls.negative_cache_max_age is not None:
             note_generation_class(cls)
+        if cls.tenancy.kind != "undeclared":
+            note_tenancy_class(cls)
+        if isinstance(getattr(getattr(cls, "schema", None), "name", None), str):
+            note_schema_class(cls)
 
     @classmethod
     def _refuse_unsound_l2_first(cls) -> None:
@@ -834,9 +905,9 @@ class BaseCollection(ABC, Generic[EntityT]):
     # ``type(self)._missing_nats_warned_tables = ...`` assignment in
     # :meth:`_warn_missing_nats_client_once`; declared here so the
     # attribute is typed + present on the base.
-    _missing_nats_warned_tables: ClassVar[set[str]] = set()
-    #: tables whose "runs without L2 by design" INFO line has been logged, once per process
-    _no_l2_announced_tables: ClassVar[set[str]] = set()
+    _missing_nats_warned_tables: ClassVar[frozenset[str]] = frozenset()
+    #: tables whose "runs without L2 by design" INFO line has been logged, once per process; replaced whole
+    _no_l2_announced_tables: ClassVar[frozenset[str]] = frozenset()
 
     #: this process's L1 for the table, as the registry bound it; ``None`` when it caches nowhere
     _l1: Any
@@ -847,7 +918,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         self,
         registry: CollectionRegistry,
         config: CoreConfig,
-        nats_client: NatsClient | _NatsClientFromRegistry | NoL2 | None = NATS_CLIENT_FROM_REGISTRY,
+        nats_client: KvPublisher | _NatsClientFromRegistry | NoL2 | None = NATS_CLIENT_FROM_REGISTRY,
         write_buffer: WriteBuffer | None = None,
     ) -> None:
         self._registry = registry
@@ -859,18 +930,18 @@ class BaseCollection(ABC, Generic[EntityT]):
         # as a declared decision rather than a client that went missing.
         self._no_l2_by_design = isinstance(nats_client, NoL2)
         if isinstance(nats_client, _NatsClientFromRegistry):
-            self._nats_client: NatsClient | None = registry.get_l2_client(self.table_name)
+            self._nats_client: KvPublisher | None = registry.get_l2_client(self.table_name)
         elif isinstance(nats_client, NoL2):
             self._nats_client = None
             self._announce_no_l2_once()
         else:
             self._nats_client = nats_client
-        self._kv: NatsKvBucket | None = None
+        self._kv: KvBucketLike | None = None
         # the bucket's creation time as last read from the server, with the handle it was read on:
         # read before every ordered swap, where a stale value can only be too LOW (a recreated
         # stream is younger) -- which the won swap's fresh re-read corrects and refreshes, and the
         # regressed-epoch refusal re-reads before raising. Saves one STREAM.INFO per swap.
-        self._l2_epoch_read: tuple[NatsKvBucket, datetime] | None = None
+        self._l2_epoch_read: tuple[KvBucketLike, datetime] | None = None
         self._write_buffer = write_buffer
         self._flush_strategy = FlushStrategy(config.collection_flush)
         self._flush_tables = frozenset(t.strip() for t in config.collection_flush_tables.split(",") if t.strip())
@@ -885,6 +956,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         #: this process's advances of an L2-kept write generation take turns (_advance_l2_generation)
         self._l2_generation_lock = asyncio.Lock()
         self._refuse_unsound_negative_cache()
+        self._refuse_an_unnamed_schema()
+        self._refuse_evicting_unwritten_rows()
         if self.l2_first is not None and self._nats_client is not None and self.l3_pool is None:
             raise ValueError(
                 f"{type(self).__name__} commits L2-first and has no L3 to save to: wire an L3 pool, or "
@@ -894,6 +967,28 @@ class BaseCollection(ABC, Generic[EntityT]):
             self._l1.initialize(_ABSENT_MARKER_METADATA)
         # Auto-register
         registry.register(self)
+
+    def _refuse_evicting_unwritten_rows(self) -> None:
+        """refuse a collection that defers its L3 writes over an L1 table declared ``EVICTABLE``.
+
+        A deferred write lives in L1 (and L2) until the flush lands it in L3: evicting its row would make the next
+        read fall through to L3 and answer the value before the write (Pace's stale-OK-missing-P0 rule, read as
+        "never a wrong answer"). Such a table is ``KEEP``. Checked here when the table declared its policy where it
+        is declared (``TableSchema(l1_eviction=...)``), and again on the first L1 use (:meth:`_l1_holding_table`)
+        for a table declared through ``Table.info``.
+
+        :return: nothing
+        :rtype: None
+        :raises TypeError: when the table is ``EVICTABLE`` and this collection defers its L3 writes
+        """
+        if self._l1 is None or not self._declares_deferred_l3_writes:
+            return
+        policy = policies_declared(Tier.L1).get(self.table_name)
+        if policy is not None and policy.policy is Policy.EVICTABLE:
+            raise TypeError(
+                f"{type(self).__name__} defers its L3 writes, and its L1 table {self.table_name!r} is declared "
+                f"EVICTABLE ({policy.why}): an evicted row would answer the value before its write. Declare it KEEP"
+            )
 
     def _refuse_unsound_negative_cache(self) -> None:
         """refuse, at construction, a negative-caching collection whose wiring would let a marker lie.
@@ -956,6 +1051,34 @@ class BaseCollection(ABC, Generic[EntityT]):
         return self._nats_client is not None
 
     @property
+    def l3_pool(self) -> L3Backend | None:
+        """this collection's L3, read as the raw-SQL surface (see the class's ``l3_pool`` ivar).
+
+        Held as it was given (the setter). What the registry resolves is a ``SqlL3Backend`` or another
+        :class:`~threetears.core.backends.protocol.DurableStore`; a raw pool assigned directly stays
+        raw, and the schema-backed CRUD wraps it on first use.
+
+        :return: the L3 held, or ``None`` when the collection has none
+        :rtype: L3Backend | None
+        """
+        return cast("L3Backend | None", self._l3_pool)
+
+    @l3_pool.setter
+    def l3_pool(self, pool: L3PoolLike | None) -> None:
+        """hold ``pool`` as this collection's L3, unchanged.
+
+        WHY a property: the registry hands a resolved backend, while a subclass or a test harness
+        assigns a raw asyncpg-shaped pool or a ``DurableStore`` straight here, and both run. The
+        setter states that wider type; the getter the raw-SQL surface callers reach for.
+
+        :param pool: a ``DurableStore``, a raw asyncpg-shaped pool, or ``None``
+        :ptype pool: L3PoolLike | None
+        :return: nothing
+        :rtype: None
+        """
+        self._l3_pool: L3PoolLike | None = pool
+
+    @property
     def required_l3_pool(self) -> L3Backend:
         """:attr:`l3_pool`, or a clear failure saying why it had to be there.
 
@@ -999,7 +1122,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         ...
 
     @property
-    def primary_key_columns(self) -> tuple[str, ...]:
+    def primary_key_columns(self) -> KeyColumns:
         """normalize :attr:`primary_key_column` to tuple form.
 
         single-pk subclasses declare ``primary_key_column = "foo"`` and
@@ -1572,7 +1695,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         :rtype: dict[str, Any] | None
         """
         l1 = self._l1_holding_table()
-        if l1 is None:
+        if l1 is None or self._l1_drops_running:
+            # a table drop announced and still deleting: no row of the table is served (drop_cached_table)
             return None
         row: dict[str, Any] | None = l1.select_by_id(
             self.table_name,
@@ -1657,19 +1781,25 @@ class BaseCollection(ABC, Generic[EntityT]):
             and self._registry.readable_generation_source is not None
         )
 
-    async def _current_generation(self) -> str | None:
-        """this table's write generation, or ``None`` when it cannot be read.
+    async def _current_generation(self) -> tuple[str | None, str | None]:
+        """this table's write generation, or ``None`` when it cannot be read, with why it could not.
 
-        ``None`` means no absence may be trusted or recorded this time; the caller asks L3.
+        ``None`` means no absence may be trusted or recorded this time; the caller asks L3. Why is ``None``
+        when there is no source to read (absence caching off), and said when a source could not answer: a
+        miss the caller then reads from L3 is a slow path (:data:`SLOW_NO_GENERATION_L3_READ`).
 
-        :return: the generation token, or ``None``
-        :rtype: str | None
+        :return: the generation token or ``None``, and why it could not be read or ``None``
+        :rtype: tuple[str | None, str | None]
         """
         source = self._registry.readable_generation_source
         if source is None:
-            return None
+            return None, None
         try:
-            return await source.current(self.table_name)
+            return await source.current(self.table_name), None
+        except ChangeLogKeyRefusedError as exc:
+            # a wiring error, not an outage: said at ERROR once, and the reader answers every later read at once
+            _note_refused_change_log(exc)
+            return None, "the pod may not read the table's change log"
         except GenerationUnavailableError as exc:
             # every lookup lands here while the source is down; one warning per interval says so.
             # absence of a previous warning means never warned, not a warning at time zero.
@@ -1681,13 +1811,17 @@ class BaseCollection(ABC, Generic[EntityT]):
                     "write generation unavailable; asking L3 rather than trusting a recorded absence",
                     extra={"extra_data": {"table": self.table_name, "error": str(exc)}},
                 )
-            return None
+            return None, "the write generation is unavailable (L2 down)"
 
-    async def _advance_generation(self, changed: Sequence[ChangedRow] | None) -> GenerationUnavailableError | None:
+    async def _advance_generation(
+        self, changed: Sequence[ChangedRow] | None, *, reach: WholeReach | None = None
+    ) -> GenerationUnavailableError | None:
         """advance this table's write generation after a committed write, when negative caching is on.
 
         :param changed: the rows the write changed, stored as the epoch's change; ``None`` for the whole table
         :ptype changed: Sequence[ChangedRow] | None
+        :param reach: a whole-table change's key prefixes or reason, which its record names
+        :ptype reach: WholeReach | None
         :return: the failure, for the caller to raise once the rest of the write path has run, or
             ``None`` when the generation advanced or nothing needed advancing
         :rtype: GenerationUnavailableError | None
@@ -1701,7 +1835,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         if source is None:
             return None
         try:
-            token = await advance_recording(source, self.table_name, changed)
+            token = await advance_for_write(
+                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+            )
             if token is None:
                 # a source that advanced nothing (a pod whose broker names no generation for the
                 # table). A switched-on table may write on regardless; an absence cache may not,
@@ -1715,6 +1851,37 @@ class BaseCollection(ABC, Generic[EntityT]):
             )
             return exc
         return None
+
+    @property
+    def writes_delta_files(self) -> bool:
+        """whether every commit of this collection's rows saves a delta file before it commits
+        (:mod:`~threetears.core.collections.delta_files`); only a table declared so opts in
+        (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_files`).
+
+        :return: ``False`` here: a collection with no table schema has no columns to type a file by
+        :rtype: bool
+        """
+        return False
+
+    def table_delta(self) -> TableDelta:
+        """an empty delta of this collection's table, for a transaction to record its writes in.
+
+        :return: never: see :attr:`writes_delta_files`
+        :rtype: TableDelta
+        :raises TypeError: always, here
+        """
+        raise TypeError(f"{type(self).__name__}: a collection with no table schema keeps no delta files")
+
+    @property
+    def advances_write_generation(self) -> bool:
+        """whether a commit of this collection's rows advances its table's write generation, by a generation source
+        or in L2; only such a commit uses a change record a row (:meth:`changed_row`).
+
+        :return: ``True`` when the collection is switched on (:attr:`write_generation`) or keeps its table's
+            generation in L2 (:attr:`keeps_write_generation_in_l2`)
+        :rtype: bool
+        """
+        return self._write_generation_on or self.keeps_write_generation_in_l2
 
     @property
     def _write_generation_on(self) -> bool:
@@ -1732,7 +1899,71 @@ class BaseCollection(ABC, Generic[EntityT]):
             and registry.generation_source is not None
         )
 
-    async def _bump_generation(self, changed: Sequence[ChangedRow] | None) -> _Bump:
+    def _with_tenants(self, changed: Sequence[ChangedRow] | None) -> Sequence[ChangedRow] | None:
+        """``changed`` with each row's tenant named from this table's declared tenancy (:func:`rows_with_tenants`).
+
+        :param changed: the rows, or ``None`` for the whole table
+        :ptype changed: Sequence[ChangedRow] | None
+        :return: the rows, each with its tenant
+        :rtype: Sequence[ChangedRow] | None
+        """
+        if self.tenancy.kind == "undeclared":
+            _note_undeclared_tenancy(self.table_name)
+        return rows_with_tenants(self.tenancy, changed)
+
+    def _l3_schema_named(self) -> str | None:
+        """the schema this collection's L3 writes land in, as its registry names it (``set_l3_schema``).
+
+        :return: the schema, or ``None`` when the registry names none
+        :rtype: str | None
+        """
+        registry = self.registry
+        return None if registry is None else registry.l3_schema
+
+    def _record_rows(self, changed: Sequence[ChangedRow]) -> list[ChangedRow]:
+        """``changed`` as this process records them itself (an L2-first commit): each row under its tenant.
+
+        The declared tenancy names every row's tenant: a tenant column's value, or, for a ``TENANT_BY_SCHEMA``
+        table, the schema this collection's L3 writes land in. A schema table whose registry names no schema is
+        refused, never put on ``_all``, where none of its pods read it.
+
+        :param changed: the rows
+        :ptype changed: Sequence[ChangedRow]
+        :return: the rows, each with its tenant
+        :rtype: list[ChangedRow]
+        :raises SchemaTenantUnknownError: when the table is declared per schema and the registry names no schema
+        """
+        rows = list(self._with_tenants(changed) or ())
+        if self.tenancy.kind != "schema":
+            return rows
+        schema = self._l3_schema_named()
+        if schema is None:
+            raise SchemaTenantUnknownError(_unnamed_schema_message(self.table_name))
+        return [
+            row if row.tenant is not None else row.model_copy(update={"tenant": schema_tenant(schema)}) for row in rows
+        ]
+
+    def _refuse_an_unnamed_schema(self) -> None:
+        """refuse, at construction, an agent-schema collection whose own writes would be recorded with no schema.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when the table is declared per schema, records its changes (switched on, caching
+            absences, or committing L2-first), its registry's source keeps the change log itself, and the
+            registry names no schema
+        """
+        registry = self.registry
+        if self.tenancy.kind != "schema" or registry is None or registry.l3_schema is not None:
+            return
+        recorded = (
+            isinstance(self.write_generation, WriteGeneration | L2WriteGeneration)
+            or self.negative_cache_max_age is not None
+            or self.l2_first is not None
+        )
+        if recorded and records_changes(registry.generation_source):
+            raise ValueError(_unnamed_schema_message(self.table_name))
+
+    async def _bump_generation(self, changed: Sequence[ChangedRow] | None, *, reach: WholeReach | None = None) -> _Bump:
         """advance this table's write generation once, for one commit that changed ``changed``.
 
         Only a switched-on collection advances here (:attr:`_write_generation_on`). The advance is
@@ -1752,12 +1983,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         registry = self.registry
         rows = 1 if changed is None else len(changed)
         if self.keeps_write_generation_in_l2 and registry is not None and rows >= 1:
-            return await self._advance_l2_generation(registry, changed)
+            return await self._advance_l2_generation(registry, changed, reach=reach)
         if not self._write_generation_on or registry is None or rows < 1:
             return _NO_BUMP
         shared = shared_advance_for(self.table_name)
         if shared is None:
-            return await self._advance_for_commit(registry, changed)
+            return await self._advance_for_commit(registry, changed, reach=reach)
         if not isinstance(shared.bump, _Bump):
             # the first instance of the table to settle advances it for every instance's rows
             shared.bump = await self._advance_for_commit(registry, shared.changed)
@@ -1765,7 +1996,9 @@ class BaseCollection(ABC, Generic[EntityT]):
             registry.account_generation(self.table_name, shared.bump.token)
         return shared.bump
 
-    async def _advance_for_commit(self, registry: CollectionRegistry, changed: Sequence[ChangedRow] | None) -> _Bump:
+    async def _advance_for_commit(
+        self, registry: CollectionRegistry, changed: Sequence[ChangedRow] | None, *, reach: WholeReach | None = None
+    ) -> _Bump:
         """advance this table's write generation once, for a commit that changed ``changed``.
 
         :param registry: this collection's registry, which carries a generation source
@@ -1778,11 +2011,11 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         source = registry.generation_source
         assert source is not None  # narrow: _write_generation_on
-        # read before the advance, so every mark read was committed before it and the advance covers it
-        covered = await self._marks_before_advance(registry)
         rows = 1 if changed is None else len(changed)
         try:
-            token = await advance_recording(source, self.table_name, changed)
+            token = await advance_for_write(
+                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+            )
         except GenerationNotCommittedError as exc:
             # the commit did not land (a rolled-back transaction settling): nothing to advance
             log.info(
@@ -1809,70 +2042,9 @@ class BaseCollection(ABC, Generic[EntityT]):
                 )
                 return _Bump(failure=unadvanced)
             # a source that does not say what it wrote: advanced, but nothing to stamp or count.
-            await self._clear_marks(registry, covered)
             return _NO_BUMP
         registry.account_generation(self.table_name, token)
-        await self._clear_marks(registry, covered)
         return _Bump(token=token, rows=rows)
-
-    async def _marks_before_advance(self, registry: CollectionRegistry) -> list[int]:
-        """the ids of this table's write marks committed so far, which the advance about to run covers.
-
-        Read only where the registry names the queue's schema
-        (:meth:`CollectionRegistry.set_write_marks_schema`) and this collection has L3. A read that fails
-        clears nothing: the reconciler then advances once more from those marks, as it always did.
-
-        :param registry: this collection's registry
-        :ptype registry: CollectionRegistry
-        :return: the mark ids, empty when there are none or nothing is cleared here
-        :rtype: list[int]
-        """
-        schema = registry.write_marks_schema
-        if schema is None or self.l3_pool is None:
-            return []
-        marks = f"{quote_identifier(schema)}.{quote_identifier(WRITE_MARKS_TABLE)}"
-        try:
-            # in pages of the id under the L3 rail's row cap: a busy table's marks can number more than it answers
-            rows = (
-                await read_keyset_pages(
-                    self.l3_pool,
-                    f"SELECT id FROM {marks}",
-                    ["id"],
-                    where={"table_name": self.table_name},
-                    page_size=L3_RAIL_ROW_CAP - 1,
-                )
-            ).rows
-        # prawduct:allow prawduct/broad-except -- the write committed; a mark left is drained by the reconciler
-        except Exception as exc:
-            contain(exc, log=log, what="could not read the write marks this advance covers; the reconciler drains them")
-            return []
-        return [int(row["id"]) for row in rows]
-
-    async def _clear_marks(self, registry: CollectionRegistry, covered: list[int]) -> None:
-        """delete exactly the marks this writer's advance covered, after it succeeded.
-
-        Each was committed before the advance, so the generation has moved past it, and the reconciler's
-        second advance of the table, which no follower would hear, is not made. A delete that fails, or a
-        writer that dies before it, leaves them to the reconciler, which advances once more.
-
-        :param registry: this collection's registry
-        :ptype registry: CollectionRegistry
-        :param covered: the mark ids read before the advance
-        :ptype covered: list[int]
-        :return: nothing
-        :rtype: None
-        """
-        schema = registry.write_marks_schema
-        if not covered or schema is None or self.l3_pool is None:
-            return
-        marks = f"{quote_identifier(schema)}.{quote_identifier(WRITE_MARKS_TABLE)}"
-        try:
-            await self.l3_pool.execute(f"DELETE FROM {marks} WHERE id = ANY($1::bigint[])", covered)  # noqa: S608 - the registry's schema, quoted
-        # prawduct:allow prawduct/broad-except -- the advance landed; a mark left only costs the reconciler one more advance
-        except Exception as exc:
-            contain(
-                exc, log=log, what="could not clear the write marks this advance covered; the reconciler drains them"
-            )
 
     @property
     def keeps_write_generation_in_l2(self) -> bool:
@@ -1999,12 +2171,17 @@ class BaseCollection(ABC, Generic[EntityT]):
             raise GenerationUnavailableError(f"write generation for {self.table_name!r} is malformed: {raw!r}")
         return token
 
-    async def _advance_l2_generation(self, registry: CollectionRegistry, changed: Sequence[ChangedRow] | None) -> _Bump:
+    async def _advance_l2_generation(
+        self, registry: CollectionRegistry, changed: Sequence[ChangedRow] | None, *, reach: WholeReach | None = None
+    ) -> _Bump:
         """advance this table's write generation in L2 by compare-and-swap, and store the epoch's change beside it.
 
         This process's advances of the table take turns, so its own writes never contend for the key; a
         peer's do, and lose a round to it at most. The change record goes under
         :meth:`_l2_epoch_key`, so a replica that misses the write's broadcast applies exactly its rows.
+        Rows too many for one record advance once per run
+        (:func:`~threetears.core.collections.epoch_change.changed_row_runs`), each run its own record; the
+        write's generation is the last.
 
         :param registry: this collection's registry, which accounts for the advance
         :ptype registry: CollectionRegistry
@@ -2015,18 +2192,25 @@ class BaseCollection(ABC, Generic[EntityT]):
         :rtype: _Bump
         """
         rows = 1 if changed is None else len(changed)
+        token = ""
         try:
-            async with self._l2_generation_lock:
-                token = await self._advance_l2_generation_key()
+            runs: list[list[ChangedRow] | None] = (
+                [None] if changed is None else list(changed_row_runs(self.table_name, changed))
+            )
             kv = await self._ensure_kv()
             if kv is None:
                 raise KvError(f"{self.table_name}: no L2 client to keep the epoch's change in")
-            await kv.put(
-                key=self._l2_epoch_key(token),
-                value=epoch_change_record(self.table_name, token, changed),
-                ttl=EPOCH_CHANGE_MAX_AGE,
-            )
-        except (KvError, ConcurrentModificationError) as exc:
+            for run in runs:
+                async with self._l2_generation_lock:
+                    token = await self._advance_l2_generation_key()
+                await kv.put(
+                    key=self._l2_epoch_key(token),
+                    value=epoch_change_record(self.table_name, token, run, reach=reach if run is None else None),
+                    ttl=EPOCH_CHANGE_MAX_AGE,
+                )
+                # each run's advance is this registry's own: it needs no broadcast to be counted
+                registry.account_generation(self.table_name, token)
+        except (KvError, ConcurrentModificationError, GenerationUnavailableError) as exc:
             failure = GenerationUnavailableError(
                 f"write generation for {self.table_name!r} could not be advanced in L2: {exc}"
             )
@@ -2036,7 +2220,6 @@ class BaseCollection(ABC, Generic[EntityT]):
                 extra={"extra_data": {"table": self.table_name, "rows": rows, "error": str(exc)}},
             )
             return _Bump(failure=failure)
-        registry.account_generation(self.table_name, token)
         return _Bump(token=token, rows=rows)
 
     async def _advance_l2_generation_key(self) -> str:
@@ -2055,7 +2238,8 @@ class BaseCollection(ABC, Generic[EntityT]):
             entry = await kv.get_entry(key=key)
             parts = None if entry is None else split_generation_token(entry[0].decode("utf-8", errors="replace"))
             if parts is None:
-                # none yet, or a value no follower can count: a new incarnation, so every follower drops
+                # none yet, or a value no follower can count: a new incarnation, which every follower
+                # past its first sight judges REPLACED and is behind on
                 written = f"{uuid7()}:1"
             else:
                 written = f"{parts[0]}:{parts[1] + 1}"
@@ -2068,7 +2252,9 @@ class BaseCollection(ABC, Generic[EntityT]):
             await asyncio.sleep(random.uniform(0, _CAS_RETRY_BACKOFF_SECONDS))  # noqa: S311 - jitter, not security
         raise ConcurrentModificationError(self.table_name, key, datetime.min)
 
-    async def _bump_after_commit(self, changed: Sequence[ChangedRow] | None) -> _Bump:
+    async def _bump_after_commit(
+        self, changed: Sequence[ChangedRow] | None, *, reach: WholeReach | None = None
+    ) -> _Bump:
         """advance the generation after one commit to L3, on the paths that always have.
 
         :meth:`save_entity` and :meth:`l2_cas_mutate` advanced the generation for a collection
@@ -2077,13 +2263,100 @@ class BaseCollection(ABC, Generic[EntityT]):
 
         :param changed: the rows the commit changed; ``None`` when it changed the whole table
         :ptype changed: Sequence[ChangedRow] | None
+        :param reach: for a whole-table change, the key prefixes it reached or its reason (an operator's reset): its
+            epoch record names them, so a follower reads only those prefixes, or the table as on a first start
+        :ptype reach: WholeReach | None
         :return: what the advance came to; for a collection not switched on, at most a failure
         :rtype: _Bump
         """
-        if self._write_generation_on or self.keeps_write_generation_in_l2:
-            return await self._bump_generation(changed)
-        failure = await self._advance_generation(changed)
+        if self.advances_write_generation:
+            return await self._bump_generation(changed, reach=reach)
+        failure = await self._advance_generation(changed, reach=reach)
         return _NO_BUMP if failure is None else _Bump(failure=failure)
+
+    @asynccontextmanager
+    async def _write_heard(
+        self,
+        entity_ids: Sequence[Any],
+        rows: Sequence[dict[str, Any] | None],
+        *,
+        cascaded: Sequence[CascadedRows] = (),
+    ) -> AsyncIterator[None]:
+        """send a write naming its rows (:meth:`_naming_changed`), and when it raises with its outcome unknown, announce
+        every row it may have written before the error goes on.
+
+        The one place a write on the collection's own pool (one statement, or a transaction of its own) is heard
+        however it ended: a statement or ``COMMIT`` whose reply never came (a dropped connection, a timeout, a
+        cancellation) may have landed, and the caller, raising, never reaches the announcement it makes after a write
+        returns. So each row is evicted from L1 and L2 and announced in one advance of the table
+        (:meth:`invalidate_cache_many`), and every row a delete's foreign-key actions reached through its own collection
+        (``announce_delete_cascade``), shielded from a cancellation, and the write's own error raised after. A spurious
+        announcement costs a reader one re-read; a missed one leaves every pod serving what L3 no longer holds (every
+        epoch heard). A write the database refused with its own error
+        (:func:`~threetears.core.collections.caller_transaction.outcome_known`) did not land and announces nothing. A failure to announce is logged and the write's error raised: it is the caller's.
+
+        A write joined to a caller's transaction needs none of this: it is enrolled there before it is sent, and
+        settled however the transaction ends (:class:`~threetears.core.collections.caller_transaction.CallerTransaction`).
+
+        :param entity_ids: the keys the write may change, pk values or tuples in declared order
+        :ptype entity_ids: Sequence[Any]
+        :param rows: the row each key's write saw, for its invalidation columns (None where none was seen)
+        :ptype rows: Sequence[dict[str, Any] | None]
+        :param cascaded: the rows of other tables the write reaches (a stamped delete's foreign-key actions)
+        :ptype cascaded: Sequence[CascadedRows]
+        :return: the block's context
+        :rtype: AsyncIterator[None]
+        """
+        with self._naming_changed([self.changed_row(key, row) for key, row in zip(entity_ids, rows, strict=True)]):
+            try:
+                yield
+            # BaseException, not Exception: a cancelled write's outcome is as unknown as a dropped connection's
+            except BaseException as error:  # prawduct:allow prawduct/broad-except -- announced, then re-raised
+                if not outcome_known(error):
+                    await asyncio.shield(self._announce_unknown_outcome(entity_ids, rows, cascaded, error))
+                raise
+
+    async def _announce_unknown_outcome(
+        self,
+        entity_ids: Sequence[Any],
+        rows: Sequence[dict[str, Any] | None],
+        cascaded: Sequence[CascadedRows],
+        error: BaseException,
+    ) -> None:
+        """announce every row a write whose outcome is unknown may have written (:meth:`_write_heard`); a failure to is
+        logged, never raised over the write's own error.
+
+        :param entity_ids: the write's keys
+        :ptype entity_ids: Sequence[Any]
+        :param rows: the row each key's write saw
+        :ptype rows: Sequence[dict[str, Any] | None]
+        :param cascaded: the rows of other tables it reached
+        :ptype cascaded: Sequence[CascadedRows]
+        :param error: what the write raised
+        :ptype error: BaseException
+        :return: nothing
+        :rtype: None
+        """
+        log.warning(
+            "a write's outcome is unknown; every row it may have written is announced",
+            extra={
+                "extra_data": {"table": self.table_name, "rows": len(entity_ids), "error": f"{type(error).__name__}"}
+            },
+        )
+        try:
+            await self.invalidate_cache_many(list(entity_ids), rows=list(rows))
+            if cascaded:
+                await announce_delete_cascade(self, cascaded)
+        except (
+            Exception
+        ) as failure:  # prawduct:allow prawduct/broad-except -- contained; the write's own error is raised
+            contain(
+                failure,
+                log=log,
+                what="a write whose outcome is unknown could not be announced in full; the write's own error is raised",
+                extra={"table": self.table_name, "error": f"{type(error).__name__}"},
+                level="error",
+            )
 
     def _naming_changed(self, rows: Sequence[ChangedRow]) -> AbstractContextManager[None]:
         """name ``rows`` on every L3 write request made inside the block (``CHANGED_ROWS_FIELD``).
@@ -2116,7 +2389,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         values = entity_id if isinstance(entity_id, tuple) else (entity_id,)
         registry = self.registry
         return ChangedRow(
-            ids=[str(value) for value in values],  # convert at border: epoch change record pk values
+            ids=[key_text(value) for value in values],  # convert at border: epoch change record pk values
             l2_current_scope=registry.kv_key_scope if l2_key_current and registry is not None else None,
             columns=self._invalidation_values(row),
         )
@@ -2134,7 +2407,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             return None
         return {
             # convert at border: invalidation wire-envelope column values
-            column: None if row[column] is None else str(row[column])
+            column: None if row[column] is None else key_text(row[column])
             for column in self.invalidation_columns
             if column in row
         }
@@ -2166,7 +2439,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: the key
         :rtype: str
         """
-        body = "\x1f".join(str(v) for v in self.normalize_pk(entity_id))
+        body = "\x1f".join(key_text(v) for v in self.normalize_pk(entity_id))
         return f"{self.table_name}.{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
 
     def _l1_marker_matches(self, entity_id: Any, generation: str) -> bool:
@@ -2185,13 +2458,13 @@ class BaseCollection(ABC, Generic[EntityT]):
         if self._l1 is None:
             return False
         self._drop_markers_of_moved_generations(generation)
-        key = (self._absent_marker_key(entity_id),)
-        row = self._l1.select_by_id(_ABSENT_MARKER_TABLE, key, ("key",))
+        key = (self.table_name, self._absent_marker_key(entity_id))
+        row = self._l1.select_by_id(_ABSENT_MARKER_TABLE, key, _ABSENT_MARKER_PK)
         if row is None:
             return False
         if row["generation"] == generation and time.monotonic() < float(row["deadline"]):
             return True
-        self._l1.delete_by_id(_ABSENT_MARKER_TABLE, key, ("key",))
+        self._l1.delete_by_id(_ABSENT_MARKER_TABLE, key, _ABSENT_MARKER_PK)
         return False
 
     def _drop_markers_of_moved_generations(self, generation: str) -> None:
@@ -2208,11 +2481,21 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         if self._l1 is None or generation == self._marker_generation:
             return
-        dead = self._l1.execute_query(
-            f"SELECT key FROM {_ABSENT_MARKER_TABLE} WHERE table_name = ? AND generation != ?",
-            (self.table_name, generation),
+        # the table's markers by their key's prefix, a page a statement (``keyed.keyset_rows`` over the L1)
+        dead = run_inline(
+            keyed.keyset_rows(
+                inline_l1(self._l1),
+                _ABSENT_MARKER_TABLE,
+                columns=["key"],
+                by={"table_name": self.table_name},
+                order=[Sort("key", cast=None)],
+                where=[Fragment('t."generation" != $1', (generation,))],
+                page=_ABSENT_MARKER_TRIM,
+            )
         )
-        self._l1.delete_many_by_id(_ABSENT_MARKER_TABLE, [(row["key"],) for row in dead], ("key",))
+        self._l1.delete_many_by_id(
+            _ABSENT_MARKER_TABLE, [(self.table_name, row["key"]) for row in dead], _ABSENT_MARKER_PK
+        )
         self._marker_generation = generation
 
     def _write_l1_marker(self, entity_id: Any, generation: str) -> None:
@@ -2236,15 +2519,20 @@ class BaseCollection(ABC, Generic[EntityT]):
                 "generation": generation,
                 "deadline": time.monotonic() + self.negative_cache_max_age.total_seconds(),
             },
-            "key",
+            _ABSENT_MARKER_PK,
         )
         self._hold_markers_to_the_cap()
 
     def _hold_markers_to_the_cap(self) -> None:
         """drop this table's oldest recorded absences past :attr:`negative_cache_max_entries`.
 
-        Oldest by when the marker was first recorded (the row's insertion order), so a flood of
-        distinct keys keeps the newest and never grows the table past the cap.
+        Oldest by when the marker was first recorded (the row's insertion order, SQLite's rowid), so a flood of
+        distinct keys keeps the newest and never grows the table past the cap. The table's markers are counted by its
+        key prefix to the cap plus the most one write removes (``keyed.count_at_most``), and the oldest past the cap
+        are read by rowid, a page of them (``keyed.keyset_page``), and go; a write adds one at a time, so a pass at
+        the cap finds one. It read them with ``ORDER BY rowid DESC ... OFFSET cap`` before (2026-11-14, no-whole-reads
+        drive), which sorted every marker of the table by rowid on each write; the bounded count walks the key's
+        index and stops at the bound.
 
         :return: None
         :rtype: None
@@ -2252,17 +2540,33 @@ class BaseCollection(ABC, Generic[EntityT]):
         if self._l1 is None:
             return
         cap = type(self).negative_cache_max_entries
-        counted = self._l1.execute_query(
-            f"SELECT COUNT(*) AS n FROM {_ABSENT_MARKER_TABLE} WHERE table_name = ?", (self.table_name,)
+        db = inline_l1(self._l1)
+        held = run_inline(
+            keyed.count_at_most(
+                db,
+                _ABSENT_MARKER_TABLE,
+                at_most=cap + _ABSENT_MARKER_TRIM,
+                order=list(_ABSENT_MARKER_PK),
+                by={"table_name": self.table_name},
+            )
         )
-        excess = int(counted[0]["n"]) - cap if counted else 0
-        if excess <= 0:
+        over = min(held.count - cap, _ABSENT_MARKER_TRIM)
+        if over < 1:
             return
-        oldest = self._l1.execute_query(
-            f"SELECT key FROM {_ABSENT_MARKER_TABLE} WHERE table_name = ? ORDER BY rowid LIMIT {excess:d}",
-            (self.table_name,),
-        )
-        self._l1.delete_many_by_id(_ABSENT_MARKER_TABLE, [(row["key"],) for row in oldest], ("key",))
+        past = run_inline(
+            keyed.keyset_page(
+                db,
+                _ABSENT_MARKER_TABLE,
+                columns=["rowid", "key"],
+                by={"table_name": self.table_name},
+                order=[Sort("rowid", cast=None)],
+                limit=over,
+            )
+        ).rows
+        if past:
+            self._l1.delete_many_by_id(
+                _ABSENT_MARKER_TABLE, [(self.table_name, row["key"]) for row in past], _ABSENT_MARKER_PK
+            )
 
     def _clear_l1_marker(self, entity_id: Any) -> None:
         """drop this pod's L1 absent-marker for ``entity_id``, if it holds one.
@@ -2274,7 +2578,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         if self._l1 is None or not self._negative_cache_active:
             return
-        self._l1.delete_by_id(_ABSENT_MARKER_TABLE, (self._absent_marker_key(entity_id),), ("key",))
+        self._l1.delete_by_id(
+            _ABSENT_MARKER_TABLE, (self.table_name, self._absent_marker_key(entity_id)), _ABSENT_MARKER_PK
+        )
 
     def scan_ticket(self) -> ScanReadTicket:
         """take the ticket a scan caches its rows under; take it before the scan's first await.
@@ -2366,21 +2672,21 @@ class BaseCollection(ABC, Generic[EntityT]):
         return True
 
     @property
-    def _l1_fence(self) -> _L1Fence:
-        """this collection's in-process ordering of L1 writes per key (:class:`_L1Fence`).
+    def _l1_fence(self) -> L1Fence:
+        """this collection's in-process ordering of L1 writes per key (:class:`L1Fence`).
 
         Made on first use rather than in ``__init__``: a harness may assemble an instance without
         running ``__init__`` and still drive the write paths, and they must order their L1 writes
         all the same.
 
         :return: the fence
-        :rtype: _L1Fence
+        :rtype: L1Fence
         """
         fence = self.__dict__.get("_l1_fence_state")
         if fence is None:
-            fence = _L1Fence()
+            fence = L1Fence()
             self.__dict__["_l1_fence_state"] = fence
-        result: _L1Fence = fence
+        result: L1Fence = fence
         return result
 
     def _fence_key(self, entity_id: Any) -> tuple[str, ...]:
@@ -2394,7 +2700,27 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: the pk values' string forms, in declared order
         :rtype: tuple[str, ...]
         """
-        return tuple(str(value) for value in self.normalize_pk(entity_id))
+        return tuple(key_text(value) for value in self.normalize_pk(entity_id))
+
+    async def evict_many_from_cache(self, entity_ids: Sequence[Any]) -> bool:
+        """remove many rows from the L1 cache only, in one eviction: :meth:`evict_from_cache_sync` for every key at
+        once.
+
+        The receiving half of a commit's many keys (an epoch's delta file, a peer's broadcast of many rows,
+        :meth:`CollectionRegistry._evict_collection_keys`): every key reaches the fence before the one delete, so a read
+        in flight caches nothing the eviction overtook; from :attr:`L1_EVICT_OFF_LOOP_KEYS` keys the work runs on
+        threads (:meth:`_evict_l1_many_off_loop`). Why: a key at a time cost the serving process a Python call chain a
+        key (707,699 over a 12-run LSF load, reports evidence-2026-12-01-lsf-load).
+
+        :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
+        :ptype entity_ids: Sequence[Any]
+        :return: ``True`` when L1 was present and the rows (if any) were deleted; ``False`` when L1 is absent
+        :rtype: bool
+        """
+        if self._l1 is None:
+            return False
+        await self._evict_l1_many_off_loop(entity_ids)
+        return True
 
     def _l1_holding_table(self) -> Any:
         """this collection's L1, while it holds the collection's table; ``None`` until then.
@@ -2412,6 +2738,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         l1 = self._l1
         has_table = getattr(l1, "has_table", None)
         if l1 is None or has_table is None or has_table(self.table_name):
+            if l1 is not None and not self.__dict__.get("_l1_policy_checked"):
+                self.__dict__["_l1_policy_checked"] = True
+                self._refuse_evicting_unwritten_rows()
             return l1
         if not self.__dict__.get("_l1_table_absence_said"):
             self.__dict__["_l1_table_absence_said"] = True
@@ -2453,8 +2782,11 @@ class BaseCollection(ABC, Generic[EntityT]):
         if not entity_ids:
             return
         fence = self._l1_fence
-        for entity_id in entity_ids:
-            fence.changed(self._fence_key(entity_id))
+        if fence.watched:
+            fence.changed_many(self._packed_fence_keys(entity_ids), len(entity_ids))
+        else:
+            # nothing held to be overtaken: the count is all a change leaves, so no key's text is made
+            fence.changed_many(packed_keys.NO_KEYS, len(entity_ids))
         try:
             l1 = self._l1_holding_table()
             if l1 is not None:
@@ -2473,7 +2805,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         A commit of thousands of rows settles them in one delete, which held the event loop for its
         whole length (cobalt prod reports pods, 2026-11-06). So the keys' fence forms are made, and
         the rows deleted, on a worker thread; the fence hears every key on the loop before the
-        delete starts, and every listener hears every key after it ends, also when it fails. Both
+        delete starts, and every listener hears every key after it ends, also when it fails, in order
+        on the loop with the loop's other work let run between stretches (:func:`called_in_turns`). Both
         L1 backends are built for any thread: SQLite gives each thread its own connection to the one
         in-memory database, DuckDB writes under its own lock. A cancel waits for the eviction to
         finish and is raised after, so a cancel never leaves L1 holding a row a commit replaced.
@@ -2497,27 +2830,79 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: nothing
         :rtype: None
         """
-        fence_keys = await asyncio.to_thread(self._fence_keys, entity_ids)
         fence = self._l1_fence
-        for fence_key in fence_keys:
-            fence.changed(fence_key)
+        if fence.watched:
+            fence_keys = await asyncio.to_thread(self._packed_fence_keys, entity_ids, asyncio.get_running_loop())
+            # every key fenced at once (no await): one change recorded, its keys one packed batch, none walked
+            fence.changed_many(fence_keys, len(entity_ids))
+        else:
+            # nothing held to be overtaken, checked and counted with no await between: the count is all a change
+            # leaves (L1Fence._record), so no key's text is made. Why: made anyway, a key's text a key twice a write
+            # (the save's eviction, then the settle's) was 1.44 M _fence_key calls and 11 s of the serving process's
+            # CPU in a 12-run LSF load of 722,000 rows (reports evidence-2026-12-01-lsf-load)
+            fence.changed_many(packed_keys.NO_KEYS, len(entity_ids))
         try:
             l1 = self._l1_holding_table()
             if l1 is not None:
                 await asyncio.to_thread(self._delete_l1_rows, l1, entity_ids)
         finally:
-            for entity_id in entity_ids:
-                self._l1_changed(entity_id)
+            # a call a key only when something listens: with none, 33,786 keys held the loop 2-3 ms for nothing. With
+            # listeners, still on the loop, as they are promised, but with the loop's other work let run between
+            # stretches: 33,786 keys heard by a scope snapshot's two holders held it 5-6 ms in one (2026-11-16)
+            if getattr(self, "_l1_change_listeners", ()):
+                await called_in_turns(entity_ids, self._l1_changed)
 
-    def _fence_keys(self, entity_ids: Sequence[Any]) -> list[tuple[str, ...]]:
-        """every key's :meth:`_fence_key`, in order; pure, so a thread may make them.
+    async def _changed_rows_off_loop(
+        self, entity_ids: Sequence[Any], rows: Sequence[dict[str, Any] | None]
+    ) -> list[ChangedRow]:
+        """every key's :meth:`changed_row`, in order; from :attr:`L1_EVICT_OFF_LOOP_KEYS` keys made on a worker thread.
+
+        One change record a key, with each key value's text: 33,786 of them held the loop for tens of milliseconds
+        at a commit (the WD2 bench, 2026-11-16). Pure, so a thread may make them.
 
         :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
         :ptype entity_ids: Sequence[Any]
-        :return: the fence keys
-        :rtype: list[tuple[str, ...]]
+        :param rows: the row each write saw, in the order of ``entity_ids``, or ``None`` in a key's place
+        :ptype rows: Sequence[dict[str, Any] | None]
+        :return: the change records
+        :rtype: list[ChangedRow]
         """
-        return [self._fence_key(entity_id) for entity_id in entity_ids]
+        if len(entity_ids) < self.L1_EVICT_OFF_LOOP_KEYS:
+            return self._changed_rows(entity_ids, rows)
+        return await asyncio.to_thread(self._changed_rows, entity_ids, rows)
+
+    def _changed_rows(self, entity_ids: Sequence[Any], rows: Sequence[dict[str, Any] | None]) -> list[ChangedRow]:
+        """every key's :meth:`changed_row`, in order (:meth:`_changed_rows_off_loop`).
+
+        :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
+        :ptype entity_ids: Sequence[Any]
+        :param rows: the row each write saw, in the order of ``entity_ids``, or ``None`` in a key's place
+        :ptype rows: Sequence[dict[str, Any] | None]
+        :return: the change records
+        :rtype: list[ChangedRow]
+        """
+        return [self.changed_row(entity_id, row) for entity_id, row in zip(entity_ids, rows, strict=True)]
+
+    def _packed_fence_keys(self, entity_ids: Sequence[Any], loop: asyncio.AbstractEventLoop | None = None) -> str:
+        """every key's :meth:`_fence_key` text, as one packed key batch for :meth:`L1Fence.changed_many`; pure, for a
+        thread, which takes turns with the caller's loop (33,786 keys' texts made at once held it 15 ms at a time under
+        the default switch interval, the WD2 bench, 2026-11-16). Each text lives only until the batch is joined.
+
+        :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
+        :ptype entity_ids: Sequence[Any]
+        :param loop: the caller's event loop, handed the thread's turns; None off any loop
+        :ptype loop: asyncio.AbstractEventLoop | None
+        :return: the keys' packed batch
+        :rtype: str
+        """
+        # made in Arrow where every key is text or an integer (a key a Python call cost 11 s over a 722,000-row LSF load,
+        # reports evidence-2026-12-01-lsf-load); a key at a time for any other, exactly as before
+        batch = packed_entity_keys(entity_ids, len(self.primary_key_columns))
+        if batch is not None:
+            return batch
+        turns = LoopTurns(loop)
+        texts = [packed_keys.key_text(self._fence_key(entity_id)) for entity_id in stepped(entity_ids, turns)]
+        return packed_keys.packed(texts)
 
     def _delete_l1_rows(self, l1: Any, entity_ids: Sequence[Any]) -> None:
         """delete ``entity_ids``' rows from ``l1`` in one backend write; blocking (:meth:`_evict_l1_many_off_loop`).
@@ -2576,6 +2961,8 @@ class BaseCollection(ABC, Generic[EntityT]):
             l1.upsert(self.table_name, row, primary_key)
         except NonFiniteNumericError as exc:
             l1.delete_by_id(self.table_name, self.normalize_pk(entity_id), primary_key)
+            # no L1 copy: every read of the row is served from L3
+            slow_path(SLOW_NON_FINITE_NUMERIC_L3_READ, 1, "a row holds a NUMERIC value an exact L1 cannot hold")
             if not self.__dict__.get("_logged_non_finite_numeric"):
                 self.__dict__["_logged_non_finite_numeric"] = True
                 log.warning(
@@ -2603,8 +2990,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         del row
         return False
 
-    async def _cache_read_in_l1(self, row: dict[str, Any], ticket: _KeyTicket) -> None:
-        """keep a row a read returned in L1 while it is still the newest this process knows (:class:`_L1Fence`).
+    async def _cache_read_in_l1(self, row: dict[str, Any], ticket: KeyTicket) -> None:
+        """keep a row a read returned in L1 while it is still the newest this process knows (:class:`L1Fence`).
 
         On the event loop, the check and the write with no await between, unless
         :meth:`_keeps_off_loop` says the row is written on a worker thread: then it is written
@@ -2616,7 +3003,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :param row: the row the read returned
         :ptype row: dict[str, Any]
         :param ticket: the read's ticket on the key, taken before its first await
-        :ptype ticket: _KeyTicket
+        :ptype ticket: KeyTicket
         :return: nothing
         :rtype: None
         """
@@ -2645,7 +3032,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         with self._l1_fence.watching(self._fence_key(entity_id), writing=False) as ticket:
             await _to_completion(self._l1_keep_on_threads(row, ticket))
 
-    async def _l1_keep_on_threads(self, row: dict[str, Any], ticket: _KeyTicket) -> None:
+    async def _l1_keep_on_threads(self, row: dict[str, Any], ticket: KeyTicket) -> None:
         """write ``row`` into L1 on a worker thread, then delete it again, on one, if the key moved on meanwhile.
 
         Only for a row :meth:`_keeps_off_loop` answers ``True`` for. The eviction or write that
@@ -2655,7 +3042,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :param row: the row
         :ptype row: dict[str, Any]
         :param ticket: a ticket on the key, taken when the copy was still the newest
-        :ptype ticket: _KeyTicket
+        :ptype ticket: KeyTicket
         :return: nothing
         :rtype: None
         """
@@ -2690,7 +3077,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         :meth:`_evict_l1_many`, so a listener here hears each change. It runs synchronously inside the
         change, on the event loop, and must not raise. A row a collection keeps off the loop
         (:meth:`_keeps_off_loop`, a large answer) is written on a worker thread; its listeners run on
-        the loop once that write, and any delete of a copy an eviction overtook, has finished.
+        the loop once that write, and any delete of a copy an eviction overtook, has finished. An
+        eviction of many keys on threads (:meth:`_evict_l1_many_off_loop`) calls it a key at a time, in
+        order, after the delete, and lets the loop's other work run between stretches of those calls.
 
         :param listener: called with the row's key (pk value, or tuple of pk values)
         :ptype listener: Callable[[Any], None]
@@ -2719,7 +3108,7 @@ class BaseCollection(ABC, Generic[EntityT]):
 
     L2_BUCKET_SUFFIX = "collections"
 
-    async def _ensure_kv(self) -> NatsKvBucket | None:
+    async def _ensure_kv(self) -> KvBucketLike | None:
         """lazily resolve and cache the JetStream KV bucket for L2.
 
         the new wrapper KV API lives on :class:`NatsKvBucket`, not on
@@ -2737,7 +3126,7 @@ class BaseCollection(ABC, Generic[EntityT]):
 
         :return: ready bucket handle, or ``None`` when no NATS client
             was supplied
-        :rtype: NatsKvBucket | None
+        :rtype: KvBucketLike | None
         :raises KvError: when bucket binding fails (does NOT swallow
             -- API drift / config errors must surface, not warn)
         """
@@ -2837,7 +3226,7 @@ class BaseCollection(ABC, Generic[EntityT]):
                 f"registry.configure(kv_key_scope=threetears.nats.kv_key_scope_for(...))"
             )
         pk_values = self.normalize_pk(entity_id)
-        body = "_".join(str(v) for v in pk_values)
+        body = "_".join(key_text(v) for v in pk_values)
         if not _KV_KEY_GRAMMAR.match(body):
             body = hashlib.sha256(body.encode("utf-8")).hexdigest()
         return f"{scope}.{self.table_name}.{body}"
@@ -2940,20 +3329,101 @@ class BaseCollection(ABC, Generic[EntityT]):
         """decode one L2 value of this collection: a row, or an absent-marker.
 
         The one decoder every read of a collection key goes through, so an absent-marker is never
-        handed to a subclass :meth:`deserialize` that has no idea what it is.
+        handed to a subclass :meth:`deserialize` that has no idea what it is, and an entry of another
+        shape (:mod:`~threetears.core.collections.l2_shape`) is never handed to it as this one's.
+
+        An entry whose shape tag is not this collection's -- an older release's, which carries none, or
+        another shape's -- is counted and raised as :class:`L2ShapeMismatch`, a
+        :class:`CorruptCacheEntry`: every read treats it as a miss, reads L3, and replaces the entry at
+        the revision it read. Except where L2 is this table's record (:attr:`l2_first`): a committed row
+        there exists nowhere else until the saver carries it, so it is counted and decoded as it is,
+        never read as "no row" (which the saver would turn into a delete from L3).
 
         :param raw: the stored bytes
         :ptype raw: bytes
         :return: the rehydrated row, or the marker
         :rtype: dict[str, Any] | _AbsentMarker
         :raises CorruptCacheEntry: when a row, or a marker's generation, cannot be decoded
+        :raises L2ShapeMismatch: when the entry is not this collection's shape
         """
         if raw.startswith(_ABSENT_MARKER_PREFIX):
             try:
                 return _AbsentMarker(generation=raw[len(_ABSENT_MARKER_PREFIX) :].decode("utf-8"))
             except UnicodeDecodeError as exc:
                 raise CorruptCacheEntry(self.table_name, "absent-marker generation", raw) from exc
-        return self.decode_row(raw)
+        header = self._l2_shape_header
+        if raw.startswith(header):
+            return self.decode_row(raw[len(header) :])
+        count_shape_mismatch(self.table_name)
+        if self.l2_first is None:
+            raise L2ShapeMismatch(self.table_name, raw)
+        return self.decode_row(without_shape_header(raw))
+
+    def decode_l2_entry(self, raw: bytes) -> dict[str, Any] | None:
+        """decode one L2 entry of this collection back to its row: :meth:`encode_l2_entry` reversed.
+
+        :param raw: the stored bytes
+        :ptype raw: bytes
+        :return: the row; ``None`` for a recorded absence
+        :rtype: dict[str, Any] | None
+        :raises L2ShapeMismatch: when the entry is not this collection's shape (an older release's, or
+            another shape's)
+        :raises CorruptCacheEntry: when it cannot be decoded
+        """
+        decoded = self._decode_l2_value(raw)
+        return None if isinstance(decoded, _AbsentMarker) else decoded
+
+    @property
+    def _l2_shape_header(self) -> bytes:
+        """the prefix every L2 entry of this collection opens with (:func:`shape_header`), built once.
+
+        :return: the header
+        :rtype: bytes
+        """
+        header: bytes | None = getattr(self, "_l2_shape_header_held", None)
+        if header is None:
+            header = shape_header(shape_digest(self._l2_shape_inputs()))
+            self._l2_shape_header_held = header
+        return header
+
+    def _l2_shape_inputs(self) -> dict[str, Any]:
+        """what this collection's L2 shape tag covers (:mod:`~threetears.core.collections.l2_shape`).
+
+        A collection over a :class:`~threetears.core.collections.schema_backed.TableSchema` takes the
+        schema's own digest (:attr:`TableSchema.l2_shape`: columns, key, row epoch, moves, codec). One
+        with none -- an L1+L2-only or hand-written collection -- takes what it declares: its key, its
+        :attr:`datetime_columns`, its :attr:`l2_shape_columns` where it names them, and the codec
+        version. Either way :attr:`l2_shape_version` is in it, the constant a class with its own
+        :meth:`serialize` raises when that codec changes what its bytes mean.
+
+        :return: the inputs, JSON-able
+        :rtype: dict[str, Any]
+        """
+        schema_shape = getattr(getattr(self, "schema", None), "l2_shape", None)
+        if isinstance(schema_shape, bytes):
+            return {"schema": schema_shape.hex(), "version": self.l2_shape_version}
+        return {
+            "codec": L2_CODEC_VERSION,
+            "version": self.l2_shape_version,
+            "key": list(self.primary_key_columns),
+            "datetimes": sorted(self.datetime_columns),
+            "columns": [list(column) for column in self.l2_shape_columns],
+        }
+
+    def encode_l2_entry(self, data: dict[str, Any]) -> bytes:
+        """encode one row as this collection's L2 entry: its shape header, then its codec's bytes.
+
+        The one encoder every L2 write of a row goes through, so every entry carries the tag
+        :meth:`decode_l2_entry` checks: the L2 codec's boundary, as :meth:`serialize` is the row
+        codec's. Anything that puts a row of this collection into L2 by hand (a tool, a test's seed)
+        writes this, never :meth:`serialize`'s bytes, which every read ignores as another shape's.
+
+        :param data: the row
+        :ptype data: dict[str, Any]
+        :return: the entry
+        :rtype: bytes
+        """
+        return self._l2_shape_header + self.serialize(self._normalise_datetimes_for_write(data))
 
     def _decodes_off_loop(self, raw: bytes) -> bool:
         """whether a read decodes the L2 value ``raw`` on a worker thread rather than on the event loop.
@@ -2996,6 +3466,18 @@ class BaseCollection(ABC, Generic[EntityT]):
     #: body (``tests/enforcement/test_l2_only_collections_declare_their_store.py``).
     l2_is_the_store: bool = False
 
+    #: the version of this class's own L2 codec, in its shape tag (:mod:`~threetears.core.collections.l2_shape`).
+    #:
+    #: ``0`` by default. A class that writes its own :meth:`serialize` / :meth:`deserialize` raises it when that
+    #: codec changes what its bytes mean (a field renamed, a value re-encoded) and nothing it declares changed: every
+    #: entry an older release wrote then reads as a miss and is refilled, with no cache clear.
+    l2_shape_version: ClassVar[int] = 0
+
+    #: the columns, ``(name, type)`` in order, of a collection with no
+    #: :class:`~threetears.core.collections.schema_backed.TableSchema`, for its shape tag. A collection over a schema
+    #: leaves it empty: its schema's columns are in the tag already.
+    l2_shape_columns: ClassVar[tuple[tuple[str, str], ...]] = ()
+
     async def _save_to_l2(self, entity_id: Any, data: dict[str, Any]) -> bool:
         """write entity payload to the L2 NATS KV bucket.
 
@@ -3027,7 +3509,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             if kv is None:
                 return False
             key = self.l2_key(entity_id)
-            value = self.serialize(self._normalise_datetimes_for_write(data))
+            value = self.encode_l2_entry(data)
             lifetime = self._l2_entry_lifetime(data)
             # the keyword is sent only when this table declares an expiry, so the call a
             # non-expiring collection makes is exactly the call it has always made -- a bucket
@@ -3129,6 +3611,17 @@ class BaseCollection(ABC, Generic[EntityT]):
             )
             return False
 
+    def evicts_l2(self) -> bool:
+        """whether :meth:`delete_l2_entry` may delete anything here, asked once for many keys: a collection with no L3,
+        an L2-first one, or one given no NATS client (whose L2 bucket :meth:`_ensure_kv` resolves to none) deletes
+        none, so a receiver of many keys makes no key's call. Exactly the conditions under which
+        :meth:`delete_l2_entry` returns before any I/O; with a client, each key's call runs as it always has.
+
+        :return: ``True`` when a key's entry may be held
+        :rtype: bool
+        """
+        return self.l3_pool is not None and not self.writes_l2_first and self._nats_client is not None
+
     async def delete_l2_entry(self, entity_id: Any) -> bool:
         """evict this pod's OWN scoped L2 entry for one pk, when one exists.
 
@@ -3160,6 +3653,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         re-caching anything, and a peer principal's copy is its own truth rather than a stale
         view of somebody else's.
 
+        **A no-op on an L2-first collection too**, for the same reason: its writes commit in L2
+        (:mod:`~threetears.core.collections.l2_first`), so its L2 entry is the row, never a cache of
+        it. A live epoch names the writer's scope as current and is skipped anyway; a record put back
+        from the change notes after a NATS loss names no scope, and evicting by it would delete the
+        rows the refiller just put back.
+
         Same narrow exception scope as its siblings: only :class:`KvError` (real transport
         failure, including during bucket resolution) degrades to ``False``. A
         :class:`L2ScopeNotConfiguredError` from :meth:`l2_key` is NOT a transport failure and
@@ -3172,7 +3671,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :rtype: bool
         :raises L2ScopeNotConfiguredError: if this collection's registry carries no scope
         """
-        if self.l3_pool is None:
+        if self.l3_pool is None or self.writes_l2_first:
             return False
         try:
             kv = await self._ensure_kv()
@@ -3206,26 +3705,28 @@ class BaseCollection(ABC, Generic[EntityT]):
         that write already moved past, and never answers again.
 
         The row is cached in L1 only while no write of the key began, and no eviction of it
-        landed, in this process since the read started (:class:`_L1Fence`): either means the row
+        landed, in this process since the read started (:class:`L1Fence`): either means the row
         read may already be older than what L2 or L3 holds.
         """
         with self._l1_fence.watching(self._fence_key(entity_id), writing=False) as ticket:
             found = await self._pull_through_watched(entity_id, ticket)
         return found
 
-    async def _pull_through_watched(self, entity_id: Any, ticket: _KeyTicket) -> dict[str, Any] | None:
+    async def _pull_through_watched(self, entity_id: Any, ticket: KeyTicket) -> dict[str, Any] | None:
         """the pull-through itself, under the read's ticket on the key.
 
         :param entity_id: pk value (single-pk) or tuple of pk values in declared order
         :ptype entity_id: Any
         :param ticket: the read's ticket, taken before its first await
-        :ptype ticket: _KeyTicket
+        :ptype ticket: KeyTicket
         :return: the row, or ``None`` when no tier holds a live one
         :rtype: dict[str, Any] | None
         """
         generation: str | None = None
+        #: why the generation could not be read, when a source could not answer: every miss then reads L3
+        unread: str | None = None
         if self._negative_cache_active:
-            generation = await self._current_generation()
+            generation, unread = await self._current_generation()
             if generation is not None and self._l1_marker_matches(entity_id, generation):
                 log.debug(
                     "absence served from an L1 marker",
@@ -3233,10 +3734,14 @@ class BaseCollection(ABC, Generic[EntityT]):
                 )
                 record_tier_read(self.table_name, ReadTier.L1)
                 return None
-        # a table dropped in this process leaves its own L2 entries untrusted until each is read
-        # through from L3 again; the drop count says whether another drop landed during this read.
-        drops_before = self._table_drops
+        # a table or a key prefix dropped in this process leaves its own L2 entries untrusted until each is
+        # read through from L3 again; the drop sequence says whether another drop landed during this read.
+        drops_before = self._l2_drop_seq
         lookup = await self._l2_lookup(entity_id, distrust_row=self._distrusts_l2(entity_id))
+        if self._nats_client is not None:
+            # the cache family's L2 hit or miss (threetears.core.eviction), under the one bucket every collection
+            # shares; a collection with no L2 asked none
+            (HITS if lookup.row is not None else MISSES).labels(tier=Tier.L2.value, name=_L2_KIND).inc()
         if lookup.row is not None:
             record_tier_read(self.table_name, ReadTier.L2)
             if self._l1 is not None:
@@ -3246,6 +3751,9 @@ class BaseCollection(ABC, Generic[EntityT]):
             # L2 is the record a pod reads: complete, so a miss is an absence; never L3
             await self._l2_first_miss(entity_id, lookup)
             return None
+        if unread is not None:
+            # no recorded absence may answer while the generation is unread, so this read asks L3
+            slow_path(SLOW_NO_GENERATION_L3_READ, 1, unread)
         pg_data, tier = await self.fetch_from_store_with_tier(entity_id)
         record_tier_read(self.table_name, tier)
         if pg_data is not None and self._row_is_expired(pg_data):
@@ -3259,17 +3767,19 @@ class BaseCollection(ABC, Generic[EntityT]):
             self._write_l1_marker(entity_id, generation)
             if lookup.stale and lookup.revision is not None:
                 await self._delete_l2_at(entity_id, lookup.revision)
-        elif lookup.untrusted_row and lookup.revision is not None:
+        elif (lookup.untrusted_row or lookup.stale) and lookup.revision is not None:
             # L3 holds no row and L2 held one this read did not trust: it is the stale entry of a
-            # row deleted since, and nothing else will ever remove it.
+            # row deleted since, and nothing else will ever remove it. So is an entry no read may
+            # answer with -- an older release's, or another shape's (l2_shape), an expired row, an
+            # undecodable entry -- removed at the revision read, so a writer's value since stands.
             await self._delete_l2_at(entity_id, lookup.revision)
         if drops_before > 0 and lookup.revision is not None:
             # the key is trusted again once L2 no longer holds what this read distrusted: it held
             # no live row, or the entry has moved on -- this read's own replacement of it, or a
             # writer's since.
             replaced = not lookup.untrusted_row or await self._l2_moved_since(entity_id, lookup.revision)
-            if replaced and drops_before == self._table_drops:
-                self._remember_read_through(self._fence_key(entity_id))
+            if replaced and drops_before == self._l2_drop_seq:
+                self._remember_read_through(self._fence_key(entity_id), drops_before)
         return pg_data
 
     async def _l2_moved_since(self, entity_id: Any, revision: int) -> bool:
@@ -3311,33 +3821,56 @@ class BaseCollection(ABC, Generic[EntityT]):
         return count
 
     @property
-    def _l2_read_through(self) -> dict[tuple[str, ...], None]:
-        """the keys read through from L3 since this table was last dropped in this process, oldest first.
+    def _l2_drop_seq(self) -> int:
+        """how many drops (of the table, or of key prefixes) this process has made of this table: each one's sequence.
 
-        An insertion-ordered set, bounded by :attr:`L2_READ_THROUGH_LIMIT`
+        :return: the latest drop's sequence; 0 before any
+        :rtype: int
+        """
+        seq: int = self.__dict__.get("_l2_drop_seq_value", 0)
+        return seq
+
+    def _next_l2_drop(self) -> int:
+        """a new drop's sequence.
+
+        :return: it
+        :rtype: int
+        """
+        seq = self._l2_drop_seq + 1
+        self.__dict__["_l2_drop_seq_value"] = seq
+        return seq
+
+    @property
+    def _l2_read_through(self) -> dict[tuple[str, ...], int]:
+        """the keys read through from L3 since this table was last dropped in this process, oldest first, each with
+        the drop sequence it was read through at (a key under a prefix dropped later is distrusted again).
+
+        An insertion-ordered mapping, bounded by :attr:`L2_READ_THROUGH_LIMIT`
         (:meth:`_remember_read_through`). Made on first use, as :attr:`_l1_fence` is, for an
         instance a harness assembled without running ``__init__``.
 
-        :return: the keys, as the pk values' string forms
-        :rtype: dict[tuple[str, ...], None]
+        :return: the keys, as the pk values' string forms, each onto its sequence
+        :rtype: dict[tuple[str, ...], int]
         """
-        keys: dict[tuple[str, ...], None] = self.__dict__.setdefault("_l2_read_through_keys", {})
+        keys: dict[tuple[str, ...], int] = self.__dict__.setdefault("_l2_read_through_keys", {})
         return keys
 
-    def _remember_read_through(self, key: tuple[str, ...]) -> None:
-        """trust ``key``'s L2 entry again, forgetting the oldest such key once the limit is reached.
+    def _remember_read_through(self, key: tuple[str, ...], seq: int) -> None:
+        """trust ``key``'s L2 entry again, as of drop ``seq``, forgetting the oldest such key once the limit is reached.
 
         A forgotten key is distrusted again, which costs it one more read through L3 and nothing
         else: the safe direction, so a bound costs no correctness.
 
         :param key: the key, as the pk values' string forms
         :ptype key: tuple[str, ...]
+        :param seq: the drop sequence the read through began at, no drop landing during it
+        :ptype seq: int
         :return: nothing
         :rtype: None
         """
         remembered = self._l2_read_through
         remembered.pop(key, None)
-        remembered[key] = None
+        remembered[key] = seq
         while len(remembered) > self.L2_READ_THROUGH_LIMIT:
             del remembered[next(iter(remembered))]
 
@@ -3361,14 +3894,19 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: ``True`` when a live L2 row for the key must be read past
         :rtype: bool
         """
-        return (
-            self._table_drops > 0
-            and self.l2_first is None
-            and self.l3_pool is not None
-            and not self._declares_deferred_l3_writes
-            and not self.persists_l2_order
-            and self._fence_key(entity_id) not in self._l2_read_through
-        )
+        if (
+            self.l2_first is not None
+            or self.l3_pool is None
+            or self._declares_deferred_l3_writes
+            or self.persists_l2_order
+        ):
+            return False
+        key = self._fence_key(entity_id)
+        seen = self._l2_read_through.get(key)
+        if self._table_drops > 0 and seen is None:
+            return True
+        dropped = self._dropped_prefix_at(key)
+        return dropped > 0 and (seen is None or seen < dropped)
 
     async def _delete_l2_at(self, entity_id: Any, revision: int) -> None:
         """delete this pod's L2 entry for ``entity_id`` only if nothing has happened to the key since ``revision``.
@@ -3396,34 +3934,290 @@ class BaseCollection(ABC, Generic[EntityT]):
                 entity_id=entity_id,
             )
 
-    def drop_cached_table(self) -> int:
+    def drop_cached_table(self) -> int | None:
         """drop every row of this table from this process's caches; the table-wide form of an eviction.
 
         Called by :meth:`CollectionRegistry.drop_table` when this process cannot say which row
-        changed. Every row leaves L1 through the one eviction path, so a read or write in flight
-        does not cache what it read before the drop and every L1 change listener hears each row
-        go. This process's own L2 entries for the table stop being trusted until each is read
-        through from L3 again (:meth:`_distrusts_l2`). Nothing is broadcast: the rows did not
-        change, this process only lost track of which did.
+        changed. A read or write in flight does not cache what it read before the drop (the fence
+        hears every key), and every L1 change listener hears each row go. This process's own L2
+        entries for the table stop being trusted until each is read through from L3 again
+        (:meth:`_distrusts_l2`). Nothing is broadcast: the rows did not change, this process only
+        lost track of which did.
 
+        **Off the loop** (SQ1 audit item 4a; Pace said yes 2026-11-15). On the loop the drop held it
+        for its whole walk and delete: 2.3 ms at 1k rows, 22 ms at 10k, 276 ms at 100k
+        (``scratchpad/sq1/bench1.log``). From a coroutine it now announces the drop on the loop
+        (the fence, the L2 distrust, and the table's *dropping* count, under which
+        :meth:`_select_from_l1` answers a miss for every key, so no row of the table is served
+        from L1 once the drop is announced) and deletes on a thread: one ``DELETE`` with no
+        ``WHERE`` (SQLite's truncate optimization) when nothing listens, else the keys walked
+        page by page and deleted in one write, then each listener told on the loop. A row
+        cached while the drop runs was read after it was announced, so it is current whether the
+        delete takes it or not. The SQLite L1 is a WAL file (:mod:`~threetears.core.cache.l1_file`),
+        so the loop's other reads never wait on the delete. :meth:`table_drops_settled` waits for it.
+        With no running loop (a synchronous caller) the drop runs here, as before.
+
+        :return: how many rows left L1 when the drop ran here; ``None`` when it runs on a thread
+        :rtype: int | None
+        """
+        self.__dict__["_table_drop_count"] = self._table_drops + 1
+        self._next_l2_drop()
+        self._l2_read_through.clear()
+        # the table's drop distrusts every key: the prefixes dropped before it are covered, and forgotten
+        self.__dict__.pop("_l2_distrusted_prefixes", None)
+        self._l1_fence.changed_all()
+        l1 = self.l1_backend
+        if l1 is None or (hasattr(l1, "has_table") and not l1.has_table(self.table_name)):
+            return 0
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # NOSILENT: a synchronous caller; the drop runs here
+            loop = None
+        if loop is None:
+            columns = self.primary_key_columns
+            keys = [tuple(row[column] for column in columns) for row in self._l1_keys(l1, columns)]
+            self._evict_l1_many([key if len(key) > 1 else key[0] for key in keys])
+            return len(keys)
+        self.__dict__["_l1_drops_in_flight"] = self._l1_drops_running + 1
+        task = loop.create_task(self._drop_l1_table_on_a_thread(l1))
+        drops: set[asyncio.Task[int]] = self.__dict__.setdefault("_l1_drop_tasks", set())
+        drops.add(task)
+        task.add_done_callback(drops.discard)
+        return None
+
+    async def drop_cached_prefixes(self, prefixes: Sequence[Mapping[str, str]]) -> int:
+        """drop from this process's caches every row under each of ``prefixes``, and no other: the keyed form of
+        :meth:`drop_cached_table` for a change that names the key slices it reached (a load from files, a key-prefix
+        delete, decision 23 of ``docs/design-pod-delta-files.md``).
+
+        Why not the whole table: a load of one state's slice dropped every state's cached rows in every process, so
+        each read after it went to L3 for rows no write touched. Now the keys L1 holds under each prefix are read from
+        L1 by the prefix, along the key's index, on a thread, and evicted as any eviction is
+        (:meth:`_evict_l1_many_off_loop`: fenced, deleted in one write on a thread, each listener told). A read in
+        flight of a key under the prefix is fenced by the prefix before anything awaits (:meth:`L1Fence
+        .changed_under`), and this process's L2 entries under it are distrusted until each is read through from L3
+        once (:meth:`_distrusts_l2`), the prefixes indexed by their shape so a read asks one lookup a shape. Nothing is
+        broadcast: the rows did not change here.
+
+        **Off the loop** (0.95.0 copy audit): the L1 key reads and the eviction ran on the loop (334.7 ms for a
+        100,000-row prefix of 200,000, 2026-11-23); now 2.8 ms the longest turn.
+
+        **A prefix that does not lead the key is refused** (decision 34): an older writer's partition, which no writer
+        names now that old and new versions never run side by side (pods scale to zero, upgrade, scale up). L1 has no
+        index to read it by, and walking every key L1 holds was a whole read; dropping the table's L1 a whole drop.
+        Such a clear raises :class:`PrefixNotLeadingError`, counted
+        (``threetears_collection_prefix_drops_refused_total``) and logged at ERROR, before anything is fenced, distrusted
+        or read.
+
+        :param prefixes: each prefix, its columns (the table's own) and their values as text (``key_text``)
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :return: how many rows left L1
+        :rtype: int
+        :raises ValueError: when a prefix names a column the table does not have in its key
+        :raises PrefixNotLeadingError: when a prefix does not lead the key (nothing is dropped)
+        """
+        columns = list(self.primary_key_columns)
+        fence = self._l1_fence
+        positioned: list[tuple[tuple[int, str], ...]] = []
+        for prefix in prefixes:
+            unknown = sorted(set(prefix) - set(columns))
+            if unknown or not prefix:
+                raise ValueError(f"{self.table_name}: a prefix names its key's columns {columns}, got {dict(prefix)}")
+            at = tuple(sorted((columns.index(column), str(value)) for column, value in prefix.items()))
+            if [index for index, _ in at] != list(range(len(at))):
+                self._refuse_prefix(prefix)
+            positioned.append(at)
+        for at in positioned:
+            fence.changed_under(at)
+        if not positioned:
+            return 0
+        seq = self._next_l2_drop()
+        # each prefix's shape (its key positions) onto its values, each onto the drop that distrusted it last
+        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.setdefault(
+            "_l2_distrusted_prefixes", {}
+        )
+        for at in positioned:
+            distrusted.setdefault(tuple(index for index, _ in at), {})[tuple(value for _, value in at)] = seq
+        l1 = self._l1_holding_table()
+        if l1 is None:
+            return 0
+        keys = await asyncio.to_thread(self._l1_keys_under, l1, prefixes)
+        await self._evict_l1_many_off_loop(keys)
+        return len(keys)
+
+    def _refuse_prefix(self, prefix: Mapping[str, str]) -> NoReturn:
+        """refuse a slice clear whose prefix does not lead the key (:meth:`drop_cached_prefixes`): counted, said at
+        ERROR, raised.
+
+        :param prefix: the prefix
+        :ptype prefix: Mapping[str, str]
+        :raises PrefixNotLeadingError: always
+        """
+        refused = PrefixNotLeadingError(self.table_name, prefix)
+        _refused_prefix_drops().labels(table=self.table_name).inc()
+        log.error(
+            "a slice clear named a key prefix that does not lead the table's key: refused, nothing dropped "
+            "(decision 34: no older writer runs beside this one)",
+            extra={
+                "extra_data": {
+                    "table": self.table_name,
+                    "prefix": refused.prefix,
+                    "key": list(self.primary_key_columns),
+                }
+            },
+        )
+        raise refused
+
+    def _l1_keys_under(self, l1: Any, prefixes: Sequence[Mapping[str, str]]) -> list[Any]:
+        """the keys L1 holds under each prefix, each leading the key (:meth:`drop_cached_prefixes` refused any
+        other), read along the key's index by the prefix. Blocking: run it on a thread.
+
+        :param l1: the L1 holding the table
+        :ptype l1: Any
+        :param prefixes: the prefixes
+        :ptype prefixes: Sequence[Mapping[str, str]]
+        :return: the keys, each once (a value single-pk, a tuple else)
+        :rtype: list[Any]
+        """
+        columns = list(self.primary_key_columns)
+        db = inline_l1(l1)
+        order = [Sort(column, cast=None) for column in columns]
+        found: list[tuple[Any, ...]] = []
+        for prefix in prefixes:
+            lead = self._leading_key(len(prefix))
+            values = [prefix[column] for column in lead]
+            found.extend(
+                tuple(row[column] for column in columns)
+                for row in run_inline(
+                    keyed.keyset_rows(
+                        db,
+                        self.table_name,
+                        columns=columns,
+                        by=dict(zip(lead, values, strict=True)),
+                        order=order,
+                        page=L1_KEY_PAGE,
+                    )
+                )
+            )
+        return list(dict.fromkeys(key if len(key) > 1 else key[0] for key in found))
+
+    def _leading_key(self, width: int) -> KeyColumns:
+        """the key's first ``width`` columns: the columns a key prefix of that width names.
+
+        :param width: how many
+        :ptype width: int
+        :return: the columns, in key order
+        :rtype: KeyColumns
+        """
+        return tuple(self.primary_key_columns[:width])
+
+    def distrusted_prefixes(self) -> dict[tuple[int, ...], int]:
+        """each shape of key prefix (its key positions) this process distrusts L2 under since the table's last drop,
+        onto how many prefixes of it: what a read is checked against, one lookup a shape (:meth:`_dropped_prefix_at`),
+        and what a table drop forgets. A slice clear's log counts them (the registry's ``drop_partitions``), so a
+        growing count of prefixes held is seen.
+
+        :return: each shape, onto its prefixes' count; empty when none is distrusted
+        :rtype: dict[tuple[int, ...], int]
+        """
+        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.get("_l2_distrusted_prefixes", {})
+        return {shape: len(values) for shape, values in distrusted.items()}
+
+    def _dropped_prefix_at(self, key: tuple[str, ...]) -> int:
+        """the latest drop of a prefix :meth:`drop_cached_prefixes` dropped in this process that ``key`` lies under: one
+        lookup a prefix shape (a table's loads name one or two), never one a prefix.
+
+        :param key: the key, as the pk values' string forms
+        :ptype key: tuple[str, ...]
+        :return: that drop's sequence; 0 when none holds it
+        :rtype: int
+        """
+        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.get("_l2_distrusted_prefixes", {})
+        latest = 0
+        for shape, values in distrusted.items():
+            if shape[-1] < len(key):
+                latest = max(latest, values.get(tuple(key[index] for index in shape), 0))
+        return latest
+
+    @property
+    def _l1_drops_running(self) -> int:
+        """how many table drops of this collection are deleting on a thread now (:meth:`drop_cached_table`).
+
+        :return: the count; while above zero every L1 read of the table is a miss
+        :rtype: int
+        """
+        return int(self.__dict__.get("_l1_drops_in_flight", 0))
+
+    async def table_drops_settled(self) -> int:
+        """wait for every table drop running on a thread to finish.
+
+        :return: how many rows they took from L1
+        :rtype: int
+        """
+        drops = tuple(self.__dict__.get("_l1_drop_tasks", ()))
+        return sum(await asyncio.gather(*drops)) if drops else 0
+
+    async def _drop_l1_table_on_a_thread(self, l1: Any) -> int:
+        """the delete of :meth:`drop_cached_table`, on a thread; the listeners after it, on the loop.
+
+        :param l1: this collection's L1, holding its table
+        :ptype l1: Any
         :return: how many rows left L1
         :rtype: int
         """
-        self.__dict__["_table_drop_count"] = self._table_drops + 1
-        self._l2_read_through.clear()
-        self._l1_fence.changed_all()
-        dropped = 0
-        l1 = self.l1_backend
-        if l1 is not None and (not hasattr(l1, "has_table") or l1.has_table(self.table_name)):
-            columns = self.primary_key_columns
-            selected = ", ".join(quote_identifier(column) for column in columns)
-            keys = [
-                tuple(row[column] for column in columns)
-                for row in l1.execute_query(f"SELECT {selected} FROM {quote_identifier(self.table_name)}")
-            ]
-            self._evict_l1_many([key if len(key) > 1 else key[0] for key in keys])
-            dropped = len(keys)
+        listening = bool(getattr(self, "_l1_change_listeners", ()))
+        keys: list[Any] = []
+        try:
+            if listening or not hasattr(l1, "delete_all"):
+                keys = await _completed(asyncio.to_thread(self._walk_and_delete_l1_table, l1))
+                dropped = len(keys)
+            else:
+                dropped = await _completed(asyncio.to_thread(l1.delete_all, self.table_name))
+        finally:
+            self.__dict__["_l1_drops_in_flight"] = self._l1_drops_running - 1
+        for start in range(0, len(keys), L1_KEY_PAGE):
+            for entity_id in keys[start : start + L1_KEY_PAGE]:
+                self._l1_changed(entity_id)
+            # a turn for the loop between pages of listeners: 100k keys are many calls
+            await asyncio.sleep(0)
         return dropped
+
+    def _walk_and_delete_l1_table(self, l1: Any) -> list[Any]:
+        """every key of the table, walked page by page along its key, then deleted in one write; blocking.
+
+        :param l1: this collection's L1, holding its table
+        :ptype l1: Any
+        :return: the keys deleted (pk value, or tuple of pk values)
+        :rtype: list[Any]
+        """
+        columns = self.primary_key_columns
+        keys = [tuple(row[column] for column in columns) for row in self._l1_keys(l1, columns)]
+        entity_ids = [key if len(key) > 1 else key[0] for key in keys]
+        if entity_ids:
+            self._delete_l1_rows(l1, entity_ids)
+        return entity_ids
+
+    def _l1_keys(self, l1: Any, columns: KeyColumns) -> list[dict[str, Any]]:
+        """every key this collection's L1 table holds, read page by page in key order.
+
+        Why pages (2026-11-14, no-whole-reads drive): this was one ``SELECT <key> FROM <table>`` of the process's
+        cache; the drop must hear every row go (each change listener, each fence key), so it still visits every key,
+        but each statement reads :data:`L1_KEY_PAGE` keys along the table's primary key (:func:`keyed.keyset_rows`), as every other read of a
+        table does. The keys are gathered first and evicted in the one write, as before.
+
+        :param l1: the L1 backend holding the table (SQLite, or the DuckDB L1)
+        :ptype l1: Any
+        :param columns: the primary key's columns
+        :ptype columns: KeyColumns
+        :return: the keys, as rows of the key's columns
+        :rtype: list[dict[str, Any]]
+        """
+        db = inline_l1(l1)
+        # uncast: each page binds the last row's own value, typed by the column (SQLite has no ``::`` casts)
+        order = [Sort(column, cast=None) for column in columns]
+        return run_inline(
+            keyed.keyset_rows(db, self.table_name, columns=list(columns), by={}, order=order, page=L1_KEY_PAGE)
+        )
 
     async def _seed_l2(self, entity_id: Any, stored: dict[str, Any], revision: int) -> bool:
         """put a row read from L3 into L2 only if nothing has happened to the key since it was read.
@@ -3461,7 +4255,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is not None:
                 key = self.l2_key(entity_id)
-                payload = self.serialize(self._normalise_datetimes_for_write(stored))
+                payload = self.encode_l2_entry(stored)
                 lifetime = self._l2_entry_lifetime(stored)
                 timed = {} if lifetime is None else {"ttl": lifetime}
                 superseded = await kv.update(key=key, value=payload, revision=revision, **timed) is None
@@ -3482,7 +4276,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         return superseded
 
     async def _seed_l2_from_store(
-        self, entity_id: Any, stored: dict[str, Any], revision: int | None, ticket: _KeyTicket
+        self, entity_id: Any, stored: dict[str, Any], revision: int | None, ticket: KeyTicket
     ) -> dict[str, Any]:
         """seed L2 and L1 with a row a pull-through read from L3, answering with whatever is newest.
 
@@ -3503,7 +4297,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             could not be read -- in which case L2 is left alone
         :ptype revision: int | None
         :param ticket: the read's ticket on the key; L1 takes the row only while it is still newest
-        :ptype ticket: _KeyTicket
+        :ptype ticket: KeyTicket
         :return: the row this read answers with -- the seeded one, or the newer one that beat it
         :rtype: dict[str, Any]
         """
@@ -3579,7 +4373,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         """build the entity a read answers with, from L1's copy when the read cached one.
 
         A loaded entity holds its own row and writes no tier (:class:`BaseEntity`), so the read
-        alone decides what L1 holds: when it declined to cache (:class:`_L1Fence`: a write or
+        alone decides what L1 holds: when it declined to cache (:class:`L1Fence`: a write or
         eviction of the key overlapped it), L1 is left without the row. When L1 holds the row
         after the read, the entity is built from that copy.
 
@@ -3704,7 +4498,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         with self._l1_fence.watching(self._fence_key(entity_id), writing=True) as ticket:
             before = await self._l2_revision_before_write(entity_id)
             try:
-                with self._naming_changed([self.changed_row(entity_id, data)]):
+                # a write whose outcome is unknown (it may have landed) is withdrawn from L1 and L2 and announced in
+                # one advance before its error reaches the handler below (_write_heard)
+                async with self._write_heard([entity_id], [data]):
                     rows_affected = await self.save_to_store(data)
             # BaseException, not Exception: a cancelled write's outcome is as unknown as a failed
             # one's, and CancelledError is not an Exception. Only an Exception is swallowed: this
@@ -3721,8 +4517,10 @@ class BaseCollection(ABC, Generic[EntityT]):
                     },
                 )
                 # L1 took this row synchronously at the assignment; withdraw it from every tier
-                # so every reader goes to L3.
-                await self._withdraw_from_caches(entity_id)
+                # so every reader goes to L3. A write whose outcome is unknown was withdrawn and announced, with an
+                # advance, by _write_heard; one the database refused did not land and advances nothing
+                if outcome_known(exc):
+                    await self._withdraw_from_caches(entity_id)
                 if not isinstance(exc, Exception):
                     raise
                 return
@@ -3911,7 +4709,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         announced = BaseCollection._no_l2_announced_tables
         if self.table_name in announced:
             return
-        announced.add(self.table_name)
+        BaseCollection._no_l2_announced_tables = announced | {self.table_name}
         log.info(
             "collection runs without L2 by design: table=%s -- L1 + L3 only, no KV copy and no "
             "invalidation broadcast (built with nats_client=NO_L2)",
@@ -3934,11 +4732,10 @@ class BaseCollection(ABC, Generic[EntityT]):
         if getattr(self, "_no_l2_by_design", False):
             return
         cls = type(self)
-        warned: set[str] = getattr(cls, "_missing_nats_warned_tables", None) or set()
+        warned: frozenset[str] = getattr(cls, "_missing_nats_warned_tables", None) or frozenset()
         if self.table_name in warned:
             return
-        warned.add(self.table_name)
-        cls._missing_nats_warned_tables = warned
+        cls._missing_nats_warned_tables = warned | {self.table_name}
         log.warning(
             "collection invalidation is silently disabled: table=%s -- "
             "consumer pods will serve stale L1 entries until the "
@@ -4030,95 +4827,39 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         return self.l2_first is not None and self.l2_first.wait_for_l3
 
-    def l2_first_state_key(self, *parts: str) -> str:
-        """the L2 key of one piece of this table's L2-first bookkeeping, under the principal's scope.
+    @property
+    def l2_first_support(self) -> L2FirstSupport:
+        """the L2-first saver's and refiller's access to this collection: bookkeeping, save from L2, refill L2.
 
-        ``{scope}._l2first.{table}.{parts...}``: in the same bucket and under the same grant as the rows,
-        and never a row's key, since ``_l2first`` cannot be a table name.
+        One collaborator the collection owns rather than nine methods on every collection's surface, for
+        :mod:`~threetears.core.collections.l2_first` only.
 
-        :param parts: the piece's name, as key tokens
-        :ptype parts: str
-        :return: the key
-        :rtype: str
-        :raises L2ScopeNotConfiguredError: when the registry carries no ``kv_key_scope``
+        :return: the collaborator, built once
+        :rtype: L2FirstSupport
         """
-        scope = self._registry.kv_key_scope
-        if scope is None:
-            raise L2ScopeNotConfiguredError(f"{self.table_name}: no kv_key_scope, so no L2-first state key")
-        return ".".join((scope, "_l2first", self.table_name, *parts))
-
-    async def read_l2_first_state(self, *parts: str) -> bytes | None:
-        """one piece of this table's L2-first bookkeeping, or ``None`` when L2 holds none.
-
-        :param parts: the piece's name
-        :ptype parts: str
-        :return: its value
-        :rtype: bytes | None
-        :raises KvError: when L2 cannot be read
-        """
-        kv = await self._ensure_kv()
-        return None if kv is None else await kv.get(key=self.l2_first_state_key(*parts))
-
-    async def write_l2_first_state(self, value: bytes, *parts: str) -> None:
-        """set one piece of this table's L2-first bookkeeping.
-
-        :param value: its value
-        :ptype value: bytes
-        :param parts: the piece's name
-        :ptype parts: str
-        :return: nothing
-        :rtype: None
-        :raises KvError: when L2 refuses it
-        """
-        kv = await self._ensure_kv()
-        if kv is not None:
-            await kv.put(key=self.l2_first_state_key(*parts), value=value)
-
-    async def drop_l2_first_state(self, *parts: str) -> None:
-        """remove one piece of this table's L2-first bookkeeping, leaving a marker that lapses.
-
-        :param parts: the piece's name
-        :ptype parts: str
-        :return: nothing
-        :rtype: None
-        :raises KvError: when L2 refuses it
-        """
-        kv = await self._ensure_kv()
-        if kv is not None:
-            await kv.delete(key=self.l2_first_state_key(*parts), marker_ttl=_L2_FIRST_STATE_MARKER_TTL)
-
-    async def l2_complete(self) -> bool:
-        """whether L2 holds this table complete: the refiller filled it, and NATS has not lost it since.
-
-        :return: ``True`` when the refiller's mark is in L2
-        :rtype: bool
-        :raises L2LostError: when L2 cannot be read, so whether it is complete cannot be told
-        """
-        try:
-            return await self.read_l2_first_state("complete") is not None
-        except KvError as exc:
-            degrade_l2(
-                exc,
-                table=self.table_name,
-                op="get",
-                what="L2 unreadable while asking whether it holds an L2-first table complete",
-                l2_is_the_store=True,
-                refused_as=L2LostError(f"{self.table_name}: L2 cannot be read ({type(exc).__name__}: {exc})"),
+        support: L2FirstSupport | None = getattr(self, "_l2_first_support_held", None)
+        if support is None:
+            support = L2FirstSupport(
+                table_name=self.table_name,
+                scope_of=lambda: self._registry.kv_key_scope,
+                ensure_kv=self._ensure_kv,
+                l2_key=self.l2_key,
+                apply=self._l2_first_apply,
+                decode=self._decode_l2_value,
+                is_expired=self._row_is_expired,
+                save=self.save_to_store,
+                delete=self.delete_from_store,
+                pages=self._l3_pages,
+                id_of_changed=self._id_of_changed,
+                id_of_row=self._id_of_row,
+                entry_lifetime=self._l2_entry_lifetime,
+                encode=lambda row: self.encode_l2_entry(row),
+                save_many=getattr(self, "save_many_to_store") if getattr(self, "saves_many_to_store", False) else None,
             )
-            raise
+            self._l2_first_support_held = support
+        return support
 
-    async def mark_l2_complete(self, generation: str | None) -> None:
-        """record that L2 holds this table complete, as of ``generation``: the refiller's last step.
-
-        :param generation: the table's generation when the refill finished
-        :ptype generation: str | None
-        :return: nothing
-        :rtype: None
-        :raises KvError: when L2 refuses it
-        """
-        await self.write_l2_first_state(complete_mark(generation), "complete")
-
-    def l3_pages(self, *, page_size: int) -> AsyncIterator[list[dict[str, Any]]]:
+    def _l3_pages(self, *, page_size: int) -> AsyncIterator[list[dict[str, Any]]]:
         """every row L3 holds for this table, a page at a time, for the refiller.
 
         The refiller's one whole-table read of L3, made by one claimed worker after L2 is lost, never by
@@ -4127,13 +4868,13 @@ class BaseCollection(ABC, Generic[EntityT]):
 
         :param page_size: rows per page
         :ptype page_size: int
-        :return: the pages
+        :return: the pages, each a list of the refiller's own: it empties a long one off the loop once its rows are put
         :rtype: AsyncIterator[list[dict[str, Any]]]
         :raises NotImplementedError: when this collection cannot read its table in pages
         """
         raise NotImplementedError(
             f"{type(self).__name__} commits L2-first and cannot read its L3 table in pages, so L2 cannot be put "
-            f"back from L3: override l3_pages"
+            f"back from L3: override _l3_pages"
         )
 
     def _id_of_changed(self, row: ChangedRow) -> Any:
@@ -4157,89 +4898,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         values = tuple(row[column] for column in self.primary_key_columns)
         return values[0] if len(values) == 1 else values
 
-    async def carry_to_l3(self, row: ChangedRow) -> None:
-        """make L3 hold what L2 holds for one committed key: its row, or no row.
-
-        Safe to repeat and safe out of order: it writes L2's value as it is now, whichever epoch asked.
-        A key L2 holds no row for is deleted from L3 only while L2 holds the table complete.
-
-        :param row: the changed row an epoch named
-        :ptype row: ChangedRow
-        :return: nothing
-        :rtype: None
-        :raises L2LostError: when L2 holds no row for the key and does not hold the table complete
-        :raises KvError: when L2 cannot be read
-        :raises Exception: whatever L3 raised: a refusal, or a failure to reach it
-        """
-        entity_id = self._id_of_changed(row)
-        kv = await self._ensure_kv()
-        if kv is None:
-            raise L2LostError(f"{self.table_name}: no L2 to save from")
-        raw, latest = await kv.get_latest(key=self.l2_key(entity_id))
-        if row.l2_revision is not None and latest == row.l2_revision and raw != row.value:
-            # the key is where the committing writer read it: it died before applying its row, so the
-            # saver applies it now, at that revision; a write since would have moved the key on
-            await self._l2_first_apply(kv, entity_id, row.value, latest)
-            raw, latest = await kv.get_latest(key=self.l2_key(entity_id))
-        held: dict[str, Any] | None = None
-        if raw is not None:
-            decoded = self._decode_l2_value(raw)
-            if isinstance(decoded, dict) and not self._row_is_expired(decoded):
-                held = decoded
-        if held is not None:
-            await self.save_to_store(held, None)
-            return
-        if not await self.l2_complete():
-            raise L2LostError(f"{self.table_name}: L2 holds no row for {entity_id!s} and is not complete")
-        await self.delete_from_store(entity_id)
-
-    async def refill_l2_from_l3(self, *, page_size: int) -> int:
-        """put every row L3 holds into L2, where L2 holds nothing at all for its key.
-
-        A key L2 holds anything for -- a write made since L2 was lost, or its delete -- is left alone:
-        each row is written at revision zero, which lands only on a key with no message.
-
-        :param page_size: rows read from L3 per statement
-        :ptype page_size: int
-        :return: how many rows were put back
-        :rtype: int
-        :raises KvError: when L2 refuses a row
-        """
-        kv = await self._ensure_kv()
-        if kv is None:
-            return 0
-        written = 0
-        async for page in self.l3_pages(page_size=page_size):
-            for row in page:
-                if self._row_is_expired(row):
-                    continue
-                entity_id = self._id_of_row(row)
-                lifetime = self._l2_entry_lifetime(row)
-                timed = {} if lifetime is None else {"ttl": lifetime}
-                payload = self.serialize(self._normalise_datetimes_for_write(row))
-                try:
-                    landed = await kv.update(key=self.l2_key(entity_id), value=payload, revision=0, **timed)
-                except KvError as exc:
-                    degrade_l2(
-                        exc,
-                        table=self.table_name,
-                        op="refill",
-                        what="L2 refused a row the refiller put back from L3",
-                        l2_is_the_store=True,
-                        entity_id=entity_id,
-                    )
-                    raise
-                if landed is not None:
-                    written += 1
-        return written
-
     def _l2_first_epochs(self) -> L2FirstEpochs:
         """the epoch log this collection's L2-first writes commit through.
 
         :return: the registry's generation source
         :rtype: L2FirstEpochs
-        :raises GenerationUnavailableError: when the source cannot commit an L2-first write, or a waiting
-            collection's registry has no L3 epoch log
+        :raises GenerationUnavailableError: when the source cannot commit an L2-first write
         """
         source = self._registry.generation_source
         if not isinstance(source, L2FirstEpochs):
@@ -4248,18 +4912,13 @@ class BaseCollection(ABC, Generic[EntityT]):
                 f"({type(source).__name__}) cannot advance the epoch log for it: wire "
                 f"threetears.epoch.EpochGenerationSource"
             )
-        if self.waits_for_l3 and self._registry.epoch_log is None:
-            raise GenerationUnavailableError(
-                f"{type(self).__name__} waits for L3 and its registry has no L3 epoch log to save each epoch to: "
-                f"registry.set_epoch_log(...)"
-            )
         return source
 
-    async def _l2_first_bucket(self) -> NatsKvBucket:
+    async def _l2_first_bucket(self) -> KvBucketLike:
         """the L2 bucket an L2-first write commits in.
 
         :return: the bucket
-        :rtype: NatsKvBucket
+        :rtype: KvBucketLike
         :raises KvError: when it cannot be opened
         """
         kv = await self._ensure_kv()
@@ -4267,12 +4926,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         return kv
 
     async def _l2_first_read(
-        self, kv: NatsKvBucket, entity_id: Any, original_timestamp: datetime | None
+        self, kv: KvBucketLike, entity_id: Any, original_timestamp: datetime | None
     ) -> tuple[bytes | None, int]:
         """read the key a write is about to commit, checking the optimistic-lock fence against it.
 
         :param kv: the bucket
-        :ptype kv: NatsKvBucket
+        :ptype kv: KvBucketLike
         :param entity_id: pk value (single-pk) or tuple of pk values in declared order
         :ptype entity_id: Any
         :param original_timestamp: the ``date_updated`` the writer read, or ``None`` for no fence
@@ -4289,11 +4948,11 @@ class BaseCollection(ABC, Generic[EntityT]):
                 raise ConcurrentModificationError(self.table_name, entity_id, original_timestamp)
         return prior, revision
 
-    async def _l2_first_apply(self, kv: NatsKvBucket, entity_id: Any, value: bytes | None, revision: int) -> int | None:
+    async def _l2_first_apply(self, kv: KvBucketLike, entity_id: Any, value: bytes | None, revision: int) -> int | None:
         """apply a committed value (or, with none, a delete) to the key, only while it is at ``revision``.
 
         :param kv: the bucket
-        :ptype kv: NatsKvBucket
+        :ptype kv: KvBucketLike
         :param entity_id: pk value (single-pk) or tuple of pk values in declared order
         :ptype entity_id: Any
         :param value: the row to put, or ``None`` to delete the key
@@ -4327,25 +4986,22 @@ class BaseCollection(ABC, Generic[EntityT]):
             return None
 
     async def _settle_l2_first(self, changes: Sequence[EpochChange]) -> None:
-        """record that the writer has saved these epochs itself: their records into the L3 epoch log, and
-        each one marked settled so the saver does not save it again.
+        """record that the writer has saved these epochs itself: each one marked settled so the saver does
+        not save it again. Their change notes went into L3 with the rows, in the same transaction.
 
         Runs after L3 has the write, so a failure here does not make the write a failed one: it is logged,
-        and the saver, finding no mark, makes L3 match again (harmless) and saves the record.
+        and the saver, finding no mark, makes L3 match again (harmless).
 
         :param changes: the epochs the writer committed and saved
         :ptype changes: Sequence[EpochChange]
         :return: nothing
         :rtype: None
         """
-        epoch_log = self._registry.epoch_log
         for change in changes:
             parts = split_generation_token(change.token)
             try:
-                if epoch_log is not None:
-                    await epoch_log.save(change)
                 if parts is not None:
-                    await self.write_l2_first_state(b"1", "settled", parts[0], str(parts[1]))
+                    await self.l2_first_support.write_state(b"1", "settled", parts[0], str(parts[1]))
             # prawduct:allow prawduct/broad-except -- the write is saved; the saver redoes this harmlessly
             except Exception as exc:
                 contain(
@@ -4358,7 +5014,7 @@ class BaseCollection(ABC, Generic[EntityT]):
     async def _withdraw_committed_l2_first(
         self,
         epochs: L2FirstEpochs,
-        kv: NatsKvBucket,
+        kv: KvBucketLike,
         entity_id: Any,
         revision: int,
         prior: bytes | None,
@@ -4374,7 +5030,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :param epochs: the epoch log
         :ptype epochs: L2FirstEpochs
         :param kv: the bucket
-        :ptype kv: NatsKvBucket
+        :ptype kv: KvBucketLike
         :param entity_id: pk value (single-pk) or tuple of pk values in declared order
         :ptype entity_id: Any
         :param revision: the revision the write left the key at
@@ -4394,7 +5050,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         bump = _NO_BUMP
         withdrawn = False
         try:
-            token = await epochs.advance_continuing(self.table_name, [changed])
+            token = await epochs.advance_continuing(self.table_name, self._record_rows([changed]))
         except GenerationUnavailableError as exc:
             log.error(
                 "the withdrawal of an L2-first write did not commit; L2 keeps the value L3 did not take until the "
@@ -4465,12 +5121,12 @@ class BaseCollection(ABC, Generic[EntityT]):
             data = self._write_ahead_row(data)
             kv = await self._l2_first_bucket()
             prior, revision = await self._l2_first_read(kv, entity_id, original_timestamp)
-            payload = self.serialize(self._normalise_datetimes_for_write(data))
+            payload = self.encode_l2_entry(data)
             changed = self.changed_row(entity_id, data, l2_key_current=True).model_copy(
                 update={"l3_pending": True, "value": payload, "l2_revision": revision}
             )
             with self._l1_fence.watching(self._fence_key(entity_id), writing=True) as ticket:
-                token = await epochs.advance_continuing(self.table_name, [changed])
+                token = await epochs.advance_continuing(self.table_name, self._record_rows([changed]))
                 self._registry.account_generation(self.table_name, token)
                 won = await self._l2_first_apply(kv, entity_id, payload, revision)
                 if won is not None and self._l1 is not None and self._l1_fence.still_newest(ticket):
@@ -4539,14 +5195,14 @@ class BaseCollection(ABC, Generic[EntityT]):
             update={"l3_pending": True, "value": None, "l2_revision": revision}
         )
         with self._l1_fence.watching(self._fence_key(entity_id), writing=True):
-            token = await epochs.advance_continuing(self.table_name, [changed])
+            token = await epochs.advance_continuing(self.table_name, self._record_rows([changed]))
             self._registry.account_generation(self.table_name, token)
             won = await self._l2_first_apply(kv, entity_id, None, revision)
         self._evict_l1(entity_id)
         committed = EpochChange(table=self.table_name, token=token, rows=[changed])
         bump = _Bump(token=token, rows=1)
         if self.waits_for_l3:
-            cascaded = await read_delete_cascade(self, [entity_id])
+            cascaded = await self.delete_cascaded([entity_id])
             try:
                 await self.delete_from_store(entity_id)
             except BaseException as exc:
@@ -4575,7 +5231,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         if lookup.revision is None:
             raise L2LostError(f"{self.table_name}: L2 could not be read for {entity_id!s}, and L3 is not read")
-        if not await self.l2_complete():
+        if not await self.l2_first_support.complete():
             raise L2LostError(
                 f"{self.table_name}: L2 does not hold the table complete (lost, or not yet refilled); "
                 f"{entity_id!s} is not held here"
@@ -4725,6 +5381,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         bump = _NO_BUMP
         # the row this save's message takes its invalidation columns from: as stored, where read back
         announced: dict[str, Any] = data
+        # the row as each tenant it just left held it, when the write moved it (tenant_moves): named beside it
+        left: list[dict[str, Any]] = []
 
         if defer:
             # the row is visible in L1 and L2 before L3 by design: L2 is ahead of L3 for up to one
@@ -4760,6 +5418,9 @@ class BaseCollection(ABC, Generic[EntityT]):
             held = await self._store_uncommitted(entity, entity_id, data, original_timestamp, working, conn)
             # the eviction's broadcast takes its invalidation columns from the row as stored
             caller_transaction.restate(self, entity_id, row=held)
+            for each in self._rows_left(held):
+                # a key written twice is evicted twice (CallerTransaction.enroll): once for each tenant
+                caller_transaction.enroll(self, entity_id, row=each)
             # nothing is cached and nothing is broadcast until the caller's transaction ends
             # (CallerTransaction settles every key its writes touched).
             return
@@ -4769,7 +5430,7 @@ class BaseCollection(ABC, Generic[EntityT]):
                 # touched the key since (see _cache_committed_row).
                 before = await self._l2_revision_before_write(entity_id)
                 try:
-                    with self._naming_changed([self.changed_row(entity_id, data)]):
+                    async with self._write_heard([entity_id], [data]):
                         rows_affected = await self.save_to_store(data, original_timestamp)
                 # BaseException, not Exception: a cancellation mid-write leaves the outcome as
                 # unknown as any failure does, and CancelledError is not an Exception.
@@ -4786,7 +5447,10 @@ class BaseCollection(ABC, Generic[EntityT]):
                 # the row is committed: advance the generation before anything else, so an absence
                 # a reader recorded from an L3 read that predated this commit stops answering as
                 # soon as possible. a failure is raised only once L1, L2 and the broadcast have run.
-                bump = await self._bump_after_commit([self.changed_row(entity_id, data)])
+                left = self._rows_left(data)
+                bump = await self._bump_after_commit(
+                    [self.changed_row(entity_id, data), *(self.changed_row(entity_id, each) for each in left)]
+                )
                 # the database may have filled in columns the row did not name; what every tier
                 # and the handle keep is the row L3 holds, never the row as sent.
                 stored = await self._stored_row(entity_id, data)
@@ -4819,9 +5483,29 @@ class BaseCollection(ABC, Generic[EntityT]):
                     # a handle reading through it would answer None, or another version.
                     entity.hold_row({**carried, **stored})
 
-        await self._announce_row(entity_id, bump=bump, row=announced)
+        if left:
+            # one message a row the advance covers: the key for its new tenant, and for each tenant it left
+            await self._publish_rows(
+                [entity_id] * (1 + len(left)), [announced, *left], generation=bump.token, bump_rows=bump.rows
+            )
+        else:
+            await self._announce_row(entity_id, bump=bump, row=announced)
         if bump.failure is not None:
             raise bump.failure
+
+    def _rows_left(self, row: dict[str, Any]) -> list[dict[str, Any]]:
+        """the row as each tenant the write just made of it left held it: one copy a moveable column the write moved
+        (``TableSchema.moveable``), that column holding the value it left. The store noted the moves from the
+        statement's own ``RETURNING`` (:func:`~threetears.core.ddl.tenant_moves.note_moves`); taken here, so the next
+        write starts afresh. The write's record and messages name each copy beside the row, so the old tenant's
+        followers evict the key (:mod:`~threetears.core.ddl.tenant_moves`). Empty when the write moved nothing.
+
+        :param row: the row as the write sent (or stored) it
+        :ptype row: dict[str, Any]
+        :return: the copies, function-local
+        :rtype: list[dict[str, Any]]
+        """
+        return [{**row, column: former} for column, former in taken_moves(self.table_name)]
 
     async def _store_uncommitted(
         self,
@@ -4970,7 +5654,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         return before
 
     async def _cache_committed_row(
-        self, entity_id: Any, data: dict[str, Any], before: _L2BeforeWrite, ticket: _KeyTicket
+        self, entity_id: Any, data: dict[str, Any], before: _L2BeforeWrite, ticket: KeyTicket
     ) -> None:
         """cache a row whose L3 write committed, in L2 and L1, only while no later write has touched the key.
 
@@ -4988,7 +5672,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         every reader goes to L3, which holds whichever write committed last.
 
         L1 takes the row only when L2 took it (or there is no fenced L2), and only while this
-        process's own fence still names this write the newest (:class:`_L1Fence`): no other write
+        process's own fence still names this write the newest (:class:`L1Fence`): no other write
         of the key overlapped it and no eviction landed since it began. That second check is the
         whole fence for a collection with an L3 pool and no L2, whose overlapping saves reach L3
         in an order neither can see. The check and the L1 write run with no await between them;
@@ -5005,7 +5689,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         :param before: L2's state for the key as read before the L3 write
         :ptype before: _L2BeforeWrite
         :param ticket: the write's ticket on the key, taken before its first await
-        :ptype ticket: _KeyTicket
+        :ptype ticket: KeyTicket
         :return: nothing
         :rtype: None
         """
@@ -5040,7 +5724,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         try:
             kv = await self._ensure_kv()
             if kv is not None and revision is not None:
-                payload = self.serialize(self._normalise_datetimes_for_write(data))
+                payload = self.encode_l2_entry(data)
                 lifetime = self._l2_entry_lifetime(data)
                 timed = {} if lifetime is None else {"ttl": lifetime}
                 written = (
@@ -5179,7 +5863,8 @@ class BaseCollection(ABC, Generic[EntityT]):
             kv = await self._ensure_kv()
             if kv is not None:
                 raw, revision = await kv.get_latest(key=self.l2_key(entity_id))
-                result = (raw is not None, revision)
+                # an entry of another shape (l2_shape) is no live value: the refresh replaces it
+                result = (raw is not None and raw.startswith(self._l2_shape_header), revision)
         except KvError as exc:
             degrade_l2(
                 exc,
@@ -5192,12 +5877,24 @@ class BaseCollection(ABC, Generic[EntityT]):
         return result
 
     @traced()
-    async def delete(self, entity_id: Any) -> bool:
+    async def delete(self, entity_id: Any, *, conn: Any = None) -> bool:
         """delete entity from all tiers.
+
+        **On a caller's transaction** (``conn``, its transaction opened by
+        :class:`~threetears.core.collections.caller_transaction.CallerTransaction`): the same steps, written on
+        ``conn``, so the delete commits or rolls back with the rest of the caller's work. A declared ``RESTRICT`` /
+        ``NO ACTION`` child is refused before anything is written; a stamped row's declared foreign-key actions are
+        taken, children before the parent, on ``conn``; and the row and every row those actions reach are announced
+        once the transaction's COMMIT has landed, or was sent and never answered (the unknown-outcome rule), never
+        after a rollback (:meth:`CallerTransaction.after_commit`). A failure to advance a write generation then is the
+        transaction's error, as for every write joined to it.
 
         :param entity_id: pk value (single-pk) or tuple of pk values in
             declared column order (composite-pk)
         :ptype entity_id: Any
+        :param conn: the caller's connection, its transaction opened by ``CallerTransaction``; None for a delete
+            of its own
+        :ptype conn: Any
         :return: always ``True`` (delete is idempotent across tiers)
         :rtype: bool
         :raises KvError: when L2 is this collection's store (:attr:`l2_is_the_store`) and refused
@@ -5206,31 +5903,218 @@ class BaseCollection(ABC, Generic[EntityT]):
             (:attr:`write_generation`) deleted the row and could not advance
             its write generation; the row is gone from every tier and the
             eviction was broadcast
+        :raises ValueError: with ``conn``, when no ``CallerTransaction`` is open on it, or the collection writes L2
+            first or defers its L3 writes (its delete is no L3 write a caller's transaction can hold)
+        :raises RestrictedDeleteError: with ``conn``, when a live child a declared ``RESTRICT`` / ``NO ACTION``
+            foreign key names still names a stamped row
         """
         self._set_span_table()
+        if conn is not None:
+            return await self._delete_joined(entity_id, conn)
         if self.writes_l2_first:
             return await self._delete_l2_first(entity_id)
         # read before it goes, and only when the message must carry columns of it
         row = await self._row_before_delete(entity_id)
         # the rows the database's foreign-key actions will rewrite, read while they still name it
-        cascaded = await read_delete_cascade(self, [entity_id])
+        cascaded = await self.delete_cascaded([entity_id])
+        # a stamped table's delete marks its row gone in place: no foreign-key action runs in the database, so 3tears
+        # takes each declared one itself (refused before anything is written, when one cannot be taken)
+        gone_mark = self._marks_gone()
+        if gone_mark:
+            # nor does the database's RESTRICT / NO ACTION guard: a row its live children name is refused here
+            await refuse_restricted_delete(self, [entity_id])
+            refuse_unappliable_cascade(self, cascaded)
         if self._write_buffer is not None:
             await self._write_buffer.remove(self.table_name, entity_id)
-        with self._naming_changed([self.changed_row(entity_id, row)]):
-            await self.delete_from_store(entity_id)
-        bump = await self._bump_generation([self.changed_row(entity_id, row)])
-        self._evict_l1(entity_id)
-        await self._delete_from_l2(entity_id)
-        await self._announce_row(entity_id, bump=bump, row=row)
-        try:
-            await announce_delete_cascade(self, cascaded)
-        except GenerationUnavailableError:
-            # the row's own failure, when there is one, is the one raised
-            if bump.failure is None:
-                raise
+        s_min: int | None = None
+        # however it ends: a delete (or its transaction's commit) whose reply never came is announced, the rows its
+        # foreign-key actions reach with it, before its error is raised (_write_heard)
+        async with self._write_heard([entity_id], [row], cascaded=cascaded):
+            if gone_mark and any(rows.keys for rows in cascaded):
+                s_min = await self._mark_gone_after_cascades(entity_id, row, cascaded)
+            else:
+                await self.delete_from_store(entity_id)
+        # a transaction's stamps are its commit's: every record its advances write names its lowest (a one-statement
+        # delete's record names its own statement's stamp instead)
+        with naming_commit_s_min(s_min) if s_min is not None else nullcontext():
+            bump = await self._bump_generation([self.changed_row(entity_id, row)])
+            self._evict_l1(entity_id)
+            await self._delete_from_l2(entity_id)
+            await self._announce_row(entity_id, bump=bump, row=row)
+            try:
+                await announce_delete_cascade(self, cascaded)
+            except GenerationUnavailableError:
+                # the row's own failure, when there is one, is the one raised
+                if bump.failure is None:
+                    raise
         if bump.failure is not None:
             raise bump.failure
         return True
+
+    async def _delete_joined(self, entity_id: Any, conn: Any) -> bool:
+        """:meth:`delete` on the caller's transaction: what a delete of its own writes, on ``conn``, its announcement
+        owed to the transaction's commit (:meth:`CallerTransaction.after_commit`).
+
+        :param entity_id: pk value (single-pk) or tuple of pk values in declared column order (composite-pk)
+        :ptype entity_id: Any
+        :param conn: the caller's connection, its transaction opened by ``CallerTransaction``
+        :ptype conn: Any
+        :return: always ``True``
+        :rtype: bool
+        :raises ValueError: when no ``CallerTransaction`` is open on ``conn``, or the collection writes L2 first or
+            defers its L3 writes
+        :raises RestrictedDeleteError: when a live child a declared ``RESTRICT`` / ``NO ACTION`` foreign key names
+            still names a stamped row
+        """
+        transaction = CallerTransaction.join(conn, writer=f"{type(self).__name__}.delete")
+        if self.writes_l2_first or self._defers_l3_writes:
+            raise ValueError(
+                f"{type(self).__name__}.delete(conn=...): {self.table_name} writes L2 first or defers its L3 writes, "
+                f"so its delete is no L3 write a caller's transaction can hold"
+            )
+        # read before anything is written, as a delete of its own reads them, but on conn: the row, when its message
+        # carries columns of it, and the rows the foreign-key actions reach while they still name it. On the pool a
+        # row or child the transaction wrote before the delete is not there yet, and would be left live
+        row = await self.fetch_from_store_in_transaction(entity_id, conn=conn) if self.invalidation_columns else None
+        cascaded = await self.delete_cascaded([entity_id], conn=conn)
+        gone_mark = self._marks_gone()
+        if gone_mark:
+            # the database's RESTRICT / NO ACTION guard, which a gone mark never runs, refused before any write
+            await refuse_restricted_delete(self, [entity_id], conn=conn)
+            refuse_unappliable_cascade(self, cascaded)
+
+        async def announce() -> None:
+            await self._announce_joined_delete(entity_id, row, cascaded)
+
+        # owed before anything is sent, as an enrolled key is: a COMMIT never answered is announced too
+        transaction.after_commit(announce)
+        with self._naming_changed([self.changed_row(entity_id, row)]):
+            if gone_mark:
+                # children before the parent, each statement's stamp from the transaction's rising clock
+                # (_mark_gone_after_cascades says why)
+                await apply_delete_cascade(self, cascaded, conn=conn)
+                await self.mark_gone_in_store(entity_id, conn=conn)
+            else:
+                await self.delete_from_store_on(entity_id, conn=conn)
+        return True
+
+    async def _announce_joined_delete(
+        self, entity_id: Any, row: dict[str, Any] | None, cascaded: Sequence[CascadedRows]
+    ) -> None:
+        """announce a delete joined to a caller's transaction once its COMMIT landed: the row evicted from every tier
+        and broadcast in one advance (:meth:`invalidate_cache_many`, as the transaction settles its enrolled keys), then
+        every row its foreign-key actions reached, through each one's collection (``announce_delete_cascade``).
+
+        :param entity_id: the deleted key
+        :ptype entity_id: Any
+        :param row: the row as read before the delete, for its message's columns
+        :ptype row: dict[str, Any] | None
+        :param cascaded: the rows its foreign-key actions reached
+        :ptype cascaded: Sequence[CascadedRows]
+        :return: nothing
+        :rtype: None
+        :raises GenerationUnavailableError: when a write generation could not be advanced; every row was still
+            announced
+        """
+        failure: GenerationUnavailableError | None = None
+        try:
+            await self.invalidate_cache_many([entity_id], rows=[row])
+        except GenerationUnavailableError as exc:
+            failure = exc
+        try:
+            await announce_delete_cascade(self, cascaded)
+        except GenerationUnavailableError as exc:
+            # the row's own failure, when there is one, is the one raised
+            failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    async def delete_from_store_on(self, entity_id: Any, *, conn: Any) -> None:
+        """delete one row from L3 by primary key on the caller's transaction: :meth:`delete_from_store`, joined to
+        ``conn``. What :meth:`delete` with ``conn`` writes for a table that is not stamped (a stamped one's row is
+        marked gone, :meth:`mark_gone_in_store`). The database's own foreign-key actions run inside the transaction.
+
+        :param entity_id: pk value (single-pk) or tuple of pk values (composite-pk)
+        :ptype entity_id: Any
+        :param conn: the caller's connection, its transaction opened by ``CallerTransaction``
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        :raises NotImplementedError: on a collection whose store cannot delete on a caller's transaction
+        """
+        raise NotImplementedError(f"{type(self).__name__}: {self.table_name} cannot delete on a caller's transaction")
+
+    async def _mark_gone_after_cascades(
+        self, entity_id: Any, row: dict[str, Any] | None, cascaded: Sequence[CascadedRows]
+    ) -> int | None:
+        """a stamped parent's delete that reaches children: each declared foreign-key action taken first
+        (:func:`~threetears.core.collections.delete_cascade.apply_delete_cascade`), then the parent marked gone
+        (:meth:`mark_gone_in_store`), in one transaction.
+
+        WHY children first: each statement draws its stamp from the transaction's clock, which only rises, so every
+        child's epoch is at most its parent's. Quiet-time cleanup removes a gone row once its epoch is below the
+        restore window's floor; with the parent stamped last, the floor reaches the children no later than the parent.
+        Marked the other way round, the floor could pass a parent while its gone child was still above it, and under a
+        ``NO ACTION`` foreign key cleanup's delete of the parent failed on the child. WHY one transaction: a failure
+        leaves neither half, never a parent gone with its grants still granting, nor grants gone under a live parent.
+
+        :param entity_id: the parent's key
+        :ptype entity_id: Any
+        :param row: the parent row as read before the delete, for its change record's columns
+        :ptype row: dict[str, Any] | None
+        :param cascaded: what :func:`~threetears.core.collections.delete_cascade.read_delete_cascade` read
+        :ptype cascaded: Sequence[CascadedRows]
+        :return: the transaction's lowest stamp, which every record of its advances names (None when it stamped none)
+        :rtype: int | None
+        """
+        pool = self.required_l3_pool
+        # named on every request by the caller's _write_heard (delete)
+        async with pool.acquire() as conn, CallerTransaction(conn) as transaction:
+            await apply_delete_cascade(self, cascaded, conn=conn)
+            await self.mark_gone_in_store(entity_id, conn=conn)
+        return transaction.s_min
+
+    async def mark_gone_in_store(self, entity_id: Any, *, conn: Any = None) -> None:
+        """mark one stamped row (``ROW_STAMPED``) gone in place in L3: its gone flag set and its epoch risen past a
+        fresh stamp, drawn from ``conn``'s transaction when it joins one (``CallerTransaction.stamp_for``). What a
+        stamped collection's delete writes in place of a ``DELETE``.
+
+        :param entity_id: pk value (single-pk) or tuple of pk values (composite-pk)
+        :ptype entity_id: Any
+        :param conn: the connection of the caller's transaction, or None for one statement on the pool
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        :raises NotImplementedError: on a collection whose table is not stamped
+        """
+        raise NotImplementedError(f"{type(self).__name__}: {self.table_name} is not stamped (ROW_STAMPED)")
+
+    async def delete_cascaded(self, entity_ids: Sequence[Any], *, conn: Any = None) -> list[CascadedRows]:
+        """the rows of other tables a delete of ``entity_ids`` reaches, read before it: what the database's foreign-key
+        actions would take, so a stamped delete (a gone mark, an ``UPDATE`` no foreign key fires on) takes each itself,
+        children before the parent in one transaction (:meth:`_mark_gone_after_cascades`), and announces each
+        (``announce_delete_cascade``). By default the collection's declared actions (:attr:`delete_cascades`,
+        ``read_delete_cascade``); a collection that reads its cascade its own way (``GroupCollection``) answers it here.
+
+        :param entity_ids: the keys about to be deleted
+        :ptype entity_ids: Sequence[Any]
+        :param conn: the caller's connection when the delete joins its transaction (``delete(conn=...)``): read on it,
+            so rows the transaction wrote before the delete are found; None for the collection's L3
+        :ptype conn: Any
+        :return: the rows reached, one entry per (action, table)
+        :rtype: list[CascadedRows]
+        """
+        return await read_delete_cascade(self, entity_ids, conn=conn)
+
+    def _marks_gone(self) -> bool:
+        """whether this collection's delete marks its row gone in place (a stamped table, ``ROW_STAMPED``) rather than
+        deleting it, so no foreign-key action of the database runs for it.
+
+        :return: whether it does
+        :rtype: bool
+        """
+        schema = getattr(self, "schema", None)
+        return bool(getattr(schema, "stamps_epoch", False)) and not getattr(schema, "versioned", False)
 
     @traced()
     async def l2_cas_mutate(
@@ -5444,7 +6328,7 @@ class BaseCollection(ABC, Generic[EntityT]):
 
             if row is not None and self._row_is_expired(row):
                 row = None
-            if row is None and self.reads_l2_first and not await self.l2_complete():
+            if row is None and self.reads_l2_first and not await self.l2_first_support.complete():
                 # L2 is this table's record and does not hold it complete: "no row" would be a guess
                 raise L2LostError(f"{self.table_name}: L2 does not hold the table complete; {entity_id!s} is unknown")
             if row is None and ordered and not self.reads_l2_first:
@@ -5490,7 +6374,7 @@ class BaseCollection(ABC, Generic[EntityT]):
                 # as in _save_to_l2: the ttl keyword is sent only when this table declares an
                 # expiry, so a bucket shim that predates per-entry lifetimes still satisfies the
                 # call a non-expiring collection makes.
-                payload = self.serialize(self._normalise_datetimes_for_write(new_row))
+                payload = self.encode_l2_entry(new_row)
                 timed = {} if lifetime is None else {"ttl": lifetime}
                 if revision is None:
                     # value absent: create-if-absent so a racing creator loses.
@@ -5591,14 +6475,14 @@ class BaseCollection(ABC, Generic[EntityT]):
                 f"save_ordered_to_store). Without them two winners persisting in reverse leave L3 on the "
                 f"earlier row, and a broker restart then loses the later change. Declare both columns "
                 f"(threetears.core.collections.schema_backed.l2_order_columns()) and migrate the table "
-                f"(threetears.core.collections.l2_order.l2_order_migration_statements())"
+                f"(threetears.core.collections.l2_order.l2_order_migration_statements(), then backfill_l2_order())"
             )
 
-    async def _l2_epoch(self, kv: NatsKvBucket) -> datetime:
+    async def _l2_epoch(self, kv: KvBucketLike) -> datetime:
         """the bucket's creation time as this collection last read it on ``kv``, read fresh when it has none.
 
         :param kv: the bucket the swap runs on
-        :ptype kv: NatsKvBucket
+        :ptype kv: KvBucketLike
         :return: the creation time; never later than the stream's, since a recreated stream is younger
         :rtype: datetime
         :raises KvError: when the bucket cannot be read
@@ -5607,11 +6491,11 @@ class BaseCollection(ABC, Generic[EntityT]):
         epoch = held[1] if held is not None and held[0] is kv else await self._read_l2_epoch(kv)
         return epoch
 
-    async def _read_l2_epoch(self, kv: NatsKvBucket) -> datetime:
+    async def _read_l2_epoch(self, kv: KvBucketLike) -> datetime:
         """the bucket's creation time, read from the server and remembered for the next swap.
 
         :param kv: the bucket
-        :ptype kv: NatsKvBucket
+        :ptype kv: KvBucketLike
         :return: the creation time
         :rtype: datetime
         :raises KvError: when the bucket cannot be read
@@ -5621,7 +6505,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         return epoch
 
     async def _refuse_regressed_epoch(
-        self, kv: NatsKvBucket, entity_id: Any, stored: dict[str, Any], epoch: datetime
+        self, kv: KvBucketLike, entity_id: Any, stored: dict[str, Any], epoch: datetime
     ) -> datetime:
         """refuse a swap whose every possible order is older than the one L3 already holds.
 
@@ -5630,7 +6514,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         order is refused.
 
         :param kv: the bucket the swap runs on
-        :ptype kv: NatsKvBucket
+        :ptype kv: KvBucketLike
         :param entity_id: pk value (single-pk) or tuple of pk values in declared order
         :ptype entity_id: Any
         :param stored: the row L3 holds
@@ -5981,8 +6865,8 @@ class BaseCollection(ABC, Generic[EntityT]):
         Every key leaves this process's L1 at once. A collection with no NATS client has no L2 and
         no bus, so nothing more is done for the keys but drop this process's cached scans of the
         table (once, not per key) and tell the caches derived from it. With a bus, each key's L2
-        delete and broadcast still go -- the broadcast's envelope names one entity -- but
-        :attr:`INVALIDATE_CONCURRENCY` of them at a time, not one after another.
+        delete goes, :attr:`INVALIDATE_CONCURRENCY` at a time, and then one broadcast names every key
+        (:meth:`_publish_rows`).
 
         **One advance for the whole call.** On a switched-on collection (:attr:`write_generation`)
         the keys are one commit's rows -- a caller's transaction settling, a
@@ -6007,38 +6891,118 @@ class BaseCollection(ABC, Generic[EntityT]):
         # with or without a bus: the caches this advance tells are other pods'.
         # the rows are an epoch's change only where the call advances a generation: a collection that
         # advances none is handed none, so evicting many keys builds nothing per key on the loop
-        advances = self._write_generation_on or self.keeps_write_generation_in_l2
         bump = await self._bump_generation(
-            [self.changed_row(entity_id, row) for entity_id, row in zip(entity_ids, seen, strict=True)]
-            if advances
-            else []
+            await self._changed_rows_off_loop(entity_ids, seen) if self.advances_write_generation else []
         )
-        if self._nats_client is None:
-            self._warn_missing_nats_client_once()
-            if self._registry is not None:
-                self._registry.drop_local_scans(self.table_name)
-            if self._registry is not None and self._registry.has_derived_caches(self.table_name):
-                for entity_id, row in zip(entity_ids, seen, strict=True):
-                    self._registry.tell_derived_caches(
-                        self._registry.row_message(
-                            self.table_name,
-                            entity_id,
-                            generation=bump.token,
-                            bump_rows=bump.rows,
-                            columns=self._invalidation_values(row),
-                        )
-                    )
-        else:
-            limit = asyncio.Semaphore(self.INVALIDATE_CONCURRENCY)
+        # the commit's epoch: the advance's own, or, for a table this collection advances nothing for (the broker
+        # advances it by its trigger alone), the token the broker's reply to the commit named for it. Why: told no
+        # epoch, a copy read every key of such a write from L3 by key (why "no_epoch") instead of merging it from the
+        # commit's delta file, which the epoch's record names: 62,800-98,200 keys a pass after a reset rewrote every
+        # state, the local burst replay of 2026-11-25. Stamped on the keys and row messages only, never counted: the
+        # advance is the broker's, so the messages name no row count (bump_rows) and this registry's mark is unmoved
+        epoch = bump.token
+        if epoch is None and not self.advances_write_generation:
+            epoch = named_commit_generation(self.table_name)
+        told: AbstractContextManager[None] = nullcontext()
+        if self._registry is not None and self._registry.takes_key_batches(self.table_name):
+            # a copy hears the write's keys once, as Arrow at its epoch; its row messages go to every other cache and
+            # the bus only (CollectionRegistry.keys_told: keys are Arrow end to end, never a Python object a key)
+            told = self._registry.keys_told(self.table_name, await self._key_batch_off_loop(entity_ids), epoch)
+        # the L2 deletes, written here and not in a helper of their own: this method is the write path's primitive
+        # (tests/enforcement/test_epoch_discipline.py), and its L2 deletes are that path's
+        with told:
+            if self._nats_client is not None:
+                # each key's L2 copy deleted before the broadcast names it
+                limit = asyncio.Semaphore(self.INVALIDATE_CONCURRENCY)
 
-            async def settle(entity_id: Any, row: dict[str, Any] | None) -> None:
-                async with limit:
-                    await self._delete_from_l2(entity_id)
-                    await self._announce_row(entity_id, bump=bump, row=row)
+                async def evict(entity_id: Any) -> None:
+                    async with limit:
+                        await self._delete_from_l2(entity_id)
 
-            await asyncio.gather(*(settle(entity_id, row) for entity_id, row in zip(entity_ids, seen, strict=True)))
+                await asyncio.gather(*(evict(entity_id) for entity_id in entity_ids))
+            await self._publish_rows(entity_ids, seen, generation=epoch, bump_rows=bump.rows)
         if bump.failure is not None:
             raise bump.failure
+
+    async def _publish_rows(
+        self,
+        entity_ids: Sequence[Any],
+        seen: Sequence[dict[str, Any] | None],
+        *,
+        l2_key_current: bool = False,
+        generation: str | None = None,
+        bump_rows: int | None = None,
+    ) -> None:
+        """announce a write of many rows of one advance: this process's scans of the table drop and its derived caches
+        hear each row (within :meth:`CollectionRegistry.keys_told`, only those that take no key batches), and, with a
+        bus, one broadcast names every row (:attr:`CacheInvalidationMessage.rows`; more than one only past
+        :data:`~threetears.core.collections.invalidation_rows._BYTES_A_MESSAGE`). Why one: a broadcast a row was a
+        pydantic message a row decoded on every peer's loop and turned into Arrow one at a time by a copy, ~80 ms of
+        the loop per 200,000 rows (2026-11-25); one message's keys reach a copy as one Arrow batch.
+
+        :param entity_ids: pk values (single-pk) or tuples of pk values in declared column order
+        :ptype entity_ids: Sequence[Any]
+        :param seen: the row each write saw, in the order of ``entity_ids`` (``None`` where none was), for the declared
+            invalidation columns
+        :ptype seen: Sequence[dict[str, Any] | None]
+        :param l2_key_current: whether the write left this registry's scoped L2 key of every row holding the newest
+            value
+        :ptype l2_key_current: bool
+        :param generation: the epoch the rows' commit advanced the table to, or ``None``
+        :ptype generation: str | None
+        :param bump_rows: how many rows that advance covers, or ``None``
+        :ptype bump_rows: int | None
+        :return: nothing
+        :rtype: None
+        """
+        registry = self._registry
+        if registry is None:
+            if self._nats_client is None:
+                self._warn_missing_nats_client_once()
+            return
+        registry.drop_local_scans(self.table_name)
+        if registry.needs_row_messages(self.table_name):
+            for entity_id, row in zip(entity_ids, seen, strict=True):
+                registry.tell_derived_caches(
+                    registry.row_message(
+                        self.table_name,
+                        entity_id,
+                        l2_key_current=l2_key_current,
+                        generation=generation,
+                        bump_rows=bump_rows,
+                        columns=self._invalidation_values(row),
+                    )
+                )
+        if self._nats_client is None:
+            self._warn_missing_nats_client_once()
+            return
+        columns = [self._invalidation_values(row) for row in seen] if self.invalidation_columns else None
+        if len(entity_ids) < self.L1_EVICT_OFF_LOOP_KEYS:
+            batches = invalidation_batches(entity_ids, columns)
+        else:
+            # pure: a worker thread packs a write of many rows, as _key_batch_off_loop makes its keys
+            batches = await asyncio.to_thread(invalidation_batches, entity_ids, columns)
+        await registry.publish_invalidations(
+            self._nats_client,
+            self.table_name,
+            batches,
+            l2_key_current=l2_key_current,
+            generation=generation,
+            bump_rows=bump_rows,
+        )
+
+    async def _key_batch_off_loop(self, entity_ids: Sequence[Any]) -> Any:
+        """the write's keys as one Arrow batch (``delta_files.entity_key_batch``); from :attr:`L1_EVICT_OFF_LOOP_KEYS`
+        keys made on a worker thread, as :meth:`_changed_rows_off_loop` makes its records: pure, so a thread may.
+
+        :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
+        :ptype entity_ids: Sequence[Any]
+        :return: the batch
+        :rtype: pyarrow.Table
+        """
+        if len(entity_ids) < self.L1_EVICT_OFF_LOOP_KEYS:
+            return entity_key_batch(entity_ids)
+        return await asyncio.to_thread(entity_key_batch, entity_ids)
 
     async def announce_flushed(self, rows: Sequence[dict[str, Any]]) -> None:
         """say that a flush of the write buffer has committed ``rows`` of this table to L3.
@@ -6068,13 +7032,20 @@ class BaseCollection(ABC, Generic[EntityT]):
                 for key, row in zip(keys, rows, strict=True)
             ]
         )
-        for row, key in zip(rows, keys, strict=True):
-            await self._announce_row(key if len(key) > 1 else key[0], l2_key_current=True, bump=bump, row=row)
+        await self._publish_rows(
+            [key if len(key) > 1 else key[0] for key in keys],
+            rows,
+            l2_key_current=True,
+            generation=bump.token,
+            bump_rows=bump.rows,
+        )
         if bump.failure is not None:
             raise bump.failure
 
     @asynccontextmanager
-    async def bypassing_write(self, *entity_ids: Any, conn: Any = None) -> AsyncIterator[BypassingWrite]:
+    async def bypassing_write(
+        self, *entity_ids: Any, conn: Any = None, rows: Sequence[dict[str, Any] | None] | None = None
+    ) -> AsyncIterator[BypassingWrite]:
         """run a write that bypasses :meth:`save_entity`, then settle every cache of the rows it touched.
 
         The one owner of the rule for a targeted UPDATE or DELETE on a table :meth:`get` serves: the
@@ -6104,6 +7075,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         :ptype entity_ids: Any
         :param conn: the caller's connection the write joins, or ``None`` for the collection's pool
         :ptype conn: Any
+        :param rows: the row each of ``entity_ids`` was written as, in their order, for the broadcast's invalidation
+            columns (a cache derived from the table evicts what each row reaches); None when none was seen
+        :ptype rows: Sequence[dict[str, Any] | None] | None
         :return: the write's handle
         :rtype: AsyncIterator[BypassingWrite]
         :raises ValueError: when ``conn`` is given and its transaction was not opened by
@@ -6112,7 +7086,14 @@ class BaseCollection(ABC, Generic[EntityT]):
             on its own pool evicted the rows and could not advance its write generation
         :raises ValueError: on an L2-first collection (:attr:`l2_first`), whose record is L2: a write
             straight to L3 would be overwritten by the saver from L2
+        :raises DeltaFileRefusedError: on a table that opts in to delta files
+            (:attr:`writes_delta_files`): the caller's own statement writes rows no file could hold
         """
+        if self.writes_delta_files:
+            raise DeltaFileRefusedError(
+                f"{type(self).__name__}.bypassing_write: {self.table_name} opts in to delta files, and a statement of "
+                f"the caller's own writes rows no delta file can hold; write it through the collection by key"
+            )
         if self.writes_l2_first:
             raise ValueError(
                 f"{type(self).__name__} commits L2-first: its record is L2, and a write straight to L3 is undone by "
@@ -6122,7 +7103,7 @@ class BaseCollection(ABC, Generic[EntityT]):
             None if conn is None else CallerTransaction.join(conn, writer=f"{type(self).__name__}.bypassing_write")
         )
         write = BypassingWrite(self, transaction)
-        write.touches(*entity_ids)
+        write.touches(*entity_ids, rows=rows)
         completed = False
         try:
             yield write
@@ -6130,23 +7111,31 @@ class BaseCollection(ABC, Generic[EntityT]):
         finally:
             if transaction is None and not (completed and write.is_unchanged):
                 try:
-                    await asyncio.shield(self._evict_every(write.keys))
+                    await asyncio.shield(self._evict_every(write.keys, write.rows))
                 except GenerationUnavailableError:
                     # already logged where the advance failed, and every row was still evicted.
                     # Raised only when the body ended cleanly: one that raised keeps its own error.
                     if completed:
                         raise
 
-    async def _evict_every(self, entity_ids: tuple[Any, ...]) -> None:
+    async def _evict_every(self, entity_ids: tuple[Any, ...], rows: tuple[dict[str, Any] | None, ...]) -> None:
         """evict every row in ``entity_ids`` from L1 and L2 and broadcast it, in one call
-        (:meth:`invalidate_cache_many`), as a caller's transaction settles its rows.
+        (:meth:`invalidate_cache_many`), as a caller's transaction settles its rows: with the rows the write named, for
+        a collection that declares invalidation columns and a write that named any.
 
         :param entity_ids: pk values (single-pk) or tuples of pk values in declared column order
         :ptype entity_ids: tuple[Any, ...]
+        :param rows: the row each key's write saw, in their order (None where none was named)
+        :ptype rows: tuple[dict[str, Any] | None, ...]
         :return: nothing
         :rtype: None
         """
-        await self.invalidate_cache_many(entity_ids)
+        if self.invalidation_columns and any(row is not None for row in rows):
+            await self.invalidate_cache_many(list(entity_ids), rows=list(rows))
+        else:
+            # the call every collection has always been given, so one that overrides it without the keyword is
+            # still settled (as CallerTransaction settles)
+            await self.invalidate_cache_many(entity_ids)
 
     def create(self, data: dict[str, Any]) -> EntityT:
         """Create new entity (not persisted until save)."""

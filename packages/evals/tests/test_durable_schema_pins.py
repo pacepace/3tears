@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+from typing import Any
 from pathlib import Path
 
 import pytest
@@ -55,31 +56,32 @@ NEVER_MOVES = 15
 PINNED_DURABLE_SCHEMA_VERSION = 17
 
 #: The ``DURABLE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_DURABLE_SCHEMA_MINOR = 13
+PINNED_DURABLE_SCHEMA_MINOR = 14
 
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under durable 17.13: every durable type's ``schema_minor`` default moved, and the schedule's watch
-    # gained ``thresholds`` (``MeasureThreshold``). Under 17.12: every durable type's ``schema_minor`` default moved, and the schedule
+    # Re-taken under durable 17.14: every durable type's ``schema_minor`` default moved, and the schedule's declaration
+    # gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
+    # (``MeasureThreshold``). Under 17.12: every durable type's ``schema_minor`` default moved, and the schedule
     # (``eval_schedule``) is a new type. (Under 17.11 a rating's shape gained ``confirmed_draft`` (``ConfirmedDraft``);
     # under 17.10 the claim read (``claim_read``) was a new type; under 17.9 the
     # template's shape gained ``claim_criteria`` and ``claim_unit_names``; under 17.8 the test case's reference key gained
     # ``context``; under 17.7 the test case's shape gained ``reference`` (``ReferenceKey``); under 17.6 the campaign's
     # gained ``Aspect.undo`` and ``Aspect.undo_ignored``; under 17.5 the blind read's gained ``BlindPreference.shares``
     # and ``stake_items``.)
-    "blind_read": "8f99abd44f4381c16443826b099d536f32c11bd768f27143b187c2bd3a60f5f2",
-    "calibration_rating": "defe138997eb445bcde93d5a07fa1d709f67f87feabc36cfd56d62ff7f57c599",
-    "case_set": "9970dde79a8f469bf35c82478bb27b6b95894187f6c78451832183cae269ea1e",
-    "claim_read": "3fd204d2967a92e29dff539cecd77f0652afd4a51acd20625433085b0ab15fef",
-    "eval_analyst_gap": "6ac09df4f7f6214d62afda0b3da86d0d32864dae52b95a50b1706430a068e617",
-    "eval_campaign": "e359c03c63efb2b7f4d12615b2dded5892ab97b3f401b1a3c722d1b59e7e65fb",
-    "eval_schedule": "387bdeacdd7c76c0d1d654944d801c915bd3583795741e923a2e73d2ebcd3c29",
-    "eval_template": "8ab5400578a2a4733328a4c9d9f79fe73f6edfac20e1dc3f544f9ff674a8a88b",
-    "eval_test_case": "3328d8f3922aee3cdf74d3b74c9df12a26cecade1f2a3f126adcd34a136693d0",
-    "judge_config": "106cd533dad1ca4f06fe5ef970d2268ebfb3d75d649034342f6f7bf68833e2a3",
-    "judge_config_tombstone": "27f3d77b035df5fe91192ca519059b9244cccb78b74ef36588243c0031833faf",
-    "rubric_dim": "e0aaa90e6ca895eb90e0bccde7469e2e69ff0f213d95903748c8d1878b3cfe12",
-    "rubric_dim_tombstone": "cdf6f2619776c0066de54366d887d96a79ac32aaa25d3c24955aee7a59aaded0",
+    "blind_read": "0ccce22f4b874f5fb8395da9342a67233815314021cdcabef2bed085b10046de",
+    "calibration_rating": "7fab29053690ec1a1853cca5fbc89f0d17e4144b3efa3d748e9d6123f3f0f70a",
+    "case_set": "1f4aa77f0623a6bff93a9388d732a2a75141da35217c2ae8ffb5baef9ee5eb42",
+    "claim_read": "36b0e35cebf281bcd75a89c62da8584166c2c20a3a51fe0bf34d70d691fce6aa",
+    "eval_analyst_gap": "d406396da88652353e7d61615937e32710bb88058e21395b7f13bd8f9ecb06ec",
+    "eval_campaign": "6c187acaf16bb2d822dd11d03fcc0d619e608dd61fe8c4742d9a43d068ed68e3",
+    "eval_schedule": "787b84d6c5f619ba541bcabab5849b504e026b371177ac51953ac71e4b92b906",
+    "eval_template": "f5c049c2e305562f0bc0c9be4b1e34eb45b70634a4b3a6e3d60c190aab67d3cf",
+    "eval_test_case": "6004aaf9444eb734a9e5ab8d197519eeb12701457f24def2837459cc9074c7b5",
+    "judge_config": "61a1e1974ab21804dd111f1a87239f93ce9ea06c5e0c43712de2c9876cf40b05",
+    "judge_config_tombstone": "56172175c935abdf2f07ba65dc6b64f42c8b5bcd400f2f19b158ee18605336df",
+    "rubric_dim": "7a63d6ca88d118a2e66e5c3e40ec508d8263c92cedcb3c9f129a421e7aa00745",
+    "rubric_dim_tombstone": "dfe2aa489e7f1123fc660f269a14d713336c00821c327f7d52dd6ccab4beb0e8",
 }
 
 #: The fields the store addresses each durable type by, pinned: a durable step may never touch one.
@@ -215,7 +217,9 @@ def test_a_change_to_a_shape_the_core_embeds_too_moves_a_durable_pin() -> None:
 
     template = _durable_models()["eval_template"]
     rubric = template.model_fields["rubric"].annotation
-    grown = create_model("EvalTemplate", __base__=template, rubric=(rubric | None, None))
+    assert rubric is not None
+    widened: tuple[Any, None] = (rubric | None, None)
+    grown = create_model("EvalTemplate", __base__=template, rubric=widened)
 
     assert core_shape_digest(grown) != DURABLE_SHAPE_DIGESTS["eval_template"]
 

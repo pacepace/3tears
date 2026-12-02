@@ -15,7 +15,7 @@ import json
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -23,7 +23,13 @@ from pydantic import ValidationError
 from packages.evals.tests.factories import make_eval_run
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
-from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink, CellSpanWindow, VariantConfig
+from threetears.evals.kernel.candidate_kind import (
+    CandidateKind,
+    CandidateOutput,
+    CellSink,
+    CellSpanWindow,
+    VariantConfig,
+)
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.grading import (
     claim_payload_bytes,
@@ -48,7 +54,7 @@ from threetears.evals.ops import OpsHost
 from threetears.evals.run import regrade
 from threetears.evals.run.runner import StoredCell, StoredCells, judge_witnessed_output
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
-from threetears.evals.schema.completion import CompletionProtocolDefect
+from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.job_lease import JobLease
 from threetears.evals.schema import Segment, WebPage, WebSearchResult
 from threetears.evals.schema.models import (
@@ -306,7 +312,9 @@ async def _cell(
         eval_run_id="run-1",
         scope_id="u",
         judge_service=_service(judge),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}, web_search=port, external_rates=rates),
+        options=RunnerOptions(
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}, web_search=port, external_rates=rates
+        ),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -377,7 +385,9 @@ async def test_case_evidence_decides_a_claim_the_web_never_searches_past(stance:
         eval_run_id="run-1",
         scope_id="u",
         judge_service=_service(judge),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}, web_search=port, external_rates=_RATES),
+        options=RunnerOptions(
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}, web_search=port, external_rates=_RATES
+        ),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -752,8 +762,10 @@ async def _run(
             template=template,
             test_cases=[case],
             judge_service=_service(judge),
-            options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}, web_search=port, external_rates=rates),
-            **({"budget_gate": cap.check, "on_cost": cap.record} if cap is not None else {}),
+            options=RunnerOptions(
+                candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}, web_search=port, external_rates=rates
+            ),
+            **cast("dict[str, Any]", {"budget_gate": cap.check, "on_cost": cap.record} if cap is not None else {}),
         )
     except BudgetStoppedError:
         pass
@@ -801,7 +813,7 @@ async def test_a_deadline_in_the_web_step_keeps_truth_and_reads_the_unchecked_cl
         test_cases=[case],
         judge_service=_service(judge),
         options=RunnerOptions(
-            candidate_kinds={_KIND: lambda _cell: kind},
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)},
             web_search=_FakeWebSearch(),
             external_rates=_RATES,
             cell_timeout_s=0.5,
@@ -819,13 +831,18 @@ def test_the_web_step_is_priced_per_claim_checked_with_its_own_repair_budget() -
     criterion = _criterion(web=_WEB.model_copy(update={"max_checked_per_cell": 1}))
     # Three units, three attempts each, four repairs per step: the extraction 3 + 4 and the truth step 3 x 3 + 4.
     # The web step: per claim checked (one), 3 query calls + 2 searches at $0.5 + 3 reading calls; then 4 repairs.
-    assert criterion_ceiling(criterion, _EVIDENCE, key=None, client=judge, query_usd=0.5) == 7 + 13 + 7 + 4
-    assert criterion_ceiling(criterion, _EVIDENCE, key=None, client=judge) is None, "an unpriced search bounds nothing"
+    assert (
+        criterion_ceiling(criterion, _EVIDENCE, key=None, client=cast(CompletionClient, judge), query_usd=0.5)
+        == 7 + 13 + 7 + 4
+    )
+    assert criterion_ceiling(criterion, _EVIDENCE, key=None, client=cast(CompletionClient, judge)) is None, (
+        "an unpriced search bounds nothing"
+    )
 
 
 def test_a_criterions_fingerprint_moves_with_its_web_budget() -> None:
     def fingerprint(criterion: ClaimCriterion) -> str:
-        return criterion_fingerprint(criterion, *criterion_steps(criterion, _FakeWebJudge()))
+        return criterion_fingerprint(criterion, *criterion_steps(criterion, cast(CompletionClient, _FakeWebJudge())))
 
     base = fingerprint(_criterion())
     assert fingerprint(_criterion(web=None)) != base
@@ -872,7 +889,7 @@ _RECORD = WebCheckRecord(
     outcome="false",
     deciding_url="https://example.org/a",
     quote="It was first printed in 1931.",
-    value_span={"start": 24, "end": 28},
+    value_span=cast(Any, {"start": 24, "end": 28}),
 )
 
 
@@ -1032,7 +1049,7 @@ async def _stored_web_cell(
     first: _FakeWebJudge, again: _FakeWebJudge, port: Any, *, template: EvalTemplate | None = None
 ) -> tuple[Any, Any]:
     """One cell graded by ``first`` on ``port`` and stored under a finished run, on a host whose judge is ``again``."""
-    host = toyhost_host(clients=lambda role, model, *, temperature=None: again)
+    host = toyhost_host(clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, again))
     template = template or _template()
     case = EvalTestCase(template_id=template.id, scope_id="u")
     off_loop(host.storage.save_template, template)
@@ -1059,7 +1076,9 @@ async def _stored_web_cell(
         eval_run_id=run.id,
         scope_id="u",
         judge_service=_service(first),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}, web_search=port, external_rates=_RATES),
+        options=RunnerOptions(
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}, web_search=port, external_rates=_RATES
+        ),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -1223,7 +1242,9 @@ async def test_a_take_up_grades_the_cells_it_runs_on_the_runs_own_web_search() -
         template=template,
         test_cases=[first_case, second],
         judge_service=_service(_FakeWebJudge()),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: kind}, web_search=port, external_rates=_RATES),
+        options=RunnerOptions(
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind)}, web_search=port, external_rates=_RATES
+        ),
         stored=StoredCells(done=(StoredCell.from_result(row),)),
     )
 
@@ -1258,7 +1279,7 @@ async def _witnessed_cell(
     judging: WitnessedJudging | None = None,
 ) -> tuple[Any, Any]:
     """One witnessed cell of the almanac answer recorded on a judged witnessed run, its claims checked on ``port``."""
-    host = toyhost_host(clients=lambda role, model, *, temperature=None: judge)
+    host = toyhost_host(clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, judge))
     template = template or _template()
     off_loop(host.storage.save_template, template)
     case = EvalTestCase(id="visit-1", scope_id="u", template_id=None)
@@ -1382,7 +1403,11 @@ async def test_a_search_reporting_more_than_its_price_overshoots_the_hold_by_tha
     assert port.queries == ["Lantern Almanac first printed"], "the search after it is refused at admission"
     # The criterion was held at its ceiling, each search priced at the port's own $0.01 ceiling.
     hold = criterion_ceiling(
-        _criterion(), _EVIDENCE, key=None, client=_FakeWebJudge(usd_per_call=0.002), query_usd=0.01
+        _criterion(),
+        _EVIDENCE,
+        key=None,
+        client=cast(CompletionClient, _FakeWebJudge(usd_per_call=0.002)),
+        query_usd=0.01,
     )
     assert hold is not None
     billed = sum(row.cost_usd or 0.0 for row in result.usage if row.role == "judge")

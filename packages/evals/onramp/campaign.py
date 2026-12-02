@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from threetears.evals import Eval, Model, Result
 
@@ -342,7 +342,8 @@ def failure_causes(row: Mapping[str, Any]) -> dict[str, str]:  # Any: a trial's 
     record = row.get("record")
     record = record if isinstance(record, Mapping) else {}
     failed = [grader.__name__ for grader in GRADERS if row["scores"].get(grader.__name__, 1.0) != 1.0]
-    checks = record.get("checks") if isinstance(record.get("checks"), Mapping) else {}
+    found = record.get("checks")
+    checks: Mapping[str, Any] = found if isinstance(found, Mapping) else {}
     stopped = record.get("stopped")
     if stopped in ("cap", "error") or (stopped == "wall" and record.get("scored_door_turns")):
         return dict.fromkeys(failed, HARNESS)
@@ -460,9 +461,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.power_continued is not None:
         stored, add, scale = Path(args.power_continued[0]), int(args.power_continued[1]), float(args.power_continued[2])
         meta, rows = load_run(stored)
-        earlier = Stage(tuple(rows), tuple(meta["arms"]), tuple(meta["apps"]))
+        before = Stage(tuple(rows), tuple(meta["arms"]), tuple(meta["apps"]))
         hits, n = continued_power(
-            earlier, add=add, scale=scale, reps=args.reps, seed=args.seed, question=meta.get("question")
+            before, add=add, scale=scale, reps=args.reps, seed=args.seed, question=meta.get("question")
         )
         low, high = clopper_pearson(hits, n)
         print(
@@ -540,8 +541,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(built, str):
             print(f"onramp-agent: {built}", file=sys.stderr)
             return 2
-        arms = {build.name: adopter(build, brains, workdir=run_dir, caps=Caps()) for build in built}
-        return _finish(onramp_eval(arms, k=k, max_cost_usd=None, cases=run_cases), run_dir)
+        scripted_arms = {build.name: adopter(build, brains, workdir=run_dir, caps=Caps()) for build in built}
+        return _finish(onramp_eval(scripted_arms, k=k, max_cost_usd=None, cases=run_cases), run_dir)
     if not wheels:
         print("onramp-agent: name a docs build (--arm NAME=WHEEL), or run --scripted", file=sys.stderr)
         return 2
@@ -638,13 +639,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         for build in built:
             try:
                 recording = recordings[name] / f"{slug(build.name)}.jsonl"
-                brain = ModelBrain(lambda meter, recording=recording, tier=tier: tier.model(recording, transport=meter))
+                brain = ModelBrain(
+                    cast(Any, lambda meter, recording=recording, tier=tier: tier.model(recording, transport=meter))
+                )
             except ValueError as unbuilt:  # a missing key, named
                 print(f"onramp-agent: {unbuilt}", file=sys.stderr)
                 return 2
             caps = Caps(cost_usd=priced[name].per_run_usd)
             tier_dir = run_dir / name if len(tiers) > 1 else run_dir
-            arms[build.name] = adopter(build, lambda _sandbox, brain=brain: brain, workdir=tier_dir, caps=caps)
+            arms[build.name] = adopter(
+                build, cast(Any, lambda _sandbox, brain=brain: brain), workdir=tier_dir, caps=caps
+            )
         ev = onramp_eval(arms, k=k, max_cost_usd=plan.tiers[name] if plan else args.cap, cases=run_cases)
         exit_codes.append(
             _finish(ev, run_dir / name if len(tiers) > 1 else run_dir, tier=name, plan=plan, earlier=earlier)
@@ -839,7 +844,7 @@ def read_stored(run_dir: Path, *, today: bool = False) -> list[str]:
     # The run's own order of its arms and apps decides the control and the case list, never the rows' order: a
     # reordered file reads the same.
     arms, apps = list(meta.get("arms", {})), list(meta.get("apps", []))
-    asked = {"primary": meta.get("primary") or PRIMARY, "question": meta.get("question")}
+    asked: dict[str, Any] = {"primary": meta.get("primary") or PRIMARY, "question": meta.get("question")}
     root = run_dir if (run_dir / "run.json").is_file() else run_dir.parent
     earlier = earlier_stages(meta, root.parent, rows)
     lines = reading_lines(rows, arms=arms, apps=apps, earlier=earlier, **asked)

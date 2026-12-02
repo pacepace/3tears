@@ -780,7 +780,7 @@ async def watched(
         draw = coin(tag, arm, 0.5, calls)
 
         async def run(case: Mapping[str, Any]) -> str:
-            answer = await draw(case)
+            answer: str = await draw(case)
             await asyncio.sleep(_seconds(latency, tag, arm, case["n"], calls[case["n"], arm], answer == "right"))
             landed.append((arm, 1.0 if answer == "right" else 0.0))
             if not running:

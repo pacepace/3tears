@@ -26,17 +26,17 @@ from typing import Any
 
 import pytest
 from fastmcp import Client, FastMCP
-
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.kernel import IDENTITY_VERSION, EvalStorage, ValidationFailedError
-from threetears.evals.schema import EvalRun
 from threetears.evals.kernel.identity import derive_context_identity, derive_variant_identity
 from threetears.evals.ops import LaunchArguments, run_launch
 from threetears.evals.quick import run_cli
 from threetears.evals.run import LaunchableKind, LaunchHost, LaunchRequest, start_run
 from threetears.evals.run.launch import settable_apparatus
+from threetears.evals.schema import EvalRun
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.transports.fastmcp import mount_fastmcp
+
 from packages.evals.tests.factories import make_eval_run
 from packages.evals.tests.fixtures.courierhost import (
     COURIER_SCOPE,
@@ -45,13 +45,13 @@ from packages.evals.tests.fixtures.courierhost import (
     courier_launch_host,
 )
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, TOYHOST_SUBJECT
-from packages.evals.tests.fixtures.toyhost.kind import TOY_EXTRACTOR_KIND
 from packages.evals.tests.fixtures.toyhost.host import with_registry
+from packages.evals.tests.fixtures.toyhost.kind import TOY_EXTRACTOR_KIND
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_REVIEWER_POOL, toyhost_launch_host
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template
-from packages.evals.tests.ops_support import CALLER, launched_runs, ops_fixture
 from packages.evals.tests.mcp_wire import wire
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.ops_support import CALLER, launched_runs, ops_fixture
 
 #: The toy host's one launch-settable apparatus dimension: who reviews the extractions.
 POOL = "reviewer_pool"
@@ -88,7 +88,7 @@ async def _launch(host: LaunchHost, **arguments: Any) -> list[EvalRun]:
 # =============================================================================
 
 
-async def test_a_launchs_apparatus_setting_reaches_its_launcher_and_its_run():
+async def test_a_launchs_apparatus_setting_reaches_its_launcher_and_its_run() -> None:
     host, storage = off_loop(_launching)
 
     (run,) = await _launch(host, apparatus_settings={POOL: "pool-b"})
@@ -100,7 +100,7 @@ async def test_a_launchs_apparatus_setting_reaches_its_launcher_and_its_run():
     assert host.eval_host.profile.sweepables.read_all(stored)[POOL] == "pool-b", "the host's reader reads the rig"
 
 
-async def test_a_launch_setting_none_records_the_kinds_standing_pool_it_was_reviewed_by():
+async def test_a_launch_setting_none_records_the_kinds_standing_pool_it_was_reviewed_by() -> None:
     """The run records the rig as set up, so it says who reviewed it rather than that nobody chose."""
     host, storage = off_loop(_launching)
 
@@ -112,7 +112,7 @@ async def test_a_launch_setting_none_records_the_kinds_standing_pool_it_was_revi
     assert host.eval_host.profile.sweepables.read_all(stored)[POOL] == stored.apparatus_settings[POOL]
 
 
-async def test_two_values_of_one_template_are_two_conditions_of_one_candidate():
+async def test_two_values_of_one_template_are_two_conditions_of_one_candidate() -> None:
     """One template, two reviewer pools: never pooled as repeats, and still the same arm.
 
     ``pool-a`` is the kind's standing pool, so the launch naming it and the launch naming nothing set up
@@ -141,7 +141,7 @@ async def test_two_values_of_one_template_are_two_conditions_of_one_candidate():
     assert len(variant) == 1, "an apparatus value is the rig, not the candidate"
 
 
-async def test_a_launch_setting_some_of_a_kinds_settings_records_the_rest_at_their_defaults():
+async def test_a_launch_setting_some_of_a_kinds_settings_records_the_rest_at_their_defaults() -> None:
     host, storage = off_loop(_launching)
     (launchable,) = host.kinds.values()
     two = replace(
@@ -159,7 +159,7 @@ async def test_a_launch_setting_some_of_a_kinds_settings_records_the_rest_at_the
     assert stored is not None and stored.apparatus_settings == run.apparatus_settings
 
 
-def test_the_component_hashes_the_values_and_their_types():
+def test_the_component_hashes_the_values_and_their_types() -> None:
     """``"1"`` and ``1`` are two levels; the component is composed for a run that set none."""
     from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 
@@ -189,7 +189,9 @@ def test_the_component_hashes_the_values_and_their_types():
     ],
     ids=["another-apparatus", "the-engines-apparatus", "a-lever", "a-list", "none", "not-finite"],
 )
-async def test_a_setting_the_kind_does_not_read_or_cannot_be_stored_is_refused_before_its_launcher_runs(settings, said):
+async def test_a_setting_the_kind_does_not_read_or_cannot_be_stored_is_refused_before_its_launcher_runs(
+    settings: dict[str, Any], said: str
+) -> None:
     host, storage = off_loop(_launching)
     handed: list[LaunchRequest] = []
     (launchable,) = host.kinds.values()
@@ -219,7 +221,9 @@ async def test_a_setting_the_kind_does_not_read_or_cannot_be_stored_is_refused_b
     ],
     ids=["undeclared", "the-engines-own", "a-lever", "a-label"],
 )
-def test_a_kind_claiming_a_setting_the_host_does_not_declare_as_its_own_apparatus_is_refused(claimed, said):
+def test_a_kind_claiming_a_setting_the_host_does_not_declare_as_its_own_apparatus_is_refused(
+    claimed: str, said: str
+) -> None:
     host, _storage = _launching()
     (launchable,) = host.kinds.values()
 
@@ -233,15 +237,16 @@ def test_a_kind_claiming_a_setting_the_host_does_not_declare_as_its_own_apparatu
 
 
 @pytest.mark.parametrize("default", [["pool-a"], None, float("nan")], ids=["a-list", "none", "not-finite"])
-def test_a_kind_defaulting_a_setting_to_a_value_no_run_could_record_is_refused(default):
+def test_a_kind_defaulting_a_setting_to_a_value_no_run_could_record_is_refused(default: object) -> None:
     async def launch(_request: LaunchRequest) -> EvalRun:
         raise AssertionError("never launched")
 
     with pytest.raises(ValueError, match="defaults a setting to a value no run could record"):
-        LaunchableKind(launch=launch, resolve_subject=lambda _subject, _scope: None, apparatus_settings={POOL: default})
+        settings: dict[str, Any] = {POOL: default}
+        LaunchableKind(launch=launch, resolve_subject=lambda _subject, _scope: None, apparatus_settings=settings)
 
 
-def test_the_settable_apparatus_is_the_hosts_own_and_none_of_the_engines():
+def test_the_settable_apparatus_is_the_hosts_own_and_none_of_the_engines() -> None:
     host, _storage = _launching()
     settable = settable_apparatus(host.eval_host.profile.sweepables)
     assert {"reviewer_pool", "ocr_engine_version", "grader_version"} <= settable
@@ -254,7 +259,7 @@ def test_the_settable_apparatus_is_the_hosts_own_and_none_of_the_engines():
 # =============================================================================
 
 
-async def test_run_launch_hands_the_launch_its_apparatus_settings():
+async def test_run_launch_hands_the_launch_its_apparatus_settings() -> None:
     fixture = off_loop(ops_fixture)
     launched = LaunchArguments(
         template_id=toyhost_template().id,
@@ -270,7 +275,7 @@ async def test_run_launch_hands_the_launch_its_apparatus_settings():
     assert stored is not None and stored.apparatus_settings == {POOL: "pool-d"}
 
 
-async def test_the_run_launch_action_hands_the_launch_its_apparatus_settings():
+async def test_the_run_launch_action_hands_the_launch_its_apparatus_settings() -> None:
     fixture = off_loop(ops_fixture)
     evals = eval_catalogue().mount_all(standard_tools())[0]
     call = {
@@ -286,7 +291,7 @@ async def test_the_run_launch_action_hands_the_launch_its_apparatus_settings():
     assert outcome.is_error and "no apparatus setting named 'grader_version'" in outcome.text, outcome.text
 
 
-async def test_the_fastmcp_tool_hands_the_launch_its_apparatus_settings():
+async def test_the_fastmcp_tool_hands_the_launch_its_apparatus_settings() -> None:
     fixture = off_loop(ops_fixture)
     server = FastMCP("toyhost")
     mount_fastmcp(server, eval_catalogue(), host=fixture.host, caller=lambda: CALLER)
@@ -323,7 +328,7 @@ def test_the_clis_apparatus_settings_must_be_a_json_object(given: str) -> None:
         run_cli([*args, "--apparatus-settings", given], host_factory=courier_launch_host)
 
 
-def test_a_kind_reads_nothing_unless_it_says_so():
+def test_a_kind_reads_nothing_unless_it_says_so() -> None:
     async def launch(_request: LaunchRequest) -> EvalRun:
         raise AssertionError("never launched")
 

@@ -14,6 +14,7 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals import Answer, Eval
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle, build_code_only_report
 from threetears.evals.analysis.aspects import aspect_view
@@ -31,6 +32,18 @@ QUESTION = "Does the candidate pass more support requests than production, witho
 
 #: When the question was asked: before every run, so every aspect's readings are confirmatory.
 ASKED_AT = "2000-01-01T00:00:00+00:00"
+
+
+def named_at(control: bool) -> dict[str, Any]:
+    """When an arm was named, as its fields state it: the control at :data:`ASKED_AT`; another arm, never.
+
+    :param control: Whether the arm is the control.
+    :ptype control: bool
+    :return: The ``named_at`` field to spread into the arm, or nothing.
+    :rtype: dict[str, Any]
+    """
+    return {"named_at": ASKED_AT} if control else {}
+
 
 #: The cases each aspect runs, and the repeats of each.
 CASES = 20
@@ -160,7 +173,7 @@ class MeasuredKind:
         named = list(self.campaign.arms)
         taken = {arm.variant_key for arm in named}
         return named + [
-            CampaignArm(label=name, role="candidate", variant_key=key)
+            CampaignArm(identity_version=IDENTITY_VERSION, label=name, role="candidate", variant_key=key)
             for name, key in self.keys.items()
             if key not in taken
         ]
@@ -350,13 +363,23 @@ def arms_of(measured: MeasuredAspect) -> list[CampaignArm]:
     candidate labelled :data:`THIRD_LABEL` where one ran."""
     control = measured.campaign.control
     assert control is not None
-    arms = [control, CampaignArm(label=CANDIDATE_LABEL, role="candidate", variant_key=measured.candidate)]
+    arms = [
+        control,
+        CampaignArm(
+            identity_version=IDENTITY_VERSION, label=CANDIDATE_LABEL, role="candidate", variant_key=measured.candidate
+        ),
+    ]
     if measured.third is not None:
-        arms.append(CampaignArm(label=THIRD_LABEL, role="candidate", variant_key=measured.third))
+        arms.append(
+            CampaignArm(
+                identity_version=IDENTITY_VERSION, label=THIRD_LABEL, role="candidate", variant_key=measured.third
+            )
+        )
     return arms
 
 
 __all__ = [
+    "named_at",
     "ASKED_AT",
     "ASSEMBLED_AT",
     "CANDIDATE_LABEL",

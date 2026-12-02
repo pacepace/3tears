@@ -16,7 +16,7 @@ coordinate matches nothing. Each lens is read through its front door, the read a
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from threetears.evals.analysis import compare_two_runs, comparison_sets, frontier, history, pivot
 from threetears.evals.analysis.reads import bisect_runs
@@ -109,7 +109,7 @@ def _attested(run: EvalRun, model: str) -> EvalRun:
 
 def _comparison(scope: _Scope) -> dict[str, Any]:
     (grouped,) = comparison_sets(scope.storage, _SCOPE, list_runs=scope.list_runs, profile=_PROFILE)["comparison_sets"]
-    return grouped
+    return cast("dict[str, Any]", grouped)
 
 
 def test_a_comparison_set_badges_runs_of_one_requested_model_answered_by_two_and_names_them() -> None:
@@ -312,7 +312,7 @@ def test_a_bisection_names_a_change_of_definition_and_of_served_model_and_an_unr
 def _point(scope: _Scope) -> dict[str, Any]:
     (subject,) = frontier(scope.storage, _SCOPE, list_runs=scope.list_runs, profile=_PROFILE)["subjects"]
     (point,) = subject["points"]
-    return point
+    return cast("dict[str, Any]", point)
 
 
 def test_a_frontier_point_reads_its_composite_and_cost_off_its_headline_cell_not_another_served_model() -> None:

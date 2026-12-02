@@ -19,10 +19,11 @@ import asyncpg
 import pytest
 from threetears.nats import Subject
 
-from threetears.core.backends.broker_generation import BrokerGenerationSource
+from threetears.core.backends.broker_generation import STAMPS_EPOCH_FIELD, BrokerGenerationSource
 from threetears.core.backends.nats_proxy import CONSTRAINT_VIOLATION_ERROR_CODE, NatsProxyL3Backend
 from threetears.core.backends.schema_sql import build_insert_params
 from threetears.core.backends.sql import SqlL3Backend, bound_request_connection
+from threetears.core.collections.epoch_change import RESET_REASON
 from threetears.core.collections.schema_backed import (
     BYTES_TYPE,
     DATETIMETZ_TYPE,
@@ -34,6 +35,7 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
 )
 from threetears.core.exceptions import DataLayerUnavailableError
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 #: the transaction a recording broker opens
 _TX_ID = "019d9a00-0000-7000-8000-0000000000aa"
@@ -48,6 +50,7 @@ SCHEMA = TableSchema(
         Column("shape", BYTES_TYPE, nullable=True),
         Column("loaded_at", DATETIMETZ_TYPE, nullable=True),
     ],
+    l1_eviction=TEST_L1_TABLE,
 )
 
 _WHEN = datetime(2026, 10, 22, 12, 30, tzinfo=UTC)
@@ -132,11 +135,20 @@ async def test_a_sql_store_over_the_rail_truncates_through_the_broker() -> None:
     assert [subject for subject, _ in broker.requests] == ["test.l3.truncate"]
 
 
+async def test_a_sql_store_over_the_rail_names_a_reset_to_the_broker() -> None:
+    broker = _Broker()
+    await SqlL3Backend(broker.proxy()).truncate("lsf_rows", reason=RESET_REASON)
+    [(_, body)] = broker.requests
+    assert body["reason"] == RESET_REASON, "the broker's epoch record and the truncate's note name the reset"
+
+
 class _LockingConn:
     """one asyncpg-shaped connection that answers the DDL lock's statements and keeps the rest."""
 
     def __init__(self) -> None:
         self.statements: list[str] = []
+        #: each executed statement's parameters, by statement
+        self.params: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         self.statements.append(sql)
@@ -144,10 +156,14 @@ class _LockingConn:
             return [{"database_name": "aibots"}]
         if "pg_try_advisory_lock" in sql:
             return [{"acquired": True}]
+        if "pg_description" in sql:
+            # the table a reset names, as the catalog holds it: one that carries no epoch, so no reset marker
+            return [{"table_schema": "public", "table_name": "lsf_rows", "declared": False, "run_markers": False}]
         return [{"released": True}]
 
     async def execute(self, sql: str, *params: Any) -> str:
         self.statements.append(sql)
+        self.params.append((sql, params))
         return "TRUNCATE TABLE"
 
 
@@ -169,9 +185,18 @@ async def test_a_direct_pool_truncates_on_one_connection_holding_the_ddl_lock() 
     pool = _DirectPool()
     await SqlL3Backend(pool).truncate("lsf_rows")
     statements = pool.conn.statements
-    assert statements.index("TRUNCATE TABLE lsf_rows") == 2
+    assert statements.index("TRUNCATE TABLE lsf_rows") == 3
     assert "pg_try_advisory_lock" in statements[1]
-    assert "pg_advisory_unlock" in statements[3]
+    assert "pg_description" in statements[2], "whether the table carries an epoch, under the lock, before the reset"
+    assert "pg_advisory_unlock" in statements[4]
+
+
+async def test_a_direct_pool_s_reset_sets_no_note_setting_around_its_truncate() -> None:
+    """Flips if a direct pool's reset still sets a change note's session setting around its TRUNCATE: no trigger reads
+    it since the ring retired, so it is two statements for nothing (the collection records the reset's epoch itself)."""
+    pool = _DirectPool()
+    await SqlL3Backend(pool).truncate("lsf_rows", reason=RESET_REASON)
+    assert not [sql for sql, _ in pool.conn.params if "set_config" in sql], pool.conn.params
 
 
 async def test_truncate_is_refused_inside_a_request_s_bound_transaction() -> None:
@@ -203,7 +228,9 @@ async def test_copy_sends_the_rows_on_the_transaction_as_a_statement_s_parameter
     assert tag == "COPY 1"
     subject, body = broker.requests[1]
     assert subject == "test.l3.tx.copy"
-    assert set(body) == {"correlation_id", "identity_token", "tx_id", "table", "columns", "rows"}
+    assert set(body) == {"correlation_id", "identity_token", "tx_id", "table", "columns", "rows", STAMPS_EPOCH_FIELD}
+    # a copy of rows no stamped table's write sent says it stamps nothing (test_stamp_wire)
+    assert body[STAMPS_EPOCH_FIELD] is False
     assert body["tx_id"] == _TX_ID
     assert body["table"] == "lsf_rows"
     assert body["columns"] == columns
@@ -316,6 +343,7 @@ async def test_copy_many_refuses_rows_that_disagree_on_their_columns() -> None:
             Column("source", STRING_TYPE),
             Column("loaded_at", DATETIMETZ_TYPE, nullable=True, server_default="now()"),
         ],
+        l1_eviction=TEST_L1_TABLE,
     )
     store = SqlL3Backend(object())
     store.register_schema("loads", defaulted)
@@ -338,7 +366,9 @@ async def test_copy_many_refuses_rows_that_disagree_on_their_columns() -> None:
 async def test_copy_many_refuses_a_column_a_binary_copy_cannot_write(column: Column, value: Any) -> None:
     # a jsonb value binds through the pool's text-format codec, a vector through a cast: a binary
     # COPY has neither, so the load is refused before anything is sent
-    table = TableSchema(name="docs", primary_key="id", columns=[Column("id", STRING_TYPE), column])
+    table = TableSchema(
+        name="docs", primary_key="id", columns=[Column("id", STRING_TYPE), column], l1_eviction=TEST_L1_TABLE
+    )
     store = SqlL3Backend(object())
     store.register_schema("docs", table)
     conn = _CopyingConn()

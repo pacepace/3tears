@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -36,10 +37,34 @@ from threetears.agent.tools.object_resolution_collection import (
     OBJECT_RESOLUTIONS_TABLE,
     ObjectResolutionCollection,
 )
+from threetears.agent.acl.collections import GroupMemberCollection
+from threetears.core.collections import BaseCollection
 from threetears.core.coordination.replay_anchor import CollectionReplayAnchor
+from threetears.core.namespaces import build_namespace_schema_name
+from threetears.core.tenancy import TENANT_BY_SCHEMA, PodTenants
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats import Principal, Subjects, kv_key_scope_for
 from threetears.observe import HealthCheck, HealthTier
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
+
+
+@pytest.fixture(autouse=True)
+def _keep_arrows_default_pool() -> Any:
+    """put back Arrow's default pool after each test: ``run`` switches the process's to the system allocator, and
+    this worker's later tests must not inherit it.
+
+    :return: a generator yielding once
+    :rtype: Any
+    """
+    # the bootstrap imported pyarrow already when it is installed (threetears.core.arrow_pool); without it, no pool
+    pyarrow = sys.modules.get("pyarrow")
+    if pyarrow is None:
+        yield
+        return
+    before = pyarrow.default_memory_pool()
+    yield
+    pyarrow.set_memory_pool(before)
 
 
 def _collection_tables() -> MetaData:
@@ -49,8 +74,22 @@ def _collection_tables() -> MetaData:
     :rtype: MetaData
     """
     metadata = MetaData()
-    Table("widgets", metadata, Column("id", String(64), primary_key=True))
+    Table("widgets", metadata, Column("id", String(64), primary_key=True), info={L1_EVICTION_INFO: TEST_L1_TABLE})
     return metadata
+
+
+#: a table in a tool pod's own provider space: declared tenant-by-schema, as every tables.yaml table is
+_SCHEMA_TABLE = "bootstrap_tenants_test_rows"
+
+
+class _SpaceRows(BaseCollection[Any]):
+    """a provider-space table, declared so the pod's reader picks its keys by its tenancy."""
+
+    tenancy = TENANT_BY_SCHEMA
+
+    @property
+    def table_name(self) -> str:
+        return _SCHEMA_TABLE
 
 
 def _stack_nats_client() -> MagicMock:
@@ -128,6 +167,24 @@ class _ConcreteBootstrap(ToolServerBootstrap):
         self.register_log.append(True)
 
 
+class _SpaceBootstrap(_ConcreteBootstrap):
+    """a host whose pod owns a provider space: it names its tenants through the hook, after an await.
+
+    The await stands for the SDK provider pod's hub handshake, which rides the connection the hook is
+    handed and whose reply names the space's schema.
+    """
+
+    def __init__(self, *, server: _FakeToolServer, schema: str) -> None:
+        super().__init__(server=server, register_log=[])
+        self.schema = schema
+        self.asked_with: list[Any] = []
+
+    async def collection_tenants(self, server: Any, nats_client: Any) -> PodTenants:
+        self.asked_with.append(nats_client)
+        await asyncio.sleep(0)
+        return PodTenants(schema=self.schema)
+
+
 class TestRunAsync:
     """``run_async`` builds, registers, and serves until shutdown."""
 
@@ -153,7 +210,8 @@ class TestRunAsync:
             await asyncio.sleep(0)  # let bootstrap install handlers
             await asyncio.sleep(0)
             # simulate the signal handler firing (do not raise actual SIGTERM)
-            handler = bootstrap.make_signal_handler(server, "test")
+            # the handler for the server the bootstrap built, as ``run_async`` installs it
+            handler = bootstrap.make_signal_handler(await bootstrap.build_server(), "test")
             handler()
             await run_task
 
@@ -194,7 +252,9 @@ class TestTheCollectionStackRidesTheLifecycle:
         assert isinstance(server.assertion_replay_anchor, CollectionReplayAnchor)
         assert isinstance(server.object_resolution_cache, ObjectResolutionCollection)
 
-    async def test_a_bare_pods_anchor_answers_over_the_real_collection_path(self) -> None:
+    async def test_a_bare_pods_anchor_answers_over_the_real_collection_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """the anchor a pod with no tables is handed actually records and re-reads a birth time.
 
         Driven through the real collection over an in-memory KV rather than a mock, because the
@@ -203,9 +263,9 @@ class TestTheCollectionStackRidesTheLifecycle:
         declares it -- a pod only ever binds it.
         """
         nats = FakeNatsClient()
-        nats.ensure_kv_bucket = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-        nats.subscribe_typed = AsyncMock(return_value=MagicMock())  # type: ignore[attr-defined]
-        nats.unsubscribe = AsyncMock()  # type: ignore[method-assign]
+        monkeypatch.setattr(nats, "ensure_kv_bucket", AsyncMock(return_value=MagicMock()))
+        monkeypatch.setattr(nats, "subscribe_typed", AsyncMock(return_value=MagicMock()))
+        monkeypatch.setattr(nats, "unsubscribe", AsyncMock())
         await nats.kv_bucket(name="collections", create_if_missing=True)
         server = _FakeToolServer(pod_id=str(uuid.uuid4()))
         server.serve_event.set()
@@ -266,6 +326,107 @@ class TestTheCollectionStackRidesTheLifecycle:
         assert server.pod_id in str(caught.value)
         assert server.serve_called is False
         assert server.connected_callbacks == []
+
+    async def test_the_default_stack_reads_the_change_log_as_a_pod_of_no_space(self) -> None:
+        """a tool pod is never a platform reader: its stack asks for concrete ``_all`` keys, never ``*``.
+
+        The hub grants a pod its own change-log keys and NATS matches the literal subject, so a
+        ``*.{table}.e`` read is refused however wide the pod's own grant is. A pod whose host
+        names no data space reads the access machinery's ``_all`` record and nothing else.
+        """
+        bus = FakeNatsClient()
+        source = EpochGenerationSource(bus)
+        await source.start_log()
+        token = await source.advance_with_change("group_members", None)
+        log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        log.granted_reads = ("_all.group_members.e",)
+        client = _stack_nats_client()
+        client.change_log = bus.change_log
+        server = _FakeToolServer()
+        server.serve_event.set()
+        bootstrap = _ConcreteBootstrap(server=server, register_log=[])
+
+        run_task = asyncio.create_task(bootstrap.run_async())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await server.connected_callbacks[0](client)
+        registry = bootstrap.collection_registry
+        await run_task
+
+        assert registry is not None
+        assert GroupMemberCollection.tenancy.kind == "none"
+        assert await registry.generation_source.current("group_members") == token  # type: ignore[union-attr]
+        assert log.read_keys == ["_all.group_members.e"]
+
+    async def test_a_host_wires_the_stack_with_the_tenants_its_space_names(self) -> None:
+        """a host that learns its schema after connecting wires the same stack itself, with its tenants.
+
+        The provider pod learns its space's schema from the hub's handshake, which needs the
+        connection; so the wiring is a method a host calls once it knows, and the pod's own
+        schema key is what its reader asks for.
+        """
+        schema = build_namespace_schema_name(uuid.UUID("0192f0c4-7a10-7000-8000-00000000c0de"))
+        bus = FakeNatsClient()
+        await EpochGenerationSource(bus).start_log()
+        log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        own_key = f"s-{schema}.{_SCHEMA_TABLE}.e"
+        log.granted_reads = (own_key,)
+        client = _stack_nats_client()
+        client.change_log = bus.change_log
+        server = _FakeToolServer()
+        bootstrap = _ConcreteBootstrap(server=server, register_log=[])
+
+        registry = await bootstrap.wire_collection_stack(server, client, tenants=PodTenants(schema=schema))  # type: ignore[arg-type]
+
+        assert bootstrap.collection_registry is registry
+        assert isinstance(server.assertion_replay_anchor, CollectionReplayAnchor)
+        assert isinstance(server.object_resolution_cache, ObjectResolutionCollection)
+        # a table with no record yet reads as the log's ``:0``; what matters is the key it was read under
+        assert (await registry.generation_source.current(_SCHEMA_TABLE)).endswith(":0")  # type: ignore[union-attr]
+        assert log.read_keys == [own_key]
+
+    async def test_a_host_names_its_space_through_the_tenants_hook_and_the_base_wires_it(self) -> None:
+        """a host that owns a space overrides ``collection_tenants`` only: the base callback asks it, on the live
+        connection, and wires the one stack with its answer, so the pod reads its own schema's key."""
+        schema = build_namespace_schema_name(uuid.UUID("0192f0c4-7a10-7000-8000-00000000c0de"))
+        bus = FakeNatsClient()
+        await EpochGenerationSource(bus).start_log()
+        log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        own_key = f"s-{schema}.{_SCHEMA_TABLE}.e"
+        log.granted_reads = (own_key,)
+        client = _stack_nats_client()
+        client.change_log = bus.change_log
+        server = _FakeToolServer()
+        server.serve_event.set()
+        bootstrap = _SpaceBootstrap(server=server, schema=schema)
+
+        run_task = asyncio.create_task(bootstrap.run_async())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert len(server.connected_callbacks) == 1, "one callback: the base's, which asks the hook"
+        await server.connected_callbacks[0](client)
+        registry = bootstrap.collection_registry
+        await run_task
+
+        assert bootstrap.asked_with == [client]
+        assert registry is not None
+        assert (await registry.generation_source.current(_SCHEMA_TABLE)).endswith(":0")  # type: ignore[union-attr]
+        assert log.read_keys == [own_key]
+
+    async def test_the_tenants_hook_defaults_to_a_pod_of_no_space(self) -> None:
+        bootstrap = _ConcreteBootstrap(server=_FakeToolServer(), register_log=[])
+        assert await bootstrap.collection_tenants(bootstrap.server, _stack_nats_client()) == PodTenants()  # type: ignore[arg-type]
+
+    async def test_a_stack_is_wired_once_per_pod(self) -> None:
+        """a second wiring would leave the first stack's listener running: teardown stops only the one held."""
+        server = _FakeToolServer()
+        bootstrap = _ConcreteBootstrap(server=server, register_log=[])
+        client = _stack_nats_client()
+        await bootstrap.wire_collection_stack(server, client, tenants=PodTenants())  # type: ignore[arg-type]
+
+        with pytest.raises(RuntimeError, match="already wired"):
+            await bootstrap.wire_collection_stack(server, client, tenants=PodTenants(schema="ns_x"))  # type: ignore[arg-type]
+        assert client.subscribe_typed.await_count == 1, "the refused second wiring bound no second listener"
 
     async def test_the_runtime_collection_is_built_and_handed_to_the_server(self) -> None:
         """the stack carries a payload: the resolver's cache is wired without the host asking.
@@ -1029,6 +1190,24 @@ class TestConfigFaultIsTerminal:
 
         assert server.serve_called is True
 
+    def test_run_loads_the_declared_collections_before_serving(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """the pod imports every listed collection module at its start, before the loop serves."""
+        order: list[str] = []
+        monkeypatch.setattr(bootstrap_module, "load_declared_collections", lambda: order.append("load"))
+        server = _FakeToolServer()
+        server.serve_event.set()
+        real_run = asyncio.run
+
+        def _run(coro: Any) -> Any:
+            order.append("serve")
+            return real_run(coro)
+
+        monkeypatch.setattr(asyncio, "run", _run)
+
+        _SucceedingBootstrap(server).run()
+
+        assert order == ["load", "serve"]
+
 
 def test_signal_handler_uses_service_name_in_task_name() -> None:
     bootstrap = ToolServerBootstrap("my-svc")
@@ -1318,7 +1497,7 @@ class TestBootSizesTheProcessToItsCpuQuota:
     ) -> None:
         pyarrow = pytest.importorskip("pyarrow")
         sizes: list[int | None] = []
-        real_executor = bootstrap_module.ThreadPoolExecutor
+        real_executor = ThreadPoolExecutor
 
         def _recording_executor(*args: Any, **kwargs: Any) -> Any:
             sizes.append(kwargs.get("max_workers"))
@@ -1340,3 +1519,71 @@ class TestBootSizesTheProcessToItsCpuQuota:
         sized = [r for r in caplog.records if r.getMessage() == "test-pod sized to its CPU quota"]
         assert len(sized) == 1
         assert sized[0].extra_data["effective_cpus"] == 3  # type: ignore[attr-defined]
+
+
+#: a tool pod in a fresh interpreter that boots through ``run`` and stops at its first host step with a config
+#: fault, then reports Arrow's default pool before and after. ``{block}`` runs first, so a case can hide pyarrow.
+_BOOT_AND_REPORT_THE_POOL = """
+import importlib.util, json, sys
+{block}
+from threetears.agent.tools.bootstrap import EX_CONFIG, ToolPodConfigError, ToolServerBootstrap
+
+class _StopsAtBuild(ToolServerBootstrap):
+    async def build_server(self):
+        raise ToolPodConfigError("stop once the boot step ran", variable="TEST_STOP")
+
+    async def register_tools(self, server):
+        raise AssertionError("never reached")
+
+def _backend():
+    if importlib.util.find_spec("pyarrow") is None:
+        return None
+    import pyarrow
+    return str(pyarrow.default_memory_pool().backend_name)
+
+default = _backend()
+try:
+    _StopsAtBuild("pool-pod", health_port=0).run()
+except SystemExit as exc:
+    code = exc.code
+print(json.dumps({{"default": default, "after": _backend(), "code": code, "ex_config": EX_CONFIG}}))
+"""
+
+
+def _boot_in_a_fresh_interpreter(block: str = "") -> dict[str, Any]:
+    """boot a tool pod through ``run`` in its own interpreter: Arrow's default pool is the process's.
+
+    :param block: code run before the bootstrap is imported
+    :ptype block: str
+    :return: the pool's backend before and after the boot (None without pyarrow), and the exit code
+    :rtype: dict[str, Any]
+    """
+    script = _BOOT_AND_REPORT_THE_POOL.format(block=block)
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    answer: dict[str, Any] = json.loads(done.stdout.strip().splitlines()[-1])
+    return answer
+
+
+class TestBootPutsArrowOnTheSystemPool:
+    """a tool pod's boot makes the system allocator Arrow's default pool before it builds anything to serve.
+
+    mimalloc stalled the serving thread 5-15 ms in about a quarter of Arrow builds (none over 1 ms in 20 on the
+    system allocator, 3tears ``arrow_copy``, 2026-11-15), and its per-thread heaps kept what a reports refresh
+    freed. ``run`` is the one start every tool pod passes through (3tears' own, pentest, the SDK's), so the
+    switch lives there rather than in each pod.
+    """
+
+    def test_run_switches_the_default_pool_before_the_pod_builds_its_server(self) -> None:
+        """Flips if a tool pod booted through ``run`` still allocates Arrow from mimalloc (or jemalloc)."""
+        pytest.importorskip("pyarrow")
+        answer = _boot_in_a_fresh_interpreter()
+        assert answer["code"] == answer["ex_config"], answer
+        assert answer["after"] == "system", answer
+
+    def test_a_pod_without_pyarrow_boots_as_before(self) -> None:
+        """Flips if the boot step refuses, or fails differently, in a pod that has no pyarrow to switch."""
+        answer = _boot_in_a_fresh_interpreter("sys.modules['pyarrow'] = None")
+        assert answer == {"default": None, "after": None, "code": answer["ex_config"], "ex_config": answer["ex_config"]}

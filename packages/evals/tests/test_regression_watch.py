@@ -7,6 +7,8 @@ baseline run is stored, a second run's job writes its results and completes, and
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
@@ -17,11 +19,15 @@ from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.schema import RubricScore
 from threetears.evals.schema.models import TRANSCRIPT_DIM_ID, EvalResult, EvalRun
-from threetears.evals.ops import RegressionAlert, RegressionSink, RegressionWatch
+from threetears.evals.kernel import ValidationFailedError
+from threetears.evals.kernel.host.measures import MeasureRegistry
+from threetears.evals.kernel.metrics import MeasureFamily, MetricDescriptor
+from threetears.evals.ops import RegressionAlert, RegressionSink, RegressionWatch, scope_history
 from threetears.evals.run.launch import LaunchHost
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_calibration_rating, make_eval_result, make_eval_run
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host, with_registry
+from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.off_loop import off_loop
 
@@ -101,14 +107,14 @@ class _RecordsResultReads(InMemoryDocumentStore):
         )
 
 
-def _results(run: EvalRun, *, cost: float, transcript: int) -> list[EvalResult]:
+def _results(run: EvalRun, *, cost: float, transcript: int, cost_per_case: float = 0.0001) -> list[EvalResult]:
     return [
         make_eval_result(
             id=f"{run.id}-{case}",
             eval_run_id=run.id,
             scope_id=_SCOPE,
             test_case_id=case,
-            cost_usd=cost + index * 0.0001,
+            cost_usd=cost + index * cost_per_case,
             transcript_score=RubricScore(
                 dim=TRANSCRIPT_DIM_ID,
                 score=transcript,
@@ -150,7 +156,8 @@ async def _drive(
     for result in _results(baseline, cost=0.01, transcript=5):
         off_loop(storage.save_eval_result, result)
     later = make_eval_run(id="run-b", scope_id=_SCOPE, test_case_ids=_CASES, created_at="2026-10-02T00:00:00Z")
-    declined = _results(later, cost=declined_cost, transcript=1)
+    # Each case moves its own amount: one move for every case on an unbounded measure is never called separated.
+    declined = _results(later, cost=declined_cost, transcript=1, cost_per_case=0.0003)
     if calibrate:
         # A person rates every result of both runs exactly as the judge scored it: 24 results, perfect agreement.
         for result in [*_results(baseline, cost=0.01, transcript=5), *declined]:
@@ -239,3 +246,162 @@ def test_a_watch_refuses_a_measure_the_history_cannot_series_and_an_empty_one() 
         RegressionWatch(host=host, sink=_RecordingSink(), measures=("score",))
     with pytest.raises(ValueError, match="at least one measure"):
         RegressionWatch(host=host, sink=_RecordingSink(), measures=())
+
+
+_GREETING, _CHARACTER = "dj.greeting", "dj.character"
+
+
+def _two_dimension_scope(*, calibrated: tuple[str, ...]) -> EvalStorage:
+    """Two completed runs scored on two rubric dimensions, both falling from about 4.5 to about 1.5 case by case, with
+    a person's ratings agreeing with the judge on every result of ``calibrated`` dimensions alone (24 results each)."""
+    storage = EvalStorage(InMemoryDocumentStore())
+    for order, (run_id, high) in enumerate((("run-a", True), ("run-b", False))):
+        run = make_eval_run(
+            id=run_id,
+            scope_id=_SCOPE,
+            test_case_ids=_CASES,
+            status="completed",
+            created_at=f"2026-10-0{order + 1}T00:00:00Z",
+        )
+        off_loop(storage.save_eval_run, run)
+        for index, case in enumerate(_CASES):
+            # Each case its own amount: highs alternate 5 and 4, lows 1 and 2 on a different period.
+            score = (5 if index % 2 else 4) if high else (1 if index % 3 else 2)
+            result = make_eval_result(
+                id=f"{run_id}-{case}",
+                eval_run_id=run_id,
+                scope_id=_SCOPE,
+                test_case_id=case,
+                rubric_scores=[
+                    RubricScore(
+                        dim=dimension,
+                        score=score,
+                        scale="ordinal",
+                        served_model=_JUDGE,
+                        axis="capability",
+                        judge_temperature=0.0,
+                    )
+                    for dimension in (_GREETING, _CHARACTER)
+                ],
+            )
+            off_loop(storage.save_eval_result, result)
+            for dimension in calibrated:
+                off_loop(
+                    storage.save_calibration_rating,
+                    make_calibration_rating(
+                        scope_id=_SCOPE, run_id=run_id, result_id=result.id, rubric_dim=dimension, score=score
+                    ),
+                )
+    return storage
+
+
+def test_a_rubric_dimension_is_seriesed_by_its_name_from_its_counted_scores() -> None:
+    storage = _two_dimension_scope(calibrated=())
+
+    history = scope_history(toyhost_host(storage=storage), _SCOPE, metric=_GREETING)
+
+    (series,) = history.series
+    assert [point.run_id for point in series.points] == ["run-a", "run-b"]
+    assert [point.value for point in series.points] == [4.5, pytest.approx(4 / 3)]
+    assert series.points[1].regression is not None and series.points[1].regression.label == "regressed"
+
+
+def test_a_name_no_result_was_scored_on_is_refused_not_seriesed_empty() -> None:
+    storage = _two_dimension_scope(calibrated=())
+
+    with pytest.raises(ValidationFailedError, match="unknown history metric 'dj.greetnig'") as refused:
+        scope_history(toyhost_host(storage=storage), _SCOPE, metric="dj.greetnig")
+    assert "rubric dimension" in (refused.value.remedy or "")
+
+
+def test_a_dimension_s_alert_is_tiered_by_its_own_judges_alone() -> None:
+    """Greeting's judge is calibrated and character's is not: greeting alerts, and character's uncalibrated judge
+    neither blocks it nor is alerted on. The composite rests on both, so it is withheld."""
+    storage = _two_dimension_scope(calibrated=(_GREETING,))
+    watch = RegressionWatch(
+        host=toyhost_host(storage=storage),
+        sink=_RecordingSink(),
+        measures=(_GREETING, _CHARACTER, "composite"),
+        min_absolute_change=0.01,
+        rubric_dimensions={_GREETING: "ordinal", _CHARACTER: "ordinal"},
+    )
+
+    reading = watch.read("run-b", _SCOPE)
+
+    assert [(alert.measure, alert.graded_by, alert.evidence_tier) for alert in reading.alerts] == [
+        (_GREETING, "judge", "calibrated")
+    ]
+    assert [(item.measure, "not calibrated" in item.reason) for item in reading.unchecked] == [
+        (_CHARACTER, True),
+        ("composite", True),
+    ]
+
+
+def test_a_watch_admits_a_dimension_its_template_declares_before_any_run_is_scored_on_it() -> None:
+    storage = EvalStorage(InMemoryDocumentStore())
+    host = toyhost_host(storage=storage)
+
+    RegressionWatch(host=host, sink=_RecordingSink(), measures=(_GREETING,), rubric_dimensions={_GREETING: "ordinal"})
+    with pytest.raises(ValueError, match="dj.greeting"):
+        RegressionWatch(host=host, sink=_RecordingSink(), measures=(_GREETING,))
+
+
+_JUDGED_FAMILY = MeasureFamily(name="reviewer_judged", graded_by="judge", description="A judge's reading.")
+
+
+def _judge_graded_host_measure() -> MetricDescriptor:
+    """A host measure a judge grades: numeric, higher better, in a family the host declares judge-graded."""
+    return MetricDescriptor.model_validate(
+        {
+            "name": "tidiness",
+            "reader_name": "Tidiness",
+            "data_type": "numeric",
+            "family": _JUDGED_FAMILY.name,
+            "transferability_class": "judge_mediated",
+            "attribution_scope": "subsystem",
+            "description": "How tidy a judge reads the output.",
+            "higher_is_better": True,
+        }
+    )
+
+
+def test_a_judge_graded_host_measure_is_reported_as_never_checkable_not_as_uncalibrated() -> None:
+    """It names no rubric dimension a judge can be looked up by, so no rating could ever calibrate it: the report says
+    so, rather than sending an operator to rate it."""
+    storage = EvalStorage(InMemoryDocumentStore())
+    for order, run_id in enumerate(("run-a", "run-b")):
+        off_loop(
+            storage.save_eval_run,
+            make_eval_run(
+                id=run_id,
+                scope_id=_SCOPE,
+                test_case_ids=_CASES,
+                status="completed",
+                created_at=f"2026-10-0{order + 1}T00:00:00Z",
+            ),
+        )
+        for index, case in enumerate(_CASES):
+            off_loop(
+                storage.save_eval_result,
+                make_eval_result(
+                    id=f"{run_id}-{case}",
+                    eval_run_id=run_id,
+                    scope_id=_SCOPE,
+                    test_case_id=case,
+                    host_measures={"tidiness": (0.9 if order == 0 else 0.3) + 0.01 * (index % (3 + order))},
+                ),
+            )
+    profile = toyhost_profile()
+    measures = MeasureRegistry(
+        (*TOYHOST_MEASURES, _judge_graded_host_measure()),
+        families=(*profile.measures.families, _JUDGED_FAMILY),
+    )
+    host = toyhost_host(storage=storage, profile=replace(profile, measures=measures))
+    watch = RegressionWatch(host=host, sink=_RecordingSink(), measures=("tidiness",), min_absolute_change=0.01)
+
+    reading = watch.read("run-b", _SCOPE)
+
+    assert reading.alerts == []
+    (unchecked,) = reading.unchecked
+    assert unchecked.measure == "tidiness"
+    assert "can never be checked" in unchecked.reason and "calibrat" not in unchecked.reason

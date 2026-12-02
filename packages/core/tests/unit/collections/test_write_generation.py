@@ -25,10 +25,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Literal
 
+import asyncpg
 import pytest
 from sqlalchemy import BigInteger, Column, DateTime, MetaData, String, Table
 
-from threetears.core.backends.protocol import DurableStore
 from threetears.core.cache.sqlite import SQLiteBackend
 from threetears.core.collections import (
     NO_L2,
@@ -54,6 +54,9 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeNatsClient
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_KEEP
+
+from packages.core.tests.durable_support import NoL3
 
 _TABLE = "group_members"
 _SCOPE = "test-principal"
@@ -69,17 +72,9 @@ def _metadata(table: str = _TABLE) -> MetaData:
         Column("member_id", String(255)),
         Column("date_created", DateTime(timezone=True)),
         Column("date_updated", DateTime(timezone=True)),
+        info={L1_EVICTION_INFO: TEST_L1_KEEP},
     )
     return metadata
-
-
-class _NoL3(DurableStore):
-    """a durable L3 with no ``transaction()``: it satisfies ``DurableStore``, so the registry does not wrap it as SQL.
-
-    this test is not about L3. a bare ``object()`` here was wrapped in ``SqlL3Backend``, whose ``transaction()``
-    calls ``.acquire()``; the flush took its atomic-batch path, failed, and fell back to per-entity writes through
-    a broad ``except``. this goes to the per-entity writes directly, which is what the test means.
-    """
 
 
 class _Member(BaseEntity):
@@ -200,14 +195,21 @@ class _Pod:
         l1 = SQLiteBackend(db_name=f"write_generation_{uuid.uuid4().hex[:8]}")
         l1.initialize(_metadata())
         self.registry = CollectionRegistry()
-        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=_NoL3(), kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+        self.registry.configure(l1_backend=l1, l2_client=bus, l3_pool=NoL3(), kv_key_scope=_SCOPE)
         if source is not None:
             self.registry.set_generation_source(source)
         self.collection = cls(self.registry, rows, nats_client=nats_client, write_buffer=write_buffer)
 
 
-def _messages(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+def _broadcasts(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+    """the invalidation messages published, as sent: a write of many rows is one message naming them all."""
     return [message for message in bus.published if isinstance(message, CacheInvalidationMessage)]
+
+
+def _messages(bus: FakeNatsClient) -> list[CacheInvalidationMessage]:
+    """each row the published messages name, as its own row message (``CacheInvalidationMessage.each_row``): what a
+    receiver applies, a row at a time."""
+    return [row for message in _broadcasts(bus) for row in message.each_row()]
 
 
 async def _save(collection: _Members, entity_id: str, member_id: str = "person-1") -> None:
@@ -322,6 +324,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
         members = _Pod(_SwitchedOnMembers, bus, {}, source=source).collection
         await members.invalidate_cache_many([f"m{i}" for i in range(7)])
         assert source.counts == {_TABLE: 1}
+        assert len(_broadcasts(bus)) == 1, "the keys evicted together go as one message"
         published = _messages(bus)
         assert sorted(message.ids[0] for message in published) == sorted(f"m{i}" for i in range(7))
         assert {(message.generation, message.bump_rows) for message in published} == {("inc:1", 7)}
@@ -342,6 +345,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
                 await members.save_entity(entity, conn=conn)
             assert source.counts == {}, "nothing advances before the transaction ends"
         assert source.counts == {_TABLE: 1}
+        assert len(_broadcasts(bus)) == 1, "the transaction's rows go as one message"
         published = _messages(bus)
         assert len(published) == 5
         assert {(message.generation, message.bump_rows) for message in published} == {("inc:1", 5)}
@@ -402,7 +406,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
     ) -> None:
         # an explicit ``None`` is not NO_L2: the caches to invalidate are other pods'
         registry = CollectionRegistry()
-        registry.configure(l3_pool=_NoL3())  # type: ignore[arg-type]
+        registry.configure(l3_pool=NoL3())
         registry.set_generation_source(source)
         members = _SwitchedOnMembers(registry, {}, nats_client=None)
         await _save(members, "m1")
@@ -413,7 +417,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
         self, source: _CountingSource
     ) -> None:
         registry = CollectionRegistry()
-        registry.configure(l3_pool=_NoL3())  # type: ignore[arg-type]
+        registry.configure(l3_pool=NoL3())
         registry.set_generation_source(source)
         members = _SwitchedOnMembers(registry, {}, nats_client=None)
         told: list[tuple[str, str | None, int | None]] = []
@@ -421,6 +425,7 @@ class TestASwitchedOnCollectionAdvancesOncePerCommit:
             _TABLE,
             on_row=lambda message: told.append((message.ids[0], message.generation, message.bump_rows)),
             on_table_dropped=lambda: told.append(("ALL", None, None)),
+            on_partition=lambda prefix: told.append(("SLICE", None, None)),
         )
         await _save(members, "m1")
         await members.invalidate_cache_many(["m2", "m3"])
@@ -605,6 +610,7 @@ def _cas_metadata() -> MetaData:
         Column("date_updated", DateTime(timezone=True)),
         Column("l2_epoch", DateTime(timezone=True)),
         Column("l2_revision", BigInteger),
+        info={L1_EVICTION_INFO: TEST_L1_KEEP},
     )
     return metadata
 
@@ -640,7 +646,7 @@ def _cas_pod(
     l1 = SQLiteBackend(db_name=f"write_generation_cas_{uuid.uuid4().hex[:8]}")
     l1.initialize(_cas_metadata())
     registry = CollectionRegistry()
-    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=_NoL3() if l3 else None, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+    registry.configure(l1_backend=l1, l2_client=bus, l3_pool=NoL3() if l3 else None, kv_key_scope=_SCOPE)
     registry.set_generation_source(source)
     return registry, cls(registry, rows, write_buffer=write_buffer)
 
@@ -736,7 +742,11 @@ class _FlakyMembers(_SwitchedOnMembers):
     async def save_to_store(
         self, data: dict[str, Any], original_timestamp: datetime | None = None, *, conn: Any = None
     ) -> int:
-        if self.mode == "raise":
+        if self.mode == "refused":
+            # the database answered with its own error: the write did not land
+            raise asyncpg.SerializationError("could not serialize access due to concurrent update")
+        if self.mode == "lost":
+            # the reply never came: the write may have landed
             raise ConnectionError("L3 unreachable")
         if self.mode == "kept":
             return 0
@@ -767,7 +777,7 @@ class TestASubscriptWriteWithdrawnFromTheCaches:
     async def _l2_holds(self, bus: FakeNatsClient, members: _Members, entity_id: str) -> bool:
         return await (await bus.kv_bucket(name="collections")).get(key=members.l2_key(entity_id)) is not None
 
-    @pytest.mark.parametrize("mode", ["raise", "kept"])
+    @pytest.mark.parametrize("mode", ["refused", "kept"])
     async def test_a_write_that_did_not_land_is_withdrawn_and_advances_nothing(
         self, bus: FakeNatsClient, source: _CountingSource, mode: str
     ) -> None:
@@ -778,6 +788,19 @@ class TestASubscriptWriteWithdrawnFromTheCaches:
         (message,) = _messages(bus)
         assert message.ids == ["m1"]
         assert (message.generation, message.bump_rows) == (None, None)
+
+    async def test_a_write_whose_outcome_is_unknown_is_withdrawn_and_advances_once(
+        self, bus: FakeNatsClient, source: _CountingSource
+    ) -> None:
+        """Flips if a write whose reply never came (it may have landed) is withdrawn with no advance: a pod that missed
+        the broadcast would never hear it (every epoch heard)."""
+        members = await self._assigned(bus, source, "lost")
+        assert source.counts == {_TABLE: 2}
+        assert not members.exists_in_cache_sync("m1")
+        assert not await self._l2_holds(bus, members, "m1")
+        (message,) = _messages(bus)
+        assert message.ids == ["m1"]
+        assert (message.generation, message.bump_rows) == ("inc:2", 1)
 
     async def test_a_committed_write_that_cannot_be_read_back_is_withdrawn_and_advances_once(
         self, bus: FakeNatsClient, source: _CountingSource
@@ -843,6 +866,7 @@ _RESULTS = TableSchema(
         SchemaColumn("date_created", DATETIMETZ_TYPE, immutable=True),
         SchemaColumn("date_updated", DATETIMETZ_TYPE),
     ],
+    l1_eviction=TEST_L1_KEEP,
 )
 
 
@@ -865,7 +889,7 @@ class TestABulkDeleteCarriesTheRowsItRemoved:
             ("sn_NC1", "00002"): {"office_key": "sn_NC1", "geo_id": "00002", "candidate": "grace"},
         }
         registry = CollectionRegistry()
-        registry.configure(l2_client=bus, kv_key_scope=_SCOPE)  # type: ignore[arg-type]
+        registry.configure(l2_client=bus, kv_key_scope=_SCOPE)
         registry.set_generation_source(source)
         results = _Results(registry, DefaultCoreConfig())
         results.l3_pool = store

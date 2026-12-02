@@ -179,9 +179,10 @@ pass it to every entrypoint. It holds:
   your word on who may (it is the one check every such action asks; see "Blind reads through your host" below):
   `attests_person=<check>`, called as `check(scope_id=, caller=, person=, operation=)` (`AttestsPerson`, from
   `threetears.evals.kernel.host`). It returns your own name for that person when that caller relays their ratings,
-  and `None` otherwise. `operation` is the catalogue action asking (`result_rate_person`, `label_queue_rate`,
-  `blind_read_answer`, `claim_read_answer`, `campaign_record`, `judge_case_author`), so you may vouch a person for one
-  and not another ("Labels through your host" below); it is required, so a check written without it raises
+  and `None` otherwise. `operation` is the catalogue action asking, a `PersonOperation` (`threetears.evals.kernel.host`,
+  the one list of them), so you may vouch a person for one
+  and not another ("Labels through your host" below); name those you vouch for and refuse the rest, so one added later
+  is refused until you decide on it. It is required, so a check written without it raises
   `TypeError` on the first call, and nothing is written. The `result_rate_person` action asks it before it reads anything, and stores the rating under
   the name you return, so two spellings you know as one person are one rater. On `None`, or with no check (`None`, the
   default), the call is refused (`refused`, 403), a warning names the caller, the person and the scope, and nothing
@@ -1733,13 +1734,19 @@ and the two runs of the step, and carries the history's flag whole: the verdict,
 thresholds. It also states whether code or a judge graded the measure, and the judges' evidence tier.
 
 A judged measure fires only when every judge behind the step's scores is `calibrated` (see
-[Judges and calibration](judges-and-calibration.md)). A run that ended any other way than `completed` is
+[Judges and calibration](judges-and-calibration.md)). For the composite that is the judge of every dimension it
+averages, so one uncalibrated dimension withholds it. To watch one behaviour, name its rubric dimension instead
+(`"dj.greeting"`, as the template declares it): a dimension's step is tiered by its own judges alone. Pass the
+template's rubric as `rubric_dimensions={dim.name: dim.scale for dim in template.rubric}`, so a dimension no run is
+scored on yet is admitted and a misspelt one is refused when the watch is built; a schedule's watch does this from
+its template. `watch.watch_run` also returns each measure it did not check, with why (`WatchReading.unchecked`),
+and logs it. A run that ended any other way than `completed` is
 not a point on the history, so it is never checked. The engine ships no delivery: with no watch, nothing
 is checked. A sink that raises is logged, the next alert is still delivered, and the run's status never
 changes. The watch reads the history of the run's own subject, so a scope past `READING_BUDGET` is still
 checked wherever that subject fits; a judged alert then carries `narrowed_read_disclosure`, saying its judges were
 tiered on that subject's results alone. When the subject alone is past the budget, the watch checks nothing on the
-run and logs it at ERROR (`eval.regression watch checked nothing on run=...`), saying nothing narrower exists
+run and logs it at ERROR (`eval.regression watch of measures=[...] checked nothing on run=...`), saying nothing narrower exists
 (#996). Called directly, `watch.check` raises the refusal.
 
 ### Running a schedule unattended
@@ -1860,6 +1867,18 @@ completed run alone (never a hand launch or another schedule's run between them)
 `regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
 completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
 
+A watched measure that could not be checked on a completed run reaches your outcome sink as one `unwatched`
+outcome, each measure in its `unchecked` with why. There are three reasons:
+
+- Its judges are not calibrated. A person's ratings of its scores calibrate them, and `judge_profiles_list` shows
+  each judge's tier. This is reported whether or not the score moved.
+- Its latency was read under concurrency and withheld. Declare `launch.measure_latency` on a schedule that watches
+  `total_ms`; creating or editing one without it logs a warning.
+- Its check failed. Each group of measures held to one pair of figures is checked on its own, so the others are
+  still checked. A settled slot is not checked again.
+
+An empty regressions sink with no `unwatched` outcome means the watch looked and found nothing.
+
 **By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
 counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
 (`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch
@@ -1868,12 +1887,94 @@ for the runs stored before a launch recorded one), and `spend_by_mode` totals a 
 report does not yet filter by spend mode: its bundle reads every run its campaign holds, whatever mode launched it.
 
 ```python
-from threetears.evals.ops import schedule_resume, schedule_run_now, spend_by_mode
+from threetears.evals.ops import (
+    schedule_fires,
+    schedule_pause,
+    schedule_resume,
+    schedule_run_now,
+    schedule_update,
+    schedules_list,
+    spend_by_mode,
+)
 
+[schedule] = [each for each in await schedules_list(ops_host, scope_id) if each.declaration.name == "persona-nightly"]
+slots = await schedule_fires(ops_host, "persona-nightly", scope_id, limit=10)  # the latest due first: what each decided
+await schedule_pause(ops_host, "persona-nightly", scope_id)  # ticks launch nothing until it is resumed
+await schedule_update(ops_host, declaration, scope_id, version=schedule.version)  # an edit, refused if it moved since
 await schedule_resume(ops_host, "persona-nightly", scope_id)  # after a suspension, once the cause is fixed
 started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an apparatus launch: a JobsStarted
 week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...
 ```
+
+### Holding a scheduled run to its bars
+
+A schedule can fail a completed run on your registered bars, not only on a regression. Name the behaviour whose bars
+its runs are held to, and the verdicts that fail a run, in `ScheduleDeclaration.bars`:
+
+```python
+from threetears.evals.schema import ScheduleBars
+
+declaration = declaration.model_copy(
+    update={"bars": ScheduleBars(behavior="persona_reply", fail_on=["missed"])}
+)
+await schedule_update(ops_host, declaration, scope_id, version=schedule.version)
+```
+
+A template names no behaviour, so the schedule names it (`bars.behavior`). After each completed slot's boundary is
+decided, every bar you registered for that behaviour is read on the schedule's **window**: its own completed runs since
+its latest boundary (the boundary run starts it), the newest `bars.window` of them, this one included. Left unset, the
+window is `ceil(14 / launch.k_runs)` runs: 14 at one repeat of each case, 5 at three. Each arm is read on its own.
+
+**The window is read on your frozen cases.** Every pooled result counts as its own case, so a bar's interval is the
+engine's certified one with no case clustering: Wilson on a rate, the mean interval on a value. That answers "has this
+behaviour moved on this suite?", not "how would it do on other cases?", which is a campaign's question. It is why ten
+cases are enough. On a pass rate of 0.8 over ten cases with spread case rates, a bar seeded from one default window
+reads `missed` on a later window after a 15-point drop about 80% of the time, and on a steady behaviour under 5% of the
+time (`tests/test_schedule_bars.py` pins both). Faults, a classifier's refusals as misses and latency read side by side
+are treated as a campaign treats them, and each bar is decided by the same rule a campaign's bar is.
+
+The reading **assumes** each run's draws are independent of every other run's. A shock to one whole run (a provider
+slow or degraded for its hour, a judge drifting, contention on the rig) moves its results together: the interval is
+then narrower than the data supports, and a steady behaviour is missed more often than 5%. It bites hardest on a bar
+on latency or cost, and least on a rate a deterministic check decides.
+
+**`missed` is the gate; `undecided` is not.** A seeded bar sits under the seeding window's mean by about two fifths of
+its half-width, so a steady behaviour's next window straddles it most of the time: it reads `undecided` about 80% of
+the time (pinned with the rates above). Put `undecided-bar` in `fail_on` only to hear "not shown cleared", never to
+fail a run on it.
+
+**Detection takes a window.** The 80% holds once the whole window was played after the drop. A change that moves no
+pinned input is no boundary, so the window still pools runs from before it, and a drop can take up to `bars.window`
+slots to read `missed`. For a fast catch on each deploy, watch the judged dimension or measure with the schedule's
+`watch`: it compares each run with the one before it.
+
+Each verdict is a `ScheduleBarVerdict`: the bar (behaviour, measure, threshold, direction, margin), the arm, the value,
+the interval, `n`, the outcome and why, and the window's run ids and size. The outcome is one of these:
+
+- `cleared`, `missed` or `undecided`, by the bar's three-valued rule.
+- `undecided` for every bar while the window is short of its size, so for every run after a boundary until the
+  window fills again. Its reason says "n of W runs since <slot>".
+- `unchecked` with why. A judged bar whose judges are not calibrated is never delivered as missed or undecided. Its
+  judges are tiered as a campaign over the window's runs tiers them, their stored profiles included, so a judge
+  `judge_profiles_list` shows calibrated decides its bar here too. Neither is a bar no result can carry. A bar on a
+  measure this schedule's template never records reads `unchecked` on every run, saying no verdict can be read on
+  it: register bars for the behaviour this template measures.
+
+Your outcome sink hears one `bars` outcome per slot, its `bars` holding each verdict `fail_on` names (`missed`,
+`undecided-bar`) and every `unchecked` one. A slot whose bars all cleared, or whose verdicts `fail_on` does not name,
+sends nothing. A slot whose behaviour no longer has a registered bar (you dropped it after writing the schedule) sends
+one `bars` outcome saying so. `schedule_create` and `schedule_update` refuse a token other than those two, a window
+under 2, a `fail_on` with no `behavior`, and a behaviour you registered no bar for. A process running a build from
+before `bars` reads no bar, and a slot it settles is not read again, so declare them once every process that ticks runs
+this build.
+
+**Seed the bar from the window.** A bar meant to gate a schedule should be seeded on the reading it will be read by.
+The `bars_propose` action takes `schedule` (the schedule's name) in place of `campaign_id`. It reads the schedule's
+latest window the same way and seeds each bar at `bar_seed` on its interval, registered under `bars.behavior`. It
+refuses a window short of its size: seed once the window is full. A bar seeded from a ten-case campaign's
+case-clustered interval sits low enough that the window catches a 15-point drop only 7% to 40% of the time, by how
+alike the cases are (pinned beside the rates above). Nothing is registered: write the proposals you adopt into your
+bar registry.
 
 ### Generating cases at launch
 
@@ -2140,16 +2241,25 @@ an agent you trust still relays a person's rating, blind-read answer or campaign
 the operation refused, and nothing is written for it:
 
 ```python
-def attests_person(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+from threetears.evals.kernel.host import PersonOperation
+
+RELAYED: frozenset[PersonOperation] = frozenset({"result_rate_person", "blind_read_answer", "campaign_record"})
+
+
+def attests_person(*, scope_id: str, caller: str, person: str, operation: PersonOperation) -> str | None:
     if operation == "label_queue_rate":
         # a label is vouched only for an owner's own authenticated session, never relayed
         own_session = caller == f"web-session:{person}"
         return person if own_session and accounts.owns(scope_id, person) else None
-    # every other person-tier write: relayed in good faith by an agent you trust, under your name for the person
-    return accounts.canonical(person) if caller in trusted_relays else None
+    if operation in RELAYED:
+        # relayed in good faith by an agent you trust, under your name for the person
+        return accounts.canonical(person) if caller in trusted_relays else None
+    return None  # every other operation, one added later included
 ```
 
-A check that vouches for every caller makes any caller's opinion a person's label.
+`PersonOperation` is every operation that asks, and a type checker refuses a misspelt one. A check that ends by vouching
+vouches for every operation added later; end it by refusing. A check that vouches for every caller makes any caller's
+opinion a person's label.
 
 
 ## Campaign reports: what your host supplies

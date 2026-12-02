@@ -43,6 +43,7 @@ from threetears.agent.memory.collections import (
     MemoryRefsCollection,
 )
 from threetears.core.testing.sqla_parity import assert_tables_equivalent
+from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 # Embedding dimension carried by ``memories`` / ``media_content`` /
 # ``memory_chunks`` reference fixtures. Mirrors
@@ -134,7 +135,9 @@ def _reference_memories_table(metadata: sa.MetaData) -> sa.Table:
             ["messages.message_id"],
             ondelete="SET NULL",
         ),
-        SAIndex("ix_memories_user_date", "user_id", "date_created"),
+        SAIndex("ix_memories_agent_user_date", "agent_id", "user_id", sa_text("date_created DESC")),
+        # v038: a writer's same-event lookup, by its source messages.
+        SAIndex("ix_memories_message_source", "message_id_source", "agent_id", "user_id"),
         # v0.57.0: the v004 conversation index, now declared.
         SAIndex("idx_mem_conversation", "conversation_id"),
         SAIndex(
@@ -146,7 +149,6 @@ def _reference_memories_table(metadata: sa.MetaData) -> sa.Table:
             postgresql_where=sa_text("alias IS NOT NULL"),
         ),
         # v0.8.1 enrichments mirror prod alembic.
-        SAIndex("idx_memories_agent_user", "agent_id", "user_id"),
         SAIndex(
             "idx_memories_agent_customer_user",
             "agent_id",
@@ -169,6 +171,7 @@ def _reference_memories_table(metadata: sa.MetaData) -> sa.Table:
             postgresql_using="gin",
         ),
         SAUniqueConstraint("memory_id", name="uq_memories_memory_id"),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 
@@ -241,23 +244,18 @@ def _reference_media_table(metadata: sa.MetaData) -> sa.Table:
             ["memories.agent_id", "memories.memory_id"],
             ondelete="CASCADE",
         ),
-        SAIndex("ix_media_user_date", "user_id", "date_created"),
-        SAIndex("ix_media_mime_type", "mime_type"),
-        SAIndex("ix_media_memory_id", "memory_id"),
+        SAIndex("ix_media_agent_memory", "agent_id", "memory_id"),
+        # v022's, kept since 87ab93d9c (v035 no longer drops it): a user merge's repoint of one user's files under
+        # the schema's agent
+        SAIndex("idx_media_agent_user", "agent_id", "user_id"),
         SAIndex(
             "uq_media_cloud_connection_file",
             "cloud_connection_id",
             "cloud_file_id",
             unique=True,
         ),
-        # v0.8.1 enrichments mirror prod alembic.
-        SAIndex("idx_media_agent_user", "agent_id", "user_id"),
-        SAIndex(
-            "ix_media_extraction_pending",
-            "extraction_status",
-            postgresql_where=sa_text("extraction_status = 'pending'"),
-        ),
         SAUniqueConstraint("media_id", name="uq_media_media_id"),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 
@@ -316,7 +314,6 @@ def _reference_media_content_table(metadata: sa.MetaData) -> sa.Table:
             ondelete="CASCADE",
         ),
         SAIndex("ix_media_content_media_type", "media_id", "content_type"),
-        SAIndex("ix_media_content_user", "user_id"),
         # v0.8.1 enrichments mirror prod alembic.
         SAIndex(
             "idx_media_content_agent_user",
@@ -333,6 +330,7 @@ def _reference_media_content_table(metadata: sa.MetaData) -> sa.Table:
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
         SAUniqueConstraint("content_id", name="uq_media_content_content_id"),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 
@@ -386,19 +384,6 @@ def _reference_memory_chunks_table(metadata: sa.MetaData) -> sa.Table:
             postgresql_where=sa_text("memory_id IS NOT NULL"),
         ),
         SAIndex(
-            "idx_chunks_message_id_end",
-            "message_id_end",
-            postgresql_where=sa_text("message_id_end IS NOT NULL"),
-        ),
-        SAIndex("ix_memory_chunks_user", "user_id"),
-        # v0.8.1 enrichments mirror prod alembic.
-        SAIndex(
-            "idx_chunks_message_id_start",
-            "agent_id",
-            "message_id_start",
-            postgresql_where=sa_text("message_id_start IS NOT NULL"),
-        ),
-        SAIndex(
             "idx_memory_chunks_agent_user",
             "agent_id",
             "user_id",
@@ -413,6 +398,7 @@ def _reference_memory_chunks_table(metadata: sa.MetaData) -> sa.Table:
             postgresql_ops={"embedding": "vector_cosine_ops"},
         ),
         SAUniqueConstraint("chunk_id", name="uq_memory_chunks_chunk_id"),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 
@@ -444,13 +430,17 @@ def _reference_conversation_memory_refs_table(metadata: sa.MetaData) -> sa.Table
             ["conversations.conversation_id"],
             ondelete="CASCADE",
         ),
-        # v0.57.0: the ledger's (conversation_id, date_created) index the
-        # migrations build; the primary key serves conversation_id alone.
+        # v034 (0.95.0): the ledger's read of the refs one agent surfaced,
+        # newest first, stored descending; it replaced the (conversation_id, date_created) index.
+        # v037: completed by item_id DESC, replacing v034's
         SAIndex(
-            "idx_conv_mem_refs_conversation_date_created",
+            "idx_conv_mem_refs_conversation_agent_key",
             "conversation_id",
-            "date_created",
+            "agent_id",
+            sa_text("date_created DESC"),
+            sa_text("item_id DESC"),
         ),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 
@@ -487,6 +477,7 @@ def _reference_memory_consolidations_table(metadata: sa.MetaData) -> sa.Table:
             ondelete="CASCADE",
         ),
         SAIndex("idx_memory_consolidations_source", "agent_id", "source_memory_id"),
+        info={L1_EVICTION_INFO: TEST_L1_TABLE},
     )
 
 

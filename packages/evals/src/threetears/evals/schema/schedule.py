@@ -2,8 +2,9 @@
 
 **The declaration** (:class:`EvalSchedule`, durable) is what a person authored: one launch (:class:`ScheduledLaunch`)
 over a pinned case-set version, its per-run caps, its cadence (:class:`ScheduleCadence`), the environment it may run
-in, how many outcomes in a row other than ``completed`` suspend it, and the measures a completed run is checked on
-(:class:`ScheduleWatch`). An edit mints the next version; every run it launches records the schedule and the version
+in, how many outcomes in a row other than ``completed`` suspend it, the measures a completed run is checked on
+(:class:`ScheduleWatch`), and the bar verdicts that fail a completed run (:class:`ScheduleBars`). An edit mints the
+next version; every run it launches records the schedule and the version
 (:class:`~threetears.evals.schema.ScheduleStamp`).
 
 **Each slot's record** (:class:`EvalScheduleFire`, kept) is what one tick decided for one due slot of one schedule:
@@ -15,6 +16,7 @@ decides a slot twice nor leaves one undecided (:mod:`threetears.evals.ops.schedu
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Final, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -69,6 +71,16 @@ FireState = Literal["claimed", "launched", "settled"]
 SUSPENDING_OUTCOMES: Final[frozenset[str]] = frozenset(
     {"failed", "lost", "cancelled", "budget_stopped", "exhausted", "timed_out", "refused"}
 )
+
+#: The bar verdicts a schedule may declare fail a completed slot (:attr:`ScheduleBars.fail_on`), in the order a
+#: refusal names them: a bar its window's interval misses (``missed``), and one its interval straddles
+#: (``undecided-bar``).
+SCHEDULE_BAR_GATES: Final[tuple[str, ...]] = ("missed", "undecided-bar")
+
+#: The runs a schedule's bar is read on at one repeat of each case, where it states no window: about 80% power to
+#: catch a 15-point drop from a pass rate of 0.8 on ten frozen cases, missing a steady behaviour under 5% of the time,
+#: against a bar seeded from a window of as many runs (``tests/test_schedule_bars.py`` pins it by seeded simulation).
+_DEFAULT_BAR_WINDOW: Final = 14
 
 _LOCAL_TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
@@ -145,16 +157,27 @@ class ScheduleCadence(EvalDocumentModel, CoreShapeModel):
 
         :raises ValueError: As above.
         """
+        if (defect := self.defect()) is not None:
+            raise ValueError(defect)
+        return self
+
+    def defect(self) -> str | None:
+        """Why this cadence could not be read back, or None: a daily one without a valid time or zone, a deploy one
+        with a time.
+
+        The validator states it when a cadence is built, and a schedule's write path asks it again, because
+        ``model_copy`` runs no validator and a stored cadence the read refuses leaves its scope unticked.
+        """
         if self.kind == "daily":
             if self.at is None or _LOCAL_TIME.match(self.at) is None:
-                raise ValueError(f"a daily cadence names the local time it is due at as HH:MM, not {self.at!r}")
+                return f"a daily cadence names the local time it is due at as HH:MM, not {self.at!r}"
             try:
                 ZoneInfo(self.time_zone)
-            except (ZoneInfoNotFoundError, ValueError) as unknown:
-                raise ValueError(f"a daily cadence's time_zone is an IANA zone, not {self.time_zone!r}") from unknown
+            except ZoneInfoNotFoundError, ValueError:
+                return f"a daily cadence's time_zone is an IANA zone, not {self.time_zone!r}"
         elif self.at is not None:
-            raise ValueError("a deploy cadence is due at each deploy, so it names no time")
-        return self
+            return "a deploy cadence is due at each deploy, so it names no time"
+        return None
 
 
 class MeasureThreshold(EvalDocumentModel, CoreShapeModel):
@@ -198,6 +221,49 @@ class ScheduleWatch(EvalDocumentModel, CoreShapeModel):
         return held
 
 
+class ScheduleBars(EvalDocumentModel, CoreShapeModel):
+    """The bars a completed scheduled run is held to, and which of their verdicts fail it.
+
+    The bars are the host's registered ones for ``behavior`` (:class:`~threetears.evals.kernel.host.BarRegistry`): a
+    template names no behaviour, so the schedule names the one its runs are held to. Each completed slot reads every
+    such bar over the schedule's window, its latest completed runs since its latest boundary, on the cases its case
+    set froze (:mod:`threetears.evals.ops.schedule_bars`), and hands each verdict ``fail_on`` names to the host's
+    sink. An empty ``fail_on`` reads no bar.
+
+    Its figures are held where a schedule is written (``schedule_create``, ``schedule_update``), never where a stored
+    one is read: a token this build does not know, a window under 2, a ``fail_on`` with no ``behavior``, or one whose
+    behaviour has no registered bar is refused there, since one unreadable schedule leaves its whole scope unticked.
+    """
+
+    fail_on: list[str] = Field(
+        default_factory=list,
+        description="The verdicts that fail a completed run: `missed` (the window's interval is wholly on the bar's "
+        "bad side) and `undecided-bar` (it straddles the bar). Empty reads no bar.",
+    )
+    behavior: str | None = Field(
+        default=None,
+        min_length=1,
+        description="The behaviour whose registered bars the runs are held to; required when `fail_on` names a "
+        "verdict.",
+    )
+    window: int | None = Field(
+        default=None,
+        ge=2,
+        description="How many of the schedule's completed runs are pooled, at least 2; None pools "
+        f"ceil({_DEFAULT_BAR_WINDOW} / launch.k_runs).",
+    )
+
+    def window_for(self, k_runs: int) -> int:
+        """How many completed runs the window pools for a launch repeating each case ``k_runs`` times.
+
+        :param k_runs: The launch's repeats of each case.
+        :return: ``window`` where stated, else ``ceil(14 / k_runs)``, never under 2.
+        """
+        if self.window is not None:
+            return self.window
+        return max(2, math.ceil(_DEFAULT_BAR_WINDOW / k_runs))
+
+
 class ScheduleSuspension(EvalDocumentModel, CoreShapeModel):
     """Why, and when, a schedule stopped itself."""
 
@@ -218,6 +284,7 @@ class ScheduleDeclaration(EvalDocumentModel, CoreShapeModel):
         default=3, ge=1, description="Outcomes in a row other than completed (refusals included) that suspend it."
     )
     watch: ScheduleWatch = Field(default_factory=ScheduleWatch)
+    bars: ScheduleBars = Field(default_factory=ScheduleBars)
 
 
 class EvalSchedule(DurableDocumentModel):
@@ -306,12 +373,14 @@ class EvalScheduleFire(CoreDocumentModel):
 
 
 __all__ = [
+    "SCHEDULE_BAR_GATES",
     "SUSPENDING_OUTCOMES",
     "CadenceKind",
     "EvalSchedule",
     "EvalScheduleFire",
     "FireOutcome",
     "FireState",
+    "ScheduleBars",
     "ScheduleCadence",
     "ScheduleDeclaration",
     "ScheduleSuspension",

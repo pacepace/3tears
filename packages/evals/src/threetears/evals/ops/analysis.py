@@ -26,7 +26,7 @@ from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 from pydantic import Field, ValidationError
 
 from threetears.evals.analysis.bundle.insights import InsightStanding, insight_standing
-from threetears.evals.analysis.bar_proposals import propose_bars
+from threetears.evals.analysis.bar_proposals import BaselineBarProposals, propose_bars
 from threetears.evals.analysis.campaigns import (
     add_runs_to_campaign,
     create_campaign,
@@ -116,7 +116,7 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.storage import CampaignsPage
 from threetears.evals.kernel.provider import describe_failure, traceback_is_safe
 from threetears.evals.kernel.refusals import job_refusal
-from threetears.evals.kernel.host import EvalHost, HostProfile
+from threetears.evals.kernel.host import EvalHost, HostProfile, PersonOperation
 from threetears.evals.ops.analyst import snapshot_input
 from threetears.evals.ops.host import AnalysisGeneration, OpsHost
 from threetears.evals.ops.jobs import JobHandle, JobsStarted, analysis_job_id, generation_key
@@ -124,6 +124,7 @@ from threetears.evals.ops.report_writer.loop import TurnModel, WriterLimits
 from threetears.evals.ops.report_writer.tally import ReportBudget, Tally
 from threetears.evals.ops.report_writer.write import ReportNotStored, ReportWritten
 from threetears.evals.ops.runs import attested_person
+from threetears.evals.ops.schedule_bars import schedule_window_proposals
 from threetears.evals.schema.reading_states import Maker
 from threetears.evals.run.curation import delete_analysis, delete_insight, set_analysis_archived, set_campaign_archived
 from threetears.evals.schema.completion import BoundCompletionClient
@@ -137,7 +138,7 @@ log = get_logger(__name__)
 
 #: The catalogue action that records a campaign call: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
-CAMPAIGN_RECORD_ACTION: Final = "campaign_record"
+CAMPAIGN_RECORD_ACTION: Final[PersonOperation] = "campaign_record"
 
 
 #: The most characters a campaign's name may hold when it is created or renamed: a qualifier beside the title code
@@ -2621,7 +2622,9 @@ def _with_sessions(host: EvalHost, document: dict[str, object], scope_id: str) -
 class ProposedBar(EvalBaseModel):
     """One bar a baseline proposes, for a person to adopt, tighten or leave.
 
-    :ivar measure: The measure the bar is on, a host-declared one.
+    :ivar measure: The measure the bar is on, a host-declared one, or the judged dimension it is on.
+    :ivar judged: Whether ``measure`` is a judged dimension: adopted, the bar is registered with ``judged=True``,
+        and ``threshold`` is on the dimension's scale (a 1-5 mean, or a pass rate on 0-1).
     :ivar threshold: The proposed threshold, in the measure's unit.
     :ivar higher_is_better: Which side of ``threshold`` clears it.
     :ivar rationale: How the threshold was seeded from the incumbent's measurement.
@@ -2630,6 +2633,7 @@ class ProposedBar(EvalBaseModel):
     """
 
     measure: str
+    judged: bool
     threshold: float
     higher_is_better: bool
     rationale: str
@@ -2638,40 +2642,66 @@ class ProposedBar(EvalBaseModel):
 
 
 class BarProposals(EvalBaseModel):
-    """What a baseline campaign proposes as its behavior's bars. Read-only: nothing here is registered.
+    """What a baseline campaign, or a schedule's window, proposes as its behavior's bars. Read-only: nothing here is
+    registered.
 
-    :ivar campaign_id: The baseline campaign measured.
-    :ivar behavior: The behavior every proposal governs, the campaign's.
-    :ivar variant_key: The incumbent: the baseline's one cell.
-    :ivar proposals: One per declared measure with a better end that could be seeded, in measure-name order.
+    :ivar campaign_id: The baseline campaign measured; None for a schedule's window.
+    :ivar behavior: The behavior every proposal governs: the campaign's, or the one the schedule's bars name.
+    :ivar variant_key: The incumbent: the baseline's one cell, or the window's one arm.
+    :ivar proposals: One per declared measure with a better end that could be seeded, in measure-name order, then
+        one per judged dimension that could be, in dimension order.
     :ivar not_proposed: ``{reading: why}`` for every reading the cell carries that no bar could be proposed on.
+    :ivar schedule: The schedule whose window was measured; None for a campaign.
+    :ivar window_run_ids: The window's runs, oldest first; empty for a campaign.
+    :ivar window_size: The completed runs the window pools when full; 0 for a campaign.
     """
 
-    campaign_id: str
+    campaign_id: str | None
     behavior: str
     variant_key: str
     proposals: list[ProposedBar]
     not_proposed: dict[str, str]
+    schedule: str | None = None
+    window_run_ids: list[str] = Field(default_factory=list)
+    window_size: int = 0
 
 
-def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposals:
-    """Propose a bar on every measure a single-cell baseline campaign measured its incumbent on.
+def bars_propose(
+    host: EvalHost, campaign_id: str | None, scope_id: str, *, schedule: str | None = None
+) -> BarProposals:
+    """Propose a bar on every measure and judged dimension a single-cell baseline campaign, or a schedule's window,
+    measured its incumbent on.
 
-    :func:`~threetears.evals.analysis.bar_proposals.propose_bars`, read through: each proposal seeded from the
-    incumbent's measured interval and flagged vacuous where nothing could fail it, and every reading nothing
-    could be proposed on named with why. **Nothing is registered**: a bar reaches a registry only when a person
-    writes it into the host's registrations, since :class:`~threetears.evals.kernel.host.BarRegistry` has no
-    mutation API.
+    From a campaign, :func:`~threetears.evals.analysis.bar_proposals.propose_bars`, read through. From a schedule (by
+    name), :func:`~threetears.evals.ops.schedule_bars.schedule_window_proposals`: seeded on the reading the schedule's
+    bars are read by, its latest window's results each read as its own case, and registered under the behaviour its
+    bars name; the bar to gate a schedule with, since one seeded on a campaign's case-clustered interval sits too low
+    to catch a 15-point drop most of the time. Either way each proposal is seeded from the incumbent's measured
+    interval and flagged vacuous where nothing could fail it, and every reading nothing could be proposed on is named
+    with why. **Nothing is registered**: a bar reaches a registry only when a person writes it into the host's
+    registrations, since :class:`~threetears.evals.kernel.host.BarRegistry` has no mutation API.
 
     :param host: The host whose measures, bars and store this reads.
-    :param campaign_id: The baseline campaign.
+    :param campaign_id: The baseline campaign; None when ``schedule`` is named.
     :param scope_id: The scope it lives in.
+    :param schedule: The schedule whose window is the baseline, by name; None when ``campaign_id`` is named.
     :return: The proposals.
-    :raises NotFoundError: No campaign with that id in the scope.
-    :raises ValidationFailedError: The campaign measured no cell or more than one: a baseline is one configuration
-        under one rig.
+    :raises NotFoundError: No campaign with that id, or no schedule of that name, in the scope.
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``schedule`` are named; the campaign
+        measured no cell or more than one, or the schedule's window holds more than one arm (a baseline is one
+        configuration under one rig); or the schedule names no behaviour for its bars or has no completed run.
     """
-    proposed = propose_bars(host, campaign_id, scope_id=scope_id)
+    proposed: BaselineBarProposals
+    if campaign_id is not None and schedule is None:
+        proposed = propose_bars(host, campaign_id, scope_id=scope_id)
+    elif schedule is not None and campaign_id is None:
+        proposed = schedule_window_proposals(host, schedule, scope_id)
+    else:
+        raise ValidationFailedError(
+            "bars are proposed from a baseline campaign or from a schedule's window, and "
+            + ("neither was named" if campaign_id is None else "both were named"),
+            remedy="name exactly one of campaign_id and schedule",
+        )
     return BarProposals(
         campaign_id=proposed.campaign_id,
         behavior=proposed.behavior,
@@ -2679,6 +2709,7 @@ def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposal
         proposals=[
             ProposedBar(
                 measure=proposal.bar.measure,
+                judged=proposal.bar.judged,
                 threshold=proposal.bar.threshold,
                 higher_is_better=proposal.bar.higher_is_better,
                 rationale=proposal.bar.rationale,
@@ -2688,22 +2719,31 @@ def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposal
             for proposal in proposed.proposals
         ],
         not_proposed=dict(proposed.not_proposed),
+        schedule=proposed.schedule,
+        window_run_ids=list(proposed.window_run_ids),
+        window_size=proposed.window_size,
     )
 
 
 def bar_proposals_text(proposals: BarProposals) -> str:
     """Proposals as a person reads them: each bar with its seed and any vacuity, then what was not proposed."""
+    source = (
+        f"schedule {proposals.schedule}'s window of {len(proposals.window_run_ids)} of {proposals.window_size} "
+        "completed runs, each result read as its own case"
+        if proposals.schedule is not None
+        else f"baseline campaign {proposals.campaign_id}"
+    )
     lines = [
-        f"bar proposals for behavior {proposals.behavior!r} from baseline campaign {proposals.campaign_id} "
-        f"(incumbent {proposals.variant_key}); nothing is registered — adopt a bar by writing it into the host's "
-        "registrations"
+        f"bar proposals for behavior {proposals.behavior!r} from {source} (incumbent {proposals.variant_key}); "
+        "nothing is registered — adopt a bar by writing it into the host's registrations"
     ]
     forms = PageForms.off_page()
     for bar in proposals.proposals:
         side = ">=" if bar.higher_is_better else "<="
         flag = f" — VACUOUS, do not adopt as written: {bar.vacuous_reason}" if bar.vacuous else ""
+        judged = " (judged: register it with judged=True)" if bar.judged else ""
         # one line: a figure printed by the lone figure rule holds no line break
-        lines.append(f"- {bar.measure} {side} {forms.lone(bar.threshold).text}{flag}")
+        lines.append(f"- {bar.measure} {side} {forms.lone(bar.threshold).text}{judged}{flag}")
         lines.append(f"  seeded from {bar.rationale}")
     if not proposals.proposals:
         lines.append("- no bar could be proposed")

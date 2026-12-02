@@ -1,0 +1,705 @@
+"""An epoch record names its commit's delta file (``docs/design-pod-delta-files.md``, decision 4).
+
+- the record carries the file's name and reads it back; one naming none is stored byte for byte as before, and a
+  reader built before the field reads a new record as before;
+- a name that is not ``<table>/<write id>.arrow`` is refused, and a record of a full run of rows still fits its bound;
+- a commit of a table that opts in names its file in the record this process writes, and on the ``l3.tx.commit`` a
+  pod sends the broker; a table not opted in, and a commit that did not land, name none.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import json
+import uuid
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from pydantic import BaseModel
+
+from threetears.nats import Subject
+
+from threetears.core.backends.broker_generation import DELTA_FILES_FIELD, naming_delta_files, record_reply_generations
+from threetears.core.backends.nats_proxy import NatsProxyL3Backend
+from threetears.core.backends.protocol import LoadFile
+from threetears.core.collections import WRITE_GENERATION, CollectionRegistry
+from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.delta_files import DeltaFileRefusedError
+from threetears.core.testing.delta_files import read_delta_file
+from threetears.core.collections.epoch_change import (
+    ChangedRow,
+    advance_recording,
+    changed_row_runs,
+    check_delta_file,
+    epoch_change_body,
+    read_epoch_change_body,
+)
+from threetears.core.collections.schema_backed import (
+    DATETIMETZ_TYPE,
+    INT_TYPE,
+    STRING_TYPE,
+    Column,
+    TableSchema,
+    collection_for_schema,
+)
+from threetears.core.config import DefaultCoreConfig
+from threetears.core.entities.base import BaseEntity
+from threetears.core.exceptions import GenerationUnavailableError
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+
+from packages.core.tests.durable_support import ConnOnlyPool
+
+pa = pytest.importorskip("pyarrow")
+
+_FILE = "results/0123456789abcdef0123456789abcdef.arrow"
+
+
+class _OlderBody(BaseModel):
+    """the stored body as a reader built before the delta file reads it."""
+
+    table: str
+    whole_table: bool = False
+    keys_unknown: bool = False
+    rows: list[ChangedRow] = []
+    database: str | None = None
+
+
+def test_a_record_names_its_delta_file_and_reads_it_back() -> None:
+    """Flips if the stored record drops the delta file, or a record naming none stops being stored as before."""
+    body = epoch_change_body("results", [ChangedRow(ids=["a"])], delta_file=_FILE)
+    assert read_epoch_change_body(body, "results", "i:1").delta_file == _FILE
+    unnamed = epoch_change_body("results", [ChangedRow(ids=["a"])])
+    assert "delta_file" not in json.loads(unnamed)
+    assert read_epoch_change_body(unnamed, "results", "i:2").delta_file is None
+
+
+def test_a_reader_built_before_the_field_reads_a_new_record_as_before() -> None:
+    """Flips if a record naming a delta file is one an older reader (a replica not yet upgraded) cannot read."""
+    body = epoch_change_body("results", [ChangedRow(ids=["a"])], database="platform", delta_file=_FILE)
+    older = _OlderBody.model_validate_json(body)
+    assert [row.ids for row in older.rows] == [["a"]] and older.database == "platform"
+
+
+@pytest.mark.parametrize(
+    "name", ["../results/x.arrow", "/etc/x.arrow", "results/x.parquet", "results/a/x.arrow", "results/" + "x" * 300]
+)
+def test_a_name_that_is_not_a_delta_file_is_refused(name: str) -> None:
+    """Flips if a record names a file outside the volume's delta files, or one long enough to break its bound."""
+    with pytest.raises(ValueError, match="delta file"):
+        epoch_change_body("results", [ChangedRow(ids=["a"])], delta_file=name)
+    # a record naming one reads as malformed, as any record breaking its form does: the follower is behind, never misled
+    with pytest.raises(GenerationUnavailableError, match="delta file"):
+        read_epoch_change_body(
+            json.dumps({"table": "results", "rows": [{"ids": ["a"]}], "delta_file": name}).encode(), "results", "i:1"
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        _FILE,
+        None,
+        "../results/x.arrow",
+        "/etc/x.arrow",
+        "results/x.parquet",
+        "results/a/x.arrow",
+        "results/" + "x" * 300,
+    ],
+)
+def test_the_public_check_accepts_and_refuses_the_names_the_record_does(name: str | None) -> None:
+    """Flips if the public delta file check (the one a broker calls on a name a pod sent) accepts a name a record
+    refuses, or refuses one a record stores."""
+    try:
+        epoch_change_body("results", [ChangedRow(ids=["a"])], delta_file=name)
+    except ValueError as record_refusal:
+        with pytest.raises(ValueError, match="delta file") as check_refusal:
+            check_delta_file(name)
+        assert str(check_refusal.value) == str(record_refusal)
+    else:
+        check_delta_file(name)
+
+
+def test_a_full_run_of_rows_still_fits_its_record_with_the_longest_name() -> None:
+    """Flips if naming the delta file pushes a record of a run ``changed_row_runs`` filled past the record bound."""
+    table = "t" * 63
+    rows = [ChangedRow(ids=[f"{i:06d}" + "k" * 200]) for i in range(3_000)]
+    runs = changed_row_runs(table, rows)
+    assert len(runs) > 1
+    name = f"{table}/{'w' * 32}.arrow"
+    for run in runs:
+        epoch_change_body(table, run, database="platform", delta_file=name)
+
+
+class _Source:
+    """a generation source that records each advance's change, the delta file included."""
+
+    def __init__(self) -> None:
+        self.files: list[tuple[str, str | None]] = []
+
+    async def current(self, table_name: str) -> str:
+        return f"inc:{len(self.files)}"
+
+    async def advance(self, table_name: str) -> str:
+        return f"inc:{len(self.files) + 1}"
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        partition: Mapping[str, str] | None = None,
+        noted_between: tuple[datetime, datetime] | None = None,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        reason: str | None = None,
+        delta_file: str | None = None,
+    ) -> str:
+        self.files.append((table_name, delta_file))
+        return f"inc:{len(self.files)}"
+
+
+class _Older(_Source):
+    """a source built before the delta file: it takes none."""
+
+    async def advance_with_change(  # type: ignore[override]
+        self, table_name: str, rows: Sequence[ChangedRow] | None, *, keys_unknown: bool = False
+    ) -> str:
+        self.files.append((table_name, None))
+        return f"inc:{len(self.files)}"
+
+
+async def test_a_source_built_before_the_field_is_handed_none() -> None:
+    """Flips if an advance hands a delta file to a source that does not take one, failing every write through it."""
+    source = _Older()
+    await advance_recording(source, "results", [ChangedRow(ids=["a"])], delta_file=_FILE)
+    assert source.files == [("results", None)]
+
+
+def _schema(name: str, *, opted_in: bool) -> TableSchema:
+    return TableSchema(
+        name=name,
+        primary_key=("office_key", "geo_id"),
+        columns=[
+            Column("office_key", STRING_TYPE),
+            Column("geo_id", STRING_TYPE),
+            Column("votes", INT_TYPE, nullable=True),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("date_updated", DATETIMETZ_TYPE),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=opted_in,
+    )
+
+
+class _Row(BaseEntity):
+    primary_key_field = "geo_id"
+
+
+def _collection(registry: CollectionRegistry, name: str, *, opted_in: bool) -> Any:
+    base = collection_for_schema(_schema(name, opted_in=opted_in), entity_class=_Row)
+    switched = type(f"_{name}", (base,), {"write_generation": WRITE_GENERATION})
+    collection = switched(registry, DefaultCoreConfig(), None)
+    collection.l3_pool = ConnOnlyPool()
+    return collection
+
+
+class _Conn:
+    """a caller's connection whose commit lands, or with ``lost`` raises as one whose reply never came back."""
+
+    def __init__(self, *, lost: bool = False) -> None:
+        self.lost = lost
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        yield
+        if self.lost:
+            raise ConnectionError("the commit's reply never came back")
+
+    def transaction(self, **options: Any) -> Any:
+        return self._transaction()
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        return "INSERT 0 1"
+
+
+_ROWS = [{"office_key": "sn_NC1", "geo_id": "00001", "votes": 1}]
+
+
+async def test_a_commit_names_exactly_its_files_and_a_table_not_opted_in_names_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the record this process writes for a commit of an opted-in table does not name exactly the file the
+    commit saved, or a table that does not opt in is named one."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    results = _collection(registry, "results", opted_in=True)
+    totals = _collection(registry, "totals", opted_in=False)
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        await results.save_rows(_ROWS, conn=conn)
+        await totals.save_rows(_ROWS, conn=conn)
+    assert sorted(source.files) == [("results", transaction.delta_files["results"]), ("totals", None)]
+    assert set(transaction.delta_files) == {"results"}
+
+
+async def test_a_commit_that_did_not_land_names_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the record of a commit whose outcome is unknown names its file: a copy would apply rows L3 may never
+    have taken."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    results = _collection(registry, "results", opted_in=True)
+    conn = _Conn(lost=True)
+    with pytest.raises(ConnectionError):
+        async with CallerTransaction(conn):
+            await results.save_rows(_ROWS, conn=conn)
+    assert [file for _, file in source.files] == [None] * len(source.files)
+
+
+def _ap_schema() -> TableSchema:
+    """AP results as reports keeps them: keyed by the race (``office_key``), whose codes have no single shape a state can
+    be read from; the state in a row column outside the key."""
+    return TableSchema(
+        name="ap_results",
+        primary_key=("office_key", "candidate"),
+        columns=[
+            Column("office_key", STRING_TYPE),
+            Column("candidate", STRING_TYPE),
+            Column("join_state_code", STRING_TYPE),
+            Column("votes", INT_TYPE, nullable=True),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+        delta_scope="join_state_code",
+    )
+
+
+class _CountingConn(_Conn):
+    """a caller's connection that keeps every statement it is sent."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.statements: list[str] = []
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.statements.append(sql)
+        return "DELETE 1"
+
+
+async def test_a_delete_of_a_table_keyed_without_its_state_carries_the_state_or_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a delete marker of a table whose key does not name its state (AP results, keyed by the race) is saved
+    without the state the writer named for the delete (decision 27: the fold files the marker under that state's
+    part), or if such a delete naming no state reaches L3 instead of being refused before any statement: a marker of no
+    state would be folded under no state's part, and the deleted row would stay in the full."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    base = collection_for_schema(_ap_schema(), entity_class=_Row)
+    results = type("_ApResults", (base,), {"write_generation": WRITE_GENERATION})(registry, DefaultCoreConfig(), None)
+    results.l3_pool = ConnOnlyPool()
+    conn = _CountingConn()
+    async with CallerTransaction(conn) as transaction:
+        await results.delete_rows([("VA-S", "c0"), ("VA-G", "c1")], conn=conn, delta_scope="VA")
+    markers = read_delta_file(tmp_path / transaction.delta_files["ap_results"]).changes
+    # in key order (0.96.2: a delta file is written in its table's key order)
+    assert [(c.deleted, c.row["office_key"], c.row["candidate"], c.row["join_state_code"]) for c in markers] == [
+        (True, "VA-G", "c1", "VA"),
+        (True, "VA-S", "c0", "VA"),
+    ]
+    for delete in (results.delete_rows, results.delete_arrow):
+        refused = _CountingConn()
+        keys: Any = [("GA-S", "c0")]
+        if delete == results.delete_arrow:
+            keys = pa.table({"office_key": ["GA-S"], "candidate": ["c0"]})
+        with pytest.raises(DeltaFileRefusedError, match="join_state_code"):
+            async with CallerTransaction(refused):
+                await delete(keys, conn=refused)
+        assert refused.statements == [], "refused before any statement reached L3"
+    # a state named for a table whose key names it, or that declares none, is refused too: it would be dropped
+    with pytest.raises(ValueError, match="delta_scope"):
+        async with CallerTransaction(_CountingConn()) as other:
+            await _collection(registry, "results", opted_in=True).delete_rows(
+                [("sn_NC1", "00001")], conn=other.conn, delta_scope="NC"
+            )
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"delta_scope": "office_key"}, "names it already"),
+        ({"delta_scope": "nowhere"}, "not a column"),
+        ({"delta_files": False}, "opts in to delta files"),
+    ],
+)
+def test_a_delta_scope_is_a_row_column_outside_the_key_of_an_opted_in_table(
+    changes: dict[str, Any], match: str
+) -> None:
+    """Flips if a table declares as its delete markers' state a column its key already names (no marker needs it), a
+    column it does not have, or declares one without opting in to delta files (no marker is ever written)."""
+    with pytest.raises(ValueError, match=match):
+        dataclasses.replace(_ap_schema(), **changes)
+
+
+_TX_ID = str(uuid.UUID("00000000-0000-4000-8000-000000000903"))
+
+
+class _Broker:
+    """answers each request with the next scripted reply, and keeps each request's body."""
+
+    def __init__(self, *replies: dict[str, Any]) -> None:
+        self.replies = list(replies)
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta | None = None) -> bytes:
+        del timeout
+        self.sent.append((str(subject), json.loads(payload)))
+        return json.dumps(self.replies.pop(0)).encode("utf-8")
+
+    def proxy(self) -> NatsProxyL3Backend:
+        nats = MagicMock()
+        nats.request_raw = AsyncMock(side_effect=self.request_raw)
+        return NatsProxyL3Backend(
+            nats_client=nats, namespace_prefix="test", agent_id="agent-123", identity_token=lambda: "token"
+        )
+
+    def body(self, subject_suffix: str) -> dict[str, Any]:
+        (body,) = [body for subject, body in self.sent if subject.endswith(subject_suffix)]
+        return body
+
+
+async def test_a_pods_commit_hands_the_broker_its_files() -> None:
+    """Flips if a pod's ``l3.tx.commit`` stops carrying the delta files its commit named, for the broker to write
+    into the epoch records, or a rollback or a commit naming none carries the field."""
+    broker = _Broker({"success": True, "tx_id": _TX_ID}, {"success": True})
+    async with broker.proxy().transaction():
+        pass
+    assert DELTA_FILES_FIELD not in broker.body("l3.tx.commit")
+
+    broker = _Broker({"success": True, "tx_id": _TX_ID}, {"success": True})
+    with naming_delta_files({"results": _FILE}):
+        async with broker.proxy().transaction():
+            pass
+    assert broker.body("l3.tx.commit")[DELTA_FILES_FIELD] == {"results": _FILE}
+
+    broker = _Broker({"success": True, "tx_id": _TX_ID}, {"success": True})
+    with pytest.raises(RuntimeError), naming_delta_files({"results": _FILE}):
+        async with broker.proxy().transaction():
+            raise RuntimeError("the body failed")
+    assert DELTA_FILES_FIELD not in broker.body("l3.tx.rollback")
+
+
+async def test_a_pods_load_from_files_hands_the_broker_its_file() -> None:
+    """Flips if a pod's ``l3.load_files`` of an opted-in table stops carrying the delta file saved for the request, for
+    the broker to name in the load's epoch record (decision 17), or a load naming none carries the field."""
+    files = [LoadFile(url="https://bucket/0000.parquet", rows=1)]
+    reply = {"success": True, "row_count": 1, "files": [{"index": 0, "rows_loaded": 1}]}
+    broker = _Broker(dict(reply))
+    await broker.proxy().load_files(
+        "results", files, columns=["votes"], constants={}, rows_per_transaction=10, timeout_ms=1_000
+    )
+    assert DELTA_FILES_FIELD not in broker.body("l3.load_files")
+
+    broker = _Broker(dict(reply))
+    with naming_delta_files({"results": _FILE}):
+        await broker.proxy().load_files(
+            "results", files, columns=["votes"], constants={}, rows_per_transaction=10, timeout_ms=1_000
+        )
+    assert broker.body("l3.load_files")[DELTA_FILES_FIELD] == {"results": _FILE}
+
+
+async def test_a_direct_pool_commit_names_the_generation_each_table_s_advance_wrote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a commit on a direct pool does not hand its writer the token each table's advance wrote
+    (``CallerTransaction.committed_generations``), which the writer folds the commit's delta files by; or hands one
+    for a commit that did not land."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    source, registry = _Source(), CollectionRegistry()
+    registry.set_generation_source(source)
+    results = _collection(registry, "results", opted_in=True)
+    totals = _collection(registry, "totals", opted_in=False)
+    conn = _Conn()
+    async with CallerTransaction(conn) as transaction:
+        await results.save_rows(_ROWS, conn=conn)
+        await totals.save_rows(_ROWS, conn=conn)
+        assert transaction.committed_generations == {}, "named before the commit landed"
+    advanced = {table: f"inc:{index + 1}" for index, (table, _) in enumerate(source.files)}
+    assert transaction.committed_generations == advanced and set(advanced) == {"results", "totals"}
+
+    lost = CallerTransaction(_Conn(lost=True))
+    with pytest.raises(ConnectionError):
+        async with lost:
+            await results.save_rows(_ROWS, conn=lost.conn)
+    assert lost.committed_generations == {}
+
+
+async def test_a_pod_s_commit_names_the_generations_its_broker_reply_named() -> None:
+    """Flips if a commit through the L3 broker does not hand its writer the tokens the ``l3.tx.commit`` reply named
+    (the task's committed-generations record), or hands an earlier commit's, or one for a commit the broker refused;
+    or a direct pool's commit is handed what a broker reply earlier in its task named."""
+    broker = _Broker({"success": True, "row_count": 1, "generations": {"results": "inc:3"}})
+    await broker.proxy().execute("UPDATE results SET votes = 1")  # an earlier commit in this task
+
+    broker = _Broker({"success": True, "tx_id": _TX_ID}, {"success": True, "generations": {"results": "inc:9"}})
+    async with broker.proxy().acquire() as conn, CallerTransaction(conn) as transaction:
+        pass
+    assert transaction.committed_generations == {"results": "inc:9"}
+
+    broker = _Broker({"success": True, "tx_id": _TX_ID}, {"success": False, "error_message": "refused"})
+    refused: CallerTransaction | None = None
+    with pytest.raises(Exception, match="refused"):
+        async with broker.proxy().acquire() as conn, CallerTransaction(conn) as refused:
+            pass
+    assert refused is not None and refused.committed_generations == {}
+
+    async with CallerTransaction(_Conn()) as direct:
+        pass
+    assert direct.committed_generations == {}
+
+
+# --- a failed load request's file, named unconfirmed (ruling C of 2026-11-23) ------------------------------------------
+
+_PREFIXES = [{"state": "VA"}]
+
+
+class _ReaderBeforeUnconfirmed(BaseModel):
+    """the stored body as a 0.95 reader built before the unconfirmed field reads it: it knows the delta file and a
+    load's prefixes, and ignores a field it does not know."""
+
+    table: str
+    whole_table: bool = False
+    prefixes: list[dict[str, str]] | None = None
+    delta_file: str | None = None
+
+
+def test_an_unconfirmed_file_is_stored_under_its_own_field_and_read_back_marked() -> None:
+    """Flips if a failed load request's file is stored as ``delta_file`` (a reader that applies it would hold rows L3
+    never took) or read back unmarked."""
+    body = epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE)
+    stored = json.loads(body)
+    assert stored["unconfirmed_delta_file"] == _FILE and "delta_file" not in stored
+    record = read_epoch_change_body(body, "results", "i:1")
+    assert (record.delta_file, record.delta_file_unconfirmed, record.prefixes) == (_FILE, True, _PREFIXES)
+    whole = epoch_change_body("results", None, prefixes=_PREFIXES, delta_file=_FILE)
+    named = read_epoch_change_body(whole, "results", "i:2")
+    assert named.delta_file_unconfirmed is False
+
+
+def test_a_reader_built_before_the_unconfirmed_field_reads_it_as_a_load_naming_no_file() -> None:
+    """Flips if a reader built before the field (a pod not yet upgraded, mid-roll) would apply the unconfirmed file:
+    it must read the record as a load of its prefixes naming no file, as before the ruling."""
+    body = epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE)
+    older = _ReaderBeforeUnconfirmed.model_validate_json(body)
+    assert (older.whole_table, older.prefixes, older.delta_file) == (True, _PREFIXES, None)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        {"rows": [ChangedRow(ids=["a"])]},
+        {"rows": None, "keys_unknown": True},
+        {"rows": None},
+        {"rows": None, "prefixes": _PREFIXES, "delta_file": _FILE},
+    ],
+)
+def test_an_unconfirmed_file_is_named_only_on_a_loads_prefix_record_and_never_beside_a_file(
+    form: dict[str, Any],
+) -> None:
+    """Flips if an unconfirmed file is accepted on a keyed or keys-unknown record, on a whole-table record naming no
+    prefix, or beside a confirmed file: no reader would know which to apply."""
+    rows = form.pop("rows")
+    with pytest.raises(ValueError, match="unconfirmed|never both"):
+        epoch_change_body("results", rows, unconfirmed_delta_file=_FILE, **form)
+
+
+class _UnconfirmedSource(_Source):
+    """a source that records the unconfirmed field."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unconfirmed: list[str | None] = []
+
+    async def advance_with_change(  # type: ignore[override]
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        delta_file: str | None = None,
+        unconfirmed_delta_file: str | None = None,
+    ) -> str:
+        self.unconfirmed.append(unconfirmed_delta_file)
+        return await super().advance_with_change(table_name, rows, prefixes=prefixes, delta_file=delta_file)
+
+
+async def test_an_unconfirmed_file_reaches_a_source_that_takes_it_and_never_one_that_does_not() -> None:
+    """Flips if an advance naming an unconfirmed file hands it to a source as ``delta_file`` (a source built before the
+    field would record it confirmed), or never hands it to one that takes it."""
+    newer = _UnconfirmedSource()
+    await advance_recording(newer, "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE)
+    assert (newer.unconfirmed, newer.files) == ([_FILE], [("results", None)])
+    older = _Source()
+    await advance_recording(older, "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE)
+    assert older.files == [("results", None)]
+
+
+# --- a load's intent record, beside its loading writer's beat (Pace's ruling of 2026-11-23) -----------------------------
+
+_WRITER = "write-ledger.aibots.hub-0195f3"
+
+
+class _ReaderBeforeIntent(BaseModel):
+    """the stored body as a reader built with decision 43 and before the intent reads it: it ignores the writer."""
+
+    table: str
+    whole_table: bool = False
+    prefixes: list[dict[str, str]] | None = None
+    delta_file: str | None = None
+    unconfirmed_delta_file: str | None = None
+
+
+def test_an_intent_names_its_loading_writer_beside_the_unconfirmed_file_and_reads_it_back() -> None:
+    """Flips if the loading writer's beat key is not stored, or not read back, beside the unconfirmed file: the writer
+    could then not tell a crashed hub from one still loading."""
+    body = epoch_change_body(
+        "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_writer=_WRITER
+    )
+    stored = json.loads(body)
+    assert (stored["unconfirmed_delta_file"], stored["unconfirmed_writer"]) == (_FILE, _WRITER)
+    record = read_epoch_change_body(body, "results", "i:1")
+    assert (record.delta_file, record.delta_file_unconfirmed, record.unconfirmed_writer) == (_FILE, True, _WRITER)
+    stopped = read_epoch_change_body(
+        epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE), "results", "i:2"
+    )
+    assert stopped.unconfirmed_writer is None, "a stopped load's record names no writer, and is confirmed when asked"
+
+
+def test_older_readers_read_an_intent_as_before_never_as_a_file_to_apply() -> None:
+    """Flips if a reader built before the intent, or before decision 43, would apply the intent's file: the first reads
+    a stopped load's record (copies wait), the second a load naming no file, as before."""
+    body = epoch_change_body(
+        "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_writer=_WRITER
+    )
+    before_intent = _ReaderBeforeIntent.model_validate_json(body)
+    assert (before_intent.delta_file, before_intent.unconfirmed_delta_file) == (None, _FILE)
+    before_unconfirmed = _ReaderBeforeUnconfirmed.model_validate_json(body)
+    assert (before_unconfirmed.whole_table, before_unconfirmed.delta_file) == (True, None)
+
+
+def test_a_loading_writer_is_named_only_beside_an_unconfirmed_file() -> None:
+    """Flips if a writer is accepted on a record naming no unconfirmed file: no reader would know what it waits on."""
+    with pytest.raises(ValueError, match="loading writer"):
+        epoch_change_body("results", None, prefixes=_PREFIXES, delta_file=_FILE, unconfirmed_writer=_WRITER)
+    with pytest.raises(ValueError, match="beat key"):
+        epoch_change_body("results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_writer="a b")
+
+
+class _IntentSource(_UnconfirmedSource):
+    """a source that records the loading writer too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writers: list[str | None] = []
+
+    async def advance_with_change(  # type: ignore[override]
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        prefixes: Sequence[Mapping[str, str]] | None = None,
+        delta_file: str | None = None,
+        unconfirmed_delta_file: str | None = None,
+        unconfirmed_writer: str | None = None,
+    ) -> str:
+        self.writers.append(unconfirmed_writer)
+        return await super().advance_with_change(
+            table_name, rows, prefixes=prefixes, delta_file=delta_file, unconfirmed_delta_file=unconfirmed_delta_file
+        )
+
+
+async def test_an_intents_writer_reaches_a_source_that_takes_it_and_an_older_one_records_a_stopped_load() -> None:
+    """Flips if the writer never reaches a source that takes it, or a source built before it is handed it (its
+    signature refuses it) or loses the unconfirmed file with it."""
+    newer = _IntentSource()
+    await advance_recording(
+        newer, "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_writer=_WRITER
+    )
+    assert (newer.unconfirmed, newer.writers) == ([_FILE], [_WRITER])
+    older = _UnconfirmedSource()
+    await advance_recording(
+        older, "results", None, prefixes=_PREFIXES, unconfirmed_delta_file=_FILE, unconfirmed_writer=_WRITER
+    )
+    assert older.unconfirmed == [_FILE]
+
+
+# --- a table the broker advances by its trigger: a local write tells the copy its commit's epoch ------------------------
+
+
+class _RepliedConn(_Conn):
+    """a caller's connection to the broker: its commit's reply names the token the broker's advance wrote for each table
+    (``record_reply_generations``, as ``NatsProxyL3Backend`` hands it every ``l3.tx.commit`` reply)."""
+
+    def __init__(self, tokens: Mapping[str, str]) -> None:
+        super().__init__()
+        self.tokens = dict(tokens)
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[None]:
+        yield
+        record_reply_generations({"success": True, "generations": self.tokens}, ends_write=True)
+
+
+def _trigger_advanced(registry: CollectionRegistry, name: str) -> Any:
+    """a collection that advances no generation itself (as a tool pod's own tables declare: the broker advances them by
+    their change-note trigger alone, ``GENERATION_BY_EPOCH``), its table opted in to delta files."""
+    base = collection_for_schema(_schema(name, opted_in=True), entity_class=_Row)
+    collection = base(registry, DefaultCoreConfig(), None)
+    collection.l3_pool = ConnOnlyPool()
+    return collection
+
+
+async def test_a_trigger_advanced_tables_write_tells_the_copy_its_keys_at_the_commits_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a write to a table the broker advances by its trigger alone tells the copy (a cache taking key
+    batches) its keys at no epoch: the copy then read every key from L3 by key (``why="no_epoch"``) instead of merging
+    it from the commit's delta file, 62,800-98,200 keys a pass after a reset rewrote every state (the local burst
+    replay, 2026-11-25). The epoch must be the one the broker's reply named for the commit, whose record names the
+    file; outside such a commit (a direct pool's, one that did not land) the keys stay at none, as before."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    registry = CollectionRegistry()
+    results = _trigger_advanced(registry, "results")
+    assert not results.advances_write_generation
+    told: list[tuple[int, str | None]] = []
+    rows: list[Any] = []
+    registry.register_derived_cache(
+        "results",
+        on_row=rows.append,
+        on_table_dropped=lambda: None,
+        on_partition=lambda partition: None,
+        on_keys=lambda keys, epoch: told.append((keys.num_rows, epoch)),
+    )
+    conn = _RepliedConn({"results": "inc:41"})
+    async with CallerTransaction(conn) as transaction:
+        await results.save_rows(_ROWS, conn=conn)
+    assert told == [(1, "inc:41")], "the copy was told the write's keys at no epoch, or another commit's"
+    assert transaction.committed_generations == {"results": "inc:41"}
+    assert rows == [], "the copy was handed a row message a key besides its batch"
+
+    told.clear()
+    direct = _Conn()
+    async with CallerTransaction(direct):
+        await results.save_rows(_ROWS, conn=direct)
+    assert told == [(1, None)], "a commit no broker reply named was told an epoch"

@@ -191,7 +191,7 @@ def _judge_host(*, clock: Clock | None = None, ids: IdSource = uuid.uuid7) -> La
             profile, kinds=(*profile.kinds, dataclasses.replace(JUDGE_KIND_CONTRACT, seats=None))
         ),
         storage=EvalStorage(InMemoryDocumentStore(), clock=clock),
-        clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type, return-value]
+        clients=lambda _role, _model, *, temperature=None: client,  # type: ignore[arg-type]
         settings=lambda: TOYHOST_LAUNCH_SETTINGS,
         ids=ids,
     )

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -11,40 +11,40 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P14D"
 
 [options.exclude-newer-package]
-3tears-agent-identity = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-workspace = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-nats = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-langchain-openrouter = "2026-09-22T05:00:00Z"
-3tears-models = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-interfaces = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-tools = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-object-store = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-conversations = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-registry = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-search = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-tool-schema = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-mcp = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-wake = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-acl = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-audit = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-identity = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-intention = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-knowledge = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-memory = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-agent-skills = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-tools = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-wake = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-agent-workspace = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-backup = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-channels = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-conversations = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-datasources = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-enforcement = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-epoch = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-acl = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-geo = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-intention = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-iam = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-evals = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-observe = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-geo = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-iam = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-interfaces = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-langgraph = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-mcp = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-models = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-nats = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-object-store = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-observe = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-registry = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-scheduled-jobs = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-knowledge = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-backup = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 3tears-scrape = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-search = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+3tears-tool-schema = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 claude-agent-sdk = "2026-09-30T20:00:00Z"
-3tears-datasources = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-audit = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-3tears-agent-memory = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+langchain-openrouter = "2026-09-22T05:00:00Z"
 
 [manifest]
 members = [
@@ -108,7 +108,7 @@ dev = [
     { name = "markdown-it-py", specifier = ">=3" },
     { name = "moto", extras = ["server"], specifier = ">=5.0" },
     { name = "mypy", specifier = ">=1.8" },
-    { name = "nats-py", specifier = ">=2.10" },
+    { name = "nats-py", specifier = ">=2.16,<2.17" },
     { name = "nkeys", specifier = ">=0.2" },
     { name = "opentelemetry-api", specifier = ">=1.40,<2" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = ">=1.40,<2" },
@@ -135,15 +135,18 @@ dev = [
     { name = "snowflake-connector-python", specifier = ">=3.0" },
     { name = "testcontainers", extras = ["postgres"], specifier = ">=4.15.0" },
     { name = "trafilatura", specifier = ">=2.0.0" },
+    { name = "types-docker", specifier = ">=7.1" },
     { name = "types-jsonschema", specifier = ">=4.26" },
+    { name = "types-python-dateutil", specifier = ">=2.9" },
     { name = "types-pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]
 name = "3tears"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/core" }
 dependencies = [
+    { name = "3tears-interfaces" },
     { name = "3tears-nats" },
     { name = "3tears-observe" },
     { name = "asyncpg" },
@@ -154,6 +157,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+arrow = [
+    { name = "numpy" },
+    { name = "pyarrow" },
+]
 duckdb = [
     { name = "duckdb" },
 ]
@@ -172,6 +179,7 @@ security = [
 ]
 snapshot = [
     { name = "duckdb" },
+    { name = "numpy" },
     { name = "pyarrow" },
 ]
 socks = [
@@ -192,6 +200,7 @@ uuid-utils = [
 
 [package.metadata]
 requires-dist = [
+    { name = "3tears-interfaces", editable = "packages/interfaces" },
     { name = "3tears-nats", editable = "packages/nats" },
     { name = "3tears-nats", extras = ["client"], marker = "extra == 'nats'", editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },
@@ -203,8 +212,11 @@ requires-dist = [
     { name = "duckdb", marker = "extra == 'snapshot'", specifier = ">=1.1" },
     { name = "httpx", marker = "extra == 'http'" },
     { name = "httpx", extras = ["socks"], marker = "extra == 'socks'" },
+    { name = "numpy", marker = "extra == 'arrow'", specifier = ">=1.26" },
+    { name = "numpy", marker = "extra == 'snapshot'", specifier = ">=1.26" },
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.20,<2" },
     { name = "pgvector", marker = "extra == 'pgvector'" },
+    { name = "pyarrow", marker = "extra == 'arrow'", specifier = ">=17" },
     { name = "pyarrow", marker = "extra == 'snapshot'", specifier = ">=17" },
     { name = "pydantic" },
     { name = "pydantic-core" },
@@ -215,11 +227,11 @@ requires-dist = [
     { name = "testcontainers", extras = ["nats", "postgres"], marker = "extra == 'testing'", specifier = ">=4.15.0" },
     { name = "uuid-utils", marker = "extra == 'uuid-utils'" },
 ]
-provides-extras = ["security", "http", "nats", "tracing", "socks", "duckdb", "snapshot", "testing", "pgvector", "uuid-utils"]
+provides-extras = ["security", "http", "nats", "tracing", "socks", "duckdb", "arrow", "snapshot", "testing", "pgvector", "uuid-utils"]
 
 [[package]]
 name = "3tears-agent-acl"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/acl" }
 dependencies = [
     { name = "3tears" },
@@ -249,7 +261,7 @@ provides-extras = ["follow"]
 
 [[package]]
 name = "3tears-agent-audit"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/audit" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -268,7 +280,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-identity"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/identity" }
 dependencies = [
     { name = "3tears" },
@@ -295,7 +307,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-intention"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/intention" }
 dependencies = [
     { name = "3tears" },
@@ -324,7 +336,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-knowledge"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/knowledge" }
 dependencies = [
     { name = "3tears" },
@@ -355,7 +367,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-memory"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/memory" }
 dependencies = [
     { name = "3tears" },
@@ -390,7 +402,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-skills"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/skills" }
 dependencies = [
     { name = "3tears" },
@@ -413,7 +425,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-agent-tools"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/tools" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
@@ -519,7 +531,7 @@ provides-extras = ["calculator", "units", "fetch", "pdf", "docx", "xlsx", "visio
 
 [[package]]
 name = "3tears-agent-wake"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/wake" }
 dependencies = [
     { name = "3tears" },
@@ -557,7 +569,7 @@ provides-extras = ["prometheus"]
 
 [[package]]
 name = "3tears-agent-workspace"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/agent/workspace" }
 dependencies = [
     { name = "3tears" },
@@ -590,7 +602,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-backup"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/backup" }
 dependencies = [
     { name = "3tears" },
@@ -611,7 +623,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-channels"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/channels" }
 dependencies = [
     { name = "3tears" },
@@ -659,7 +671,7 @@ provides-extras = ["slack", "discord", "websocket", "webhook"]
 
 [[package]]
 name = "3tears-conversations"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/conversations" }
 dependencies = [
     { name = "3tears" },
@@ -680,7 +692,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-datasources"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/datasources" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -688,6 +700,7 @@ dependencies = [
     { name = "3tears-observe" },
     { name = "asyncpg" },
     { name = "pydantic" },
+    { name = "pydantic-core" },
     { name = "pyyaml" },
 ]
 
@@ -725,6 +738,7 @@ requires-dist = [
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.20,<2" },
     { name = "pyarrow", marker = "extra == 'export'", specifier = ">=17" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "pydantic-core" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -736,7 +750,7 @@ provides-extras = ["redshift", "tracing", "snowflake", "bigquery", "export", "de
 
 [[package]]
 name = "3tears-enforcement"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/enforcement" }
 dependencies = [
     { name = "3tears" },
@@ -758,7 +772,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "3tears-epoch"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/epoch" }
 dependencies = [
     { name = "3tears" },
@@ -779,9 +793,10 @@ requires-dist = [
 
 [[package]]
 name = "3tears-evals"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/evals" }
 dependencies = [
+    { name = "3tears-interfaces" },
     { name = "httpx" },
     { name = "pydantic" },
 ]
@@ -794,6 +809,7 @@ fastmcp = [
 
 [package.metadata]
 requires-dist = [
+    { name = "3tears-interfaces", editable = "packages/interfaces" },
     { name = "fastmcp", marker = "extra == 'fastmcp'", specifier = ">=3.4.2,<5" },
     { name = "fastmcp-slim", marker = "extra == 'fastmcp'", specifier = ">=3.4.2,<5" },
     { name = "httpx", specifier = ">=0.27" },
@@ -803,28 +819,32 @@ provides-extras = ["fastmcp"]
 
 [[package]]
 name = "3tears-geo"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/geo" }
 dependencies = [
-    { name = "3tears" },
+    { name = "3tears", extra = ["arrow"] },
     { name = "3tears-interfaces" },
     { name = "3tears-observe" },
     { name = "mapbox-vector-tile" },
+    { name = "numpy" },
+    { name = "pyarrow" },
     { name = "shapely" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "3tears", editable = "packages/core" },
+    { name = "3tears", extras = ["arrow"], editable = "packages/core" },
     { name = "3tears-interfaces", editable = "packages/interfaces" },
     { name = "3tears-observe", editable = "packages/observe" },
     { name = "mapbox-vector-tile", specifier = ">=2.1" },
+    { name = "numpy", specifier = ">=1.26" },
+    { name = "pyarrow", specifier = ">=17" },
     { name = "shapely", specifier = ">=2.1" },
 ]
 
 [[package]]
 name = "3tears-iam"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/iam" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -876,12 +896,12 @@ provides-extras = ["core", "nats", "saml", "webauthn"]
 
 [[package]]
 name = "3tears-interfaces"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/interfaces" }
 
 [[package]]
 name = "3tears-langgraph"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/langgraph" }
 dependencies = [
     { name = "3tears" },
@@ -919,7 +939,7 @@ provides-extras = ["nats"]
 
 [[package]]
 name = "3tears-mcp"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/mcp" }
 dependencies = [
     { name = "3tears-observe" },
@@ -957,7 +977,7 @@ provides-extras = ["grants"]
 
 [[package]]
 name = "3tears-models"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/models" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -1027,7 +1047,7 @@ provides-extras = ["claude-cli", "tracing", "voyageai", "whisper", "image", "pro
 
 [[package]]
 name = "3tears-nats"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/nats" }
 dependencies = [
     { name = "3tears-observe" },
@@ -1043,7 +1063,7 @@ client = [
 [package.metadata]
 requires-dist = [
     { name = "3tears-observe", editable = "packages/observe" },
-    { name = "nats-py", marker = "extra == 'client'", specifier = ">=2.15,<2.17" },
+    { name = "nats-py", marker = "extra == 'client'", specifier = ">=2.16,<2.17" },
     { name = "nkeys", marker = "extra == 'client'", specifier = ">=0.2" },
     { name = "pydantic", specifier = ">=2.10" },
 ]
@@ -1051,7 +1071,7 @@ provides-extras = ["client"]
 
 [[package]]
 name = "3tears-object-store"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/object-store" }
 dependencies = [
     { name = "3tears" },
@@ -1076,7 +1096,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-observe"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/observe" }
 
 [package.optional-dependencies]
@@ -1122,7 +1142,7 @@ provides-extras = ["otel", "otel-http", "prometheus", "asgi"]
 
 [[package]]
 name = "3tears-registry"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/registry" }
 dependencies = [
     { name = "3tears", extra = ["security"] },
@@ -1143,7 +1163,7 @@ requires-dist = [
     { name = "3tears-epoch", editable = "packages/epoch" },
     { name = "3tears-nats", extras = ["client"], editable = "packages/nats" },
     { name = "3tears-observe", editable = "packages/observe" },
-    { name = "nats-py", specifier = ">=2.0" },
+    { name = "nats-py", specifier = ">=2.16,<2.17" },
     { name = "prometheus-client", specifier = ">=0.20" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "sqlalchemy" },
@@ -1151,7 +1171,7 @@ requires-dist = [
 
 [[package]]
 name = "3tears-scheduled-jobs"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/scheduled-jobs" }
 dependencies = [
     { name = "3tears" },
@@ -1181,7 +1201,7 @@ provides-extras = ["prometheus"]
 
 [[package]]
 name = "3tears-scrape"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/scrape" }
 dependencies = [
     { name = "3tears", extra = ["http", "security"] },
@@ -1235,7 +1255,7 @@ provides-extras = ["reprobe", "hitl"]
 
 [[package]]
 name = "3tears-search"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/search" }
 dependencies = [
     { name = "3tears-interfaces" },
@@ -1271,7 +1291,7 @@ provides-extras = ["standalone", "extract"]
 
 [[package]]
 name = "3tears-tool-schema"
-version = "0.95.0"
+version = "0.96.3"
 source = { editable = "packages/tool-schema" }
 
 [[package]]
@@ -6217,6 +6237,19 @@ wheels = [
 ]
 
 [[package]]
+name = "types-docker"
+version = "7.2.0.20261102"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "requests" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fa/67/8d93779ea6562cc34c264dbbf98019958e6c788ba631a126401cab2b4613/types_docker-7.2.0.20261102.tar.gz", hash = "sha256:af141295dfc2760f2452fed89988ecfd86e2a66411206eb7c190aadc41d10e12", size = 37461, upload-time = "2026-11-02T08:32:04.415Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bb/f5/28cee3a471bf9ead6d2cefc2c9b27c6ac8dc19bd8c8077731487101b9457/types_docker-7.2.0.20261102-py3-none-any.whl", hash = "sha256:a5fda816dfc909be4a65892c87983ca007e461cb6fb46aba6481547304de0ebe", size = 51418, upload-time = "2026-11-02T08:32:02.96Z" },
+]
+
+[[package]]
 name = "types-jsonschema"
 version = "4.26.0.20261006"
 source = { registry = "https://pypi.org/simple" }
@@ -6226,6 +6259,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/29/d2/1f742605f5a6d39f993134885b8de41c98af606871d3ebddaf3e776bd1eb/types_jsonschema-4.26.0.20261006.tar.gz", hash = "sha256:3eb7db61b6819d40addfdaac7173e749071a7d4a9a4394f0c844598ec84b2500", size = 16843, upload-time = "2026-10-06T08:16:07.318Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8b/a0/4f2e3c0dc3d5cad958006f2e0307065cc8fe4fbf0393ff0b69d55ee9bbe5/types_jsonschema-4.26.0.20261006-py3-none-any.whl", hash = "sha256:29301f4e65e3928540cdf5e23ad716e38bb0c0b416a48dada213edd3d70206ec", size = 16113, upload-time = "2026-10-06T08:16:06.355Z" },
+]
+
+[[package]]
+name = "types-python-dateutil"
+version = "2.9.0.20261029"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/3f/1c/1ffbe325ab57b36f134f6c9b1074bfa36ed2a169e530ff7a70fafd5c3bb4/types_python_dateutil-2.9.0.20261029.tar.gz", hash = "sha256:3258b491686c441d8074cfc8712308741900c9ff128a06421baec3767c503511", size = 17805, upload-time = "2026-10-29T07:44:22.644Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7a/c3/7972ebf51261cbe2b69d2e50117a2c4b121c530b4869c60cc5dcd7d8a628/types_python_dateutil-2.9.0.20261029-py3-none-any.whl", hash = "sha256:8fd04c6e1722d2523a74d6670596fc0007077651465b686f144ae1d200dcacf5", size = 18507, upload-time = "2026-10-29T07:44:21.529Z" },
 ]
 
 [[package]]

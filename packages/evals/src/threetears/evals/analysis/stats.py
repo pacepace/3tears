@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import functools
 import math
-import random
 import sys
 from collections.abc import Collection, Hashable, Mapping, Sequence
 from fractions import Fraction
@@ -42,6 +41,7 @@ from statistics import NormalDist
 from types import MappingProxyType
 from typing import Final, Literal, NamedTuple
 
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.surface import GuardrailDecision
 
 # Two-sided p-value below which a composite delta is called significant.
@@ -90,6 +90,13 @@ EQUIVALENCE_NEEDS_RANGE = (
     "no test of a mean holds its error rate (an unbounded value can hide a rare large move), so equivalence is "
     "untested and nothing here says the two are alike"
 )
+
+
+#: How many units in the last place of the largest operand two exact values may differ by and still be one amount when
+#: the spread is decided: each float operand carries up to half a unit of rounding, a difference carries two such, and
+#: a per-case mean taken with a correctly rounded sum (``math.fsum``) adds about one more. Far below any spread a
+#: reading means: a spread of sixteen units is read as a spread.
+_ROUNDING_ULPS: Final = 4
 
 
 #: Why a move with no spread on a reading with no declared range is read ``not_separated``: no test of the mean can
@@ -1463,8 +1470,11 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     Paired, every difference one amount: ``2 ** (1 - n)`` (:func:`_sign_flip_p`), or 1 when that amount is
     zero. Unpaired, each side constant: ``2 / C(n_a + n_b, n_a)`` (:func:`_constant_split_p`), or 1 when the
     two constants agree. Decided on exact values (:func:`exact_decimal`), so a float residue cannot pass for a
-    spread. The one detector of that pattern, shared by :func:`separation_test`, :func:`paired_change` and
-    :func:`level_difference`.
+    spread, and two values are one amount when they differ by no more than the rounding their operands carry
+    (:data:`_ROUNDING_ULPS` units in the last place of the largest operand): ``0.01 + 0.0001`` and ``0.05 + 0.0001``
+    are floats whose shortest decimals end ``...6`` apart, and the move is still one amount. A spread past that is a
+    spread, however small. The one detector of that pattern, shared by :func:`separation_test`,
+    :func:`paired_change` and :func:`level_difference`.
 
     **The p is a test of symmetry (or exchangeability), never of the mean**, and no verdict reads it as one
     (#597): a mean that did not move can still put every case on one side of zero (+1 four times in five, −4 the
@@ -1476,14 +1486,15 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     :param paired: Whether the two are one-to-one.
     :return: The exact p, or ``None`` when the values have spread and a t-test reads them.
     """
+    tolerance = _rounding_tolerance(a, b)
     if paired:
         diffs = [y - x for x, y in zip(a, b)]
-        if not _all_equal(diffs):
+        if not _all_equal(diffs, tolerance=tolerance):
             return None
-        return 1.0 if diffs[0] == 0 else _sign_flip_p(len(diffs))
-    if not (_all_equal(a) and _all_equal(b)):
+        return 1.0 if _all_equal([Fraction(0), *diffs], tolerance=tolerance) else _sign_flip_p(len(diffs))
+    if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
-    return 1.0 if a[0] == b[0] else _constant_split_p(len(a), len(b))
+    return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
 
 
 def contrast_samples(
@@ -2253,24 +2264,17 @@ def bet_order(n: int) -> tuple[int, ...]:
     case ids). A reader that stops early judges the planned cases in this order, so each reading is a prefix of one
     bet (:func:`bounded_mean_p`'s ``planned_n``), whatever order the cases were launched or finished in.
 
-    **The shuffle is the package's own**, not ``random.shuffle``, whose algorithm Python does not promise to keep: a
-    Fisher-Yates walk from the last place down, each place swapped with one drawn below it by rejection over the
-    generator's bits, seeded by a string: the order ``random.shuffle`` gives on Python 3.14, where it was taken from,
-    so no reading already made moves. ``tests/test_bet_fixed_for_n.py`` pins it for several counts, so a Python
-    that changed the generator's bits would turn that test red rather than move a recorded bet.
+    **The shuffle is the package's own** (:class:`~threetears.evals.kernel.seeded_draw.SeededDraw`), not
+    ``random.shuffle``, whose algorithm Python does not promise to keep: the order ``random.shuffle`` gives on Python
+    3.14 from the same string seed, where it was taken from, so no reading already made moves.
+    ``tests/test_bet_fixed_for_n.py`` pins it for several counts, so a change to the package's generator turns that
+    test red rather than moving a recorded bet.
 
     :param n: The cases planned.
     :return: The order, a permutation of ``range(n)``.
     """
     order = list(range(n))
-    drawn = random.Random(f"bounded-mean-bet-order-{n}")
-    for place in reversed(range(1, n)):
-        below = place + 1
-        bits = below.bit_length()
-        swap = drawn.getrandbits(bits)
-        while swap >= below:
-            swap = drawn.getrandbits(bits)
-        order[place], order[swap] = order[swap], order[place]
+    SeededDraw(f"bounded-mean-bet-order-{n}").shuffle(order)
     return tuple(order)
 
 
@@ -2808,8 +2812,21 @@ class LevelDifference(NamedTuple):
     not_separated_reason: str | None = None
 
 
-def _all_equal(values: Sequence[float | Fraction]) -> bool:
-    return all(value == values[0] for value in values)
+def _all_equal(values: Sequence[float | Fraction], *, tolerance: Fraction = Fraction(0)) -> bool:
+    """Whether every value is the first, to within ``tolerance``."""
+    first = Fraction(values[0])
+    return all(abs(Fraction(value) - first) <= tolerance for value in values)
+
+
+def _rounding_tolerance(*samples: Sequence[Fraction]) -> Fraction:
+    """How far apart two exact values of these samples, or two differences of them, may be and still be one amount.
+
+    Each operand came out of float arithmetic and carries up to half a unit in its last place, and a difference of two
+    carries both, so :data:`_ROUNDING_ULPS` units in the last place of the largest operand bounds what rounding alone
+    can put between them, with room for the arithmetic that made the operands.
+    """
+    largest = max((abs(float(value)) for sample in samples for value in sample), default=0.0)
+    return Fraction(_ROUNDING_ULPS * math.ulp(largest))
 
 
 def level_difference[Case: Hashable](
@@ -3215,7 +3232,7 @@ def _repeated_reach(
     pairs = sorted(zip(control, contrast)) if paired else None
     reaches = []
     for seed in range(PROJECTION_ORDERS):
-        shuffle = random.Random(f"projection-order-{seed}-{n_cases}").shuffle
+        shuffle = SeededDraw(f"projection-order-{seed}-{n_cases}").shuffle
         if pairs is not None:
             repeated = [pairs[index % len(pairs)] for index in range(n_cases)]
             shuffle(repeated)

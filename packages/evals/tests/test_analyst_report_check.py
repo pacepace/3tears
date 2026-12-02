@@ -507,7 +507,17 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when runs_list gained spend_mode_filter: its parameter in the input schema and on its
 #: help page, its detail naming it, and RunListing's spend_mode in what it returns. Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "ab9d430279bd90aa97ad078b0cc93454a353a6d41042e0e0ee3ab09217ff16eb"
+#: The evals tool moved again when it gained judge_repeat and judge_repeat_estimate: each a help page and a help-index
+#: line, and their names in the input schema's action list (their parameters, run_id and result_ids, were there
+#: already). Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when it gained judge_repeat_agreement (a help page, a help-index line, its name in the
+#: input schema's action list). Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when bars_propose came to propose on judged dimensions: its help page's detail names
+#: them. Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when bars_propose came to take a schedule as its baseline: its summary (in the help index
+#: too), detail, parameters and result fields, and the input schema's ``schedule``. Diffed against the text served
+#: before: nothing else moved.
+_EVALS_BYTES = "44bff877d209985beaaf099b0ee2f74fbc3b9a00689d9aa7465c6ce911902f9b"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
