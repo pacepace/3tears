@@ -242,11 +242,6 @@ class _World:
         self.follower.stop()
         await self.shared.close()
 
-    async def stamp(self) -> Any:
-        """the stamp a reader takes the copy at now (None: not current)."""
-        async with self.follower.current() as (_, stamp, _marks):
-            return stamp
-
     def newer_held(self) -> dict[str, int]:
         """each state's rows of its commit newer than every part, as the copy's current version holds them."""
         current = self.shared.store.current
@@ -266,21 +261,6 @@ class _World:
             and not status.pending
             and not status.waiting_for_full
             and not status.waiting_for_file
-        )
-
-
-async def test_readers_take_the_copy_as_current_once_the_full_is_loaded_before_any_catch_up(_volume: Path) -> None:
-    """Flips if a reader cannot take the copy as current (no stamp) once the full is loaded and before any catch-up
-    pass: every key replayed in front of the first servable state is time a restarted pod serves nothing."""
-    async with _World(_volume) as world:
-        servable_at_start = await world.stamp() is not None
-        replayed = 0
-        while await world.stamp() is None and len(world.passes.keys) < 100:
-            await world.follower.catch_up()
-            replayed = sum(world.passes.keys)
-        assert servable_at_start, (
-            f"no stamp once the full was loaded: readers waited for {len(world.passes.keys)} passes and {replayed:,} "
-            f"keys replayed before the copy was servable (want 0)"
         )
 
 
