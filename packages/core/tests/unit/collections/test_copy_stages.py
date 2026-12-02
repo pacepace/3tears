@@ -744,6 +744,36 @@ async def test_the_whole_settle_job_runs_once_at_a_start_not_wholly_from_a_check
     assert all(how != "whole" for _state, _votes, how in second.rows(copy_hooks.VOTE_TOTALS))
 
 
+async def test_a_listener_is_told_once_the_whole_settle_after_a_start_ends_with_no_change_after_it() -> None:
+    """Flips if the whole settle a start leaves due ends with no listener told (dev 2026-12-02: a copy started, its
+    one catch-up pass told its listeners while the derived tables were still empty, then settled whole and told no
+    one; the product's report data, built on a listener's word, never built, and calls stayed shut for 17 min until
+    the idle writer's next change). Arranged: a start that reads L3 whole (the settle due), one catch-up pass, then no
+    further change. A listener must be told after the settle published, with the derived tables holding every scope."""
+    l3, log, lock, objects, pointers = _L3(), _Log(), _Seqlock(), _Objects(), _Pointers()
+    l3.put([("VA", i, 1) for i in range(10)] + [("IL", i, 2) for i in range(5)])
+    log.commit(None)
+    shared, follower = await _replica(l3, log, lock, objects, pointers, "a", shared=await _totaled())
+    backend = shared.copy.backend
+    told: list[tuple[Any, bool]] = []
+    follower.on_change(lambda label: told.append((label, backend.whole_settle_due)))
+    assert not await follower.start()
+    assert backend.whole_settle_due, "the start read L3 whole: a whole settle is due"
+    assert await follower.catch_up()
+    assert not backend.whole_settle_due, "the pass settled the copy whole"
+    assert shared.rows(copy_hooks.VOTE_TOTALS) == [("IL", 10, "whole"), ("VA", 10, "whole")]
+    # no further change: nothing else will ever tell the listeners
+    for _ in range(3):
+        await asyncio.sleep(0)
+    after_settle = [label for label, due in told if not due]
+    assert after_settle, (
+        "no listener was told once the start's whole settle ended (CopyFollower._settled_whole tells none): every "
+        f"listener was told only while the settle was still due, its derived tables empty ({told}); with no later "
+        "change, a consumer building on a listener's word (reports' ReportData, the calls gate) waits for the "
+        "writer's next change"
+    )
+
+
 def _vote_page(*rows: tuple[str, int, int]) -> ChangePage:
     """a rows page of the followed votes table."""
     states, geos, votes = zip(*rows, strict=True)
