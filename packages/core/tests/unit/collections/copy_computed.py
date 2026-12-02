@@ -113,3 +113,71 @@ class Reordered:
         """
         rows = change.rows[table]
         return ComputedRows(rows=rows.take(pa.array(np.arange(rows.num_rows)[::-1])))
+
+
+#: a table the writer writes in the copy's own columns (``delta_fold.FoldedTable.store``): the snapshots' shape, its
+#: votes a decimal (L3's NUMERIC, text on the rail), with a row-local computed column beside the within-state rank
+STORED = "stored_snapshots"
+LABEL = "label"
+STORED_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("office_key", pa.string()),
+        pa.field("candidate_id", pa.int64()),
+        pa.field("upload", pa.int64()),
+        pa.field("votes", pa.decimal128(12, 2)),
+        pa.field(COLUMN, pa.int64()),
+        pa.field(LABEL, pa.string()),
+    ]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredColumns:
+    """the stored snapshots' computed columns: ``most_recent_ind`` within a state's group (as :class:`NewestUpload`)
+    and ``label``, row-local (its race and candidate). One object the copy and the writer are both handed."""
+
+    @property
+    def computed(self) -> Mapping[str, Collection[str]]:
+        """the stored snapshots' rank and label."""
+        return {STORED: (COLUMN, LABEL)}
+
+    def compute(self, table: str, change: AppliedTables) -> ComputedRows:
+        """the change's rows computed, and the held rows whose rank moved.
+
+        :param table: the table (the stored snapshots)
+        :ptype table: str
+        :param change: the change, and the version before it
+        :ptype change: AppliedTables
+        :return: the rows computed
+        :rtype: ComputedRows
+        """
+        schema = change.schemas[table]
+        given = change.rows[table]
+        # a rows page may lack the computed columns (null until computed, ColumnHooks)
+        rows = pa.Table.from_arrays(
+            [
+                given.column(field.name) if field.name in given.column_names else pa.nulls(given.num_rows, field.type)
+                for field in schema
+            ],
+            schema=schema,
+        )
+        deleted_rows = change.deleted_rows.get(table, schema.empty_table())
+        if table in change.whole:
+            held = schema.empty_table()
+        else:
+            held = change.table(table, scopes=change.touched)
+            touched = pa.concat_tables([rows.select(list(GROUP)), deleted_rows.select(list(GROUP))])
+            held = held.take(pa.array(rows_named(held, touched, GROUP)))
+            named = pa.concat_tables([rows.select(list(SNAPSHOTS_KEY)), change.deleted[table]])
+            kept = np.ones(held.num_rows, dtype=bool)
+            kept[rows_named(held, named, SNAPSHOTS_KEY)] = False
+            held = held.filter(pa.array(kept))
+        both = pa.concat_tables([rows, held])
+        both = both.set_column(both.schema.get_field_index(COLUMN), COLUMN, _dense_rank_newest(both))
+        label = pc.binary_join_element_wise(both["office_key"], pc.cast(both["candidate_id"], pa.string()), "-")
+        both = both.set_column(both.schema.get_field_index(LABEL), LABEL, label)
+        mine = both.slice(0, rows.num_rows)
+        again = both.slice(rows.num_rows)
+        moved = pc.invert(pc.fill_null(pc.equal(again[COLUMN], held[COLUMN]), False))
+        return ComputedRows(rows=mine, held=again.filter(moved))

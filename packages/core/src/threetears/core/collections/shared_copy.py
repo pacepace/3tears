@@ -2418,6 +2418,11 @@ def _apply_pages(
         by_table.setdefault(table, [])
     as_is = frozenset(table for table, table_pages in by_table.items() if _loads_as_is(tables, table, table_pages))
     adopting = isinstance(result.step, WriteStep)
+    # a table whose columns the copy computes is loaded as it is only when every part is taken as the writer wrote it
+    # (its computed columns in it): any other is read and settled, so they are computed
+    as_is = frozenset(
+        table for table in as_is if not tables.unread(table) or _all_taken(tables, table, by_table[table], adopting)
+    )
     # a per-run table's pieces added to what the copy holds (a start's back fill): taken as its parts as they are when
     # each is the copy's tier, none overlaps a tier it holds and no other file of the change is of its state; the
     # change's other files (an older writer's state, by its runs' ranges) are read and settled beside them
@@ -2426,6 +2431,8 @@ def _apply_pages(
         if not (adopting and table not in as_is and _adds_as_is(tables, table, table_pages)):
             continue
         pieces, others = _split_pieces(table_pages)
+        if tables.unread(table) and not _all_taken(tables, table, pieces, adopting):
+            continue  # its computed columns are in no piece it cannot take as is: read and settled, so computed
         scanned = _scanned(tables, table, pieces, adopting=True)
         rest = _files_read(others)
         if _adds_apart(tables, table, scanned, files, _row_scopes(tables.rules[table], rest)):
@@ -2535,7 +2542,11 @@ def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Tabl
     """whether a table's change loads a full's part files as they are (:func:`_loaded_as_is`): a whole change of part
     files alone, of a table split by a scope column its key holds, kept with no locator, no computed column and no key
     column respelled (an instant, a canonical text: the writer ordered the rail's spelling). Any other change reads the
-    files into rows pages (:func:`_files_read`) and settles them."""
+    files into rows pages (:func:`_files_read`) and settles them.
+
+    A table with computed columns loads so only when every file names the copy's part it was written as (the writer
+    computed them, ``delta_fold.FoldedTable.computed``); :func:`_apply_pages` then settles it after all unless every
+    file is taken as is (:func:`_store_part_file`), since a part converted here would hold them null."""
     rule = tables.rules[table]
     return (
         bool(pages)
@@ -2544,9 +2555,28 @@ def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Tabl
         and rule.split
         and rule.scope_column in rule.key
         and rule.locator is None
-        and not tables.unread(table)
+        and (not tables.unread(table) or _names_parts(pages))
         and not tables.instants.get(table)
         and not tables.canonical.get(table)
+    )
+
+
+def _all_taken(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]], adopting: bool) -> bool:
+    """whether every file of a change's part-file pages is taken as the part it names (:func:`_store_part_file`,
+    from its footer alone): a table with computed columns is loaded as it is only then."""
+    return adopting and all(
+        ranges is None and part is not None and _store_part_file(tables, table, file, rows, part) is not None
+        for _, page in pages
+        for file, rows, ranges, _checked, part in _part_files(page)
+    )
+
+
+def _names_parts(pages: Sequence[tuple[str, pa.Table]]) -> bool:
+    """whether every file of a change's part-file pages is a whole file naming the copy's part it was written as."""
+    return all(
+        ranges is None and part is not None
+        for _, page in pages
+        for _file, _rows, ranges, _checked, part in _part_files(page)
     )
 
 
@@ -2564,7 +2594,7 @@ def _adds_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table
         and rule.scope_column in rule.key
         and rule.locator is None
         and not tables.packing(table)
-        and not tables.unread(table)
+        and (not tables.unread(table) or _names_parts(pages))
         and not tables.instants.get(table)
         and not tables.canonical.get(table)
         and any(
@@ -4330,6 +4360,10 @@ class SharedCopyBackend:
                 )
         self._run_times = run_times
         self._declared = declared
+        #: the per-run tables whose start brought writer-cut pieces (tier parts, ``volume_fulls.FullPiece``): held in
+        #: tiers at any size, so the writer's cut is taken as it is, never re-cut below the tier floor
+        #: (:meth:`_tiered_before`, :meth:`_regrown`). Replaced whole on the loop, under the apply turn
+        self._pieced: frozenset[str] = frozenset()
         if columns is not None:
             _check_computed(self._schemas, self._rules, columns)
         self._columns = columns
@@ -4490,6 +4524,18 @@ class SharedCopyBackend:
             return
         runs = self._declared.runs
         named = {page.table for page in pages if page.kind in (ROWS, PARTS)} | set(whole)
+        # a start's pieces the writer cut in tiers (a part file naming a tier): the table is held in tiers whatever its
+        # size, so its pieces are taken as cut (Pace, 2026-12-02: "let the pod accept the writer's cut for small tables
+        # too"); a table whose files name no tier keeps the floor's rule
+        pieced = frozenset(
+            page.table
+            for page in pages
+            if page.kind == PARTS
+            and page.table in runs
+            and any(part is not None and tier_of(part) is not None for part in page.rows.column("part").to_pylist())
+        )
+        if pieced - self._pieced:
+            self._pieced = self._pieced | pieced
         candidates = sorted(t for t in named if t in runs and t in self._rules and self._rules[t].run_column is None)
         if not candidates:
             return
@@ -4503,7 +4549,7 @@ class SharedCopyBackend:
             if page.table in sizes and page.kind in (ROWS, PARTS):
                 # a page of a full's part files counts the bytes its files hold (copy_pieces.paged_bytes)
                 sizes[page.table] += paged_bytes(page)
-        now = self._declared.rules(sizes, held=self._rules)
+        now = self._with_pieced(self._declared.rules(sizes, held=self._rules))
         changed = {table: now[table] for table in candidates if now[table] != self._rules[table]}
         if changed:
             self._rules = _checked(self._schemas, {**self._rules, **changed})
@@ -4826,6 +4872,17 @@ class SharedCopyBackend:
             outcome.pack_due or over,
         )
 
+    def _with_pieced(self, rules: Mapping[str, PartRule]) -> Mapping[str, PartRule]:
+        """the declared rules, each pieced table (:attr:`_pieced`) held in tiers whatever its size: its rule at the
+        floor."""
+        declared = self._declared
+        assert declared is not None  # noqa: S101 -- asked only with a declaration
+        small = sorted(table for table in self._pieced if table in rules and rules[table].run_column is None)
+        if not small:
+            return rules
+        tiered = declared.rules(dict.fromkeys(small, declared.floor), held=self._rules)
+        return frozen({**rules, **{table: tiered[table] for table in small}}.items())
+
     async def _regrown(self) -> frozenset[str]:
         """hold the tables by the rules their sizes name now (``declared``), sized from the current version's manifest
         on a thread (no row read); the tables whose rule changed. Under the apply turn, so no change lands between."""
@@ -4833,7 +4890,7 @@ class SharedCopyBackend:
             return frozenset()
         current = self._store.current.name
         files = await asyncio.to_thread(version_files, self._store.root, current)
-        now = self._declared.rules(_table_bytes(files, self._schemas), held=self._rules)
+        now = self._with_pieced(self._declared.rules(_table_bytes(files, self._schemas), held=self._rules))
         changed = frozenset(table for table, rule in now.items() if table in self._rules and self._rules[table] != rule)
         if changed:
             self._rules = _checked(self._schemas, {**self._rules, **{table: now[table] for table in changed}})

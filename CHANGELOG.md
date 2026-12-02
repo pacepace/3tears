@@ -37,6 +37,20 @@ the fold read it), so a per-run table's full writes twice its bytes until the co
 model's newest run before readers come in, never one model's in the back fill. Additive: `(run, time)` judges by the key
 as before. `arrow_keys.instant_seconds` is the instant-to-seconds kernel the copy and the writer share.
 
+### core: the writer writes a state's part in exactly the columns the copy holds
+
+**Added:** `FoldedTable.store` (a `pa.Schema`: the table's columns as the copy holds them, its `SharedCopyBackend`
+schema) and `FoldedTable.computed` (the copy's own `ColumnHooks`, the same object). With a store schema the writer
+also writes each state's rows in exactly that schema as the copy's part files (layout `pieces-1`, listed in
+`FullPart.pieces`): the L3 bookkeeping columns left out, each column cast whole (NUMERIC text to decimal), the
+computed columns computed by the hook over the state's rows whole. A per-run table's pieces are its run-range tiers,
+any other table's one piece the state's part. A cast that does not fit, or a row marked gone, fails the write. The
+part's own file, its fingerprint and the fold's column check stay the fold's columns. A copy takes each piece as its
+part byte for byte (`parts_adopted`), a table with computed columns too when every part carries them (else it
+converts and computes as before), and holds a pieced per-run table in tiers below the tier floor. Additive: no store
+schema writes and loads as before; an older copy reads the part's own file. `SharedCopy` (testing) takes `schemas`,
+`declared` and `columns`.
+
 ## v0.96.3 -- 2026-12-01
 
 ### core: a copy's start tells its listeners once its whole settle ends

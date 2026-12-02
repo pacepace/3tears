@@ -230,6 +230,14 @@ _DELETED_COLUMN: Final = "_3tears_deleted"
 #: its column tokens in its metadata, closed by the volume's checksum trailer (which a copy leaves out). Raise it
 #: whenever the shape a copy may take as is changes
 STORE_LAYOUT: Final = "store-1"
+#: a part's layout when its file holds the writer's own columns (the L3 table's, bookkeeping and all, as the fold reads
+#: them) and its pieces (:attr:`FullPart.pieces`) hold the state's rows exactly as a copy's store holds them, each a
+#: part byte for byte (:data:`STORE_LAYOUT`'s shape, in the consumer's declared store schema, ``write_full_part``'s
+#: ``stored``): a per-run state's run-range tiers, or one piece the state's part. Why (Pace, 2026-12-02: "the writer
+#: writes exactly the columns the pod holds"): the fold's file never equals the copy's schema (five L3 bookkeeping
+#: columns, NUMERIC as text, the copy's computed columns missing), so a copy adopted none of it (reports wiring test:
+#: ``parts_adopted`` 0 for every table). The file stays the fold's: the fold, its fingerprint and older copies read it
+PIECES_LAYOUT: Final = "pieces-1"
 #: a part's schema metadata: its table, its state and the version it is current to
 _TABLE_METADATA: Final = b"threetears.full.table"
 _SCOPE_METADATA: Final = b"threetears.full.scope"
@@ -483,25 +491,35 @@ def other_columns_parts(entry: FullTable, kinds: Sequence[tuple[str, str]]) -> t
 
 @dataclass(frozen=True, slots=True)
 class FullPiece:
-    """one file of a per-run state's part cut as a copy's store holds its tiers (:func:`write_full_part` with
-    ``runs``): the rows of a contiguous range of runs, highest range first in :attr:`FullPart.pieces`.
+    """one file of a state's part written as a copy's store holds it: a per-run state's tier (:func:`write_full_part`
+    with ``runs``), the rows of a contiguous range of runs, highest range first in :attr:`FullPart.pieces`; or, with
+    ``stored`` and no runs, the state's whole part (no run range).
 
     :ivar file: the file, relative to the delta files' root
-    :ivar part: the copy's tier it is (``copy_parts.tier_part``: the scope value's part, a level, the first and last
-        run)
+    :ivar part: the copy's part it is: a tier (``copy_parts.tier_part``: the scope value's part, a level, the first and
+        last run), or the state's part (``copy_parts.part_name``)
     :ivar rows: its rows
-    :ivar first: its lowest run
-    :ivar last: its highest run
-    :ivar newest: whether it holds some key's newest row (the key without its run column): a start loads these before
-        it serves (``VolumeFulls.part_plan``), the rest as its back fill
+    :ivar first: its lowest run; None for a state's whole part
+    :ivar last: its highest run; None for a state's whole part
+    :ivar newest: whether it holds some group's newest row (``copy_parts.newest_runs``): a start loads these before
+        it serves (``VolumeFulls.part_plan``), the rest as its back fill. A state's whole part always
     """
 
     file: str
     part: str
     rows: int
-    first: int
-    last: int
+    first: int | None
+    last: int | None
     newest: bool
+
+    @property
+    def tier(self) -> bool:
+        """whether it is a run range of the state (a tier), not the state's whole part.
+
+        :return: whether it is
+        :rtype: bool
+        """
+        return self.first is not None and self.last is not None
 
     def encode(self) -> dict[str, Any]:
         """the piece as the manifest's JSON holds it.
@@ -509,14 +527,10 @@ class FullPiece:
         :return: the body
         :rtype: dict[str, Any]
         """
-        return {
-            "file": self.file,
-            "part": self.part,
-            "rows": self.rows,
-            "first": self.first,
-            "last": self.last,
-            "newest": self.newest,
-        }
+        body: dict[str, Any] = {"file": self.file, "part": self.part, "rows": self.rows, "newest": self.newest}
+        if self.tier:
+            body["first"], body["last"] = self.first, self.last
+        return body
 
     @classmethod
     def decode(cls, body: Mapping[str, Any]) -> FullPiece:
@@ -531,8 +545,8 @@ class FullPiece:
             file=_relative_file(str(body["file"])),
             part=str(body["part"]),
             rows=int(body["rows"]),
-            first=int(body["first"]),
-            last=int(body["last"]),
+            first=None if body.get("first") is None else int(body["first"]),
+            last=None if body.get("last") is None else int(body["last"]),
             newest=bool(body["newest"]),
         )
 
@@ -550,7 +564,8 @@ class FullPart:
         older writer wrote: a copy cannot compare it. A part carried to a new version unchanged keeps its own
     :ivar layout: :data:`STORE_LAYOUT` when the file is written as a copy's store holds one part
         (:func:`write_full_part` with ``scope_column``), so a copy whose rule holds the table a part a state takes its
-        bytes as that part, no row converted (``shared_copy._loaded_as_is``); None for any other file (an older
+        bytes as that part, no row converted (``shared_copy._loaded_as_is``); :data:`PIECES_LAYOUT` when the file is
+        the fold's columns and its :attr:`pieces` are the store's (``stored``); None for any other file (an older
         writer's, a delta named as the part, a table of no scope): a copy converts it as before
     :ivar part: with :attr:`layout`, the copy's part the file is (``copy_parts.part_name`` of its rows' one scope
         value)
@@ -843,6 +858,7 @@ def write_full_part(
     key: Sequence[str] | None = None,
     scope_column: str | None = None,
     runs: tuple[str, ...] | None = None,
+    stored: Callable[[Any], Any] | None = None,
 ) -> FullPart:
     """save one (table, state) part of a full under ``root``: uncompressed Arrow IPC (module docstring), under a new
     name, written and renamed into place. Blocking: run it on a thread (the writer's fold runs it in its worker
@@ -878,6 +894,12 @@ def write_full_part(
         range (:func:`_cut_pieces`), each a file the copy's store holds as a tier, highest range first, beside the
         state's one file, each flagged when it holds a group's newest run
     :ptype runs: tuple[str, ...] | None
+    :param stored: with ``scope_column``, the state's rows as a copy's store holds them, from its rows in key order
+        (the fold's ``_stored``: the consumer's store schema, its computed columns computed): they are the pieces
+        (:data:`PIECES_LAYOUT`; with ``runs`` its tiers, else one piece the state's part), the file stays the rows as
+        given. The same rows, one for one in the same order (refused otherwise). None: the file is the store's part
+        (:data:`STORE_LAYOUT`), as before
+    :ptype stored: Callable[[pyarrow.Table], pyarrow.Table] | None
     :return: the part, to name in a manifest
     :rtype: FullPart
     :raises ValueError: when the table is not an identifier, or a key names more than one of the rows
@@ -897,7 +919,10 @@ def write_full_part(
     part = None
     if key is not None and scope is not None and scope_column is not None:
         part = _store_part(rows, scope_column)
-    if part is not None:
+    store_rows = None
+    if part is not None and stored is not None and key is not None:
+        store_rows = _stored_rows(table, scope, rows, stored(rows), tuple(key))
+    elif part is not None:
         # the column tokens a store's written part carries (fresh: this file's own content), so the file is the part
         # byte for byte and a copy's later write of it keeps the tokens of the columns it leaves
         metadata[COLUMN_TOKENS_KEY] = stamped(rows, None).schema.metadata[COLUMN_TOKENS_KEY]
@@ -907,8 +932,15 @@ def write_full_part(
     # a copy maps it in place (module docstring)
     _write_renamed(root / file, lambda sink: write_volume_file(sink, held))
     pieces: tuple[FullPiece, ...] = ()
+    piece_rows = rows if store_rows is None else store_rows
+    piece_metadata = {name: value for name, value in metadata.items() if name != COLUMN_TOKENS_KEY}
     if part is not None and runs is not None and key is not None:
-        pieces = _cut_pieces(root, table, part, rows, metadata, tuple(key), runs)
+        pieces = _cut_pieces(root, table, part, piece_rows, piece_metadata, tuple(key), runs)
+    elif part is not None and store_rows is not None:
+        pieces = (_whole_piece(root, table, part, store_rows, piece_metadata),)
+    layout = None
+    if part is not None:
+        layout = STORE_LAYOUT if store_rows is None else PIECES_LAYOUT
     # its rows' fingerprint, taken here where they are written (the fold's worker process): what a copy compares its
     # own rows of the state with (decision 32)
     return FullPart(
@@ -916,8 +948,10 @@ def write_full_part(
         file=file,
         version=version,
         rows=held.num_rows,
+        # the file's rows (the fold's columns), never the pieces': the fold's schema check and a copy's drift check read
+        # it as they always did (other_columns_parts, CopyFollower.check_drift)
         fingerprint=rows_fingerprint(rows),
-        layout=None if part is None else STORE_LAYOUT,
+        layout=layout,
         part=part,
         pieces=pieces,
     )
@@ -999,6 +1033,31 @@ def _cut_pieces(
         holds_newest = bool(pc.any(pc.and_(pc.greater_equal(newest, first), pc.less_equal(newest, last))).as_py())
         pieces.append(FullPiece(file, name, held.num_rows, first, last, holds_newest))
     return tuple(pieces)
+
+
+def _stored_rows(table: str, scope: str | None, rows: Any, store_rows: Any, key: tuple[str, ...]) -> Any:
+    """the state's rows as the store holds them (``stored``), held to be the file's rows one for one, in their order:
+    the same count and the same key columns (Arrow ``equals``, whole columns), else refused.
+
+    :raises ValueError: when they are not
+    """
+    if store_rows.num_rows != rows.num_rows or not store_rows.select(list(key)).equals(rows.select(list(key))):
+        raise ValueError(
+            f"a full's part of {table} {scope}: its rows as the store holds them are not its rows one for one in key "
+            "order: a piece would serve other rows than the fold's"
+        )
+    return store_rows
+
+
+def _whole_piece(root: Path, table: str, part: str, rows: Any, metadata: Mapping[bytes, bytes]) -> FullPiece:
+    """a state's rows as the store holds them, written as one piece: the state's part (no run range), its column
+    tokens stamped, newest (a start loads it before it serves)."""
+    file = f"{_FULLS}/{_PARTS}/{table}/{uuid.uuid7().hex}{_SUFFIX}"
+    held_metadata = dict(metadata)
+    held_metadata[COLUMN_TOKENS_KEY] = stamped(rows, None).schema.metadata[COLUMN_TOKENS_KEY]
+    held = one_batch(rows.replace_schema_metadata(held_metadata))
+    _write_renamed(root / file, lambda sink: write_volume_file(sink, held))
+    return FullPiece(file, part, held.num_rows, None, None, True)
 
 
 def _store_part(rows: Any, scope_column: str) -> str | None:
@@ -1350,6 +1409,16 @@ START_PLAN_SCHEMA: Final[Any] = (
 START_PLAN_ORDER: Final = [("at", "descending"), ("run", "descending"), ("scope", "ascending"), ("start", "ascending")]
 
 
+def _as_staged(part: FullPart) -> FullPart:
+    """the file a whole part is staged by: a state whose one piece is its whole part as the store holds it
+    (:data:`PIECES_LAYOUT`, no runs) is staged by that piece, named as the part, so a copy takes its bytes as the part;
+    any other part by its own file (its pieces, tiers, go through the start's plan, ``part_plan``)."""
+    if part.layout == PIECES_LAYOUT and len(part.pieces) == 1 and not part.pieces[0].tier:
+        piece = part.pieces[0]
+        return replace(part, file=piece.file, layout=STORE_LAYOUT, part=piece.part, pieces=())
+    return part
+
+
 def take_segment(plan: Any, bound: int) -> tuple[Any, Any]:
     """the plan's first ranges up to ``bound`` rows, a range that crosses it cut there, and the rest: one step of a
     start (``copy_follower.START_SEGMENT_ROWS``). Arrow and numpy over the plan's runs, never a row.
@@ -1662,7 +1731,7 @@ class VolumeFulls:
         :return: its plan; None when its runs are not ranges of it
         :raises FileNotFoundError: when it is not on the volume
         """
-        if part.layout == STORE_LAYOUT and part.pieces:
+        if part.layout in (STORE_LAYOUT, PIECES_LAYOUT) and part.pieces and all(piece.tier for piece in part.pieces):
             return await asyncio.to_thread(self._pieces_plan, part)
         path = self.root / part.file
         size = (await asyncio.to_thread(path.stat)).st_size
@@ -1693,7 +1762,7 @@ class VolumeFulls:
         """
         pieces = part.pieces
         count = len(pieces)
-        lasts = pa.array([piece.last for piece in pieces], pa.int64())  # one a piece, never one a row
+        lasts = pa.array([piece.last for piece in pieces], pa.int64())  # one a piece, never one a row (each a tier)
         rows = pa.array([piece.rows for piece in pieces], pa.int64())
         return pa.Table.from_arrays(
             [
@@ -1874,6 +1943,8 @@ class VolumeFulls:
         :raises ValueError: when the part holds other than the rows its manifest says
         :raises FileNotFoundError: when it is not on the volume
         """
+        if starts is None:
+            part = _as_staged(part)
         if isinstance(backend, _StagesPartFiles):
             path = self.root / part.file
             try:

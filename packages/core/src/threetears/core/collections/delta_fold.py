@@ -160,6 +160,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal
@@ -196,6 +197,9 @@ from threetears.core.collections.delta_files import (
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
+from threetears.core.collections.copy_parts import PartRule
+from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
+from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
@@ -206,7 +210,7 @@ from threetears.core.collections.epoch_change import (
     complete_scopes,
     quiet_pass_interval,
 )
-from threetears.core.frozen_state import with_entry, without_entry
+from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
@@ -611,8 +615,27 @@ class FoldedTable:
     #: by): each state's part is also written cut into files by run range, as the copy's store holds its tiers, each
     #: flagged when it holds a group's newest run (``volume_fulls.write_full_part``); None for none
     runs: tuple[str, ...] | None = None
+    #: the table's columns as the consumer's copy holds them (its ``SharedCopyBackend`` schema for the table): each
+    #: state's part is then also written in exactly this schema, as the store's own part files (``volume_fulls.
+    #: PIECES_LAYOUT``): its columns selected in its order and cast (NUMERIC text to decimal, say) whole columns at a
+    #: time, the L3 bookkeeping columns it does not hold left out, a computed column computed (:attr:`computed`). A
+    #: cast that does not fit fails that write. None: the part is written in the fold's own columns, as before
+    store: pa.Schema | None = None
+    #: the copy's own computed columns (``shared_copy.ColumnHooks``, the very object the copy is handed), run by the
+    #: writer over each state's whole rows (``AppliedTables.whole``) so a part carries them as the copy would compute
+    #: them. Only for columns a state's rows decide alone (row-local, or within the state): the copy computes the same
+    #: columns over every state at once at a whole load, so a column across states would differ. None: none
+    computed: ColumnHooks | None = None
 
     def __post_init__(self) -> None:
+        if self.store is not None and (self.scope is None or self.scope[0] not in self.key):
+            raise ValueError(f"{self.name}: a store schema is written a state's part at a time: a scope in the key")
+        if self.store is not None:
+            absent = [column for column in self.key if column not in self.store.names]
+            if absent:
+                raise ValueError(f"{self.name}: its store schema must hold every key column; {absent} it does not")
+        if self.computed is not None and self.store is None:
+            raise ValueError(f"{self.name}: computed columns are written into a store schema; none is given")
         if self.runs is not None and (
             len(self.runs) < 2
             or self.runs[0] not in self.key
@@ -636,7 +659,13 @@ class FoldedTable:
 
     @classmethod
     def of(
-        cls, schema: TableSchema, *, scope: tuple[str, str] | None = None, runs: tuple[str, ...] | None = None
+        cls,
+        schema: TableSchema,
+        *,
+        scope: tuple[str, str] | None = None,
+        runs: tuple[str, ...] | None = None,
+        store: pa.Schema | None = None,
+        computed: ColumnHooks | None = None,
     ) -> FoldedTable:
         """a table as its schema declares it: its key, its columns as its delta files type them, its keep rule.
 
@@ -647,6 +676,10 @@ class FoldedTable:
         :ptype scope: tuple[str, str] | None
         :param runs: a per-run table's runs, as its copy follows them (``FollowedTable.runs``); None for none
         :ptype runs: tuple[str, ...] | None
+        :param store: the table's columns as its copy holds them (:attr:`store`); None writes the fold's columns
+        :ptype store: pyarrow.Schema | None
+        :param computed: the copy's computed columns (:attr:`computed`); None for none
+        :ptype computed: ColumnHooks | None
         :return: the table
         :rtype: FoldedTable
         :raises ValueError: when the table does not opt in to delta files
@@ -662,6 +695,8 @@ class FoldedTable:
             kinds=tuple((column.name, column.column_type) for column in schema.columns),
             delta_scope=schema.delta_scope,
             runs=runs,
+            store=store,
+            computed=computed,
         )
 
     @property
@@ -676,8 +711,8 @@ class FoldedTable:
     def plain(self) -> tuple[Any, ...]:
         """the table as a worker process is handed it: plain data, and its keep rule's class by name.
 
-        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys, runs)``; the runs last, so a
-            tuple of an older writer's seven still reads (:meth:`_Folding.of`)
+        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys, runs, store, computed)``; the
+            newer items last, so an older caller's seven (or eight) still read (:meth:`_Folding.of`)
         :rtype: tuple
         """
         column, prefix = self.scope if self.scope is not None else (None, None)
@@ -690,6 +725,8 @@ class FoldedTable:
             self.keep,
             tuple(sorted(self.instant_keys)),
             self.runs,
+            self.store,
+            self.computed,
         )
 
 
@@ -4380,9 +4417,69 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
                     key=table.key,
                     scope_column=table.scope_column,
                     runs=table.runs,
+                    stored=table.stored,
                 )
             )
     return tuple(parts)
+
+
+def _as_stored(table: _Folding, rows: Any) -> Any:
+    """one state's rows (the fold's columns, in key order) as the consumer's copy holds them (:attr:`FoldedTable.store`):
+    each store column taken from the rows and cast to its type, a whole column at a time (Arrow kernels), a computed one
+    computed by the copy's own hook over the state's rows whole (:attr:`FoldedTable.computed`). In the fold's worker.
+
+    **No row marked gone** reaches it, and none can: a full's rows are the fold's of the delta files and of the L3
+    rebuild alone. A delta file's delete is a delete marker (``delta_files._DELETED_COLUMN``) the fold applies as a
+    delete, never a row; every write of a stamped table's row stamps it live (``SchemaBackedCollection``'s stamped
+    write sets ``gone`` false); the rebuild reads live rows only (``keyset_arrow_pages(table=...)``,
+    ``keyset._live_conditions``). A row that says otherwise is refused here, never dropped: its absence from the store
+    would hide a fold that kept a deleted row.
+
+    :raises ValueError: for a row marked gone, a store column neither the rows hold nor the hook computes, a value its
+        store type cannot hold (an overflow: the write fails, never converts by another way), or a hook giving back
+        other rows
+    """
+    store = table.store
+    assert store is not None  # noqa: S101 -- asked only of a table of a store schema
+    if GONE_COLUMN in rows.column_names and pc.any(pc.fill_null(rows.column(GONE_COLUMN), False)).as_py():
+        raise ValueError(f"{table.name}: a full's part holds a row marked {GONE_COLUMN}: a deleted row the fold kept")
+    hooks = table.computed
+    computed = frozenset(hooks.computed.get(table.name, ())) if hooks is not None else frozenset()
+    columns: list[Any] = []
+    for field in store:
+        if field.name in rows.column_names:
+            try:
+                columns.append(pc.cast(rows.column(field.name), field.type))
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as exc:
+                raise ValueError(
+                    f"{table.name}: column {field.name!r} does not cast to the store's {field.type}: {exc}"
+                ) from exc
+        elif field.name in computed:
+            columns.append(pa.nulls(rows.num_rows, field.type))  # null until computed, as a copy's rows page is
+        else:
+            raise ValueError(f"{table.name}: the store's column {field.name!r} is neither held nor computed")
+    held = pa.Table.from_arrays(columns, schema=store)
+    if not computed:
+        return held
+    assert hooks is not None  # noqa: S101 -- computed names columns only with hooks
+    key = list(table.key)
+    scope_column = table.scope_column
+    assert scope_column is not None  # noqa: S101 -- a store schema's table is scoped (FoldedTable)
+    view = AppliedTables(
+        root="",
+        version=None,
+        rows=frozen([(table.name, held)]),
+        deleted=frozen([(table.name, held.select(key).slice(0, 0))]),
+        parts=EMPTY,
+        whole=frozenset([table.name]),
+        touched=None,
+        rules=frozen([(table.name, PartRule(table.name, tuple(key), scope_column=scope_column))]),
+        schemas=frozen([(table.name, store)]),
+    )
+    made = hooks.compute(table.name, view)
+    if made.held is not None and made.held.num_rows:
+        raise ValueError(f"{table.name}: computed columns over a whole state gave back held rows: there are none")
+    return made.rows.select(store.names).cast(store)
 
 
 def fold_round(
@@ -4722,6 +4819,8 @@ class _Folding:
     keep: type[DeltaKeepRule] | None
     instants: frozenset[str]
     runs: tuple[str, ...] | None = None
+    store: pa.Schema | None = None
+    computed: ColumnHooks | None = None
 
     @classmethod
     def of(cls, plain: tuple[Any, ...]) -> _Folding:
@@ -4732,10 +4831,18 @@ class _Folding:
         :return: the folding
         :rtype: _Folding
         """
-        # seven from an older caller (no runs): read as a table not cut by run
+        # seven from an older caller (no runs), eight (no store): read as a table not cut by run, in its own columns
         name, key, columns, column, prefix, keep, instants, *rest = plain
         runs = tuple(rest[0]) if rest and rest[0] is not None else None
-        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs)
+        store = rest[1] if len(rest) > 1 else None
+        computed = rest[2] if len(rest) > 2 else None
+        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs, store, computed)
+
+    @property
+    def stored(self) -> Any:
+        """the function a part's rows are written as the store holds them by (``write_full_part``'s ``stored``);
+        None for a table of no store schema."""
+        return None if self.store is None else partial(_as_stored, self)
 
     def scope_of(self, value: Any) -> str:
         """a row's state from its scope column's value (a delete marker's included: the key's, or the state the
@@ -4920,6 +5027,7 @@ def _fold_state(
         key=table.key,
         scope_column=table.scope_column,
         runs=table.runs,
+        stored=table.stored,
     )
     return part, "written"
 

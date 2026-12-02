@@ -41,6 +41,7 @@ from threetears.core.collections.shared_copy import held_parts, part_runs_job  #
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullManifest,
     FullPart,
+    FullPiece,
     FullTable,
     VolumeFulls,
     publish_full_manifest,
@@ -158,6 +159,12 @@ def _served(shared: SharedCopy) -> dict[str, bytes]:
         return {part: path.read_bytes() for part, path in held_parts(shared.store.root, version.name, _TABLE).items()}
 
 
+def _span(piece: FullPiece) -> tuple[int, int]:
+    """a tier piece's run range."""
+    assert piece.first is not None and piece.last is not None
+    return piece.first, piece.last
+
+
 def _body(root: Path, file: str) -> bytes:
     return (root / file).read_bytes()[:-_TRAILER]
 
@@ -225,8 +232,9 @@ def test_the_writer_cuts_a_per_run_state_into_disjoint_run_ranges_newest_first(t
     part = _pieced(tmp_path, "TX")
     pieces = part.pieces
     assert 2 <= len(pieces) <= 9, len(pieces)
-    assert [piece.last for piece in pieces] == sorted((piece.last for piece in pieces), reverse=True)
-    assert all(older.last < newer.first for newer, older in zip(pieces, pieces[1:], strict=False)), "disjoint ranges"
+    spans = [_span(piece) for piece in pieces]
+    assert [last for _, last in spans] == sorted((last for _, last in spans), reverse=True)
+    assert all(older[1] < newer[0] for newer, older in zip(spans, spans[1:], strict=False)), "disjoint ranges"
     assert sum(piece.rows for piece in pieces) == part.rows
     for piece in pieces:
         assert tier_of(piece.part) == ("TX", tier_of(piece.part)[1], piece.first, piece.last)  # type: ignore[index]
@@ -235,7 +243,7 @@ def test_the_writer_cuts_a_per_run_state_into_disjoint_run_ranges_newest_first(t
     assert len({tier_of(piece.part)[1] for piece in pieces}) == len(pieces), "levels alike would make a merge due"  # type: ignore[index]
     flagged = [piece for piece in pieces if piece.newest]
     assert flagged[0] is pieces[0], "the highest range holds every key's newest row but the old race's"
-    assert any(piece.first <= 5 <= piece.last for piece in flagged), "the old race's newest row (run 5) is flagged"
+    assert any(_span(piece)[0] <= 5 <= _span(piece)[1] for piece in flagged), "the old race's newest row is flagged"
     assert FullPart.decode(part.encode()) == part
 
 
@@ -340,7 +348,7 @@ async def test_each_models_newest_run_is_served_from_the_start_pieced_or_not(tmp
         key=_KEY,
         scope_column="state",
     )  # no pieces: an older writer's shape
-    assert any(piece.newest and piece.first <= _LAST_B <= piece.last for piece in tx.pieces), "B's newest flagged"
+    assert any(piece.newest and _span(piece)[0] <= _LAST_B <= _span(piece)[1] for piece in tx.pieces), "B flagged"
     manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=(tx, ga))})
     shared = await SharedCopy([_MODELED], rules=_RULES).started()
     try:
