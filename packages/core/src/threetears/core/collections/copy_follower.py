@@ -1663,7 +1663,7 @@ class PartialStamp:
         return self.epochs.get(scope, 0)
 
 
-def _current_said(label: Any, held: frozenset[str]) -> str:
+def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = frozenset()) -> str:
     """the status a labelled copy says: "current" only when its label is the writer's stamp itself; under a
     :class:`PartialStamp`, how many scopes it holds at an older epoch, and why.
 
@@ -1673,18 +1673,24 @@ def _current_said(label: Any, held: frozenset[str]) -> str:
 
     :param label: the stamp the copy is labelled with
     :ptype label: Any
-    :param held: the scopes a write in progress held at the pass's first stamp
+    :param held: the scopes the pass held back: a write in progress's at its first stamp, and ``deferred``
     :ptype held: frozenset[str]
+    :param deferred: the scopes it held back for its bound (:data:`PASS_STAGE_KEYS`), no write's. Why (local start on
+        0.96.3, 2026-12-02): merged into ``held``, a settled start's backlog said "42 held by a write in progress"
+    :ptype deferred: frozenset[str]
     :return: the status text
     :rtype: str
     """
     if not isinstance(label, PartialStamp):
         return "current"
-    by_write = label.held & held
-    behind = label.held - held
+    bound = label.held & deferred
+    by_write = (label.held & held) - deferred
+    behind = label.held - held - deferred
     why = []
     if by_write:
         why.append(f"{len(by_write)} held by a write in progress")
+    if bound:
+        why.append(f"{len(bound)} left for the next pass (backlog bound)")
     if behind:
         why.append(f"{len(behind)} left out of the change or waiting, read again by the next pass")
     if not why:
@@ -2008,7 +2014,7 @@ def _cleared_past_states(
     table: FollowedTable,
     cleared: Sequence[tuple[str, tuple[Mapping[str, str], ...]]],
     versions: Mapping[str | None, str],
-    after: _FullAfter,
+    incarnation: str | None,
 ) -> tuple[tuple[str, tuple[Mapping[str, str], ...]], ...] | None:
     """the key prefixes a waiting table heard cleared, less those of a reloaded state at an epoch its part holds;
     None when a prefix names no state and is at an epoch some reloaded part holds: whose rows it clears cannot be told
@@ -2020,8 +2026,9 @@ def _cleared_past_states(
     :ptype cleared: Sequence[tuple[str, tuple[Mapping[str, str], ...]]]
     :param versions: each reloaded state's version
     :ptype versions: Mapping[str | None, str]
-    :param after: what the table waited for
-    :ptype after: _FullAfter
+    :param incarnation: after a lost log, the incarnation the copy reads now (:attr:`_FullAfter.incarnation`); None
+        otherwise
+    :ptype incarnation: str | None
     :return: the prefixes kept, by epoch; or None
     :rtype: tuple[tuple[str, tuple[Mapping[str, str], ...]], ...] | None
     """
@@ -2033,12 +2040,12 @@ def _cleared_past_states(
         left: list[Mapping[str, str]] = []
         for each in prefixes:
             if column not in each:
-                if any(_held_by_full(epoch, split, after) for split in splits.values()):
+                if any(held_by_full(epoch, split, incarnation) for split in splits.values()):
                     return None
                 left.append(each)
                 continue
             split = splits.get(f"{prefix}{each[column]}")
-            if split is None or not _held_by_full(epoch, split, after):
+            if split is None or not held_by_full(epoch, split, incarnation):
                 left.append(each)
         if left:
             kept.append((epoch, tuple(left)))
@@ -2498,6 +2505,9 @@ class CopyFollower:
         #: load, then the newest epoch applied of the state; :data:`_VERSION_UNKNOWN` once a change of it applied with
         #: no epoch. A table read whole or by partition since its load holds none (:meth:`_hold_state_versions`)
         self._state_versions: Mapping[str, Mapping[str | None, str]] = frozen()
+        #: for each table a start loaded from a full (its mark the full's floor), each state's part's version, until the
+        #: first pass has dropped the keys heard at an epoch their state's part holds (:meth:`_past_start_parts`)
+        self._start_versions: Mapping[str, Mapping[str | None, str]] = frozen()
         #: for each opted-in table loaded whole from a full, that full's manifest entry (read-only): the delta files it
         #: covers by name hold changes the copy already has, so a load's unconfirmed file among them is waited for by
         #: nobody (:meth:`_file_wanted`, 0.96.2)
@@ -3643,7 +3653,11 @@ class CopyFollower:
         return from_ipc(await self._workers.run(past_floor_job, tuple(table.key), heard_ipc, floor, after.incarnation))
 
     async def _past_states(
-        self, table: FollowedTable, batches: Sequence[Any], versions: Mapping[str | None, str], after: _FullAfter
+        self,
+        table: FollowedTable,
+        batches: Sequence[Any],
+        versions: Mapping[str | None, str],
+        incarnation: str | None,
     ) -> Any:
         """the keys heard of a table while it waited, less those of a reloaded state at an epoch its part holds
         (:meth:`_past_floor`, by state): applied again over the part, an older change would undo a newer one the part
@@ -3661,8 +3675,9 @@ class CopyFollower:
         :ptype batches: Sequence[pyarrow.Table]
         :param versions: each reloaded state's version (scope -> its part's, :attr:`StagedFull.versions`)
         :ptype versions: Mapping[str | None, str]
-        :param after: what the table waited for
-        :ptype after: _FullAfter
+        :param incarnation: after a lost log, the incarnation the copy reads now (:attr:`_FullAfter.incarnation`); None
+            otherwise
+        :ptype incarnation: str | None
         :return: the keys kept, one batch
         :rtype: pyarrow.Table
         """
@@ -3675,9 +3690,52 @@ class CopyFollower:
                 tuple(table.scope),
                 heard_ipc,
                 tuple(sorted(versions.items(), key=lambda item: (item[0] is not None, item[0] or ""))),
-                after.incarnation,
+                incarnation,
             )
         )
+
+    async def _past_start_parts(self) -> None:
+        """as the owner (under the pass lock), on the first pass after a start loaded the full: of each table whose key
+        names its state, drop the keys heard at an epoch their state's part already holds (:meth:`_past_states`), and
+        the prefixes heard cleared at one (:func:`_cleared_past_states`). The table's mark is the full's floor (its
+        oldest part's version), so the log read from it names every state's changes since then, and a state whose part
+        is newer already holds them: the start applies only each state's open tail. A table whose cleared prefixes
+        cannot be told by state, or whose keys heard changed under the judgment, is left as heard (applied over the
+        full as before). No L3 read; the L2 log read is unchanged.
+
+        Why: a local start on 0.96.3 (2026-12-02) took 1.21M keys for an 862k-row full, every state replayed from the
+        table's oldest part.
+        """
+        by_table = self._start_versions
+        self._start_versions = frozen()
+        for name, versions in by_table.items():
+            followed = self._tables.get(name)
+            if followed is None or followed.scope_in_key is None:
+                continue
+            state = self._states[name]
+            if state.full_after is not None or not state.heard:
+                continue
+            cleared = _cleared_past_states(followed, state.cleared, versions, None)
+            if cleared is None:
+                continue
+            snapshot = state.heard
+            kept = await self._past_states(followed, snapshot, versions, None)
+            await self._drained()
+            now = self._states[name]
+            if (
+                now.full_after is not None
+                or now.cleared != state.cleared
+                or len(now.heard) < len(snapshot)
+                or any(was is not heard for was, heard in zip(snapshot, now.heard, strict=False))
+            ):
+                # what was heard changed under the judgment (a whole read, a reset): left as it is
+                continue
+            since = now.heard[len(snapshot) :]
+            self._put(name, replace(now, cleared=cleared).heard_now((kept, *since) if kept.num_rows else since))
+            log.info(
+                "copy follower's start dropped the keys heard its full's parts already hold",
+                extra={"extra_data": {"table": name, "heard": sum(b.num_rows for b in snapshot), "kept": kept.num_rows}},
+            )
 
     async def _swap_in_full(self, table: str, found: StagedFull, after: _FullAfter) -> tuple[bool, bool]:
         """as the owner (under the pass lock), make the full staged for ``table`` current, unless a reset heard since
@@ -3783,11 +3841,11 @@ class CopyFollower:
         followed = self._tables[table]
         versions = found.versions[table]
         snapshot = self._states[table].heard
-        kept = await self._past_states(followed, snapshot, versions, after)
+        kept = await self._past_states(followed, snapshot, versions, after.incarnation)
         await self._drained()
         if self._states[table].full_after is not after:
             return self._stale_full(table, found)
-        cleared = _cleared_past_states(followed, self._states[table].cleared, versions, after)
+        cleared = _cleared_past_states(followed, self._states[table].cleared, versions, after.incarnation)
         if cleared is None:
             log.warning(
                 "a copy's reload of some states was dropped, never applied: a load it heard cleared a prefix that names "
@@ -4523,6 +4581,10 @@ class CopyFollower:
         self._stamp(self._mark, None, marks)
         self._current_marks = frozen(marks)
         self._state_versions = frozen({name: frozen(held) for name, held in full.versions.items()})
+        # a table a checkpoint moved past the full is at its checkpoint's mark, not the full's parts
+        self._start_versions = frozen(
+            {name: frozen(held) for name, held in full.versions.items() if marks.get(name) == full.marks.get(name)}
+        )
         self._loaded_entries = frozen(full.entries)
         for name, mark in marks.items():
             self._registry.generation_marks.adopt_generation(name, mark)
@@ -4812,6 +4874,9 @@ class CopyFollower:
             if behind:
                 self._say(FollowerPhase.BEHIND, f"behind on {sorted(behind)}; serving the copy at {self._status.stamp}")
                 return False
+            if self._start_versions:
+                # the first pass after a start from the full: each state from its own part's version, never the floor
+                await self._past_start_parts()
             # the stamp read after every table's generation: each commit at or before a generation read is one the
             # stamp holds (a write's scopes settle in its own commit). Read first, a record committed after it reached
             # the pass, was read, then left out when the stamp moved, and read again: two L3 reads of one changed row
@@ -5022,7 +5087,7 @@ class CopyFollower:
             self._status.stamp = label
             self._status.applied += 1
             self._status.last_apply_seconds = time.monotonic() - began
-            self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred))
             if deferred:
                 # the scopes held back for the bound: the next pass takes them, at once
                 log.info(

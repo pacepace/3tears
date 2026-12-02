@@ -2521,3 +2521,67 @@ async def test_a_table_past_its_held_cap_whose_states_are_not_known_asks_the_wri
     assert await world.follower.catch_up()
     assert world.same(_RESET)
     assert world.l3.statements[_RESET] == 0
+
+
+# --- a start applies only each state's open tail past its part (0.96.4) -----------------------------------------------
+
+
+async def test_a_start_takes_no_key_of_a_state_its_part_already_holds(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a start's first catch-up takes every key since the table's floor (its oldest part) for every state:
+    local start on 0.96.3 (2026-12-02), 1.21M keys for an 862k-row full. VA's part is at inc:10, IL's at inc:2, and
+    inc:3..inc:10 touch both: the start takes none of VA's keys and only IL's of inc:3..inc:10, and the copy ends
+    equal to L3, reading nothing of the opted-in table from L3."""
+    world = _World(_volume)
+    base = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
+    for name in (_RESET, _OTHER, _PLAIN):
+        world.l3.put(name, base)
+    for step in range(2, 11):  # inc:2 .. inc:10, each touching both states
+        world.write(_RESET, [("VA", 100 + step, step), ("IL", 100 + step, step)])
+    assert await world.log.current(_RESET) == "inc:10"
+    held = world.l3.held(_RESET)
+    va = [r for r in held if r[0] == "VA"]
+    il = [r for r in base if r[0] == "IL"] + [("IL", 102, 2)]
+    entry = FullTable(
+        version="inc:2",
+        parts=(
+            write_full_part(_volume, _RESET, "state:IL", _part_rows(il), "inc:2"),
+            write_full_part(_volume, _RESET, "state:VA", _part_rows(va), "inc:10"),
+        ),
+    )
+    publish_full_manifest(_volume, term=1, tables={_RESET: entry, _OTHER: _entry(_volume, _OTHER, base, "inc:1")})
+    staged: dict[str, int] = {"VA": 0, "IL": 0}
+    stage_rows = world.published.stage_rows
+
+    def counted_stage(stage: str, table: str, rows: Any, key: Sequence[str], **kwargs: Any) -> int:
+        if table == _RESET:
+            for state in rows.column("state").to_pylist():
+                staged[state] += 1
+        return int(stage_rows(stage, table, rows, key, **kwargs))
+
+    await world.follower.start()
+    monkeypatch.setattr(world.published, "stage_rows", counted_stage)
+    assert await world.follower.catch_up(), world.follower.status()
+
+    assert staged == {"VA": 0, "IL": 8}, f"keys staged by state: {staged}"
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+
+
+async def test_a_pass_past_its_bound_says_the_rest_waits_for_the_next_pass_not_a_write(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a pass at a settled stamp that holds scopes back for PASS_STAGE_KEYS says they are held by a write in
+    progress (local start on 0.96.3, 2026-12-02: "42 held by a write in progress" with no write running)."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5, raising=False)
+    world = _World(_volume)
+    await world.started()
+    for state in ("IL", "TX", "VA"):
+        world.write(_RESET, [(state, 100 + geo, geo) for geo in range(4)])
+
+    assert await world.follower.catch_up()
+    status = world.follower.status()
+    assert isinstance(status.stamp, PartialStamp), "a pass past its bound holds scopes back"
+    assert "write in progress" not in status.detail, status.detail
+    assert "left for the next pass (backlog bound)" in status.detail, status.detail
