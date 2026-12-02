@@ -64,6 +64,7 @@ from threetears.interfaces.keyed.counts import (
     rows_affected,
 )
 from threetears.interfaces.keyed.filters import SQL_TYPE
+from threetears.interfaces.keyed.keys import newest_exists, versioned_table
 from threetears.interfaces.keyed.page import Sort
 
 __all__ = [
@@ -222,12 +223,19 @@ async def holds_any(
 
 
 def _probed(conn: Any, table: str) -> str:
-    """how :func:`empty_tables` reads a table it probes, as ``r`` (:func:`~threetears.core.keyed.live_read`): quoted, or
-    a versioned table's newest live versions, a stamped one's live guard after it."""
-    read, live = live_read(conn, table, row="r")
-    source = f"({read.sql})" if isinstance(read, Derived) else quote_identifier(table)
+    """the ``SELECT`` :func:`empty_tables` asks ``EXISTS`` of for a table: a versioned L3 table's first version that is
+    its key's newest live one (:func:`~threetears.interfaces.keyed.keys.newest_exists`: no ``DISTINCT ON`` or sort
+    of the table); else the first row, quoted, a stamped one's live guard beside it.
+
+    WHY not the newest relation for a versioned table (reports, prod 2026-12-02): its ``DISTINCT ON ... ORDER BY``
+    with nothing pinned sorted every version before the ``LIMIT 1``, and on a 1.08M-row table exceeded the 5 s read
+    deadline in ten loads."""
+    versioned = versioned_table(table, l3=reads_l3(conn))
+    if versioned is not None:
+        return newest_exists(versioned, table)
+    _, live = live_read(conn, table, row="r")
     guards = " AND ".join(fragment.sql for fragment in live)
-    return f"{source} AS r" + (f" WHERE {guards}" if guards else "")
+    return f"SELECT 1 FROM {quote_identifier(table)} AS r" + (f" WHERE {guards}" if guards else "") + " LIMIT 1"
 
 
 async def empty_tables(conn: Any, tables: Sequence[str]) -> list[str]:
@@ -244,9 +252,7 @@ async def empty_tables(conn: Any, tables: Sequence[str]) -> list[str]:
         return []
     # a versioned table holding only "gone" markers (or rows under a newer run marker), or a stamped one holding only
     # gone rows, holds no row a read sees: its probe reads past them to the first live one
-    probes = ", ".join(
-        f"NOT EXISTS (SELECT 1 FROM {_probed(conn, table)} LIMIT 1) AS e{index}" for index, table in enumerate(tables)
-    )
+    probes = ", ".join(f"NOT EXISTS ({_probed(conn, table)}) AS e{index}" for index, table in enumerate(tables))
     rows = await bounded_sent(conn, *tables).fetch(f"SELECT {probes}")
     answer = rows[0]
     return [table for index, table in enumerate(tables) if answer[f"e{index}"]]
