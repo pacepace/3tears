@@ -55,6 +55,7 @@ from threetears.core.collections.copy_follower import (  # noqa: E402
 )
 from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
+import threetears.core.collections.delta_copy_beats as delta_copy_beats  # noqa: E402
 from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_volume_file, write_delta_file  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
@@ -2710,3 +2711,75 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
         await world.follower.catch_up()
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
     assert world.l3.statements[_RESET] == 0
+
+
+async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_replicas_recovery_never_takes_its_pin(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy's beat is renewed only when a whole interval passes with no change: in the prod state of a back
+    fill (a change every few seconds, a pins-only beat, ``CopyBeats(marks=False)``, which puts nothing on a change) a
+    busy copy never put, so after the stale time a quieter replica's recovery removed its beat and the pin of the full
+    its reload was reading, and the busy copy never ran the recovery itself. Flips too if the beat is put once a change
+    rather than about once an interval, busy or quiet. Scaled: an interval of 0.2 s, a stale time of 1 s, a change
+    every 0.05 s."""
+    monkeypatch.setattr(delta_copy_beats, "_BEAT_SECONDS", 0.2)
+    nats = FakeNatsClient()
+    beats = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-a", stale_seconds=1.0, marks=False)
+    quiet = CopyBeats(KVLease(nats, pod_id="reports"), copy_id="copy-b", stale_seconds=1.0, marks=False)
+    reader = CopyBeats(KVLease(nats, pod_id="reports"), stale_seconds=1.0)
+    puts: list[float] = []
+    recoveries: list[float] = []
+    lease = KVLease(nats, pod_id="reports")
+    bucket = await lease.bucket()
+    own = lease.stored_key("delta-copies.copy-a")
+    put, recover = bucket.put, beats.recover_pass
+
+    async def counted_put(*, key: str, value: bytes, **kwargs: Any) -> Any:
+        if key == own:
+            puts.append(time.monotonic())
+        return await put(key=key, value=value, **kwargs)
+
+    async def counted_recover() -> tuple[str, ...]:
+        recoveries.append(time.monotonic())
+        return await recover()
+
+    monkeypatch.setattr(bucket, "put", counted_put)
+    monkeypatch.setattr(beats, "recover_pass", counted_recover)
+    world = _World(_volume, beats=beats)
+    await world.started()
+    run = asyncio.create_task(world.follower.run())
+    await quiet.register()
+
+    async def quiet_replica() -> None:
+        # the other replica, idle: its beat renewed and the recovery run each interval
+        while True:
+            await quiet.beat({}, renew=True)
+            await quiet.recover_pass()
+            await asyncio.sleep(0.2)
+
+    other = asyncio.create_task(quiet_replica())
+    await beats.pin_full("full-00000000000000000009-00000000000000000001.json")
+    changes = 0
+    began = time.monotonic()
+    try:
+        while time.monotonic() - began < 2.5:
+            changes += 1
+            world.write(_OTHER, [("VA", changes % 4, changes)])
+            world.follower.poke()
+            await asyncio.sleep(0.05)
+        busy = [at for at in puts if at >= began]
+        assert (await reader.positions()).pinned_fulls() == ("full-00000000000000000009-00000000000000000001.json",), (
+            "a quiet replica's recovery took a busy copy's beat and the pin of the full its reload reads"
+        )
+        assert changes >= 30
+        # about one put an interval (12.5 in 2.5 s), never one a change
+        assert 8 <= len(busy) <= 18, f"{len(busy)} puts in 2.5 s busy for {changes} changes"
+        assert len([at for at in recoveries if at >= began]) >= 8, "the busy copy never ran the recovery"
+        quiet_from = time.monotonic()
+        await asyncio.sleep(1.0)
+        idle = [at for at in puts if at >= quiet_from]
+        assert 3 <= len(idle) <= 7, f"{len(idle)} puts in 1 s quiet"
+    finally:
+        other.cancel()
+        run.cancel()
+        await asyncio.gather(other, run, return_exceptions=True)

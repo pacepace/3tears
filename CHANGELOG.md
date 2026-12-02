@@ -27,6 +27,11 @@ copy the file an epoch is applied from (`DerivedCacheRegistration.on_file_read`,
 before its keys, and the copy ends an earlier intent's wait there, as the writer's `superseded` does. The cap is unchanged:
 a wait that never ends still stops holding at it.
 
+**Fixed:** a copy's beat is renewed by the time since its last renewal (monotonic), not only when a whole interval
+passes with no change: a busy copy (a change more often than every 5 s, as through a back fill) renewed never, so with a
+pins-only beat a quieter replica's recovery removed its beat and pins after the stale time, and the busy copy never ran
+the recovery itself. Now one put and one recovery pass an interval, busy or quiet.
+
 **Hosts:** a fold that keeps its delta files (`retention="keep"`) must now be given the copies' beats too, and each copy a
 beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
 at each pin, never one a change). With no beats both sides behave as before.

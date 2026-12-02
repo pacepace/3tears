@@ -4647,19 +4647,35 @@ class CopyFollower:
         that fails is contained and the next interval tries again, and a copy whose beat goes stale is a gone copy's
         to the fold, whose files it then asks the writer for (``covered``: loaded from the full).
 
+        **Renewed by the time since the last renewal, never by a quiet wait** (0.97.0). The renewal (a put whatever
+        changed, then the recovery pass) is due once :attr:`CopyBeats.beat_seconds` have passed on the monotonic clock
+        since the last one, however often a change wakes the loop between. Why: the loop renewed only when one wait
+        ran out with no wake, so a copy woken more often than every interval (a change every few seconds during a
+        back fill) renewed never; a pins-only beat (``CopyBeats(marks=False)``) puts nothing on a wake, so after the
+        stale time a quieter replica's recovery removed the busy copy's beat and its pins under a live reload (a scratch
+        repro, interval 0.2 s and stale 1 s with a change every 0.05 s: 1 put in 2 s, the pin gone at 2.5 s), and the
+        busy copy itself never ran the recovery. Puts stay one an interval when quiet, and one an interval plus one a
+        change of marks when marks are said (``marks=False``: one an interval, whatever the changes).
+
         :param beats: the copy's beat
         :ptype beats: CopyBeats
         :return: nothing
         :rtype: None
         """
+        renewed: float | None = None
         while True:
-            renew = True
-            try:
-                await asyncio.wait_for(self._beat_wake.wait(), timeout=beats.beat_seconds)
-                renew = False
-            except TimeoutError:  # NOSILENT: the interval ran out with no change: that is the renewal's cue
-                pass
+            if renewed is not None:
+                left = renewed + beats.beat_seconds - time.monotonic()
+                if left > 0:
+                    try:
+                        await asyncio.wait_for(self._beat_wake.wait(), timeout=left)
+                    except TimeoutError:  # NOSILENT: the interval ran out: the renewal is due
+                        pass
             self._beat_wake.clear()
+            renew = renewed is None or time.monotonic() - renewed >= beats.beat_seconds
+            if renew:
+                # taken before the put, so a put that fails is tried again an interval later, never in a hot loop
+                renewed = time.monotonic()
             try:
                 if self._started:
                     await beats.beat(self._current_marks, renew=renew)
