@@ -38,6 +38,7 @@ import pyarrow.compute as pc
 from threetears.core.frozen_state import EMPTY
 
 __all__ = [
+    "instant_seconds",
     "CANONICAL_CASTS",
     "canonical_texts",
     "decimal_texts",
@@ -360,6 +361,34 @@ def zoned_instant_texts(values: pa.ChunkedArray | pa.Array) -> pa.ChunkedArray |
 
 #: Arrow's text of a decimal below ``1E-6`` (or a zero past six places): its unscaled digits in exponent form
 #: (``-1.5E-9``, ``0E-10``), the form :func:`decimal_texts` rewrites as plain digits
+#: an instant as :func:`~threetears.core.arrow_keys.stored_instants` spells it: zoned in UTC, or naive (read as UTC)
+_SECONDS_ZONED_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$"
+_SECONDS_NAIVE_RE2: Final = r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}$"
+
+
+def instant_seconds(values: pa.ChunkedArray | pa.Array) -> pa.Array:
+    """a column of instants as seconds since the epoch (float64): a timestamp (a naive one read as UTC), a number of
+    seconds, or text in any ISO spelling (``arrow_keys.stored_instants``; one with no offset read as UTC, one that is
+    no instant null). In Arrow's kernels, never a Python object a value."""
+    column = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    kind = column.type
+    if pa.types.is_timestamp(kind):
+        stamps = pc.cast(column, pa.timestamp("us", tz=kind.tz))
+    elif pa.types.is_integer(kind) or pa.types.is_floating(kind) or pa.types.is_decimal(kind):
+        numbers: pa.Array = pc.cast(column, pa.float64())
+        return numbers
+    else:
+        text = stored_instants(column)
+        naive = pc.fill_null(pc.match_substring_regex(text, _SECONDS_NAIVE_RE2), False)
+        text = pc.if_else(naive, pc.binary_join_element_wise(text, "+00:00", ""), text)
+        zoned = pc.fill_null(pc.match_substring_regex(text, _SECONDS_ZONED_RE2), False)
+        text = pc.if_else(zoned, text, pa.nulls(len(text), pa.string()))
+        stamps = pc.cast(text, pa.timestamp("us", tz="UTC"))
+    micros = pc.cast(pc.cast(stamps, pa.timestamp("us")), pa.int64())
+    seconds: pa.Array = pc.divide(pc.cast(micros, pa.float64()), 1e6)
+    return seconds
+
+
 _DECIMAL_EXPONENT: Final = r"^(?P<sign>-?)(?P<lead>[0-9])(?:\.(?P<rest>[0-9]+))?E-[0-9]+$"
 
 

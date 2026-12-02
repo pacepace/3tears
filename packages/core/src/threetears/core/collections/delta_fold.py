@@ -607,8 +607,22 @@ class FoldedTable:
     keep: type[DeltaKeepRule] | None = None
     kinds: tuple[tuple[str, str], ...] = ()
     delta_scope: str | None = None
+    #: a per-run table's runs as its copy follows them (``FollowedTable.runs``: run column, time column, then any newest
+    #: by): each state's part is also written cut into files by run range, as the copy's store holds its tiers, each
+    #: flagged when it holds a group's newest run (``volume_fulls.write_full_part``); None for none
+    runs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.runs is not None and (
+            len(self.runs) < 2
+            or self.runs[0] not in self.key
+            or self.scope is None
+            or any(column not in self.columns for column in self.runs[1:])
+        ):
+            raise ValueError(
+                f"{self.name}: runs is a scoped table's run column (a key column), its time column, then any newest by"
+                f" (its columns all); not {self.runs!r}"
+            )
         missing = [column for column in self.key if column not in self.columns]
         if missing:
             raise ValueError(f"{self.name}: key columns {missing} are not among its columns")
@@ -621,7 +635,9 @@ class FoldedTable:
             )
 
     @classmethod
-    def of(cls, schema: TableSchema, *, scope: tuple[str, str] | None = None) -> FoldedTable:
+    def of(
+        cls, schema: TableSchema, *, scope: tuple[str, str] | None = None, runs: tuple[str, ...] | None = None
+    ) -> FoldedTable:
         """a table as its schema declares it: its key, its columns as its delta files type them, its keep rule.
 
         :param schema: the table's schema; it must opt in to delta files
@@ -629,6 +645,8 @@ class FoldedTable:
         :param scope: the scope each row belongs to, ``(column, prefix)``, as its copy follows it
             (:attr:`~threetears.core.collections.copy_follower.FollowedTable.scope`); None folds the table whole
         :ptype scope: tuple[str, str] | None
+        :param runs: a per-run table's runs, as its copy follows them (``FollowedTable.runs``); None for none
+        :ptype runs: tuple[str, ...] | None
         :return: the table
         :rtype: FoldedTable
         :raises ValueError: when the table does not opt in to delta files
@@ -643,6 +661,7 @@ class FoldedTable:
             keep=schema.delta_keep,
             kinds=tuple((column.name, column.column_type) for column in schema.columns),
             delta_scope=schema.delta_scope,
+            runs=runs,
         )
 
     @property
@@ -657,11 +676,21 @@ class FoldedTable:
     def plain(self) -> tuple[Any, ...]:
         """the table as a worker process is handed it: plain data, and its keep rule's class by name.
 
-        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys)``
+        :return: ``(name, key, columns, scope column, scope prefix, keep, instant keys, runs)``; the runs last, so a
+            tuple of an older writer's seven still reads (:meth:`_Folding.of`)
         :rtype: tuple
         """
         column, prefix = self.scope if self.scope is not None else (None, None)
-        return (self.name, self.key, self.columns, column, prefix, self.keep, tuple(sorted(self.instant_keys)))
+        return (
+            self.name,
+            self.key,
+            self.columns,
+            column,
+            prefix,
+            self.keep,
+            tuple(sorted(self.instant_keys)),
+            self.runs,
+        )
 
 
 def instant_key_columns(key: Sequence[str], kinds: Sequence[tuple[str, str]]) -> frozenset[str]:
@@ -3586,7 +3615,7 @@ def rebuild_round(
             # its streams' files as one table, mapped, never copied
             rows = pa.concat_tables([_read_rows_file(base / file) for file in files])
             parts = _parts_of_rows(base, config[name], rows, token)
-            written.extend(part.file for part in parts)
+            written.extend(file for part in parts for file in part.own_files())
             tables_now[name] = FullTable(version=token, parts=parts).covered_as(
                 folded_below=below, open_files=open_of.get(name, ())
             )
@@ -4116,7 +4145,7 @@ def recovery_round(
         held = None if scope in replaced else next((part for part in entry.parts if part.scope == scope), None)
         new_part, how = _fold_state(base, table, scope, held, shares, across=True)
         if how == "written":
-            written.append(new_part.file)
+            written.extend(new_part.own_files())
         parts.append(new_part)
     # the parts the recovery does not reach hold no change since their version: current to the recovery's, their
     # rows and so their fingerprint as they were (decision 32: a copy still compares them)
@@ -4350,6 +4379,7 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
                     token,
                     key=table.key,
                     scope_column=table.scope_column,
+                    runs=table.runs,
                 )
             )
     return tuple(parts)
@@ -4691,6 +4721,7 @@ class _Folding:
     scope_prefix: str | None
     keep: type[DeltaKeepRule] | None
     instants: frozenset[str]
+    runs: tuple[str, ...] | None = None
 
     @classmethod
     def of(cls, plain: tuple[Any, ...]) -> _Folding:
@@ -4701,8 +4732,10 @@ class _Folding:
         :return: the folding
         :rtype: _Folding
         """
-        name, key, columns, column, prefix, keep, instants = plain
-        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants))
+        # seven from an older caller (no runs): read as a table not cut by run
+        name, key, columns, column, prefix, keep, instants, *rest = plain
+        runs = tuple(rest[0]) if rest and rest[0] is not None else None
+        return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs)
 
     def scope_of(self, value: Any) -> str:
         """a row's state from its scope column's value (a delete marker's included: the key's, or the state the
@@ -4886,6 +4919,7 @@ def _fold_state(
         version,
         key=table.key,
         scope_column=table.scope_column,
+        runs=table.runs,
     )
     return part, "written"
 

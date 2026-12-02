@@ -4,6 +4,37 @@ All notable changes to the 3tears platform packages are recorded here.
 This project follows semantic versioning across all workspace
 packages (bumped in lock-step).
 
+## Unreleased
+
+### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
+
+**Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
+(`volume_fulls.STORE_LAYOUT`: one state, key order, column tokens stamped); its manifest entry carries `layout` and
+`part`. A copy's start takes such a file as its part as it is: one byte copy volume to store (`WriteStep.copy`, hashed as
+it passes), no read, no settle, no re-cut. Counted by `parts_adopted` on `copy applied a change`. Additive: a manifest
+part without `layout` loads as before, and a copy older than this ignores the new fields. `DeltaFolds` writes the layout
+for every scoped table.
+
+### core: a per-run table's full is written cut into run-range pieces, newest first; a copy serves them as cut
+
+**Added:** `FoldedTable.runs` (the table's `FollowedTable.runs`). With it the writer also writes each state's part cut
+into pieces (`volume_fulls.FullPiece`, listed in `FullPart.pieces`): contiguous run-number ranges, highest first, each up
+to `piece_bytes` (the state's bytes over `copy_parts.TIER_TARGET`, at least `TIER_BYTES`), a run never split, each named
+as the copy's tier of its range and flagged when it holds a group's newest run. A copy's start plans from the manifest
+alone, loads the flagged pieces before readers come in and back fills the rest newest first, each adopted as the writer's
+bytes (`parts_adopted` the piece count); a later change lands in the piece whose range holds its run. Order is by run
+number, which equals time order except when upstream recomputes an older time under a new number (seen once in a replay
+capture: 2 of 203 adjacent pairs). Expand step: the whole state file is still written beside the pieces (older copies and
+the fold read it), so a per-run table's full writes twice its bytes until the contract step. Hosts opt in per table:
+`FoldedTable.of(schema, scope=..., runs=<the table's FollowedTable.runs>)`.
+
+### core: a per-run table's newest runs are judged per declared group, not the key alone
+
+**Added:** `FollowedTable.runs` takes columns after the time column: each value of them keeps its own newest run
+(`copy_parts.newest_runs`). A reader taking each model's newest run names the model column, so a start serves every
+model's newest run before readers come in, never one model's in the back fill. Additive: `(run, time)` judges by the key
+as before. `arrow_keys.instant_seconds` is the instant-to-seconds kernel the copy and the writer share.
+
 ## v0.96.3 -- 2026-12-01
 
 ### core: a copy's start tells its listeners once its whole settle ends

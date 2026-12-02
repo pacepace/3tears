@@ -1468,20 +1468,27 @@ class FollowedTable:
     #: row the copy holds, never read from L3 (``docs/design-pod-delta-files.md``, decisions 3, 4 and 19). A missing or
     #: unreadable file is waited for while the writer recreates it, never read from L3 (decision 29)
     delta_files: bool = False
-    #: a per-run table's ``(run column, time column)``: its rows are runs' (the run column a key column), each row
-    #: carrying its run's time. A start from the volume then loads it newest first: each key's newest run (by the
-    #: time, never the run's number) of every state before readers are let in, then the older runs, newest to oldest,
-    #: in segments of at most :data:`START_SEGMENT_ROWS` while the copy serves (:meth:`CopyFollower._back_fill`).
-    #: None: the table loads whole at the start
-    runs: tuple[str, str] | None = None
+    #: a per-run table's ``(run column, time column, *newest by)``: its rows are runs' (the run column a key column),
+    #: each row carrying its run's time. A start from the volume then loads it newest first: each group's newest run
+    #: (by the time, never the run's number) of every state before readers are let in, then the older runs, newest to
+    #: oldest, in segments of at most :data:`START_SEGMENT_ROWS` while the copy serves (:meth:`CopyFollower._back_fill`).
+    #: A group is a key without its run column, and with the columns after the time (none by default), each value of
+    #: which keeps its own newest run: a reader taking the newest run of each model, say, names the model column, so
+    #: no model's newest run waits for the back fill (``copy_parts.newest_runs``). None: the table loads whole at the
+    #: start
+    runs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.runs is not None:
-            run, at = self.runs
+            if len(self.runs) < 2:
+                raise ValueError(f"{self.name}: runs names its run column and its time column, then any newest by")
+            run, *run_columns = self.runs
             if run not in self.key:
                 raise ValueError(f"{self.name}: its run column {run!r} must be a key column")
-            if at not in {column.name for column in self.columns}:
-                raise ValueError(f"{self.name}: the copy must hold its runs' time column {at!r}")
+            held_names = {column.name for column in self.columns}
+            missing_runs = [column for column in run_columns if column not in held_names]
+            if missing_runs:
+                raise ValueError(f"{self.name}: the copy must hold its runs' time and newest-by columns {missing_runs}")
         versions = versioned_table(self.name, l3=True)
         if versions is not None and tuple(self.key) != versions.key:
             # every read of it the follower makes (keyed, a prefix's pages, a whole read) answers each logical key's
