@@ -41,7 +41,7 @@ from threetears.core.collections import shared_copy, volume_fulls  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.copy_parts import PartDeclaration, PartRule, tier_of  # noqa: E402
 from threetears.core.collections.delta_files import read_volume_file  # noqa: E402
-from threetears.core.collections.delta_fold import FoldedTable, _Folding  # noqa: E402
+from threetears.core.collections.delta_fold import FoldedTable, Folding  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
     BOOL_TYPE,
@@ -285,8 +285,8 @@ def test_an_older_consumer_writes_and_reads_as_before(tmp_path: Path) -> None:
     assert part.layout == STORE_LAYOUT and not part.pieces
     assert read_volume_file(tmp_path / part.file).schema.names == _FOLD.names
     older = _FOLDED.plain()
-    assert _Folding.of(older[:8]).store is None and _Folding.of(older[:8]).stored is None
-    assert _Folding.of(older).store == STORED_SCHEMA
+    assert Folding.of(older[:8]).store is None and Folding.of(older[:8]).stored is None
+    assert Folding.of(older).store == STORED_SCHEMA
 
 
 # --- a small per-run table -------------------------------------------------------------------------------------------

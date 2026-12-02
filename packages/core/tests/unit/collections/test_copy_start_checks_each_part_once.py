@@ -9,8 +9,8 @@ hashed about 36 times in one start.
 
 from __future__ import annotations
 
+import hashlib
 import os
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +22,13 @@ import numpy as np  # noqa: E402
 
 import threetears.core.collections.delta_files as delta_files  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
-from threetears.core.collections.delta_files import DeltaFileUnreadableError, _volume_digest  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    DeltaFileUnreadableError,
+    checked_volume_body,
+    part_rows_of,
+)
 from threetears.core.collections.schema_backed import BIGINT_TYPE, DATETIMETZ_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.collections.shared_copy import (  # noqa: E402
-    PARTS,
-    _files_read,
     part_files_page,
     part_runs_job,
 )
@@ -72,26 +74,51 @@ def _rows(state: str, estimate: str) -> Any:
     )
 
 
+class _CountingHashlib:
+    """``delta_files``' ``hashlib``, each sha256 of bytes given whole counted (their sizes): a volume file's checksum
+    verified (the sink a writer hashes as it writes is built empty and fed, so it is not counted)."""
+
+    def __init__(self, counted: list[int]) -> None:
+        self._counted = counted
+
+    def sha256(self, *data: Any) -> Any:
+        if data:
+            self._counted.append(memoryview(data[0]).nbytes)
+        return hashlib.sha256(*data)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(hashlib, name)
+
+
 def _hashes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """each sha256 of a volume file's bytes, counted (their sizes), in this process."""
     counted: list[int] = []
-    real: Callable[[Any], bytes] = _volume_digest
-
-    def counting(body: Any) -> bytes:
-        counted.append(int(body.size))
-        return real(body)
-
-    monkeypatch.setattr(delta_files, "_volume_digest", counting)
+    monkeypatch.setattr(delta_files, "hashlib", _CountingHashlib(counted))
     return counted
 
 
+def _read(path: Path, rows: int, starts: Any, lengths: Any, checked: Any) -> Any:
+    """one part's ranges read as the apply worker reads a page of part files: the file's bytes, its checksum verified
+    unless ``checked`` says this start verified it and it is still that file (``delta_files.checked_volume_body``),
+    its rows held to the manifest's count, each range a slice."""
+    read = part_rows_of(checked_volume_body(path, checked))
+    assert read.num_rows == rows
+    if starts is None:
+        return read
+    return pa.concat_tables(
+        [read.slice(int(start), int(length)) for start, length in zip(starts, lengths, strict=True)]
+        or [read.schema.empty_table()]
+    )
+
+
 def _step(path: Path, rows: int, starts: Any, lengths: Any, checked: Any) -> Any:
-    """a back fill step's page of one part's ranges, read as the apply worker reads it."""
+    """a back fill step's page of one part's ranges (``shared_copy.part_files_page``), read as the apply worker
+    reads it."""
     page = part_files_page(
         _TABLE.name, str(path), rows, path.stat().st_size, starts=starts, lengths=lengths, checked=checked
     )
-    [(_, read)] = _files_read([(PARTS, page.rows)])
-    return read
+    assert page.rows.num_rows == 1
+    return _read(path, rows, starts, lengths, checked)
 
 
 def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_steps(
@@ -135,10 +162,11 @@ def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_st
 
 
 class _Stages:
-    """a copy's backend that stages a part by its file (``copy_stages.SharedCopyStages``'s shape): each page kept."""
+    """a copy's backend that stages a part by its file (``copy_stages.SharedCopyStages``'s shape): each part file
+    staged kept, as its page names it."""
 
     def __init__(self) -> None:
-        self.pages: list[Any] = []
+        self.staged: list[tuple[Path, int, Any, Any, Any]] = []
 
     def drop_stage(self, *stages: str) -> None:
         return None
@@ -158,9 +186,7 @@ class _Stages:
         lengths: Any = None,
         checked: Any = None,
     ) -> int:
-        self.pages.append(
-            part_files_page(table, str(path), rows, nbytes, starts=starts, lengths=lengths, checked=checked)
-        )
+        self.staged.append((path, rows, starts, lengths, checked))
         return int(np.asarray(lengths).sum()) if lengths is not None else rows
 
 
@@ -193,7 +219,7 @@ async def test_a_starts_plan_carries_each_parts_identity_to_every_step(
         await fulls.stage_segment(stages, _TABLE.name, segment)
         steps += 1
     assert steps > len(parts)
-    read = sum(table.num_rows for _, table in _files_read([(PARTS, page.rows) for page in stages.pages]))
+    read = sum(_read(*staged).num_rows for staged in stages.staged)
     assert read == sum(part.rows for part in parts)
     assert len(hashed) == len(parts), (
         f"{steps} steps over {len(parts)} parts hashed {len(hashed) - len(parts)} more times than once a part"

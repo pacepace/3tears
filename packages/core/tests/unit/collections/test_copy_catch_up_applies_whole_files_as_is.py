@@ -24,23 +24,23 @@ pytest.importorskip("duckdb")
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
-from packages.core.tests.unit.collections.test_copy_start_budget import (  # noqa: E402
-    _FIRST_RUN,
-    _FULL_VERSION,
-    _L3,
-    _LSF,
-    _LSF_KEY,
-    _RESULTS,
-    _RESULTS_KEY,
-    _RULES,
-    _RUN_ROWS,
-    _SCHEMAS,
-    _TABLES,
-    _Log,
-    _lsf_runs,
-    _results_offices,
-    _Scopes,
-    _state,
+from packages.core.tests.copy_start_world_support import (  # noqa: E402
+    FIRST_RUN,
+    FULL_VERSION,
+    UnreadL3,
+    LSF,
+    LSF_KEY,
+    RESULTS,
+    RESULTS_KEY,
+    RULES,
+    RUN_ROWS,
+    SCHEMAS,
+    TABLES,
+    NightLog,
+    lsf_runs,
+    results_offices,
+    SettledScopes,
+    state_name,
 )
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, PartialStamp  # noqa: E402
@@ -58,8 +58,8 @@ from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 _STATES = 3
 _FULL_RUNS = 2
 _OFFICES = 3
-_KEYS = {_LSF: _LSF_KEY, _RESULTS: _RESULTS_KEY}
-_TYPES = {table.name: rail_arrow_types(table.columns) for table in _TABLES}
+_KEYS = {LSF: LSF_KEY, RESULTS: RESULTS_KEY}
+_TYPES = {table.name: rail_arrow_types(table.columns) for table in TABLES}
 
 
 @pytest.fixture
@@ -71,7 +71,7 @@ def _volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 def _sorted(rows: Any, table: str) -> Any:
-    schema = _SCHEMAS[table]
+    schema = SCHEMAS[table]
     return rows.select(schema.names).cast(schema).sort_by([(c, "ascending") for c in _KEYS[table]]).combine_chunks()
 
 
@@ -81,42 +81,38 @@ class _Night:
 
     def __init__(self, volume: Path) -> None:
         self.volume = volume
-        self.log = _Log()
-        self.lock = _Scopes()
+        self.log = NightLog()
+        self.lock = SettledScopes()
         lsf, results = [], []
         self.truth: dict[str, Any] = {}
         for state in range(_STATES):
-            scope = f"state:{_state(state)}"
-            lsf.append(
-                write_full_part(volume, _LSF, scope, _lsf_runs(state, 0, _FULL_RUNS), _FULL_VERSION, key=_LSF_KEY)
-            )
+            scope = f"state:{state_name(state)}"
+            lsf.append(write_full_part(volume, LSF, scope, lsf_runs(state, 0, _FULL_RUNS), FULL_VERSION, key=LSF_KEY))
             results.append(
                 write_full_part(
                     volume,
-                    _RESULTS,
+                    RESULTS,
                     scope,
-                    _results_offices(state, range(_OFFICES), 0),
-                    _FULL_VERSION,
-                    key=_RESULTS_KEY,
+                    results_offices(state, range(_OFFICES), 0),
+                    FULL_VERSION,
+                    key=RESULTS_KEY,
                 )
             )
         publish_full_manifest(
             volume,
             term=1,
             tables={
-                _LSF: FullTable(version=_FULL_VERSION, parts=tuple(lsf)),
-                _RESULTS: FullTable(version=_FULL_VERSION, parts=tuple(results)),
+                LSF: FullTable(version=FULL_VERSION, parts=tuple(lsf)),
+                RESULTS: FullTable(version=FULL_VERSION, parts=tuple(results)),
             },
         )
-        self.truth[_LSF] = pa.concat_tables([_lsf_runs(state, 0, _FULL_RUNS) for state in range(_STATES)])
-        self.truth[_RESULTS] = pa.concat_tables(
-            [_results_offices(state, range(_OFFICES), 0) for state in range(_STATES)]
-        )
+        self.truth[LSF] = pa.concat_tables([lsf_runs(state, 0, _FULL_RUNS) for state in range(_STATES)])
+        self.truth[RESULTS] = pa.concat_tables([results_offices(state, range(_OFFICES), 0) for state in range(_STATES)])
 
     def _commit(self, table: str, state: int, prefix: dict[str, str], delta: TableDelta, label: str) -> None:
         file = write_delta_file(self.volume, delta, label)
         self.log.load(table, [prefix], file)
-        self.lock.commit(f"state:{_state(state)}")
+        self.lock.commit(f"state:{state_name(state)}")
 
     def _delta(self, table: str) -> TableDelta:
         return TableDelta(name=table, types=_TYPES[table], key=_KEYS[table])
@@ -130,69 +126,69 @@ class _Night:
     def new_runs(self) -> None:
         """each state's next run (an LSF load: new runs only), whole rows."""
         for state in range(_STATES):
-            rows = _lsf_runs(state, _FULL_RUNS, 1)
-            delta = self._delta(_LSF)
-            delta.arrow(rows, list(_SCHEMAS[_LSF].names))
-            prefix = {"state": _state(state), "run_id": str(_FIRST_RUN + _FULL_RUNS)}
-            self._commit(_LSF, state, prefix, delta, f"lsf-{state}")
-            self.truth[_LSF] = pa.concat_tables([self.truth[_LSF], rows])
+            rows = lsf_runs(state, _FULL_RUNS, 1)
+            delta = self._delta(LSF)
+            delta.arrow(rows, list(SCHEMAS[LSF].names))
+            prefix = {"state": state_name(state), "run_id": str(FIRST_RUN + _FULL_RUNS)}
+            self._commit(LSF, state, prefix, delta, f"lsf-{state}")
+            self.truth[LSF] = pa.concat_tables([self.truth[LSF], rows])
 
     def offices_again(self) -> None:
         """each state's first office loaded again, every column of every row (a results load)."""
         for state in range(_STATES):
-            rows = _results_offices(state, range(1), 1_000_000)
-            delta = self._delta(_RESULTS)
-            delta.arrow(rows, list(_SCHEMAS[_RESULTS].names))
-            self._commit(_RESULTS, state, {"state": _state(state), "office": "O00"}, delta, f"res-{state}")
-            self._replaced(_RESULTS, {"state": _state(state), "office": "O00"}, rows)
+            rows = results_offices(state, range(1), 1_000_000)
+            delta = self._delta(RESULTS)
+            delta.arrow(rows, list(SCHEMAS[RESULTS].names))
+            self._commit(RESULTS, state, {"state": state_name(state), "office": "O00"}, delta, f"res-{state}")
+            self._replaced(RESULTS, {"state": state_name(state), "office": "O00"}, rows)
 
     def run_reloaded_smaller(self) -> None:
         """the first state's first run loaded again with half its rows: its load clears the run, so the rows it no
         longer holds leave."""
-        rows = _lsf_runs(0, 0, 1)
+        rows = lsf_runs(0, 0, 1)
         rows = rows.filter(
-            pc.less(pc.cast(pc.utf8_slice_codeunits(rows.column("geo_id"), 1), pa.int64()), _RUN_ROWS // 2)
+            pc.less(pc.cast(pc.utf8_slice_codeunits(rows.column("geo_id"), 1), pa.int64()), RUN_ROWS // 2)
         )
-        run = _FIRST_RUN
-        delta = self._delta(_LSF)
-        delta.clears([{"state": _state(0), "run_id": run}])
-        delta.arrow(rows, list(_SCHEMAS[_LSF].names))
-        self._commit(_LSF, 0, {"state": _state(0), "run_id": str(run)}, delta, "lsf-reload")
-        self._replaced(_LSF, {"state": _state(0), "run_id": run}, rows)
+        run = FIRST_RUN
+        delta = self._delta(LSF)
+        delta.clears([{"state": state_name(0), "run_id": run}])
+        delta.arrow(rows, list(SCHEMAS[LSF].names))
+        self._commit(LSF, 0, {"state": state_name(0), "run_id": str(run)}, delta, "lsf-reload")
+        self._replaced(LSF, {"state": state_name(0), "run_id": run}, rows)
 
     def votes_edited(self) -> None:
         """the second state's second office's votes alone written (an edit: every other column keeps its held value)."""
-        full = _results_offices(1, range(1, 2), 0)
+        full = results_offices(1, range(1, 2), 0)
         votes = pc.add(full.column("votes"), 2_000_000)
-        delta = self._delta(_RESULTS)
-        delta.arrow(full.select(list(_RESULTS_KEY)).append_column("votes", votes), [*_RESULTS_KEY, "votes"])
-        self._commit(_RESULTS, 1, {"state": _state(1), "office": "O01"}, delta, "res-votes")
-        self._replaced(_RESULTS, {"state": _state(1), "office": "O01"}, full.set_column(5, "votes", votes))
+        delta = self._delta(RESULTS)
+        delta.arrow(full.select(list(RESULTS_KEY)).append_column("votes", votes), [*RESULTS_KEY, "votes"])
+        self._commit(RESULTS, 1, {"state": state_name(1), "office": "O01"}, delta, "res-votes")
+        self._replaced(RESULTS, {"state": state_name(1), "office": "O01"}, full.set_column(5, "votes", votes))
 
     def some_deleted(self) -> None:
         """ten of the third state's third office's keys deleted."""
-        delta = self._delta(_RESULTS)
-        delta.deletes([(_state(2), "O02", geo) for geo in range(10)])
-        self._commit(_RESULTS, 2, {"state": _state(2), "office": "O02"}, delta, "res-deleted")
-        held = self.truth[_RESULTS]
+        delta = self._delta(RESULTS)
+        delta.deletes([(state_name(2), "O02", geo) for geo in range(10)])
+        self._commit(RESULTS, 2, {"state": state_name(2), "office": "O02"}, delta, "res-deleted")
+        held = self.truth[RESULTS]
         gone = pc.and_(
-            pc.and_(pc.equal(held.column("state"), _state(2)), pc.equal(held.column("office"), "O02")),
+            pc.and_(pc.equal(held.column("state"), state_name(2)), pc.equal(held.column("office"), "O02")),
             pc.less(held.column("geo_id"), 10),
         )
-        self.truth[_RESULTS] = held.filter(pc.invert(gone))
+        self.truth[RESULTS] = held.filter(pc.invert(gone))
 
 
 async def _caught_up(night: _Night) -> tuple[dict[str, Any], list[str], int]:
     """a copy started from the night's full and caught up with its files: each table's rows, the worker jobs its
     catch-up ran, and L3's statements."""
-    l3 = _L3()
-    shared = SharedCopy(list(_TABLES), rules=dict(_RULES))
+    l3 = UnreadL3()
+    shared = SharedCopy(list(TABLES), rules=dict(RULES))
     registry = CollectionRegistry()
-    for table in _TABLES:
+    for table in TABLES:
         registry.follow_generation(table.name)
     follower = CopyFollower(
         registry,
-        list(_TABLES),
+        list(TABLES),
         shared.copy,
         l3,
         settled=night.lock.settled,
@@ -200,7 +196,7 @@ async def _caught_up(night: _Night) -> tuple[dict[str, Any], list[str], int]:
         changes=night.log,
         page_size=50_000,
         stamp_table="scope_epochs",
-        fulls=VolumeFulls(night.volume, list(_TABLES), poll_seconds=0.05),
+        fulls=VolumeFulls(night.volume, list(TABLES), poll_seconds=0.05),
         drift_workers=COPY_WORKERS,
         queries=shared.queries,
     )
@@ -229,7 +225,7 @@ async def _caught_up(night: _Night) -> tuple[dict[str, Any], list[str], int]:
             current = shared.store.current
             assert current is not None
             with read_version(shared.store.root, current.name) as mapped:
-                return {name: _sorted(mapped.tables[name], name) for name in (_LSF, _RESULTS)}
+                return {name: _sorted(mapped.tables[name], name) for name in (LSF, RESULTS)}
 
         return await asyncio.to_thread(held), jobs, l3.statements
     finally:
@@ -248,7 +244,7 @@ async def test_whole_files_are_applied_as_they_are_with_no_held_read_and_no_merg
     assert statements == 0
     assert "as_is_job" in jobs
     assert "merged_job" not in jobs, f"a whole file was merged by key: {jobs}"
-    for table in (_LSF, _RESULTS):
+    for table in (LSF, RESULTS):
         assert held[table].equals(_sorted(night.truth[table], table)), f"{table}: the copy holds other rows than L3"
 
 
@@ -265,7 +261,7 @@ async def test_edits_still_merge_and_a_cleared_prefix_still_deletes_beside_whole
     held, jobs, statements = await _caught_up(night)
     assert statements == 0
     assert "as_is_job" in jobs and "merged_job" in jobs, jobs
-    for table in (_LSF, _RESULTS):
+    for table in (LSF, RESULTS):
         truth = _sorted(night.truth[table], table)
         assert held[table].num_rows == truth.num_rows, f"{table}: {held[table].num_rows} rows, L3 {truth.num_rows}"
         assert held[table].equals(truth), f"{table}: the copy holds other rows than L3"

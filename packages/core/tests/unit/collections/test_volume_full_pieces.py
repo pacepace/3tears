@@ -35,7 +35,7 @@ from threetears.core.collections.copy_follower import FollowedTable  # noqa: E40
 from threetears.core.collections.copy_key_work import from_ipc  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule, tier_of  # noqa: E402
 from threetears.core.collections.delta_files import CheckedFile, read_volume_file  # noqa: E402
-from threetears.core.collections.delta_fold import _Folding  # noqa: E402
+from threetears.core.collections.delta_fold import Folding  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
 from threetears.core.collections.shared_copy import held_parts, part_runs_job  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
@@ -368,5 +368,5 @@ def test_a_folded_tables_plain_form_of_an_older_writer_still_reads() -> None:
     """Flips if the fold's worker refuses the seven-item plain table an older writer hands it (no runs: rolling
     upgrades put writers of both shapes beside one worker module), or drops the runs a newer one names."""
     newer = ("proj", ("state", "run", "race"), ("state", "run", "race"), "state", "state:", None, (), ("run", "at"))
-    assert _Folding.of(newer[:7]).runs is None
-    assert _Folding.of(newer).runs == ("run", "at")
+    assert Folding.of(newer[:7]).runs is None
+    assert Folding.of(newer).runs == ("run", "at")

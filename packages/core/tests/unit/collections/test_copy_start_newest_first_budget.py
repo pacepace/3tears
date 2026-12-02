@@ -34,32 +34,32 @@ import numpy as np  # noqa: E402
 
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
-from packages.core.tests.unit.collections.test_copy_start_budget import (  # noqa: E402
-    _BORN,
-    _FIRST_RUN,
-    _FULL_VERSION,
-    _GEOS,
-    _L3,
-    _LSF,
-    _LSF_COLUMNS,
-    _LSF_DELTA_RUNS,
-    _LSF_FULL_RUNS,
-    _LSF_KEY,
-    _OFFICES,
-    _RESULTS,
-    _RESULTS_COLUMNS,
-    _RESULTS_DELTA_OFFICES,
-    _RESULTS_KEY,
-    _RULES,
-    _RUN_ROWS,
-    _SCHEMAS,
-    _START_SECONDS,
-    _STATES,
-    _held,
-    _Log,
-    _results_offices,
-    _Scopes,
-    _state,
+from packages.core.tests.copy_start_world_support import (  # noqa: E402
+    BORN,
+    FIRST_RUN,
+    FULL_VERSION,
+    GEOS,
+    UnreadL3,
+    LSF,
+    LSF_COLUMNS,
+    LSF_DELTA_RUNS,
+    LSF_FULL_RUNS,
+    LSF_KEY,
+    OFFICES,
+    RESULTS,
+    RESULTS_COLUMNS,
+    RESULTS_DELTA_OFFICES,
+    RESULTS_KEY,
+    RULES,
+    RUN_ROWS,
+    SCHEMAS,
+    START_SECONDS,
+    STATES,
+    held_rows,
+    NightLog,
+    results_offices,
+    SettledScopes,
+    state_name,
 )
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable, PartialStamp  # noqa: E402
@@ -77,16 +77,14 @@ from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 #: the budget's tables, ``lsf_projections`` per run: its run column and the time that orders its runs
 _TABLES = (
     FollowedTable(
-        name=_LSF,
-        key=_LSF_KEY,
-        columns=_LSF_COLUMNS,
+        name=LSF,
+        key=LSF_KEY,
+        columns=LSF_COLUMNS,
         scope=("state", "state:"),
         delta_files=True,
         runs=("run_id", "run_finished_at"),
     ),
-    FollowedTable(
-        name=_RESULTS, key=_RESULTS_KEY, columns=_RESULTS_COLUMNS, scope=("state", "state:"), delta_files=True
-    ),
+    FollowedTable(name=RESULTS, key=RESULTS_KEY, columns=RESULTS_COLUMNS, scope=("state", "state:"), delta_files=True),
 )
 #: a run's time after the one before it
 _RUN_MICROS = 60_000_000
@@ -112,15 +110,15 @@ def _volume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _lsf_runs(state: int, first_run: int, runs: int) -> Any:
     """the budget's rows of a state's ``runs`` runs from ``first_run``, each run at its own time."""
-    rows = runs * _RUN_ROWS
+    rows = runs * RUN_ROWS
     at = np.arange(rows, dtype=np.int64)
-    run = first_run + at // _RUN_ROWS
-    geo = at % _RUN_ROWS
+    run = first_run + at // RUN_ROWS
+    geo = at % RUN_ROWS
     estimate = pa.array(np.char.add("0.", (at % 1_000_003).astype("U7")))
     return pa.table(
         {
-            "state": pa.array(np.full(rows, _state(state))),
-            "run_id": pa.array(_FIRST_RUN + run),
+            "state": pa.array(np.full(rows, state_name(state))),
+            "run_id": pa.array(FIRST_RUN + run),
             "office_key": pa.array(np.full(rows, "2026-11-03-G-P")),
             "geo_level": pa.array(np.full(rows, "county")),
             "geo_id": pa.array(np.char.add("g", np.char.zfill(geo.astype("U4"), 4))),
@@ -130,58 +128,58 @@ def _lsf_runs(state: int, first_run: int, runs: int) -> Any:
             "lower_95": estimate,
             "upper_95": estimate,
             "model_version": pa.array(np.full(rows, "v12")),
-            "run_finished_at": pa.array(_BORN + run * _RUN_MICROS, pa.timestamp("us", "UTC")),
+            "run_finished_at": pa.array(BORN + run * _RUN_MICROS, pa.timestamp("us", "UTC")),
         }
-    ).cast(_SCHEMAS[_LSF])
+    ).cast(SCHEMAS[LSF])
 
 
-def _night(volume: Path, log: _Log, lock: _Scopes) -> dict[str, int]:
+def _night(volume: Path, log: NightLog, lock: SettledScopes) -> dict[str, int]:
     """the budget's night (its full and its deltas, interleaved as the writer commits them), runs timed."""
     lsf_parts = []
     results_parts = []
-    for state in range(_STATES):
-        scope = f"state:{_state(state)}"
+    for state in range(STATES):
+        scope = f"state:{state_name(state)}"
         lsf_parts.append(
-            write_full_part(volume, _LSF, scope, _lsf_runs(state, 0, _LSF_FULL_RUNS), _FULL_VERSION, key=_LSF_KEY)
+            write_full_part(volume, LSF, scope, _lsf_runs(state, 0, LSF_FULL_RUNS), FULL_VERSION, key=LSF_KEY)
         )
         results_parts.append(
             write_full_part(
-                volume, _RESULTS, scope, _results_offices(state, range(_OFFICES), 0), _FULL_VERSION, key=_RESULTS_KEY
+                volume, RESULTS, scope, results_offices(state, range(OFFICES), 0), FULL_VERSION, key=RESULTS_KEY
             )
         )
     publish_full_manifest(
         volume,
         term=1,
         tables={
-            _LSF: FullTable(version=_FULL_VERSION, parts=tuple(lsf_parts)),
-            _RESULTS: FullTable(version=_FULL_VERSION, parts=tuple(results_parts)),
+            LSF: FullTable(version=FULL_VERSION, parts=tuple(lsf_parts)),
+            RESULTS: FullTable(version=FULL_VERSION, parts=tuple(results_parts)),
         },
     )
-    names = {name: list(schema.names) for name, schema in _SCHEMAS.items()}
+    names = {name: list(schema.names) for name, schema in SCHEMAS.items()}
     types = {table.name: rail_arrow_types(table.columns) for table in _TABLES}
-    keys = {_LSF: _LSF_KEY, _RESULTS: _RESULTS_KEY}
+    keys = {LSF: LSF_KEY, RESULTS: RESULTS_KEY}
 
     def saved(table: str, rows: Any, label: str) -> str:
         delta = TableDelta(name=table, types=types[table], key=keys[table])
         delta.arrow(rows, names[table])
         return write_delta_file(volume, delta, label)
 
-    for turn in range(max(_LSF_DELTA_RUNS, _RESULTS_DELTA_OFFICES)):
-        for state in range(_STATES):
-            scope = f"state:{_state(state)}"
-            if turn < _LSF_DELTA_RUNS:
-                run = _LSF_FULL_RUNS + turn
-                file = saved(_LSF, _lsf_runs(state, run, 1), f"lsf-{state}-{run}")
-                log.load(_LSF, [{"state": _state(state), "run_id": str(_FIRST_RUN + run)}], file)
+    for turn in range(max(LSF_DELTA_RUNS, RESULTS_DELTA_OFFICES)):
+        for state in range(STATES):
+            scope = f"state:{state_name(state)}"
+            if turn < LSF_DELTA_RUNS:
+                run = LSF_FULL_RUNS + turn
+                file = saved(LSF, _lsf_runs(state, run, 1), f"lsf-{state}-{run}")
+                log.load(LSF, [{"state": state_name(state), "run_id": str(FIRST_RUN + run)}], file)
                 lock.commit(scope)
-            if turn < _RESULTS_DELTA_OFFICES:
+            if turn < RESULTS_DELTA_OFFICES:
                 office = range(turn, turn + 1)
-                file = saved(_RESULTS, _results_offices(state, office, 1_000_000), f"res-{state}-{turn}")
-                log.load(_RESULTS, [{"state": _state(state), "office": f"O{turn:02d}"}], file)
+                file = saved(RESULTS, results_offices(state, office, 1_000_000), f"res-{state}-{turn}")
+                log.load(RESULTS, [{"state": state_name(state), "office": f"O{turn:02d}"}], file)
                 lock.commit(scope)
     return {
-        _LSF: _STATES * (_LSF_FULL_RUNS + _LSF_DELTA_RUNS) * _RUN_ROWS,
-        _RESULTS: _STATES * _OFFICES * _GEOS,
+        LSF: STATES * (LSF_FULL_RUNS + LSF_DELTA_RUNS) * RUN_ROWS,
+        RESULTS: STATES * OFFICES * GEOS,
     }
 
 
@@ -215,9 +213,9 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
     """Flips if a copy starting newest first from a full at election-night size, plus every delta a night holds between
     folds, takes past 2 minutes (scaled by the host's factor) from its start to current with every older run back
     filled, or reads L3, or holds other rows."""
-    l3, log, lock = _L3(), _Log(), _Scopes()
+    l3, log, lock = UnreadL3(), NightLog(), SettledScopes()
     expected = await asyncio.to_thread(_night, _volume, log, lock)
-    shared = SharedCopy(list(_TABLES), rules=dict(_RULES), max_bytes=16 << 30)
+    shared = SharedCopy(list(_TABLES), rules=dict(RULES), max_bytes=16 << 30)
     registry = CollectionRegistry()
     for table in _TABLES:
         registry.follow_generation(table.name)
@@ -268,10 +266,10 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
                 break
             assert passes < 1_000, f"not current after {passes} passes: {status}"
         took = time.monotonic() - began
-        counts, loaded = await asyncio.to_thread(_held, shared.store)
+        counts, loaded = await asyncio.to_thread(held_rows, shared.store)
         host = HostFactor()
         host.sample_if_due()
-        limit = limit_for(_START_SECONDS, host.reading())
+        limit = limit_for(START_SECONDS, host.reading())
         back = [step for step in steps.steps[at_start:] if step[2] is not None]
         largest = max((rows for _, rows, _, _ in steps.steps), default=0)
         # this process's peak, not the copy's workers' (no helper reads a live worker's peak)
@@ -293,7 +291,7 @@ async def test_a_newest_first_start_at_election_night_size_back_fills_and_is_cur
         record_property("largest_step_rows", largest)
         record_property("test_process_peak_rss_mib", round(peak_mib))
         assert counts == expected, said
-        assert loaded == _STATES * _RESULTS_DELTA_OFFICES * _GEOS, said
+        assert loaded == STATES * RESULTS_DELTA_OFFICES * GEOS, said
         assert l3.statements == 0, f"{said}: L3 read {l3.statements} times"
         assert back_filled is not None, f"{said}: never back filled to the last run"
         assert largest <= copy_follower.START_SEGMENT_ROWS, said
