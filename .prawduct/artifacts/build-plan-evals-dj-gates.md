@@ -37,13 +37,13 @@ frozen cases (window 14, recommended) or grow the suite.
 
 ## Chunks
 
-### 01 E4: the watch's four defects
+### Chunk 01: E4, the watch's four defects
 Refs: #1362, #1366, #1356, #1363. Files: ops/schedules.py, ops/regressions.py, analysis/lenses/history.py,
 analysis/stats.py (certified: recertify at the boundary, once).
 Acceptance: each issue's own acceptance, each with a test that is red before the fix.
 Critic mode: chunk
 
-### 02 E2: a rubric dimension as a history measure and a watched measure
+### Chunk 02: E2, a rubric dimension as a history measure and a watched measure
 Files: analysis/lenses/history.py, ops/regressions.py, ops/lenses.py, schema/schedule.py (watch declaration checks),
 docs.
 Acceptance: `scope_history(metric=<a dimension the subject's results were scored on>)` returns its series;
@@ -52,14 +52,14 @@ gated on other dimensions; a name that is neither a history measure, a host meas
 scope is refused with its remedy. The composite keeps its every-dimension rule.
 Critic mode: chunk
 
-### 03 E3: bars proposed on judged dimensions
+### Chunk 03: E3, bars proposed on judged dimensions
 Files: analysis/bar_proposals.py, kernel/host/bars.py, their tests, docs.
 Acceptance: each judged dimension of the baseline cell with a mean and an interval gets a proposal (`Bar.judged`),
 seeded by `bar_seed` on its interval, vacuity read against its scale (1-5, or pass/fail as 0-1); one with no
 interval is in `not_proposed` with why; host measures unchanged.
 Critic mode: chunk
 
-### 04 E1: bar verdicts on scheduled runs
+### Chunk 04: E1, bar verdicts on scheduled runs
 Waits on the owner's window ruling. Files: ops/schedules.py, schema/schedule.py, ops/regressions.py or a new sink
 protocol, docs.
 Acceptance (draft): a schedule declares `fail_on` (gate tokens `missed`, `undecided-bar`); a settled completed slot
