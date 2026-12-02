@@ -109,6 +109,7 @@ from threetears.core.collections.delta_files import (
     write_delta_file,
 )
 from threetears.core.collections.delta_fold import _typed_texts
+from threetears.core.collections.epoch_change import names_file_after
 from threetears.core.collections.schema_backed import rail_arrow_types, sql_cast
 from threetears.core.collections.volume_fulls import current_full_manifest
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
@@ -698,7 +699,7 @@ class DeltaRecreator:
         if now == request.epoch:
             return False
         walk = await self._changes.changes_after(table, request.epoch, now)
-        return any(change.delta_file == request.file and change.token != request.epoch for change in walk.changes)
+        return names_file_after(walk.changes, request.file, request.epoch)
 
     async def _confirm(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
         """write a failed load request's file again from L3 (module docstring): its keys, read from the file, read from

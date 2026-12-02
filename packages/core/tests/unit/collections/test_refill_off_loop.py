@@ -344,11 +344,15 @@ async def _refill_ticks(hub: _Hub, kept: list[int]) -> tuple[list[Tick], list[Ti
     ``kept``.
 
     The collector is held for the window, as ``test_reads_off_loop`` holds it: what this measures is the refill's own
-    hold, not a walk of the heap its allocations set off."""
-    backend = hub.proxy()
+    hold, not a walk of the heap its allocations set off.
+
+    The collection is built before the window, as a pod builds its collections at start: building it opens the SQLite
+    L1 and creates the table in one turn of the loop (3.2-3.5 ms on a quiet pool runner, ~6-8 ms on a slower one,
+    2026-12-01), which is not the refill's hold and failed this bound on slower hosts."""
+    collection = _collection(hub.proxy(), FakeNatsClient())
 
     async def refill() -> None:
-        kept.append((await _refill(backend))[1])
+        kept.append(await collection.l2_first_support.refill_from_l3(page_size=_PAGE_SIZE))
 
     gc.collect()
     gc.disable()

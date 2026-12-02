@@ -450,9 +450,14 @@ def _bad_checksum(good: bytes, _volume: Path) -> bytes:
 
 
 def _bad_zstd(good: bytes, volume: Path) -> bytes:
-    """a byte flipped inside the first zstd frame, where the codec itself fails (never a byte it reads past), and the
-    file sealed again, so the codec is what meets it."""
-    ipc = _ipc(good)
+    """an older writer's file (zstd inside, before 0.96.2; a writer now writes it uncompressed) with a byte flipped
+    inside its first zstd frame, where the codec itself fails (never a byte it reads past), and the file sealed again,
+    so the codec is what meets it."""
+    read = pa_ipc.open_file(pa.BufferReader(_ipc(good))).read_all()
+    sink = pa.BufferOutputStream()
+    with pa_ipc.new_file(sink, read.schema, options=pa_ipc.IpcWriteOptions(compression="zstd")) as writer:
+        writer.write_table(read)
+    ipc = sink.getvalue().to_pybytes()
     start = ipc.index(b"\x28\xb5\x2f\xfd")  # the zstd frame magic
     probe = volume / "probe.arrow"
     for offset in range(start + 4, start + 128):

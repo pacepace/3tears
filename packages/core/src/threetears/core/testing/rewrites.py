@@ -79,7 +79,8 @@ import ast
 import importlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -1835,7 +1836,43 @@ async def _assert_nearest_same(
 ) -> None:
     """a nearest-rows entry (``read_nearest``): its rows nearest the proof's vector ``[1, 0, ...]``, under the old
     statement's ``LIMIT``, are the old statement's, compared nearest first by the similarity both select (exact before
-    the boundary, the similarity at it, where rows tie)."""
+    the boundary, the similarity at it, where rows tie).
+
+    Both sides read with plain index scans off (:func:`_exact_nearest`), so the proof compares the rows each statement
+    names, never what an approximate vector index happened to find."""
+    async with _exact_nearest(conn):
+        await _assert_nearest_rows(conn, entry, row, params, by, where, shape)
+
+
+@asynccontextmanager
+async def _exact_nearest(conn: Any) -> AsyncIterator[None]:
+    """``conn`` with plain index scans off while a nearest proof runs: every vector ordering sorts exactly.
+
+    Why: an HNSW index scan is approximate. It returns the ``ef_search`` nearest entries it reaches, rolled-back
+    seed rows of earlier cases among them (identical vectors, dead until a vacuum), and the read's filters apply after.
+    Whether the planner takes it turns on the table's statistics, which earlier tests and autovacuum move: CI
+    (2026-12-01, runs 46756690881 and 46756951146) failed ``find_same_event`` and ``find_similar_for_dedup``'s guard
+    proof on code that passed an hour before; under a forced HNSW plan the guard read as ``TRUE`` (it can only add rows)
+    read none where the statement read one. Bitmap
+    scans stay on, so the keyed filters still seek; the index plans themselves are held by the plan tests.
+    """
+    await conn.execute("SET enable_indexscan = off")
+    try:
+        yield
+    finally:
+        await conn.execute("RESET enable_indexscan")
+
+
+async def _assert_nearest_rows(
+    conn: Any,
+    entry: Mapping[str, Any],
+    row: Callable[[Seeded], dict[str, Any]],
+    params: list[Any],
+    by: dict[str, Any],
+    where: list[Fragment],
+    shape: CatalogTable,
+) -> None:
+    """:func:`_assert_nearest_same`'s comparison, on a connection that sorts every vector ordering exactly."""
     near = entry["nearest"]
     if near["similarity"] is None:
         raise AssertionError(f"{entry['table']}: a nearest read selecting no similarity cannot be compared by distance")

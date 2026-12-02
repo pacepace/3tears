@@ -57,6 +57,7 @@ import hashlib
 import threading
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any, Final
 
 import pyarrow as pa
@@ -69,11 +70,13 @@ from threetears.core.declared import whole_read_block
 from threetears.core.collections.shared_copy import (
     KEYS,
     LEAVE,
+    PARTS,
     ROWS,
     Applied,
     ApplyHooks,
     ChangePage,
     SharedCopyBackend,
+    part_files_page,
 )
 from threetears.core.frozen_state import EMPTY, with_entry, without_entries
 from threetears.interfaces.keyed.rows import DeclaredKey
@@ -236,6 +239,34 @@ class SharedCopyStages:
         with self._lock:
             self._added(_named(stage), table, [ChangePage(ROWS, table, rows)] if rows.num_rows else [])
         return int(rows.num_rows)
+
+    def stage_part_file(self, stage: str, table: str, path: Path, *, rows: int, nbytes: int) -> int:
+        """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
+        file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
+        at a time; the serving process reads none of it.
+
+        Why (0.96.2, cobalt prod 2026-12-01): staged as rows, every zstd part of a table was decoded here and held
+        until the table's apply (2.6-3 GB of lsf_projections), then written to the store again for the worker; at
+        9,000,000 rows of its shape the serving process grew 1.4 GiB private (``test_volume_full_load``).
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param path: the part's file on the delta-files volume
+        :ptype path: Path
+        :param rows: the rows its manifest says it holds
+        :ptype rows: int
+        :param nbytes: its bytes on the volume
+        :ptype nbytes: int
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        with self._lock:
+            self._added(_named(stage), table, [part_files_page(table, str(path.absolute()), rows, nbytes)])
+        return int(rows)
 
     def stage_keys(
         self,
@@ -451,7 +482,7 @@ class SharedCopyStages:
             and is_reload_stage(change.rows)
             and rows is not None
             and not rows.prepared
-            and all(page.kind == ROWS for page in rows.pages)
+            and all(page.kind in (ROWS, PARTS) for page in rows.pages)
             for change, _keys, rows in held
         )
         if not reloadable:

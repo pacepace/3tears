@@ -1661,6 +1661,50 @@ async def test_a_scope_the_stamp_moves_under_while_a_pass_reads_is_left_out_and_
     assert follower.stamp.epochs == lock.epochs
 
 
+async def test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_of_another_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a stage kept beside the copy (a scope a commit moved while a pass read, its left-out keys kept staged for
+    the next pass, up to ``KEPT_STAGE_ROWS``) counts against a pass's bound: past ``PASS_STAGE_KEYS`` every scope not
+    staged already is held back, every pass, so while one LSF write keeps a large stage, AP updates of every other
+    state stall until it ends. Only the keys newly heard count, and a pass always takes at least one new scope."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 10) + _rows("IL", 3))
+    log.commit([("VA", i) for i in range(10)] + [("IL", i) for i in range(3)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a load changes VA's 10 keys and one of IL; another commits VA while the pass reads, so VA's stay kept staged
+    l3.put([("VA", i, 40 + i) for i in range(10)] + [("IL", 1, 60)])
+    log.commit([("VA", i) for i in range(10)] + [("IL", 1)])
+    lock.commit("state:VA", "state:IL")
+
+    def moves() -> None:
+        l3.put([("VA", 1, 41)])
+        log.commit([("VA", 1)])
+        lock.commit("state:VA")
+
+    lock.on_read = (lock.reads + 2, moves)
+    assert await follower.catch_up()
+    lock.on_read = None
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held
+    assert backend.staged_stages() == [f"{STAGE_PREFIX}{_TABLE}__keys", f"{STAGE_PREFIX}{_TABLE}__rows"]
+    # the bound, half the kept stage: AP's one key of IL beside it
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    l3.put([("IL", 2, 50)])
+    log.commit([("IL", 2)])
+    lock.commit("state:IL")
+    il_epoch = lock.epochs["state:IL"]
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    il_at = stamp.epoch("state:IL") if isinstance(stamp, PartialStamp) else stamp.epochs["state:IL"]
+    assert il_at == il_epoch, "IL's change was held back by the kept stage"
+    assert _of(backend, "IL") == _l3_of(l3, "IL")
+    assert await follower.catch_up()
+    assert _copy(backend) == l3.held()
+
+
 @pytest.mark.parametrize("bound", [None, 25])
 async def test_a_scope_one_lane_moves_under_every_pass_keeps_its_stage_and_each_pass_stages_only_the_keys_since(
     bound: int | None, monkeypatch: pytest.MonkeyPatch
