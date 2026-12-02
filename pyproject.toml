@@ -685,6 +685,9 @@ module = [
     "threetears.core.collections.delta_recreate",
     # and a write's delta files built and saved in a worker process (Arrow IPC across)
     "threetears.core.collections.delta_save",
+    # and a file set's files for the browser (plain Arrow IPC streams), merged and written in a worker process
+    "threetears.core.collections.file_set_files",
+    "threetears.core.collections.file_sets",
     "threetears.core.collections.schema_backed",
     # and quiet-time cleanup of a stamped table's gone rows, a page of their keys read and deleted as Arrow
     "threetears.core.collections.stamped_cleanup",

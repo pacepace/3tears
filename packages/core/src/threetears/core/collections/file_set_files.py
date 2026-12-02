@@ -1,0 +1,635 @@
+"""a file set's files on the shared volume, and the merges that make them: the blocking half of
+:mod:`~threetears.core.collections.file_sets`, run in its worker process.
+
+**What a file set is.** The files a browser keeps one cut of one set current from (``design-frontend-full-and-delta-
+loads.md``, "The files"; the reports pod passes a report as the set and a state's code, or ``whole``, as the cut): a
+**full** (every row at one version), a **delta** at every version (that version's changes), and **bundles** (a group of
+``fan_out`` deltas merged; with two levels, a group of ``fan_out`` bundles merged again). A browser at a version fetches
+the bundles and deltas after it; one further behind than the newest full takes the full.
+
+**The format is the browser's** (SDK ``web-report/src/localData``: ``catchUp.ts`` reads it, ``merge.ts`` merges it).
+Plain Arrow IPC **streams**, uncompressed (the wire compresses), one stream per table laid end to end, each stream's
+schema metadata naming its table under ``table``; tables in name order. A delta and a bundle carry a non-null boolean
+:data:`DELETED_COLUMN` (true: the row's key is deleted, every other column null) and only the tables they change; a
+full carries every table and never the column. ``most_recent_ind`` is the browser's to derive, never written. This is
+not the pods' own delta-file format (:mod:`~threetears.core.collections.delta_files`: an IPC *file* closed by a
+checksum trailer, with 3tears' own metadata): a browser reads neither the trailer nor a file footer, so these files
+share the volume, its root and its write discipline, not its bytes. No gzip is written beside a file: the volume's
+code has no such convention, and the hub's wire compresses what it carries (PLAN 2 chunk 01).
+
+**How rows merge** (``merge.ts``, which this matches row for row). Every table names its key columns, sequence ones too.
+A newer file's row replaces the row with its key; a key the base lacks is added; a delete marker removes its key's row
+when _applied to a full and stays a marker when two deltas combine, so a bundle still deletes. Of one key's rows in one
+input, the last is the newest. A rewritten old row of sequence data (a race call rewriting ``winner`` on an earlier
+snapshot) is a row whose key the base holds, so it replaces that row where it stands. The only difference between the
+kinds is order: a sequence's rows are written in its order column's order, a newest-value table's in its key's.
+
+**Built by merging, never by re-querying.** A bundle is its deltas _combined; a new full is the previous full with the
+deltas since _combined and _applied, all read off the volume and merged in memory here, in the worker process. No
+database is read.
+
+**Names, written once, every version kept.** Under the delta files' root (:func:`~threetears.core.collections.
+delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so no table's directory of the pods' delta
+files is ever it): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
+files it wrote, and the live chain at it), and ``live.json`` (the newest record's live chain). A file or a record is
+written under a temporary name, flushed, then hard-linked to its name, which fails when the name is taken: a second
+writer of the same version finds every name taken and stops, leaving one copy. Nothing here deletes a file or a record:
+a newer full is written beside the old one, and only ``live.json`` moves (renamed whole over the old, so a reader sees
+one or the other: stale is fine, missing is never). Older files are the history a browser scrolls back through.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from threetears.core.shared_arrow import HandedTables
+from threetears.core.utils.atomic_write import atomic_write_sync
+from threetears.observe import get_logger
+
+try:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.ipc as pa_ipc
+
+    from threetears.core.arrow_keys import last_rows, rows_named, rows_not_named
+
+    _PYARROW = True
+except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
+    _PYARROW = False
+
+__all__ = [
+    "DELETED_COLUMN",
+    "MergeKind",
+    "TablePlan",
+    "file_set_dir",
+    "read_live_record",
+    "read_version_record",
+    "write_file_set_full_job",
+    "write_file_set_version_job",
+]
+
+log = get_logger(__name__)
+
+#: the column a delta and a bundle mark a deleted key with (``merge.ts``' ``DELETE_MARKER``)
+DELETED_COLUMN: Final = "_deleted"
+#: the column the browser derives and a file never carries (``merge.ts``' ``MOST_RECENT``)
+_MOST_RECENT: Final = "most_recent_ind"
+#: the schema metadata key a stream names its table under (``catchUp.ts``' ``TABLE_METADATA``)
+_TABLE_METADATA: Final = "table"
+#: the directory under the delta files' root every file set lives in
+_FILE_SETS_DIR: Final = ".file-sets"
+#: a set's or a cut's name as it may become a directory: one plain path segment
+_NAME: Final = re.compile(r"^[A-Za-z0-9_-]+$")
+_SUFFIX: Final = ".arrow"
+_PARTIAL: Final = ".partial"
+_VERSIONS: Final = "versions"
+_LIVE: Final = "live.json"
+#: a record's format, in each record and ``live.json``
+_RECORD_FORMAT: Final = 1
+
+#: how a table's files merge (``merge.ts``' ``MergeKind``)
+MergeKind = Literal["newest", "sequence"]
+#: a table as it crosses to the worker: name, key columns, merge kind, order column (None for newest), and its
+#: declared schema as IPC bytes
+TablePlan = tuple[str, tuple[str, ...], str, str | None, bytes]
+
+
+def _require_arrow() -> None:
+    if not _PYARROW:
+        raise RuntimeError("a file set needs pyarrow: install 3tears with the arrow extra")
+
+
+def file_set_dir(root: Path, set_name: str, cut: str) -> Path:
+    """the directory one cut of one set lives in: ``<root>/.file-sets/<set>/<cut>``.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set (a report)
+    :ptype set_name: str
+    :param cut: the cut (a state's code, or ``whole``)
+    :ptype cut: str
+    :return: the directory
+    :rtype: Path
+    :raises ValueError: when either is not one plain path segment of letters, digits, ``-`` or ``_``
+    """
+    for what, name in (("set", set_name), ("cut", cut)):
+        if not _NAME.match(name):
+            raise ValueError(f"a file set's {what} must be letters, digits, '-' or '_', got {name!r}")
+    return root / _FILE_SETS_DIR / set_name / cut
+
+
+class _Rule:
+    """one table's declaration, in the worker: its schemas and how it merges."""
+
+    __slots__ = ("delta_schema", "full_schema", "key", "kind", "name", "order")
+
+    def __init__(self, plan: TablePlan) -> None:
+        name, key, kind, order, schema_bytes = plan
+        declared = pa_ipc.read_schema(pa.py_buffer(schema_bytes))
+        self.name = name
+        self.key = tuple(key)
+        self.kind = kind
+        self.order = order
+        # the declared columns, none of the browser's own; metadata only the table's name
+        self.full_schema = pa.schema(list(declared), metadata={_TABLE_METADATA: name})
+        # a delete marker holds nulls in every column but the key's
+        fields = [field if field.name in self.key else field.with_nullable(True) for field in declared]
+        self.delta_schema = pa.schema(
+            [*fields, pa.field(DELETED_COLUMN, pa.bool_(), nullable=False)], metadata={_TABLE_METADATA: name}
+        )
+
+
+def _rules(plans: Sequence[TablePlan]) -> dict[str, _Rule]:
+    return {plan[0]: _Rule(plan) for plan in plans}
+
+
+def _deleted(rows: Any) -> Any:
+    return rows.column(DELETED_COLUMN).combine_chunks()
+
+
+def _delta_rows(rows: Any, deletes: Any, rule: Any) -> Any:
+    """one version's changes to a table as a delta's rows: each key's last row given (unmarked), then a marker for each
+    key deleted, typed as the table's delta schema. Blocking.
+
+    :param rows: the rows written, the table's declared columns
+    :ptype rows: pyarrow.Table | None
+    :param deletes: the keys deleted, the table's key columns
+    :ptype deletes: pyarrow.Table | None
+    :param rule: the table's rule (:class:`_Rule`)
+    :ptype rule: _Rule
+    :return: the rows, unordered (:func:`_ordered` before writing)
+    :rtype: pyarrow.Table
+    :raises ValueError: when a key is both written and deleted
+    """
+    schema = rule.delta_schema
+    names = [field.name for field in rule.full_schema]
+    parts = []
+    written = None
+    if rows is not None and rows.num_rows:
+        written = rows.select(names).cast(pa.schema([schema.field(name) for name in names]))
+        written = written.take(pa.array(last_rows(written, rule.key), pa.int64()))
+        parts.append(written.append_column(schema.field(DELETED_COLUMN), pa.repeat(False, written.num_rows)))
+    if deletes is not None and deletes.num_rows:
+        keys = deletes.select(list(rule.key)).cast(pa.schema([schema.field(name) for name in rule.key]))
+        keys = keys.take(pa.array(last_rows(keys, rule.key), pa.int64()))
+        if written is not None and len(rows_named(keys, written, rule.key)):
+            raise ValueError(f"table {rule.name!r}: a key is both written and deleted in one version")
+        columns = [
+            keys.column(field.name) if field.name in rule.key else pa.nulls(keys.num_rows, field.type)
+            for field in schema
+            if field.name != DELETED_COLUMN
+        ]
+        parts.append(pa.Table.from_arrays([*columns, pa.repeat(True, keys.num_rows)], schema=schema))
+    if not parts:
+        return schema.empty_table()
+    return pa.concat_tables(parts)
+
+
+def _combined(older: Any, newer: Any, rule: Any) -> Any:
+    """two deltas, older then newer, as one: newer rows win by key, delete markers kept (``merge.ts``'
+    ``combineDeltas``). Blocking.
+
+    :param older: the older delta's rows (delta schema)
+    :ptype older: pyarrow.Table
+    :param newer: the newer delta's rows (delta schema)
+    :ptype newer: pyarrow.Table
+    :param rule: the table's rule
+    :ptype rule: _Rule
+    :return: the rows, unordered
+    :rtype: pyarrow.Table
+    """
+    newer = newer.take(pa.array(last_rows(newer, rule.key), pa.int64()))
+    kept = older.take(rows_not_named(older, newer.select(list(rule.key)), rule.key))
+    return pa.concat_tables([kept, newer])
+
+
+def _applied(full: Any, delta: Any, rule: Any) -> Any:
+    """a full with a delta applied: the delta's rows replace or add by key, its markers remove their keys' rows
+    (``merge.ts``' ``applyDelta``). Blocking.
+
+    :param full: the full's rows (full schema)
+    :ptype full: pyarrow.Table
+    :param delta: the delta's rows (delta schema)
+    :ptype delta: pyarrow.Table
+    :param rule: the table's rule
+    :ptype rule: _Rule
+    :return: the full's rows, unordered, full schema
+    :rtype: pyarrow.Table
+    """
+    base = full.cast(pa.schema(list(rule.delta_schema)[:-1], metadata=rule.delta_schema.metadata))
+    base = base.append_column(rule.delta_schema.field(DELETED_COLUMN), pa.repeat(False, base.num_rows))
+    merged = _combined(base, delta, rule)
+    kept = merged.filter(pc.invert(_deleted(merged))).drop_columns([DELETED_COLUMN])
+    return kept.cast(rule.full_schema)
+
+
+def _ordered(rows: Any, rule: Any) -> Any:
+    """rows in the order a file holds them: a sequence's by its order column then key, a newest-value table's by key;
+    one chunk a column, so equal rows write equal bytes. Blocking.
+
+    :param rows: the rows
+    :ptype rows: pyarrow.Table
+    :param rule: the table's rule
+    :ptype rule: _Rule
+    :return: the rows, _ordered
+    :rtype: pyarrow.Table
+    """
+    keys = [(name, "ascending") for name in rule.key]
+    if rule.kind == "sequence" and rule.order is not None:
+        keys = [(rule.order, "ascending"), *[entry for entry in keys if entry[0] != rule.order]]
+    if rows.num_rows > 1:
+        rows = rows.take(pc.sort_indices(rows, sort_keys=keys))
+    return rows.combine_chunks()
+
+
+def _encoded(tables: Mapping[str, Any]) -> Any:
+    """a file's bytes: one plain IPC stream per table, in name order, each schema naming its table. Blocking.
+
+    :param tables: table -> its rows, _ordered, with the schema to write (its metadata naming the table)
+    :ptype tables: Mapping[str, pyarrow.Table]
+    :return: the bytes
+    :rtype: pyarrow.Buffer
+    """
+    sink = pa.BufferOutputStream()
+    for name in sorted(tables):
+        rows = tables[name]
+        schema = rows.schema.with_metadata({_TABLE_METADATA: name})
+        with pa_ipc.new_stream(sink, schema, options=pa_ipc.IpcWriteOptions(compression=None)) as writer:
+            writer.write_table(rows.replace_schema_metadata(schema.metadata))
+    return sink.getvalue()
+
+
+def _read_file(path: Path) -> dict[str, Any]:
+    """a file's tables, by the name each stream's schema gives. Blocking.
+
+    :param path: the file
+    :ptype path: Path
+    :return: table -> its rows, as written
+    :rtype: dict[str, pyarrow.Table]
+    :raises ValueError: when a stream names no table
+    """
+    _require_arrow()
+    with pa.memory_map(str(path)) as source:
+        whole = source.read_buffer()
+    reader = pa.BufferReader(whole)
+    tables: dict[str, Any] = {}
+    while reader.tell() < whole.size:
+        rows = pa_ipc.open_stream(reader).read_all()
+        named = (rows.schema.metadata or {}).get(_TABLE_METADATA.encode())
+        if named is None:
+            raise ValueError(f"{path}: a stream names no table ({_TABLE_METADATA!r} in its schema)")
+        tables[named.decode()] = rows
+    return tables
+
+
+def _fsync_directory(directory: Path) -> None:
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def _write_once(final: Path, data: Any) -> bool:
+    """write ``data`` to ``final`` unless the name is taken: a temporary name beside it, flushed, hard-linked to the
+    name (which fails when it exists), the temporary name removed, the directory flushed. A reader sees the whole file
+    or none, and nothing is ever overwritten. Blocking.
+
+    :param final: the file
+    :ptype final: Path
+    :param data: its bytes
+    :ptype data: bytes-like
+    :return: True when this call wrote it; False when the name was taken (another writer's, left as it is)
+    :rtype: bool
+    """
+    final.parent.mkdir(parents=True, exist_ok=True)
+    if final.exists():
+        return False
+    partial = final.parent / f".{final.name}.{uuid.uuid7().hex}{_PARTIAL}"
+    try:
+        with partial.open("wb") as sink:
+            sink.write(memoryview(data))
+            sink.flush()
+            os.fsync(sink.fileno())
+        try:
+            os.link(partial, final)
+        except FileExistsError:  # NOSILENT: another writer of the same version named it first; its copy stands
+            return False
+    finally:
+        partial.unlink(missing_ok=True)
+    _fsync_directory(final.parent)
+    return True
+
+
+def _file_name(kind: str, start: int, end: int) -> str:
+    return f"{kind}/{start}-{end}{_SUFFIX}"
+
+
+def _entry(kind: str, start: int, end: int, size: int) -> dict[str, Any]:
+    """a file as a record names it: the browser's ``{kind, from, to}`` with its name under the set's directory and its
+    bytes, which the full threshold counts."""
+    return {"kind": kind, "from": str(start), "to": str(end), "name": _file_name(kind, start, end), "bytes": size}
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:  # NOSILENT: no such record yet; the caller says what that means
+        return None
+    body: dict[str, Any] = json.loads(raw)
+    if body.get("format") != _RECORD_FORMAT:
+        raise ValueError(f"{path}: a file set record of format {body.get('format')!r}, not {_RECORD_FORMAT}")
+    return body
+
+
+def _publish_live(directory: Path, record: Mapping[str, Any]) -> None:
+    """move ``live.json`` to ``record``'s live chain, unless it already names that version or a newer one: renamed
+    whole over the old (``atomic_write_sync``), so a reader sees one or the other. Blocking."""
+    held = _read_json(directory / _LIVE)
+    if held is not None and int(held["live"]["version"]) >= int(record["version"]):
+        return
+    body = {"format": _RECORD_FORMAT, "version": record["version"], "live": record["live"]}
+    atomic_write_sync(directory / _LIVE, json.dumps(body, sort_keys=True).encode(), mode=0o644)
+
+
+def _finish(directory: Path, record: dict[str, Any]) -> str:
+    """write the version's record once and move ``live.json`` to it; a record another writer wrote first is the
+    answer. Blocking."""
+    path = directory / _VERSIONS / f"{record['version']}.json"
+    if not _write_once(path, json.dumps(record, sort_keys=True).encode()):
+        found = _read_json(path)
+        assert found is not None  # noqa: S101 -- the name was taken, and records are never removed
+        record = found
+    _publish_live(directory, record)
+    return json.dumps(record, sort_keys=True)
+
+
+def _already(directory: Path, version: int) -> str | None:
+    """the version's record when a writer finished it already (live moved to it too, should that writer have died
+    between the two), else None. Blocking."""
+    found = _read_json(directory / _VERSIONS / f"{version}.json")
+    if found is None:
+        return None
+    _publish_live(directory, found)
+    return json.dumps(found, sort_keys=True)
+
+
+def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str, Any]) -> dict[str, Any]:
+    """write one file once and name it as a record does; a file another writer saved first is named as it stands."""
+    path = directory / _file_name(kind, start, end)
+    _write_once(path, _encoded(tables))
+    return _entry(kind, start, end, path.stat().st_size)
+
+
+def _handed(handoff: tuple[str, str, tuple[str, ...], int] | None) -> Any:
+    return None if handoff is None else HandedTables(*handoff).mapped()
+
+
+def _record(
+    version: int, previous: int | None, written: list[dict[str, Any]], live: list[dict[str, Any]]
+) -> dict[str, Any]:
+    return {
+        "format": _RECORD_FORMAT,
+        "version": str(version),
+        "previous": None if previous is None else str(previous),
+        "written": written,
+        "live": {"version": str(version), "files": live},
+    }
+
+
+def write_file_set_full_job(
+    root: str,
+    set_name: str,
+    cut: str,
+    version: int,
+    plans: tuple[TablePlan, ...],
+    tables: tuple[tuple[str, str], ...],
+    handoff: tuple[str, str, tuple[str, ...], int] | None,
+) -> str:
+    """write a full from every row of the set's cut at ``version`` (a cold start, or a reset's clear), its record, and
+    move the live chain to it: the full alone. In a worker process
+    (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_full`).
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param version: the version the rows are at
+    :ptype version: int
+    :param plans: every table's declaration
+    :ptype plans: tuple[TablePlan, ...]
+    :param tables: each table and its rows' name in the hand-off
+    :ptype tables: tuple[tuple[str, str], ...]
+    :param handoff: the shared-memory hand-off's ``(root, id, tables, bytes)``
+    :ptype handoff: tuple | None
+    :return: the version's record, JSON
+    :rtype: str
+    :raises ValueError: when a newer version is live already
+    """
+    _require_arrow()
+    directory = file_set_dir(Path(root), set_name, cut)
+    done = _already(directory, version)
+    if done is not None:
+        return done
+    live = _read_json(directory / _LIVE)
+    previous = None if live is None else int(live["live"]["version"])
+    if previous is not None and version <= previous:
+        raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
+    rules = _rules(plans)
+    mapped = _handed(handoff)
+    try:
+        given = {} if mapped is None else mapped.tables
+        named = dict(tables)
+        rows = {}
+        for name, rule in rules.items():
+            held = given[named[name]] if name in named else rule.full_schema.empty_table()
+            typed = held.select([field.name for field in rule.full_schema]).cast(rule.full_schema)
+            typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
+            rows[name] = _ordered(typed, rule)
+        full = _saved(directory, "full", version, version, rows)
+    finally:
+        if mapped is not None:
+            mapped.close()
+    return _finish(directory, _record(version, previous, [full], [full]))
+
+
+def _delta_tables(path: Path, rules: Mapping[str, Any]) -> dict[str, Any]:
+    tables = _read_file(path)
+    for name in tables:
+        if name not in rules:
+            raise ValueError(f"{path}: a table {name!r} the set does not declare")
+    return tables
+
+
+def _combine_files(directory: Path, entries: Sequence[Mapping[str, Any]], rules: Mapping[str, Any]) -> dict[str, Any]:
+    """the deltas ``entries`` name, oldest first, _combined per table (markers kept). Blocking."""
+    merged: dict[str, Any] = {}
+    for entry in entries:
+        for name, rows in _delta_tables(directory / entry["name"], rules).items():
+            merged[name] = rows if name not in merged else _combined(merged[name], rows, rules[name])
+    return merged
+
+
+def _cover(entries: Sequence[Mapping[str, Any]], start: int, end: int) -> list[Mapping[str, Any]]:
+    """the fewest delta files that take ``start`` to ``end``: at each version the one reaching furthest (a bundle over
+    its singles)."""
+    leaving: dict[int, Mapping[str, Any]] = {}
+    for entry in entries:
+        if entry["kind"] in ("d", "b1", "b2"):
+            at = int(entry["from"])
+            if at not in leaving or int(entry["to"]) > int(leaving[at]["to"]):
+                leaving[at] = entry
+    steps = []
+    at = start
+    while at != end:
+        step = leaving[at]
+        steps.append(step)
+        at = int(step["to"])
+    return steps
+
+
+def write_file_set_version_job(
+    root: str,
+    set_name: str,
+    cut: str,
+    version: int,
+    plans: tuple[TablePlan, ...],
+    changes: tuple[tuple[str, str | None, str | None], ...],
+    fan_out: int,
+    levels: int,
+    full_share: float,
+    handoff: tuple[str, str, tuple[str, ...], int] | None,
+) -> str:
+    """write one version's files: its delta; a bundle when its group fills (and a second-level one when that group
+    does); a full when the deltas since the last full reach ``full_share`` of its bytes; then its record, and move the
+    live chain to it. In a worker process (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_version`).
+
+    A version already recorded is answered with its record and nothing written: a second writer stops.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param version: the version, after the live one
+    :ptype version: int
+    :param plans: every table's declaration
+    :ptype plans: tuple[TablePlan, ...]
+    :param changes: each changed table, its rows' and its deletes' names in the hand-off (None for none)
+    :ptype changes: tuple[tuple[str, str | None, str | None], ...]
+    :param fan_out: files a bundle merges
+    :ptype fan_out: int
+    :param levels: bundle levels, 1 or 2
+    :ptype levels: int
+    :param full_share: the share of the full's bytes the deltas since it reach before a new full
+    :ptype full_share: float
+    :param handoff: the shared-memory hand-off's ``(root, id, tables, bytes)``; None when nothing changed
+    :ptype handoff: tuple | None
+    :return: the version's record, JSON
+    :rtype: str
+    :raises LookupError: when the cut has no full yet (write one first)
+    :raises ValueError: when the version is not after the live one, or a change does not fit its table
+    """
+    _require_arrow()
+    directory = file_set_dir(Path(root), set_name, cut)
+    done = _already(directory, version)
+    if done is not None:
+        return done
+    live = _read_json(directory / _LIVE)
+    if live is None:
+        raise LookupError(f"file set {set_name}/{cut} has no full yet: write one before its deltas")
+    previous = int(live["live"]["version"])
+    if version <= previous:
+        raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
+    rules = _rules(plans)
+    chain: list[dict[str, Any]] = list(live["live"]["files"])
+    mapped = _handed(handoff)
+    try:
+        given = {} if mapped is None else mapped.tables
+        delta = {}
+        for name, rows_name, deletes_name in changes:
+            if name not in rules:
+                raise ValueError(f"file set {set_name}/{cut}: a change to {name!r}, which it does not declare")
+            rows = None if rows_name is None else given[rows_name]
+            deletes = None if deletes_name is None else given[deletes_name]
+            delta[name] = _ordered(_delta_rows(rows, deletes, rules[name]), rules[name])
+        written = [_saved(directory, "d", previous, version, delta)]
+    finally:
+        if mapped is not None:
+            mapped.close()
+    chain.append(written[0])
+    full = chain[0]
+    # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
+    # last second-level one
+    for level, below in ((1, "d"), (2, "b1"))[:levels]:
+        kind = f"b{level}"
+        since = max((int(entry["to"]) for entry in chain if entry["kind"] == kind), default=int(full["to"]))
+        group = [entry for entry in chain if entry["kind"] == below and int(entry["from"]) >= since]
+        if len(group) < fan_out:
+            break
+        bundle = _combine_files(directory, group, rules)
+        start = int(group[0]["from"])
+        entry = _saved(
+            directory, kind, start, version, {name: _ordered(rows, rules[name]) for name, rows in bundle.items()}
+        )
+        written.append(entry)
+        chain.append(entry)
+    since_full = sum(int(entry["bytes"]) for entry in chain if entry["kind"] == "d")
+    if since_full >= full_share * int(full["bytes"]):
+        base = _read_file(directory / full["name"])
+        steps = _combine_files(directory, _cover(chain, int(full["to"]), version), rules)
+        rows = {}
+        for name, rule in rules.items():
+            held = base[name] if name in base else rule.full_schema.empty_table()
+            held = held.cast(rule.full_schema)
+            rows[name] = _ordered(_applied(held, steps[name], rule) if name in steps else held, rule)
+        entry = _saved(directory, "full", version, version, rows)
+        written.append(entry)
+        chain = [entry]
+        log.info(
+            "file set full rebuilt by merge",
+            extra={"extra_data": {"set": set_name, "cut": cut, "version": version, "bytes": entry["bytes"]}},
+        )
+    return _finish(directory, _record(version, previous, written, chain))
+
+
+def read_live_record(root: Path, set_name: str, cut: str) -> dict[str, Any] | None:
+    """the cut's live chain as ``live.json`` holds it, or None when it has none yet. Blocking.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :return: ``{version, files}``, each file ``{kind, from, to, name, bytes}``
+    :rtype: dict[str, Any] | None
+    """
+    body = _read_json(file_set_dir(root, set_name, cut) / _LIVE)
+    return None if body is None else dict(body["live"])
+
+
+def read_version_record(root: Path, set_name: str, cut: str, version: int) -> dict[str, Any] | None:
+    """a version's record: the files it wrote and the live chain at it, or None when it has none. Blocking.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param version: the version
+    :ptype version: int
+    :return: ``{format, version, previous, written, live}``
+    :rtype: dict[str, Any] | None
+    """
+    return _read_json(file_set_dir(root, set_name, cut) / _VERSIONS / f"{version}.json")
