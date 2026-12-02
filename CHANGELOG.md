@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.4 -- 2026-12-02
+
 ### core: the writer never sweeps a full's files a live copy is reading; a later record ends a load's intent wait before the cap counts
 
 **Fixed:** a copy's reload or start from the volume could read a full whose parts the writer's fold swept under it: the
