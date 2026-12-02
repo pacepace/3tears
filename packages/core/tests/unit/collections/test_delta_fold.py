@@ -3133,7 +3133,8 @@ async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_
     Arranged: the writer started and stamped its fulls at the log's head; then other tables' writes moved the log on
     and retention took every record past that stamp, with no fold round and no quiet pass between (the interval is
     10 s). A copy then starts: it loads the full (its mark the full's floor, as CopyFollower._load_full adopts it) and
-    catches up; judged aged_out, it waits for a full it can walk from, as CopyFollower._wait_for_recovery does. The
+    catches up; judged aged_out, it asks the writer once for the table's full (CopyFollower._ask_for_recovery, served
+    by DeltaFolds.full_owed) and waits for a full it can walk from, as CopyFollower._wait_for_recovery does. The
     contract: the table is current, and answers, within a bound far under the quiet pass interval."""
     retention = timedelta(seconds=40)
     bus, source = await _aged_out_log(retention)
@@ -3166,6 +3167,9 @@ async def test_a_copy_started_after_the_log_aged_past_a_running_writers_full_is_
             registry = candidate
             break
         judged.append(f"{manifest.name}: floor {full_table_floor('votes', manifest.tables['votes'])}")
+        if len(judged) == 1:
+            # the copy's one ask a wait (CopyFollower._ask_for_recovery), as the writer's recreate server answers it
+            assert await folds.full_owed("votes") is False, "the full holds the table: answered present"
         if time.monotonic() - began > bound:
             break
         await asyncio.sleep(0.05)

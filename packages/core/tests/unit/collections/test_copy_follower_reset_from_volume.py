@@ -943,6 +943,41 @@ async def test_a_copy_whose_log_was_replaced_reads_no_l3_and_reloads_the_table_f
     assert world.registry.generation_marks.recorded(_RESET) == f"new:{world.log.count[_RESET]}"
 
 
+class _FullAsks:
+    """the writer's side as a copy asks it: each ask for a table's full recorded and answered ``present``."""
+
+    def __init__(self) -> None:
+        self.fulls: list[str] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        return "pending"
+
+    async def full(self, table: str) -> str:
+        self.fulls.append(table)
+        return "present"
+
+
+async def test_a_copy_that_cannot_walk_a_tables_log_asks_the_writer_once_to_recover_it(_volume: Path) -> None:
+    """Flips if a copy waiting for the writer's recovered full of a table whose epoch log it cannot walk (aged_out, a
+    record missing, the log replaced) never asks the writer, so the recovery waits for the writer's quiet pass (dev
+    2026-12-02: ~19 min), or asks at every look rather than once a wait. Nothing read from L3."""
+    asks = _FullAsks()
+    world = _World(_volume, recreate=asks)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    world.log.lose(_RESET, "new")
+    await world.follower.catch_up()
+    assert _RESET in world.follower.status().waiting_for_full
+    for _ in range(500):
+        if asks.fulls:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)  # several more looks
+    assert asks.fulls == [_RESET], "asked once a wait"
+    assert world.l3.statements[_RESET] == 0
+
+
 async def test_a_copy_missing_a_record_waits_for_the_recovered_full_and_applies_no_change_it_holds(
     _volume: Path,
 ) -> None:
