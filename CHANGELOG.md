@@ -26,6 +26,27 @@ awaitable run before each run of the pair.
 - `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
   neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
 
+### core: a long reply, a returning delete and a commit's settle no longer hold the event loop for milliseconds at a time
+
+**Fixed:** the work these already did on worker threads held the serving loop past a GIL switch interval (5 ms), in
+stretches the thread never handed it a turn in. Measured as the process's CPU while the loop waited, on a Linux host,
+33,786 rows each, quiet and with every core busy:
+
+- A reply read on a thread (`fetch`, `fetchrow`, `fetch_page`, a transaction's `tx.fetch`) was made text in one C call
+  before its decode took a turn: a 12 MB reply's pages faulted in, 3-9 ms, 26-30 ms with every core busy. It is now
+  made text and decoded a quarter megabyte at a time (`threetears.core.backends.json_in_turns.loads_in_turns`), with
+  `json.loads`' answer and, for a reply that is not JSON, its exact error. A keyed read now holds the loop 1.6 ms, a
+  refill 2.0 ms.
+- A returning delete's restated keys, and a commit's enrollments a restatement replaced, were freed whole by whichever
+  thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
+  settle. A key-led delete's per-column grouping is let go of a slice at a time
+  (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
+- A settle's change records were made on a thread that took no turns (35-45 ms), and a shared advance's records were
+  freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and let go of off the loop:
+  5 ms held now.
+
+Rows, values, order and errors are unchanged. Part of #1374.
+
 ### web: @3tears/web-suggest, suggestions while typing (a pre-release)
 
 **Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
