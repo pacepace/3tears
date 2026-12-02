@@ -39,6 +39,21 @@ Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, whi
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
 merges into `develop`. CI runs everything on every PR as well.
 
+**Test evidence without a second run.** A unit-suite run on the pool writes its JUnit report to
+`.prawduct/.test-report.xml`, and testament writes a scope record beside it. The record says `full`
+when the run was the whole unit suite (a bare `./scripts/test.sh`, and so `check-all.sh`): the
+manifest marks that suite `in_full_run`, since the integration and timing suites are gates of their
+own. Anything narrower (a package, files, areas, `-k`, `-m`) is `partial`, with what narrowed it.
+After a whole run, record it instead of running the suite again, before you run anything else:
+
+```bash
+prawduct-hook test-evidence record --from-junit .prawduct/.test-report.xml
+```
+
+The recorder refuses a `partial` record. A local unit-suite run writes no report and takes away the
+earlier one, and so does a run whose arguments name their own report; a run of another suite
+leaves it alone. A run that reaches no result leaves none.
+
 `check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
 extra on exactly the mcp and fastmcp floors they declare, overlaid on the locked environment; 3tears
@@ -77,8 +92,8 @@ tests. pytest-split cuts evals into eight runs of about equal recorded duration,
 only cost balance, never a test.
 
 Where `testament` is installed (outside CI), `test.sh` hands the run to its
-runners instead (testament 0.45.1 or later: an older client refuses the manifest's
-`fallback` key and runs nothing; upgrade with
+runners instead (testament 0.86.0 or later: an older client refuses the manifest's
+`in_full_run` key, so `test.sh` checks the version before anything runs and exits 2 naming it; upgrade with
 `uv tool install --force --python 3.14 git+ssh://git@github.com/brookstalley/testament@v<version>`,
 where `testament status --json` names the pool's `coordinator_version`), and none of the above applies. Testament distributes the tests itself, and a run
 there leaves out the integration and `loop_timing` tests, and the `docker` and `secrets` ones
@@ -116,7 +131,8 @@ pool. Testament names the cause:
   the pool;
 - `machine_not_set_up`: this machine has no key; `unauthorized` or `revoked`: its key was revoked;
 - `bad_manifest` with "a key it doesn't know may need a newer one": this machine's testament is
-  older than 0.45.1.
+  older than the manifest needs. `test.sh` refuses one older than 0.86.0 itself, before it runs
+  anything ("this repo needs 0.86.0 or later"), so this means a key newer still.
 
 `testament run --probe` and `testament status` say whether the pool answers.
 
@@ -158,7 +174,7 @@ to the shards or a GitHub runner: with the pool down a release waits for it (`do
   `TESTAMENT_OFF_REASON="no pool here" ./scripts/ci-unit-tests.sh`, and the rest of `check-all.sh`'s
   steps by hand (`lint.sh`, `typecheck.sh`, `test-mcp-floor.sh -q`, `test-otel-floor.sh -q`,
   `test-sidecar.sh`).
-- With testament installed but not enrolled, holding a revoked key, or older than 0.45.1, every
+- With testament installed but not enrolled, holding a revoked key, or older than 0.86.0, every
   run exits 2. Run named files with `TESTAMENT=off TESTAMENT_OFF_REASON="..."`, or upgrade (above)
   and enrol (`testament login --console <the pool's console address>`).
 

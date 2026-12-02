@@ -48,9 +48,11 @@ default_selection = ["{_SUITE_FILE}", "{_SUITE_DIR}/"]
 
 #: a stand-in executable: appends one line to ``calls``, its name and then each argument tab-separated, and one
 #: to ``gates``, its name and then every variable it was given named like one of test.sh's environment gates
-#: (starting RECORD, TAVILY or THREETEARS_LIVE); then exits ``code``
+#: (starting RECORD, TAVILY or THREETEARS_LIVE); then exits ``code``. Asked ``--version``, it answers as a testament
+#: test.sh accepts (0.86.0) and records nothing: test.sh's version check is not a run
 _RECORDER = (
     "#!/bin/sh\n"
+    'if [ "$1" = "--version" ]; then echo "testament 0.86.0"; exit 0; fi\n'
     '{{ printf "%s" "$(basename "$0")"; printf "\\t%s" "$@"; printf "\\n"; }} >> "{calls}"\n'
     '{{ printf "%s" "$(basename "$0")"; for gate in $(env | cut -d= -f1 | grep -E "^(RECORD|TAVILY|THREETEARS_LIVE)" | sort); do printf "\\t%s" "$gate"; done; printf "\\n"; }} >> "{gates}"\n'
     "exit {code}\n"
@@ -613,10 +615,11 @@ exclusive = true
 """
 )
 
-#: a ``testament`` stand-in that records each call as ``_RECORDER`` does and exits ``{timing}`` for the timing suite's
+#: a ``testament`` stand-in that answers ``--version`` and records each call as ``_RECORDER`` does, and exits ``{timing}`` for the timing suite's
 #: run and ``{suite}`` for any other
 _SUITE_RECORDER = (
     "#!/bin/sh\n"
+    'if [ "$1" = "--version" ]; then echo "testament 0.86.0"; exit 0; fi\n'
     '{{ printf "%s" "$(basename "$0")"; printf "\\t%s" "$@"; printf "\\n"; }} >> "{calls}"\n'
     'case " $* " in *" integration_timing "*) exit {timing} ;; esac\n'
     "exit {suite}\n"
@@ -781,10 +784,11 @@ exclusive = true
 #: the four suites a whole run sends to the pool, in order
 _YUGABYTE_ORDER = ["integration", "integration_timing", "integration_yugabyte", "integration_yugabyte_timing"]
 
-#: a ``testament`` stand-in that records each call as ``_RECORDER`` does and exits the status given for the suite it
+#: a ``testament`` stand-in that answers ``--version`` and records each call as ``_RECORDER`` does, and exits the status given for the suite it
 #: is sent (``--suite <name>``)
 _PER_SUITE_RECORDER = (
     "#!/bin/sh\n"
+    'if [ "$1" = "--version" ]; then echo "testament 0.86.0"; exit 0; fi\n'
     '{{ printf "%s" "$(basename "$0")"; printf "\\t%s" "$@"; printf "\\n"; }} >> "{calls}"\n'
     'case " $* " in\n'
     '  *" integration_yugabyte_timing "*) exit {yugabyte_timing} ;;\n'

@@ -70,6 +70,11 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets"]
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
+# The unit suite alone is the project's full run: the integration and timing suites are gates of their own
+# (test-integration.sh, CI's serial loop_timing job). So a whole run of this suite, `--junit-xml` given, writes a
+# `full` scope record beside its report, which prawduct's evidence recorder ingests; without the key a run of one
+# suite reads `partial`. Needs testament 0.86.0 or later, which scripts/test.sh checks before any run.
+in_full_run = true
 
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no

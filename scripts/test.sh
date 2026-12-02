@@ -24,6 +24,32 @@ cd "$REPO_ROOT"
 # Runs go to the testament pool where testament is installed (see below). To run locally anyway,
 # say why: TESTAMENT=off TESTAMENT_OFF_REASON="debugging under pdb" ./scripts/test.sh core
 
+# A testament on PATH must be 0.86.0 or later: .testament.toml marks its unit suite `in_full_run`, a key an older
+# client refuses, so every run of an older one would end in "bad manifest". It fails here instead, before anything
+# runs, whichever route this run would take, and says how to upgrade. No testament on PATH is fine: runs go local.
+TESTAMENT_MIN="0.86.0"
+
+# version_at_least <have> <need>: whether dotted version <have> is <need> or later
+version_at_least() {
+    local IFS=.
+    local -a have=($1) need=($2)
+    local i
+    for i in 0 1 2; do
+        if ((10#${have[i]:-0} > 10#${need[i]:-0})); then return 0; fi
+        if ((10#${have[i]:-0} < 10#${need[i]:-0})); then return 1; fi
+    done
+    return 0
+}
+
+if command -v testament >/dev/null 2>&1; then
+    testament_version="$(testament --version 2>/dev/null | sed -n 's/^testament \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)" ||
+        testament_version=""
+    if [ -z "$testament_version" ] || ! version_at_least "$testament_version" "$TESTAMENT_MIN"; then
+        echo "test.sh: the testament on PATH ($(command -v testament)) is ${testament_version:-of a version it would not say}, and this repo needs ${TESTAMENT_MIN} or later: an older one refuses .testament.toml. Nothing ran. Upgrade it (docs/testing.md: uv tool install --force --python 3.14 git+ssh://git@github.com/brookstalley/testament@v<version>), or take it off PATH to run locally." >&2
+        exit 2
+    fi
+fi
+
 PACKAGE=""
 EXTRA_ARGS=()
 
@@ -207,7 +233,29 @@ if [ ${#TEST_PATHS[@]} -gt 0 ]; then
         [[ "${path%%::*}" == *.py ]] || only_files=""
     done
 fi
-#
+
+# A unit-suite run on the pool writes its JUnit report here, for `prawduct-hook test-evidence record --from-junit
+# .prawduct/.test-report.xml`, and testament writes the scope record beside it: `full` for the whole unit suite (the
+# manifest's `in_full_run`), `partial` with its reason for anything narrower, and neither when the run reaches no
+# result. A unit-suite run that writes no report of its own (a local one, or one whose arguments name their own
+# report) takes away an earlier run's, so that never stands in for it. Another suite leaves the unit suite's alone.
+# Relative to the repo root, where this script runs (`cd "$REPO_ROOT"` above): testament records it absolute.
+REPORT=".prawduct/.test-report.xml"
+own_report=""
+for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
+    case "$arg" in
+        --junit-xml | --junit-xml=* | --junitxml | --junitxml=*) own_report=1 ;;
+    esac
+done
+retire_report() {
+    [ "$SUITE" = "default" ] || return 0
+    rm -f "$REPORT" "$REPORT.scope.json"
+}
+JUNIT_ARGS=()
+if [ "$SUITE" = "default" ] && [ -z "$own_report" ]; then
+    JUNIT_ARGS=(--junit-xml "$REPORT")
+fi
+
 # Anything else goes to the pool. TESTAMENT=off takes it local only with a stated reason
 # (TESTAMENT_OFF_REASON), because an unexplained local run is usually a slow run that need not be:
 # the usual cause was a single-file run that went to the pool as the whole package.
@@ -236,6 +284,7 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
         exit 2
     fi
     echo "test.sh: running locally, not via testament: ${needs_local_process} needs one local pytest process or this terminal, and the run names only test files" >&2
+    retire_report
     exec uv run pytest ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}
 fi
 if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}" != "off" ] && [ -z "$local_only" ]; then
@@ -245,9 +294,10 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
         echo "test.sh: via testament, pool only, suite ${SUITE} (if the pool is down: docs/testing.md, \"When the pool is down\")" >&2
     fi
     pool_status=0
+    [ ${#JUNIT_ARGS[@]} -gt 0 ] || retire_report
     if [ -n "$PACKAGE" ] && [ ${#TEST_PATHS[@]} -eq 0 ]; then
-        testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} ||
-            pool_status=$?
+        testament run --suite "$SUITE" ${JUNIT_ARGS+"${JUNIT_ARGS[@]}"} ${AREA_ARGS+"${AREA_ARGS[@]}"} -- "$TEST_PATH" \
+            ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?
         if [ "$SUITE" = "default" ]; then
             # a package's loop_timing tests run in their own suite (.testament.toml), alone on a quiet runner; a pool
             # with none quiet ends it 75, not measured, which this script answers as no verdict (2), never a red
@@ -262,7 +312,8 @@ if command -v testament >/dev/null 2>&1 && [ -z "${CI:-}" ] && [ "${TESTAMENT:-}
             fi
         fi
     else
-        testament run --suite "$SUITE" ${AREA_ARGS+"${AREA_ARGS[@]}"} -- ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?
+        testament run --suite "$SUITE" ${JUNIT_ARGS+"${JUNIT_ARGS[@]}"} ${AREA_ARGS+"${AREA_ARGS[@]}"} -- \
+            ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"} || pool_status=$?
     fi
     # testament gave no verdict on the tests when the pool, the machine or the manifest stopped it.
     # From testament 0.46 a pool that couldn't serve the run (coordinator_unreachable, no_runner,
@@ -295,6 +346,7 @@ if [ "$SUITE" != "default" ]; then
     exit 2
 fi
 
+retire_report
 if [ ${#TEST_PATHS[@]} -gt 0 ]; then
     # the caller named its tests: run exactly those, serially, as a single-package run does
     uv run pytest ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}

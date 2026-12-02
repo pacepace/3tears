@@ -30,12 +30,23 @@ _SCRIPT = _REPO_ROOT / "scripts" / "test.sh"
 
 _EVALS_FILE = "packages/evals/tests/test_transport.py"
 
-#: how every pool run starts: the manifest's unit suite, named, so a manifest with more suites leaves it the unit suite
-_POOL = ["testament", "run", "--suite", "default"]
+#: where a unit-suite pool run asks testament to write its JUnit report, relative to the repo root
+_REPORT = ".prawduct/.test-report.xml"
+
+#: how every unit-suite pool run starts: the manifest's unit suite, named, so a manifest with more suites leaves it the
+#: unit suite, and the report the evidence recorder ingests
+_POOL = ["testament", "run", "--suite", "default", "--junit-xml", _REPORT]
 
 #: a stand-in executable: appends its own name and then each argument, one per line, and a line ending the call,
 #: and exits ``code``
 _RECORDER = '#!/bin/sh\n{{ basename "$0"; printf "%s\\n" "$@"; echo "{end}"; }} >> "{calls}"\nexit {code}\n'
+
+#: the ``testament`` stand-in: answers ``--version`` with ``version`` (unrecorded, as the script's version check is not
+#: a run), and records any other call as ``_RECORDER`` does
+_TESTAMENT = (
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then printf "%s\\n" "{version}"; exit 0; fi\n'
+    '{{ basename "$0"; printf "%s\\n" "$@"; echo "{end}"; }} >> "{calls}"\nexit {code}\n'
+)
 
 #: the line a stand-in ends each recorded call with
 _END_OF_CALL = "--end-of-call--"
@@ -95,6 +106,7 @@ def _run(
     testament: bool = True,
     env: dict[str, str] | None = None,
     testament_exit: int = 0,
+    testament_version: str = "testament 0.86.0",
 ) -> _Run:
     """Run the staged script with recording stand-ins for ``uv`` and, optionally, ``testament``.
 
@@ -108,6 +120,8 @@ def _run(
     :ptype env: dict[str, str] | None
     :param testament_exit: the exit status the ``testament`` stand-in returns
     :ptype testament_exit: int
+    :param testament_version: what the ``testament`` stand-in prints for ``--version``
+    :ptype testament_version: str
     :return: what the run did
     :rtype: _Run
     """
@@ -117,9 +131,11 @@ def _run(
     calls.unlink(missing_ok=True)
     for name in ("uv", "testament") if testament else ("uv",):
         stand_in = bin_dir / name
-        stand_in.write_text(
-            _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
-        )
+        if name == "testament":
+            script = _TESTAMENT.format(version=testament_version, calls=calls, end=_END_OF_CALL, code=testament_exit)
+        else:
+            script = _RECORDER.format(calls=calls, end=_END_OF_CALL, code=0)
+        stand_in.write_text(script)
         stand_in.chmod(0o755)
     result = subprocess.run(
         ["bash", str(repo / "scripts" / "test.sh"), *args],
@@ -384,7 +400,7 @@ class TestAPackageWithOnlyFlagsRunsTheWholePackage:
         :rtype: None
         """
         run = _run(repo, ["core", "-k", "lease", "nonexistent_test.py"])
-        assert run.argv[:6] == [*_POOL, "--", "packages/core/tests/"]
+        assert run.argv[: len(_POOL) + 2] == [*_POOL, "--", "packages/core/tests/"]
 
 
 class TestAnOptionsValueIsNotATestPath:
@@ -947,3 +963,193 @@ class TestWhenThePoolGivesNoVerdict:
         banner = run.stderr.strip().splitlines()[0]
         assert banner.startswith("test.sh: via testament, pool only")
         assert "When the pool is down" in banner and "TESTAMENT=off" not in banner
+
+
+class TestTheTestamentVersion:
+    """a testament on PATH older than 0.86.0 refuses the manifest's ``in_full_run``, so the script stops first."""
+
+    @pytest.mark.parametrize(
+        ("args", "env"),
+        [
+            pytest.param([], {}, id="pool"),
+            pytest.param(["core"], {"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, id="testament-off"),
+            pytest.param(["core"], {"RECORD": "1"}, id="local-only"),
+        ],
+    )
+    @pytest.mark.parametrize("version", ["testament 0.85.9", "testament 0.9.0", "testament 0.45.1"])
+    def test_an_older_testament_fails_loudly_and_runs_nothing(
+        self, repo: Path, args: list[str], env: dict[str, str], version: str
+    ) -> None:
+        """exit 2, before any route runs, naming the version found, the one needed and how to upgrade.
+
+        ``0.9.0`` is later than ``0.86.0`` read as text: the comparison is by number.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param args: the script's arguments
+        :ptype args: list[str]
+        :param env: extra environment for the run
+        :ptype env: dict[str, str]
+        :param version: what ``testament --version`` prints
+        :ptype version: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, args, env=env, testament_version=version)
+        assert run.returncode == 2
+        assert run.calls == ()
+        found = version.removeprefix("testament ")
+        assert f"is {found}, and this repo needs 0.86.0 or later" in run.stderr
+        assert "uv tool install --force" in run.stderr
+
+    @pytest.mark.parametrize("version", ["", "testament", "testament dev", "something else 1.2.3"])
+    def test_a_testament_that_names_no_version_fails_loudly(self, repo: Path, version: str) -> None:
+        """a version the script cannot read is not taken for a new enough one.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param version: what ``testament --version`` prints
+        :ptype version: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, [], testament_version=version)
+        assert run.returncode == 2
+        assert run.calls == ()
+        assert "of a version it would not say" in run.stderr
+
+    @pytest.mark.parametrize(
+        "version", ["testament 0.86.0", "testament 0.86.1", "testament 0.100.0", "testament 1.0.0"]
+    )
+    def test_0_86_0_or_later_runs(self, repo: Path, version: str) -> None:
+        """``0.100.0`` is earlier than ``0.86.0`` read as text: the comparison is by number.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param version: what ``testament --version`` prints
+        :ptype version: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["--not-area", "evals"], testament_version=version)
+        assert run.returncode == 0, run.stderr
+        assert run.argv == [*_POOL, "--not-area", "evals", "--"]
+
+    def test_no_testament_runs_locally(self, repo: Path) -> None:
+        """with none on PATH there is nothing to check: the run goes local, as it always has.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core"], testament=False)
+        assert run.returncode == 0, run.stderr
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/"]
+
+
+class TestTheUnitSuiteReport:
+    """a unit-suite pool run leaves its report for the evidence recorder; nothing else leaves one that stands in."""
+
+    @staticmethod
+    def _earlier_report(repo: Path) -> tuple[Path, Path]:
+        """An earlier run's report and its scope record, as testament leaves them.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: the report and its scope record
+        :rtype: tuple[Path, Path]
+        """
+        report = repo / _REPORT
+        report.parent.mkdir(exist_ok=True)
+        report.write_text("<testsuites/>\n")
+        scope = report.with_name(report.name + ".scope.json")
+        scope.write_text('{"v": 1, "scope": "full"}\n')
+        return report, scope
+
+    def test_a_package_run_asks_for_the_report_on_its_unit_run_only(self, repo: Path) -> None:
+        """the package's unit run names the report (testament records it ``partial``); its loop_timing run doesn't.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core"])
+        assert run.returncode == 0, run.stderr
+        assert run.calls == (
+            (*_POOL, "--", "packages/core/tests/"),
+            ("testament", "run", "--suite", "loop_timing", "--", "packages/core/tests/"),
+        )
+
+    @pytest.mark.parametrize("flag", [["--junit-xml", "mine.xml"], ["--junit-xml=mine.xml"], ["--junitxml=mine.xml"]])
+    def test_a_run_naming_its_own_report_takes_away_the_earlier_one(self, repo: Path, flag: list[str]) -> None:
+        """the caller's report is the one this run writes, so the earlier one at the recorder's path goes.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param flag: the caller's own report option
+        :ptype flag: list[str]
+        :return: nothing
+        :rtype: None
+        """
+        report, scope = self._earlier_report(repo)
+        run = _run(repo, ["--not-area", "evals", *flag])
+        assert run.returncode == 0, run.stderr
+        assert run.argv == ["testament", "run", "--suite", "default", "--not-area", "evals", "--", *flag]
+        assert not report.exists() and not scope.exists()
+
+    @pytest.mark.parametrize(
+        ("args", "env", "testament"),
+        [
+            pytest.param(["core"], {}, False, id="no-testament"),
+            pytest.param(["core"], {"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="testament-off"),
+            pytest.param([], {"RECORD": "1"}, True, id="local-only"),
+            pytest.param(["evals", _EVALS_FILE, "-x"], {}, True, id="needs-local-process"),
+        ],
+    )
+    def test_a_local_run_takes_away_the_earlier_report(
+        self, repo: Path, args: list[str], env: dict[str, str], testament: bool
+    ) -> None:
+        """a local run writes no report, so an earlier pool run's no longer stands for the latest.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param args: the script's arguments
+        :ptype args: list[str]
+        :param env: extra environment for the run
+        :ptype env: dict[str, str]
+        :param testament: whether a ``testament`` is on PATH
+        :ptype testament: bool
+        :return: nothing
+        :rtype: None
+        """
+        report, scope = self._earlier_report(repo)
+        run = _run(repo, args, testament=testament, env=env)
+        assert run.returncode == 0, run.stderr
+        assert run.argv[:3] == ["uv", "run", "pytest"]
+        assert not report.exists() and not scope.exists()
+
+    def test_another_suite_leaves_the_unit_suite_s_report_alone(self, repo: Path) -> None:
+        """an integration run selects none of the unit suite: it asks for no report and keeps the earlier one.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        report, scope = self._earlier_report(repo)
+        run = _run(repo, ["--suite", "integration"])
+        assert run.returncode == 0, run.stderr
+        assert run.argv == ["testament", "run", "--suite", "integration", "--"]
+        assert report.exists() and scope.exists()
+
+    def test_the_manifest_makes_the_unit_suite_the_full_run(self) -> None:
+        """``in_full_run`` on the unit suite alone, so testament records a whole unit-suite run ``full``.
+
+        :return: nothing
+        :rtype: None
+        """
+        manifest = tomllib.loads((_REPO_ROOT / ".testament.toml").read_text())
+        in_full_run = [name for name, suite in manifest["suites"].items() if suite.get("in_full_run")]
+        assert in_full_run == ["default"]
