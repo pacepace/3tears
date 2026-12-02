@@ -229,6 +229,7 @@ async def rotate_refresh_token(
     access_ttl: timedelta = DEFAULT_ACCESS_TTL,
     refresh_ttl: timedelta = DEFAULT_REFRESH_TTL,
     now: datetime | None = None,
+    entropy: Callable[[int], bytes] | None = None,
 ) -> TokenPair:
     """Exchange a refresh token for a new pair, invalidating the one presented.
 
@@ -275,9 +276,16 @@ async def rotate_refresh_token(
     :ptype refresh_ttl: timedelta
     :param now: injectable clock.
     :ptype now: datetime | None
+    :param entropy: the random-bytes source for the new pair's ``jti`` values, handed to
+        :func:`~threetears.iam.tokens.mint_token_pair`; with ``now`` it leaves the mint no clock
+        read or random draw of its own. The stdlib's uuid7 by default.
+    :ptype entropy: Callable[[int], bytes] | None
     :return: the new pair.
     :rtype: TokenPair
     :raises RotationError: on any failure. The caller must treat it as "re-authenticate".
+    :raises TokenError: ``entropy`` is broken (wrong byte count, or the same bytes twice). That is
+        the deployment's bug, not the holder's, so it is not dressed as a rotation outcome -- and
+        it surfaces after redemption, so the presented token is spent.
     """
     moment = now or datetime.now(UTC)
 
@@ -345,6 +353,7 @@ async def rotate_refresh_token(
         access_ttl=access_ttl,
         refresh_ttl=refresh_ttl,
         now=moment,
+        entropy=entropy,
     )
     if replay_grace is not None:
         # Filed under the jti just REDEEMED -- the one a lost reply leaves the client still

@@ -1,0 +1,135 @@
+"""
+the pieces around the broker: the request tables' migration, a conversation's yolo switch, the
+timeout dispatch, the NATS bodies, typed words and answer shapes.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import uuid7
+
+import pytest
+
+from threetears.conversations import Conversation
+from threetears.conversations.requests import (
+    Address,
+    AnswerShape,
+    AnswerShapeType,
+    ConversationRequestsCollection,
+    RequestAnswersCollection,
+    RequestDeliveriesCollection,
+    RequestRefused,
+    read_yes_no,
+    register_requests,
+)
+from threetears.core.data.migrations import MigrationRunner, MigrationScope
+
+
+class _RecordingStore:
+    """keeps every statement a migration function executes."""
+
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.executed.append(" ".join(sql.split()))
+        return "OK"
+
+
+class TestRequestTablesMigration:
+    """the request tables are their own migration package, placed in the scope the consumer picks."""
+
+    def test_registers_in_either_scope(self) -> None:
+        agent = register_requests(MigrationRunner())
+        assert agent.name == "conversation_requests" and agent.scope is MigrationScope.AGENT
+        assert agent.depends_on == ()
+        platform = register_requests(MigrationRunner(), scope=MigrationScope.PLATFORM)
+        assert platform.scope is MigrationScope.PLATFORM
+        assert set(platform.versions) == {1, 2, 3}
+
+    @pytest.mark.asyncio
+    async def test_v002_adds_the_life_columns_idempotently(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[2](store)  # type: ignore[arg-type]
+        assert store.executed and all("ADD COLUMN IF NOT EXISTS" in sql for sql in store.executed)
+        joined = "\n".join(store.executed)
+        for column in ("revision", "closers", "closed_by", "date_closed", "close_note"):
+            assert f"conversation_requests ADD COLUMN IF NOT EXISTS {column} " in joined
+        assert "conversation_request_answers ADD COLUMN IF NOT EXISTS revision " in joined
+        assert "conversation_request_answers ADD COLUMN IF NOT EXISTS details " in joined
+
+    @pytest.mark.asyncio
+    async def test_v003_adds_the_listing_indexes_idempotently(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[3](store)  # type: ignore[arg-type]
+        assert store.executed and all("CREATE INDEX IF NOT EXISTS" in sql for sql in store.executed)
+        joined = "\n".join(store.executed)
+        for index in (
+            "idx_conv_requests_addressed",
+            "idx_conv_request_deliveries_pending",
+            "idx_conv_request_deliveries_unread",
+        ):
+            assert index in joined
+
+    @pytest.mark.asyncio
+    async def test_creates_three_tables_idempotently_and_unqualified(self) -> None:
+        store = _RecordingStore()
+        await register_requests(MigrationRunner()).versions[1](store)  # type: ignore[arg-type]
+        creates = [sql for sql in store.executed if "CREATE " in sql]
+        assert len(creates) == 6
+        assert all("IF NOT EXISTS" in sql for sql in creates)
+        joined = "\n".join(store.executed)
+        for table in ("conversation_requests", "conversation_request_answers", "conversation_request_deliveries"):
+            assert f"CREATE TABLE IF NOT EXISTS {table} (" in joined
+        assert "PRIMARY KEY (customer_id, request_id)" in joined
+        assert "PRIMARY KEY (customer_id, request_id, answer_id)" in joined
+        assert "PRIMARY KEY (customer_id, request_id, recipient)" in joined
+        assert "REFERENCES" not in joined
+
+    @pytest.mark.asyncio
+    async def test_the_collections_declare_every_created_column(self) -> None:
+        store = _RecordingStore()
+        package = register_requests(MigrationRunner())
+        for version in sorted(package.versions):
+            await package.versions[version](store)  # type: ignore[arg-type]
+        joined = "\n".join(store.executed)
+        for collection in (ConversationRequestsCollection, RequestAnswersCollection, RequestDeliveriesCollection):
+            for column in collection.schema.columns:
+                assert f" {column.name} " in joined, column.name
+
+
+class TestConversationYolo:
+    """the switch is stored with the conversation: who turned it on, and when."""
+
+    def test_on_and_off(self) -> None:
+        conversation = Conversation({"conversation_id": uuid7(), "agent_id": uuid7()})
+        assert not conversation.yolo.on
+        owner = Address.user(uuid7())
+        conversation.turn_yolo_on(owner)
+        assert conversation.yolo.on and conversation.yolo.by == owner
+        assert conversation.yolo_since is not None
+        conversation.turn_yolo_off()
+        assert conversation.yolo_by is None and conversation.yolo_since is None
+        assert not conversation.yolo.on
+
+
+class TestWordsAndShapes:
+    """typed words read strictly; an answer must fit its shape."""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [("Approve.", True), ("ok, go", True), ("no!", False), ("yes no", None), ("maybe", None), ("", None)],
+    )
+    def test_read_yes_no(self, text: str, expected: bool | None) -> None:
+        assert read_yes_no(text) is expected
+
+    def test_shapes(self) -> None:
+        pick = AnswerShape(type=AnswerShapeType.PICK, choices=("a", "b", "c"), min_picks=1, max_picks=2)
+        assert pick.check_value(["a", "c"]) == ["a", "c"]
+        with pytest.raises(RequestRefused, match="answer_does_not_fit"):
+            pick.check_value(["a", "b", "c"])
+        with pytest.raises(RequestRefused, match="bad_answer_shape"):
+            AnswerShape(type=AnswerShapeType.CHOOSE_ONE, choices=("only",))
+        text = AnswerShape(type=AnswerShapeType.TEXT, max_length=3)
+        assert text.check_value("  hello ") == "hel"
+        assert AnswerShape.from_json(pick.to_json()) == pick

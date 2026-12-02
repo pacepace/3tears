@@ -32,6 +32,8 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Final
 
 import httpx
@@ -141,7 +143,8 @@ class OidcDiscoveryClient:
         :ptype client: httpx.AsyncClient
         """
         self._client = client
-        self._cache: dict[str, OidcProviderMetadata] = {}
+        # a read-only snapshot per issuer, replaced whole: discover() awaits, so a reader never sees it change
+        self._cache: Mapping[str, OidcProviderMetadata] = MappingProxyType({})
 
     async def discover(self, issuer: str) -> OidcProviderMetadata:
         """Resolve ``issuer``'s metadata, from cache when already fetched.
@@ -190,7 +193,7 @@ class OidcDiscoveryClient:
             )
         except KeyError as exc:
             raise OidcError(f"oidc discovery document is missing {exc.args[0]!r}.") from None
-        self._cache[issuer] = metadata
+        self._cache = MappingProxyType({**self._cache, issuer: metadata})
         return metadata
 
     def forget(self, issuer: str) -> None:
@@ -199,7 +202,7 @@ class OidcDiscoveryClient:
         The escape hatch for key rotation: a verifier that fails on an unknown ``kid`` can
         call this and retry once, rather than waiting for a restart.
         """
-        self._cache.pop(issuer, None)
+        self._cache = MappingProxyType({held: kept for held, kept in self._cache.items() if held != issuer})
 
 
 def verify_id_token(
@@ -210,6 +213,7 @@ def verify_id_token(
     audience: str,
     algorithms: Sequence[str] = DEFAULT_SIGNING_ALGORITHMS,
     clock_skew_seconds: int = 60,
+    now: datetime | None = None,
 ) -> Mapping[str, Any]:
     """Verify an ``id_token``'s signature, issuer, audience, and expiry.
 
@@ -229,6 +233,9 @@ def verify_id_token(
     :ptype algorithms: Sequence[str]
     :param clock_skew_seconds: leeway on expiry.
     :ptype clock_skew_seconds: int
+    :param now: the instant ``exp``, ``nbf`` and ``iat`` are judged at; the current time by
+        default. Supplied, verification reads no clock.
+    :ptype now: datetime | None
     :return: the verified claims.
     :rtype: Mapping[str, Any]
     :raises OidcTokenError: on any failure, with ``reason`` naming which check it was.
@@ -252,7 +259,7 @@ def verify_id_token(
         raise OidcTokenError(f"id_token could not be decoded ({type(exc).__name__}).", reason="signature") from exc
 
     registry = jose_jwt.JWTClaimsRegistry(
-        now=int(time.time()),
+        now=int(time.time()) if now is None else int(now.timestamp()),
         leeway=clock_skew_seconds,
         iss={"essential": True, "value": issuer},
         aud={"essential": True, "value": audience},

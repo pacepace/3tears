@@ -102,6 +102,7 @@ async def _running_registry(
     version: str | None,
     heartbeat_timeout: float | None = None,
     catalog: dict[str, bytes] | None = None,
+    namespace: str | None = None,
 ) -> AsyncIterator[tuple[RegistryServer, int]]:
     """a registry started through ``serve()``, yielded once its health listener answers.
 
@@ -119,12 +120,14 @@ async def _running_registry(
     :ptype heartbeat_timeout: float | None
     :param catalog: catalog entries the bucket holds before the registry starts, by KV key
     :ptype catalog: dict[str, bytes] | None
+    :param namespace: the subject namespace the registry serves; a fresh one when None
+    :ptype namespace: str | None
     :return: the serving registry and its health port
     :rtype: AsyncIterator[tuple[RegistryServer, int]]
     """
     seed = base64.urlsafe_b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
     monkeypatch.setenv("THREETEARS_PROXY_ASSERTION_SIGNING_KEY", seed)
-    namespace = f"lifecycle{uuid7().hex[-12:]}"
+    namespace = namespace if namespace is not None else f"lifecycle{uuid7().hex[-12:]}"
     async with await NatsClient.connect(
         nats_url=nats_url, nats_subject_namespace=namespace, client_name="bucket-declarer"
     ) as declarer:
@@ -132,7 +135,7 @@ async def _running_registry(
         if catalog:
             # as the registry declares its catalog bucket (catalog_persistence.catalog_bucket)
             persisted = await declarer.ensure_kv_bucket(
-                name=f"tool_catalog_{namespace}", storage="file", history=1, direct=True, prefix_namespace=False
+                name=f"tool_catalog_{namespace}", storage="memory", history=1, direct=True, prefix_namespace=False
             )
             for key, value in catalog.items():
                 await persisted.put(key=key, value=value)
@@ -204,6 +207,34 @@ class TestTheRunningRegistryNamesItsVersion:
         status, body = live
         assert status == 200
         assert body["version"] is None
+
+
+class TestTheRegistryDeclaresTheToolEventsStream:
+    """the stream every tool pod's own events are captured by exists once the registry serves."""
+
+    async def test_the_stream_captures_the_family_for_the_operators_age(
+        self, nats_container: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """declared over ``{ns}.tools.events.>`` with the max age and bytes the operator set.
+
+        :param nats_container: the bus
+        :ptype nats_container: str
+        :param monkeypatch: pytest monkeypatch fixture
+        :ptype monkeypatch: pytest.MonkeyPatch
+        :return: nothing
+        :rtype: None
+        """
+        monkeypatch.setenv("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE", "3600")
+        monkeypatch.setenv("THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES", "1048576")
+        namespace = f"lifecycle{uuid7().hex[-12:]}"
+        async with _running_registry(nats_container, monkeypatch, version=None, namespace=namespace):
+            async with await NatsClient.connect(
+                nats_url=nats_container, nats_subject_namespace=namespace, client_name="stream-reader"
+            ) as reader:
+                info = await reader.raw.jetstream().stream_info(f"{namespace}-tool-events")
+        assert info.config.subjects == [f"{namespace}.tools.events.>"]
+        assert info.config.max_age == 3600
+        assert info.config.max_bytes == 1048576
 
 
 class TestShutdownReleasesTheCollectionRegistry:

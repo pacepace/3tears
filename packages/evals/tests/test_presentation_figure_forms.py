@@ -45,7 +45,8 @@ from threetears.evals.analysis import (
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
-from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell
+from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell, TableColumn
+from threetears.evals.kernel.chart_query import PlanChartKind
 from threetears.evals.analysis.report.figures import SHARE, UNITLESS
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
@@ -57,9 +58,9 @@ from threetears.evals.analysis.report.chart_svg import chart_drawing
 from threetears.evals.analysis.report.html_parts import KIT_JS, grid_html
 from threetears.evals.analysis.report.parts.look import arm_token
 from threetears.evals.analysis.report.svg import interval_glyph_svg
-from threetears.evals.analysis.report_arms import fact_arms
+from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.report.input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.kernel.numbers import MoneyForm, money_form
 from threetears.evals.kernel.report_doc import ReportDoc, ReportFinding
@@ -111,6 +112,7 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Rung]
                 (runnable,) = load_evals(copy / file)
             else:
                 runnable = getattr(load(copy / file, Path(file).stem, monkeypatch), attribute)
+            assert isinstance(runnable, Eval), runnable
             result = asyncio.run(runnable.run(store=":memory:"))
         replayed[name] = _Rung(result=result, page=result.page)
     yield replayed
@@ -409,9 +411,9 @@ def test_the_line_under_a_matrix_names_the_columns_each_range_is_drawn_for() -> 
         title="solo by aspect",
         shared_scale=True,
         columns=[
-            {"key": "aspect", "header": "Aspect"},
-            *({"key": key, "header": header} for key, header, _ in columns),
-        ],  # type: ignore[list-item]
+            TableColumn(key="aspect", header="Aspect"),
+            *(TableColumn(key=key, header=header) for key, header, _ in columns),
+        ],
         order="aspect by aspect",
         rows=[{"aspect": TableCell(value="research"), **{key: cell for key, _, cell in columns}}],
         total_rows=1,
@@ -439,9 +441,9 @@ def _quality_scorecard(*cells: tuple[str, str, TableCell]) -> TableBlock:
         title="deepseek-v4.1-flash by aspect",
         shared_scale=True,
         columns=[
-            {"key": "aspect", "header": "Aspect"},
-            *({"key": key, "header": header} for key, header, _ in cells),
-        ],  # type: ignore[list-item]
+            TableColumn(key="aspect", header="Aspect"),
+            *(TableColumn(key=key, header=header) for key, header, _ in cells),
+        ],
         order="aspect by aspect",
         rows=[{"aspect": TableCell(value="Research quality"), **{key: cell for key, _, cell in cells}}],
         total_rows=1,
@@ -606,7 +608,8 @@ def test_a_judged_dimension_drawn_as_a_chart_is_named_with_a_capital_and_keeps_i
     look = block_look(held, fact_arms(held))
     said: list[str] = []
     # A forest draws one unit (the dimension alone); a table holds the dimension beside another.
-    for kind, measures in (("forest", [key]), ("table", [key, "__outcome__"])):
+    kinds: tuple[tuple[PlanChartKind, list[str]], ...] = (("forest", [key]), ("table", [key, "__outcome__"]))
+    for kind, measures in kinds:
         query = ChartQuery.model_validate(
             {
                 "source": "contrasts",
@@ -671,8 +674,8 @@ def test_a_written_page_s_tables_say_an_undecided_reading_in_the_glossary_s_word
 
 def test_a_forest_s_values_table_reads_each_figure_at_its_unit_s_one_precision() -> None:
     """A forest of changes in points prints its values and their intervals' ends at the pass rate's one precision on
-    the page (number policy, rule 1: Kairo's half-width of 3.5 points reads them whole), never at the float's four
-    figures (``-3.010 | -5.815 to +1.136``)."""
+    the page (number policy, rule 1: Kairo's half-width of 3.5 points, a 7-point width, reads them to a tenth under the
+    precision rule, owner ruling 2026-11-14), never at the float's four figures (``-3.010 | -5.815 to +1.136``)."""
     held = ReportInput.model_validate(snapshot_of("prototype5/kairo").report_input)
     look = block_look(held, fact_arms(held))
     spec, faults = complete_chart(
@@ -704,7 +707,7 @@ def test_a_forest_s_values_table_reads_each_figure_at_its_unit_s_one_precision()
     _, rows = values_table(drawn.chart)
     figures = [number for row in rows for cell in row[1:3] for number in re.findall(r"[+-]?\d+\.\d+|[+-]?\d+", cell)]
     places = PageForms.of(held).measure(TRIAL_PASS_NAME, kind="trial").places
-    assert places == 0
+    assert places == 1
     assert figures and all(len(number.partition(".")[2]) == places for number in figures), rows
 
 

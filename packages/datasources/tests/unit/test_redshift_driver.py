@@ -21,7 +21,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-import redshift_connector
+from redshift_connector.error import InterfaceError, ProgrammingError
 
 from threetears.datasources.config import RedshiftConnectionConfig
 from threetears.datasources.drivers import (
@@ -31,6 +31,7 @@ from threetears.datasources.drivers import (
 )
 from threetears.datasources.drivers import redshift_driver as redshift_driver_module
 from threetears.datasources.drivers.redshift_driver import RedshiftDriver
+from threetears.datasources.drivers.sync_bridge import AsyncSyncBridge
 from threetears.datasources.entities import DataSourceType
 
 from .helpers.driver_shims import RedshiftConnectionWithSocket
@@ -71,7 +72,11 @@ def _is_open_setup_stmt(sql: str) -> bool:
 
 #: the privilege test every catalog query applies: the datasource's own user can SELECT the table,
 #: named schema-qualified and quoted so a mixed-case or keyword name resolves to itself
-_SELECTABLE = "has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'SELECT')"
+_SELECTABLE = (
+    "CASE WHEN has_schema_privilege(current_user, table_schema, 'USAGE') "
+    "THEN has_table_privilege(current_user, quote_ident(table_schema) || '.' || quote_ident(table_name), 'SELECT') "
+    "ELSE FALSE END"
+)
 
 #: the error a relation dropped between SVV_TABLES' listing and the privilege check raises
 _UNDEFINED_RELATION = {"S": "ERROR", "C": "42P01", "M": 'relation "s1.doomed" does not exist'}
@@ -199,6 +204,34 @@ async def _fetch_without_a_password(**driver_kwargs: Any) -> None:
         await driver.close()
 
 
+def _signals_its_close(conn: MagicMock) -> threading.Event:
+    """an event ``conn``'s ``close`` sets, on whichever thread calls it.
+
+    the GC-time drain runs on the thread whose collection frees the driver. a bridge worker's
+    collection can free it first, so the close lands on that thread after the test's own
+    ``gc.collect()`` has returned: a test waits on this event rather than asserting at once.
+
+    :param conn: a connection mock from :func:`_build_mock_connection`
+    :ptype conn: MagicMock
+    :return: the event, set by the first close
+    :rtype: threading.Event
+    """
+    closed = threading.Event()
+    conn.close.side_effect = lambda *args, **kwargs: closed.set()
+    return closed
+
+
+async def _wait_for(closed: threading.Event) -> None:
+    """wait, off the loop thread, until ``closed`` is set; fail if the drain never runs.
+
+    :param closed: an event from :func:`_signals_its_close`
+    :ptype closed: threading.Event
+    :return: nothing
+    :rtype: None
+    """
+    assert await asyncio.to_thread(closed.wait, 10.0), "the driver was collected but its cached connection never closed"
+
+
 async def _cache_both(driver: RedshiftDriver, first: MagicMock, second: MagicMock) -> None:
     """put two connections in ``driver``'s cache the way production does: two concurrent queries.
 
@@ -315,7 +348,7 @@ class TestConstruction:
         with patch.object(
             redshift_driver_module,
             "AsyncSyncBridge",
-            wraps=redshift_driver_module.AsyncSyncBridge,
+            wraps=AsyncSyncBridge,
         ) as bridge_cls:
             RedshiftDriver(redshift_config)
         assert bridge_cls.call_args.kwargs["max_workers"] == 2
@@ -343,8 +376,10 @@ class TestConstruction:
             driver = RedshiftDriver(redshift_config)
             await driver.fetch("SELECT 1")
         conn.close.assert_not_called()
+        closed = _signals_its_close(conn)
         del driver
         gc.collect()
+        await _wait_for(closed)
         conn.close.assert_called_once()
 
     @pytest.mark.asyncio
@@ -364,14 +399,11 @@ class TestConstruction:
         c1 = _build_mock_connection()
         c2 = _build_mock_connection()
         await _cache_both(driver, c1, c2)
+        c1_closed, c2_closed = _signals_its_close(c1), _signals_its_close(c2)
         del driver
         gc.collect()
-        # a collection a bridge worker starts can free the driver first, and the drain then runs
-        # on that thread: one run asserted between its two closes, 2 ms before the second
-        for _ in range(500):
-            if c1.close.called and c2.close.called:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_for(c1_closed)
+        await _wait_for(c2_closed)
         c1.close.assert_called_once()
         c2.close.assert_called_once()
 
@@ -1005,6 +1037,27 @@ class TestQueryRouting:
         assert sql.index("CASE WHEN table_type") < sql.index("has_table_privilege(")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["list_tables", "list_columns", "table_hashes"])
+    async def test_the_privilege_test_only_reaches_tables_in_a_schema_the_user_can_use(
+        self, redshift_config: RedshiftConnectionConfig, method: str
+    ) -> None:
+        """``has_table_privilege`` raises ``42501`` on a table in a schema the user has no USAGE on.
+
+        ``SVV_TABLES`` lists such tables anyway, and one row failed the catalog read for every schema
+        in scope. the table check therefore sits inside a ``CASE`` on the schema's USAGE, which answers
+        false instead of raising.
+
+        Flips if: the table check is reached for a schema without USAGE, or the guard moves into an
+        ``AND``, whose operands Redshift may evaluate in any order.
+        """
+        _result, statements = await self._catalog_statements(redshift_config, method, ["s1"])
+        (sql,) = [sql for sql, _binds in statements if "has_table_privilege(" in sql]
+        guard = "CASE WHEN has_schema_privilege(current_user, table_schema, 'USAGE') THEN "
+        assert guard in sql
+        assert sql.index(guard) < sql.index("has_table_privilege(")
+        assert sql.index("has_table_privilege(") < sql.index("ELSE FALSE END")
+
+    @pytest.mark.asyncio
     async def test_list_columns_drops_the_columns_of_a_table_the_user_cannot_select(
         self, redshift_config: RedshiftConnectionConfig
     ) -> None:
@@ -1088,7 +1141,7 @@ class TestQueryRouting:
             last["sql"] = sql
             if "has_table_privilege(" in sql and raised["n"] == 0:
                 raised["n"] += 1
-                raise redshift_connector.ProgrammingError(_UNDEFINED_RELATION)
+                raise ProgrammingError(_UNDEFINED_RELATION)
 
         conn.recorded_cursor.execute.side_effect = execute
         with patch(
@@ -1111,7 +1164,7 @@ class TestQueryRouting:
         def execute(sql: str, *args: Any) -> None:
             if "has_table_privilege(" in sql:
                 attempts["n"] += 1
-                raise redshift_connector.ProgrammingError(_UNDEFINED_RELATION)
+                raise ProgrammingError(_UNDEFINED_RELATION)
 
         conn.recorded_cursor.execute.side_effect = execute
         with patch(
@@ -1119,7 +1172,7 @@ class TestQueryRouting:
             return_value=conn,
         ):
             driver = RedshiftDriver(redshift_config)
-            with pytest.raises(redshift_connector.ProgrammingError):
+            with pytest.raises(ProgrammingError):
                 await driver.table_hashes(["s1"])
         assert attempts["n"] == redshift_driver_module.NAME_RACE_ATTEMPTS
 
@@ -1131,7 +1184,7 @@ class TestQueryRouting:
         def execute(sql: str, *args: Any) -> None:
             if "has_table_privilege(" in sql:
                 attempts["n"] += 1
-                raise redshift_connector.ProgrammingError({"S": "ERROR", "C": "42501", "M": "permission denied"})
+                raise ProgrammingError({"S": "ERROR", "C": "42501", "M": "permission denied"})
 
         conn.recorded_cursor.execute.side_effect = execute
         with patch(
@@ -1139,7 +1192,7 @@ class TestQueryRouting:
             return_value=conn,
         ):
             driver = RedshiftDriver(redshift_config)
-            with pytest.raises(redshift_connector.ProgrammingError):
+            with pytest.raises(ProgrammingError):
                 await driver.list_tables(["s1"])
         assert attempts["n"] == 1
 
@@ -1201,7 +1254,7 @@ class TestQueryRouting:
         def execute(sql: str, *args: Any) -> None:
             statements.append(sql)
             if failing["on"] and "AS digest" in sql:
-                raise redshift_connector.ProgrammingError("cannot cast type boolean to character varying")
+                raise ProgrammingError("cannot cast type boolean to character varying")
 
         conn.recorded_cursor.execute.side_effect = execute
         with patch(
@@ -1211,7 +1264,7 @@ class TestQueryRouting:
             driver = RedshiftDriver(redshift_config)
             await driver.relation_fingerprint("s1.results", ["race", "incumbent"])
             failing["on"] = True
-            with pytest.raises(redshift_connector.ProgrammingError):
+            with pytest.raises(ProgrammingError):
                 await driver.relation_fingerprint("s1.results", ["race", "incumbent"])
             failing["on"] = False
             await driver.relation_fingerprint("s1.results", ["race", "incumbent"])
@@ -1231,7 +1284,7 @@ class TestQueryRouting:
             if "AS digest" in sql:
                 calls["n"] += 1
                 if calls["n"] == 1:
-                    raise redshift_connector.ProgrammingError("relation is being rebuilt")
+                    raise ProgrammingError("relation is being rebuilt")
 
         conn.recorded_cursor.execute.side_effect = execute
         with patch(
@@ -1239,7 +1292,7 @@ class TestQueryRouting:
             return_value=conn,
         ):
             driver = RedshiftDriver(redshift_config)
-            with pytest.raises(redshift_connector.ProgrammingError):
+            with pytest.raises(ProgrammingError):
                 await driver.relation_fingerprint("s1.results", ["race"])
             await driver.relation_fingerprint("s1.results", ["race"])
         assert len([sql for sql in statements if "FROM SVV_COLUMNS" in sql]) == 2
@@ -1302,6 +1355,54 @@ class TestQueryRouting:
             await driver.execute("INSERT INTO t VALUES ($1)", 1)
             conn.commit.assert_called()
 
+    @pytest.mark.asyncio
+    async def test_execute_answers_the_cursors_rowcount(self, redshift_config: RedshiftConnectionConfig) -> None:
+        """Flips if a statement's reported rowcount is not what :meth:`execute` answers."""
+        conn = _build_mock_connection()
+        conn.recorded_cursor.rowcount = 42
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            assert await driver.execute("INSERT INTO t SELECT * FROM u") == 42
+
+    @pytest.mark.asyncio
+    async def test_a_ctas_with_no_rowcount_reads_stl_insert_for_the_sessions_last_query(
+        self, redshift_config: RedshiftConnectionConfig
+    ) -> None:
+        """Flips if a CREATE TABLE AS whose driver reports no rowcount (-1) is answered without Redshift's own
+        record of it, or that record is read other than as the session's last query, before the commit."""
+        conn = _build_mock_connection()
+        cursor = conn.recorded_cursor
+        cursor.rowcount = -1
+        cursor.fetchone.return_value = (1234,)
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            rows = await driver.execute("CREATE TABLE s.t AS SELECT * FROM s.u")
+        assert rows == 1234
+        statements = [c.args[0] for c in cursor.execute.call_args_list if not _is_open_setup_stmt(c.args[0])]
+        assert statements[-1] == "SELECT sum(rows) FROM stl_insert WHERE query = pg_last_query_id()"
+
+    @pytest.mark.asyncio
+    async def test_a_ddl_statement_answers_none_and_reads_no_log(
+        self, redshift_config: RedshiftConnectionConfig
+    ) -> None:
+        """Flips if a statement that writes no rows is answered a count, or makes a second round trip."""
+        conn = _build_mock_connection()
+        cursor = conn.recorded_cursor
+        cursor.rowcount = -1
+        with patch(
+            "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
+            return_value=conn,
+        ):
+            driver = RedshiftDriver(redshift_config)
+            assert await driver.execute("GRANT SELECT ON t TO g") is None
+        assert not any("stl_insert" in c.args[0] for c in cursor.execute.call_args_list)
+
 
 class _ScriptedFingerprintCursor:
     """the answers a fingerprint's cursor gives, by statement: the boolean columns, then the digest rows.
@@ -1335,7 +1436,7 @@ class _ScriptedFingerprintCursor:
         self.statements.append((sql, args[0] if args else None))
         self._last = sql
         if self.fail_digest and "AS digest" in sql:
-            raise redshift_connector.ProgrammingError("cannot cast type boolean to character varying")
+            raise ProgrammingError("cannot cast type boolean to character varying")
 
     def _fetchall(self) -> list[tuple[Any, ...]]:
         return self._booleans if "FROM SVV_COLUMNS" in self._last else self._groups
@@ -1416,7 +1517,7 @@ class TestGroupedFingerprint:
             await driver.relation_fingerprint_groups("s1.results", ["race", "incumbent"], "state")
             assert len(script.lookups()) == 1, "an answer that carried a fingerprint through was not kept"
             script.fail_digest = True
-            with pytest.raises(redshift_connector.ProgrammingError):
+            with pytest.raises(ProgrammingError):
                 await driver.relation_fingerprint_groups("s1.results", ["race", "incumbent"], "state")
             script.fail_digest = False
             await driver.relation_fingerprint_groups("s1.results", ["race", "incumbent"], "state")
@@ -1538,9 +1639,7 @@ class TestALoginIsNeverSpentBlind:
         redshift_config: RedshiftConnectionConfig,
     ) -> None:
         """the shape ``redshift_connector`` raises for a server ErrorResponse with SQLSTATE 28000."""
-        refused = redshift_connector.InterfaceError(
-            {"S": "FATAL", "C": "28000", "M": 'password authentication failed for user "rs_user"'}
-        )
+        refused = InterfaceError({"S": "FATAL", "C": "28000", "M": 'password authentication failed for user "rs_user"'})
         with patch(
             "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
             side_effect=refused,
@@ -1563,7 +1662,7 @@ class TestALoginIsNeverSpentBlind:
         redshift_config: RedshiftConnectionConfig,
     ) -> None:
         """a query that opens the connection sees the same auth type the probe does."""
-        refused = redshift_connector.InterfaceError({"S": "FATAL", "C": "28000", "M": "user rs_user is locked"})
+        refused = InterfaceError({"S": "FATAL", "C": "28000", "M": "user rs_user is locked"})
         with patch(
             "threetears.datasources.drivers.redshift_driver.redshift_connector.connect",
             side_effect=refused,

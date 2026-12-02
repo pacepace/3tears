@@ -5,9 +5,10 @@ Two backings, chosen by what a broker restart must cost:
 - **NATS JetStream KV** for state whose whole life is shorter than the next restart matters --
   leases, single-use nonces, token buckets, in-flight counters. Losing it costs a retry.
 - **L3 through a collection**, with L1 and L2 in front, for state a restart must not lose:
-  attempt counters, idempotency claims, standing revocations and single-use redemptions. Those
-  take a registry rather than a NATS client, and their tables live in
-  :mod:`threetears.core.coordination.tables`.
+  attempt counters, idempotency claims, standing revocations, single-use redemptions and budget
+  ledgers. Those take a registry rather than a NATS client, and their tables live in
+  :mod:`threetears.core.coordination.tables` (the budget ledger's, which never expire, in
+  :mod:`threetears.core.coordination.ledger_tables`).
 
 public surface:
 
@@ -35,12 +36,17 @@ public surface:
 - :class:`WindowedCounter` — generic windowed attempt counter/rate-limiter (fail-open or
   fail-closed, caller's choice), for the "how many times in the last N seconds" shape a bare
   presence test can't express
+- :class:`BudgetLedger` -- a durable budget ledger (fail-closed): a reservation is admitted only while
+  an account's spend and holds stay under the budget passed with it, across every replica, and each
+  change is in L3 before the call returns; plus versioned JSON records swapped by compare-and-set
+- :class:`WindowedCounterLike` — what a caller uses of a :class:`WindowedCounter` (it or a double)
 - :class:`IdempotencyKeyStore` — claim-once-with-TTL primitive, stores operation result/error
 - :class:`IdempotencyRecord` — one idempotency key's current state
 - :class:`ClaimResult` — outcome of :meth:`IdempotencyKeyStore.claim`
 - :class:`IdempotencyKeyNotFound` — raised by complete()/fail() on an unclaimed key
 - :class:`IdempotencyConflict` — raised when a complete()/fail() CAS retry budget is exhausted
 - :class:`TokenBucket` — distributed token-bucket rate limiter
+- :class:`TokenBucketLike` — what a caller uses of a :class:`TokenBucket` (it or a double)
 - :class:`TokenClaimResult` — outcome of :meth:`TokenBucket.claim`
 - :class:`TokenBucketConflict` — raised when a claim()'s CAS retry budget is exhausted
 - :mod:`threetears.core.coordination.source_token` -- a fence on a producer's "my data is ready"
@@ -53,6 +59,7 @@ public surface:
   retry budget is exhausted
 """
 
+from threetears.core.coordination.budget_ledger import BudgetLedger
 from threetears.core.coordination.distributed_counter import (
     DistributedCounter,
     DistributedCounterConflict,
@@ -82,16 +89,18 @@ from threetears.core.coordination.lease import (
     SyncHeldLease,
 )
 from threetears.core.coordination.replay_anchor import CollectionReplayAnchor, ReplayAnchor
-from threetears.core.coordination.replay_guard import ReplayGuard
+from threetears.core.coordination.replay_guard import ReplayGuard, ReplayLedger
 from threetears.core.coordination.revocation import RedemptionLedger, RevocationGuard
 from threetears.core.coordination.token_bucket import (
     TokenBucket,
     TokenBucketConflict,
+    TokenBucketLike,
     TokenClaimResult,
 )
-from threetears.core.coordination.windowed_counter import WindowedCounter, WindowState
+from threetears.core.coordination.windowed_counter import WindowedCounter, WindowedCounterLike, WindowState
 
 __all__ = [
+    "BudgetLedger",
     "ClaimResult",
     "DistributedCounter",
     "DistributedCounterConflict",
@@ -116,10 +125,13 @@ __all__ = [
     "RedemptionLedger",
     "ReplayAnchor",
     "ReplayGuard",
+    "ReplayLedger",
     "RevocationGuard",
     "TokenBucket",
     "TokenBucketConflict",
+    "TokenBucketLike",
     "TokenClaimResult",
     "WindowState",
     "WindowedCounter",
+    "WindowedCounterLike",
 ]

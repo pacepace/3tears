@@ -21,8 +21,8 @@ import hashlib
 import secrets
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -283,6 +283,29 @@ class CircuitBreaker:
         with self._lock:
             return self._last_activity
 
+    def seconds_until_admit(self) -> float:
+        """how long until this breaker could next admit a call, read with no side effects.
+
+        unlike :meth:`check`, never moves OPEN to HALF_OPEN, never admits a probe and
+        never touches ``last_activity``, so it can serve as an eligibility test.
+        ``0.0`` means a call would be admitted now (CLOSED, an OPEN breaker whose
+        recovery window has elapsed, or a HALF_OPEN one whose probe is lost); a positive
+        value is the wait, from an OPEN breaker's recovery window or a HALF_OPEN
+        breaker's in-flight probe.
+
+        :return: seconds until a call could be admitted, ``0.0`` when one would be now
+        :rtype: float
+        """
+        with self._lock:
+            now = self._clock()
+            if self._state == CircuitState.CLOSED:
+                return 0.0
+            if self._state == CircuitState.HALF_OPEN:
+                if not self._probe_in_flight:
+                    return 0.0
+                return max(0.0, self._probe_timeout_seconds - (now - self._probe_started_at))
+            return max(0.0, self._recovery_timeout_seconds - (now - self.last_failure_time))
+
     def check(self) -> None:
         """verifies circuit allows request to proceed.
 
@@ -438,7 +461,7 @@ class CircuitBreaker:
                 extra=self._log_extra(),
             )
 
-    def make_callback(self, *, rate_limit: CircuitBreaker | None = None) -> BaseCallbackHandler:
+    def make_callback(self, *, rate_limit: CircuitBreaker | None = None) -> CircuitBreakerCallback:
         """builds a LangChain callback that drives this breaker, and the model's own for its rate limits.
 
         the callback short-circuits ``on_llm_start`` by calling :meth:`check`
@@ -450,7 +473,7 @@ class CircuitBreaker:
             ``model=``); ``None`` counts a rate limit against this breaker
         :ptype rate_limit: CircuitBreaker | None
         :return: callback handler suitable for ``model.with_config(callbacks=[...])``
-        :rtype: BaseCallbackHandler
+        :rtype: CircuitBreakerCallback
         """
         return CircuitBreakerCallback(self, rate_limit=rate_limit)
 
@@ -638,6 +661,11 @@ class CircuitBreakerCallback(BaseCallbackHandler):
 _STATE_SEVERITY = {CircuitState.CLOSED: 0, CircuitState.HALF_OPEN: 1, CircuitState.OPEN: 2}
 
 
+#: blake2b accepts keys up to 64 bytes; under 16 is too weak to hide a credential's fingerprint
+_FINGERPRINT_KEY_MIN = 16
+_FINGERPRINT_KEY_MAX = 64
+
+
 class CircuitBreakerRegistry:
     """registry of circuit breakers, one per provider -- or per provider and credential.
 
@@ -654,10 +682,12 @@ class CircuitBreakerRegistry:
     ``credential=`` gives each credential its own breaker on that provider.
 
     the credential is never held. the registry keys it by a short keyed
-    blake2b fingerprint whose key is random per registry, so the fingerprint
-    identifies the credential only inside this registry: it is not a digest
-    anyone could recompute from the key, and it is not stable across
-    processes. it never reaches a log line, an error, or :meth:`status` --
+    blake2b fingerprint. by default the key is random per registry, so the
+    fingerprint identifies the credential only inside this registry: it is not
+    a digest anyone could recompute from the key, and it is not stable across
+    processes. a caller that passes ``fingerprint_key`` gets the same
+    fingerprint wherever that key is used, and holds the key as it holds the
+    credentials. it never reaches a log line, an error, or :meth:`status` --
     each breaker still reports and logs under the provider name alone.
 
     **credential-scoped breakers are bounded.** a process that sees many keys,
@@ -688,8 +718,14 @@ class CircuitBreakerRegistry:
     :param clock: monotonic seconds source, shared with every breaker created;
         ``None`` reads :func:`time.monotonic`
     :ptype clock: Callable[[], float] | None
-    :raises ValueError: when ``credential_idle_seconds`` is not positive or
-        ``max_credential_breakers`` is less than one
+    :param fingerprint_key: the blake2b key the credential fingerprints are made with, used
+        as given and nothing is drawn; ``None`` draws 32 random bytes on the first
+        fingerprint. pass one when several processes of a host must agree on a credential's
+        fingerprint, or in a test that needs fingerprints to be deterministic
+    :ptype fingerprint_key: bytes | None
+    :raises ValueError: when ``credential_idle_seconds`` is not positive,
+        ``max_credential_breakers`` is less than one, or ``fingerprint_key`` is not
+        16 to 64 bytes long
     """
 
     def __init__(
@@ -701,7 +737,13 @@ class CircuitBreakerRegistry:
         credential_idle_seconds: float = 3600.0,
         max_credential_breakers: int = 1024,
         clock: Callable[[], float] | None = None,
+        fingerprint_key: bytes | None = None,
     ) -> None:
+        if fingerprint_key is not None and not _FINGERPRINT_KEY_MIN <= len(fingerprint_key) <= _FINGERPRINT_KEY_MAX:
+            raise ValueError(
+                f"fingerprint_key must be {_FINGERPRINT_KEY_MIN} to {_FINGERPRINT_KEY_MAX} bytes, "
+                f"got {len(fingerprint_key)}"
+            )
         if credential_idle_seconds <= 0:
             raise ValueError(f"credential_idle_seconds must be positive, got {credential_idle_seconds}")
         if max_credential_breakers < 1:
@@ -712,15 +754,22 @@ class CircuitBreakerRegistry:
         self._credential_idle_seconds = credential_idle_seconds
         self._max_credential_breakers = max_credential_breakers
         self._clock = clock if clock is not None else _monotonic
-        # (provider_name, credential fingerprint or None, model or None) -> breaker, least
-        # recently asked-for first, and the clock reading of each key's last get()
-        self._breakers: OrderedDict[tuple[str, str | None, str | None], CircuitBreaker] = OrderedDict()
-        self._last_get: dict[tuple[str, str | None, str | None], float] = {}
+        # (provider_name, credential fingerprint or None, model or None) -> the breaker held, with the
+        # clock reading and order of its key's last get(). a read-only snapshot replaced whole under the
+        # lock, only when a breaker is created or dropped (a new credential, rarely); a get() of a held
+        # key stamps its _Held and never rebuilds the map, so the per-call path stays O(1) at the
+        # ``max_credential_breakers`` (1024) cap.
+        self._breakers: Mapping[tuple[str, str | None, str | None], _Held] = MappingProxyType({})
+        # how many get()s so far: each stamps its _Held with the next, so the least recently asked-for
+        # of breakers last used at the same clock reading is dropped first, as it always was
+        self._gets = 0
         # every provider ever asked for, so status() keeps reporting one whose
         # breakers were all dropped as idle (they were CLOSED) instead of losing it
-        self._providers: set[str] = set()
-        # drawn on the first fingerprint, never at construction: the default registry is built at import
-        self._fingerprint_key: bytes | None = None
+        # a read-only snapshot replaced whole under the lock: one entry per provider, a handful
+        self._providers: frozenset[str] = frozenset()
+        # a given key is used as-is; otherwise drawn on the first fingerprint, never at
+        # construction: the default registry is built at import
+        self._fingerprint_key: bytes | None = fingerprint_key
         self._lock = threading.Lock()
 
     def _fingerprint(self, credential: str | None) -> str | None:
@@ -759,8 +808,9 @@ class CircuitBreakerRegistry:
         key = (provider_name, self._fingerprint(credential), model)
         now = self._clock()
         with self._lock:
-            breaker = self._breakers.get(key)
-            if breaker is None:
+            self._gets += 1
+            held = self._breakers.get(key)
+            if held is None:
                 if _droppable(key):
                     self._evict_credential_breakers_locked(now)
                 breaker = CircuitBreaker(
@@ -772,11 +822,36 @@ class CircuitBreakerRegistry:
                     credential_scoped=key[1] is not None,
                     model_name=model,
                 )
-                self._breakers[key] = breaker
-                self._providers.add(provider_name)
-            self._breakers.move_to_end(key)
-            self._last_get[key] = now
-        return breaker
+                held = _Held(breaker)
+                self._breakers = MappingProxyType({**self._breakers, key: held})
+                self._providers = self._providers | {provider_name}
+            held.last_get = now
+            held.order = self._gets
+        return held.breaker
+
+    def peek(
+        self, provider_name: str, *, credential: str | None = None, model: str | None = None
+    ) -> CircuitBreaker | None:
+        """returns the breaker for a provider (and credential, and model) if one exists, never creating it.
+
+        :meth:`get` creates a breaker and marks it as just used, which keeps it from
+        idle eviction; ``peek`` does neither, so a reader that only wants to know
+        whether a key is healthy leaves no trace in the registry. (The first call
+        with a credential still draws the registry's fingerprint key, as ``get`` would.)
+
+        :param provider_name: identifier for provider
+        :ptype provider_name: str
+        :param credential: the api key or token the calls are made with, ``None`` for the provider's own
+        :ptype credential: str | None
+        :param model: the model whose rate limits the breaker counts, ``None`` for the provider's own
+        :ptype model: str | None
+        :return: the existing breaker, or ``None`` when none has been created
+        :rtype: CircuitBreaker | None
+        """
+        key = (provider_name, self._fingerprint(credential), model)
+        with self._lock:
+            held = self._breakers.get(key)
+        return held.breaker if held is not None else None
 
     def _evict_credential_breakers_locked(self, now: float) -> None:
         """drop idle, then least recently used, CLOSED credential breakers. **caller holds the lock.**
@@ -786,37 +861,28 @@ class CircuitBreakerRegistry:
         :return: nothing
         :rtype: None
         """
+        # (last used, order of last get) per droppable CLOSED key, least recently asked-for first on a tie
         last_used = {
-            key: max(self._last_get.get(key, 0.0), breaker.last_activity)
-            for key, breaker in self._breakers.items()
-            if _droppable(key) and breaker.state is CircuitState.CLOSED
+            key: (max(held.last_get, held.breaker.last_activity), held.order)
+            for key, held in self._breakers.items()
+            if _droppable(key) and held.breaker.state is CircuitState.CLOSED
         }
-        for key, used in last_used.items():
-            if now - used >= self._credential_idle_seconds:
-                self._drop_locked(key)
-        credential_count = sum(1 for key in self._breakers if _droppable(key))
-        for key in sorted((k for k in last_used if k in self._breakers), key=lambda k: last_used[k]):
+        dropped = {key for key, (used, _order) in last_used.items() if now - used >= self._credential_idle_seconds}
+        credential_count = sum(1 for key in self._breakers if _droppable(key) and key not in dropped)
+        for key in sorted((k for k in last_used if k not in dropped), key=lambda k: last_used[k]):
             if credential_count < self._max_credential_breakers:
                 break
-            self._drop_locked(key)
+            dropped.add(key)
             credential_count -= 1
+        if dropped:
+            # one rebuild for every breaker dropped
+            self._breakers = MappingProxyType({key: held for key, held in self._breakers.items() if key not in dropped})
         if credential_count >= self._max_credential_breakers:
             logger.warning(
                 "circuit breaker registry is at its credential cap and every remaining credential breaker "
                 "is tripped; keeping them all rather than forgetting a tripped credential",
                 extra={"extra_data": {"credential_breakers": credential_count, "cap": self._max_credential_breakers}},
             )
-
-    def _drop_locked(self, key: tuple[str, str | None, str | None]) -> None:
-        """forget one breaker. **caller holds the lock.**
-
-        :param key: ``(provider_name, fingerprint, model)``
-        :ptype key: tuple[str, str | None, str | None]
-        :return: nothing
-        :rtype: None
-        """
-        self._breakers.pop(key, None)
-        self._last_get.pop(key, None)
 
     def reset(self, provider_name: str, *, credential: str | None = None) -> None:
         """forces circuit breakers for a provider back to CLOSED state.
@@ -833,8 +899,8 @@ class CircuitBreakerRegistry:
         fingerprint = self._fingerprint(credential)
         with self._lock:
             breakers = [
-                breaker
-                for (name, key_fingerprint, _model), breaker in self._breakers.items()
+                held.breaker
+                for (name, key_fingerprint, _model), held in self._breakers.items()
                 if name == provider_name and (credential is None or key_fingerprint == fingerprint)
             ]
         for breaker in breakers:
@@ -856,8 +922,8 @@ class CircuitBreakerRegistry:
         with self._lock:
             # the provider's own breakers: one model's rate limit is not the provider's state (model_status)
             snapshot = [
-                (name, breaker.state)
-                for (name, _fingerprint, model), breaker in self._breakers.items()
+                (name, held.breaker.state)
+                for (name, _fingerprint, model), held in self._breakers.items()
                 if model is None
             ]
             providers = sorted(self._providers)
@@ -880,9 +946,9 @@ class CircuitBreakerRegistry:
         """
         with self._lock:
             snapshot = [
-                (f"{name}/{model}", breaker.state)
-                for (name, _fingerprint, model), breaker in self._breakers.items()
-                if model is not None and breaker.state is not CircuitState.CLOSED
+                (f"{name}/{model}", held.breaker.state)
+                for (name, _fingerprint, model), held in self._breakers.items()
+                if model is not None and held.breaker.state is not CircuitState.CLOSED
             ]
         result: dict[str, CircuitState] = {}
         for name, state in snapshot:
@@ -890,6 +956,23 @@ class CircuitBreakerRegistry:
             if current is None or _STATE_SEVERITY[state] > _STATE_SEVERITY[current]:
                 result[name] = state
         return result
+
+
+class _Held:
+    """one breaker the registry holds, stamped by each get() of its key under the registry's lock.
+
+    :param breaker: the breaker
+    :ptype breaker: CircuitBreaker
+    """
+
+    __slots__ = ("breaker", "last_get", "order")
+
+    def __init__(self, breaker: CircuitBreaker) -> None:
+        self.breaker = breaker
+        #: the clock reading of the key's last get()
+        self.last_get = 0.0
+        #: the registry's get() count at the key's last get()
+        self.order = 0
 
 
 def _droppable(key: tuple[str, str | None, str | None]) -> bool:

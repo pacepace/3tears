@@ -46,18 +46,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
 from threetears.core.coordination.distributed_counter import DistributedCounter
-from threetears.nats import NatsClient
-from threetears.nats.kv import KvBucketLike
-from threetears.nats.errors import PublishError
-from threetears.nats.subjects import Subject
-from uuid_utils import uuid7
-from threetears.observe import contain, get_logger, traced
-
+from threetears.core.frozen_state import EMPTY, with_entry, without_entry
+from threetears.core.keyed import read_row, read_value
 from threetears.epoch.wire import EpochBumpMessage
+from threetears.nats import KvPublisher
+from threetears.nats.errors import PublishError
+from threetears.nats.kv import KvBucketLike
+from threetears.nats.subjects import Subject
+from threetears.observe import contain, get_logger, traced
+from uuid_utils import uuid7
 
 __all__ = [
     "DurableEpoch",
@@ -71,7 +73,7 @@ log = get_logger(__name__)
 class PoolLike(Protocol):
     """minimal pool surface :class:`EpochClient` needs.
 
-    matches the top-level ``fetchrow``/``fetchval`` methods that
+    matches the top-level ``fetchrow``/``fetch`` methods that
     :class:`asyncpg.Pool` exposes (the pool acquires + releases a
     connection internally). callers pass an :class:`asyncpg.Pool`
     directly in production; tests pass a duck-typed mock.
@@ -92,14 +94,18 @@ class PoolLike(Protocol):
         """
         ...
 
-    async def fetchval(self, query: str, *args: object) -> Any:
-        """run query and return the first column of the first row.
+    async def fetch(self, query: str, *args: object) -> Any:
+        """run query and return every row it answers (an empty list when none).
+
+        the durable reads (:meth:`EpochClient.current`, :meth:`EpochClient.versions`) go
+        through the keyed point-read helpers (:mod:`threetears.core.keyed`), which read
+        through ``fetch``.
 
         :param query: parameterized SQL with ``$N`` placeholders
         :ptype query: str
         :param args: positional parameter values
         :ptype args: object
-        :return: scalar value or None
+        :return: the rows
         :rtype: Any
         """
         ...
@@ -258,7 +264,6 @@ _BUMP_SQL = (
     "RETURNING epoch"
 )
 
-_CURRENT_SQL = "SELECT epoch FROM config_epochs WHERE subject_path = $1"
 
 #: moves a durable epoch forward to a target in one statement, and never back: the row lock
 #: serializes concurrent writers and the WHERE leaves a row already at or past the target
@@ -276,9 +281,6 @@ _ADVANCE_SQL = (
     "WHERE config_epochs.epoch < EXCLUDED.epoch "
     "RETURNING epoch, previous_epoch"
 )
-
-#: a durable subject's epoch and the one its latest move replaced, in one read
-_VERSIONS_SQL = "SELECT epoch, previous_epoch FROM config_epochs WHERE subject_path = $1"
 
 
 def _covers(pattern: str, path: str) -> bool:
@@ -339,21 +341,22 @@ class EpochClient:
     single writer in a multi-writer system.
 
     :param pool: asyncpg-compatible pool exposing ``fetchrow`` /
-        ``fetchval``; production passes :class:`asyncpg.Pool`. Used ONLY by
+        ``fetch``; production passes :class:`asyncpg.Pool`. Used ONLY by
         the durable subject family -- every other epoch counts in NATS KV
         and never touches it.
     :ptype pool: PoolLike
-    :param nats_client: connected typed NATS wrapper for broadcast
-    :ptype nats_client: NatsClient
+    :param nats_client: connected typed NATS wrapper for broadcast: the slice that opens the epoch KV bucket and
+        publishes bumps (:class:`~threetears.nats.NatsClient` is one, and so is the in-memory double)
+    :ptype nats_client: KvPublisher
     """
 
-    def __init__(self, pool: PoolLike, nats_client: NatsClient) -> None:
+    def __init__(self, pool: PoolLike, nats_client: KvPublisher) -> None:
         """capture pool + nats client; no I/O.
 
         :param pool: postgres pool implementing :class:`PoolLike`
         :ptype pool: PoolLike
-        :param nats_client: connected NatsClient
-        :ptype nats_client: NatsClient
+        :param nats_client: connected client that opens KV buckets and publishes
+        :ptype nats_client: KvPublisher
         :return: nothing
         :rtype: None
         """
@@ -363,14 +366,15 @@ class EpochClient:
         # :meth:`versions` with ``cached=True``: the versions of each durable subject this process
         # read or wrote, by subject path, held only for a subject a listener follows. one entry per
         # followed durable subject asked about, which is one per tile layer.
-        self._versions: dict[str, DurableEpoch] = {}
+        # each a read-only snapshot replaced whole on a change (decision 41)
+        self._versions: Mapping[str, DurableEpoch] = EMPTY
         # the subject paths, concrete or wildcard, a listener on this client has subscribed
         # (:meth:`observe_subscription`); one per subscription
-        self._followed: set[str] = set()
+        self._followed: frozenset[str] = frozenset()
         # the :meth:`versions` reads in flight, by subject path. a change to a subject's copy removes
         # its entry, so a read that left before the change and lands after does not store the row as
         # it stood before. an entry lasts only as long as its reads do.
-        self._versions_reads: dict[str, set[object]] = {}
+        self._versions_reads: Mapping[str, frozenset[object]] = EMPTY
         # whether the one warning for a cached read of a subject nothing follows has been logged
         self._warned_unfollowed = False
 
@@ -467,7 +471,7 @@ class EpochClient:
             # would raise on an illegal key rather than miss.
             return 0
         if _is_durable(subject):
-            value = await self._pool.fetchval(_CURRENT_SQL, subject.path)
+            value = await read_value(self._pool, "config_epochs", by={"subject_path": subject.path}, column="epoch")
             epoch = 0 if value is None else int(value)
             held = self._versions.get(subject.path)
             if held is not None and held.epoch != epoch:
@@ -666,9 +670,17 @@ class EpochClient:
                     extra={"extra_data": {"subject": path}},
                 )
         read = object()
-        self._versions_reads.setdefault(path, set()).add(read)
+        self._versions_reads = with_entry(
+            self._versions_reads, path, self._versions_reads.get(path, frozenset()) | {read}
+        )
         try:
-            row = await self._pool.fetchrow(_VERSIONS_SQL, path)
+            row = await read_row(
+                self._pool,
+                "config_epochs",
+                by={"subject_path": path},
+                columns=("epoch", "previous_epoch"),
+                records=True,
+            )
         finally:
             unchanged = self._end_versions_read(path, read)
         result = DurableEpoch(epoch=0, previous=None)
@@ -677,7 +689,7 @@ class EpochClient:
             result = DurableEpoch(epoch=int(row["epoch"]), previous=None if previous is None else int(previous))
         if unchanged and self._is_followed(path):
             # nothing changed the copy since the read left, so the row it read is current
-            self._versions[path] = result
+            self._versions = with_entry(self._versions, path, result)
         return result
 
     @property
@@ -709,8 +721,8 @@ class EpochClient:
         :return: nothing
         :rtype: None
         """
-        self._followed.add(subject.path)
-        self._versions_reads.clear()
+        self._followed = self._followed | {subject.path}
+        self._versions_reads = EMPTY
 
     def observe_broadcast(self, message: EpochBumpMessage) -> None:
         """drop the cached :meth:`versions` of the subject a broadcast names, when it names a later epoch.
@@ -748,18 +760,20 @@ class EpochClient:
         reads = self._versions_reads.get(path)
         if reads is None or read not in reads:
             return False
-        reads.discard(read)
-        if not reads:
-            del self._versions_reads[path]
+        left = reads - {read}
+        if left:
+            self._versions_reads = with_entry(self._versions_reads, path, left)
+        else:
+            self._versions_reads = without_entry(self._versions_reads, path)
         return True
 
     def _remember_versions(self, path: str, value: DurableEpoch) -> None:
         """write this process's own knowledge of a row into the cached copy, when the subject is followed."""
-        self._versions_reads.pop(path, None)
+        self._versions_reads = without_entry(self._versions_reads, path)
         if self._is_followed(path):
-            self._versions[path] = value
+            self._versions = with_entry(self._versions, path, value)
 
     def _forget_versions(self, path: str) -> None:
         """drop a subject's cached copy, so its next read asks the row."""
-        self._versions_reads.pop(path, None)
-        self._versions.pop(path, None)
+        self._versions_reads = without_entry(self._versions_reads, path)
+        self._versions = without_entry(self._versions, path)

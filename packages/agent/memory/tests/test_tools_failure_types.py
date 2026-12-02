@@ -31,10 +31,10 @@ from threetears.core.exceptions import (
 )
 from threetears.nats.errors import KvError
 
-_USER = uuid4()
-_AGENT = uuid4()
-_CUSTOMER = uuid4()
-_TARGET = uuid4()
+_USER = UUID("00000000-0000-4000-8000-000000000101")
+_AGENT = UUID("00000000-0000-4000-8000-000000000102")
+_CUSTOMER = UUID("00000000-0000-4000-8000-000000000103")
+_TARGET = UUID("00000000-0000-4000-8000-000000000104")
 
 #: what a bug in our own code looks like from the handler's side
 _BUGS = (AttributeError("'NoneType' object has no attribute 'fetch'"), TypeError("fetch() takes 2 arguments"))
@@ -56,11 +56,14 @@ def _row(**overrides: Any) -> dict[str, Any]:
     }
 
 
-def _unique_violation(constraint: str) -> Exception:
-    """the error a direct pool raises, and the NATS proxy rebuilds, for a duplicate key."""
-    return asyncpg.PostgresError.new(
-        {"C": "23505", "M": f'duplicate key value violates unique constraint "{constraint}"', "n": constraint}
-    )
+def _unique_violation(constraint: str, *, named: bool = True) -> Exception:
+    """the error a direct pool raises, and the NATS proxy rebuilds, for a duplicate key; YugabyteDB's carries no
+    ``constraint_name`` (``named=False``), only the message naming it."""
+    fields = {"C": "23505", "M": f'duplicate key value violates unique constraint "{constraint}"'}
+    if named:
+        fields["n"] = constraint
+    error: Exception = asyncpg.PostgresError.new(fields)
+    return error
 
 
 # parity-exempt: one stand-in answering the read and write calls every memory tool makes across the memories, media, chunk and edge collections; the SQL behind them is covered by the collection tests
@@ -149,8 +152,8 @@ class _FakeNamespaces:
 
 
 class _Context:
-    conversation_id = uuid4()
-    correlation_id = uuid4()
+    conversation_id = UUID("00000000-0000-4000-8000-000000000105")
+    correlation_id = UUID("00000000-0000-4000-8000-000000000106")
 
 
 def _raising(error: BaseException) -> Callable[..., Awaitable[Any]]:
@@ -233,7 +236,12 @@ async def _chunk_search(authorizer: MemoryAuthorizerDependencies, store: _FakeSt
     return str(await tool.ainvoke({"query": "the lease terms"}))
 
 
-_CHUNK_HIT = {"chunk_id": uuid4(), "memory_id": _TARGET, "content": "The tenant pays monthly.", "score": 0.9}
+_CHUNK_HIT = {
+    "chunk_id": UUID("00000000-0000-4000-8000-000000000107"),
+    "memory_id": _TARGET,
+    "content": "The tenant pays monthly.",
+    "score": 0.9,
+}
 
 #: (name, how the tool is called, the collection call that fails, what the failure reads as)
 _READ_SITES: list[tuple[str, Callable[[MemoryAuthorizerDependencies, _FakeStore], Awaitable[str]], str, str]] = [
@@ -547,11 +555,12 @@ class TestATakenAliasIsToldFromAnyOtherRefusal:
         "refusal",
         [
             _unique_violation("ix_memories_user_alias"),
+            _unique_violation("ix_memories_user_alias", named=False),
             DataLayerUnavailableError(
                 'L3 execute failed: QUERY_FAILED: duplicate key value violates unique constraint "ix_memories_user_alias"'
             ),
         ],
-        ids=["UniqueViolationError", "a broker that forwards no fields"],
+        ids=["UniqueViolationError", "YugabyteDB's, no constraint_name", "a broker that forwards no fields"],
     )
     async def test_the_alias_index_refusing_is_alias_taken(
         self,
@@ -578,6 +587,11 @@ class TestATakenAliasIsToldFromAnyOtherRefusal:
         monkeypatch.setattr(tools, "supersede", _raising(_unique_violation("ix_memories_user_alias")))
         assert "already used by another memory" in await _update(permissive_memory_authorizer, alias="home")
         monkeypatch.setattr(tools, "supersede", _raising(_unique_violation("memories_pkey")))
+        result = await _update(permissive_memory_authorizer, alias="home")
+        assert result.startswith("[TOOL ERROR] memory_update: store failed"), result
+        monkeypatch.setattr(tools, "supersede", _raising(_unique_violation("ix_memories_user_alias", named=False)))
+        assert "already used by another memory" in await _update(permissive_memory_authorizer, alias="home")
+        monkeypatch.setattr(tools, "supersede", _raising(_unique_violation("memories_pkey", named=False)))
         result = await _update(permissive_memory_authorizer, alias="home")
         assert result.startswith("[TOOL ERROR] memory_update: store failed"), result
 

@@ -138,6 +138,37 @@ log = get_logger(__name__)
 #: make every call site explicit rather than to pick a new value.
 DEFAULT_MAX_INACTIVE_LIFETIME_SECONDS: float = 300.0
 
+#: the session settings every platform pool starts with, merged into the caller's ``server_settings`` by
+#: :func:`create_pool_with_startup_timeout` (the caller's own keys win). They travel in the STARTUP packet, so they are
+#: the connection's session defaults: asyncpg's ``RESET ALL`` on release keeps them, and no statement ever sends a SET.
+#:
+#: ``hnsw.iterative_scan = relaxed_order`` (measured 2026-11-14): every vector reader pins an owner, and at a heavy
+#: owner the planner walks the HNSW index and filters it; pgvector stops at ``hnsw.ef_search`` (40) candidates, so a
+#: small owner beside a heavy one got fewer than ``limit`` rows (PG 16 + pgvector 0.8.7, 20,000-row owner beside a
+#: 50-row one, k=10: 0 of 10 by default, 10 of 10 in 13 ms with this setting). Relaxed order may hand rows back
+#: slightly out of distance order, so ``read_nearest`` re-sorts its ``limit`` rows (the comment at
+#: ``threetears.interfaces.keyed.read_nearest_statement``). Why the startup packet and not ``SET LOCAL`` in the read:
+#: YugabyteDB refuses ``SET hnsw.*`` ("hnsw" is a reserved prefix) but accepts the name at startup, and PostgreSQL
+#: without pgvector loaded keeps it as a placeholder; ybhnsw applies the owner pin inside its scan and returned 10 of 10
+#: either way. Probes: scratchpad a100/hnsw/probe.py, probe_startup.py.
+#:
+#: ``plan_cache_mode = force_custom_plan`` (docs/design-pod-delta-files.md, decision 39): PostgreSQL and YugabyteDB switch a
+#: prepared statement (asyncpg's statement cache) to a generic plan from its sixth run when that plan's estimate is no
+#: worse than the custom plans' average. A keyed read's key arrays are unknown to a generic plan, so composite keyed
+#: reads collapsed from the sixth run: 50,000 keys on PostgreSQL 16 ~90 -> ~440 ms, YugabyteDB 2026.1's Arrow-mode
+#: composite binding ~15 -> ~430 ms. Every statement on a platform session (keyed or not: the hub's L3 pool serves all
+#: of them) is planned for its own values; the cost is a planning a run, which measured nothing at the platform's sizes
+#: (2026-11-23, testament pool, PostgreSQL 16 and YugabyteDB 2026.1: a 600-row prefix read 0.3 ms and a 600-key read
+#: 1.6 ms either way). asyncpg still skips the parse. Held by
+#: packages/core/tests/integration/test_keyed_custom_plans_live.py.
+#:
+#: A pool on a database the platform does not own (a datasource's, behind a pooler that may refuse an unknown startup
+#: parameter) passes ``platform_settings=False``.
+_PLATFORM_SERVER_SETTINGS: dict[str, str] = {
+    "hnsw.iterative_scan": "relaxed_order",
+    "plan_cache_mode": "force_custom_plan",
+}
+
 #: env var operators use to tune ``max_inactive_connection_lifetime``
 #: without a code change. verbose on purpose -- it is an operator tuning
 #: knob, not a dev convenience.
@@ -392,8 +423,13 @@ _RETRYABLE: tuple[type[Exception], ...] = (
 _NEVER_RETRYABLE: tuple[type[Exception], ...] = (ssl.SSLCertVerificationError,)
 
 
-def _is_retryable(error: Exception) -> bool:
-    """whether a later pool-start attempt may not meet ``error``.
+def is_retryable_connect_error(error: Exception) -> bool:
+    """whether a later connect attempt may not meet ``error``: the rule a pool start retries by.
+
+    :func:`create_pool_with_startup_timeout` retries each failed connect by this rule. a host that
+    opens a single connection instead (a migration run's connect) passes it as ``retry_on`` to
+    :func:`threetears.observe.retry_bounded`, so its connect and its pool start classify the same
+    failure the same way, rather than restating the rule and drifting from it.
 
     a resolver failure is retried only when the resolver says so (``EAI_AGAIN``: a cluster DNS that
     is not ready yet); a name it says does not exist will not exist on the next attempt.
@@ -778,6 +814,7 @@ async def create_pool_with_startup_timeout(
     startup_timeout: float = DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS,
     connect_timeout: float | None = None,
     connect: Callable[..., Awaitable[asyncpg.Connection]] | None = None,
+    platform_settings: bool = True,
     **create_pool_kwargs: Any,
 ) -> asyncpg.Pool:
     """start an asyncpg pool, retrying stalled or refused connects, inside one startup budget.
@@ -824,6 +861,11 @@ async def create_pool_with_startup_timeout(
     :param connect: the caller's own connect hook, run inside the wrapper's; ``None`` for
         ``asyncpg.connect``
     :ptype connect: Callable[..., Awaitable[asyncpg.Connection]] | None
+    :param platform_settings: whether the pool's sessions start with the platform's startup settings
+        (``hnsw.iterative_scan = relaxed_order``, ``plan_cache_mode = force_custom_plan``) under the caller's
+        ``server_settings`` (the caller's keys win);
+        False for a database the platform does not own
+    :ptype platform_settings: bool
     :param create_pool_kwargs: everything else ``asyncpg.create_pool`` takes (``min_size``,
         ``max_size``, ``server_settings``, ``init``, ``connection_class``, the
         :func:`get_pg_pool_kwargs` splat, ...), except ``timeout``, which the wrapper sets
@@ -845,6 +887,11 @@ async def create_pool_with_startup_timeout(
             "create_pool_with_startup_timeout sets timeout= itself; pass the per-connect bound as connect_timeout="
         )
     per_connect = resolve_pool_connect_timeout(startup_timeout, connect_timeout)
+    if platform_settings:
+        create_pool_kwargs["server_settings"] = {
+            **_PLATFORM_SERVER_SETTINGS,
+            **(create_pool_kwargs.get("server_settings") or {}),
+        }
     opener: Callable[..., Awaitable[asyncpg.Connection]] = connect if connect is not None else asyncpg.connect
     identity = _pool_identity(dsn, create_pool_kwargs)
     client_target = _keyword_target(create_pool_kwargs)
@@ -918,7 +965,7 @@ async def create_pool_with_startup_timeout(
                 f"{_attempts_phrase(progress.attempts)}, each connect bounded at {per_connect}s; "
                 f"the budget ran out {progress.where_the_budget_ran_out()}, last failure: {type(cause).__name__}"
             )
-        elif _is_retryable(error):
+        elif is_retryable_connect_error(error):
             message = (
                 f"failed to connect to database {identity} within {startup_timeout}s: "
                 f"{_attempts_phrase(progress.attempts)}, each connect bounded at {per_connect}s; "
@@ -965,7 +1012,7 @@ async def create_pool_with_startup_timeout(
         async with budget:
             pool = await retry_bounded(
                 attempt,
-                retry_on=_is_retryable,
+                retry_on=is_retryable_connect_error,
                 first_delay=POOL_START_RETRY_FIRST_DELAY_SECONDS,
                 max_delay=POOL_START_RETRY_MAX_DELAY_SECONDS,
                 deadline_seconds=startup_timeout,
@@ -1019,6 +1066,7 @@ __all__ = [
     "PoolStartupTimeoutError",
     "create_pool_with_startup_timeout",
     "get_pg_pool_kwargs",
+    "is_retryable_connect_error",
     "log_pool_created",
     "redact_dsn",
     "resolve_pool_connect_timeout",

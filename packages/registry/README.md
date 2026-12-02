@@ -42,7 +42,54 @@ A TOOL POD is the one principal evaluated on its own grant alone. A pod acts on 
 
 ## Calling a tool from a tool pod
 
-`ToolCallClient` (in `threetears.registry.client`) is the pod's half of the wire: it publishes the registry's own `ProxyCallRequest` on `{ns}.tools.call` with the pod's hub-minted identity token read from a provider on every call and a proof of possession minted by a caller-supplied signer (`PopSignerProtocol`, the shape the SDK's `PopSigner` has), and returns the `ProxyCallResponse` or raises `ToolCallError` carrying the registry's or the tool's refusal code. It is synchronous on the pod's own inbox and requests no durable reply; its default deadline sits above the registry's forward budget so a slow tool comes back as the registry's `TOOL_TIMEOUT` rather than the client's own transport fault.
+`ToolCallClient` (in `threetears.registry.client`) is the pod's half of the wire: it publishes the registry's own `ProxyCallRequest` on `{ns}.tools.call` with the pod's hub-minted identity token read from a provider on every call and a proof of possession minted by a caller-supplied signer (`PopSignerProtocol`, the shape the SDK's `PopSigner` has), and returns the `ProxyCallResponse` or raises `ToolCallError` carrying the registry's or the tool's refusal code, and a failed answer's `content` and `metadata` as `ToolCallError.content` and `ToolCallError.metadata` (a tool's own code, outside the platform's closed vocabulary, rides in its metadata). It is synchronous on the pod's own inbox and requests no durable reply; its default deadline sits above the registry's forward budget so a slow tool comes back as the registry's `TOOL_TIMEOUT` rather than the client's own transport fault.
+
+### Updates while the call runs
+
+`call(..., updates=sink)` asks for the tool's progress and log entries while it runs. A `threetears.mcp.CallContext`
+is a sink, so an MCP face serving the call passes its own: its client gets `notifications/progress` for its own
+progress token and `notifications/message` at the levels it takes. The client asks for progress only when the sink
+holds a progress token and for log entries only at its levels; a sink that takes neither asks for nothing, and the
+call is sent exactly as it was before updates existed. Updates are best effort and travel in two hops on core NATS:
+
+| Hop | Subject | Who may publish | Containment |
+|---|---|---|---|
+| pod -> registry | `{ns}.tools.progress.{pod_id}.{call_id}`, minted by the proxy per forward | the pod, on its own id (`tools_progress_pod_wildcard`; an agent's in-process server under its agent's subtree) | the pod refuses (logs, sends nothing) a subject that is not its own |
+| registry -> caller | `{ns}.tools.updates.{caller_id}.{call_id}`, minted by the caller per call | the registry (`tools_updates_wildcard`); the caller, a tool pod or an agent pod, subscribes its own subtree (`tools_updates_caller_subtree`, an agent's under its authenticated agent id) | the proxy refuses a call whose subject does not name its verified caller (`MALFORMED_REQUEST`, or a refused `ProxyCallAccepted` for a durable caller) |
+
+The pod sends at most `POD_UPDATES_PER_SECOND` a call (progress coalesces to the latest while it waits, the oldest
+of 64 pending entries is dropped first, and what is pending gets `UPDATE_FLUSH_SECONDS` to leave before the answer);
+the registry relays at most `RELAY_UPDATES_PER_SECOND` a call and drops anything over `MAX_UPDATE_BYTES` or
+unreadable; the caller drops an update whose `seq` does not exceed the last, and progress that does not increase, and
+logs what it dropped once per call. Once the call has answered, the relay and the caller each keep listening until no
+update has arrived for 50 ms (at most 0.5 s, `threetears.nats.UpdateDrain`), so the last progress is not lost
+to a subscription ended on the answer. A NATS client that cannot subscribe runs the call without updates and logs why.
+A tool never waits on the link. Both subscriptions are on their subject's per-call id alone (sender-posture rows N1 and
+N2): a forged update is a progress report or log entry shown to the caller, never an action. The agent SDK and the
+hub send no `updates` until they adopt it, and nothing changes for them.
+
+## A tool pod's own events
+
+A tool pod can tell a consumer about something that happened outside any call (work it runs on its own finished, a
+session it serves changed state) on its own subject family, kept for a consumer that is away:
+
+| Subject | Who may publish | Who may read |
+|---|---|---|
+| `{ns}.tools.events.{pod_id}.{event}` (`Subjects.tool_pod_events`; `{event}` is one token) | the pod, on its own `tool_pods.id` only (`tool_pod_events_pod_wildcard`) | an agent pod whose operator granted it that pod (`build_permissions(..., tool_pod_event_grants=[pod_id])`), through the stream below; nobody subscribes the family |
+
+The registry declares the stream `{ns}-tool-events` over `{ns}.tools.events.>` at startup (`threetears.nats.tool_events`),
+on limits retention bounded by `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds (seven days by default) and
+`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES` (128 MiB by default; the oldest event goes first, so one pod publishing
+without limit cannot fill the servers' memory store). It is on memory storage like every stream the platform declares:
+a broker restart that takes every copy takes the stored events, and the client re-creates the stream empty. The pod publishes with `NatsClient.jetstream_publish` and counts an event
+published only once the `PubAck` arrives; it sets `Nats-Msg-Id` to its own id for the event, so a retry inside the
+stream's duplicate window is stored once. A granted agent holds one consumer grant per granted pod: the one consumer named
+`threetears.nats.tool_events.tool_events_consumer_name(agent_id, pod_id)`, whose filter, in the create subject
+(`$JS.API.CONSUMER.CREATE.{stream}.{name}.{filter}`), is `{ns}.tools.events.{pod_id}.*` or one event of it, pushed to its
+own inbox. The name is pinned because a create on an existing name updates that consumer: another agent granted the same
+pod cannot re-create it onto its own inbox. Made durable, it keeps its place across the agent's restarts, and an
+acknowledged event is not delivered again. The grant holds no other verb (`CONSUMER.INFO`, `MSG.NEXT`, `DURABLE.CREATE`, `STREAM.INFO`),
+so a consumer re-creates its consumer with the same config to resume rather than looking it up.
 
 Platform-built-in tools land with `owner_agent_id=NULL, customer_id=NULL`. There is no implicit "anyone can call" behaviour for them. Grants are managed via explicit assignments on the platform-seeded `ToolCaller` role (same pattern as shared-type workspaces).
 
@@ -66,6 +113,8 @@ By default the entry point wires `RbacEvaluatorAuthorizer` against a self-contai
 
 - `THREETEARS_REGISTRY_ALLOW_ALL_TOOLS=true` -- bypass the rbac stack entirely (dev only).
 - `THREETEARS_REGISTRY_FORCE_DENY_ALL=true` -- kill switch for misconfigured deployments.
+- `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE=<seconds>` -- how long the `{ns}-tool-events` stream keeps a tool pod's event, read or not (default seven days).
+- `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES=<bytes>` -- the most the `{ns}-tool-events` stream holds, oldest discarded first (default 128 MiB).
 
 ### The registry's identity, which is REQUIRED
 

@@ -370,8 +370,12 @@ Each gap is a generic enhancement to the primitive, not a store beside it.
 
 ## The tables the primitives keep their state in
 
-`BaseCollection` is the machinery; these four tables are what the primitives put in it. All in
-`threetears.core.coordination.tables`, all keyed `(purpose, key)`.
+`BaseCollection` is the machinery; these six tables are what the primitives put in it, all keyed
+`(purpose, key)`. The first four are in `threetears.core.coordination.tables`
+(`COORDINATION_TABLE_SCHEMAS`, created by migration v001); the budget ledger's two are in
+`threetears.core.coordination.ledger_tables` (`LEDGER_TABLE_SCHEMAS`, created by migration v009), kept
+apart because v002 alters every table in the first tuple and would fail on an install where the
+ledger's do not exist yet.
 
 | Table | Holds | Policy |
 |---|---|---|
@@ -379,6 +383,8 @@ Each gap is a generic enhancement to the primitive, not a store beside it.
 | `coordination_claims` | an idempotency claim and its stored outcome | write-behind, expiring |
 | `coordination_revocations` | the moment a key is revoked from | synchronous, negative-cached, expiring |
 | `coordination_redemptions` | a single-use redemption, presence only | synchronous, expiring |
+| `coordination_ledger_accounts` | a budget ledger's account: spent, the open reservations and the orphaned ones, money as Decimal strings | synchronous, not expiring |
+| `coordination_documents` | a versioned JSON document, swapped by compare-and-set | synchronous, not expiring |
 
 - **`purpose` is what a bucket name used to be.** One process builds many primitives over one
   table -- identity-core has three counters, identity-edge seven route throttles -- and a
@@ -390,17 +396,23 @@ Each gap is a generic enhancement to the primitive, not a store beside it.
   process. A collection with no L3 reports its writes as done rather than raising, because there
   was nothing to write to, and logs that once per table so a wiring gap is not mistaken for the
   deliberate case. But a primitive whose contract is exactly-once -- the redemption ledger, the
-  idempotency store -- refuses a registry with no L2 at construction: the compare-and-swap is the
-  guarantee, and without it two replicas can both be told they were first.
+  idempotency store, the budget ledger -- refuses a registry with no L2 at construction: the
+  compare-and-swap is the guarantee, and without it two replicas can both be told they were first
+  (or both admit a reservation the budget had room for once).
+- **The ledger tables do not expire, and are synchronous.** An account is a billing period's record
+  (the caller puts the period in the account string), so it is kept; the expiry sweep issues no
+  statement against a table that declares no expiry. Each won swap is in L3 before the call returns,
+  so a NATS wipe loses no spend: the next swap on the key finds L2 empty and continues from L3's row.
+  Neither keeps an L1 copy, so a read is answered by L2, the fence every replica writes through.
 - **One declaration, two readers.** The migration renders its DDL from the same `TableSchema` the
   collection reads, so a consumer's table cannot drift from the table the code expects. A
   consumer that cannot run DDL -- an agent or tool pod, whose broker refuses it -- declares the
   same schemas in its data section instead.
-- **The compare-and-swap tables carry the swap's order.** Counters, claims and redemptions add
-  `l2_epoch TIMESTAMPTZ` and `l2_revision BIGINT`, which `l2_cas_mutate` fences every persist on;
-  revocations, written through `save_entity`, do not. Migration v002 adds them to tables v001
-  created before them and backfills existing rows to the floor order, so the fence holds from the
-  first swap after it.
+- **The compare-and-swap tables carry the swap's order.** Counters, claims, redemptions, ledger
+  accounts and documents add `l2_epoch TIMESTAMPTZ` and `l2_revision BIGINT`, which `l2_cas_mutate`
+  fences every persist on; revocations, written through `save_entity`, do not. Migration v002 adds
+  them to tables v001 created before them and backfills existing rows to the floor order, so the
+  fence holds from the first swap after it. Migration v009 creates the two ledger tables with them.
 - **Lifecycle.** A write-behind table's flusher starts on its first write and is stopped by
   `CollectionRegistry.close_collections()` in the process's shutdown path, beside
   `stop_invalidation_listener()`. Without that call the last flush interval is lost on shutdown.
@@ -430,6 +442,10 @@ The primitives keep their public surfaces apart from `ReplayGuard.record_unique`
 - **registry and tool runtime** (this repo): the PoP and proxy-assertion guards.
 - **survey**: the entry-challenge guard, the panel lockout counter, and idempotency claims.
 - **scriob**: its login throttle.
+- **the model key pool** (`threetears.models`, a consumer such as Hearsay): `BudgetLedger` is the
+  durable store behind a pool's budgets and shared state. Models depends on neither core nor nats,
+  so the ledger satisfies the pool's `KeyPoolStore` Protocol structurally; the consumer builds it
+  over its own registry and hands it to the pool.
 
 **The live buckets are converted, not abandoned.** The nonce buckets keep their names. Since
 0.66.0 a DECLARING guard (`create_if_missing=True`) owns its bucket: it declares it with
@@ -451,4 +467,34 @@ A JetStream push consumer's `deliver_subject` and every request's reply subject 
 against the requester's permissions, so any pod that can write a value and read it back can put
 that value on any subject in its account (probed on nats-server 2.12.6, 2026-10-07). No grant closes
 it; the defence is the receiver's. The evidence, the scope and the pinned test:
-[design-scoped-snapshot.md](design-scoped-snapshot.md#known-residual-a-pod-can-put-its-own-bytes-on-any-subject).
+
+It is pinned by
+`packages/nats/tests/integration/test_a_pod_can_bounce_its_bytes_to_any_subject_residual_live.py`.
+That test asserts the hole exists, so when it starts failing, the hole has closed: remove the test
+and this section.
+
+Probed on 2026-10-07 against nats-server 2.12.6, with a real minted tool-pod JWT applied as config
+permissions:
+
+1. **Push-consumer delivery is not checked.** A named push consumer on the pod's own bucket is
+   admitted by the grant, because its filter rides in the create subject. Its `deliver_subject`,
+   though, rides in the request body, which no subject permission sees. The server delivered the
+   pod's stored bytes to `bounce.tools.internal.<another pod>` and to another principal's inbox,
+   although the pod may publish to neither.
+2. **Reply subjects are not checked.** Every request the grant admits is answered on the request's
+   reply subject, and NATS never checks that subject against the requester's permissions. A direct
+   get of a value the pod wrote came back verbatim on a subject the pod may not publish. The same
+   holds for pull `MSG.NEXT` and any JetStream API call.
+
+So changing the read shape (pull consumers, ordered consumers, direct gets) closes nothing. Any pod
+that can write a value and read it back has this, through every L2 grant:
+
+- its own KV buckets and Object Store
+- its owner keys in the shared buckets
+- its scope of the collections bucket
+
+**The defence belongs to the receiver.** If a subject's receiver trusts the subject alone (no
+signed token, no correlation id it minted itself), a pod can feed it the pod's own bytes. Pace
+decided on 2026-10-07 to audit those receivers; their fixes are separate work. The other route is
+separate NATS accounts per principal with explicit exports and imports, since deliveries and
+replies stay inside an account.

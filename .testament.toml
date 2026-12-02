@@ -5,9 +5,9 @@
 # The unit suite's command and selection mirror test.sh's whole-suite run, minus `-n 4 --dist loadgroup`:
 # testament distributes the tests itself. The selection holds the evals render tests (the `browser`
 # marker): the image carries headless Chromium for them, and the env below makes a launch that fails
-# fail those tests rather than skip them. The event loop's wall-clock tests (`loop_timing`) stay
-# off the pool: beside other batches a bound on the code becomes a bound on the runner's load. CI
-# runs them serially on GitHub's runner (scripts/ci-unit-tests.sh --loop-timing). The `docker` tests
+# fail those tests rather than skip them. The event loop's wall-clock tests (`loop_timing`) are not in
+# the unit suite: they have a suite of their own (`loop_timing`, alone on a quiet runner), and CI runs them
+# serially on GitHub's runner (scripts/ci-unit-tests.sh --loop-timing). The `docker` tests
 # drive a Docker daemon, which the image has none of, and the `secrets` tests read a credential, which
 # never ships to a runner: both stay off the pool and run on the laptop (`test-integration.sh --here`
 # runs them all; test-live-claude-cli.sh records the Claude CLI batch; `TAVILY_API_KEY=... ./scripts/test.sh
@@ -37,6 +37,18 @@ UV_CACHE_DIR = "/tr/cache/uv"
 PLAYWRIGHT_BROWSERS_PATH = "/opt/ms-playwright"
 # packages/evals/tests/report_kit_support.py: a browser test whose Chromium cannot launch fails here
 THREETEARS_REQUIRE_CHROMIUM = "1"
+# the SQLite L1 is a file on /dev/shm (threetears.core.cache.l1_file); a runner container's /dev/shm is Docker's
+# 64 MiB default, shared by every test process of the batch, and the suite caches megabyte answers: the L1 files go
+# to the container's /tmp instead (the same code; the directory is the only difference)
+THREETEARS_L1_DIR = "/tmp"
+# every test process's native pools sized as a pod's boot sizes a serving process's (a 4-CPU quota), never from the
+# runner's cores: Arrow's CPU pool reads OMP_NUM_THREADS, numpy's OpenBLAS its own variable (no test runs BLAS). A
+# runner's container holds every test process of its slots under one pid limit (4096): on monad-1 (a 32-core cpuset of
+# 64) 15 test processes and five fork servers held 3,148 threads, a test process 98 idle (OpenBLAS's and DuckDB's
+# default database's, a thread a core) and up to 362 busy. Past 4096 a thread failed to start and Arrow aborted the
+# test process (SIGABRT) or a worker (BrokenProcessPool), 2026-11-25. Workers keep these bounds (start_pool_worker)
+OMP_NUM_THREADS = "4"
+OPENBLAS_NUM_THREADS = "1"
 
 [image]
 dockerfile = "docker/testament.Dockerfile"
@@ -90,8 +102,55 @@ platform = [
     "packages/scheduled-jobs/**",
     "packages/scrape/**",
     "packages/search/**",
+    "packages/tool-contract/**",
     "packages/tool-schema/**",
     "tests/test_*.py",
+    "tests/integration/**",
+]
+
+# The tests whose wall-clock bounds need a quiet host (`loop_timing`: a loop's lateness, a speed ratio;
+# tests/timing_suite.py), as scripts/ci-unit-tests.sh runs them apart and serially. `exclusive`: each batch runs alone
+# on a runner whose operator offers it (`[runner] labels = ["exclusive"]`), drained of every other testament batch,
+# prepare and collection, and starts only while the host's load from outside testament is under 0.25 per CPU
+# (testament's default ceiling). Beside other batches these tests failed as CouldNotMeasure, the host too busy to judge
+# (brooks-nas, brooks-14th-mbp, brooks-5950x, markpace-mbp, 2026-11-13 to 11-15): a red the code did not earn. With no
+# quiet runner within the coordinator's wait the suite ends `runners_loaded` (verdict unavailable, exit 75, retryable):
+# not measured, never a pass and never a red. It never runs on the submitting machine. Needs testament 0.49.0 or later
+# on the pool and every client. A path's timing tests run with `testament run --suite loop_timing -- <path>`.
+[suites.loop_timing]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets"]
+default_selection = ["packages/", "tests/"]
+exclusive = true
+
+[suites.loop_timing.areas]
+evals = ["packages/evals/**"]
+enforcement = ["packages/enforcement/**", "tests/enforcement/**"]
+core = ["packages/core/**"]
+agent = ["packages/agent/**"]
+platform = [
+    "packages/backup/**",
+    "packages/channels/**",
+    "packages/conversations/**",
+    "packages/datasources/**",
+    "packages/epoch/**",
+    "packages/geo/**",
+    "packages/iam/**",
+    "packages/interfaces/**",
+    "packages/langgraph/**",
+    "packages/mcp/**",
+    "packages/models/**",
+    "packages/nats/**",
+    "packages/object-store/**",
+    "packages/observe/**",
+    "packages/registry/**",
+    "packages/scheduled-jobs/**",
+    "packages/scrape/**",
+    "packages/search/**",
+    "packages/tool-contract/**",
+    "packages/tool-schema/**",
+    "tests/test_*.py",
+    "tests/integration/**",
 ]
 
 # The integration suite: the tests marked `integration` that need only Postgres, NATS or S3, with those
@@ -107,15 +166,17 @@ platform = [
 # out, since no integration test drives a browser (the image's ENV still names Chromium's path).
 # THREETEARS_TEST_SERVICES=process selects the child processes; THREETEARS_REQUIRE_SERVICES=1 makes a
 # service that is not there fail the test rather than skip it, and tests/require_services.py turns any
-# other runtime skip of an integration test into a failure, since a skip reads like a pass.
+# other runtime skip of an integration test into a failure, since a skip reads like a pass. Its speed tests
+# (`loop_timing`) are not here: they run in `integration_timing`, below, alone on a quiet runner.
 [suites.integration]
 adapter = "pytest"
-command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not docker and not secrets"]
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets"]
 default_selection = [
     "packages/agent/acl/tests/integration",
     "packages/agent/audit/tests/integration",
     "packages/agent/identity/tests/integration",
     "packages/agent/intention/tests/integration",
+    "packages/agent/knowledge/tests/integration",
     "packages/agent/memory/tests/integration",
     "packages/agent/skills/tests/integration",
     "packages/agent/tools/tests/integration",
@@ -132,13 +193,18 @@ default_selection = [
     "packages/datasources/tests/integration/test_bulk_read_live.py",
     "packages/datasources/tests/integration/test_capability_source_collection_live.py",
     "packages/datasources/tests/integration/test_collection_schema_parity_live.py",
+    "packages/datasources/tests/integration/test_index_plans.py",
     "packages/datasources/tests/integration/test_transaction_live.py",
+    "packages/datasources/tests/integration/test_warehouse_arrow_types_live.py",
     "packages/epoch/tests/integration",
     "packages/geo/tests/integration",
+    "packages/iam/tests/integration",
     "packages/langgraph/tests/integration",
     "packages/mcp/tests/integration",
     # nats' modules; the Docker lame-duck module drives containers itself and stays local (its scenarios run
     # here as test_lame_duck_handover_process_live.py)
+    "packages/nats/tests/integration/test_a_large_request_round_trips_live.py",
+    "packages/nats/tests/integration/test_a_file_stream_moves_onto_memory_live.py",
     "packages/nats/tests/integration/test_a_lost_file_stream_comes_back_live.py",
     "packages/nats/tests/integration/test_a_persisted_copy_is_refilled_live.py",
     "packages/nats/tests/integration/test_a_pod_can_bounce_its_bytes_to_any_subject_residual_live.py",
@@ -164,6 +230,7 @@ default_selection = [
     "packages/nats/tests/integration/test_forward_grants_live.py",
     "packages/nats/tests/integration/test_forward_round_trip.py",
     "packages/nats/tests/integration/test_hitl_grant_silent_failure_live.py",
+    "packages/nats/tests/integration/test_kv_aged_marker_purge_live.py",
     "packages/nats/tests/integration/test_kv_bucket_not_found_live.py",
     "packages/nats/tests/integration/test_kv_bucket_reconcile_live.py",
     "packages/nats/tests/integration/test_kv_cas_delete_round_trip.py",
@@ -181,6 +248,7 @@ default_selection = [
     "packages/nats/tests/integration/test_server_reported_credential_ttl_live.py",
     "packages/nats/tests/integration/test_shared_pod_bucket_owner_keys_live.py",
     "packages/nats/tests/integration/test_tool_pod_object_store_grant_live.py",
+    "packages/nats/tests/integration/test_tool_pod_events_grants_live.py",
     "packages/nats/tests/integration/test_user_jwt_scoped_grant_live.py",
     "packages/object-store/tests/integration",
     "packages/registry/tests/integration",
@@ -189,6 +257,9 @@ default_selection = [
     "packages/scrape/tests/integration/test_enrichment_status_migration.py",
     "packages/scrape/tests/integration/test_health_l3_roundtrip.py",
     "packages/scrape/tests/integration/test_reprobe_booking_l3.py",
+    # the repo's own: the kept-schema path of tests/pg_template, and the use-the-helper rewrite and hand-conversion
+    # equivalence proofs (their PostgreSQL half here; the YugabyteDB half in [suites.integration_yugabyte])
+    "tests/integration",
 ]
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1" }
 
@@ -199,3 +270,137 @@ nats = ["packages/nats/**"]
 core = ["packages/core/**"]
 agent = ["packages/agent/**"]
 platform = ["packages/**"]
+
+# The integration suite's speed tests (`loop_timing`: a speed ratio, a loop's lateness, against a real database), apart
+# from the rest of it as `loop_timing` is from the unit suite, and for the same reason. Run beside the integration
+# suite's other batches they failed on the code's alone-green numbers (2026-11-16, work/fold-final 7da8c699b): the
+# visible-customer set 3.0x its statement on brooks-nas (1.41-1.99x alone, 10 of 10), a walked grant change 2.4x a keyed
+# read on brooks-5950x (1.07-1.50x alone), a restore's longest loop turn 1.84 ms on brooks-5950x (0.33-0.80 ms alone,
+# under its 1 ms). `exclusive`: each batch alone on a runner that offers it, under testament's load ceiling; no quiet
+# runner within the coordinator's wait ends the suite `runners_loaded` (no verdict, never a pass or a red). Its env,
+# services and selection are the integration suite's: scripts/test-integration.sh runs it after that suite over the
+# same paths, and tests/timing_suite.py fails an integration test that times against the host's quiet unmarked.
+# `yugabyte_only` speed tests are deselected here (tests/require_services.py): the pool's database is Postgres.
+[suites.integration_timing]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets"]
+default_selection = ["packages/", "tests/"]
+exclusive = true
+env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1" }
+
+[suites.integration_timing.areas]
+evals = ["packages/evals/**"]
+enforcement = ["packages/enforcement/**", "tests/enforcement/**"]
+core = ["packages/core/**"]
+agent = ["packages/agent/**"]
+platform = [
+    "packages/backup/**",
+    "packages/channels/**",
+    "packages/conversations/**",
+    "packages/datasources/**",
+    "packages/epoch/**",
+    "packages/geo/**",
+    "packages/iam/**",
+    "packages/interfaces/**",
+    "packages/langgraph/**",
+    "packages/mcp/**",
+    "packages/models/**",
+    "packages/nats/**",
+    "packages/object-store/**",
+    "packages/observe/**",
+    "packages/registry/**",
+    "packages/scheduled-jobs/**",
+    "packages/scrape/**",
+    "packages/search/**",
+    "packages/tool-contract/**",
+    "packages/tool-schema/**",
+    "tests/test_*.py",
+    "tests/integration/**",
+]
+
+# The integration suite and its speed tests again, on YugabyteDB, the database the platform runs on (PostgreSQL is
+# supported equally, and the two suites above prove it). `THREETEARS_TEST_ENGINE=yugabyte`: each test process's
+# `db_container` is a one-node YugabyteDB cluster of its own (threetears.core.testing.services.running_yugabyte), master
+# and tablet server as child processes on a loopback address of the cluster's own, from the release production runs,
+# which the image copies from the pinned yugabytedb/yugabyte image; NATS and S3 as in the suite. Its selection is the
+# suite's; tests/require_services.py then leaves out what a second engine cannot change: the integration tests that
+# never reach the session database (the PostgreSQL run proved them) and those marked `postgres_only`, and keeps the
+# `yugabyte_only` ones, which the PostgreSQL run leaves out. scripts/test-integration.sh runs both after the suite and
+# its speed tests, over the same paths.
+#
+# `max_batches_per_runner`: each batch's cluster is about 0.7 GB resident and sized to 3 GB at most (the services'
+# limits), where a runner's slots are sized for test processes; a few at once per runner keeps a Docker Desktop VM
+# runner within its memory. The timing suite runs each batch alone on a quiet runner, as integration_timing does.
+[suites.integration_yugabyte]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets"]
+default_selection = ["packages/", "tests/"]
+max_batches_per_runner = 4
+env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }
+
+[suites.integration_yugabyte.areas]
+evals = ["packages/evals/**"]
+enforcement = ["packages/enforcement/**", "tests/enforcement/**"]
+core = ["packages/core/**"]
+agent = ["packages/agent/**"]
+platform = [
+    "packages/backup/**",
+    "packages/channels/**",
+    "packages/conversations/**",
+    "packages/datasources/**",
+    "packages/epoch/**",
+    "packages/geo/**",
+    "packages/iam/**",
+    "packages/interfaces/**",
+    "packages/langgraph/**",
+    "packages/mcp/**",
+    "packages/models/**",
+    "packages/nats/**",
+    "packages/object-store/**",
+    "packages/observe/**",
+    "packages/registry/**",
+    "packages/scheduled-jobs/**",
+    "packages/scrape/**",
+    "packages/search/**",
+    "packages/tool-contract/**",
+    "packages/tool-schema/**",
+    "tests/test_*.py",
+    "tests/integration/**",
+]
+
+[suites.integration_yugabyte_timing]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets"]
+default_selection = ["packages/", "tests/"]
+exclusive = true
+env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }
+
+[suites.integration_yugabyte_timing.areas]
+evals = ["packages/evals/**"]
+enforcement = ["packages/enforcement/**", "tests/enforcement/**"]
+core = ["packages/core/**"]
+agent = ["packages/agent/**"]
+platform = [
+    "packages/backup/**",
+    "packages/channels/**",
+    "packages/conversations/**",
+    "packages/datasources/**",
+    "packages/epoch/**",
+    "packages/geo/**",
+    "packages/iam/**",
+    "packages/interfaces/**",
+    "packages/langgraph/**",
+    "packages/mcp/**",
+    "packages/models/**",
+    "packages/nats/**",
+    "packages/object-store/**",
+    "packages/observe/**",
+    "packages/registry/**",
+    "packages/scheduled-jobs/**",
+    "packages/scrape/**",
+    "packages/search/**",
+    "packages/tool-contract/**",
+    "packages/tool-schema/**",
+    "tests/test_*.py",
+    "tests/integration/**",
+]

@@ -59,8 +59,9 @@ SDK's reply and keeps only part of it (``cost``, ``cost_details``, and token cou
 from __future__ import annotations
 
 import copy
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextvars import ContextVar
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self
 
 from langchain_core.messages import AIMessage, AIMessageChunk
@@ -69,8 +70,9 @@ from langchain_openrouter import ChatOpenRouter
 from pydantic import BaseModel, PrivateAttr, model_validator
 from pydantic.fields import FieldInfo
 
-from threetears.models.capabilities import ModelCapabilities, register_capabilities
+from threetears.models.capabilities import ModelCapabilities, register_capabilities_batch
 from threetears.models.enums import ModelStatus, ModelTier, ModelType
+from threetears.models.errors import ModelProviderError, ModelRateLimitError
 from threetears.models.providers._name_translation_mixin import NameTranslatingChatMixin
 from threetears.models.providers._structured_output_schema import ensure_valid_json_schema
 
@@ -99,6 +101,8 @@ if TYPE_CHECKING:
     from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
     from langchain_core.messages import BaseMessage
     from langchain_core.outputs import ChatResult as LcChatResult
+
+    from threetears.models.providers._key_errors_unretried import UnretriedRule
 
 __all__ = [
     "OPENROUTER_PROVIDER_NAME",
@@ -226,15 +230,16 @@ class _ReplySlot:
 
     :ivar usage: the ``usage`` seen and not yet put on a message, or ``None``
     :ptype usage: dict[str, Any] | None
-    :ivar response: the response-level fields seen and not yet put on a message
-    :ptype response: dict[str, Any]
+    :ivar response: the response-level fields seen and not yet put on a message: a read-only snapshot replaced whole,
+        never changed in place, since the slot outlives the call that made it (Pace, decision 45)
+    :ptype response: Mapping[str, Any]
     """
 
     __slots__ = ("response", "usage")
 
     def __init__(self) -> None:
         self.usage: dict[str, Any] | None = None
-        self.response: dict[str, Any] = {}
+        self.response: Mapping[str, Any] = MappingProxyType({})
 
     def observe(self, reply: Any) -> None:  # noqa: ANN401 -- an SDK ChatResult or ChatStreamChunk
         """keep what ``reply`` sent: its ``usage``, and its response-level fields that carry a value.
@@ -255,9 +260,9 @@ class _ReplySlot:
         usage = sent.get("usage")
         if isinstance(usage, dict):
             self.usage = usage
-        for name in _RESPONSE_FIELDS:
-            if sent.get(name) is not None:
-                self.response[name] = sent[name]
+        seen = {name: sent[name] for name in _RESPONSE_FIELDS if sent.get(name) is not None}
+        if seen:
+            self.response = MappingProxyType({**self.response, **seen})
 
     def pending(self) -> bool:
         """whether something seen has not yet been put on a message.
@@ -277,9 +282,9 @@ class _ReplySlot:
         if self.usage is not None:
             keys["openrouter_usage"] = self.usage
         if self.response:
-            keys["openrouter_response"] = self.response
+            keys["openrouter_response"] = dict(self.response)
         self.usage = None
-        self.response = {}
+        self.response = MappingProxyType({})
         return keys
 
     def mark_chunk(self, chunk: ChatGenerationChunk) -> ChatGenerationChunk:
@@ -339,8 +344,44 @@ class _ReplySlot:
 _CALL_REPLY: ContextVar[_ReplySlot | None] = ContextVar("threetears_openrouter_call_reply", default=None)
 
 
+def _raise_stream_error(chunk: Any) -> None:  # noqa: ANN401 -- an SDK ChatStreamChunk
+    """raise the failure a streamed chunk reports, before LangChain reads it as text.
+
+    OpenRouter reports a failure mid-stream as a chunk whose choice finishes with ``"error"``,
+    the failure itself in a top-level ``error`` object (``code``, ``message``). ``langchain-openrouter``
+    (0.2.9) raises only for an ``error`` on a chunk with no choices; with the documented shape it
+    yields the chunk as text and the stream ends, so the caller would take the text so far for the
+    whole answer. A chunk with choices that carries an ``error``, or finishes a choice with
+    ``"error"``, raises here instead. A chunk with no choices is left to LangChain's own check.
+
+    :param chunk: the chunk as the SDK parsed it
+    :ptype chunk: Any
+    :raises ModelRateLimitError: when the reported code is 429
+    :raises ModelProviderError: for any other reported failure
+    """
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+        return
+    error = getattr(chunk, "error", None)
+    if error is None and not any(getattr(choice, "finish_reason", None) == "error" for choice in choices):
+        return
+    if error is None:
+        raise ModelProviderError(
+            "the stream finished with an error and no detail", provider="OpenRouter", reason="error"
+        )
+    code = getattr(error, "code", None)
+    status = code if isinstance(code, int) else None
+    metadata = getattr(error, "metadata", None)
+    error_type = getattr(metadata, "error_type", None)
+    reason = str(error_type) if error_type is not None else None
+    detail = getattr(error, "message", None) or "the stream reported an error with no message"
+    error_class = ModelRateLimitError if status == 429 else ModelProviderError
+    raise error_class(detail, provider="OpenRouter", reason=reason, status=status)
+
+
 class _ObservedStream:
-    """the SDK's sync event stream, each chunk shown to one call's slot as it passes.
+    """the SDK's sync event stream, each chunk shown to one call's slot as it passes, and a
+    reported failure raised (:func:`_raise_stream_error`).
 
     :ivar _inner: the SDK's stream
     :ivar _slot: the call's slot
@@ -355,6 +396,7 @@ class _ObservedStream:
 
     def __next__(self) -> Any:  # noqa: ANN401 -- an SDK ChatStreamChunk
         chunk = next(self._inner)
+        _raise_stream_error(chunk)
         self._slot.observe(chunk)
         return chunk
 
@@ -372,7 +414,8 @@ class _ObservedStream:
 
 
 class _ObservedAsyncStream:
-    """the SDK's async event stream, each chunk shown to one call's slot as it passes.
+    """the SDK's async event stream, each chunk shown to one call's slot as it passes, and a
+    reported failure raised (:func:`_raise_stream_error`).
 
     :ivar _inner: the SDK's stream
     :ivar _slot: the call's slot
@@ -387,6 +430,7 @@ class _ObservedAsyncStream:
 
     async def __anext__(self) -> Any:  # noqa: ANN401 -- an SDK ChatStreamChunk
         chunk = await anext(self._inner)
+        _raise_stream_error(chunk)
         self._slot.observe(chunk)
         return chunk
 
@@ -761,6 +805,10 @@ class _NameTranslatingChatOpenRouter(NameTranslatingChatMixin, _RoutingChatOpenR
 
     _name_reverse_map: dict[str, str] = PrivateAttr(default_factory=dict)
 
+    #: Make tool calls the model wrote out as text into real ones (see
+    #: :mod:`threetears.models.written_tool_calls`). Off unless the caller turns it on.
+    recover_written_tool_calls: bool = False
+
     def call_deadline_s(self) -> float | None:
         """The configured timeout, as the whole call's deadline.
 
@@ -780,6 +828,7 @@ def create_openrouter_chat(
     *,
     timeout: int = 120,
     max_retries: int = 2,
+    unretried_key_errors: UnretriedRule | None = None,
     **extra_kwargs: Any,
 ) -> ChatOpenRouter:
     """creates a configured ``ChatOpenRouter`` for OpenRouter-routed models.
@@ -790,14 +839,40 @@ def create_openrouter_chat(
     difference is the wire-side tool-name translation that hides
     Bedrock-style provider quirks from the rest of the codebase.
 
+    **Retries.** The ``openrouter`` SDK retries, not LangChain, and only a 5XX
+    answer or a failed connection; ``max_retries`` is not a count of attempts:
+
+    - ``max_retries=0`` sends the request once. Without this factory
+      ``langchain-openrouter`` (0.2.9) passes the SDK no retry setting at ``0``,
+      and the SDK (0.10.8) reads none as its own default, a backoff bounded by an
+      hour; the factory sends ``retries=None`` with each call instead (in
+      ``model_kwargs``, unless the caller put a ``retries`` of its own there).
+    - ``max_retries=n`` (``n > 0``, default ``2``) retries with an exponential
+      backoff (0.5 s first, at most 60 s apart) until ``n * 150`` seconds have
+      passed: the default ``2`` may keep one call retrying for about 300 s.
+    - With ``client=``, that client owns its retries: ``max_retries`` is not
+      applied, and the client's own ``retry_config`` governs (the SDK's hour-long
+      default when it was built with none).
+
+    A caller that keeps a time ceiling, or owns its retry policy, passes
+    ``max_retries=0``.
+
     :param model_name: OpenRouter model identifier (e.g. ``deepseek/deepseek-chat-v3-0324``)
     :ptype model_name: str
     :param api_key: OpenRouter API key
     :ptype api_key: str
     :param timeout: request timeout in seconds (converted to ms internally)
     :ptype timeout: int
-    :param max_retries: maximum retry attempts for failed requests
+    :param max_retries: retry budget for a 5XX or a failed connection, ``0`` for
+        a single attempt (see **Retries** above); not applied with ``client=``
     :ptype max_retries: int
+    :param unretried_key_errors: a rule naming the responses that belong to the key, which must reach
+        the caller on their first occurrence (a key pool's mode, KP-H4). The ``openrouter`` SDK already
+        guarantees it for every response: its chat calls retry only 5xx statuses and connection
+        failures (``chat.send``'s retry codes are ``["5XX"]``), never a 429, so the rule asks nothing of
+        this model; a key pool retries an OpenRouter rate limit itself. It is accepted so a pool asks
+        every provider factory the same way
+    :ptype unretried_key_errors: UnretriedRule | None
     :param extra_kwargs: additional keyword arguments forwarded to ``ChatOpenRouter``
     :ptype extra_kwargs: Any
     :return: configured ``ChatOpenRouter`` (the name-translating subclass)
@@ -807,6 +882,11 @@ def create_openrouter_chat(
     # that builds an OpenRouter model, and a class that moved fails this call, not the package import.
     declare_served_provider()
     _declare_reasoning_budget()
+    # The SDK never retries a 4xx, so the rule asks nothing of this model. The key pool rests on the
+    # same fact: its OpenRouter classifier reports `sdk_retries_rate_limits = False` (key_pool/classify.py),
+    # so the pool retries a rate limit itself. A model built here that retried 429s would need that flag
+    # flipped too, or the SDK and the pool would both retry.
+    del unretried_key_errors
 
     # langchain-openrouter 0.1.0 defaults app_title="langchain" and forwards
     # it as `x_title` to the underlying openrouter SDK. openrouter 0.8+
@@ -823,6 +903,11 @@ def create_openrouter_chat(
         "app_url": None,
     }
     kwargs.update(extra_kwargs)
+    # ``client=None`` is no client of the caller's: LangChain builds one, with no retry setting of its own
+    if max_retries <= 0 and extra_kwargs.get("client") is None:
+        model_kwargs = dict(kwargs.get("model_kwargs") or {})
+        model_kwargs.setdefault("retries", None)
+        kwargs["model_kwargs"] = model_kwargs
 
     model: ChatOpenRouter = _NameTranslatingChatOpenRouter(**kwargs)
     return model
@@ -912,5 +997,4 @@ _OPENROUTER_CAPABILITIES: dict[str, ModelCapabilities] = {
 }
 
 
-for _model_id, _caps in _OPENROUTER_CAPABILITIES.items():
-    register_capabilities(_model_id, _caps)
+register_capabilities_batch(_OPENROUTER_CAPABILITIES)

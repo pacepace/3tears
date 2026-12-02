@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-conversations"
-version = "0.95.0"
+version = "0.97.0"
 description = "Conversation entity, three-tier collection, and per-agent schema migrations shared by memory and tool packages"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -21,12 +21,29 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "3tears>=0.95.0,<0.96.0",
-    "3tears-agent-acl>=0.95.0,<0.96.0",
-    "3tears-langgraph>=0.95.0,<0.96.0",
-    "3tears-observe>=0.95.0,<0.96.0",
+    "3tears>=0.97.0,<0.98.0",
+    "3tears-agent-acl>=0.97.0,<0.98.0",
+    "3tears-langgraph>=0.97.0,<0.98.0",
+    "3tears-observe>=0.97.0,<0.98.0",
+    # conversation requests audit every state change through publish_audit
+    "3tears-agent-audit>=0.97.0,<0.98.0",
+    # the confirmation rule a gated tool declares (threetears.interfaces.confirmation)
+    "3tears-interfaces>=0.97.0,<0.98.0",
+    # a request's timeout fires as a scheduled job (requests/expiry.py)
+    "3tears-scheduled-jobs>=0.97.0,<0.98.0",
+    # the stock HumanInTheLoopMiddleware's interrupt_on shapes (requests/hitl.py)
+    "langchain>=1.0",
     "langchain-core",
+    "pydantic>=2.0",
+    # the request answers table refuses a second answer through its primary key (UniqueViolationError)
+    "asyncpg",
 ]
+
+# the modules defining this package's collection classes, imported at process start by
+# threetears.core.collections.load_declared_collections(), so every registry lookup knows their tables
+[project.entry-points."threetears.collections"]
+"threetears.conversations.collection" = "threetears.conversations.collection"
+"threetears.conversations.folder_collection" = "threetears.conversations.folder_collection"
 
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"
@@ -37,8 +54,11 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-agent-acl = { workspace = true }
+3tears-agent-audit = { workspace = true }
+3tears-interfaces = { workspace = true }
 3tears-langgraph = { workspace = true }
 3tears-observe = { workspace = true }
+3tears-scheduled-jobs = { workspace = true }
 
 [tool.mypy]
 strict = true

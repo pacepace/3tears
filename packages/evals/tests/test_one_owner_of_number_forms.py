@@ -4,11 +4,12 @@ right for good.
 A number's form is its digits, sign, unit and interval as printed. Spelling one number is centralised already
 (``kernel/numbers.py``); deciding which figures form a set, and how many digits the set reads at, is not: it happens
 at hundreds of sites, at three different times, by several owners, so one measure prints two ways on one page ("85%"
-in a table, "85.3%" in the chart head). Every decision is ``analysis/report/forms.py``'s, and this test holds it there:
+in a table, "85.3%" in the chart head). Every decision is ``analysis/report/forms.py``'s (with the parts it decides
+with, under ``analysis/report/number_forms/``), and this test holds it there:
 
 * **The walk** reads every module of ``threetears/evals`` and the kit's ``kit.js``, and finds each site that decides
   a form: a digit-choosing format spec, ``round(``, a call to a spelling or set primitive outside the two owners
-  (``kernel/numbers.py`` and ``analysis/report/forms.py``), and in ``kit.js`` the digit primitives and the named
+  (``kernel/numbers.py``, and ``analysis/report/forms.py`` with its parts), and in ``kit.js`` the digit primitives and the named
   formats used outside the kit's owners of them (:data:`_KIT_OWNERS`), but a pick by a field of the chart's data,
   whose format Python decided. A package function that returns what a site produced is a primitive
   too, to the fixed point, so a call rerouted through a wrapper is still a site where it is called. That holds where
@@ -17,7 +18,7 @@ in a table, "85.3%" in the chart head). Every decision is ``analysis/report/form
   and alone, handed a value nobody decided, it is no site. A primitive stored in a table or bound to a name is a site
   where it is stored, handed on as a parameter's default or returned by name, and a wrapper property is one where
   ``self`` reads it; a class named in an ``isinstance`` or ``issubclass`` test is read, not handed on, and is none.
-  So is a public free function of ``forms.py`` (a decision relocated there): only ``PageForms``, asked by measure and
+  So is a public free function of ``forms.py`` or its parts (a decision relocated there): only ``PageForms``, asked by measure and
   role, is the migrated route.
 * **The engine** (:data:`_ENGINE_TREES`): the trees whose imports, followed to their end, never reach
   ``threetears.evals.analysis`` reach no page's forms, and what they spell (a launch's refusal, a timeout's
@@ -56,15 +57,24 @@ from pathlib import Path
 
 import pytest
 
-
 _SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
 _PACKAGE = "threetears/evals"
 
-#: The rule's spelling primitives, and the module that decides a page's forms. Nothing in either is a site: they are
-#: where a form is meant to be decided. A tree without ``forms.py`` (a self-test's) walks as before it existed.
+#: The rule's spelling primitives, and the modules that decide a page's forms: ``forms.py`` and the parts it decides
+#: with, every module under ``number_forms/``. Nothing in any of them is a site: they are where a form is meant to be
+#: decided. A tree without them (a self-test's) walks as before they existed.
 _RULE = "threetears/evals/kernel/numbers.py"
 _FORMS = "threetears/evals/analysis/report/forms.py"
-_OWNERS = (_RULE, _FORMS)
+_NUMBER_FORMS = "threetears/evals/analysis/report/number_forms"
+
+
+def _forms_modules(root: Path = _SOURCE_ROOT) -> list[Path]:
+    """``forms.py`` and every module of ``number_forms/`` under ``root``, each that exists."""
+    return [path for path in (root / _FORMS, *sorted((root / _NUMBER_FORMS).glob("*.py"))) if path.exists()]
+
+
+_FORMS_MODULES = tuple(path.relative_to(_SOURCE_ROOT).as_posix() for path in _forms_modules())
+_OWNERS = (_RULE, *_FORMS_MODULES)
 
 #: The kit's script. Its copy under ``docs/eval-report-kit/kit/`` is pinned byte-identical to this one
 #: (``test_report_kit_pages``), so walking one walks both.
@@ -87,7 +97,7 @@ _KIT_PICKERS = ("namedFmt", "kTickFmt", "kTickLabels")
 #: live where ``forms.py`` imports them, so they cannot route through it: each stays a primitive by name, so its
 #: callers are sites even where its own body is named in :data:`_PERMANENT` (a permanent site wraps nothing, so
 #: derivation alone would let them go).
-#: ``figure_keys.held_means`` is not listed: it returns a measure's floats, and what reads them to classify a measure
+#: ``keys.reads.held_means`` is not listed: it returns a measure's floats, and what reads them to classify a measure
 #: (its scale, its unit, whether it is a rubric score) sets no digits.
 #: ``figure_keys.format_figure`` is not listed: it chooses which spelling a key's filters name and refuses one that
 #: does not suit, and every number it prints, an interval's precision and how its ends are joined are a
@@ -110,17 +120,6 @@ _SET_HELPERS = frozenset(
 
 #: Families named by prefix (``percent_*``, ``respell_*``, ``quantity*``), so a new member is a site too.
 _SET_HELPER_PREFIXES = ("percent_", "respell_", "quantity")
-
-#: Private helpers that decide a figure's places, keyed by the one module allowed to call them (a leading underscore
-#: binds nothing outside its module). Matched by name alone they would also catch ``levers._places``, which lists
-#: where an effect is read, and ``build._at``, which links a cell to a finding.
-_PRIVATE_SET_HELPERS = frozenset(
-    {
-        ("threetears/evals/analysis/report/campaign/scorecard.py", "_one_precision"),
-        ("threetears/evals/analysis/report/figure_keys.py", "_one_precision"),
-        ("threetears/evals/harness/writer_eval.py", "_places"),
-    }
-)
 
 #: The trees whose every number is shown to a reader, held to the stricter rule: the analysis package, what the
 #: generator writes from, and the ops surfaces it renders through. A host's own renders (an operator console, a tool
@@ -221,6 +220,10 @@ _RESPELL = (
 )
 _TABLE_CELL = "a values cell that holds words, a yes or no, or nothing; a number cell carries its decided text"
 _HOST_CHART = "a chart a host built with no decided texts, spelled by the number rule so it still reads"
+_HOST_CHART_COLUMN = (
+    "a host-built chart's column of one measure, read at one precision, its narrowest interval's, as the owner's "
+    "per-measure rule (2026-11-14) reads a measure; forms.py imports blocks.py, so it cannot route through forms"
+)
 _STORED_READING = "a reason stored in a campaign's readings, which are fingerprinted, so its text may not move"
 _WHOLE_COUNT = "a test that a count is whole, not a printed figure"
 _CSS_WIDTH = "a table column's width in rem, written to the page's CSS, not a figure"
@@ -259,7 +262,7 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/actions/analyst.py", "<module>", "group_thousands()"): (1, _TOOL_LIMIT),
     ("threetears/evals/analysis/aspects.py", "_unread_without_control", "format_number()"): (1, _BUNDLE),
     ("threetears/evals/analysis/bundle/assemble.py", "_declared_words", "format_number()"): (3, _BUNDLE),
-    ("threetears/evals/analysis/bundle/bars.py", "_frontier_bar.named", "format_number()"): (1, _BUNDLE),
+    ("threetears/evals/analysis/bundle/bars.py", "read_frontier_bar.named", "format_number()"): (1, _BUNDLE),
     ("threetears/evals/analysis/bundle/comparisons.py", "_family_disclosure", "format_number()"): (3, _BUNDLE),
     ("threetears/evals/analysis/bundle/comparisons.py", "_guardrail_check", "format_number()"): (3, _BUNDLE),
     ("threetears/evals/analysis/bundle/coverage.py", "_within_level_dispersion", "format_number()"): (1, _BUNDLE),
@@ -277,10 +280,14 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/analysis/report/blocks.py", "ChartBlock._cost_drawn", "with_unit()"): (1, _HOST_CHART),
     ("threetears/evals/analysis/report/blocks.py", "ChartBlock._cost_quality_scatter", "with_unit()"): (3, _HOST_CHART),
     ("threetears/evals/analysis/report/blocks.py", "ChartBlock._outcome_bars", "with_unit()"): (1, _HOST_CHART),
+    ("threetears/evals/analysis/report/blocks.py", "ChartBlock._values_table", "policy_interval_set()"): (
+        2,
+        _HOST_CHART_COLUMN,
+    ),
     ("threetears/evals/analysis/report/blocks.py", "ChartBlock._values_table.said", "number_in()"): (1, _HOST_CHART),
     ("threetears/evals/analysis/report/blocks.py", "TableCell.figure", "render_cell()"): (1, _TABLE_CELL),
-    ("threetears/evals/analysis/report/blocks.py", "interval_text", "number_in()"): (2, _HOST_CHART),
-    ("threetears/evals/analysis/report/blocks.py", "interval_value_text", "number_in()"): (1, _HOST_CHART),
+    ("threetears/evals/analysis/report/blocks.py", "interval_text", "policy_lone_interval()"): (1, _HOST_CHART),
+    ("threetears/evals/analysis/report/blocks.py", "interval_value_text", "policy_lone_interval()"): (1, _HOST_CHART),
     ("threetears/evals/analysis/report/campaign/scorecard.py", "_rate_counts", "round()"): (1, _WHOLE_FROM_SHARE),
     ("threetears/evals/analysis/report/campaign/scorecard.py", "row_figures", "interval_words()"): (
         1,
@@ -337,15 +344,16 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/analysis/report/cost_unit.py", "per_count", "group_thousands()"): (1, _COST_UNIT),
     ("threetears/evals/analysis/report/decision.py", "_held", "round()"): (2, _WHOLE_COUNT),
     ("threetears/evals/analysis/report/decision.py", "floor_readings", "round()"): (2, _WHOLE_COUNT),
-    ("threetears/evals/analysis/report/figure_keys.py", "_assumed_cases", "round()"): (2, _WHOLE_CASES),
-    ("threetears/evals/analysis/report/figure_keys.py", "_unanswered_figure", "group_thousands()"): (
-        1,
-        _UNANSWERED_COUNT,
-    ),
     ("threetears/evals/analysis/report/html_parts.py", "_head_width", "round()"): (1, _CSS_WIDTH),
     ("threetears/evals/analysis/report/html_parts.py", "_id_rem", "round()"): (1, _CSS_WIDTH),
     ("threetears/evals/analysis/report/html_parts.py", "_key_rem", "round()"): (1, _CSS_WIDTH),
     ("threetears/evals/analysis/report/html_parts.py", "_lines_rem", "round()"): (1, _CSS_WIDTH),
+    ("threetears/evals/analysis/report/input_build.py", "_level", "format_number()"): (1, _SNAPSHOT),
+    ("threetears/evals/analysis/report/keys/prices.py", "_unanswered_figure", "group_thousands()"): (
+        1,
+        _UNANSWERED_COUNT,
+    ),
+    ("threetears/evals/analysis/report/keys/settle.py", "_assumed_cases", "round()"): (2, _WHOLE_CASES),
     ("threetears/evals/analysis/report/kit/kit.js", "kConfusion", "namedFmt"): (1, _KIT_DEFAULT),
     ("threetears/evals/analysis/report/kit/kit.js", "kDiffHeatmap", "Math.round()"): (2, _KIT_COLOUR),
     ("threetears/evals/analysis/report/kit/kit.js", "kHeatmap", "toLocaleString()"): (1, _KIT_TOOLTIP_COUNT),
@@ -387,7 +395,6 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
         1,
         "an SVG coordinate, to a tenth of a px, which no reader reads as a number",
     ),
-    ("threetears/evals/analysis/report_input_build.py", "_level", "format_number()"): (1, _SNAPSHOT),
     ("threetears/evals/kernel/covariates.py", "_reasoning_ratio_of", "round()"): (1, _COVARIATE_RATIO),
     ("threetears/evals/kernel/covariates.py", "fold_phase_timings", "round()"): (1, _PHASE_TIMINGS),
     ("threetears/evals/negotiation/settings.py", "_budget_for_word", "round()"): (1, _TOKEN_BUDGET),
@@ -419,8 +426,9 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
 }
 
 #: How many entries :data:`_PERMANENT` holds, pinned: an entry routed through ``forms.py`` lowers it in the same
-#: change, and a new exemption raises it only by an owner's decision, so no slack is ever refilled unseen.
-_PERMANENT_CEILING = 118
+#: change, and a new exemption raises it only by an owner's decision, so no slack is ever refilled unseen. 119: the
+#: owner's per-measure precision ruling (2026-11-14) reads a host-built chart's column at one precision.
+_PERMANENT_CEILING = 119
 
 #: The one-line remedy every failure of the rule ends with.
 _REMEDY = (
@@ -480,7 +488,9 @@ def _chooses_digits(spec: str) -> bool:
 
 
 def _joined_spec(spec: ast.JoinedStr) -> str:
-    return "".join(part.value if isinstance(part, ast.Constant) else "{}" for part in spec.values)
+    return "".join(
+        part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "{}" for part in spec.values
+    )
 
 
 def _rule_primitives() -> tuple[frozenset[str], frozenset[str]]:
@@ -507,18 +517,16 @@ _RULE_CALLABLES, _RULE_METHODS = _rule_primitives()
 
 
 def _forms_primitives(root: Path = _SOURCE_ROOT) -> frozenset[str]:
-    """The public module-level functions of ``forms.py``: a decision relocated there and called as a free function
-    is still decided where it is called, so its caller is a site. Only :class:`PageForms`, built once per page and
-    asked by measure and role, is the migrated route: its classes (the page's forms and the value types it hands out)
-    and their methods are not primitives. None before ``forms.py`` exists.
+    """The public module-level functions of ``forms.py`` and its parts under ``number_forms/``: a decision relocated
+    there and called as a free function is still decided where it is called, so its caller is a site. Only
+    :class:`PageForms`, built once per page and asked by measure and role, is the migrated route: its classes (the
+    page's forms and the value types it hands out) and their methods are not primitives. Empty where none of those
+    files exists.
     """
-    path = root / _FORMS
-    if not path.exists():
-        return frozenset()
-    tree = ast.parse(path.read_text(encoding="utf-8"))
     return frozenset(
         node.name
-        for node in tree.body
+        for path in _forms_modules(root)
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_")
     )
 
@@ -791,7 +799,7 @@ class _Lookup:
         engine = self.engine_route and _in_engine(module)
         if isinstance(node, ast.Name):
             name = node.id
-            if (module, name) in _PRIVATE_SET_HELPERS or (module, name) in self.functions:
+            if (module, name) in self.functions:
                 return name
             if self.index.resolve(module, name) in self.functions:
                 return name
@@ -955,9 +963,11 @@ class _PythonForms(ast.NodeVisitor):
         for form, expression, spec in _spec_sites(node):
             self._add(node, form, expression, spec)
         if isinstance(node, ast.Call):
-            if (form := _call_form(node, self.where, self.lookup)) is not None:
-                self._add(node, form, ast.unparse(node))
-        elif (read := self.lookup.read(node, self.where)) is not None:  # a property is called by reading it
+            if (called := _call_form(node, self.where, self.lookup)) is not None:
+                self._add(node, called, ast.unparse(node))
+        elif (
+            isinstance(node, ast.expr) and (read := self.lookup.read(node, self.where)) is not None
+        ):  # a property is called by reading it
             self._add(node, f"{read}()", ast.unparse(node))
         # A primitive handed on as a function value (``map(format_number, ...)``, ``key=spell_at``, a table of
         # formatters, a name bound to one, a parameter's default, a return) decides where it is applied, which the
@@ -1114,11 +1124,11 @@ def _definitions(tree: ast.Module) -> Iterator[tuple[ast.FunctionDef | ast.Async
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     yield member, "method", node.name
     for top in tree.body:
-        for node in ast.walk(top):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for walked in ast.walk(top):
+            if isinstance(walked, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 cls = top.name if isinstance(top, ast.ClassDef) else ""
-                for inner in ast.walk(node):
-                    if inner is not node and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for inner in ast.walk(walked):
+                    if inner is not walked and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         yield inner, "nested", cls
 
 
@@ -1344,7 +1354,8 @@ def _code_only(source: str) -> str:
             if chars[at] != "\n":
                 chars[at] = " "
 
-    at, last, templates = 0, "", []
+    at, last = 0, ""
+    templates: list[int] = []
     while at < len(source):
         char = source[at]
         if char.isspace():
@@ -1496,7 +1507,7 @@ def _js_sites(source: str, module: str = "sample.js") -> list[_Site]:
     code = _code_only(source)
     offsets, names = _js_statements(code)
     bounds = [*offsets[1:], len(code)]
-    spans = {}
+    spans: dict[str, list[tuple[int, int]]] = {}
     for start, end, name in zip(offsets, bounds, names, strict=True):
         if name != "<top>" and name not in _KIT_OWNERS:
             spans.setdefault(name, []).extend(_js_returned(code, start, end))
@@ -1574,16 +1585,16 @@ def _tally(sites: Iterable[_Site]) -> Counter[tuple[str, str, str]]:
 class TestTheRule:
     """Every site the walk finds is an owner's or named in :data:`_PERMANENT`, and every entry there names a site."""
 
-    def test_no_site_is_outside_the_owners_and_the_permanent_list(self):
+    def test_no_site_is_outside_the_owners_and_the_permanent_list(self) -> None:
         sites = _unnamed(_all_sites())
         shown = [site.shown() for site in sites]
         assert not sites, f"number-form sites outside the owners: {_REMEDY}.\n  " + "\n  ".join(shown)
 
-    def test_every_permanent_entry_still_names_its_count_of_sites(self):
+    def test_every_permanent_entry_still_names_its_count_of_sites(self) -> None:
         """An exemption a site walked out of, or holding more than it names, is one nobody decided: cut its count."""
         assert _outlived(_all_sites()) == {}
 
-    def test_every_permanent_reason_is_stated_and_cites_nothing_a_reader_cannot_open(self):
+    def test_every_permanent_reason_is_stated_and_cites_nothing_a_reader_cannot_open(self) -> None:
         uncounted = [key for key, (count, _reason) in _PERMANENT.items() if count < 1]
         unstated = [key for key, (_count, reason) in _PERMANENT.items() if not reason.strip()]
         citing = {key: found.group() for key, (_n, reason) in _PERMANENT.items() if (found := _CITES.search(reason))}
@@ -1591,16 +1602,16 @@ class TestTheRule:
         assert unstated == []
         assert citing == {}
 
-    def test_the_permanent_list_is_pinned_and_the_engine_has_a_ceiling(self):
+    def test_the_permanent_list_is_pinned_and_the_engine_has_a_ceiling(self) -> None:
         assert len(_PERMANENT) == _PERMANENT_CEILING
         assert len(_ENGINE_TREES) <= _ENGINE_TREES_CEILING
 
-    def test_a_reason_that_cites_a_plan_or_an_id_is_caught(self):
+    def test_a_reason_that_cites_a_plan_or_an_id_is_caught(self) -> None:
         for reason in ("named at C6", "owner ruling Q3", "see the plan", "rev-20261110T135620Z", "chunk 6", "C10b"):
             assert _CITES.search(reason), reason
         assert not _CITES.search("a CSS rem width, planned by the table's columns; Q-sort C-5")
 
-    def test_the_walk_reads_every_module_but_the_owners_and_the_kit(self):
+    def test_the_walk_reads_every_module_but_the_owners_and_the_kit(self) -> None:
         """Derived from the tree, so a module added anywhere in the package is walked the day it lands."""
         walked = {path.relative_to(_SOURCE_ROOT).as_posix() for path in _walked_modules()}
         every = {path.relative_to(_SOURCE_ROOT).as_posix() for path in (_SOURCE_ROOT / _PACKAGE).rglob("*.py")}
@@ -1608,7 +1619,7 @@ class TestTheRule:
         assert _RULE in every
         assert {site.module for site in _all_sites()} >= {_KIT_JS, _CHART_SVG}
 
-    def test_a_permanent_entry_holds_its_function_and_its_count(self, monkeypatch):
+    def test_a_permanent_entry_holds_its_function_and_its_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A moved line, or one rewritten in place, keeps its entry; one more of the form in the function, or the same
         expression in another function, fails; and an entry the function no longer fills outlives its site."""
         monkeypatch.setitem(_PERMANENT, ("sample.py", "g", "round()"), (1, "a self-test's permanent site"))
@@ -1633,7 +1644,7 @@ class TestTheReportTreesKeepTheStricterRule:
     outside these trees are not read as reports, so :data:`_PERMANENT` names them instead.
     """
 
-    def test_a_module_named_by_itself_is_walked(self):
+    def test_a_module_named_by_itself_is_walked(self) -> None:
         """A single-module entry is parsed, not skipped as a tree with nothing under it.
 
         Asked of the walk's module list rather than of the spellings it found: once a module routes
@@ -1649,7 +1660,7 @@ class TestTheReportTreesKeepTheStricterRule:
             m for m in walked if m in ("threetears/evals/kernel/numbers.py", "threetears/evals/analysis/report/svg.py")
         }
 
-    def test_every_spelling_goes_through_the_one_rule_or_is_named_as_permanent(self):
+    def test_every_spelling_goes_through_the_one_rule_or_is_named_as_permanent(self) -> None:
         report_modules = {path.relative_to(_SOURCE_ROOT).as_posix() for path in _modules_under(_SPELLING_TREES)}
         offenders = [
             site.shown()
@@ -1689,16 +1700,18 @@ class TestTheWalkSeesEveryPythonForm:
             ('t"{value:.2f}"', ("value", ".2f")),
         ],
     )
-    def test_the_walk_sees_every_way_python_spells_a_number(self, source, expected):
+    def test_the_walk_sees_every_way_python_spells_a_number(
+        self, source: str, expected: tuple[str, str | None]
+    ) -> None:
         assert _specs(source) == [expected]
 
-    def test_a_t_string_field_is_its_own_form(self):
+    def test_a_t_string_field_is_its_own_form(self) -> None:
         assert [site.form for site in _python_sites('t"{value:.2f}"')] == ["t-string spec"]
 
     @pytest.mark.parametrize(
         "source", ['f"{name}"', 'f"{name!r}"', 'f"{count:d}"', 'f"{label:>10}"', 'f"{format_number(v)}"']
     )
-    def test_the_walk_leaves_what_chooses_no_digits(self, source):
+    def test_the_walk_leaves_what_chooses_no_digits(self, source: str) -> None:
         assert _specs(source) == []
 
     @pytest.mark.parametrize(
@@ -1726,17 +1739,19 @@ class TestTheWalkSeesEveryPythonForm:
             ("math.ceil(-math.log10(top / 5))", ("<module>", "ceil(log10)", "math.ceil(-math.log10(top / 5))")),
         ],
     )
-    def test_the_walk_sees_rounding_and_every_primitive(self, source, expected):
+    def test_the_walk_sees_rounding_and_every_primitive(self, source: str, expected: tuple[str, str, str]) -> None:
         assert _forms(_python_sites(source)) == [expected]
 
-    def test_a_site_is_keyed_by_its_enclosing_definition(self):
+    def test_a_site_is_keyed_by_its_enclosing_definition(self) -> None:
         source = "class Look:\n    def text(self, v):\n        def inner():\n            return round(v)\n        return inner\n"
         assert _forms(_python_sites(source)) == [("Look.text.inner", "round()", "round(v)")]
 
-    def test_a_private_helper_is_a_site_only_in_the_module_that_decides_with_it(self):
-        deciding = "threetears/evals/harness/writer_eval.py"
-        assert _forms(_python_sites("_places(vs)", deciding)) == [("<module>", "_places()", "_places(vs)")]
-        assert _python_sites("_places(vs)", "threetears/evals/analysis/report/build.py") == []
+    def test_a_private_helper_is_never_a_site_by_its_name_alone(self) -> None:
+        """A private name is matched only where the walk derived it as a wrapper in that module: by name alone it would
+        also catch ``levers._places``, which lists where an effect is read, and ``_at``, which links a cell to a
+        finding."""
+        for module in ("threetears/evals/harness/writer_eval.py", "threetears/evals/analysis/report/build.py"):
+            assert _python_sites("_places(vs)", module) == []
 
     @pytest.mark.parametrize(
         "source",
@@ -1753,7 +1768,7 @@ class TestTheWalkSeesEveryPythonForm:
             "held_means(report_input, key)",
         ],
     )
-    def test_the_walk_leaves_what_decides_no_form(self, source):
+    def test_the_walk_leaves_what_decides_no_form(self, source: str) -> None:
         assert _python_sites(source) == []
 
 
@@ -1764,7 +1779,7 @@ def _count(sites: Iterable[_Site]) -> int:
 class TestAWrapperIsAPrimitive:
     """A function that returns what a site produced is a primitive itself, so a call rerouted through it is a site."""
 
-    def test_a_helper_that_wraps_a_site_makes_its_callers_sites(self):
+    def test_a_helper_that_wraps_a_site_makes_its_callers_sites(self) -> None:
         source = (
             "def bare_at(v, p):\n    return spell_at(v, p)\n\n"
             "def label(v):\n    return f'{bare_at(v, 1)} pts'\n\n"
@@ -1776,7 +1791,7 @@ class TestAWrapperIsAPrimitive:
             ("row", "label()", "label(v)"),
         ]
 
-    def test_rerouting_a_call_through_a_wrapper_does_not_shrink_the_count(self):
+    def test_rerouting_a_call_through_a_wrapper_does_not_shrink_the_count(self) -> None:
         """``spell_at`` moved into ``bare_at``: every caller keeps its site, and the wrapper holds one more."""
         direct = "def a(v):\n    return spell_at(v, 1)\n\ndef b(v):\n    return spell_at(v, 2)\n"
         rerouted = (
@@ -1787,7 +1802,7 @@ class TestAWrapperIsAPrimitive:
         assert _count(_python_sites(rerouted)) == 3
         assert _tally(_python_sites(rerouted))[("sample.py", "a", "bare_at()")] == 1
 
-    def test_a_wrapper_in_another_module_is_reached_through_its_import(self):
+    def test_a_wrapper_in_another_module_is_reached_through_its_import(self) -> None:
         sources = {
             "threetears/evals/a.py": "def bare_at(v, p):\n    text = spell_at(v, p)\n    return text.strip()\n",
             "threetears/evals/b.py": "from threetears.evals.a import bare_at as at\n\ndef f(v):\n    return at(v, 1)\n",
@@ -1803,7 +1818,7 @@ class TestAWrapperIsAPrimitive:
             ("threetears/evals/d.py", "h", "bare_at()"),
         }
 
-    def test_a_wrapper_method_is_reached_through_self_and_by_a_name_no_other_method_holds(self):
+    def test_a_wrapper_method_is_reached_through_self_and_by_a_name_no_other_method_holds(self) -> None:
         source = (
             "class Ruler:\n"
             "    def figure(self, v):\n        return self.form.spell(v)\n"
@@ -1821,7 +1836,7 @@ class TestAWrapperIsAPrimitive:
             ("show", "figure()", "ruler.figure(v)"),
         ]
 
-    def test_a_builder_around_a_figure_or_a_document_of_lines_is_not_a_wrapper(self):
+    def test_a_builder_around_a_figure_or_a_document_of_lines_is_not_a_wrapper(self) -> None:
         """Were it one, so would every page builder and every caller of one be (most of this package)."""
         source = (
             "def cell(v):\n    return TableCell(text=spell_at(v, 1))\n\n"
@@ -1833,7 +1848,9 @@ class TestAWrapperIsAPrimitive:
             ("page", "spell_at()"),
         ]
 
-    def test_a_permanent_site_inside_a_helper_leaves_its_callers_unlisted(self, monkeypatch):
+    def test_a_permanent_site_inside_a_helper_leaves_its_callers_unlisted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """An SVG opacity is permanent, so the helper that writes it wraps nothing and drawing through it is no site."""
         monkeypatch.setitem(_PERMANENT, (_CHART_SVG, "_faded", "f-string spec"), (1, "an SVG opacity"))
         source = (
@@ -1844,7 +1861,7 @@ class TestAWrapperIsAPrimitive:
         assert [(site.qualname, site.form) for site in sites] == [("_faded", "f-string spec")]
         assert _unnamed(sites) == []
 
-    def test_a_relocated_decision_called_as_a_free_function_is_still_a_site(self, tmp_path):
+    def test_a_relocated_decision_called_as_a_free_function_is_still_a_site(self, tmp_path: Path) -> None:
         """A decision moved into ``forms.py`` and called from a surface is decided where it is called, so a module
         that reroutes through one never reaches zero entries by the move alone. Every public free function there is
         such a primitive, and nothing private, nor a class or its methods, is."""
@@ -1857,10 +1874,14 @@ class TestAWrapperIsAPrimitive:
             encoding="utf-8",
         )
         assert _forms_primitives(tmp_path) == frozenset({"relocated"})
-        live = ast.parse((_SOURCE_ROOT / _FORMS).read_text(encoding="utf-8"))
+        part = tmp_path / _NUMBER_FORMS / "policy.py"
+        part.parent.mkdir(parents=True)
+        part.write_text("def relocated_to_a_part(v):\n    return v\n", encoding="utf-8")
+        assert _forms_primitives(tmp_path) == frozenset({"relocated", "relocated_to_a_part"})
         assert _FORMS_CALLABLES == {
             node.name
-            for node in live.body
+            for path in _forms_modules()
+            for node in ast.parse(path.read_text(encoding="utf-8")).body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_")
         }
         assert _FORMS_CALLABLES <= _BASE_PRIMITIVES
@@ -1875,7 +1896,7 @@ class TestAWrapperIsAPrimitive:
         assert _python_sites("page.level(v)", primitives=primitives) == []
         assert _python_sites("_kept_inside(v)", primitives=primitives) == []
 
-    def test_a_page_s_forms_asked_by_measure_and_role_are_the_migrated_route(self):
+    def test_a_page_s_forms_asked_by_measure_and_role_are_the_migrated_route(self) -> None:
         """``PageForms``, its constructors, its methods and the values it hands out decide nothing at the call."""
         assert not _FORMS_CALLABLES & {"PageForms", "MeasureForm", "Printed", "of"}
         source = (
@@ -1888,12 +1909,35 @@ class TestAWrapperIsAPrimitive:
         )
         assert _python_sites(source) == []
 
-    def test_forms_primitives_are_none_before_forms_exists(self, tmp_path):
+    def test_forms_primitives_are_none_before_forms_exists(self, tmp_path: Path) -> None:
         assert _forms_primitives(tmp_path) == frozenset()
 
-    def test_an_owner_is_not_walked_so_routing_through_it_stays_the_remedy(self, tmp_path):
+    def test_the_forms_free_functions_are_pinned_wherever_their_module_moves(self) -> None:
+        """The free functions read as primitives, pinned by name: a function moved out of ``forms.py`` and its parts,
+        or a part the walk stops reading, shrinks the set and fails here rather than letting its callers go unseen."""
+        assert "threetears/evals/analysis/report/number_forms/policy.py" in _FORMS_MODULES
+        assert _FORMS_CALLABLES == {
+            "campaign_set",
+            "interval_level",
+            "level_text",
+            "policy_bounded_places",
+            "policy_declared",
+            "policy_effect",
+            "policy_figure",
+            "policy_interval",
+            "policy_interval_places",
+            "policy_interval_set",
+            "policy_level",
+            "policy_lone_interval",
+            "policy_p",
+            "policy_percent",
+            "policy_places",
+            "policy_rate",
+        }
+
+    def test_an_owner_is_not_walked_so_routing_through_it_stays_the_remedy(self, tmp_path: Path) -> None:
         """``forms.py`` is an owner before it exists: the walk and the report trees both pass over it."""
-        for module in (_FORMS, _RULE, "threetears/evals/analysis/report/figures.py"):
+        for module in (_FORMS, f"{_NUMBER_FORMS}/policy.py", _RULE, "threetears/evals/analysis/report/figures.py"):
             (tmp_path / module).parent.mkdir(parents=True, exist_ok=True)
             (tmp_path / module).write_text("x = round(1.5)\n", encoding="utf-8")
         walked = [path.relative_to(tmp_path).as_posix() for path in _walked_modules(tmp_path)]
@@ -1930,7 +1974,9 @@ class TestASiteHandedThroughAHelperIsStillASite:
         ],
         ids=["argument", "nested-call", "local"],
     )
-    def test_a_figure_handed_to_a_helper_makes_the_hander_a_wrapper(self, body, inner):
+    def test_a_figure_handed_to_a_helper_makes_the_hander_a_wrapper(
+        self, body: str, inner: tuple[str, str, str]
+    ) -> None:
         source = (
             _JOINED
             + "def _trimmed(text):\n    return text.strip()\n\n"
@@ -1944,7 +1990,7 @@ class TestASiteHandedThroughAHelperIsStillASite:
             ("row", "head()", "head(v)"),
         ]
 
-    def test_a_value_only_passed_through_decides_nothing(self):
+    def test_a_value_only_passed_through_decides_nothing(self) -> None:
         """The helper and every caller handing it a raw value or a name are no site; only the call that hands it a
         figure is one, beside them, so the helper itself is never taken for a primitive. Nor is a figure handed to a
         parameter the helper does not return."""
@@ -1964,7 +2010,7 @@ class TestASiteHandedThroughAHelperIsStillASite:
             ("head", "figure()", "figure(v)"),
         ]
 
-    def test_a_method_handing_a_figure_to_its_own_helper_is_a_wrapper(self):
+    def test_a_method_handing_a_figure_to_its_own_helper_is_a_wrapper(self) -> None:
         source = (
             "class Ruler:\n"
             "    def _joined(self, text, *, unit):\n        return f'{text} {unit}'\n"
@@ -1976,7 +2022,9 @@ class TestASiteHandedThroughAHelperIsStillASite:
             ("Ruler.head", "figure()", "self.figure(v)"),
         ]
 
-    def test_a_helper_named_a_primitive_keeps_its_callers_when_its_body_is_permanent(self, monkeypatch):
+    def test_a_helper_named_a_primitive_keeps_its_callers_when_its_body_is_permanent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A permanent site wraps nothing, so a helper whose body is named permanently would lose its callers by
         derivation alone; one listed by name keeps them."""
         quantities = "threetears/evals/analysis/quantities.py"
@@ -1995,7 +2043,7 @@ class TestASiteHandedThroughAHelperIsStillASite:
             ("threetears/evals/caller.py", "level", "number_in()")
         ]
 
-    def test_the_package_s_own_with_unit_is_a_primitive(self):
+    def test_the_package_s_own_with_unit_is_a_primitive(self) -> None:
         """``with_unit`` hands ``number_in``'s figure to ``_joined``, so every call to it is a site, by its name and by
         derivation alike."""
         quantities = "threetears/evals/analysis/quantities.py"
@@ -2024,10 +2072,10 @@ class TestAPrimitiveHandedOnAsAValueIsASite:
         ],
         ids=["dict", "list", "bound-name"],
     )
-    def test_a_table_or_a_name_of_a_primitive_is_a_site(self, source, expected):
+    def test_a_table_or_a_name_of_a_primitive_is_a_site(self, source: str, expected: tuple[str, str, str]) -> None:
         assert _forms(_python_sites(source)) == [expected]
 
-    def test_an_annotation_a_class_test_or_a_field_read_is_not(self):
+    def test_an_annotation_a_class_test_or_a_field_read_is_not(self) -> None:
         source = (
             "def f(form: MoneyForm, family, kind) -> MoneyForm:\n"
             "    assert isinstance(form, MoneyForm) and not issubclass(kind, (str, (MoneyForm, int)))\n"
@@ -2036,7 +2084,7 @@ class TestAPrimitiveHandedOnAsAValueIsASite:
         )
         assert _python_sites(source) == []
 
-    def test_a_local_named_like_a_primitive_or_a_field_read_of_one_is_not(self):
+    def test_a_local_named_like_a_primitive_or_a_field_read_of_one_is_not(self) -> None:
         """A parameter, an assignment or a loop's name is a value: handing it on, or a field read through it, hands
         on no primitive. The primitive by the same name, where nothing local shadows it, still is."""
         source = (
@@ -2056,7 +2104,7 @@ class TestAPrimitiveHandedOnAsAValueIsASite:
             ("m", "interval_level()", "interval_level"),
         ]
 
-    def test_a_class_test_still_sees_a_site_it_is_handed(self):
+    def test_a_class_test_still_sees_a_site_it_is_handed(self) -> None:
         """Only the class it names is read: a figure spelled inside the test, or a primitive handed to a call there,
         is a site as anywhere."""
         source = "ok = isinstance(format_number(v), str) and isinstance(apply(spell_at), (MoneyForm,))\n"
@@ -2078,19 +2126,19 @@ class TestAPrimitiveHandedOnAsAValueIsASite:
         ],
         ids=["positional", "keyword-only", "through-a-module", "lambda"],
     )
-    def test_a_primitive_as_a_parameter_s_default_is_a_site(self, source, expected):
+    def test_a_primitive_as_a_parameter_s_default_is_a_site(self, source: str, expected: tuple[str, str, str]) -> None:
         assert _forms(_python_sites(source)) == [expected]
 
-    def test_a_primitive_returned_by_its_name_is_a_site_and_its_returner_is_a_factory(self):
+    def test_a_primitive_returned_by_its_name_is_a_site_and_its_returner_is_a_factory(self) -> None:
         """The returner hands the primitive on, so its own call decides nothing and is no site."""
         source = "def pick(kind):\n    return format_number\n\ndef use(v):\n    return pick('n')(v)\n"
         assert _forms(_python_sites(source)) == [("pick", "format_number()", "format_number")]
 
-    def test_a_default_or_a_return_of_anything_else_is_not(self):
+    def test_a_default_or_a_return_of_anything_else_is_not(self) -> None:
         source = "def f(v, places=PLACES, unit=config.unit):\n    return places\n"
         assert _python_sites(source) == []
 
-    def test_a_property_that_returns_a_form_is_a_site_where_self_reads_it(self):
+    def test_a_property_that_returns_a_form_is_a_site_where_self_reads_it(self) -> None:
         source = (
             "class Cell:\n"
             "    @property\n    def figure(self):\n        return spell_at(self.value, 1)\n"
@@ -2171,7 +2219,7 @@ class TestTheEngineRule:
     """In the trees whose imports never reach the analysis package a ``numbers`` primitive is the route; anything else
     that decides a form there is a site, as anywhere."""
 
-    def test_no_engine_module_reaches_the_analysis_package(self):
+    def test_no_engine_module_reaches_the_analysis_package(self) -> None:
         """The rule holds only while no page's forms are reachable there: an engine module whose imports, followed
         through the package to the fixed point, reach the analysis package is above the line, and its spellings
         route through ``PageForms`` like any other. A tree joins the engine whole or not at all."""
@@ -2181,7 +2229,7 @@ class TestTheEngineRule:
         routes = {module: route for module in engine if (route := _route_to_analysis(graph, module))}
         assert routes == {}, "\n".join(" -> ".join(route) for route in routes.values())
 
-    def test_a_route_to_the_analysis_package_is_followed_through_every_import(self):
+    def test_a_route_to_the_analysis_package_is_followed_through_every_import(self) -> None:
         graph = {
             "threetears.evals.run.launch": ["threetears.evals.testing"],
             "threetears.evals.testing": ["threetears.evals.testing.jobs"],
@@ -2199,7 +2247,7 @@ class TestTheEngineRule:
         ]
         assert _route_to_analysis(graph, "threetears.evals.kernel.numbers") == []
 
-    def test_the_import_graph_reads_packages_and_names_taken_from_them(self, tmp_path):
+    def test_the_import_graph_reads_packages_and_names_taken_from_them(self, tmp_path: Path) -> None:
         files = {
             "threetears/evals/run/__init__.py": "from threetears.evals.run.launch import go\n",
             "threetears/evals/run/launch.py": "from ..testing import Recorded\n\ndef go():\n    import json\n",
@@ -2223,7 +2271,7 @@ class TestTheEngineRule:
             "threetears.evals.analysis",
         ]
 
-    def test_the_engine_scope_only_narrows(self):
+    def test_the_engine_scope_only_narrows(self) -> None:
         """Six trees at most, each a top-level package of its own: a tree joins only by an owner's decision, which
         raises the ceiling in the same change."""
         assert len(_ENGINE_TREES) <= _ENGINE_TREES_CEILING == 6
@@ -2247,7 +2295,7 @@ class TestTheEngineRule:
             "m = importlib.import_module('threetears.evals.analysis.quantities')\n",
         ],
     )
-    def test_every_way_of_importing_the_analysis_package_is_seen(self, source):
+    def test_every_way_of_importing_the_analysis_package_is_seen(self, source: str) -> None:
         assert _imports_analysis("threetears/evals/run/launch.py", source) != []
 
     @pytest.mark.parametrize(
@@ -2259,10 +2307,10 @@ class TestTheEngineRule:
             "import threetears.evals.analysis_tools\n",
         ],
     )
-    def test_what_is_not_the_analysis_package_is_not_taken_for_it(self, source):
+    def test_what_is_not_the_analysis_package_is_not_taken_for_it(self, source: str) -> None:
         assert _imports_analysis("threetears/evals/kernel/surface.py", source) == []
 
-    def test_a_numbers_primitive_is_the_route_in_the_engine_and_a_site_above_it(self):
+    def test_a_numbers_primitive_is_the_route_in_the_engine_and_a_site_above_it(self) -> None:
         """Called, handed on, a default or a method of the rule's: none is a site in the engine, and a function
         returning one is no wrapper there. The same text above the line is a site at every one."""
         body = (
@@ -2284,7 +2332,7 @@ class TestTheEngineRule:
             ("ends", "spell()"),
         ]
 
-    def test_a_spec_round_quantize_and_log10_stay_sites_in_the_engine(self):
+    def test_a_spec_round_quantize_and_log10_stay_sites_in_the_engine(self) -> None:
         source = (
             "def waited(s):\n    return f'{s:.1f} s'\n\n"
             "def message(s):\n    return 'after ' + waited(s)\n\n"
@@ -2299,7 +2347,7 @@ class TestTheEngineRule:
             ("places", "round()", "round(v, 2)"),
         ]
 
-    def test_a_page_module_calling_an_engine_helper_is_a_site(self):
+    def test_a_page_module_calling_an_engine_helper_is_a_site(self) -> None:
         """``numbers`` is the route only for a call made in the engine: an engine helper that returns a primitive's
         text is a wrapper to a page module, so a page cannot borrow the engine's route to decide a figure. Inside the
         engine, its own callers stay no site."""
@@ -2339,7 +2387,7 @@ class TestTheWalkSeesEveryKitForm:
             ("function a(v){return kShort(v,1);}", ("a", "kShort", "kShort(v,1)")),
         ],
     )
-    def test_the_walk_sees_every_way_the_kit_spells_a_number(self, source, expected):
+    def test_the_walk_sees_every_way_the_kit_spells_a_number(self, source: str, expected: tuple[str, str, str]) -> None:
         assert _forms(_js_sites(source)) == [expected]
 
     @pytest.mark.parametrize(
@@ -2355,7 +2403,7 @@ class TestTheWalkSeesEveryKitForm:
             ("function b(v){return `${`${v.toFixed(1)}`}` + `${{a:1}.a}`;}", "b"),
         ],
     )
-    def test_a_kit_site_is_keyed_by_its_top_level_statement(self, source, expected):
+    def test_a_kit_site_is_keyed_by_its_top_level_statement(self, source: str, expected: str) -> None:
         assert [site.qualname for site in _js_sites(source)] == [expected]
 
     @pytest.mark.parametrize(
@@ -2381,7 +2429,7 @@ class TestTheWalkSeesEveryKitForm:
             "function kTickLabels(spec,ticks){return ticks.map(t=>Math.round(t)+kTickFmt(spec)(t));}",
         ],
     )
-    def test_the_walk_leaves_what_the_kit_does_not_decide(self, source):
+    def test_the_walk_leaves_what_the_kit_does_not_decide(self, source: str) -> None:
         assert _js_sites(source) == []
 
     @pytest.mark.parametrize(
@@ -2394,7 +2442,7 @@ class TestTheWalkSeesEveryKitForm:
             "function a(d){return namedFmt(d.x_fmt)+namedFmt(d.latency_fmt);}",
         ],
     )
-    def test_a_pick_by_a_data_field_is_not_a_site(self, source):
+    def test_a_pick_by_a_data_field_is_not_a_site(self, source: str) -> None:
         """The data's format is decided in Python, which the walk reads; the kit only applies it."""
         assert _js_sites(source) == []
 
@@ -2410,15 +2458,15 @@ class TestTheWalkSeesEveryKitForm:
             ("function a(d){return namedFmt(d.label);}", "namedFmt(d.label)"),
         ],
     )
-    def test_a_pick_the_kit_decides_is_a_site(self, source, expected):
+    def test_a_pick_the_kit_decides_is_a_site(self, source: str, expected: str) -> None:
         """A literal, a default beside the data's field, or anything but the field itself is the kit's choice."""
         assert _forms(_js_sites(source)) == [("a", "namedFmt", expected)]
 
-    def test_a_call_to_an_owner_outside_the_owners_is_still_a_site(self):
+    def test_a_call_to_an_owner_outside_the_owners_is_still_a_site(self) -> None:
         source = "const kShort=(v,d)=>(+v).toFixed(d);\nfunction a(v){return kShort(v,1)+' ms';}\n"
         assert _forms(_js_sites(source)) == [("a", "kShort", "kShort(v,1)")]
 
-    def test_a_function_returning_a_kit_site_makes_its_callers_sites(self):
+    def test_a_function_returning_a_kit_site_makes_its_callers_sites(self) -> None:
         source = (
             "const kAt=v=>v.toFixed(1);\n"
             "function label(v){return kAt(v)+' ms';}\n"
@@ -2434,6 +2482,6 @@ class TestTheWalkSeesEveryKitForm:
             ("clean", "toFixed()", ".toFixed(10)"),
         ]
 
-    def test_a_division_is_not_read_as_a_regex(self):
+    def test_a_division_is_not_read_as_a_regex(self) -> None:
         source = "function a(v,w){return v/2+w/3+v.toFixed(1);}"
         assert _forms(_js_sites(source)) == [("a", "toFixed()", ".toFixed(1)")]

@@ -14,6 +14,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import queue
 import threading
 import time
 import weakref
@@ -26,29 +27,37 @@ from datetime import time as time_of_day
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Annotated, Any, Final, Literal, get_args
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, LargeBinary, String, Text, Time
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, TSVECTOR, UUID
 from sqlalchemy.sql.sqltypes import ARRAY
 from sqlalchemy.sql.sqltypes import UUID as UuidType  # noqa: N811
 
+from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumn, KeyColumns
 from threetears.core.backends.schema_sql import PGVECTOR_TYPES, json_default
+from threetears.core.cache.duckdb_binds import KEYS, run_bound, run_joined
+from threetears.core.declared import whole_read
 from threetears.core.cache.base import (
     build_select_clause,
     bulk_columns,
     exact_decimal_type,
     stored_decimal,
     stored_date,
+    stored_instant,
+    stored_instant_text,
     stored_time,
 )
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.utils.cpu_quota import effective_cpu_count
-from threetears.observe import contain, get_logger
+from threetears.observe import contain, get_logger, slow_path
 
 __all__ = [
+    "STAGE_PREFIX",
+    "WholeKind",
     "DuckDBBackend",
     "PartitionReplacement",
+    "StagedChange",
     "arrow_rows",
     "fetch_arrow",
     "query_arrow",
@@ -56,6 +65,10 @@ __all__ = [
 
 try:
     import duckdb
+
+    from threetears.core.utils.duckdb_module import release_default_threads
+
+    release_default_threads()
 
     _HAS_DUCKDB = True
 except ImportError:
@@ -75,6 +88,10 @@ try:
     _PYARROW = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; bulk writes bind value by value without it, said once
     _PYARROW = False
+
+if _PYARROW:
+    # 3tears' own module, outside the try: a failure to import it is a failure, never "no Arrow here"
+    from threetears.core.arrow_keys import last_rows, zoned_instant_texts
 
 
 log = get_logger(__name__)
@@ -105,12 +122,70 @@ class PartitionReplacement:
     value: Any
     rows: Sequence[Mapping[str, Any]] | None = None
     arrow: Any = None
-    primary_key: str | tuple[str, ...] = "id"
+    primary_key: KeyColumn | KeyColumns = "id"
     append: bool = False
+
+
+#: what every staging table's name begins with (:meth:`DuckDBBackend.stage_rows`): never a table a caller declares
+STAGE_PREFIX: Final = "__stage__"
+
+#: the one-row table :meth:`DuckDBBackend.apply_staged` writes its ``mark`` to, in the change's own transaction: a
+#: reader reads it from its own snapshot (:meth:`DuckDBBackend.staged_mark`), so the mark it reads is exactly the
+#: change its snapshot holds
+_STAGE_MARK_TABLE: Final = "__staged_mark__"
+
+
+#: the declared whole reads (:func:`threetears.core.declared.whole_read`) a whole change is staged under: a table read
+#: whole at a cold start (a first start, from L3 or a checkpoint, or an operator's reset), a schema change, or a running copy's reload of one table from the writer's full on the
+#: delta-files volume (a recovery: Pace 2026-11-26). The change carries the kind that staged it, so its apply empties
+#: the table under the same declaration (:meth:`DuckDBBackend.apply_staged`)
+WholeKind = Literal["cold_start", "schema_change", "recovery"]
+
+#: :data:`WholeKind`'s values, for the run-time check
+_WHOLE_KINDS: Final[frozenset[str]] = frozenset(get_args(WholeKind))
+
+
+@dataclass(frozen=True, slots=True)
+class StagedChange:
+    """one table's part of a change applied in one transaction (:meth:`DuckDBBackend.apply_staged`).
+
+    The rows of the keys in ``keys`` (a staging table of the key's columns, :meth:`DuckDBBackend.stage_keys`) leave
+    the table, or every row when ``whole`` (``keys`` is then only dropped); then the rows in ``rows`` (a staging
+    table, :meth:`DuckDBBackend.stage_rows`) go in. A row that changed is a key named and a row staged; one deleted is
+    a key named and no row.
+
+    :ivar table: a table the backend created
+    :ivar key: the table's key columns, in order
+    :ivar keys: the staging table of the keys whose rows leave; None for none
+    :ivar rows: the staging table of the rows that go in; None for none
+    :ivar whole: every row of the table leaves first (a table read whole again)
+    :ivar whole_kind: for a whole change, the declared whole read that staged it (:data:`WholeKind`); None otherwise
+    :raises ValueError: when a whole change names no declared kind, or a change that is not whole names one
+    """
+
+    table: str
+    key: KeyColumns
+    keys: str | None = None
+    rows: str | None = None
+    whole: bool = False
+    whole_kind: WholeKind | None = None
+
+    def __post_init__(self) -> None:
+        if self.whole and self.whole_kind not in _WHOLE_KINDS:
+            raise ValueError(
+                f"a whole change of {self.table!r} names the declared whole read that staged it, one of "
+                f"{sorted(_WHOLE_KINDS)}; it named {self.whole_kind!r}"
+            )
+        if not self.whole and self.whole_kind is not None:
+            raise ValueError(f"a change of {self.table!r} that is not whole names no whole kind")
 
 
 #: whether this process has said pyarrow is missing (once is enough)
 _ARROW_MISSING_SAID = False
+
+#: the slow-path site (:func:`threetears.observe.slow_path`) of values bound through ``unnest(?)`` or value by value
+#: because they are not one Arrow table (:func:`_as_arrow`), counted with the rows
+_SLOW_VALUES_BOUND: Final = "duckdb.values_bound"
 
 #: the name of a compressed backend's checkpointer thread
 _CHECKPOINTER_THREAD: Final = "duckdb-l1-checkpointer"
@@ -152,6 +227,28 @@ def fetch_arrow(result: Any, rows: int) -> Any:
     # ``to_arrow_table`` replaced ``fetch_arrow_table`` (deprecated in 1.4); older releases have only the latter
     fetch = getattr(result, "to_arrow_table", None) or result.fetch_arrow_table
     return fetch(min(max(int(rows), 1), _ARROW_BATCH_ROWS))
+
+
+#: the rows one piece of :func:`_fetch_arrow_pieces` asks DuckDB for: its vector size, so a piece's buffers hold at
+#: most one vector's rows more than the result has
+_ARROW_PIECE_ROWS: Final = 2048
+
+
+def _fetch_arrow_pieces(result: Any) -> Any:
+    """a DuckDB result as one Arrow table read a vector's rows a piece, for a result whose size is not known.
+
+    :func:`fetch_arrow` sizes each batch for the rows it is told the result holds, which a caller would have to count
+    first; asked for one vector a piece, DuckDB's buffers never hold more than a piece's spare rows past the result.
+
+    :param result: an executed DuckDB statement (a connection or cursor after ``execute``)
+    :ptype result: duckdb.DuckDBPyConnection
+    :return: the rows
+    :rtype: pyarrow.Table
+    """
+    # ``to_arrow_reader`` replaced ``fetch_record_batch`` (deprecated in 1.4); older releases have only the latter
+    read = getattr(result, "to_arrow_reader", None) or result.fetch_record_batch
+    reader = read(_ARROW_PIECE_ROWS)
+    return pa.Table.from_batches(list(reader), schema=reader.schema)
 
 
 #: the field metadata key :meth:`DuckDBBackend.execute_arrow` names each column's DuckDB type under
@@ -234,7 +331,7 @@ def arrow_rows(table: Any) -> list[dict[str, Any]]:
 
 def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
     """:meth:`DuckDBBackend.execute_arrow` on any DuckDB connection or cursor: a read transaction's cursor
-    (:meth:`DuckDBBackend.read_snapshot`, a scoped snapshot's read), whose caller holds it alone.
+    (:meth:`DuckDBBackend.read_snapshot`), whose caller holds it alone.
 
     :param connection: the connection or cursor to run the query on
     :ptype connection: duckdb.DuckDBPyConnection
@@ -245,9 +342,16 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
     :return: the rows, each column naming its DuckDB type (:data:`_DUCKDB_TYPE_KEY`)
     :rtype: pyarrow.Table
     """
-    result = connection.execute(sql, list(params))
+    return run_bound(connection, sql, params, _typed_arrow)
+
+
+def _typed_arrow(result: Any) -> Any:
     described = [(str(column[0]), str(column[1])) for column in result.description]
     return _typed_answer(fetch_arrow(result, _ARROW_BATCH_ROWS), described)
+
+
+def _described_rows(result: Any) -> tuple[list[str], list[tuple[Any, ...]]]:
+    return [desc[0] for desc in result.description], result.fetchall()
 
 
 def _typed_answer(table: Any, described: Sequence[tuple[str, str]]) -> Any:
@@ -300,6 +404,35 @@ def _decimal_code_scale(code: str) -> int | None:
     return int(code[len("DECIMAL(") : -1].split(",")[1]) if is_decimal else None
 
 
+#: the stored types :meth:`DuckDBBackend.deserialize_field` converts a value of; a value of any other (but a
+#: ``DECIMAL`` code, :func:`_decimal_code_scale`) is answered as DuckDB read it
+_CONVERTED_TYPES = frozenset(
+    {
+        "VARCHAR_UUID",
+        "VARCHAR_JSON",
+        "VARCHAR_ARRAY",
+        "VARCHAR_VECTOR",
+        "BOOLEAN",
+        "VARCHAR_DATETIME",
+        "VARCHAR_DATE",
+        "VARCHAR_TIME",
+        "VARCHAR_TIMETZ",
+        "VARCHAR_BYTEA",
+    }
+)
+
+
+def _converts(code: str) -> bool:
+    """whether :meth:`DuckDBBackend.deserialize_field` converts a value stored as ``code``.
+
+    :param code: the type code (:meth:`DuckDBBackend.column_types`)
+    :ptype code: str
+    :return: True for :data:`_CONVERTED_TYPES` and every ``DECIMAL`` code
+    :rtype: bool
+    """
+    return code in _CONVERTED_TYPES or _decimal_code_scale(code) is not None
+
+
 def stored_value(value: Any, col_type: str) -> Any:
     """a Python value as a DuckDB L1 stores it in a column of ``col_type`` (:meth:`DuckDBBackend.serialize_value`).
 
@@ -331,7 +464,11 @@ def stored_value(value: Any, col_type: str) -> Any:
     elif isinstance(value, date) and col_type.endswith("_DATE"):
         result = stored_date(value)
     elif isinstance(value, datetime):
-        result = value.isoformat()
+        result = stored_instant(value)
+    elif isinstance(value, str) and col_type.endswith("_DATETIME"):
+        # a key named by text (a change record's, a row message's) or an instant a reply answers as text: kept and
+        # matched in the one spelling a datetime is, so a row is found whichever form names it
+        result = stored_instant_text(value)
     elif isinstance(value, time_of_day):
         result = stored_time(value, zoned=col_type.endswith("_TIMETZ"))
     elif isinstance(value, date):
@@ -346,6 +483,51 @@ def stored_value(value: Any, col_type: str) -> Any:
         result = value.hex()
 
     return result
+
+
+def _canonical_instants(values: Any) -> Any:
+    """an Arrow column of zoned instants, or of ISO text carrying offsets, as the text
+    :func:`~threetears.core.cache.base.stored_instant` keeps each as; None for a column it cannot make in Arrow.
+
+    :param values: the column
+    :ptype values: pyarrow.ChunkedArray | pyarrow.Array
+    :return: the column as text, or None
+    :rtype: pyarrow.ChunkedArray | pyarrow.Array | None
+    """
+    kind = values.type
+    textual = pa.types.is_string(kind) or pa.types.is_large_string(kind)
+    if not textual and not (pa.types.is_timestamp(kind) and kind.tz is not None):
+        return None
+    try:
+        return zoned_instant_texts(values)
+    except pa.ArrowInvalid, pa.ArrowNotImplementedError:
+        # the caller stores the column value by value, as a dict row's values are
+        slow_path("duckdb.instants_by_value", len(values), "arrow could not cast the instants")
+        return None
+
+
+def _parquet_select(column: str, file_type: str, code: str) -> str:
+    """the expression :meth:`DuckDBBackend.load_parquet` reads a file's column with, into a column of ``code``.
+
+    A file's timestamp going into an instant kept as text is written in the spelling
+    :func:`~threetears.core.cache.base.stored_instant` gives it, never DuckDB's own cast to text, so a key read
+    from a file is found by the text a change record names it in. Any other column is read as it is.
+
+    :param column: the column
+    :ptype column: str
+    :param file_type: its type in the file, as ``DESCRIBE`` names it, upper case
+    :ptype file_type: str
+    :param code: the table column's type code
+    :ptype code: str
+    :return: the expression
+    :rtype: str
+    """
+    quoted = quote_identifier(column)
+    if not (code.endswith("_DATETIME") and _ddl_type(code) == "VARCHAR" and file_type.startswith("TIMESTAMP")):
+        return quoted
+    if file_type == "TIMESTAMP WITH TIME ZONE":
+        return f"strftime(timezone('UTC', {quoted}), '%Y-%m-%dT%H:%M:%S.%f+00:00')"
+    return f"strftime(CAST({quoted} AS TIMESTAMP), '%Y-%m-%dT%H:%M:%S.%f')"
 
 
 def _ddl_type(code: str) -> str:
@@ -377,7 +559,9 @@ def _as_arrow(target: str, lists: Sequence[list[Any]]) -> Any:
     """
     global _ARROW_MISSING_SAID  # noqa: PLW0603 -- said once per process, not per write
     arrow: Any = None
+    rows = len(lists[0]) if lists else 0
     if not _PYARROW:
+        slow_path(_SLOW_VALUES_BOUND, rows, "pyarrow is not installed")
         if not _ARROW_MISSING_SAID:
             _ARROW_MISSING_SAID = True
             log.warning(
@@ -388,6 +572,8 @@ def _as_arrow(target: str, lists: Sequence[list[Any]]) -> Any:
         try:
             arrow = pa.table({f"c{i}": values for i, values in enumerate(lists)})
         except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as exc:
+            # the caller binds the lists value by value
+            slow_path(_SLOW_VALUES_BOUND, rows, "the values do not type as one Arrow column")
             log.info(
                 "a bulk write's values do not type as one Arrow column; binding them one by one (slow)",
                 extra={"extra_data": {"target": target, "error": f"{type(exc).__name__}: {exc}"}},
@@ -430,12 +616,19 @@ class _Checkpointer:
     """
 
     def __init__(self, backend: DuckDBBackend) -> None:
-        self._wanted = threading.Event()
+        #: the wakes: a ``SimpleQueue``, not an Event, because the backend's finalizer wakes the thread to end, and a
+        #: finalizer runs inside whatever its collection interrupted: an ``Event.set`` there took the Event's plain
+        #: lock, which this thread holds in its own ``wait`` and ``clear``, so a collection of the backend on this
+        #: thread waited on itself for ever. ``put`` takes no lock (the hang an L1 file's finalizer had, 2026-11-16)
+        self._wanted: queue.SimpleQueue[None] = queue.SimpleQueue()
+        #: a request's wake is queued and not yet taken: any number of requests before the thread takes it queue one,
+        #: as an Event's sets made one wake
+        self._asked = False
         self._stopping = False
         held = weakref.ref(backend)
         self._thread = threading.Thread(
             target=_checkpoint_when_asked,
-            args=(held, self._wanted, lambda: self._stopping),
+            args=(held, self._wanted, self._taken, lambda: self._stopping),
             name=_CHECKPOINTER_THREAD,
             daemon=True,
         )
@@ -448,7 +641,13 @@ class _Checkpointer:
         :return: nothing
         :rtype: None
         """
-        self._wanted.set()
+        if not self._asked:
+            self._asked = True
+            self._wanted.put(None)
+
+    def _taken(self) -> None:
+        # before the checkpoint it starts: a request whose wake this was not queued is still covered by it
+        self._asked = False
 
     def stop(self) -> None:
         """end the thread, after any checkpoint it is running.
@@ -461,29 +660,35 @@ class _Checkpointer:
 
     def _wake_to_end(self) -> None:
         self._stopping = True
-        self._wanted.set()
+        self._wanted.put(None)
 
 
 def _checkpoint_when_asked(
-    backend: Callable[[], DuckDBBackend | None], wanted: threading.Event, stopping: Callable[[], bool]
+    backend: Callable[[], DuckDBBackend | None],
+    wanted: queue.SimpleQueue[None],
+    taken: Callable[[], None],
+    stopping: Callable[[], bool],
 ) -> None:
     """a compressed backend's checkpointer thread (:meth:`DuckDBBackend.request_checkpoint`): wait to be asked, then
-    checkpoint once. The wake is cleared before the stop is read, so a stop set at any moment -- even between the wake
-    and its clear -- is seen before the next wait; and the backend is held only while it checkpoints, so one dropped
-    without a reset is collected and the thread ends.
+    checkpoint once for every wake queued by then. The wakes are taken before the stop is read, and a stop is set
+    before its wake is queued, so a stop set at any moment is seen before the next wait; and the backend is held only
+    while it checkpoints, so one dropped without a reset is collected and the thread ends.
 
     :param backend: the backend, or None once it is gone (a weak reference)
     :ptype backend: Callable[[], DuckDBBackend | None]
-    :param wanted: set by each request (and by a stop)
-    :ptype wanted: threading.Event
+    :param wanted: a wake queued by each request (and by a stop)
+    :ptype wanted: queue.SimpleQueue[None]
+    :param taken: called as a wake is taken, before the checkpoint it starts (the next request queues a wake again)
+    :ptype taken: Callable[[], None]
     :param stopping: whether the thread is to end
     :ptype stopping: Callable[[], bool]
     :return: nothing
     :rtype: None
     """
     while True:
-        wanted.wait()
-        wanted.clear()
+        wanted.get()
+        taken()
+        _take_queued(wanted)
         if stopping():
             return
         held = backend()
@@ -491,6 +696,21 @@ def _checkpoint_when_asked(
             return
         held.checkpoint()
         del held
+
+
+def _take_queued(wanted: queue.SimpleQueue[None]) -> None:
+    """take every wake queued: one checkpoint answers them all.
+
+    :param wanted: the wakes
+    :ptype wanted: queue.SimpleQueue[None]
+    :return: nothing
+    :rtype: None
+    """
+    while True:
+        try:
+            wanted.get_nowait()
+        except queue.Empty:  # NOSILENT: none left is the end of the taking
+            return
 
 
 class DuckDBBackend:
@@ -506,8 +726,8 @@ class DuckDBBackend:
     index's, so a keyed table whose rows are deleted as often as they are written grows by every row it
     ever held, and the primary-key index itself is neither compressed nor freed. A table named in
     ``keyless`` is created with no primary key (its key columns still ``NOT NULL``), and this backend keeps
-    its key instead: every write replaces the rows of the keys it names (:meth:`upsert_many`,
-    :meth:`replace_all`, a replacement's ``rows``), and rows added as Arrow (:meth:`replace_partitions`)
+    its key instead: every write replaces the rows of the keys it names (:meth:`upsert_many`, a
+    replacement's ``rows``), and rows added as Arrow (:meth:`replace_partitions`)
     are refused when they name a key the table holds, or one key twice, as the key would refuse them.
     Once checkpointed, such a table gives back what was deleted and holds what is kept compressed.
     :meth:`load_parquet` refuses one (DuckDB's ``INSERT OR REPLACE`` needs the key).
@@ -524,22 +744,40 @@ class DuckDBBackend:
     :ptype keyless: Collection[str]
     :param compressed: hold the tables compressed (above)
     :ptype compressed: bool
+    :param scope_keys: the keys the caller declares for its tables' scopes beyond each primary key, by table name, a
+        ``"*"`` entry for every other table (a copy's declared keys, such as the reports pod's ``COPY_KEYS``): a
+        scope column is the lead of one of these or of the table's primary key (:meth:`scope_key`)
+    :ptype scope_keys: Mapping[str, Sequence[Sequence[str]]]
     """
 
-    def __init__(self, *, keyless: Collection[str] = (), compressed: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        keyless: Collection[str] = (),
+        compressed: bool = False,
+        scope_keys: Mapping[str, Sequence[Sequence[str]]] | None = None,
+    ) -> None:
         if not _HAS_DUCKDB:
             raise ImportError("DuckDB backend requires the 'duckdb' package. Install with: pip install 3tears[duckdb]")
         self._keyless_names: frozenset[str] = frozenset(keyless)
+        #: the declared scope keys beyond each table's primary key (``"*"``: every other table's)
+        self._scope_keys: dict[str, tuple[tuple[str, ...], ...]] = {
+            name: tuple(tuple(key) for key in keys) for name, keys in (scope_keys or {}).items()
+        }
+        #: every table created, with its primary key's columns in key order (a key-less table's, the key kept for it)
+        self._primary_keys: Mapping[str, tuple[str, ...]] = MappingProxyType({})
         #: every key-less table created, with the key this backend keeps for it
-        self._keyless: dict[str, tuple[str, ...]] = {}
+        self._keyless: Mapping[str, KeyColumns] = MappingProxyType({})
         #: every table created, with the columns it holds NOT NULL (its primary key's)
-        self._not_null: dict[str, frozenset[str]] = {}
+        self._not_null: Mapping[str, frozenset[str]] = MappingProxyType({})
         self._db: Any = None  # duckdb.DuckDBPyConnection
         self._initialized: bool = False
-        self._schema_info: dict[str, dict[str, str]] = {}
+        #: per table, each replaced whole (under ``_db_lock``) as tables are created
+        self._schema_info: Mapping[str, Mapping[str, str]] = MappingProxyType({})
         self._local: threading.local = threading.local()
         self._pool_lock: threading.Lock = threading.Lock()
-        self._pooled_connections: list[Any] = []
+        #: one per thread that asked; replaced whole under the pool lock
+        self._pooled_connections: tuple[Any, ...] = ()
         self._db_lock: threading.Lock = threading.Lock()
         # the connection read cursors are opened from, apart from the one writes hold `_db_lock` on
         # across their transaction, so opening a read never waits for a write to commit
@@ -653,7 +891,7 @@ class DuckDBBackend:
         """Create a new cursor/connection from the shared database."""
         conn = self._cursor(self._db)
         with self._pool_lock:
-            self._pooled_connections.append(conn)
+            self._pooled_connections = (*self._pooled_connections, conn)
         return conn
 
     def initialize(self, sa_metadata: Any) -> None:
@@ -687,10 +925,18 @@ class DuckDBBackend:
                     log.debug(f"DuckDB table already registered, skipping: {table.name}")
                     continue
                 self._db.execute(self._generate_create_table(table))
-                self._schema_info[table.name] = {col.name: self._column_code(table.name, col) for col in table.columns}
-                self._not_null[table.name] = frozenset(col.name for col in table.columns if col.primary_key)
+                codes = MappingProxyType({col.name: self._column_code(table.name, col) for col in table.columns})
+                self._schema_info = MappingProxyType({**self._schema_info, table.name: codes})
+                self._not_null = MappingProxyType(
+                    {**self._not_null, table.name: frozenset(col.name for col in table.columns if col.primary_key)}
+                )
+                self._primary_keys = MappingProxyType(
+                    {**self._primary_keys, table.name: tuple(col.name for col in table.primary_key.columns)}
+                )
                 if table.name in self._keyless_names:
-                    self._keyless[table.name] = tuple(col.name for col in table.columns if col.primary_key)
+                    self._keyless = MappingProxyType(
+                        {**self._keyless, table.name: tuple(col.name for col in table.columns if col.primary_key)}
+                    )
                 new_tables += 1
                 log.debug(f"Created DuckDB table: {table.name}")
             if not self._initialized:
@@ -712,7 +958,7 @@ class DuckDBBackend:
         return conn
 
     @staticmethod
-    def _pk_columns(primary_key: str | tuple[str, ...]) -> tuple[str, ...]:
+    def _pk_columns(primary_key: KeyColumn | KeyColumns) -> KeyColumns:
         """normalize pk argument to tuple of column names."""
         if isinstance(primary_key, tuple):
             return primary_key
@@ -734,7 +980,29 @@ class DuckDBBackend:
             )
         return values
 
-    def upsert(self, table: str, data: dict[str, Any], primary_key: str | tuple[str, ...] = "id") -> None:
+    def _stored_pk_values(self, table: str, entity_id: Any, pk_cols: tuple[str, ...]) -> list[Any]:
+        """a key's values as ``table`` stores them, to bind where a lookup or delete names the row.
+
+        Through :meth:`serialize_value`, as a row's are written: a timestamp key named by a datetime or by text in any
+        ISO spelling (a change record's) binds as the text it is kept as, so the row is found whichever names it.
+
+        :param table: the table
+        :ptype table: str
+        :param entity_id: pk value or tuple of pk values in declared order
+        :ptype entity_id: Any
+        :param pk_cols: the key's columns
+        :ptype pk_cols: tuple[str, ...]
+        :return: the values, in key order
+        :rtype: list[Any]
+        :raises ValueError: if the values do not match ``pk_cols`` in number
+        """
+        schema = self._schema_info.get(table, {})
+        return [
+            self.serialize_value(value, schema.get(col, "VARCHAR"))
+            for col, value in zip(pk_cols, self._pk_values(entity_id, pk_cols), strict=True)
+        ]
+
+    def upsert(self, table: str, data: dict[str, Any], primary_key: KeyColumn | KeyColumns = "id") -> None:
         """insert or update row.
 
         duckdb supports ``INSERT OR REPLACE INTO`` for tables with
@@ -747,14 +1015,14 @@ class DuckDBBackend:
         :param data: row data keyed by column name
         :ptype data: dict[str, Any]
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :return: nothing
         :rtype: None
         """
         self.upsert_many(table, [data], primary_key)
 
     def upsert_many(
-        self, table: str, rows: Sequence[Mapping[str, Any]], primary_key: str | tuple[str, ...] = "id"
+        self, table: str, rows: Sequence[Mapping[str, Any]], primary_key: KeyColumn | KeyColumns = "id"
     ) -> int:
         """insert or update many rows in one columnar statement, as ``upsert`` would one by one.
 
@@ -767,7 +1035,7 @@ class DuckDBBackend:
         :param rows: the rows, each keyed by column name, every pk column present
         :ptype rows: Sequence[Mapping[str, Any]]
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :return: how many rows were written
         :rtype: int
         :raises ValueError: when the rows do not all name the same columns
@@ -801,7 +1069,7 @@ class DuckDBBackend:
                 self._db.execute("ROLLBACK")
 
     def _serialized(
-        self, table: str, rows: Sequence[Mapping[str, Any]], primary_key: str | tuple[str, ...]
+        self, table: str, rows: Sequence[Mapping[str, Any]], primary_key: KeyColumn | KeyColumns
     ) -> tuple[list[str], list[list[Any]]]:
         """the columns ``rows`` name, and each one's values in its storage form, the last row of each key kept.
 
@@ -810,7 +1078,7 @@ class DuckDBBackend:
         :param rows: the rows, each keyed by column name, every pk column present
         :ptype rows: Sequence[Mapping[str, Any]]
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :return: the columns, and one list of values per column (empty lists for no rows)
         :rtype: tuple[list[str], list[list[Any]]]
         :raises ValueError: when the rows do not all name the same columns
@@ -832,7 +1100,7 @@ class DuckDBBackend:
         return columns, [[self.serialize_value(row[c], schema.get(c, "VARCHAR")) for row in latest] for c in columns]
 
     def _insert_rows(
-        self, connection: Any, table: str, rows: Sequence[Mapping[str, Any]], primary_key: str | tuple[str, ...]
+        self, connection: Any, table: str, rows: Sequence[Mapping[str, Any]], primary_key: KeyColumn | KeyColumns
     ) -> None:
         """insert or replace ``rows`` in one columnar statement on ``connection``; the caller holds the lock.
 
@@ -843,7 +1111,7 @@ class DuckDBBackend:
         :param rows: the rows, each keyed by column name, every pk column present
         :ptype rows: Sequence[Mapping[str, Any]]
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :return: nothing
         :rtype: None
         :raises ValueError: when the rows do not all name the same columns
@@ -879,106 +1147,70 @@ class DuckDBBackend:
         quoted = quote_identifier(table)
         position = {name: index for index, name in enumerate(columns)}
         arrow = _as_arrow(quoted, lists)
-        source = "_bulk_rows"
-        bound: list[Any] = []
-        if arrow is None:
-            # values Arrow cannot type as one column: each list bound and unnested
-            source = "(SELECT " + ", ".join(f"unnest(?) AS c{index}" for index in range(len(lists))) + ")"
-            bound = list(lists)
-        joined = " AND ".join(f"held.{quote_identifier(k)} = given.c{position[k]}" for k in self._keyless[table])
+        pk_join = " AND ".join(f"held.{quote_identifier(k)} = given.c{position[k]}" for k in self._keyless[table])
         names = ", ".join(quote_identifier(c) for c in columns)
         given = ", ".join(f"c{index}" for index in range(len(columns)))
-        if arrow is not None:
-            connection.register(source, arrow)
+        if arrow is None:
+            # values Arrow cannot type as one column: each list bound and unnested, twice (once a statement)
+            unnested = ", ".join(f"unnest(?) AS c{index}" for index in range(len(lists)))
+            bound = list(lists)
+            connection.execute(
+                f"DELETE FROM {quoted} AS held USING (SELECT {unnested}) AS given WHERE {pk_join}",  # noqa: S608
+                bound,
+            )
+            connection.execute(f"INSERT INTO {quoted} ({names}) SELECT {given} FROM (SELECT {unnested})", bound)  # noqa: S608
+            return
+        connection.register("_bulk_rows", arrow)
         try:
-            connection.execute(f"DELETE FROM {quoted} AS held USING {source} AS given WHERE {joined}", bound)  # noqa: S608
-            connection.execute(f"INSERT INTO {quoted} ({names}) SELECT {given} FROM {source}", bound)  # noqa: S608
+            connection.execute(f"DELETE FROM {quoted} AS held USING _bulk_rows AS given WHERE {pk_join}")  # noqa: S608
+            connection.execute(f"INSERT INTO {quoted} ({names}) SELECT {given} FROM _bulk_rows")  # noqa: S608
         finally:
-            if arrow is not None:
-                connection.unregister(source)
+            connection.unregister("_bulk_rows")
 
-    def _refuse_held_keys(self, table: str, chunk: str) -> None:
-        """refuse rows about to be added to a key-less table (registered as ``chunk``) that name a key the table
-        holds, or one key twice, as the table's key would; the caller holds the lock.
+    def _refuse_held_keys(self, table: str) -> None:
+        """refuse rows about to be added to a key-less table (registered as ``_partition_chunk``) that name a key the
+        table holds, or one key twice, as the table's key would; the caller holds the lock.
+
+        Each is a probe for one such row, read by the rows' own keys: nothing is counted.
 
         :param table: a key-less table this backend created
         :ptype table: str
-        :param chunk: the registered name of the rows
-        :ptype chunk: str
         :return: nothing
         :rtype: None
-        :raises duckdb.ConstraintException: naming the table and how many rows repeat a key
+        :raises duckdb.ConstraintException: naming the table and which way a row repeats a key
         """
         key = self._keyless[table]
         keys = ", ".join(quote_identifier(k) for k in key)
-        joined = " AND ".join(f"held.{quote_identifier(k)} = given.{quote_identifier(k)}" for k in key)
+        pk_join = " AND ".join(f"held.{quote_identifier(k)} = given.{quote_identifier(k)}" for k in key)
         held = self._db.execute(
-            f"SELECT count(*) FROM {quote_identifier(table)} AS held JOIN {chunk} AS given ON {joined}"  # noqa: S608
-        ).fetchone()[0]
-        repeated = self._db.execute(f"SELECT count(*) - count(DISTINCT ({keys})) FROM {chunk}").fetchone()[0]  # noqa: S608
-        if held or repeated:
+            f"SELECT 1 FROM {quote_identifier(table)} AS held JOIN _partition_chunk AS given ON {pk_join} LIMIT 1"  # noqa: S608
+        ).fetchone()
+        repeated = self._db.execute(
+            f"SELECT 1 FROM _partition_chunk GROUP BY {keys} HAVING count(*) > 1 LIMIT 1"  # noqa: S608
+        ).fetchone()
+        if held is not None or repeated is not None:
             raise duckdb.ConstraintException(
-                f"Duplicate key in key-less table {table!r}: {held} row(s) name a key it holds, "
-                f"{repeated} repeat a key among themselves"
+                f"Duplicate key in key-less table {table!r}: "
+                + ("the rows name a key it holds" if held is not None else "the rows repeat a key among themselves")
             )
 
-    def replace_all(self, table: str, rows: Sequence[Mapping[str, Any]], primary_key: str | tuple[str, ...]) -> int:
-        """make a table hold exactly ``rows``, in one transaction: what it held before is gone.
-
-        For an L1 that is a whole copy of its table (:mod:`threetears.core.collections.complete_copy`):
-        a row the source no longer holds must leave the copy, which an upsert never does. A
-        failure rolls back, so the table keeps what it held. Rows repeating a key keep the last.
-
-        :param table: a table this backend created
-        :ptype table: str
-        :param rows: every row the table is to hold, each keyed by column name
-        :ptype rows: Sequence[Mapping[str, Any]]
-        :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
-        :return: how many rows were given
-        :rtype: int
-        :raises ValueError: when the table is not one this backend created
-        """
-        if table not in self._schema_info:
-            raise ValueError(f"unknown table {table!r}: replace_all fills tables this backend created")
-        with self._db_lock:
-            committed = False
-            self._db.execute("BEGIN TRANSACTION")
-            try:
-                self._db.execute(f"DELETE FROM {quote_identifier(table)}")
-                self._insert_rows(self._db, table, rows, primary_key)
-                self._db.execute("COMMIT")
-                committed = True
-            finally:
-                if not committed:
-                    self._db.execute("ROLLBACK")
-        self.request_checkpoint()
-        log.info("replaced an L1 table whole", extra={"extra_data": {"table": table, "rows": len(rows)}})
-        return len(rows)
-
-    def stored_keys(self, table: str, key: Sequence[str]) -> list[tuple[Any, ...]]:
-        """every row's key as this backend stores it: the form :meth:`serialize_value` writes.
-
-        :param table: the table
-        :ptype table: str
-        :param key: the key's columns, in order
-        :ptype key: Sequence[str]
-        :return: one tuple of stored values per row, in no particular order
-        :rtype: list[tuple[Any, ...]]
-        """
-        columns = ", ".join(quote_identifier(column) for column in key)
-        with self._db_lock:
-            rows = self._db.execute(f"SELECT {columns} FROM {quote_identifier(table)}").fetchall()
-        return [tuple(row) for row in rows]
-
-    def load_parquet(self, table: str, path: str | Path, *, row_number_column: str | None = None) -> int:
+    def load_parquet(
+        self,
+        table: str,
+        path: str | Path,
+        *,
+        row_number_column: str | None = None,
+        computed: Mapping[str, str] | None = None,
+        replace: bool = True,
+    ) -> int:
         """load a Parquet file into a table this backend created, in one statement.
 
         DuckDB reads Parquet natively, so this is the fast path for an analytic
         table filled from a file: the file's columns that the table declares are
         loaded and the rest are ignored; table columns the file lacks stay null. A file
         repeating a key is refused by DuckDB (one statement cannot write a key twice),
-        unlike ``upsert_many``, which keeps a batch's last row per key.
+        unlike ``upsert_many``, which keeps a batch's last row per key. The count
+        returned is the INSERT's own: the file is read once.
 
         :param table: the destination table
         :ptype table: str
@@ -987,30 +1219,52 @@ class DuckDBBackend:
         :param row_number_column: a table column to fill with each row's position
             (from 0), as a key for files that carry none
         :ptype row_number_column: str | None
+        :param computed: table columns read by the caller's own SQL expression over the
+            file's columns instead of as the file holds them (a column the file lacks, a
+            constant, a value rewritten as it is read), each written by the same one INSERT
+        :ptype computed: Mapping[str, str] | None
+        :param replace: a row whose key the table holds replaces it (``INSERT OR REPLACE``); False writes a plain
+            ``INSERT`` for a table being filled fresh (no key is looked up to replace: about a third cheaper),
+            refusing a key the table already holds; a key-less table (``keyless``, no index to build) is filled
+            only so, its key held unique by the file (``row_number_column``) or by the caller
+        :ptype replace: bool
         :return: how many rows the file held
         :rtype: int
-        :raises ValueError: when the table is not one this backend created, or is key-less
+        :raises ValueError: when the table is not one this backend created, or is key-less and ``replace``,
+            or ``computed`` names a column the table does not declare or the row number column
         """
         schema = self._schema_info.get(table)
         if schema is None:
             raise ValueError(f"unknown table {table!r}: load_parquet fills tables this backend created")
-        if table in self._keyless:
+        if table in self._keyless and replace:
             raise ValueError(f"key-less table {table!r}: load_parquet replaces rows by the table's own key")
+        computed = dict(computed or {})
+        undeclared = sorted(set(computed) - set(schema))
+        if undeclared:
+            raise ValueError(f"table {table!r} does not declare computed column(s) {undeclared}")
+        if row_number_column is not None and row_number_column in computed:
+            raise ValueError(f"{row_number_column!r} is the row number column: load_parquet fills it")
         with self._db_lock:
             in_file = {
-                row[0] for row in self._db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
+                row[0]: str(row[1]).upper()
+                for row in self._db.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
             }
-            columns = [c for c in schema if c in in_file and c != row_number_column]
-            selects = [quote_identifier(c) for c in columns]
+            columns = [c for c in schema if (c in in_file or c in computed) and c != row_number_column]
+            selects = [
+                f"{computed[c]} AS {quote_identifier(c)}"
+                if c in computed
+                else _parquet_select(c, in_file[c], schema[c])
+                for c in columns
+            ]
             if row_number_column is not None:
                 columns.insert(0, row_number_column)
                 selects.insert(0, "row_number() OVER () - 1")
-            self._db.execute(
-                f"INSERT OR REPLACE INTO {quote_identifier(table)} ({', '.join(quote_identifier(c) for c in columns)}) "
+            inserted = self._db.execute(
+                f"INSERT{' OR REPLACE' if replace else ''} INTO {quote_identifier(table)} ({', '.join(quote_identifier(c) for c in columns)}) "
                 f"SELECT {', '.join(selects)} FROM read_parquet(?)",
                 [str(path)],
-            )
-            (count,) = self._db.execute("SELECT count(*) FROM read_parquet(?)", [str(path)]).fetchone()
+            ).fetchone()
+            count = 0 if inserted is None else inserted[0]
         self.request_checkpoint()
         log.info(
             "loaded a Parquet file into an L1 table",
@@ -1040,6 +1294,46 @@ class DuckDBBackend:
             return f"{quote_identifier(column)} IS NULL", []
         return f"{quote_identifier(column)} = ?", [self.serialize_value(value, schema[column])]
 
+    def scope_key(self, table: str, column: str) -> KeyColumn:
+        """``column`` as the key ``table``'s scopes are read by: the lead of the table's primary key, or of a scope key
+        its caller declared (``scope_keys``, its ``"*"`` entry for a table it does not name). The one way a scope's
+        column becomes a key, so every scope read (:meth:`export_partition`, :meth:`held_keys`,
+        :meth:`replace_partitions`) binds a declared key's lead and never a column the declarations do not name.
+
+        :param table: a table this backend created
+        :ptype table: str
+        :param column: the scope column
+        :ptype column: str
+        :return: the column, a declared key's lead
+        :rtype: KeyColumn
+        :raises ValueError: when the table is unknown, or the column is none of its columns or leads none of its declared
+            keys
+        """
+        primary = self._primary_keys.get(table)
+        if primary is None:
+            raise ValueError(f"unknown table {table!r}: partitions are of tables this backend created")
+        declared = (primary, *self._scope_keys.get(table, self._scope_keys.get("*", ())))
+        if column not in self._schema_info[table] or not any(key and key[0] == column for key in declared):
+            raise ValueError(
+                f"{table}.{column} leads no key the table declares ({[list(key) for key in declared if key]}): a "
+                "scope is read by a declared key's lead (DuckDBBackend(scope_keys=...))"
+            )
+        return column
+
+    def _scope_value(self, table: str, column: KeyColumn, value: Any) -> list[Any]:
+        """a scope's value as its statement binds it: none for ``None`` (the statement pins the key ``IS NULL``).
+
+        :param table: the table
+        :ptype table: str
+        :param column: its scope key (:meth:`scope_key`)
+        :ptype column: KeyColumn
+        :param value: the scope's value
+        :ptype value: Any
+        :return: the parameters
+        :rtype: list[Any]
+        """
+        return [] if value is None else [self.serialize_value(value, self._schema_info[table][column])]
+
     def export_partition(self, table: str, column: str, value: Any, *, order_by: Sequence[str]) -> Any:
         """one scope of a table as an Arrow table, its rows in ``order_by`` order.
 
@@ -1058,16 +1352,23 @@ class DuckDBBackend:
         :rtype: pyarrow.Table
         :raises ValueError: when the table or column is unknown
         """
-        condition, params = self._partition_filter(table, column, value)
+        # the scope is read by a declared key's lead (scope_key), pinned in the statement itself
+        scope = self.scope_key(table, column)
+        params = self._scope_value(table, scope, value)
         order = ", ".join(quote_identifier(c) for c in order_by)
-        relation = f"{quote_identifier(table)} WHERE {condition}"
-        sql = f"SELECT * FROM {relation}" + (f" ORDER BY {order}" if order else "")  # noqa: S608
+        if value is None:
+            sql = f"SELECT * FROM {quote_identifier(table)} WHERE {quote_identifier(scope)} IS NULL"  # noqa: S608
+        else:
+            sql = f"SELECT * FROM {quote_identifier(table)} WHERE {quote_identifier(scope)} = ?"  # noqa: S608
+        if order:
+            sql = f"{sql} ORDER BY {order}"
         with self._db_lock:
-            # counted first so the export's buffers are sized for the scope (:func:`fetch_arrow`)
-            held = self._db.execute(f"SELECT count(*) FROM {relation}", params).fetchone()[0]  # noqa: S608
-            return fetch_arrow(self._db.execute(sql, params), held)
+            # read a piece at a time, so the export's buffers fit the scope without counting it first
+            return _fetch_arrow_pieces(self._db.execute(sql, params))
 
-    def storage_arrow(self, table: str, rows: Any, primary_key: str | tuple[str, ...]) -> tuple[list[str], Any]:
+    def storage_arrow(
+        self, table: str, rows: Any, primary_key: KeyColumn | KeyColumns, *, unique_keys: bool = False
+    ) -> tuple[list[str], Any]:
         """an Arrow table's rows in ``table``'s storage forms, the last row of each key kept: what
         :meth:`export_rows` makes of dict rows, never making a row a Python object where the column
         allows.
@@ -1085,7 +1386,10 @@ class DuckDBBackend:
         :param rows: the rows
         :ptype rows: pyarrow.Table
         :param primary_key: the table's key, as :meth:`upsert_many` takes it
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
+        :param unique_keys: the rows hold each key once already (read from a table keyed by it), so the last row of
+            each key is every row and none is looked for
+        :ptype unique_keys: bool
         :return: the columns written, and the rows in them, in that order
         :rtype: tuple[list[str], pyarrow.Table]
         :raises KeyError: when a key column is not among the rows' columns, as a dict row lacking it is refused
@@ -1098,12 +1402,13 @@ class DuckDBBackend:
         absent = [c for c in key if c not in named] if rows.num_rows else []
         if absent:
             raise KeyError(absent[0])
-        if rows.num_rows and key:
-            # the last row of each key, as a batch of dict rows keeps it
-            indexed = rows.select(key).append_column("__row", pa.array(range(rows.num_rows), pa.int64()))
-            last = indexed.group_by(key, use_threads=False).aggregate([("__row", "max")]).column("__row_max")
+        if rows.num_rows and key and not unique_keys:
+            # the last row of each key, as a batch of dict rows keeps it: by Arrow's hash kernels, never an Acero
+            # group_by, whose DeclarationToTable can answer a null table with an OK status (a reports loop_timing run, 2026-11-18;
+            # threetears.core.arrow_keys has the account)
+            last = last_rows(rows, key)
             if len(last) != rows.num_rows:
-                rows = rows.take(pa.array(sorted(last.to_pylist()), pa.int64()))
+                rows = rows.take(pa.array(last, pa.int64()))
         stored = [self._stored_column(rows.column(c), schema.get(c, "VARCHAR")) for c in columns]
         return columns, pa.table(dict(zip(columns, stored, strict=True))) if columns else pa.table({})
 
@@ -1126,9 +1431,18 @@ class DuckDBBackend:
             try:
                 return pc.cast(values, pa.decimal128(_DUCKDB_MAX_DECIMAL_PRECISION, scale))
             except pa.ArrowInvalid, pa.ArrowNotImplementedError:
-                pass  # NOSILENT: stored value by value below, as serialize_value stores a dict row's
+                # stored value by value below, as serialize_value stores a dict row's
+                slow_path("duckdb.decimals_by_value", len(values), "arrow refused the decimal cast")
         if scale is not None:
             as_is = pa.types.is_decimal(kind) and kind.scale == scale
+        elif code.endswith("_DATETIME") and ddl == "VARCHAR":
+            # an instant kept as text, in the one spelling (:func:`~threetears.core.cache.base.stored_instant`) a key
+            # naming it is matched in: made in Arrow from zoned instants, or ISO text that carries its offset (the
+            # rail's); any other (a naive instant, text without an offset) value by value, as a dict row's is
+            canonical = _canonical_instants(values)
+            if canonical is not None:
+                return canonical
+            as_is = False
         elif pa.types.is_timestamp(kind):
             # an instant into an instant column; a naive one is read in another zone by the cast than by
             # its isoformat text, so it is stored as a dict row's is
@@ -1143,8 +1457,11 @@ class DuckDBBackend:
                 or pa.types.is_large_string(kind)
                 or pa.types.is_date(kind)
             )
+        if as_is:
+            return values
         # one column made Python values, only where its Arrow type is not its stored form
-        return values if as_is else pa.array([self.serialize_value(v, code) for v in values.to_pylist()])
+        slow_path("duckdb.column_by_value", len(values), f"{kind} is not the stored form of {code}")
+        return pa.array([self.serialize_value(v, code) for v in values.to_pylist()])
 
     def export_rows(
         self,
@@ -1153,7 +1470,7 @@ class DuckDBBackend:
         value: Any,
         rows: Sequence[Mapping[str, Any]] | Any,
         *,
-        primary_key: str | tuple[str, ...],
+        primary_key: KeyColumn | KeyColumns,
         order_by: Sequence[str],
     ) -> Any:
         """the Arrow table one scope WOULD hold with ``rows``, as :meth:`export_partition` would
@@ -1175,7 +1492,7 @@ class DuckDBBackend:
             typed alike (:meth:`storage_arrow`) and gives the same export as the same rows as dicts
         :ptype rows: Sequence[Mapping[str, Any]] | pyarrow.Table
         :param primary_key: the table's key, as :meth:`upsert_many` takes it
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :param order_by: the columns ordering the rows, the table's key
         :ptype order_by: Sequence[str]
         :return: the rows
@@ -1198,7 +1515,7 @@ class DuckDBBackend:
             nulls = {name: None in lists[index] for index, name in enumerate(columns)}
             arrow = _as_arrow(f"an export of {table}", lists) if rows else None
         # the table refuses a NULL only in a column it holds NOT NULL (its own key's): a key given here may name a
-        # column it holds nullable (a scoped snapshot's key, a NULL in it read as its own group)
+        # column it holds nullable (a NULL in it read as its own group)
         refused = self._not_null.get(table, frozenset(self._pk_columns(primary_key)))
         for key in self._pk_columns(primary_key):
             if nulls.get(key) and key in refused:
@@ -1211,31 +1528,31 @@ class DuckDBBackend:
             f"CAST({given.get(name, 'NULL')} AS {_ddl_type(code)}) AS {quote_identifier(name)}"
             for name, code in schema.items()
         )
-        source = "_export_rows"
         bound: list[Any] = []
+        ordered = f" ORDER BY {order}" if order else ""
         if not rows:
             # the table's own columns and types, and no row
-            source = f"(SELECT * FROM {quote_identifier(table)} LIMIT 0)"  # noqa: S608
-            typed = "*"
+            sql = f"SELECT * FROM {quote_identifier(table)} WHERE FALSE"  # noqa: S608
         elif arrow is None:
             # values Arrow cannot type as one column: each list bound and unnested
-            source = "(SELECT " + ", ".join(f"unnest(?) AS c{index}" for index in range(len(lists))) + ")"
+            unnested = ", ".join(f"unnest(?) AS c{index}" for index in range(len(lists)))
             bound = list(lists)
-        sql = (
-            f"SELECT * FROM (SELECT {typed} FROM {source}) WHERE {condition}"  # noqa: S608
-            + (f" ORDER BY {order}" if order else "")
-        )
+            sql = f"SELECT * FROM (SELECT {typed} FROM (SELECT {unnested})) WHERE {condition}{ordered}"  # noqa: S608
+        else:
+            sql = f"SELECT * FROM (SELECT {typed} FROM _export_rows) WHERE {condition}{ordered}"  # noqa: S608
         with self._db_lock:
             if arrow is not None:
-                self._db.register(source, arrow)
+                self._db.register("_export_rows", arrow)
             try:
-                exported = fetch_arrow(self._db.execute(sql, [*bound, *params]), len(rows))
+                exported = fetch_arrow(self._db.execute(sql, [*bound, *params] if rows else []), len(rows))
             finally:
                 if arrow is not None:
-                    self._db.unregister(source)
+                    self._db.unregister("_export_rows")
         return exported
 
-    def held_keys(self, table: str, column: str, value: Any, arrow: Any, *, key: Sequence[str]) -> int:
+    def held_keys(
+        self, table: str, column: str, value: Any, arrow: Any, *, key: Annotated[Sequence[str], DeclaredKey]
+    ) -> int:
         """how many of ``arrow``'s rows have a key one scope of ``table`` already holds.
 
         For a writer about to add rows to a table rows are only ever added to: a row whose key is held
@@ -1250,20 +1567,28 @@ class DuckDBBackend:
         :param arrow: the rows, as :meth:`export_rows` types them
         :ptype arrow: pyarrow.Table
         :param key: the table's key columns
-        :ptype key: Sequence[str]
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
         :return: how many are held
         :rtype: int
         :raises ValueError: when the table or column is unknown
         """
         if arrow.num_rows == 0:
             return 0
-        condition, params = self._partition_filter(table, column, value)
+        # the scope is read by a declared key's lead (scope_key), pinned in the statement itself
+        scope = self.scope_key(table, column)
+        params = self._scope_value(table, scope, value)
         columns = ", ".join(quote_identifier(c) for c in key)
         joined = " AND ".join(f"held.{quote_identifier(c)} = probe.{quote_identifier(c)}" for c in key)
-        sql = (
-            f"SELECT count(*) FROM (SELECT {columns} FROM {quote_identifier(table)} WHERE {condition}) AS held "  # noqa: S608
-            f"JOIN _held_probe AS probe ON {joined}"
-        )
+        if value is None:
+            sql = (
+                f"SELECT count(*) FROM (SELECT {columns} FROM {quote_identifier(table)} "  # noqa: S608
+                f"WHERE {quote_identifier(scope)} IS NULL) AS held JOIN _held_probe AS probe ON {joined}"
+            )
+        else:
+            sql = (
+                f"SELECT count(*) FROM (SELECT {columns} FROM {quote_identifier(table)} "  # noqa: S608
+                f"WHERE {quote_identifier(scope)} = ?) AS held JOIN _held_probe AS probe ON {joined}"
+            )
         with self.read_snapshot() as cursor:
             cursor.register("_held_probe", arrow)
             try:
@@ -1286,21 +1611,29 @@ class DuckDBBackend:
         :rtype: int
         :raises ValueError: when a table or column is unknown; nothing changes
         """
-        filters = [self._partition_filter(r.table, r.column, r.value) for r in replacements]
+        # every scope is read by a declared key's lead (scope_key), all checked before anything changes
+        for replacement in replacements:
+            self.scope_key(replacement.table, replacement.column)
         written = 0
         with self._db_lock:
             committed = False
             self._db.execute("BEGIN TRANSACTION")
             try:
-                for replacement, (condition, params) in zip(replacements, filters, strict=True):
+                for replacement in replacements:
                     table = quote_identifier(replacement.table)
-                    if not replacement.append:
-                        self._db.execute(f"DELETE FROM {table} WHERE {condition}", params)  # noqa: S608
+                    scope = self.scope_key(replacement.table, replacement.column)
+                    if not replacement.append and replacement.value is None:
+                        self._db.execute(f"DELETE FROM {table} WHERE {quote_identifier(scope)} IS NULL")  # noqa: S608
+                    elif not replacement.append:
+                        self._db.execute(
+                            f"DELETE FROM {table} WHERE {quote_identifier(scope)} = ?",  # noqa: S608
+                            self._scope_value(replacement.table, scope, replacement.value),
+                        )
                     if replacement.arrow is not None and replacement.arrow.num_rows:
                         self._db.register("_partition_chunk", replacement.arrow)
                         try:
                             if replacement.table in self._keyless:
-                                self._refuse_held_keys(replacement.table, "_partition_chunk")
+                                self._refuse_held_keys(replacement.table)
                             self._db.execute(f"INSERT INTO {table} BY NAME SELECT * FROM _partition_chunk")  # noqa: S608
                         finally:
                             self._db.unregister("_partition_chunk")
@@ -1315,6 +1648,462 @@ class DuckDBBackend:
                     self._db.execute("ROLLBACK")
         self.request_checkpoint()
         return written
+
+    def _stage_name(self, stage: str) -> str:
+        """``stage`` checked to be a staging table's name, quoted.
+
+        :param stage: the name
+        :ptype stage: str
+        :return: the quoted name
+        :rtype: str
+        :raises ValueError: when it does not begin with :data:`STAGE_PREFIX`
+        """
+        if not stage.startswith(STAGE_PREFIX):
+            raise ValueError(f"a staging table's name begins with {STAGE_PREFIX!r}, not {stage!r}")
+        return quote_identifier(stage)
+
+    def _stage_rest(self, stage: str) -> str:
+        """the part of a staging table's name after :data:`STAGE_PREFIX`, escaped to sit inside a quoted name: a
+        statement reading a stage spells it ``"{STAGE_PREFIX}{rest}"``, so its text names a stage, never a table.
+
+        :param stage: the name
+        :ptype stage: str
+        :return: the rest of the name, any double quote doubled
+        :rtype: str
+        :raises ValueError: when it does not begin with :data:`STAGE_PREFIX`
+        """
+        self._stage_name(stage)
+        return stage[len(STAGE_PREFIX) :].replace('"', '""')
+
+    def stage_rows(
+        self,
+        stage: str,
+        table: str,
+        rows: Any,
+        key: Annotated[Sequence[str], DeclaredKey],
+        *,
+        unique_keys: bool = False,
+    ) -> int:
+        """add rows to the staging table ``stage``, shaped as ``table`` and made on first use: rows no reader of
+        ``table`` sees until :meth:`apply_staged` moves them in.
+
+        For a copy built beside the one readers hold and swapped in whole: a page at a time is staged as it is read,
+        so what this process holds of a change is a page, and the change lands in one transaction. The rows are
+        stored as :meth:`storage_arrow` stores them, the last of each key kept.
+
+        :param stage: the staging table, named with :data:`STAGE_PREFIX`
+        :ptype stage: str
+        :param table: the table the rows are for
+        :ptype table: str
+        :param rows: the rows
+        :ptype rows: pyarrow.Table
+        :param key: the table's key columns
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param unique_keys: the rows hold each key once already (a checkpoint's part, written from the copy's own
+            table, keyed by its primary key): no last row of each key is looked for (:meth:`storage_arrow`). A
+            duplicate that got in anyway is refused by the table's primary key when the stage is applied
+        :ptype unique_keys: bool
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: when ``table`` is unknown or ``stage`` is not a staging table's name
+        """
+        quoted = self._stage_name(stage)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        if rows.num_rows == 0:
+            with self._db_lock:
+                self._db.execute(
+                    f"CREATE TABLE IF NOT EXISTS {quoted} AS SELECT * FROM {quote_identifier(table)} WHERE FALSE"
+                )  # noqa: S608
+            return 0
+        _, stored = self.storage_arrow(table, rows, tuple(key), unique_keys=unique_keys)
+        with self._db_lock:
+            self._db.execute(
+                f"CREATE TABLE IF NOT EXISTS {quoted} AS SELECT * FROM {quote_identifier(table)} WHERE FALSE"
+            )  # noqa: S608
+            self._db.register("_staged_chunk", stored)
+            try:
+                self._db.execute(f"INSERT INTO {quoted} BY NAME SELECT * FROM _staged_chunk")  # noqa: S608
+            finally:
+                self._db.unregister("_staged_chunk")
+        return int(stored.num_rows)
+
+    def stage_keys(
+        self,
+        stage: str,
+        table: str,
+        key: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        *,
+        rows_stage: str | None = None,
+    ) -> int:
+        """add keys to the staging table ``stage``: ``table``'s key columns, typed as the table types them, made on
+        first use. The keys may be given as text (a change record names a key's values as strings); each is cast to
+        its column's type as it is stored. With ``rows_stage``, the rows that staging table holds of these keys leave
+        it in the same step: a key named again is read again, and a row staged for it earlier, or a row since deleted,
+        is not kept.
+
+        :param stage: the staging table, named with :data:`STAGE_PREFIX`
+        :ptype stage: str
+        :param table: the table the keys are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys, one column per key column, named as they are
+        :ptype keys: pyarrow.Table
+        :param rows_stage: a staging table of ``table``'s rows to take these keys' rows out of; None for none
+        :ptype rows_stage: str | None
+        :return: the keys staged
+        :rtype: int
+        :raises ValueError: when ``table`` is unknown or a stage is not a staging table's name
+        """
+        quoted = self._stage_name(stage)
+        rows_quoted = None if rows_stage is None else self._stage_name(rows_stage)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        names = ", ".join(quote_identifier(column) for column in key)
+        source = quote_identifier(table)
+        chunk = self._stage_name(f"{stage}__chunk")
+        with self._db_lock:
+            self._db.execute(f"CREATE TABLE IF NOT EXISTS {quoted} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
+            if keys.num_rows == 0:
+                return 0
+            self._db.execute(f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {source} WHERE FALSE")  # noqa: S608
+            # an instant's key named in any ISO spelling is staged in the one its row is stored in
+            codes = self._schema_info[table]
+            staged = pa.table(
+                {
+                    column: self._stored_column(keys.column(column), codes[column])
+                    if codes.get(column, "").endswith("_DATETIME")
+                    else keys.column(column)
+                    for column in key
+                }
+            )
+            self._db.register("_staged_keys", staged)
+            try:
+                self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
+                # the keys given, typed by the stage's own columns as they were by the chunk's
+                self._db.execute(f"INSERT INTO {quoted} BY NAME SELECT * FROM _staged_keys")  # noqa: S608
+            finally:
+                self._db.unregister("_staged_keys")
+            if rows_quoted is not None:
+                self._db.execute(f"CREATE TABLE IF NOT EXISTS {rows_quoted} AS SELECT * FROM {source} WHERE FALSE")  # noqa: S608
+                pk_join = " AND ".join(
+                    f"{rows_quoted}.{quote_identifier(c)} = {chunk}.{quote_identifier(c)}" for c in key
+                )
+                self._db.execute(f"DELETE FROM {rows_quoted} USING {chunk} WHERE {pk_join}")  # noqa: S608
+            self._db.execute(f"DROP TABLE {chunk}")
+        return int(keys.num_rows)
+
+    def _key_chunk(self, chunk: str, table: str, key: Sequence[str], keys: Any) -> None:
+        """make staging table ``chunk`` hold ``keys``, typed by ``table``'s own key columns as :meth:`stage_keys` types
+        them, for a statement to join a stage on; the caller holds the lock and drops it.
+
+        :param chunk: the staging table made, quoted
+        :ptype chunk: str
+        :param table: the table the keys are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Sequence[str]
+        :param keys: the keys, one column per key column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :return: nothing
+        :rtype: None
+        """
+        names = ", ".join(quote_identifier(column) for column in key)
+        codes = self._schema_info[table]
+        given = pa.table(
+            {
+                column: self._stored_column(keys.column(column), codes[column])
+                if codes.get(column, "").endswith("_DATETIME")
+                else keys.column(column)
+                for column in key
+            }
+        )
+        self._db.execute(
+            f"CREATE OR REPLACE TABLE {chunk} AS SELECT {names} FROM {quote_identifier(table)} WHERE FALSE"  # noqa: S608
+        )
+        self._db.register("_chunk_keys", given)
+        try:
+            self._db.execute(f"INSERT INTO {chunk} BY NAME SELECT * FROM _chunk_keys")  # noqa: S608
+        finally:
+            self._db.unregister("_chunk_keys")
+
+    def unstage_keys(
+        self,
+        stages: Sequence[str],
+        table: str,
+        key: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+    ) -> int:
+        """take some keys out of staging tables of ``table``: each stage's rows of those keys (a key stage's keys, a
+        row stage's rows) leave it, and the rest of each stage stays as it was. A follower leaves out of a change the
+        keys of a scope that moved while it read, applies the rest, and reads those keys again
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._still`). A stage that does not exist is
+        skipped.
+
+        :param stages: the staging tables, each holding ``table``'s key columns
+        :ptype stages: Sequence[str]
+        :param table: the table the stages are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys, one column per key column, named as they are (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :return: the keys given
+        :rtype: int
+        :raises ValueError: when ``table`` is unknown or a stage is not a staging table's name
+        """
+        quoted = [self._stage_name(stage) for stage in stages]
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        if keys.num_rows == 0 or not quoted:
+            return 0
+        chunk = self._stage_name(f"{stages[0]}__unstage")
+        with self._db_lock:
+            held = {
+                str(row[0])
+                for row in self._db.execute(
+                    "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, ?)", [STAGE_PREFIX]
+                ).fetchall()
+            }
+            self._key_chunk(chunk, table, key, keys)
+            try:
+                for stage, name in zip(stages, quoted, strict=True):
+                    if stage not in held:
+                        continue
+                    pk_join = " AND ".join(f"{name}.{quote_identifier(c)} = {chunk}.{quote_identifier(c)}" for c in key)
+                    self._db.execute(f"DELETE FROM {name} USING {chunk} WHERE {pk_join}")  # noqa: S608
+            finally:
+                self._db.execute(f"DROP TABLE {chunk}")
+        return int(keys.num_rows)
+
+    def copy_stage_keys(
+        self,
+        source: str,
+        into: str,
+        table: str,
+        key: Annotated[Sequence[str], DeclaredKey],
+        keys: Any,
+        others: Any,
+    ) -> int:
+        """make staging table ``into`` hold ``source``'s rows of ``keys`` alone (replacing what ``into`` held); a
+        ``source`` that does not exist leaves ``into`` dropped. A follower keeps the keys of a scope left out of a
+        change beside the copy this way, to apply them by a later change without reading them again
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._leave_out`).
+
+        **Why keyed, and why ``others`` is unused here.** The in-process copy copies rows, so it copies only the keys
+        kept: one join of ``source`` on a chunk of ``keys``, as :meth:`unstage_keys` joins, never ``source`` whole
+        (``SELECT *`` of the stage, then a delete of the keys applied, was a whole read of it: no_whole_reads). The
+        shared copy holds a stage as page references and copies no row, so it keeps the same keys by naming the
+        others (``copy_stages.SharedCopyStages.copy_stage_keys``); both take both, so the follower has one call.
+
+        :param source: the staging table copied from
+        :ptype source: str
+        :param into: the staging table made
+        :ptype into: str
+        :param table: the table the stages are of
+        :ptype table: str
+        :param key: the key columns, in order
+        :ptype key: Annotated[Sequence[str], DeclaredKey]
+        :param keys: the keys ``into`` keeps, one column per key column (as text, or typed)
+        :ptype keys: pyarrow.Table
+        :param others: ``source``'s other keys (the shared copy's way to the same stage); unused here
+        :ptype others: pyarrow.Table
+        :return: the keys given
+        :rtype: int
+        :raises ValueError: when ``table`` is unknown or a name is not a staging table's
+        """
+        self._stage_name(source)
+        made = self._stage_name(into)
+        if table not in self._schema_info:
+            raise ValueError(f"unknown table {table!r}")
+        chunk = self._stage_name(f"{source}__kept_keys")
+        with self._db_lock:
+            held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
+            self._db.execute(f"DROP TABLE IF EXISTS {made}")
+            if held is None or not int(held[0]):
+                return 0
+            self._key_chunk(chunk, table, key, keys)
+            try:
+                # each relation spelled as the stage it is (its text names a stage, never a table: _stage_rest)
+                rest, given = self._stage_rest(source), self._stage_rest(f"{source}__kept_keys")
+                pk_join = " AND ".join(f"kept.{quote_identifier(c)} = given.{quote_identifier(c)}" for c in key)
+                self._db.execute(
+                    f'CREATE TABLE {made} AS SELECT kept.* FROM "{STAGE_PREFIX}{rest}" AS kept WHERE EXISTS '  # noqa: S608
+                    f'(SELECT 1 FROM "{STAGE_PREFIX}{given}" AS given WHERE {pk_join})'
+                )
+            finally:
+                self._db.execute(f"DROP TABLE {chunk}")
+        return int(keys.num_rows)
+
+    def move_stage(self, source: str, into: str) -> None:
+        """make staging table ``source`` the staging table ``into`` (replacing what ``into`` held), by its name alone:
+        no row is read or copied. A ``source`` that does not exist leaves ``into`` dropped. The follower's kept stage
+        becomes its table's stage again this way once the change applied
+        (:meth:`~threetears.core.collections.copy_follower.CopyFollower._keep_left_out`).
+
+        :param source: the staging table moved
+        :ptype source: str
+        :param into: its new name
+        :ptype into: str
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when a name is not a staging table's
+        """
+        quoted, made = self._stage_name(source), self._stage_name(into)
+        with self._db_lock:
+            held = self._db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = ?", [source]).fetchone()
+            self._db.execute(f"DROP TABLE IF EXISTS {made}")
+            if held is not None and int(held[0]):
+                self._db.execute(f"ALTER TABLE {quoted} RENAME TO {made}")
+
+    def drop_stage(self, *stages: str) -> None:
+        """drop staging tables; one that does not exist is no error.
+
+        :param stages: the staging tables
+        :ptype stages: str
+        :return: nothing
+        :rtype: None
+        """
+        quoted = [self._stage_name(stage) for stage in stages]
+        with self._db_lock:
+            for name in quoted:
+                self._db.execute(f"DROP TABLE IF EXISTS {name}")
+
+    def staged_stages(self) -> list[str]:
+        """the staging tables this backend holds now: what a change left behind if it never reached
+        :meth:`apply_staged` (dropped by whoever stages next).
+
+        :return: their names
+        :rtype: list[str]
+        """
+        with self._db_lock:
+            found = self._db.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE starts_with(table_name, ?)", [STAGE_PREFIX]
+            ).fetchall()
+        return sorted(str(row[0]) for row in found)
+
+    def apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
+        """apply every table's staged change in ONE transaction, then drop the staging tables.
+
+        With ``mark``, :data:`_STAGE_MARK_TABLE` holds it from the same commit: a reader's :meth:`staged_mark` names
+        the change its snapshot holds.
+
+        A reader on another cursor (:meth:`read_snapshot`) sees every table as it was until the commit and as it is
+        after, never part of the change. A failure rolls back, so every table keeps what it held, and the staging
+        tables are kept for the caller to try again or drop.
+
+        :param changes: each table's change
+        :ptype changes: Sequence[StagedChange]
+        :param mark: what :meth:`staged_mark` reads after the commit; None leaves it as it was
+        :ptype mark: int | None
+        :return: the rows that went in
+        :rtype: int
+        :raises ValueError: when a table is unknown; nothing changes
+        """
+        for change in changes:
+            if change.table not in self._schema_info:
+                raise ValueError(f"unknown table {change.table!r}")
+        # each statement, or a table to empty whole under the declared kind its change carries (None for a statement)
+        statements: list[tuple[str | None, str]] = []
+        stages: list[str] = []
+        for change in changes:
+            table = quote_identifier(change.table)
+            if change.whole:
+                statements.append((change.whole_kind, table))
+                if change.keys is not None:
+                    stages.append(change.keys)
+            elif change.keys is not None:
+                keys = self._stage_name(change.keys)
+                pk_join = " AND ".join(
+                    f"{table}.{quote_identifier(c)} = {keys}.{quote_identifier(c)}" for c in change.key
+                )
+                statements.append((None, f"DELETE FROM {table} USING {keys} WHERE {pk_join}"))  # noqa: S608
+                stages.append(change.keys)
+            if change.rows is not None:
+                rest = self._stage_rest(change.rows)
+                statements.append((None, f'INSERT INTO {table} BY NAME SELECT * FROM "{STAGE_PREFIX}{rest}"'))  # noqa: S608
+                stages.append(change.rows)
+        written = 0
+        with self._db_lock:
+            if mark is not None:
+                self._db.execute(f"CREATE TABLE IF NOT EXISTS {quote_identifier(_STAGE_MARK_TABLE)} (mark BIGINT)")
+            committed = False
+            self._db.execute("BEGIN TRANSACTION")
+            try:
+                for whole_kind, statement in statements:
+                    # a whole change's table is emptied before its complete rows go in: the in-process L1 copy is
+                    # replaced by what a cold start, a schema change, an older writer's whole record or a recovery's
+                    # reload from the volume's full read (no keyed
+                    # form of "replace everything" exists). It is declared under the kind that staged the change,
+                    # which a StagedChange must carry to be whole (__post_init__); each kind is set only where the
+                    # follower or the checkpoint declares that whole read (the proof below)
+                    if whole_kind == "cold_start":
+                        whole_read(
+                            self._db.execute(f"DELETE FROM {statement}"),  # noqa: S608
+                            kind="cold_start",
+                            reason="a cold start's complete rows replace the in-process copy, so the table is emptied first",
+                            ruling="Pace 2026-11-12: the one full load is a true no-data cold start; coordinator 2026-11-14: its apply empties the L1 table under the same kind",
+                            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_a_whole_change_carries_the_declared_kind_that_staged_it",
+                            speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
+                        )
+                        continue
+                    if whole_kind == "schema_change":
+                        whole_read(
+                            self._db.execute(f"DELETE FROM {statement}"),  # noqa: S608
+                            kind="schema_change",
+                            reason="a schema change's complete rows replace the in-process copy, so the table is emptied first",
+                            ruling="Pace 2026-11-12: a schema change reads whole; coordinator 2026-11-14: its apply empties the L1 table under the same kind",
+                            proof="packages/core/tests/unit/collections/test_copy_follower.py::test_a_whole_change_carries_the_declared_kind_that_staged_it",
+                            speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
+                        )
+                        continue
+                    if whole_kind == "recovery":
+                        whole_read(
+                            self._db.execute(f"DELETE FROM {statement}"),  # noqa: S608
+                            kind="recovery",
+                            reason="a running copy's reload of one table from the writer's full on the volume replaces the in-process copy, so the table is emptied first",
+                            ruling="Pace 2026-11-26: recovery reloads stay, but are never silent; the reload's apply empties the L1 table under the same kind",
+                            proof="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_is_reached_only_while_a_table_waits_for_its_full",
+                            speed="packages/core/tests/unit/collections/test_copy_follower_reset_from_volume.py::test_a_reload_from_the_volume_keeps_its_budget",
+                        )
+                        continue
+                    result = self._db.execute(statement)
+                    if statement.startswith("INSERT"):
+                        written += int(result.fetchone()[0])
+                if mark is not None:
+                    self._db.execute(f"DELETE FROM {quote_identifier(_STAGE_MARK_TABLE)}")  # noqa: S608
+                    self._db.execute(f"INSERT INTO {quote_identifier(_STAGE_MARK_TABLE)} VALUES (?)", [int(mark)])  # noqa: S608
+                self._db.execute("COMMIT")
+                committed = True
+            finally:
+                if not committed:
+                    self._db.execute("ROLLBACK")
+            for stage in stages:
+                self._db.execute(f"DROP TABLE IF EXISTS {self._stage_name(stage)}")
+        self.request_checkpoint()
+        return written
+
+    @staticmethod
+    def staged_mark(cursor: Any) -> int | None:
+        """the mark of the change a read holds (:meth:`apply_staged`'s ``mark``), read on its own cursor: from the
+        table :meth:`apply_staged` writes, or from a view of that name, as a copy that publishes its versions as views
+        over shared files publishes it (each version's mark beside its tables).
+
+        :param cursor: a cursor of :meth:`read_snapshot`, or of a published version
+        :ptype cursor: duckdb.DuckDBPyConnection
+        :return: the mark; None when no change with one was applied
+        :rtype: int | None
+        """
+        # information_schema.tables lists views too
+        found = cursor.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [_STAGE_MARK_TABLE]
+        ).fetchone()
+        if not found or not found[0]:
+            return None
+        row = cursor.execute(f"SELECT mark FROM {quote_identifier(_STAGE_MARK_TABLE)}").fetchone()  # noqa: S608
+        return None if row is None else int(row[0])
 
     @contextmanager
     def read_snapshot(self) -> Iterator[Any]:
@@ -1379,7 +2168,7 @@ class DuckDBBackend:
         self,
         table: str,
         entity_id: Any,
-        primary_key: str | tuple[str, ...] = "id",
+        primary_key: KeyColumn | KeyColumns = "id",
         columns: Sequence[str] | None = None,
     ) -> dict[str, Any] | None:
         """select single row by primary key with type deserialization.
@@ -1389,7 +2178,7 @@ class DuckDBBackend:
         :param entity_id: pk value or tuple of pk values in declared order
         :ptype entity_id: Any
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :param columns: columns to select and deserialize; ``None``
             selects every column. Exactly the named columns come back --
             pk columns are NOT implicitly added.
@@ -1400,10 +2189,10 @@ class DuckDBBackend:
             the table's registered schema does not have
         """
         pk_cols = self._pk_columns(primary_key)
-        pk_vals = self._pk_values(entity_id, pk_cols)
+        pk_vals = self._stored_pk_values(table, entity_id, pk_cols)
         select_clause = build_select_clause(self._schema_info.get(table), table, columns)
-        where_clause = " AND ".join(f"{quote_identifier(c)} = ?" for c in pk_cols)
-        sql = f"SELECT {select_clause} FROM {quote_identifier(table)} WHERE {where_clause}"
+        pk_where = " AND ".join(f"{quote_identifier(c)} = ?" for c in pk_cols)
+        sql = f"SELECT {select_clause} FROM {quote_identifier(table)} WHERE {pk_where}"
         with self._db_lock:
             result = self._db.execute(sql, list(pk_vals))
             result_columns = [desc[0] for desc in result.description]
@@ -1417,7 +2206,7 @@ class DuckDBBackend:
         self,
         table: str,
         entity_ids: list[Any],
-        primary_key: str | tuple[str, ...] = "id",
+        primary_key: KeyColumn | KeyColumns = "id",
         columns: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """select multiple rows by primary key with type deserialization.
@@ -1427,7 +2216,7 @@ class DuckDBBackend:
         :param entity_ids: list of pk values or list of tuples
         :ptype entity_ids: list[Any]
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :param columns: columns to select and deserialize; ``None``
             selects every column. Exactly the named columns come back --
             pk columns are NOT implicitly added.
@@ -1441,28 +2230,27 @@ class DuckDBBackend:
             return []
         select_clause = build_select_clause(self._schema_info.get(table), table, columns)
         pk_cols = self._pk_columns(primary_key)
-        if len(pk_cols) == 1:
-            placeholders = ", ".join(["?" for _ in entity_ids])
-            sql = f"SELECT {select_clause} FROM {quote_identifier(table)} WHERE {quote_identifier(pk_cols[0])} IN ({placeholders})"
-            params: list[Any] = list(entity_ids)
-        else:
-            per_key = " AND ".join(f"{quote_identifier(c)} = ?" for c in pk_cols)
-            disjunct = " OR ".join([f"({per_key})" for _ in entity_ids])
-            sql = f"SELECT {select_clause} FROM {quote_identifier(table)} WHERE {disjunct}"
-            params = []
-            for eid in entity_ids:
-                params.extend(self._pk_values(eid, pk_cols))
+        # one list a key column, bound through Arrow by run_bound: a placeholder a value cost DuckDB's per-value
+        # pandas probes (100 ids ~27 ms, 1,000 ~320 ms on 200k rows, against ~2 and ~4.5 ms), and an OR a
+        # composite key ~100x that of the semi-join. A composite key's columns are one Arrow table the statement
+        # semi-joins (run_joined), as a table DuckDB holds: no variable set and reset around it
+        stored = [self._stored_pk_values(table, eid, pk_cols) for eid in entity_ids]
+        lists: list[Any] = [[values[n] for values in stored] for n in range(len(pk_cols))]
         with self._db_lock:
-            result = self._db.execute(sql, params)
-            result_columns = [desc[0] for desc in result.description]
-            rows = result.fetchall()
-        return [self._deserialize_row(table, dict(zip(result_columns, row))) for row in rows]
+            if len(pk_cols) == 1:
+                sql = f"SELECT {select_clause} FROM {quote_identifier(table)} WHERE {quote_identifier(pk_cols[0])} = ANY(?)"  # noqa: S608
+                result_columns, rows = run_bound(self._db, sql, lists, _described_rows)
+            else:
+                pk_names = ", ".join(quote_identifier(c) for c in pk_cols)
+                sql = f"SELECT {select_clause} FROM {quote_identifier(table)} WHERE ({pk_names}) IN ({KEYS})"  # noqa: S608
+                result_columns, rows = run_joined(self._db, sql, lists, _described_rows)
+        return self._deserialized_rows(table, result_columns, rows)
 
     def delete_by_id(
         self,
         table: str,
         entity_id: Any,
-        primary_key: str | tuple[str, ...] = "id",
+        primary_key: KeyColumn | KeyColumns = "id",
     ) -> None:
         """delete single row by primary key.
 
@@ -1471,14 +2259,14 @@ class DuckDBBackend:
         :param entity_id: pk value or tuple of pk values in declared order
         :ptype entity_id: Any
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :return: nothing
         :rtype: None
         """
         pk_cols = self._pk_columns(primary_key)
-        pk_vals = self._pk_values(entity_id, pk_cols)
-        where_clause = " AND ".join(f"{quote_identifier(c)} = ?" for c in pk_cols)
-        sql = f"DELETE FROM {quote_identifier(table)} WHERE {where_clause}"
+        pk_vals = self._stored_pk_values(table, entity_id, pk_cols)
+        pk_where = " AND ".join(f"{quote_identifier(c)} = ?" for c in pk_cols)
+        sql = f"DELETE FROM {quote_identifier(table)} WHERE {pk_where}"
         with self._db_lock:
             self._db.execute(sql, list(pk_vals))
         self.request_checkpoint()
@@ -1487,7 +2275,7 @@ class DuckDBBackend:
         self,
         table: str,
         entity_ids: Sequence[Any],
-        primary_key: str | tuple[str, ...] = "id",
+        primary_key: KeyColumn | KeyColumns = "id",
     ) -> None:
         """delete many rows by primary key, through ``delete_by_id`` a row at a time.
 
@@ -1500,12 +2288,27 @@ class DuckDBBackend:
         :param entity_ids: pk values or tuples of pk values in declared order
         :ptype entity_ids: Sequence[Any]
         :param primary_key: pk column name or tuple of pk column names
-        :ptype primary_key: str | tuple[str, ...]
+        :ptype primary_key: KeyColumn | KeyColumns
         :return: nothing
         :rtype: None
         """
         for entity_id in entity_ids:
             self.delete_by_id(table, entity_id, primary_key)
+
+    def delete_many_by_id_across(self, deletes: Sequence[tuple[str, Sequence[Any], KeyColumn | KeyColumns]]) -> None:
+        """delete many rows by primary key from several tables, through :meth:`delete_many_by_id` table by table.
+
+        Not atomic, as :meth:`delete_many_by_id` is not: a failure partway leaves the rows before it deleted, and
+        raises unchanged.
+
+        :param deletes: each table, its pk values (or tuples of them in declared column order) and its pk column or
+            columns; a table naming nothing deletes nothing
+        :ptype deletes: Sequence[tuple[str, Sequence[Any], KeyColumn | KeyColumns]]
+        :return: nothing
+        :rtype: None
+        """
+        for table, entity_ids, primary_key in deletes:
+            self.delete_many_by_id(table, entity_ids, primary_key)
 
     def execute_arrow(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
         """run a query and answer its rows as one Arrow table, never one Python object a row.
@@ -1530,9 +2333,7 @@ class DuckDBBackend:
     def execute_query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         """Execute a generic SELECT query, returning list of row dicts."""
         with self._db_lock:
-            result = self._db.execute(sql, list(params))
-            columns = [desc[0] for desc in result.description]
-            rows = result.fetchall()
+            columns, rows = run_bound(self._db, sql, params, _described_rows)
         return [dict(zip(columns, row)) for row in rows]
 
     def serialize_value(self, value: Any, col_type: str) -> Any:
@@ -1547,8 +2348,8 @@ class DuckDBBackend:
 
     def deserialize_field(self, value: Any, col_type: str) -> Any:
         """Deserialize a single DuckDB value back to the correct Python type."""
-        if value is None:
-            return None
+        if value is None or not _converts(col_type):
+            return value
 
         result: Any = value
         scale = _decimal_code_scale(col_type)
@@ -1581,6 +2382,37 @@ class DuckDBBackend:
             result = bytes.fromhex(value) if value else None
         return result
 
+    def _deserialized_rows(
+        self, table: str, columns: Sequence[str], rows: Sequence[Sequence[Any]]
+    ) -> list[dict[str, Any]]:
+        """``rows`` (of ``columns``) as :meth:`_deserialize_row` makes each, with only the columns whose stored type
+        :meth:`deserialize_field` converts passed through it (every column, where a subclass converts its own way).
+
+        :param table: the table the rows are of
+        :ptype table: str
+        :param columns: the rows' columns, in order
+        :ptype columns: Sequence[str]
+        :param rows: the rows
+        :ptype rows: Sequence[Sequence[Any]]
+        :return: a dict a row
+        :rtype: list[dict[str, Any]]
+        """
+        if type(self).deserialize_field is not DuckDBBackend.deserialize_field:
+            return [self._deserialize_row(table, dict(zip(columns, row, strict=True))) for row in rows]
+        schema = self._schema_info.get(table, {})
+        converted = [
+            (n, name, schema.get(name, "VARCHAR"))
+            for n, name in enumerate(columns)
+            if _converts(schema.get(name, "VARCHAR"))
+        ]
+        made: list[dict[str, Any]] = []
+        for row in rows:
+            answer = dict(zip(columns, row, strict=True))
+            for n, name, col_type in converted:
+                answer[name] = self.deserialize_field(row[n], col_type)
+            made.append(answer)
+        return made
+
     def _deserialize_row(self, table: str, row: dict[str, Any]) -> dict[str, Any]:
         """Deserialize a DuckDB row back to Python types using schema registry."""
         schema = self._schema_info.get(table, {})
@@ -1603,7 +2435,7 @@ class DuckDBBackend:
                 # NOSILENT: teardown best-effort; a connection that will not close is already gone
                 except Exception as exc:  # noqa: BLE001
                     contain(exc, log=log, what="duckdb L1 backend close: a connection did not close")
-            self._pooled_connections = []
+            self._pooled_connections = ()
         self._local = threading.local()
         if self._reader is not None:
             try:
@@ -1620,7 +2452,7 @@ class DuckDBBackend:
                 contain(exc, log=log, what="duckdb L1 backend close: a connection did not close")
         self._db = None
         self._initialized = False
-        self._schema_info = {}
+        self._schema_info = MappingProxyType({})
 
     def is_initialized(self) -> bool:
         """Return True if the backend has been initialized."""

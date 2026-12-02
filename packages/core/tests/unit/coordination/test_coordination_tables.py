@@ -19,10 +19,10 @@ from typing import Any
 import pytest
 
 from threetears.core.cache.sqlite import SQLiteBackend
-from threetears.core.collections.l2_order import l2_order_of
+from threetears.core.collections.l2_order import L2_ORDER_FLOOR, l2_order_of
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
-from threetears.core.collections.schema_backed import BIGINT_TYPE, BYTES_TYPE, INT_TYPE, STRING_TYPE
+from threetears.core.collections.schema_backed import BIGINT_TYPE, BOOL_TYPE, BYTES_TYPE, INT_TYPE, STRING_TYPE
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.coordination.flusher import PeriodicFlusher
 from threetears.core.coordination.migrations import PACKAGE_NAME, register
@@ -32,6 +32,13 @@ from threetears.core.coordination.migrations.v002_add_l2_order_columns import ad
 from threetears.core.coordination.migrations.v003_create_collection_write_marks import (
     create_collection_write_marks,
 )
+from threetears.core.coordination.migrations.v004_index_write_marks_by_table import index_write_marks_by_table
+from threetears.core.coordination.migrations.v006_drop_write_mark_triggers import drop_write_mark_triggers
+from threetears.core.coordination.migrations.v005_range_expiry_indexes import range_expiry_indexes
+from threetears.core.coordination.migrations.v007_revocations_carry_their_epoch import revocations_carry_their_epoch
+from threetears.core.coordination.migrations.v008_drop_collection_write_marks import drop_collection_write_marks
+from threetears.core.coordination.migrations.v009_create_ledger_tables import create_ledger_tables
+from threetears.core.coordination.ledger_tables import LEDGER_TABLE_SCHEMAS
 from threetears.core.coordination.tables import (
     COORDINATION_TABLE_SCHEMAS,
     CoordinationClaimsCollection,
@@ -42,8 +49,16 @@ from threetears.core.coordination.tables import (
     table_def_for,
 )
 from threetears.core.data.migrations import MigrationRunner, MigrationScope
+from threetears.core.data.migrations.stamp_tables import StampingTable, bucket_statements
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeNatsClient
+
+
+#: the table coordination v007 stamps, its key as declared at v007 (frozen: a later change of its key is its own
+#: migration)
+STAMPED_TABLES = (
+    StampingTable("coordination_revocations", (("purpose", "text"), ("key", "text")), tenancy=("schema", None)),
+)
 
 
 def _running_flush_loops() -> list[asyncio.Task[Any]]:
@@ -77,8 +92,30 @@ class _RecordingStore:
         return "CREATE TABLE"
 
 
+#: an order a row already carries, which the backfill leaves alone
+_ORDERED_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class _BackfillStore:
+    """a migration's DataStore over held rows: records every statement, answers a keyset page's first read with a
+    table's rows (fewer than a page, so the read ends there)."""
+
+    def __init__(self, rows: dict[str, list[dict[str, Any]]]) -> None:
+        self.rows = rows
+        self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.statements.append((" ".join(sql.split()), params))
+        return "UPDATE 1" if sql.startswith("UPDATE") else "ALTER TABLE"
+
+    async def query(self, sql: str, *params: Any) -> list[dict[str, Any]]:
+        self.statements.append((" ".join(sql.split()), params))
+        return next((rows for table, rows in self.rows.items() if f" FROM {table} " in sql), [])
+
+
 class _SweepStore:
-    """an L3 backend that answers the sweep's DELETE and remembers how it was called."""
+    """an L3 backend that answers the sweep's DELETE (its page's keys, as ``RETURNING`` names them) and remembers how
+    it was called."""
 
     def __init__(self, deleted: int = 0) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -88,6 +125,10 @@ class _SweepStore:
         del namespace
         self.calls.append((" ".join(query.split()), params))
         return f"DELETE {self.deleted}"
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        self.calls.append((" ".join(query.split()), params))
+        return [{"purpose": "p", "key": f"k{n}"} for n in range(self.deleted)]
 
 
 # parity-with: threetears.core.collections.generation.GenerationSource
@@ -147,6 +188,11 @@ class _RowStore:
         del query, params, namespace
         return "DELETE 0"
 
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        """the expiry sweep's page (``keyed.delete_before``), which deletes nothing here: no key returned."""
+        del query, params
+        return []
+
 
 def _registry(*, l3: Any = None, l2: Any = None) -> CollectionRegistry:
     l1 = SQLiteBackend(db_name=f"coord_{uuid.uuid4().hex[:8]}")
@@ -193,7 +239,10 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
     async def test_every_declared_table_and_index_is_created(self) -> None:
         store = _RecordingStore()
         await create_coordination_tables(store)  # type: ignore[arg-type]
-        created = " | ".join(store.statements)
+        # a stamped table's restore index is v007's: its bucket is a generated column v001's DDL definition cannot
+        # carry, so v007 adds the bucket, the index and its declaration, to a table v001 just created as to an older one
+        restore = [statement for table in STAMPED_TABLES for statement in bucket_statements(table, yugabyte=False)]
+        created = " | ".join([*store.statements, *restore])
         for schema in COORDINATION_TABLE_SCHEMAS:
             assert f"CREATE TABLE IF NOT EXISTS {schema.name}" in created
             for index in schema.indexes:
@@ -223,6 +272,8 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
                     if column.column_type == BYTES_TYPE
                     else "BIGINT"
                     if column.column_type == BIGINT_TYPE
+                    else "BOOLEAN"
+                    if column.column_type == BOOL_TYPE
                     else "TIMESTAMPTZ"
                 )
                 for column in schema.columns
@@ -259,22 +310,99 @@ class TestTheMigrationMatchesTheDeclaredSchemas:
             1: create_coordination_tables,
             2: add_l2_order_columns,
             3: create_collection_write_marks,
+            4: index_write_marks_by_table,
+            5: range_expiry_indexes,
+            6: drop_write_mark_triggers,
+            7: revocations_carry_their_epoch,
+            8: drop_collection_write_marks,
+            9: create_ledger_tables,
         }
 
     @pytest.mark.asyncio
-    async def test_v002_adds_both_columns_then_backfills_each_compare_and_swap_table(self) -> None:
-        # one statement per execute, DDL before DML: YugabyteDB runs neither mixed into the other.
+    async def test_v009_creates_exactly_the_ledger_tables_with_their_order_columns(self) -> None:
+        # the ledger tables are compare-and-swap tables v002 never alters, so v009 must create them
+        # with the order columns already in place, and touch nothing v001 created.
         store = _RecordingStore()
+        await create_ledger_tables(store)  # type: ignore[arg-type]
+        creates = [s for s in store.statements if s.startswith("CREATE TABLE")]
+        assert [statement.split()[5] for statement in creates] == [schema.name for schema in LEDGER_TABLE_SCHEMAS]
+        assert {schema.name for schema in LEDGER_TABLE_SCHEMAS} == {
+            "coordination_ledger_accounts",
+            "coordination_documents",
+        }
+        for statement in creates:
+            assert "l2_epoch TIMESTAMPTZ" in statement and "l2_revision BIGINT" in statement, statement
+            assert "PRIMARY KEY (purpose, key)" in statement, statement
+        for schema in COORDINATION_TABLE_SCHEMAS:
+            assert not [s for s in store.statements if f" {schema.name} " in f"{s} "], (
+                f"v009 touched {schema.name}, which v001 creates"
+            )
+
+    @pytest.mark.asyncio
+    async def test_v002_never_names_a_ledger_table(self) -> None:
+        # an install applying v002 before v009 has no ledger tables yet; an ALTER naming one would fail.
+        store = _BackfillStore({})
+        await add_l2_order_columns(store)  # type: ignore[arg-type]
+        for schema in LEDGER_TABLE_SCHEMAS:
+            assert not [s for s, _ in store.statements if schema.name in s], f"v002 altered {schema.name}"
+
+    @pytest.mark.asyncio
+    async def test_every_expiry_index_is_range_sharded_on_expires_at(self) -> None:
+        # YugabyteDB hashes an index's first column unless it is declared ASC; a hashed index answers no range,
+        # and the sweep reads expires_at < $1
+        store = _RecordingStore()
+        await create_coordination_tables(store)  # type: ignore[arg-type]
+        for schema in COORDINATION_TABLE_SCHEMAS:
+            assert (
+                f"CREATE INDEX IF NOT EXISTS idx_{schema.name}_expiry_range ON {schema.name} (expires_at ASC)"
+                in store.statements
+            ), store.statements
+
+    @pytest.mark.asyncio
+    async def test_v005_builds_each_range_expiry_index_before_it_drops_the_hashed_one(self) -> None:
+        # built beside: the sweep always has an index to read
+        store = _RecordingStore()
+        await range_expiry_indexes(store)  # type: ignore[arg-type]
+        for schema in COORDINATION_TABLE_SCHEMAS:
+            build = store.statements.index(
+                f"CREATE INDEX IF NOT EXISTS idx_{schema.name}_expiry_range ON {schema.name} (expires_at ASC)"
+            )
+            drop = store.statements.index(f"DROP INDEX IF EXISTS idx_{schema.name}_expiry")
+            assert build < drop, store.statements
+
+    @pytest.mark.asyncio
+    async def test_v002_adds_both_columns_then_backfills_each_compare_and_swap_table_by_key(self) -> None:
+        # one statement per execute, DDL before DML: YugabyteDB runs neither mixed into the other. The backfill reads
+        # the rows a page at a time by key and writes the floor into the ones carrying no order by their keys: never
+        # one UPDATE of every row.
+        store = _BackfillStore(
+            {
+                "coordination_counters": [
+                    {"purpose": "login", "key": "ip-1", "l2_epoch": None, "l2_revision": None},
+                    {"purpose": "login", "key": "ip-2", "l2_epoch": _ORDERED_EPOCH, "l2_revision": 3},
+                ]
+            }
+        )
         await add_l2_order_columns(store)  # type: ignore[arg-type]
         for table in ("coordination_counters", "coordination_claims", "coordination_redemptions"):
-            statements = [s for s in store.statements if f" {table} " in f"{s} "]
-            assert statements == [
+            statements = [s for s, _ in store.statements if f" {table} " in f"{s} " or f'"{table}"' in s]
+            assert statements[:3] == [
                 f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS l2_epoch TIMESTAMPTZ",
                 f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS l2_revision BIGINT",
-                f"UPDATE {table} SET l2_epoch = '1970-01-01T00:00:00+00:00'::timestamptz, l2_revision = 0 "
-                f"WHERE l2_epoch IS NULL OR l2_revision IS NULL",
+                f'SELECT "purpose", "key", "l2_epoch", "l2_revision" FROM {table} ORDER BY "purpose", "key" LIMIT 501',
             ], f"{table}: wrong v002 statements"
-        assert not [s for s in store.statements if "coordination_revocations" in s], (
+            assert not [s for s in statements if s.startswith("UPDATE") and "unnest" not in s], (
+                f"{table}: an UPDATE named no key"
+            )
+        writes = [(s, p) for s, p in store.statements if s.startswith("UPDATE")]
+        assert writes == [
+            (
+                'UPDATE "coordination_counters" SET "l2_epoch" = $1, "l2_revision" = $2 '
+                'WHERE ("purpose", "key") IN (SELECT unnest($3::text[]), unnest($4::text[]))',
+                (L2_ORDER_FLOOR.epoch, 0, ["login"], ["ip-1"]),
+            )
+        ], "only the row carrying no order is written, by its key"
+        assert not [s for s, _ in store.statements if "coordination_revocations" in s], (
             "v002 touched a table nothing compare-and-swaps"
         )
 
@@ -305,7 +433,7 @@ class TestTheSharedCollection:
     def test_a_foreign_collection_on_the_table_is_refused(self) -> None:
         registry = _registry()
         coordination_collection(registry, CoordinationCountersCollection, _config())
-        registry.register(_ForeignCollection("coordination_claims"))  # type: ignore[arg-type]
+        registry.register(_ForeignCollection("coordination_claims"))
         with pytest.raises(TypeError, match="already registered"):
             coordination_collection(registry, CoordinationClaimsCollection, _config())
 
@@ -602,17 +730,26 @@ class TestTheFlusher:
 
 class TestTheSweep:
     @pytest.mark.asyncio
-    async def test_it_deletes_only_expired_rows_in_a_bounded_batch(self) -> None:
+    async def test_it_deletes_only_expired_rows_in_a_bounded_batch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         store = _SweepStore(deleted=7)
         registry = _registry(l3=store)
         collection = coordination_collection(registry, CoordinationCountersCollection, _config())
+        evicted: list[tuple[Any, ...]] = []
+
+        async def _evict(entity_ids: Any) -> None:
+            evicted.extend(entity_ids)
+
+        monkeypatch.setattr(collection, "invalidate_cache_many", _evict)
         cutoff = datetime(2026, 1, 1, tzinfo=UTC)
         assert await collection.sweep_expired(now=cutoff, batch=250) == 7
+        assert len(store.calls) == 1, "one page a sweep: the throttle runs the next"
         sql, params = store.calls[0]
-        assert "DELETE FROM coordination_counters" in sql
-        assert "expires_at IS NOT NULL AND expires_at < $1" in sql
-        assert "LIMIT 250" in sql
+        assert 'DELETE FROM "coordination_counters"' in sql
+        # an expired row only (a NULL expiry never compares less), the oldest first, at most the batch
+        assert '"expires_at" < $1 ORDER BY "expires_at" LIMIT 250' in sql
         assert params == (cutoff,)
+        # every row the store deleted is settled in every cache: evicted (and broadcast) by its key
+        assert sorted(evicted) == sorted(("p", f"k{n}") for n in range(7))
 
     @pytest.mark.asyncio
     async def test_without_l3_it_does_nothing(self) -> None:

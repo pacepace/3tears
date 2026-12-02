@@ -72,6 +72,25 @@ version history:
   ``idx_conv_parent (parent_type, parent_id)`` index. every statement
   names only those, so it applies to a consumer's differently shaped
   ``conversations`` table too.
+- v012 -- the conversations listing's sort indexes (Pace's ruling B):
+  status and date_created under the agent, agent+user and agent+status
+  pins (five indexes), plus one (agent_id, date_updated, conversation_id)
+  for "last updated"; message_count's sort is deprecated and gets none.
+- v013 -- a folder's conversations (agent_id, folder_id, date_created,
+  conversation_id) and one ref's (agent_id, channel_type,
+  conversation_ref, date_created, conversation_id) each read an index.
+- v014 (CONTRACT, held) -- drop ``idx_conv_customer``, ``idx_conv_parent`` and
+  ``idx_conv_status`` (no read uses them): attached only with ``held_contract=True`` (the test
+  schemas now; every deployment from the release after this one).
+- v016 -- a conversation carries its yolo switch: add the nullable
+  ``yolo_by TEXT`` / ``yolo_since TIMESTAMPTZ`` pair and a
+  ``conversations_yolo_set_together`` CHECK (both NULL or both set, guarded
+  like v011's). every statement names only those.
+
+the request tables (``conversation_requests`` and its answers and deliveries)
+are a separate migration package, registered with
+:func:`threetears.conversations.requests.register_requests` in the scope the
+consumer chooses.
 """
 
 from __future__ import annotations
@@ -109,6 +128,19 @@ from threetears.conversations.migrations.v010_drop_search_vector_gin_index impor
 from threetears.conversations.migrations.v011_conversation_parent import (
     add_conversation_parent,
 )
+from threetears.conversations.migrations.v012_conversation_sort_indexes import (
+    add_conversation_sort_indexes,
+)
+from threetears.conversations.migrations.v013_folder_and_ref_indexes import (
+    add_folder_and_ref_indexes,
+)
+from threetears.conversations.migrations.v014_contract_unread_indexes_dropped import (
+    drop_unread_conversation_indexes,
+)
+from threetears.conversations.migrations.v015_ref_prefix_index import add_ref_prefix_index
+from threetears.conversations.migrations.v016_conversation_yolo import (
+    add_conversation_yolo,
+)
 from threetears.core.data.migrations import (
     MigrationRunner,
     MigrationScope,
@@ -118,7 +150,7 @@ from threetears.core.data.migrations import (
 PACKAGE_NAME = "conversations"
 
 
-def register(runner: MigrationRunner) -> PackageMigrations:
+def register(runner: MigrationRunner, *, held_contract: bool = False) -> PackageMigrations:
     """
     register conversations migrations with the given runner.
 
@@ -128,6 +160,8 @@ def register(runner: MigrationRunner) -> PackageMigrations:
 
     :param runner: canonical migration runner to register with
     :ptype runner: MigrationRunner
+    :param held_contract: attach v014, the held contract step (drops the three unread indexes)
+    :ptype held_contract: bool
     :return: populated package registration
     :rtype: PackageMigrations
     """
@@ -146,6 +180,12 @@ def register(runner: MigrationRunner) -> PackageMigrations:
     pkg.version(9)(add_folder_referential_integrity)
     pkg.version(10)(drop_search_vector_gin_index)
     pkg.version(11)(add_conversation_parent)
+    pkg.version(12)(add_conversation_sort_indexes)
+    pkg.version(13)(add_folder_and_ref_indexes)
+    if held_contract:
+        pkg.version(14)(drop_unread_conversation_indexes)
+    pkg.version(15)(add_ref_prefix_index)
+    pkg.version(16)(add_conversation_yolo)
     runner.register(pkg)
     return pkg
 

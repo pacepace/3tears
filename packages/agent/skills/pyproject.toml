@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-agent-skills"
-version = "0.95.0"
+version = "0.97.0"
 description = "Procedural memory for LLM agents -- skill definitions + invocation history"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -22,13 +22,18 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "3tears>=0.95.0,<0.96.0",
-    "3tears-observe>=0.95.0,<0.96.0",
+    "3tears>=0.97.0,<0.98.0",
+    "3tears-observe>=0.97.0,<0.98.0",
     "langchain-core",
     "pydantic",
     "uuid-utils",
     "sqlalchemy",
 ]
+
+# the modules defining this package's collection classes, imported at process start by
+# threetears.core.collections.load_declared_collections(), so every registry lookup knows their tables
+[project.entry-points."threetears.collections"]
+"threetears.agent.skills.collections" = "threetears.agent.skills.collections"
 
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"

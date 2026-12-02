@@ -25,11 +25,18 @@ if TYPE_CHECKING:
         PoolStartupTimeoutError,
         create_pool_with_startup_timeout,
         get_pg_pool_kwargs,
+        is_retryable_connect_error,
         log_pool_created,
         redact_dsn,
         resolve_pool_connect_timeout,
     )
+    from threetears.core.utils.serialization_retry import retry_serialization_conflicts
     from threetears.core.utils.session_settings import session_settings_connection_class
+    from threetears.core.utils.write_ledger import (
+        WriteLedger,
+        process_write_ledger,
+        write_ledger_connection_class,
+    )
     from threetears.core.utils.yugabyte_pool_recycler import (
         DEFAULT_MIN_SECONDS_BETWEEN_EXPIRIES,
         YUGABYTE_POOL_TRIGGERS,
@@ -43,6 +50,9 @@ if TYPE_CHECKING:
     )
 
 _LAZY: dict[str, tuple[str, str]] = {
+    "WriteLedger": ("threetears.core.utils.write_ledger", "WriteLedger"),
+    "process_write_ledger": ("threetears.core.utils.write_ledger", "process_write_ledger"),
+    "write_ledger_connection_class": ("threetears.core.utils.write_ledger", "write_ledger_connection_class"),
     "atomic_write": ("threetears.core.utils.atomic_write", "atomic_write"),
     "atomic_write_sync": ("threetears.core.utils.atomic_write", "atomic_write_sync"),
     "parse_date_bound": ("threetears.core.utils.local_time", "parse_date_bound"),
@@ -64,9 +74,11 @@ _LAZY: dict[str, tuple[str, str]] = {
     "PoolStartupTimeoutError": ("threetears.core.utils.pg_pool_kwargs", "PoolStartupTimeoutError"),
     "create_pool_with_startup_timeout": ("threetears.core.utils.pg_pool_kwargs", "create_pool_with_startup_timeout"),
     "get_pg_pool_kwargs": ("threetears.core.utils.pg_pool_kwargs", "get_pg_pool_kwargs"),
+    "is_retryable_connect_error": ("threetears.core.utils.pg_pool_kwargs", "is_retryable_connect_error"),
     "log_pool_created": ("threetears.core.utils.pg_pool_kwargs", "log_pool_created"),
     "redact_dsn": ("threetears.core.utils.pg_pool_kwargs", "redact_dsn"),
     "resolve_pool_connect_timeout": ("threetears.core.utils.pg_pool_kwargs", "resolve_pool_connect_timeout"),
+    "retry_serialization_conflicts": ("threetears.core.utils.serialization_retry", "retry_serialization_conflicts"),
     "session_settings_connection_class": (
         "threetears.core.utils.session_settings",
         "session_settings_connection_class",
@@ -105,6 +117,7 @@ __all__ = [
     "atomic_write_sync",
     "create_pool_with_startup_timeout",
     "get_pg_pool_kwargs",
+    "is_retryable_connect_error",
     "is_yugabyte_rpc_timeout",
     "is_yugabyte_stale_table_shape",
     "log_pool_created",
@@ -113,7 +126,11 @@ __all__ = [
     "render_local_time",
     "resolve_pool_connect_timeout",
     "resolve_zone",
+    "retry_serialization_conflicts",
     "session_settings_connection_class",
+    "WriteLedger",
+    "process_write_ledger",
+    "write_ledger_connection_class",
 ]
 
 

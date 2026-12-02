@@ -53,9 +53,10 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 from uuid import UUID, uuid7
 
+import pydantic_core
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -74,23 +75,31 @@ from threetears.core.security.door_request import (
     datasource_query_op,
     omit_absent_proof,
 )
+from threetears.core.backends.arrow_reply import ReplyNotArrowError, arrow_schema_text, read_reply, reply_rows
+from threetears.core.declared import whole_read
+from threetears.core.frozen_state import EMPTY, with_entry, without_entry
+from threetears.core.keyed import Fragment, Selected, renumbered, selected_column
 from threetears.core.sql_fragments import FilterValue, as_written, filter_conditions
 from threetears.core.wire import TolerantWireModel
+from threetears.datasources.arrow_rows import joined_arrow
+from threetears.datasources.bounded_rows import json_with_rows
 from threetears.datasources.export import ExportResult, check_destination
 from threetears.nats.errors import RequestError
 from threetears.nats.subjects import Subject, Subjects
-from threetears.observe import get_logger, traced
+from threetears.observe import FrozenWeakKeys, get_logger, traced
 
 if TYPE_CHECKING:
     from threetears.core.security.door_request import PopKey
     from threetears.nats import NatsClient
 
 __all__ = [
+    "HUB_ROW_CAP",
     "BUSY_BACKOFF_SECONDS",
     "BUSY_RETRIES",
     "DATASOURCE_BUSY",
     "DEFAULT_QUERY_TIMEOUT_SECONDS",
     "RESULT_TOO_LARGE",
+    "REPLY_NOT_ARROW",
     "QUERY_STATEMENT_TIMEOUT_SECONDS",
     "EXPORT_LIST_MAX_PAGES",
     "EXPORT_LIST_UNSUPPORTED",
@@ -104,6 +113,7 @@ __all__ = [
     "DatasourceExportListResult",
     "DatasourceExportListUnsupportedError",
     "DatasourceExportRecord",
+    "DatasourceArrowResult",
     "DatasourceExportRequest",
     "DatasourceExportResult",
     "DatasourceQueryClient",
@@ -116,7 +126,10 @@ __all__ = [
     "RelationFingerprintRequest",
     "RelationFingerprintResult",
     "read_all",
+    "read_all_arrow",
+    "read_scope_pages",
     "read_counted",
+    "read_counted_arrow",
 ]
 
 log = get_logger(__name__)
@@ -628,6 +641,27 @@ class DatasourceQueryRequest(ProvenDoorRequest, TolerantWireModel):
     #: ask refuses the field as unknown (``MALFORMED_REQUEST``), which the client reports as
     #: :class:`DatasourceExportListUnsupportedError`
     export_list: DatasourceExportListRequest | None = None
+    #: ``"arrow"`` asks a query's rows as one Arrow IPC stream behind the reply's envelope (``L3ARROW1``,
+    #: the ``l3.query`` rail's framing), typed by :attr:`arrow_schema`; a hub that answers so does it for a read
+    #: alone, building the table from the warehouse's values (:mod:`threetears.datasources.reply_arrow`) and refusing
+    #: values not of those types (:data:`REPLY_NOT_ARROW`). Off the wire when absent, so a JSON ask is byte for byte
+    #: what it was; an older hub ignores both fields (a tolerant reader) and answers JSON, which the client reads as
+    #: Arrow itself
+    reply_format: Literal["json", "arrow"] | None = None
+    #: the rows' Arrow schema, its IPC serialization base64 (:func:`~threetears.core.backends.arrow_reply.arrow_schema_text`)
+    arrow_schema: str | None = None
+
+    @model_validator(mode="after")
+    def _arrow_names_its_schema(self) -> "DatasourceQueryRequest":
+        """require an Arrow ask to be a query naming its schema.
+
+        :return: the validated request
+        :rtype: DatasourceQueryRequest
+        :raises ValueError: when ``reply_format`` is ``arrow`` without ``arrow_schema``, or on an ask that is no query
+        """
+        if self.reply_format == "arrow" and (self.arrow_schema is None or self.query is None):
+            raise ValueError("an arrow reply_format is a query's, and names its arrow_schema")
+        return self
 
     @model_validator(mode="after")
     def _exactly_one_operation(self) -> "DatasourceQueryRequest":
@@ -688,7 +722,7 @@ class DatasourceQueryRequest(ProvenDoorRequest, TolerantWireModel):
         :rtype: dict[str, Any]
         """
         data: dict[str, Any] = handler(self)
-        for name in ("export", "export_delete", "export_list"):
+        for name in ("export", "export_delete", "export_list", "reply_format", "arrow_schema"):
             if getattr(self, name) is None:
                 data.pop(name, None)
         return omit_absent_proof(data)
@@ -721,9 +755,13 @@ class DatasourceQueryResponse(BaseModel):
     :ptype rows: list[dict[str, Any]]
     :param row_count: how many rows ``rows`` carries
     :ptype row_count: int
-    :param truncated: whether the hub cut the result at its row cap, so
-        ``rows`` is a prefix of what the query produced
+    :param truncated: whether the hub cut the result (at its row cap, or at
+        ``max_reply_bytes``), so ``rows`` is a prefix of what the query produced
     :ptype truncated: bool
+    :param max_reply_bytes: the bytes the hub cut this reply's rows at; ``None``
+        while it cuts at its row cap (and from a hub that predates the byte cap),
+        so a caller reading by rows sees no change
+    :ptype max_reply_bytes: int | None
     :param error_code: the machine-readable refusal code, ``None`` on success
     :ptype error_code: str | None
     :param error_message: the human-readable refusal, never parsed
@@ -737,6 +775,7 @@ class DatasourceQueryResponse(BaseModel):
     rows: list[dict[str, Any]] = Field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
+    max_reply_bytes: int | None = None
     error_code: str | None = None
     error_message: str | None = None
     correlation_id: UUID | None = None
@@ -754,6 +793,20 @@ class DatasourceQueryResponse(BaseModel):
     #: set only in answer to an ``export_list`` request: one page of the caller's recorded exports
     export_list: DatasourceExportListResult | None = None
 
+    def json_with_rows(self, rows_json: bytes) -> bytes:
+        """this reply's JSON with ``rows_json`` as its ``rows``, spliced in, never re-encoded.
+
+        For a hub that encoded the rows once while it read them (``Driver.fetch_within``'s
+        :meth:`~threetears.datasources.bounded_rows.BoundedRows.json_array`); see
+        :func:`~threetears.datasources.bounded_rows.json_with_rows`.
+
+        :param rows_json: the rows as one JSON array
+        :ptype rows_json: bytes
+        :return: the reply's JSON
+        :rtype: bytes
+        """
+        return json_with_rows(self, rows_json)
+
 
 class DatasourceQueryResult(BaseModel):
     """what a successful query hands the caller: the rows, and whether they are all of them.
@@ -768,13 +821,17 @@ class DatasourceQueryResult(BaseModel):
     :ptype rows: list[dict[str, Any]]
     :param row_count: how many rows ``rows`` carries
     :ptype row_count: int
-    :param truncated: whether the hub cut the result at its row cap, so
-        ``rows`` is a prefix of what the query produced. a caller deriving
-        state from a full read must refuse a truncated one rather than treat
-        the missing rows as absent upstream
+    :param truncated: whether the hub cut the result (at its row cap, or at
+        ``max_reply_bytes``), so ``rows`` is a prefix of what the query
+        produced. a caller deriving state from a full read must refuse a
+        truncated one, or read on past its last whole key group, rather than
+        treat the missing rows as absent upstream
     :ptype truncated: bool
     :param correlation_id: the request's id, echoed by the hub
     :ptype correlation_id: UUID
+    :param max_reply_bytes: the bytes the hub cut this reply's rows at; ``None``
+        while it cuts at its row cap
+    :ptype max_reply_bytes: int | None
     """
 
     model_config = ConfigDict(frozen=True)
@@ -782,6 +839,26 @@ class DatasourceQueryResult(BaseModel):
     rows: list[dict[str, Any]]
     row_count: int
     truncated: bool
+    correlation_id: UUID
+    max_reply_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DatasourceArrowResult:
+    """what a successful :meth:`DatasourceQueryClient.query_arrow` hands the caller: the rows as one Arrow table.
+
+    :ivar rows: the rows, one column a type asked for, in that order: ``rows.to_pylist()`` equals the rows
+        :meth:`DatasourceQueryClient.query` answers for the same statement
+    :ivar truncated: whether the hub cut the result, as :attr:`DatasourceQueryResult.truncated`
+    :ivar max_reply_bytes: the bytes the hub cut this reply's rows at; None while it cuts at its row cap
+    :ivar rows_bytes: the bytes the hub's cap measured these rows by (their JSON's), for sizing a next page
+    :ivar correlation_id: the request's id
+    """
+
+    rows: Any
+    truncated: bool
+    max_reply_bytes: int | None
+    rows_bytes: int
     correlation_id: UUID
 
 
@@ -1034,6 +1111,157 @@ class DatasourceQueryClient:
         return credential.presented(request, door=DATASOURCE_DOOR, op=datasource_query_op(subject))
 
     @traced
+    async def query_arrow(
+        self,
+        datasource_name: str,
+        query: str,
+        params: list[Any] | None = None,
+        *,
+        types: Mapping[str, Any],
+        user_identity_token: str | None = None,
+        correlation_id: UUID | None = None,
+    ) -> DatasourceArrowResult:
+        """:meth:`query`, its rows one Arrow table: the same rows, never one Python object a row.
+
+        The request asks the hub for the rows as Arrow (``reply_format``, ``arrow_schema``). A hub that answers so
+        sends them as one IPC stream behind the reply's envelope (the ``l3.query`` rail's ``L3ARROW1`` framing), read
+        in place; an older hub, or one that answers this read as JSON, sends JSON, which Arrow's own JSON reader
+        parses straight into the same table. Either is read on a thread, the JSON parse off the interpreter lock
+        (:func:`~threetears.core.backends.arrow_reply.read_reply`, the one parser of both rails), so the event loop
+        never decodes a row: :meth:`query` decodes its whole reply into Python rows on the loop (about 45 ms for 10,000
+        rows of 78 columns, measured 2026-11-15, AR1). Needs ``pyarrow``.
+
+        ``types`` names each column the statement selects and its Arrow type, in order, as the reply's JSON carries it
+        (:func:`~threetears.datasources.arrow_rows.datasource_arrow_types`): text for text, a decimal, a date or a
+        time; ``int64`` for an integer; ``float64`` for a float; ``bool`` for a boolean.
+
+        :param datasource_name: the datasource's name as the hub holds it
+        :ptype datasource_name: str
+        :param query: the SELECT
+        :ptype query: str
+        :param params: positional query parameters, JSON-native values only
+        :ptype params: list[Any] | None
+        :param types: column name -> its Arrow type, every column selected, in order
+        :ptype types: Mapping[str, pyarrow.DataType]
+        :param user_identity_token: the per-turn user assertion when a human is in the loop
+        :ptype user_identity_token: str | None
+        :param correlation_id: trace id for this query; minted when omitted
+        :ptype correlation_id: UUID | None
+        :return: the rows, with ``truncated`` set when the hub cut them
+        :rtype: DatasourceArrowResult
+        :raises ReplyNotArrowError: when a value is not of its column's type
+        :raises DatasourceQueryError: as :meth:`query` raises it
+        """
+        if not datasource_name:
+            raise DatasourceQueryError(
+                "INVALID_DATASOURCE_NAME",
+                "a datasource query needs the datasource's name; an empty name composes no subject",
+            )
+        request = DatasourceQueryRequest(
+            correlation_id=correlation_id if correlation_id is not None else uuid7(),
+            identity_token=SecretStr(self.forwarded_identity_token()),
+            user_identity_token=SecretStr(user_identity_token) if user_identity_token is not None else None,
+            query=query,
+            params=list(params) if params is not None else [],
+            reply_format="arrow",
+            arrow_schema=arrow_schema_text(types),
+        )
+        subject = Subjects.datasource_query(datasource_name)
+        try:
+            if self._turns is None:
+                reply, parsed = await self._send_arrow(subject, request, types)
+            else:
+                async with self._turns:
+                    reply, parsed = await self._send_arrow(subject, request, types)
+        except RequestError as exc:
+            log.warning(
+                "datasource query did not complete",
+                extra={
+                    "extra_data": {
+                        "datasource": datasource_name,
+                        "correlation_id": f"{request.correlation_id}",
+                        "error": str(exc),
+                    }
+                },
+            )
+            raise DatasourceQueryError("REQUEST_FAILED", f"datasource query on {datasource_name!r}: {exc}") from exc
+        if not parsed.success:
+            refusal = _refusal(reply, parsed)
+            error_code = refusal.error_code or "UNKNOWN"
+            log.info(
+                "datasource query refused",
+                extra={
+                    "extra_data": {
+                        "datasource": datasource_name,
+                        "correlation_id": f"{request.correlation_id}",
+                        "error_code": error_code,
+                    }
+                },
+            )
+            if error_code == REPLY_NOT_ARROW:
+                # the hub's own build of the rows refused a value's type, as this client's parse of the JSON did
+                raise ReplyNotArrowError(
+                    refusal.error_message or f"datasource query on {datasource_name!r}: {error_code}"
+                )
+            raise DatasourceQueryError(
+                error_code, refusal.error_message or f"datasource query on {datasource_name!r} refused"
+            )
+        if parsed.truncated:
+            log.warning(
+                "datasource query result was cut by the hub (its row cap or its reply's bytes); rows is a prefix",
+                extra={
+                    "extra_data": {
+                        "datasource": datasource_name,
+                        "correlation_id": f"{request.correlation_id}",
+                        "row_count": parsed.rows.num_rows,
+                        "max_reply_bytes": parsed.reply_cap,
+                    }
+                },
+            )
+        # the bytes the cap measured the rows by: an Arrow reply says them (json_bytes counts its envelope too, as the
+        # JSON reply's length does); a JSON reply is its own length
+        measured = len(reply) if parsed.json_bytes is None else parsed.json_bytes
+        return DatasourceArrowResult(
+            rows=parsed.rows,
+            truncated=parsed.truncated,
+            max_reply_bytes=parsed.reply_cap,
+            rows_bytes=measured,
+            correlation_id=request.correlation_id,
+        )
+
+    async def _send_arrow(
+        self, subject: Subject, request: DatasourceQueryRequest, types: Mapping[str, Any]
+    ) -> tuple[bytes, Any]:
+        """send an Arrow ask and read its reply on a thread; ask again while the hub answers ``DATASOURCE_BUSY``, as
+        :meth:`_send` does.
+
+        :param subject: the datasource's query subject
+        :ptype subject: Subject
+        :param request: the request
+        :ptype request: DatasourceQueryRequest
+        :param types: column name -> its Arrow type, in order
+        :ptype types: Mapping[str, pyarrow.DataType]
+        :return: the last reply's bytes, and its parse
+        :rtype: tuple[bytes, Any]
+        :raises RequestError: when the bus fails to deliver or answer
+        """
+        wait = BUSY_BACKOFF_SECONDS
+        attempts = 0
+        while True:
+            payload = self._proven(request, subject).model_dump_json().encode("utf-8")
+            reply = await self._nats_client.request_raw(subject=subject, payload=payload, timeout=self._timeout)
+            parsed = await asyncio.to_thread(read_reply, reply, types, _datasource_json_rows)
+            busy = not parsed.success and _refusal(reply, parsed).error_code == DATASOURCE_BUSY
+            if not busy or attempts >= BUSY_RETRIES:
+                return reply, parsed
+            attempts += 1
+            await asyncio.sleep(wait * random.uniform(0.5, 1.5))  # noqa: S311 - backoff jitter, not a secret
+            wait *= 2
+            log.info(
+                "datasource busy; asking again",
+                extra={"extra_data": {"subject": subject.path, "attempt": attempts, "retries": BUSY_RETRIES}},
+            )
+
     async def relation_fingerprint(
         self,
         datasource_name: str,
@@ -1504,12 +1732,13 @@ class DatasourceQueryClient:
                 # the flag is the failure this warns about, and the hub's own
                 # line is on the other side of the bus.
                 log.warning(
-                    "datasource query result was cut at the hub's row cap; rows is a prefix",
+                    "datasource query result was cut by the hub (its row cap or its reply's bytes); rows is a prefix",
                     extra={
                         "extra_data": {
                             "datasource": datasource_name,
                             "correlation_id": f"{request.correlation_id}",
                             "row_count": response.row_count,
+                            "max_reply_bytes": response.max_reply_bytes,
                         }
                     },
                 )
@@ -1520,6 +1749,7 @@ class DatasourceQueryClient:
                 correlation_id=response.correlation_id
                 if response.correlation_id is not None
                 else request.correlation_id,
+                max_reply_bytes=response.max_reply_bytes,
             )
         else:
             error_code = response.error_code or "UNKNOWN"
@@ -1552,7 +1782,7 @@ class DatasourceQueryClient:
 #: failure mode of a hub that LOWERS its cap is therefore a caller passing a size
 #: between the new cap and this value and losing the guard -- so if the hub's
 #: value ever changes, this one moves in the same release.
-_HUB_ROW_CAP: Final[int] = 1000
+HUB_ROW_CAP: Final[int] = 1000
 
 #: Comfortably under the cap, because ON the cap disarms the guard.
 #:
@@ -1570,6 +1800,12 @@ RESULT_TOO_LARGE: Final = "RESULT_TOO_LARGE"
 #: running and waiting as it bears, or this one waited too long for its turn. nothing ran; ask again
 #: later (a refresh that meets it fails, and the next one runs)
 DATASOURCE_BUSY: Final = "DATASOURCE_BUSY"
+
+#: the hub's refusal of a read asked as Arrow whose values are not of the types asked for (the hub builds the rows'
+#: table from the warehouse's values, :mod:`threetears.datasources.reply_arrow`, and refuses rather than answer them
+#: otherwise). :meth:`DatasourceQueryClient.query_arrow` raises it as
+#: :class:`~threetears.core.backends.arrow_reply.ReplyNotArrowError`, as it raised the JSON reply's parse of such rows
+REPLY_NOT_ARROW: Final = "REPLY_NOT_ARROW"
 
 #: the hub's refusal of an export from a caller no operator granted one to (``aibots datasource
 #: export-grant``); its reads are unaffected
@@ -1616,6 +1852,28 @@ _DEFAULT_PAGE_SIZE: Final[int] = 500
 CHANGED_READ_ATTEMPTS: Final = 3
 
 
+def _datasource_json_rows(reply: bytes, types: Mapping[str, Any]) -> Any:
+    """a JSON reply's rows as Arrow: :func:`~threetears.core.backends.arrow_reply.reply_rows` with no bytes mark (this
+    rail writes a bytes value as bare hex)."""
+    return reply_rows(reply, types, bytes_mark=False)
+
+
+def _refusal(reply: bytes, parsed: Any) -> DatasourceQueryResponse:
+    """a failed reply's code and message: from an Arrow reply's envelope, or the JSON (a refusal carries no rows, so
+    decoding it is small).
+
+    :param reply: the reply's bytes
+    :ptype reply: bytes
+    :param parsed: its parse (:func:`~threetears.core.backends.arrow_reply.read_reply`)
+    :ptype parsed: Any
+    :return: the reply, as its model
+    :rtype: DatasourceQueryResponse
+    """
+    if parsed.envelope is not None:
+        return DatasourceQueryResponse.model_validate(parsed.envelope)
+    return DatasourceQueryResponse.model_validate_json(reply)
+
+
 class IncompleteReadError(RuntimeError):
     """a paged read could not be shown to have returned every row.
 
@@ -1634,15 +1892,106 @@ async def read_all(
     client: DatasourceQueryClient,
     datasource_name: str,
     *,
-    columns: Sequence[str],
+    columns: Sequence[str | Selected],
     relation: str,
     key: Sequence[str],
     where: Mapping[str, FilterValue] | None = None,
     where_in: Mapping[str, Sequence[FilterValue]] | None = None,
     page_size: int = _DEFAULT_PAGE_SIZE,
     max_pages: int = 10_000,
+    prove: bool = False,
 ) -> list[dict[str, Any]]:
-    """read an entire relation, or raise. never return a prefix.
+    """read an entire relation (or the part the filters name) by keyset pages, or raise; never return a prefix
+    (:func:`_read_all` says how).
+
+    :return: every row, as dicts
+    :rtype: list[dict[str, Any]]
+    :raises IncompleteReadError: when the read cannot be shown whole
+    """
+    rows: list[dict[str, Any]] = await _read_all(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=relation,
+        key=key,
+        where=where,
+        where_in=where_in,
+        page_size=page_size,
+        max_pages=max_pages,
+        prove=prove,
+    )
+    return rows
+
+
+async def read_all_arrow(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str | Selected],
+    relation: str,
+    key: Sequence[str],
+    types: Mapping[str, Any],
+    where: Mapping[str, FilterValue] | None = None,
+    where_in: Mapping[str, Sequence[FilterValue]] | None = None,
+    page_size: int = _DEFAULT_PAGE_SIZE,
+    max_pages: int = 10_000,
+    prove: bool = False,
+) -> Any:
+    """:func:`read_all`, its rows one Arrow table: the same pages, each read by
+    :meth:`DatasourceQueryClient.query_arrow`, so no row is ever a Python object; ``to_pylist()`` equals
+    :func:`read_all`'s rows. Needs ``pyarrow``.
+
+    :param types: column name -> its Arrow type as the reply's JSON carries it, every column selected, in order
+        (:func:`~threetears.datasources.arrow_rows.warehouse_arrow_types`)
+    :ptype types: Mapping[str, pyarrow.DataType]
+    :return: every row
+    :rtype: pyarrow.Table
+    :raises IncompleteReadError: when the read cannot be shown whole
+    :raises ReplyNotArrowError: when a value is not of its column's type
+    """
+    return await _read_all(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=relation,
+        key=key,
+        where=where,
+        where_in=where_in,
+        page_size=page_size,
+        max_pages=max_pages,
+        prove=prove,
+        types=types,
+    )
+
+
+async def _read_all(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str | Selected],
+    relation: str,
+    key: Sequence[str],
+    where: Mapping[str, FilterValue] | None = None,
+    where_in: Mapping[str, Sequence[FilterValue]] | None = None,
+    page_size: int = _DEFAULT_PAGE_SIZE,
+    max_pages: int = 10_000,
+    prove: bool = False,
+    types: Mapping[str, Any] | None = None,
+) -> Any:
+    """read an entire relation (or the part the filters name) by keyset pages, or raise. never return a prefix.
+
+    **By default nothing is fingerprinted.** The pages are keyset pages with a sentinel row (below),
+    which never split a run of equal keys and never step past an unread row; what changed in the
+    source is the source's own change record's to say, so a read that crosses a write is picked up by
+    the next load, which that record names. A caller holding a count of the part (the rows its change
+    statement reported) reads it with :func:`read_counted` instead, which proves the count.
+
+    **The old proof is an explicit opt-in** (``prove=True``): the relation counted and fingerprinted
+    before the pages and again after them, and the read raised or read again when they differed, as
+    described below. It costs two warehouse fingerprints per read, so it is for a caller with no change
+    record and no count, never a load's default. Without it, a row whose key holds a NULL is skipped by
+    every keyset predicate and nothing sees it: the key must be NOT NULL in the source, or the caller
+    reads with :func:`read_counted`, whose count does see it.
 
     **The trap.** Keyset paging steps past the last key it saw. When the key is
     unique only BY PROMISE -- and a warehouse enforces nothing, including a
@@ -1651,7 +2000,7 @@ async def read_all(
     cursor, and the rest of that run is not greater. A hand-written helper
     returned 3 of 8 rows and reported success.
 
-    **What makes the read complete.** The relation is COUNTED AND FINGERPRINTED
+    **What made the read complete, with ``prove=True``.** The relation is COUNTED AND FINGERPRINTED
     before paging begins and again after the last page. A read that does not
     return as many rows as the count raises, and so does one where the two
     readings differ. That is the contract, and it is deliberately not a statement
@@ -1696,11 +2045,12 @@ async def read_all(
     rows that existed a moment ago are gone -- a concurrent delete, and an
     incomplete read either way.
 
-    ``DatasourceQueryResult.truncated`` is NOT part of any of this. The hub
-    computes it as ``total > cap`` over what a query returned, so under any
-    ``LIMIT n <= cap`` it is permanently false. It answers "did the hub cut an
-    UNBOUNDED result", which is a different question from "are there more rows";
-    reading it as the latter is what shipped three releases with a dead guard.
+    ``DatasourceQueryResult.truncated`` is NOT the has-more signal: under its row cap the hub computes it
+    as ``total > cap`` over what a query returned, so under any ``LIMIT n <= cap`` it is false, and the
+    sentinel decides. But a hub that cuts replies by their bytes (``max_reply_bytes``) cuts a page short
+    of its sentinel, and then ``truncated`` is the only word that more rows follow: such a page is never
+    the end. Its rows up to its last whole key group are kept, and the next page reads on from there,
+    asking for about as many rows as the cut reply carried.
 
     ``OFFSET`` is not offered. It looks correct in testing and silently drops a
     row when anything is deleted between pages, which is the failure mode this
@@ -1715,8 +2065,10 @@ async def read_all(
     :ptype client: DatasourceQueryClient
     :param datasource_name: the datasource to read, as the hub names it
     :ptype datasource_name: str
-    :param columns: columns to select, TRUSTED identifiers, never caller input
-    :ptype columns: Sequence[str]
+    :param columns: columns to select, TRUSTED identifiers, never caller input; or
+        :class:`~threetears.core.keyed.Selected` expressions under their names (a row's hash beside the columns:
+        :func:`~threetears.core.keyed.row_hash_selected` with ``alias=None``)
+    :ptype columns: Sequence[str | Selected]
     :param relation: the table or view to read, TRUSTED, never caller input
     :ptype relation: str
     :param key: the ordering key. Must be unique for the read to be complete;
@@ -1746,12 +2098,30 @@ async def read_all(
     :ptype page_size: int
     :param max_pages: refuse rather than loop forever
     :ptype max_pages: int
+    :param prove: count and fingerprint the part before and after the pages, and read it again or raise
+        when they differ (the proof described above); off by default
+    :ptype prove: bool
     :return: every row of the relation
     :rtype: list[dict[str, Any]]
     :raises IncompleteReadError: when completeness cannot be demonstrated
     :raises ValueError: when the arguments cannot describe a complete read
     """
     _check_read(columns, key, page_size)
+    if not prove:
+        filters = _Filters.of(where, where_in)
+        if filters.reads_nothing:
+            return _joined([], types)
+        return await _pages(
+            client,
+            datasource_name,
+            columns=columns,
+            relation=relation,
+            key=key,
+            filters=filters,
+            page_size=page_size,
+            max_pages=max_pages,
+            types=types,
+        )
 
     # THE TOTAL IS THE PROOF. Everything below this line guards a specific way to
     # lose a row, and four releases of this function shipped a guard that was
@@ -1771,7 +2141,7 @@ async def read_all(
     # function's promise is the whole relation or a raise.
     filters = _Filters.of(where, where_in)
     if filters.reads_nothing:
-        return []
+        return _joined([], types)
     for attempt in range(1, CHANGED_READ_ATTEMPTS + 1):
         before = await _fingerprint(client, datasource_name, relation, key, filters)
         rows = await _pages(
@@ -1783,6 +2153,7 @@ async def read_all(
             filters=filters,
             page_size=page_size,
             max_pages=max_pages,
+            types=types,
         )
         try:
             return await _proven(client, datasource_name, relation, key, rows, before, filters)
@@ -1809,6 +2180,60 @@ async def read_all(
                 },
             )
     raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
+
+
+async def read_scope_pages(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str | Selected],
+    relation: str,
+    key: Sequence[str],
+    conditions: Sequence[Fragment] = (),
+    user_identity_token: str | None = None,
+    page_size: int = _DEFAULT_PAGE_SIZE,
+    max_pages: int = 10_000,
+) -> list[dict[str, Any]]:
+    """every row the trusted ``conditions`` name, in ``key``'s order, by :func:`read_all`'s pages: sized from the reply
+    cap the hub announces, reading on past a reply it cut, the sentinel row and the key group held back alike. For a
+    keyed helper's scope (``t."col" = $1`` fragments; the relation is read as ``t``), where :func:`read_all` takes
+    equality and set filters.
+
+    :param client: the query client
+    :ptype client: DatasourceQueryClient
+    :param datasource_name: the datasource
+    :ptype datasource_name: str
+    :param columns: the columns as written, or :class:`~threetears.core.keyed.Selected` expressions under their names
+    :ptype columns: Sequence[str | Selected]
+    :param relation: the relation, TRUSTED; read as ``t``
+    :ptype relation: str
+    :param key: the ordering columns, TRUSTED identifiers among ``columns``
+    :ptype key: Sequence[str]
+    :param conditions: the scope, each fragment written from ``$1`` with its own parameters
+    :ptype conditions: Sequence[Fragment]
+    :param user_identity_token: the user's assertion when a human is in the loop
+    :ptype user_identity_token: str | None
+    :param page_size: the rows a page asks for before the hub's cap is known
+    :ptype page_size: int
+    :param max_pages: the pages read before refusing to go on
+    :ptype max_pages: int
+    :return: the rows
+    :rtype: list[dict[str, Any]]
+    :raises IncompleteReadError: when paging cannot step past every row
+    """
+    _check_read(columns, key, page_size)
+    rows: list[dict[str, Any]] = await _pages(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=f"{relation} AS t",
+        key=key,
+        filters=_Filters(where={}, where_in={}, fragments=tuple(conditions)),
+        page_size=page_size,
+        max_pages=max_pages,
+        user_identity_token=user_identity_token,
+    )
+    return rows
 
 
 async def read_counted(
@@ -1873,12 +2298,98 @@ async def read_counted(
         to have stepped past every row
     :raises ValueError: when the arguments cannot describe a complete read, or ``rows`` is negative
     """
+    read: list[dict[str, Any]] = await _read_counted(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=relation,
+        key=key,
+        rows=rows,
+        where=where,
+        where_in=where_in,
+        not_null=not_null,
+        page_size=page_size,
+        max_pages=max_pages,
+    )
+    return read
+
+
+async def read_counted_arrow(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str],
+    relation: str,
+    key: Sequence[str],
+    rows: int,
+    types: Mapping[str, Any],
+    where: Mapping[str, FilterValue] | None = None,
+    where_in: Mapping[str, Sequence[FilterValue]] | None = None,
+    not_null: Sequence[str] = (),
+    page_size: int = _DEFAULT_PAGE_SIZE,
+    max_pages: int = 10_000,
+) -> Any:
+    """:func:`read_counted`, its rows one Arrow table: the same pages, the same count check and the same
+    ``not_null``, each page read by :meth:`DatasourceQueryClient.query_arrow` as :func:`read_all_arrow`'s are, so no
+    row is ever a Python object; ``to_pylist()`` equals :func:`read_counted`'s rows. Needs ``pyarrow``.
+
+    :param types: column name -> its Arrow type as the reply's JSON carries it, every column selected, in order
+        (:func:`~threetears.datasources.arrow_rows.warehouse_arrow_types`)
+    :ptype types: Mapping[str, pyarrow.DataType]
+    :return: the part's rows, in key order (an empty table of ``types`` when the part holds none)
+    :rtype: pyarrow.Table
+    :raises IncompleteReadError: when the pages do not hold exactly ``rows`` rows, or cannot be shown
+        to have stepped past every row
+    :raises ReplyNotArrowError: when a value is not of its column's type
+    :raises ValueError: when the arguments cannot describe a complete read, or ``rows`` is negative
+    """
+    return await _read_counted(
+        client,
+        datasource_name,
+        columns=columns,
+        relation=relation,
+        key=key,
+        rows=rows,
+        where=where,
+        where_in=where_in,
+        not_null=not_null,
+        page_size=page_size,
+        max_pages=max_pages,
+        types=types,
+    )
+
+
+async def _read_counted(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    *,
+    columns: Sequence[str],
+    relation: str,
+    key: Sequence[str],
+    rows: int,
+    where: Mapping[str, FilterValue] | None,
+    where_in: Mapping[str, Sequence[FilterValue]] | None,
+    not_null: Sequence[str],
+    page_size: int,
+    max_pages: int,
+    types: Mapping[str, Any] | None = None,
+) -> Any:
+    """the one counted read :func:`read_counted` and :func:`read_counted_arrow` both are (the former's docstring says
+    what it proves): the filtered part's pages, as dicts or (``types`` given) one Arrow table, checked against
+    ``rows``.
+
+    :return: the rows
+    :rtype: list[dict[str, Any]] | pyarrow.Table
+    :raises IncompleteReadError: when the pages do not hold exactly ``rows`` rows
+    :raises ValueError: when the arguments cannot describe a complete read, or ``rows`` is negative
+    """
     _check_read(columns, key, page_size)
     if rows < 0:
         raise ValueError(f"rows must not be negative, got {rows}")
     filters = _Filters.of(where, where_in, not_null)
-    read: list[dict[str, Any]] = []
-    if not filters.reads_nothing:
+    if filters.reads_nothing:
+        read = _joined([], types)
+    else:
         read = await _pages(
             client,
             datasource_name,
@@ -1888,7 +2399,9 @@ async def read_counted(
             filters=filters,
             page_size=page_size,
             max_pages=max_pages,
+            types=types,
         )
+    # len() is a table's num_rows: the count check reads no row
     if len(read) != rows:
         raise IncompleteReadError(
             f"{datasource_name}: {relation}: read {len(read)} rows of the {rows} counted"
@@ -1901,11 +2414,11 @@ async def read_counted(
     return read
 
 
-def _check_read(columns: Sequence[str], key: Sequence[str], page_size: int) -> None:
+def _check_read(columns: Sequence[str | Selected], key: Sequence[str], page_size: int) -> None:
     """refuse arguments that cannot describe a complete paged read.
 
-    :param columns: the columns selected
-    :ptype columns: Sequence[str]
+    :param columns: the columns selected, as written or as expressions under their names
+    :ptype columns: Sequence[str | Selected]
     :param key: the ordering key
     :ptype key: Sequence[str]
     :param page_size: rows per page
@@ -1920,32 +2433,249 @@ def _check_read(columns: Sequence[str], key: Sequence[str], page_size: int) -> N
         raise ValueError("key must not be empty: keyset paging has no cursor without one")
     if page_size < 1:
         raise ValueError(f"page_size must be positive, got {page_size}")
-    if page_size >= _HUB_ROW_CAP:
-        # The query asks for page_size + 1, so page_size must leave room for the
-        # sentinel under the hub's cap. At page_size == cap the hub would cut the
-        # result at the cap and the sentinel would be the row it dropped, turning
-        # "there are more rows" into "this was the last page" -- the exact silent
-        # short read this function exists to prevent.
-        raise ValueError(
-            f"page_size must be UNDER the hub's row cap of {_HUB_ROW_CAP}, got {page_size}. "
-            f"this function reads page_size + 1 rows and uses the extra one as a has-more "
-            f"sentinel, so the sentinel must fit under the cap; at or above it the cap would "
-            f"eat the sentinel and a short read would be returned as a complete one. "
-            f"the default is {_DEFAULT_PAGE_SIZE}."
-        )
+
+
+def _row_cap_refusal(page_size: int) -> ValueError:
+    """the refusal of a page at or over the hub's row cap, from a hub that cuts its replies by rows.
+
+    The query asks for page_size + 1, so page_size must leave room for the sentinel under the hub's cap. At
+    page_size == cap the hub would cut the result at the cap and the sentinel would be the row it dropped, turning
+    "there are more rows" into "this was the last page" -- the exact silent short read the pagers exist to prevent.
+    A hub that cuts its replies by their bytes (its replies announce ``max_reply_bytes``) applies no row cap, so a
+    larger page is refused only by a hub that answers with none.
+
+    :param page_size: the page asked for
+    :ptype page_size: int
+    :return: the refusal
+    :rtype: ValueError
+    """
+    return ValueError(
+        f"page_size must be UNDER the hub's row cap of {HUB_ROW_CAP}, got {page_size}. "
+        f"this function reads page_size + 1 rows and uses the extra one as a has-more "
+        f"sentinel, so the sentinel must fit under the cap; at or above it the cap would "
+        f"eat the sentinel and a short read would be returned as a complete one. "
+        f"the default is {_DEFAULT_PAGE_SIZE}. (a hub with a reply byte cap, max_reply_bytes, takes larger pages.)"
+    )
+
+
+#: the share of a hub's announced reply byte cap a page is sized to fill: room for the reply's envelope and for rows
+#: a little wider than those measured
+_CAP_FILL: Final[float] = 0.95
+
+#: per client, the rows one reply of a byte-capping hub carried for a (datasource, relation, columns) read, so the
+#: next read of it sizes its FIRST page from the announced cap too. A hint only: a page it oversizes comes back cut
+#: and is read on from its last whole key group, as any cut page is.
+#: Keyed weakly (a client's hints go with it) and replaced whole.
+_REPLY_ROWS: FrozenWeakKeys[Any, Mapping[tuple[str, str, str], int]] = FrozenWeakKeys()
+
+
+def _remembered_reply_rows(client: Any, read: tuple[str, str, str]) -> int | None:
+    """the rows one reply carried the last time ``client`` read ``read`` under a byte cap, if it did.
+
+    :param client: the query client
+    :ptype client: Any
+    :param read: the datasource, relation and selected columns
+    :ptype read: tuple[str, str, str]
+    :return: the rows, or None
+    :rtype: int | None
+    """
+    try:
+        return _REPLY_ROWS.get(client, EMPTY).get(read)
+    except TypeError:  # NOSILENT: a client that cannot be weakly referenced or hashed keeps no memory; a hint only
+        return None
+
+
+def _remember_reply_rows(client: Any, read: tuple[str, str, str], rows: int | None) -> None:
+    """remember (or, with None, forget) the rows one reply carries for ``read`` on ``client``.
+
+    :param client: the query client
+    :ptype client: Any
+    :param read: the datasource, relation and selected columns
+    :ptype read: tuple[str, str, str]
+    :param rows: the rows, or None to forget
+    :ptype rows: int | None
+    """
+    # the client's hints replaced whole, and the holder too, never filled in place; on the loop, with no await between
+    # the read and the write
+    global _REPLY_ROWS
+    try:
+        held = _REPLY_ROWS.get(client, EMPTY)
+        held = without_entry(held, read) if rows is None else with_entry(held, read, rows)
+        _REPLY_ROWS = _REPLY_ROWS.with_entry(client, held)
+    except TypeError:  # NOSILENT: a client that cannot be weakly referenced or hashed keeps no memory; a hint only
+        return
+
+
+def _rows_a_reply_carries(page: DatasourceQueryResult | DatasourceArrowResult, max_reply_bytes: int) -> int:
+    """about how many rows like a page's one reply cut at ``max_reply_bytes`` carries, with a margin.
+
+    Measured as the hub measures its cut: pydantic's compact JSON, in UTF-8 bytes (the broker's ``reply_rows``); an
+    Arrow page by the bytes its reply says the cap measured its rows by.
+
+    :param page: a page, as the hub sent it, holding at least one row
+    :ptype page: DatasourceQueryResult | DatasourceArrowResult
+    :param max_reply_bytes: the hub's announced reply byte cap
+    :ptype max_reply_bytes: int
+    :return: the rows, at least 1
+    :rtype: int
+    """
+    if isinstance(page, DatasourceArrowResult):
+        per_row = max(1, page.rows_bytes) / page.rows.num_rows
+    else:
+        per_row = len(pydantic_core.to_json(page.rows, serialize_unknown=True)) / len(page.rows)
+    return max(1, int(_CAP_FILL * max_reply_bytes / per_row))
+
+
+async def _ask(
+    client: DatasourceQueryClient,
+    datasource_name: str,
+    sql: str,
+    params: list[Any],
+    types: Mapping[str, Any] | None,
+    asserted: Mapping[str, Any],
+) -> DatasourceQueryResult | DatasourceArrowResult:
+    """one page's statement: its rows as dicts (:meth:`DatasourceQueryClient.query`), or as one Arrow table when
+    ``types`` names them (:meth:`DatasourceQueryClient.query_arrow`).
+
+    :return: the page
+    :rtype: DatasourceQueryResult | DatasourceArrowResult
+    """
+    if types is None:
+        return await client.query(datasource_name, sql, params=params, **asserted)
+    return await client.query_arrow(datasource_name, sql, params=params, types=types, **asserted)
+
+
+def _key_at(rows: Any, index: int, key: Sequence[str]) -> tuple[Any, ...]:
+    """one row's key values, of a page's dicts or its Arrow table (the row's key values alone made Python values).
+
+    :param rows: the page's rows
+    :ptype rows: list[dict[str, Any]] | pyarrow.Table
+    :param index: the row, from 0
+    :ptype index: int
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :return: the values
+    :rtype: tuple[Any, ...]
+    """
+    if isinstance(rows, list):
+        return tuple(rows[index][column] for column in key)
+    return tuple(rows.column(column)[index].as_py() for column in key)
+
+
+def _group_start(rows: Any, end: int, group: tuple[Any, ...], key: Sequence[str]) -> int:
+    """how many of a page's first ``end`` rows are kept when the rows at their end sharing the key ``group`` are
+    dropped (re-read at the head of the next page, so a key group never straddles two).
+
+    :param rows: the page's rows
+    :ptype rows: list[dict[str, Any]] | pyarrow.Table
+    :param end: the rows considered
+    :ptype end: int
+    :param group: the key whose trailing rows are dropped
+    :ptype group: tuple[Any, ...]
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :return: the rows kept, from the first
+    :rtype: int
+    """
+    kept = end
+    while kept and _key_at(rows, kept - 1, key) == group:
+        kept -= 1
+    return kept
+
+
+def _head(rows: Any, count: int) -> Any:
+    """a page's first ``count`` rows: a list's, or an Arrow table's slice (no copy).
+
+    :param rows: the page's rows
+    :ptype rows: list[dict[str, Any]] | pyarrow.Table
+    :param count: the rows
+    :ptype count: int
+    :return: the rows
+    :rtype: list[dict[str, Any]] | pyarrow.Table
+    """
+    return rows[:count] if isinstance(rows, list) else rows.slice(0, count)
+
+
+def _count(pieces: Sequence[Any]) -> int:
+    """the rows a read's kept pages hold.
+
+    :param pieces: each page's kept rows
+    :ptype pieces: Sequence[list[dict[str, Any]] | pyarrow.Table]
+    :return: their rows
+    :rtype: int
+    """
+    return sum(len(piece) for piece in pieces)
+
+
+def _joined(pieces: Sequence[Any], types: Mapping[str, Any] | None) -> Any:
+    """a read's kept pages as one answer: the dicts in order, or (``types`` given) one Arrow table of the pages'
+    tables, joined without a copy (an empty one of ``types`` when none was kept).
+
+    :param pieces: each page's kept rows, in order
+    :ptype pieces: Sequence[list[dict[str, Any]] | pyarrow.Table]
+    :param types: column name -> its Arrow type; None for dict rows
+    :ptype types: Mapping[str, pyarrow.DataType] | None
+    :return: the rows
+    :rtype: list[dict[str, Any]] | pyarrow.Table
+    """
+    if types is None:
+        return [row for piece in pieces for row in piece]
+    return joined_arrow(pieces, types)
+
+
+def select_list(columns: Sequence[str | Selected]) -> str:
+    """the select list: each column as written (unquoted, as the relation and key are), each
+    :class:`~threetears.core.keyed.Selected` expression under its quoted name (a row's hash beside the columns).
+
+    :param columns: the columns as written, or expressions under their names
+    :ptype columns: Sequence[str | Selected]
+    :return: the select list, TRUSTED SQL
+    :rtype: str
+    """
+    return ", ".join(column if isinstance(column, str) else selected_column(column) for column in columns)
+
+
+def column_names(columns: Sequence[str | Selected]) -> list[str]:
+    """the names a read's rows carry: each column as written, each :class:`~threetears.core.keyed.Selected` under
+    its alias.
+
+    :param columns: the columns as written, or expressions under their names
+    :ptype columns: Sequence[str | Selected]
+    :return: the names, in order
+    :rtype: list[str]
+    """
+    return [column if isinstance(column, str) else column.alias for column in columns]
+
+
+def plain_columns(columns: Sequence[str | Selected]) -> list[str]:
+    """the columns a fingerprint covers: those read as written. A :class:`~threetears.core.keyed.Selected`
+    expression (a row's hash) is computed from them, so the digest over them already moves when it would.
+
+    :param columns: the columns as written, or expressions under their names
+    :ptype columns: Sequence[str | Selected]
+    :return: the plain columns, in order
+    :rtype: list[str]
+    :raises ValueError: when every column is an expression: a fingerprint needs a column as written
+    """
+    plain = [column for column in columns if isinstance(column, str)]
+    if columns and not plain:
+        raise ValueError("a fingerprinted read names at least one column as written, not only expressions")
+    return plain
 
 
 async def _pages(
     client: DatasourceQueryClient,
     datasource_name: str,
     *,
-    columns: Sequence[str],
+    columns: Sequence[str | Selected],
     relation: str,
     key: Sequence[str],
     filters: _Filters,
     page_size: int,
     max_pages: int,
-) -> list[dict[str, Any]]:
+    user_identity_token: str | None = None,
+    types: Mapping[str, Any] | None = None,
+) -> Any:
     """every row of the filtered part, page after page in key order: the one paging loop.
 
     The sentinel row, the key group held back from a page's end, the halving of a page too large
@@ -1956,14 +2686,27 @@ async def _pages(
     :rtype: list[dict[str, Any]]
     :raises IncompleteReadError: when paging cannot step past every row
     """
-    selected = ", ".join(columns)
+    selected = select_list(columns)
     ordering = ", ".join(key)
+    # the user's assertion when a human is in the loop; the principal's own grants (nothing passed) otherwise
+    asserted: dict[str, Any] = {} if user_identity_token is None else {"user_identity_token": user_identity_token}
 
-    rows: list[dict[str, Any]] = []
+    # the pages' kept rows, a page's at a time: dicts, or (``types`` given) Arrow tables joined at the end
+    rows: list[Any] = []
     cursor: tuple[Any, ...] | None = None
     previous_had_more = False
 
     size = page_size
+    # the most rows a page grows back to: the asked-for size, or, under a hub that cuts its replies by their bytes,
+    # about the rows one reply carries (so the cap's larger replies are reached through this pager)
+    ceiling = page_size
+    # a byte-capped hub read here before: the first page asks what one of its replies carried then
+    read = (datasource_name, relation, selected)
+    remembered = _remembered_reply_rows(client, read)
+    if remembered is not None and remembered > page_size:
+        size = ceiling = remembered
+    # the first whole page under a byte cap is measured, and the pages after it ask what one reply carries
+    measured = False
     for _ in range(max_pages):
         predicate, params = _filtered(filters, key, cursor)
         # LIMIT size + 1: the extra row is a SENTINEL, not data. Getting it
@@ -1980,7 +2723,7 @@ async def _pages(
         # question the hub is not being asked.
         sql = f"SELECT {selected} FROM {relation}{predicate} ORDER BY {ordering} LIMIT {int(size) + 1}"
         try:
-            page = await client.query(datasource_name, sql, params=params)
+            page = await _ask(client, datasource_name, sql, params, types, asserted)
         except DatasourceQueryError as exc:
             # more bytes than one reply may carry: the same rows in smaller pages. Row counts
             # cannot bound bytes when one row can be a thousand times another (a polygon)
@@ -1993,23 +2736,92 @@ async def _pages(
             )
             continue
 
-        if not page.rows:
+        if page.max_reply_bytes is None and size >= HUB_ROW_CAP:
+            if remembered is None or size <= page_size:
+                raise _row_cap_refusal(size)
+            # the hub cut by bytes before and cuts by rows now: its row cap may have eaten the sentinel, so the page
+            # is read again at the asked-for size, and nothing is remembered
+            _remember_reply_rows(client, read, None)
+            remembered = None
+            size = ceiling = page_size
+            continue
+
+        answered = len(page.rows)
+        if not answered:
             if previous_had_more:
                 raise IncompleteReadError(
                     f"{datasource_name}: empty page after a page that had more. the previous page returned "
                     f"its sentinel row, so more rows existed a moment ago and this cannot be the end of the "
                     f"relation. either the ordering key {tuple(key)} is not unique and the cursor stepped "
-                    f"over duplicates, or rows were deleted mid-read. {len(rows)} rows were read and they "
+                    f"over duplicates, or rows were deleted mid-read. {_count(rows)} rows were read and they "
                     f"are NOT the whole relation."
                 )
-            return rows
+            return _joined(rows, types)
 
-        had_more = len(page.rows) > size
+        if page.truncated and answered <= size:
+            # THE HUB CUT THE REPLY (its bytes, or its row cap): the rows are a prefix of the page, so more rows
+            # follow and this is never the end. The last row's key group may be cut short too, so it is dropped
+            # and re-read at the head of the next page, as the sentinel's group is; the next page asks for about
+            # as many rows as this reply could carry.
+            cut_key = _key_at(page.rows, answered - 1, key)
+            kept = _group_start(page.rows, answered, cut_key, key)
+            if not kept:
+                # every row of the reply shares one key (one row a reply, when rows are wide): it is whole when the
+                # part holds no more rows of that key, which one keyed count says
+                conditions, values = filters.conditions()
+                same = " AND ".join(f"{column} = ${len(values) + index}" for index, column in enumerate(key, 1))
+                where_sql = f"({conditions}) AND {same}" if conditions else same
+                # a bounded count of the cut key's rows: one row past the reply's at most, in the key's order, so the
+                # warehouse stops one row past the answer (a count of the whole group read every row of a wide group
+                # only to say "more"). The relation is the datasource's, named at run time, so the gate reads its key
+                # nowhere and the read is declared as a warehouse relation's
+                counted = await whole_read(
+                    client.query(
+                        datasource_name,
+                        f"SELECT count(*) AS n FROM (SELECT 1 AS one FROM {relation} WHERE {where_sql}"  # noqa: S608 - trusted identifiers
+                        f" ORDER BY {ordering} LIMIT {answered + 1}) AS held",
+                        params=[*values, *cut_key],
+                        **asserted,
+                    ),
+                    kind="unbounded_by_warehouse",
+                    reason="whether a reply the hub cut inside one key value holds that value's every row: a count of the datasource relation's rows of that key under the read's filters, bounded one row past the reply",
+                    ruling="Pace 2026-11-12: unbounded_by_warehouse; coordinator 2026-11-15 (D8 brief): a read over a client warehouse relation may declare it, with the why at the code",
+                    proof="packages/datasources/tests/unit/test_pagers_under_a_byte_cap.py::test_a_reply_cut_inside_one_key_reads_on_when_a_bounded_count_finds_the_key_whole",
+                )
+                if not counted.rows or int(counted.rows[0]["n"]) != answered:
+                    raise IncompleteReadError(
+                        f"{datasource_name}: the hub cut a page of {relation} at {page.max_reply_bytes or 'its'} "
+                        f"reply bytes within one value of {tuple(key)}, so paging cannot step past it without "
+                        f"dropping rows: one key group is wider than one reply. {_count(rows)} rows were read and they "
+                        "are NOT the whole relation."
+                    )
+                kept = answered
+            rows.append(_head(page.rows, kept))
+            cursor = _key_at(page.rows, kept - 1, key)
+            previous_had_more = True
+            size = max(1, answered - 1)
+            ceiling = max(page_size, size)
+            if page.max_reply_bytes is not None:
+                _remember_reply_rows(client, read, ceiling)
+            log.info(
+                "read_all page cut by the hub's reply cap; reading on from its last whole key group",
+                extra={
+                    "extra_data": {
+                        "datasource": datasource_name,
+                        "relation": relation,
+                        "page_size": size,
+                        "max_reply_bytes": page.max_reply_bytes,
+                    }
+                },
+            )
+            continue
+
+        had_more = answered > size
         if not had_more:
             # No sentinel: the warehouse had nothing past this page, so every row
             # is safe to keep and there is no boundary to worry about.
-            rows.extend(page.rows)
-            return rows
+            rows.append(page.rows)
+            return _joined(rows, types)
 
         # A KEY GROUP MUST NOT STRADDLE THE BOUNDARY. The next page asks for rows
         # strictly greater than the cursor, so any row sharing the cursor's key is
@@ -2020,10 +2832,8 @@ async def _pages(
         # So the trailing group is dropped from this page and re-read at the head
         # of the next one. It costs re-reading at most one group per page and it
         # is what makes the promise hold for a key that is unique only by promise.
-        kept = page.rows[:size]
-        sentinel_key = tuple(page.rows[size][column] for column in key)
-        while kept and tuple(kept[-1][column] for column in key) == sentinel_key:
-            kept.pop()
+        sentinel_key = _key_at(page.rows, size, key)
+        kept = _group_start(page.rows, size, sentinel_key, key)
 
         if not kept:
             # Every row in the page shares the sentinel's key, so the group is
@@ -2037,7 +2847,7 @@ async def _pages(
                 f"that is."
             )
 
-        advanced = tuple(kept[-1][column] for column in key)
+        advanced = _key_at(page.rows, kept - 1, key)
         if cursor is not None and advanced == cursor:
             # Defensive: every row here should already satisfy `> cursor`, so this
             # can only fire if the warehouse returned rows the predicate excluded.
@@ -2047,14 +2857,19 @@ async def _pages(
                 f"the keyset predicate, so completeness cannot be established."
             )
 
-        rows.extend(kept)
+        rows.append(_head(page.rows, kept))
         cursor = advanced
         previous_had_more = had_more
-        # back toward the asked-for size: one oversized stretch should not slow the rest
-        size = min(page_size, size * 2)
+        if page.max_reply_bytes is not None and not measured:
+            # the hub cuts by bytes, and a whole page fitted: the next pages ask about what one reply carries
+            measured = True
+            ceiling = max(page_size, _rows_a_reply_carries(page, page.max_reply_bytes) - 1)
+            _remember_reply_rows(client, read, ceiling)
+        # back toward the ceiling (one oversized stretch should not slow the rest); a byte-capped hub's ceiling at once
+        size = ceiling if ceiling > page_size else min(page_size, size * 2)
 
     raise IncompleteReadError(
-        f"{datasource_name}: still reading after {max_pages} pages ({len(rows)} rows). raising rather than "
+        f"{datasource_name}: still reading after {max_pages} pages ({_count(rows)} rows). raising rather than "
         f"continuing, because an unbounded read against a growing relation never terminates."
     )
 
@@ -2151,6 +2966,9 @@ class _Filters:
     where: Mapping[str, FilterValue]
     where_in: Mapping[str, tuple[FilterValue, ...]]
     not_null: tuple[str, ...] = ()
+    #: trusted conditions written from ``$1`` with their own parameters (a keyed helper's scope: its ``by`` and
+    #: ``where``), after the filters
+    fragments: tuple[Fragment, ...] = ()
 
     @classmethod
     def of(
@@ -2204,7 +3022,15 @@ class _Filters:
         :return: the conditions (empty without filters) and their values in order
         :rtype: tuple[str, list[FilterValue]]
         """
-        return filter_conditions(self.where, self.where_in, self.not_null, first=first, quote=as_written)
+        conditions, values = filter_conditions(self.where, self.where_in, self.not_null, first=first, quote=as_written)
+        if not self.fragments:
+            return conditions, values
+        parts = [conditions] if conditions else []
+        bound: list[Any] = list(values)
+        for fragment in self.fragments:
+            parts.append(f"({renumbered(fragment, first - 1 + len(bound))})")
+            bound += list(fragment.params)
+        return " AND ".join(parts), bound
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,17 @@ from uuid import UUID
 from threetears.conversations.entity import Conversation
 from threetears.core.collections.flush import WriteBuffer
 from threetears.core.collections.registry import CollectionRegistry
+from threetears.core.keyed import (
+    Count,
+    Fragment,
+    Sort,
+    TextRank,
+    aggregate_keyed,
+    prefix_conditions,
+    read_by,
+    read_nearest,
+)
+from threetears.core.eviction import Declared, Policy
 
 if TYPE_CHECKING:
     from threetears.conversations.buffer import ConversationWriteBuffer
@@ -36,12 +47,15 @@ from threetears.core.collections.schema_backed import (
     TSVECTOR_TYPE,
     UUID_TYPE,
     Column,
-    Index as SchemaIndex,
     SchemaBackedCollection,
     TableSchema,
 )
+from threetears.core.collections.schema_backed import (
+    Index as SchemaIndex,
+)
 from threetears.core.config import CoreConfig
 from threetears.core.data.gin import gin_filter
+from threetears.core.tenancy import TENANT_BY_SCHEMA
 from threetears.observe import get_logger
 
 __all__ = [
@@ -87,6 +101,8 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
     :ptype write_buffer: WriteBuffer | None
     """
 
+    tenancy = TENANT_BY_SCHEMA
+
     # rationale: ``attach_write_buffer`` wires a back-reference to a
     # pre-constructed ``ConversationWriteBuffer``; it neither reads
     # nor writes table rows, so the partition-column gate has nothing
@@ -97,10 +113,11 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
     # v0.8.0 hygiene enrichment: ``search_vector`` (TSVECTOR,
     # immutable, trigger-maintained per v005 migration);
     # ``language`` server default ``'english'`` matches v006
-    # migration. Indexes mirror the v001 migration:
-    # ``idx_conv_user`` / ``idx_conv_customer`` (composite by
-    # date_created) + ``idx_conv_status``, plus v011's
-    # ``idx_conv_parent``. There is no GIN over
+    # migration. Indexes mirror the migrations after the held
+    # contract step (v014 drops v001's ``idx_conv_customer`` and
+    # ``idx_conv_status`` and v011's ``idx_conv_parent``, which no read
+    # uses): ``idx_conv_user`` (composite by date_created) and v012/v013's
+    # agent-led indexes. There is no GIN over
     # ``search_vector``: v010 dropped the one v005 created, because
     # :meth:`search` filters through ``gin_filter`` (YugabyteDB's ybgin
     # refuses a multi-entry scan), so the index had no reader.
@@ -151,19 +168,135 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             # position is unchanged.
             Column("parent_type", STRING_TYPE, nullable=True),
             Column("parent_id", UUID_TYPE, nullable=True),
+            # v016: the yolo switch -- who turned it on (an address) and
+            # when; both NULL (off) or both set (the v016 CHECK). declared
+            # last so every earlier bind position is unchanged.
+            Column("yolo_by", STRING_TYPE, nullable=True),
+            Column("yolo_since", DATETIMETZ_TYPE, nullable=True),
         ],
         cas_column="date_updated",
         indexes=(
-            SchemaIndex("idx_conv_user", "user_id", "date_created"),
+            # one person's conversations by owner alone: the hub's person erasure (OWNED_CONVERSATIONS_SQL). A user
+            # merge's repoint under the schema's agent reads v012's agent-led idx_conv_agent_user_* instead
             SchemaIndex(
-                "idx_conv_customer",
-                "customer_id",
+                "idx_conv_user",
+                "user_id",
                 "date_created",
+                purpose="src/aibots/hub/customers/person_erasure.py::_anonymize_checkpoints",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_user",
+                reason="conversations carries twelve indexes: one person's conversations by owner, for an erasure",
             ),
-            SchemaIndex("idx_conv_status", "status"),
-            # v011: "every conversation this thing started" in one scan.
-            SchemaIndex("idx_conv_parent", "parent_type", "parent_id"),
+            # v012: the listing's sorts (Pace's ruling B). status and date_created under the agent, agent+user and
+            # agent+status pins; date_updated under the agent only (a user / status filter walks it and filters);
+            # message_count's sort is deprecated and has none. Each ends in the page's tie-break.
+            SchemaIndex(
+                "idx_conv_agent_created",
+                "agent_id",
+                "date_created",
+                "conversation_id",
+                purpose="src/aibots/hub/admin/conversations.py::fetch_conversation_page",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_created",
+                reason="conversations carries twelve indexes: one agent's conversations by creation date",
+            ),
+            SchemaIndex(
+                "idx_conv_agent_status",
+                "agent_id",
+                "status",
+                "conversation_id",
+                purpose="src/aibots/hub/admin/conversations.py::fetch_conversation_page",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_status",
+                reason="conversations carries twelve indexes: one agent's conversations by status, or of one status",
+            ),
+            SchemaIndex(
+                "idx_conv_agent_user_created",
+                "agent_id",
+                "user_id",
+                "date_created",
+                "conversation_id",
+                purpose=(
+                    "src/aibots/hub/admin/conversations.py::fetch_conversation_page; "
+                    "packages/core/src/threetears/core/collections/merge.py::repoint_user_rows; "
+                    "packages/conversations/src/threetears/conversations/collection.py::"
+                    "ConversationsCollection.find_by_user; "
+                    "packages/conversations/src/threetears/conversations/collection.py::"
+                    "ConversationsCollection.search"
+                ),
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_user_created",
+                reason="conversations carries twelve indexes: one user's conversations by creation date",
+            ),
+            SchemaIndex(
+                "idx_conv_agent_user_status",
+                "agent_id",
+                "user_id",
+                "status",
+                "conversation_id",
+                purpose="src/aibots/hub/admin/conversations.py::fetch_conversation_page",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_user_status",
+                reason="conversations carries twelve indexes: one user's conversations by status",
+            ),
+            SchemaIndex(
+                "idx_conv_agent_status_created",
+                "agent_id",
+                "status",
+                "date_created",
+                "conversation_id",
+                purpose="src/aibots/hub/admin/conversations.py::fetch_conversation_page",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_status_created",
+                reason="conversations carries twelve indexes: one status's conversations by creation date",
+            ),
+            SchemaIndex(
+                "idx_conv_agent_updated",
+                "agent_id",
+                "date_updated",
+                "conversation_id",
+                purpose="src/aibots/hub/admin/conversations.py::fetch_conversation_page",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_updated",
+                reason="conversations carries twelve indexes: one agent's conversations by last update, the one "
+                "index the per-message date_updated write pays for",
+            ),
+            # v013: a folder's conversations and one ref's, newest first (each read every conversation of the agent)
+            SchemaIndex(
+                "idx_conv_agent_folder_created",
+                "agent_id",
+                "folder_id",
+                "date_created",
+                "conversation_id",
+                purpose=(
+                    "packages/conversations/src/threetears/conversations/collection.py::"
+                    "ConversationsCollection.find_by_folder; "
+                    "packages/conversations/src/threetears/conversations/collection.py::"
+                    "ConversationsCollection.count_by_folder"
+                ),
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_folder_created",
+                reason="conversations carries twelve indexes: one folder's conversations, newest first, and its count",
+            ),
+            SchemaIndex(
+                "idx_conv_agent_ref_created",
+                "agent_id",
+                "channel_type",
+                "conversation_ref",
+                "date_created",
+                "conversation_id",
+                purpose="packages/conversations/src/threetears/conversations/collection.py::"
+                "ConversationsCollection.find_by_ref",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_ref_created",
+                reason="conversations carries twelve indexes: one ref's conversations on a channel, newest first",
+            ),
+            # v015: the refs starting with a prefix on a channel, a code-point range (each read the agent's channel)
+            SchemaIndex(
+                "idx_conv_agent_ref_c",
+                "agent_id",
+                "channel_type",
+                "conversation_ref",
+                asc=("conversation_ref",),
+                collate=(("conversation_ref", "C"),),
+                purpose="packages/conversations/src/threetears/conversations/collection.py::"
+                "ConversationsCollection.find_by_ref_prefix",
+                plan_test="packages/conversations/tests/integration/test_index_plans.py::test_conv_agent_ref_c",
+                reason="conversations carries thirteen indexes: a family of refs on a channel, by their prefix",
+            ),
         ),
+        l1_eviction=Declared(Policy.EVICTABLE, "rows cached on a read by key; a miss reads L2/L3 and refills"),
     )
 
     def __init__(
@@ -295,8 +428,8 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         delegates to postgres' ``search_vector @@ websearch_to_tsquery``
         on the ``conversations.search_vector`` column populated by the
         v005 trigger. results come from L3 ordered by ``ts_rank_cd``
-        descending (most relevant first) with ``date_updated`` desc as
-        a stable secondary order.
+        descending (most relevant first), then ``date_updated`` desc, then
+        the conversation's id, so the order (and a page) is total.
 
         the FTS query uses ``websearch_to_tsquery`` (not
         ``plainto_tsquery`` or ``to_tsquery``) so user-typed input
@@ -345,9 +478,12 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             caller passes the user's preferred language; matches
             against same-language rows are precise, cross-language
             matches are tokenized differently and may degrade in
-            quality but don't crash. The parameter is intentionally
-            not validated against ``pg_ts_config`` here -- a typo
-            surfaces as a clean postgres error rather than a silent
+            quality but don't crash. It must be a configuration's name
+            (an identifier, plain or schema-qualified): the rank writes
+            it into the statement as a literal, so anything else raises
+            ``ValueError`` before the DB is touched. It is not checked
+            against ``pg_ts_config`` -- a misspelt name surfaces as a
+            clean postgres error rather than a silent
             wrong-tokenization match
         :ptype query_language: str
         :param date_field: which timestamp the date bounds filter on --
@@ -374,31 +510,14 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         if not query or not query.strip():
             return []
 
-        # $1..$6 are fixed (agent/user/query/limit/offset/language); $4 and
-        # $5 stay positionally bound to LIMIT/OFFSET in the SQL below.
-        # Optional predicates (status, date bounds) append params from $7
-        # on, so the query scales without re-numbering the fixed slots.
-        params: list[Any] = [
-            agent_id,
-            user_id,
-            query,
-            limit,
-            offset,
-            query_language,
+        # The match is a filter, not a GIN index scan: the user types OR / NOT here, and YugabyteDB's GIN index refuses
+        # any query needing more than one required entry (threetears.core.data.gin). The language stays a bind there;
+        # the rank (TextRank) writes it as a literal, so TextRank refuses one that is not a configuration's name.
+        where = [
+            Fragment(gin_filter("search_vector @@ websearch_to_tsquery($1::regconfig, $2)"), (query_language, query)),
         ]
-        predicates = [
-            "agent_id = $1",
-            "user_id = $2",
-            # a filter, not a GIN index scan: the user types OR / NOT here, and
-            # YugabyteDB's GIN index refuses any query needing more than one
-            # required entry (threetears.core.data.gin).
-            gin_filter("search_vector @@ websearch_to_tsquery($6::regconfig, $3)"),
-        ]
-        next_param = 7
         if not include_closed:
-            predicates.append(f"status != ${next_param}")
-            params.append("closed")
-            next_param += 1
+            where.append(Fragment("status != $1", ("closed",)))
         # Date bounds apply to whichever timestamp the caller chose:
         # ``"created"`` (when the conversation started) or ``"updated"``
         # (last activity). The column name is selected from a fixed map,
@@ -409,23 +528,37 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             msg = f"date_field must be one of {sorted(_SEARCH_DATE_COLUMNS)}; got {date_field!r}"
             raise ValueError(msg)
         if date_after is not None:
-            predicates.append(f"{date_column} >= ${next_param}")
-            params.append(date_after)
-            next_param += 1
+            where.append(Fragment(f"{date_column} >= $1", (date_after,)))
         if date_before is not None:
-            predicates.append(f"{date_column} <= ${next_param}")
-            params.append(date_before)
-            next_param += 1
+            where.append(Fragment(f"{date_column} <= $1", (date_before,)))
 
-        where_clause = " AND ".join(predicates)
-        rows = await self.required_l3_pool.fetch(
-            "SELECT *, ts_rank_cd(search_vector, websearch_to_tsquery($6::regconfig, $3)) AS rank "
-            "FROM conversations "
-            f"WHERE {where_clause}"
-            " ORDER BY rank DESC, date_updated DESC "
-            "LIMIT $4 OFFSET $5",
-            *params,
-        )
+        # One user's conversations under one agent (idx_conv_agent_user_created's leading pins), the matches ranked best
+        # first. The rank names no index: the user's slice is read by its pins and sorted, as the hand-written
+        # ``ORDER BY rank DESC, date_updated DESC LIMIT $4 OFFSET $5`` sorted it. Ties on (rank, date_updated) came in
+        # the engine's order; they now come in the key's (conversation_id), so a page boundary is stable. The offset
+        # is the first ``offset`` rows of the ranked ``limit + offset``, sliced off here: what OFFSET skipped.
+        # WHY one ranked statement, as before (use-the-helper / no-whole-reads, C5 2026-11-15): the same plan as the
+        # hand-written one, so the same cost. Measured interleaved, 25 runs a query (one user holding 20,000 of an
+        # agent's 100,000 conversations, four queries incl. OR / NOT and offsets 0-40): PostgreSQL 0.99-1.03x the old
+        # statement (15-30 ms), YugabyteDB 1.00-1.01x (63-81 ms); scratchpad c5/speed-postgres.txt, speed-yugabyte.txt.
+        # Equivalence with the old statement on both engines: tests/integration/test_same_results_search.py.
+        rows = (
+            await read_nearest(
+                self.required_l3_pool,
+                "conversations",
+                by={"agent_id": agent_id, "user_id": user_id},
+                nearest=TextRank(
+                    "search_vector",
+                    query,
+                    rank="rank",
+                    config=query_language,
+                    then=(Sort("date_updated", descending=True), "conversation_id"),
+                ),
+                limit=limit + offset,
+                where=where,
+                records=True,
+            )
+        )[offset:]
         entities: list[Conversation] = []
         for row in rows:
             data = self._coerce_row(dict(row))
@@ -467,19 +600,21 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         :rtype: list[Conversation]
         """
         if include_closed:
-            rows = await self.required_l3_pool.fetch(
-                "SELECT * FROM conversations WHERE agent_id = $1 AND user_id = $2 ORDER BY date_created DESC",
-                agent_id,
-                user_id,
+            rows = await read_by(
+                self.required_l3_pool,
+                "conversations",
+                by={"agent_id": agent_id, "user_id": user_id},
+                records=True,
+                order=[Sort("date_created", descending=True)],
             )
         else:
-            rows = await self.required_l3_pool.fetch(
-                "SELECT * FROM conversations "
-                "WHERE agent_id = $1 AND user_id = $2 AND status != $3 "
-                "ORDER BY date_created DESC",
-                agent_id,
-                user_id,
-                "closed",
+            rows = await read_by(
+                self.required_l3_pool,
+                "conversations",
+                by={"agent_id": agent_id, "user_id": user_id},
+                where=[Fragment("status != $1", ("closed",))],
+                records=True,
+                order=[Sort("date_created", descending=True)],
             )
         entities: list[Conversation] = []
         for row in rows:
@@ -515,10 +650,12 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             ``agent_id``, newest-first
         :rtype: list[Conversation]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM conversations WHERE agent_id = $1 AND folder_id = $2 ORDER BY date_created DESC",
-            agent_id,
-            folder_id,
+        rows = await read_by(
+            self.required_l3_pool,
+            "conversations",
+            by={"agent_id": agent_id, "folder_id": folder_id},
+            records=True,
+            order=[Sort("date_created", descending=True)],
         )
         entities: list[Conversation] = []
         for row in rows:
@@ -583,11 +720,14 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         :return: number of conversations filed under ``folder_id``
         :rtype: int
         """
-        count = await self.required_l3_pool.fetchval(
-            "SELECT COUNT(*) FROM conversations WHERE agent_id = $1 AND folder_id = $2",
-            agent_id,
-            folder_id,
-        )
+        count = (
+            await aggregate_keyed(
+                self.required_l3_pool,
+                "conversations",
+                aggregates={"n": Count()},
+                by={"agent_id": agent_id, "folder_id": folder_id},
+            )
+        )[0]["n"]
         return int(count) if count is not None else 0
 
     async def find_by_ref(
@@ -615,13 +755,12 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         :return: conversations matching the ref under the agent + channel, newest-first
         :rtype: list[Conversation]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM conversations "
-            "WHERE agent_id = $1 AND channel_type = $2 AND conversation_ref = $3 "
-            "ORDER BY date_created DESC",
-            agent_id,
-            channel_type,
-            conversation_ref,
+        rows = await read_by(
+            self.required_l3_pool,
+            "conversations",
+            by={"agent_id": agent_id, "channel_type": channel_type, "conversation_ref": conversation_ref},
+            records=True,
+            order=[Sort("date_created", descending=True)],
         )
         entities: list[Conversation] = []
         for row in rows:
@@ -643,7 +782,7 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         single object), this matches a whole family of refs sharing a prefix -- e.g. a scriob story
         keys every object's ref as ``"{story}:{type}:{object}"``, so ``ref_prefix="{story}:"`` lists
         EVERY chat in the story across all objects (a chat-manager / inbox query), including refs
-        whose object no longer exists. ``left(...) = $3`` is an exact, escaping-free prefix match (no
+        whose object no longer exists. the match is an exact, escaping-free prefix range in code-point order (no
         LIKE wildcards to sanitise). partition (``agent_id``) + ``channel_type`` scope it as in
         :meth:`find_by_ref`; results come from L3, are not promoted into L2, newest-first.
 
@@ -656,14 +795,26 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
         :return: conversations whose ref starts with ``ref_prefix``, newest-first
         :rtype: list[Conversation]
         """
-        rows = await self.required_l3_pool.fetch(
-            "SELECT * FROM conversations "
-            "WHERE agent_id = $1 AND channel_type = $2 AND left(conversation_ref, char_length($3)) = $3 "
-            "ORDER BY date_created DESC",
-            agent_id,
-            channel_type,
-            ref_prefix,
+        # the refs starting with the prefix as one code-point range (``COLLATE "C"``: every text starting with it, and no
+        # other, sits between it and its successor) read through idx_conv_agent_ref_c (agent_id, channel_type,
+        # conversation_ref COLLATE "C"); ``left(conversation_ref, char_length($3)) = $3`` was a filter on every
+        # conversation of the agent's channel. An empty prefix starts every ref (a NULL ref none, as ``left`` answered).
+        # The read is unordered and sorted here, newest first: ordered by date_created, YugabyteDB's index hint names the
+        # agent's date-ordered index instead (threetears.interfaces.keyed.keys.serving_index), every conversation of the
+        # agent read in date order and filtered; unordered it names the index binding the most pins, this one
+        if ref_prefix:
+            ranged, bounds = prefix_conditions({"conversation_ref": ref_prefix}, alias="t")
+            within = Fragment(" AND ".join(ranged), tuple(bounds))
+        else:
+            within = Fragment('t."conversation_ref" IS NOT NULL')
+        found = await read_by(
+            self.required_l3_pool,
+            "conversations",
+            by={"agent_id": agent_id, "channel_type": channel_type},
+            where=[within],
+            records=True,
         )
+        rows = sorted(found, key=lambda row: row["date_created"], reverse=True)
         entities: list[Conversation] = []
         for row in rows:
             data = self._coerce_row(dict(row))

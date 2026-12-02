@@ -52,6 +52,14 @@ on:
         description: "Version to publish, no leading v (e.g. 0.18.0). Must match the workspace exactly."
         required: true
         type: string
+      unit_gate_waived_by:
+        description: >-
+          Leave empty. Only when the pool cannot give a verdict (a pool outage, or timing tests that fail on the
+          released code's own previous version too): the name of the person who waives the unit gate for this
+          dispatch, and why. The unit job still runs and its verdict is still shown; it no longer blocks the publish.
+        required: false
+        type: string
+        default: ""
 
 # Least privilege by default; each job requests only what it needs.
 permissions:
@@ -83,8 +91,9 @@ jobs:
   tag-on-main:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Ref must be on main
@@ -111,103 +120,141 @@ jobs:
             exit 1
           fi
 
-  # The unit + enforcement suite as the same eleven parallel shards ci.yml runs (see
-  # scripts/ci-unit-tests.sh): one after another they were ~25 minutes of the release's critical
-  # path. No doc-only skip here: a release always runs the whole suite.
+  # The unit + enforcement suite on the testament pool, as ci.yml's `unit (testament pool)` runs it:
+  # the unit suite (`default`), then the loop_timing suite, each batch of it alone on a quiet runner
+  # (scripts/ci-unit-pool.sh; docs/testing.md, "CI on the testament pool"). No doc-only skip here:
+  # a release always runs the whole suite.
+  #
+  # Not the GitHub shards (2026-11-30): CI's unit gate moved to the pool, and the shards had not run
+  # green on a GitHub runner since this line began. The v0.95.0 release run failed there on tests
+  # that pass on the pool: shard `rest` ran the loop_timing tests serially on the shared runner
+  # (test_reads_off_loop 7.1 ms against 5 ms, test_l1_wal_readers 16.3 ms against 15 ms,
+  # test_bulk_write_off_loop), and shard `core` failed test_bytecode_check.py and three
+  # test_append_only_writes.py tests on TransactionTooOldError (a first row epoch 447,109 ms old,
+  # past 300,000 ms: a long serial session on a slow runner).
+  #
+  # A release needs a verdict: a failed suite, or one the pool gave no verdict on, fails the job.
+  # Never a fallback to a shared runner here, unlike ci.yml: a release is re-run when the pool
+  # answers. The browser, its cache and the fonts are in the pool's image (docker/testament.Dockerfile),
+  # so this runner only waits.
   unit:
-    name: unit (${{ matrix.shard }})
+    name: unit (testament pool)
     needs: tag-on-main
+    # A dispatch that waives the gate by name does not wait for a verdict it would not use (2026-12-01).
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.unit_gate_waived_by != '') }}
     runs-on: ubuntu-latest
-    strategy:
-      # every shard reports, so one failure does not hide another's
-      fail-fast: false
-      matrix:
-        shard: [evals-1, evals-2, evals-3, evals-4, evals-5, evals-6, evals-7, evals-8, core, tests, rest]
+    timeout-minutes: 75
     steps:
-      # fetch-depth 0: the API-growth gate in tests/enforcement compares against the latest
-      # vX.Y.Z tag and refuses, rather than skips, when it cannot see one -- a manual
-      # dispatch's shallow checkout carries no tags at all.
-      - uses: actions/checkout@v7
+      # fetch-depth 0: the client sends the worktree as a commit whose objects it walks, with the
+      # release tags the manifest asks for, and the API-growth gate in tests/enforcement compares
+      # against the latest vX.Y.Z tag and refuses, rather than skips, when it cannot see one.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
+          enable-cache: false
           version: "latest"
 
-      - name: Set up Python
-        run: uv python install 3.14
-
-      - name: Install dependencies
-        run: uv sync --extra vision
-
-      # the evals render tests (the `browser` marker), as ci.yml's shards run them: headless Chromium
-      # from the locked playwright, and a failed install fails them rather than skipping them
-      - name: Read the locked playwright version (browser tests)
-        id: playwright
-        if: startsWith(matrix.shard, 'evals-')
-        # assigned first, so a failed read fails the step instead of caching under an empty version
-        run: |
-          version="$(uv run python -c 'import importlib.metadata as m; print(m.version("playwright"))')"
-          test -n "$version"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@v6
-        if: startsWith(matrix.shard, 'evals-')
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
-
-      - name: Install headless Chromium and its system libraries (browser tests)
-        if: startsWith(matrix.shard, 'evals-')
-        # DejaVu as the pool's image has it: the package's pages set a local font stack, so they draw in the
-        # machine's faces, and the dev box's and the pool's are DejaVu (docker/testament.Dockerfile says why)
-        run: |
-          uv run playwright install --with-deps --only-shell chromium
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fontconfig
-
-      # the faces the package's pages draw in (a local font stack, so the machine's): DejaVu, as on the dev box and
-      # the pool, or the render checks measure another face and fail or pass for the wrong reason
-      - name: Check the fallback fonts are DejaVu (browser tests)
-        if: startsWith(matrix.shard, 'evals-')
-        run: ./scripts/check-fallback-fonts.sh
-
-      # integration is excluded because it is its own suite (./scripts/test-integration.sh), not because
-      # the runner lacks docker: ubuntu-latest has a daemon, so a docker-gated unit test here runs.
-      - name: Test (unit + enforcement; the integration suite runs separately)
+      - name: Test (unit + enforcement, on the testament pool)
+        id: pool
         env:
-          THREETEARS_REQUIRE_CHROMIUM: ${{ startsWith(matrix.shard, 'evals-') && '1' || '' }}
-        # the same sessions CI runs (see the script's header): one session over the whole suite
-        # outgrew the runner's memory under xdist
-        run: ./scripts/ci-unit-tests.sh --shard ${{ matrix.shard }} -v
+          TESTAMENT_KEY: ${{ secrets.TESTAMENT_KEY }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run
 
-  # `build` needs this job by name, so it waits for lint, typecheck and every unit shard.
+      # after the unit suite whatever its outcome, so one failure does not hide the other
+      - name: Test loop_timing (on the testament pool, each batch alone on a quiet runner)
+        id: timing
+        if: "!cancelled()"
+        env:
+          TESTAMENT_KEY: ${{ secrets.TESTAMENT_KEY }}
+          TESTAMENT_COORDINATOR: ${{ vars.TESTAMENT_COORDINATOR }}
+          TESTAMENT_CONSOLE: ${{ vars.TESTAMENT_CONSOLE || 'https://testament.rodeo.illuminati.org/' }}
+          TESTAMENT_BRANCH: ${{ github.ref_name }}
+          OUT: ${{ runner.temp }}/testament
+        run: ./scripts/ci-unit-pool.sh run loop_timing
+
+      # ci-unit-pool.sh exits 0 for `unreachable` (CI then falls back); a release refuses it.
+      # tests/enforcement/test_ci_unit_shards.py runs this step against every outcome.
+      - name: A release needs a verdict from both suites
+        if: "!cancelled()"
+        env:
+          UNIT_OUTCOME: ${{ steps.pool.outputs.outcome }}
+          UNIT_WHY: ${{ steps.pool.outputs.why }}
+          TIMING_OUTCOME: ${{ steps.timing.outputs.outcome }}
+          TIMING_WHY: ${{ steps.timing.outputs.why }}
+        run: |
+          bad=""
+          for suite in unit loop_timing; do
+            if [ "$suite" = unit ]; then outcome="$UNIT_OUTCOME"; why="$UNIT_WHY"; else outcome="$TIMING_OUTCOME"; why="$TIMING_WHY"; fi
+            case "$outcome" in
+              passed) said="passed on the pool" ;;
+              unreachable)
+                said="the pool gave no verdict (${why}); a release does not fall back to a shared runner: re-run when the pool answers"
+                bad=1 ;;
+              failed) said="failed on the pool (${why})"; bad=1 ;;
+              *) said="no outcome ('${outcome}'): the suite never ran to a verdict"; bad=1 ;;
+            esac
+            [ "$outcome" = passed ] || echo "::error title=${suite}::${said//%/%25}"
+            echo "${suite}: ${said}"
+            printf '### %s\n\n%s\n' "$suite" "$said" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          done
+          [ -z "$bad" ] || exit 1
+
+      # the envelopes and JUnit reports, for reading a run after the fact: never the verdict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        continue-on-error: true
+        with:
+          name: testament-unit
+          path: ${{ runner.temp }}/testament
+          if-no-files-found: ignore
+
+  # `build` needs this job by name, so it waits for lint, typecheck and the unit job's verdict on the pool.
   check:
     needs: [tag-on-main, unit]
-    # always(), so the gate step below states why when a shard failed instead of the job
+    # always(), so the gate step below states why when the unit job failed instead of the job
     # silently showing `skipped`; `build` then sees `check` fail and publishes nothing.
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every unit shard passed
+      # A dispatch may waive this gate by name (`unit_gate_waived_by`), for a pool that cannot give a verdict:
+      # 2026-12-01, v0.96.1's tag run failed twice on pool timing tests that fail on v0.96.0 as well
+      # (test_copy_follower_stage_speed 18.77 s on v0.96.0) and on a console that refused its client
+      # (HTTP 503), with every failure outside the code the release changed. The waiver is a dispatch input,
+      # never a tag push's, so a release cut by tag is always gated; the job still runs and shows its verdict.
+      - name: The unit suites passed on the pool
         env:
           UNIT_RESULT: ${{ needs.unit.result }}
+          WAIVED_BY: ${{ github.event_name == 'workflow_dispatch' && inputs.unit_gate_waived_by || '' }}
         run: |
           if [ "$UNIT_RESULT" != "success" ]; then
-            echo "::error::the unit shards finished '$UNIT_RESULT'; see the failing unit (...) job."
+            if [ -n "$WAIVED_BY" ]; then
+              echo "::warning::unit (testament pool) finished '$UNIT_RESULT'; the gate is waived by: $WAIVED_BY"
+              exit 0
+            fi
+            echo "::error::unit (testament pool) finished '$UNIT_RESULT'; see that job."
             exit 1
           fi
-          echo "every unit shard passed."
+          echo "unit (testament pool) passed."
 
       # fetch-depth 0: the API-growth gate in tests/enforcement compares against the latest
       # vX.Y.Z tag and refuses, rather than skips, when it cannot see one -- a manual
       # dispatch's shallow checkout carries no tags at all.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -237,10 +284,13 @@ jobs:
     needs: tag-on-main
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -264,14 +314,21 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Each publishing job runs on its own direct prerequisites' results (2026-12-01): a job's default
+  # `if: success()` also counts every job upstream of its needs, so the unit job's failure skipped
+  # `build` and everything after it even when a dispatch had waived the unit gate and `check` passed.
   build:
     needs: [check, live-claude-cli]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.live-claude-cli.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v8.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
           version: "latest"
 
       - name: Set up Python
@@ -342,7 +399,7 @@ jobs:
         # existing zip behaviour. v7 requires Actions Runner >= 2.327.1, which the
         # GitHub-hosted runners below satisfy; a self-hosted runner would need
         # checking first.
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
@@ -350,6 +407,7 @@ jobs:
 
   pypi-publish:
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     # The `pypi` environment is the manual-approval gate: the run pauses here
     # until an approver releases it, so an irreversible whole-workspace upload never
@@ -365,7 +423,7 @@ jobs:
       id-token: write
     steps:
       - name: Download distributions
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
@@ -375,7 +433,7 @@ jobs:
         # scoped to every project whose trusted publisher matches this
         # (repo, workflow, environment), so every package routes in one shot.
         # skip-existing makes a re-run after a partial failure idempotent.
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
           skip-existing: true
@@ -398,7 +456,7 @@ jobs:
   # only, and this job reports skipped.
   npm-publish:
     needs: pypi-publish
-    if: vars.NPM_PUBLISH == 'true'
+    if: ${{ !cancelled() && needs.pypi-publish.result == 'success' && (vars.NPM_PUBLISH == 'true') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -407,10 +465,13 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          package-manager-cache: false
           node-version: "24"
           registry-url: https://registry.npmjs.org
 
@@ -448,15 +509,17 @@ jobs:
     # condition is true, and the step below runs `gh release delete <tag> --yes`
     # and rebuilds the release from scratch -- destroying a real release as a
     # side effect of republishing one missing artifact.
-    if: github.event_name == 'push'
+    if: ${{ !cancelled() && needs.pypi-publish.result == 'success' && (github.event_name == 'push') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download distributions
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
@@ -497,6 +560,7 @@ jobs:
     # `pypi-publish` succeeded, and that one is environment-gated on a human. A second
     # approval on the same run adds a click and no control.
     needs: pypi-publish
+    if: ${{ !cancelled() && needs.pypi-publish.result == 'success' }}
     runs-on: ubuntu-latest
     # GHCR, and the reason it needs no configuration is the reason to use it: the
     # token is already here. `packages: write` on the workflow's own GITHUB_TOKEN is
@@ -518,7 +582,9 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The tag on a release, the dispatched version on a republish. `github.ref_name` is
       # the tag for a push and the BRANCH NAME for a workflow_dispatch, so using it alone
@@ -526,8 +592,12 @@ jobs:
       # a version whose artifacts went missing.
       - name: Resolve the version to tag the image with
         id: version
+        # Through the environment, not interpolated into the script: an expression expanded into
+        # `run:` becomes shell source, so a dispatch input carrying `$(...)` would execute.
+        env:
+          REQUESTED_VERSION: ${{ inputs.version || github.ref_name }}
         run: |
-          VERSION="${{ inputs.version || github.ref_name }}"
+          VERSION="${REQUESTED_VERSION}"
           case "$VERSION" in
             v*) ;;
             *) VERSION="v${VERSION}" ;;
@@ -536,10 +606,10 @@ jobs:
           echo "tagging the sidecar image ${VERSION}"
 
       - name: Set up buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

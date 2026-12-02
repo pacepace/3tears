@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Final
 
 from threetears.enforcement.common import iter_python_files, parse_python_path, relative_posix_path
+from threetears.enforcement.common.scan_cache import file_facts
 from threetears.enforcement.sender_posture.config import POSTURES, SenderPostureConfig
 
 __all__ = [
@@ -86,6 +87,22 @@ class _Marker:
     line: int
     posture: str | None
     open_rows: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ModuleReceivers:
+    """what one module holds for the gate, whatever the repo's configuration: kept by the file's bytes.
+
+    :ivar comments: ``(line, comment)`` of every real comment naming the gate, in line order
+    :ivar calls: ``(callee, line, function, first, last)`` of every call with a final callee name, in
+        source order: ``function`` its enclosing scope's dotted name, ``first`` to ``last`` the lines
+        its marker may sit on
+    :ivar unreadable: why the module could not be read, or none when it was
+    """
+
+    comments: tuple[tuple[int, str], ...]
+    calls: tuple[tuple[str, int, str, int, int, tuple[str, ...]], ...]
+    unreadable: str | None = None
 
 
 @dataclass
@@ -202,22 +219,114 @@ def _region(statement: ast.stmt, call: ast.Call, lines: list[str]) -> range:
     return range(start, end + 1)
 
 
+_FUNCTIONS: Final[tuple[type[ast.AST], ...]] = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def _enclosing_function(tree: ast.Module, call: ast.Call) -> ast.AST | None:
+    """
+    answer the innermost function whose body holds ``call``.
+
+    :param tree: parsed module
+    :ptype tree: ast.Module
+    :param call: the call
+    :ptype call: ast.Call
+    :return: the function, or none at module level
+    :rtype: ast.AST | None
+    """
+    found: ast.AST | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, _FUNCTIONS) and any(child is call for child in ast.walk(node)):
+            if found is None or node.lineno >= found.lineno:  # type: ignore[attr-defined]
+                found = node
+    return found
+
+
+def _request_reply_problems(call: ast.Call, scope: ast.AST | None) -> list[str]:
+    """
+    answer why a ``request-reply`` claim at ``call`` does not hold; none when it does.
+
+    the claim holds when the subscribed subject is a name bound from ``new_inbox()`` in the enclosing
+    function, a call there sends a request naming that name as ``reply=``, and the subscription ends with
+    the request: the name the subscribe is bound to has its ``unsubscribe()`` called in the function, or
+    the subscribe passes ``max_msgs=``.
+
+    :param call: the subscribe call
+    :ptype call: ast.Call
+    :param scope: the function enclosing it
+    :ptype scope: ast.AST | None
+    :return: each problem, as text
+    :rtype: list[str]
+    """
+    if scope is None:
+        return ["is claimed outside a function, so no request is sent beside it"]
+    subject: ast.expr | None = call.args[0] if call.args else None
+    for keyword in call.keywords:
+        if keyword.arg == "subject":
+            subject = keyword.value
+    if not isinstance(subject, ast.Name):
+        return ["subscribes a fixed or shared subject; only a fresh inbox named in the function can claim it"]
+    inbox = subject.id
+    nodes = list(ast.walk(scope))
+    fresh = any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == inbox for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and _callee_name(node.value) == "new_inbox"
+        for node in nodes
+    )
+    problems: list[str] = []
+    if not fresh:
+        problems.append(f"subscribes {inbox!r}, which is not bound from new_inbox() in the function")
+    sent = any(
+        isinstance(node, ast.Call)
+        and node is not call
+        and any(
+            keyword.arg == "reply" and isinstance(keyword.value, ast.Name) and keyword.value.id == inbox
+            for keyword in node.keywords
+        )
+        for node in nodes
+    )
+    if not sent:
+        problems.append(f"sends no request with reply={inbox} in the function")
+    bounded = any(keyword.arg == "max_msgs" for keyword in call.keywords)
+    if not bounded:
+        held = {
+            target.id
+            for node in nodes
+            if isinstance(node, ast.Assign) and any(child is call for child in ast.walk(node.value))
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        bounded = any(
+            isinstance(node, ast.Call)
+            and _callee_name(node) == "unsubscribe"
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in held
+            for node in nodes
+        )
+    if not bounded:
+        problems.append("leaves its subscription open past the request (no unsubscribe() of it, no max_msgs=)")
+    return problems
+
+
 def _site_from_markers(
     relative: str,
-    call: ast.Call,
+    line: int,
     callee: str,
     function: str,
     markers: list[_Marker],
     config: SenderPostureConfig,
     findings: list[str],
+    request_reply_problems: tuple[str, ...] = (),
 ) -> SubscribeSite:
     """
     judge one site against the markers in its region.
 
     :param relative: repo-relative path of module
     :ptype relative: str
-    :param call: the site's call
-    :ptype call: ast.Call
+    :param line: line of the site's call
+    :ptype line: int
     :param callee: final callee name
     :ptype callee: str
     :param function: dotted name of the enclosing function or class
@@ -228,10 +337,13 @@ def _site_from_markers(
     :ptype config: SenderPostureConfig
     :param findings: accumulator, mutated in place
     :ptype findings: list[str]
+    :param request_reply_problems: why a ``request-reply`` claim at the call does not hold, read from the module's
+        tree where the call sits under such a marker
+    :ptype request_reply_problems: tuple[str, ...]
     :return: the site, with its posture when one valid marker declares it
     :rtype: SubscribeSite
     """
-    where = f"{relative}:{call.lineno}"
+    where = f"{relative}:{line}"
     posture: str | None = None
     open_rows: tuple[str, ...] = ()
     if not markers:
@@ -251,56 +363,109 @@ def _site_from_markers(
                 f"{where}: unauthenticated must name the open audit row it is tracked under "
                 "('# sender-posture: unauthenticated open <ROW>')"
             )
+        if posture == "request-reply":
+            findings.extend(f"{where}: request-reply {problem}" for problem in request_reply_problems)
         if posture == "primitive" and f"{relative}::{function}" not in config.primitive_functions:
             findings.append(
                 f"{where}: primitive is allowed only in the configured primitive functions, and "
                 f"{relative}::{function} is not one; declare what this receiver checks instead"
             )
     return SubscribeSite(
-        path=relative, line=call.lineno, callee=callee, function=function, posture=posture, open_rows=open_rows
+        path=relative, line=line, callee=callee, function=function, posture=posture, open_rows=open_rows
     )
 
 
-def _scan_module(path: Path, config: SenderPostureConfig, scan: _Scan) -> None:
+def _module_receivers(path: Path, tree: ast.Module) -> _ModuleReceivers:
     """
-    walk one module, appending its sites and findings.
+    read one module's gate comments and calls; kept on disk by the file's bytes.
 
-    :param path: module to walk
+    reads the module's own source for its comments, which the tree does not keep.
+
+    :param path: module to read
     :ptype path: Path
+    :param tree: its parse
+    :ptype tree: ast.Module
+    :return: its comments naming the gate and its calls, or why it could not be tokenized
+    :rtype: _ModuleReceivers
+    """
+    source = path.read_text(encoding="utf-8")
+    try:
+        comments = _comment_lines(source)
+    except tokenize.TokenError as exc:
+        return _ModuleReceivers(comments=(), calls=(), unreadable=str(exc))
+    lines = source.splitlines()
+    calls: list[tuple[str, int, str, int, int, tuple[str, ...]]] = []
+    claiming = {
+        line
+        for line, comment in comments.items()
+        if _MARKER_WORD in comment and _parse_marker(line, comment).posture == "request-reply"
+    }
+    for call, statement, function in _calls_with_statements(tree):
+        callee = _callee_name(call)
+        if callee is not None:
+            region = _region(statement, call, lines)
+            problems: tuple[str, ...] = ()
+            if any(line in claiming for line in region):
+                problems = tuple(_request_reply_problems(call, _enclosing_function(tree, call)))
+            calls.append((callee, call.lineno, function, region.start, region.stop - 1, problems))
+    return _ModuleReceivers(
+        comments=tuple((line, comment) for line, comment in comments.items() if _MARKER_WORD in comment),
+        calls=tuple(calls),
+    )
+
+
+def _module_receivers_uncached(path: Path) -> _ModuleReceivers:
+    """
+    read one module the scan cache did not: one it could not parse, or one outside the repo root.
+
+    :param path: module to read
+    :ptype path: Path
+    :return: its fact, or why it could not be parsed
+    :rtype: _ModuleReceivers
+    """
+    try:
+        path.read_text(encoding="utf-8")
+        tree = parse_python_path(path)
+    except (UnicodeDecodeError, SyntaxError) as exc:
+        return _ModuleReceivers(comments=(), calls=(), unreadable=str(exc))
+    return _module_receivers(path, tree)
+
+
+def _judge_module(relative: str, module: _ModuleReceivers, config: SenderPostureConfig, scan: _Scan) -> None:
+    """
+    judge one module's sites and markers, appending its sites and findings.
+
+    :param relative: repo-relative path of module
+    :ptype relative: str
+    :param module: what the module holds for the gate
+    :ptype module: _ModuleReceivers
     :param config: gate configuration
     :ptype config: SenderPostureConfig
     :param scan: accumulator, mutated in place
     :ptype scan: _Scan
     """
-    relative = relative_posix_path(path, config.repo_root)
-    try:
-        source = path.read_text(encoding="utf-8")
-        tree = parse_python_path(path)
-        comments = _comment_lines(source)
-    except (UnicodeDecodeError, SyntaxError, tokenize.TokenError) as exc:
-        scan.findings.append(f"{relative}: could not be parsed ({exc}); the gate cannot see its sites")
+    if module.unreadable is not None:
+        scan.findings.append(f"{relative}: could not be parsed ({module.unreadable}); the gate cannot see its sites")
         return
-    lines = source.splitlines()
     markers: dict[int, _Marker] = {}
-    for line, comment in comments.items():
-        if _MARKER_WORD in comment:
-            marker = _parse_marker(line, comment)
-            if marker.posture is None:
-                scan.findings.append(
-                    f"{relative}:{line}: malformed sender-posture marker {comment.strip()!r}; "
-                    "expected '# sender-posture: <posture> [open <ROW>[,<ROW>]] [-- <text>]'"
-                )
-            else:
-                markers[line] = marker
+    for line, comment in module.comments:
+        marker = _parse_marker(line, comment)
+        if marker.posture is None:
+            scan.findings.append(
+                f"{relative}:{line}: malformed sender-posture marker {comment.strip()!r}; "
+                "expected '# sender-posture: <posture> [open <ROW>[,<ROW>]] [-- <text>]'"
+            )
+        else:
+            markers[line] = marker
     claimed: set[int] = set()
-    for call, statement, function in _calls_with_statements(tree):
-        callee = _callee_name(call)
-        if callee is None or callee not in config.site_callees:
+    for callee, line, function, first, last, problems in module.calls:
+        if callee not in config.site_callees:
             continue
-        region = _region(statement, call, lines)
-        in_region = [markers[line] for line in region if line in markers]
+        in_region = [markers[region_line] for region_line in range(first, last + 1) if region_line in markers]
         claimed.update(marker.line for marker in in_region)
-        scan.sites.append(_site_from_markers(relative, call, callee, function, in_region, config, scan.findings))
+        scan.sites.append(
+            _site_from_markers(relative, line, callee, function, in_region, config, scan.findings, problems)
+        )
     for line in sorted(set(markers) - claimed):
         scan.findings.append(f"{relative}:{line}: sender-posture marker sits on no subscribe site; remove it")
 
@@ -319,13 +484,20 @@ def _scan(config: SenderPostureConfig) -> _Scan:
         if not prefix.endswith("/"):
             scan.findings.append(f"excluded prefix {prefix!r} must end with '/', so it names a directory")
     matched: set[str] = set()
+    walked: list[tuple[Path, str]] = []
     for root in config.src_roots:
         for path in iter_python_files(root):
             relative = relative_posix_path(path, config.repo_root)
             excluded_by = [prefix for prefix in config.excluded_prefixes if relative.startswith(prefix)]
             matched.update(excluded_by)
             if not excluded_by:
-                _scan_module(path, config, scan)
+                walked.append((path, relative))
+    inside = [path for path, _ in walked if path.is_relative_to(config.repo_root)]
+    # a module that does not parse is left out of the facts and read again here, for its error
+    facts = file_facts(_module_receivers, inside, root=config.repo_root, unparsable="note")
+    for path, relative in walked:
+        module = facts[path] if path in facts else _module_receivers_uncached(path)
+        _judge_module(relative, module, config, scan)
     for prefix in config.excluded_prefixes:
         if prefix not in matched:
             scan.findings.append(f"excluded prefix {prefix!r} matches no module; remove it")

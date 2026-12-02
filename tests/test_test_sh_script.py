@@ -33,8 +33,12 @@ _EVALS_FILE = "packages/evals/tests/test_transport.py"
 #: how every pool run starts: the manifest's unit suite, named, so a manifest with more suites leaves it the unit suite
 _POOL = ["testament", "run", "--suite", "default"]
 
-#: a stand-in executable: writes its own name and then each argument, one per line, and exits ``code``
-_RECORDER = '#!/bin/sh\n{{ basename "$0"; printf "%s\\n" "$@"; }} > "{calls}"\nexit {code}\n'
+#: a stand-in executable: appends its own name and then each argument, one per line, and a line ending the call,
+#: and exits ``code``
+_RECORDER = '#!/bin/sh\n{{ basename "$0"; printf "%s\\n" "$@"; echo "{end}"; }} >> "{calls}"\nexit {code}\n'
+
+#: the line a stand-in ends each recorded call with
+_END_OF_CALL = "--end-of-call--"
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="test.sh is bash; none on this host")
 
@@ -47,13 +51,16 @@ class _Run:
     :ptype returncode: int
     :param stderr: what it printed to stderr
     :ptype stderr: str
-    :param argv: the stand-in's name and arguments, or empty when neither was called
+    :param argv: the first call's stand-in name and arguments, or empty when neither was called
     :ptype argv: list[str]
+    :param calls: every call's stand-in name and arguments, in order
+    :ptype calls: tuple[tuple[str, ...], ...]
     """
 
     returncode: int
     stderr: str
     argv: list[str]
+    calls: tuple[tuple[str, ...], ...] = ()
 
 
 @pytest.fixture
@@ -110,7 +117,9 @@ def _run(
     calls.unlink(missing_ok=True)
     for name in ("uv", "testament") if testament else ("uv",):
         stand_in = bin_dir / name
-        stand_in.write_text(_RECORDER.format(calls=calls, code=testament_exit if name == "testament" else 0))
+        stand_in.write_text(
+            _RECORDER.format(calls=calls, end=_END_OF_CALL, code=testament_exit if name == "testament" else 0)
+        )
         stand_in.chmod(0o755)
     result = subprocess.run(
         ["bash", str(repo / "scripts" / "test.sh"), *args],
@@ -121,8 +130,16 @@ def _run(
         timeout=30,
         check=False,
     )
-    argv = calls.read_text().splitlines() if calls.exists() else []
-    return _Run(result.returncode, result.stderr, argv)
+    recorded: list[tuple[str, ...]] = []
+    current: list[str] = []
+    for line in calls.read_text().splitlines() if calls.exists() else []:
+        if line == _END_OF_CALL:
+            recorded.append(tuple(current))
+            current = []
+        else:
+            current.append(line)
+    argv = list(recorded[0]) if recorded else []
+    return _Run(result.returncode, result.stderr, argv, tuple(recorded))
 
 
 class TestNamedTestPathsRunAlone:
@@ -331,6 +348,21 @@ class TestAPackageWithOnlyFlagsRunsTheWholePackage:
         """
         run = _run(repo, ["evals", "-q"])
         assert run.argv == [*_POOL, "--", "packages/evals/tests/", "-q"]
+
+    def test_a_package_runs_its_loop_timing_suite_after_the_default_one(self, repo: Path) -> None:
+        """a whole package runs its event-loop wall-clock tests in their own suite too, one batch a runner.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals", "-q"])
+        assert run.returncode == 0, run.stderr
+        assert run.calls == (
+            (*_POOL, "--", "packages/evals/tests/", "-q"),
+            ("testament", "run", "--suite", "loop_timing", "--", "packages/evals/tests/", "-q"),
+        )
 
     def test_a_flag_value_that_names_a_file_is_not_a_test_path(self, repo: Path) -> None:
         """``-c pyproject.toml`` names an existing file, but as the option's value.
@@ -822,7 +854,8 @@ class TestTheManifest:
     def test_the_integration_suite_runs_on_process_services_and_fails_a_missing_one(self) -> None:
         """``--suite integration`` names a suite whose services are child processes and whose skips are failures.
 
-        Its ``env`` replaces the project's whole, so it repeats the uv cache.
+        Its ``env`` replaces the project's whole, so it repeats the uv cache. Its speed tests (``loop_timing``) run in
+        ``integration_timing``, alone on a quiet runner, so it leaves them out.
 
         :return: nothing
         :rtype: None
@@ -831,7 +864,7 @@ class TestTheManifest:
         suite = manifest["suites"]["integration"]
         assert suite["adapter"] == "pytest" and "default_for_paths" not in suite
         marks = suite["command"][suite["command"].index("-m") + 1]
-        assert marks == "integration and not docker and not secrets"
+        assert marks == "integration and not loop_timing and not docker and not secrets"
         assert suite["env"] == {
             "UV_CACHE_DIR": manifest["env"]["UV_CACHE_DIR"],
             "THREETEARS_TEST_SERVICES": "process",

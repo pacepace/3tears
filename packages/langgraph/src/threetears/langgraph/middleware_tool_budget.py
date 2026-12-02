@@ -343,7 +343,8 @@ class _Driver:
 
     def __init__(self, plan: Generator[_Step, ModelResponse | None, ExtendedModelResponse]) -> None:
         self._plan = plan
-        self._spent: list[ModelResponse] = []
+        # one response per model call of the step (a few, bounded by its retries): a tuple replaced whole
+        self._spent: tuple[ModelResponse, ...] = ()
         self.result: ExtendedModelResponse | None = None
         self._step: _Step | None = None
         self._advance(lambda: next(plan))
@@ -380,7 +381,7 @@ class _Driver:
         :return: nothing
         :rtype: None
         """
-        self._spent.append(response)
+        self._spent = (*self._spent, response)
         self._advance(lambda: self._plan.send(response))
 
     def survives(self, exc: Exception) -> bool:
@@ -672,7 +673,7 @@ def _middleware_overrides(middleware: AgentMiddleware, hook: str) -> bool:
 def recursion_limit_for(
     max_tool_calls: int | None = None,
     *,
-    middleware: Sequence[AgentMiddleware] = (),
+    middleware: Sequence[AgentMiddleware[Any, Any, Any]] = (),
     margin: int = 3,
 ) -> int:
     """A ``recursion_limit`` for a ``create_agent`` graph that the tool budget can never reach.
@@ -685,15 +686,19 @@ def recursion_limit_for(
     least one call) and one more model call that answers. Each model call costs the model node
     plus one node per ``before_model`` and ``after_model`` hook; each tool round costs the tools
     node; ``before_agent`` and ``after_agent`` hooks (the budget's own included) cost one node
-    each, once; and the run's input is one step of its own. With ``margin=0`` it is exactly the
-    steps of the longest turn the budget allows.
+    each, once; and the run's input is one step of its own. A middleware that may run the model
+    again within one step (by jumping back to it from ``after_model``) says how many times at most in
+    an ``extra_model_calls_per_step`` attribute, as
+    :class:`~threetears.langgraph.middleware_written_tool_calls.WrittenToolCallMiddleware` does, and
+    each model call may cost that many more. With ``margin=0`` it is exactly the steps of the longest
+    turn the budget allows.
 
     Put the result on the run config: ``{"recursion_limit": recursion_limit_for(middleware=...)}``.
 
     :param max_tool_calls: the cap, for a list with no budget in it; default 16
     :ptype max_tool_calls: int | None
     :param middleware: the agent's middleware
-    :ptype middleware: Sequence[AgentMiddleware]
+    :ptype middleware: Sequence[AgentMiddleware[Any, Any, Any]]
     :param margin: slack above the worst case
     :ptype margin: int
     :return: the limit
@@ -717,7 +722,8 @@ def recursion_limit_for(
     )
     once = sum(_middleware_overrides(m, "before_agent") + _middleware_overrides(m, "after_agent") for m in middleware)
     tools_steps = (_MODEL_AND_TOOLS_STEPS - 1) * cap
-    return _INPUT_STEPS + (cap + 1) * per_model_call + tools_steps + once + margin
+    reruns = sum(int(getattr(m, "extra_model_calls_per_step", 0)) for m in middleware)
+    return _INPUT_STEPS + (cap + 1) * (1 + reruns) * per_model_call + tools_steps + once + margin
 
 
 class ToolLoopBudgetMiddleware(AgentMiddleware):

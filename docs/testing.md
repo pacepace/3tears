@@ -26,7 +26,7 @@ see "Where the unit suite's time goes" below).
 
 To run everything but evals, select by testament area: `./scripts/test.sh --not-area evals` (or
 `testament run --not-area evals`). Areas are named slices of the one unit suite, declared in
-`.testament.toml`'s `[suites.default.areas]`: `evals`, `enforcement` (`packages/enforcement/` and
+`.testament.toml`'s `[suites.default.areas]` (the `loop_timing` suite repeats them): `evals`, `enforcement` (`packages/enforcement/` and
 `tests/enforcement/`), `core`, `agent` and `platform` (every other package and the repo-level
 `tests/test_*.py`). `--area NAME` runs one; both repeat. `test.sh` passes them to testament ahead of
 the pytest selection, and they combine with a package or test paths. Only the pool knows the
@@ -40,11 +40,12 @@ Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, whi
 merges into `develop`. CI runs everything on every PR as well.
 
 `check-all.sh` also runs the two suites CI's `check` job runs beside the unit suite:
-`./scripts/test-mcp-v1.sh` (the MCP packages on mcp 1.x, overlaid on the locked 2.x) and
-`./scripts/test-otel-floor.sh` (observe's OpenTelemetry tests at its declared floors, in an isolated
-environment). Both set their own dependency versions, so they run locally, never on the pool, and
-`test.sh` alone does not cover them: PR #1087 went red in CI on `test-mcp-v1.sh` after every local
-gate was green, because none of them ran it.
+`./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
+extra on exactly the mcp and fastmcp floors they declare, overlaid on the locked environment; 3tears
+supports MCP SDK 2.x only) and `./scripts/test-otel-floor.sh` (observe's OpenTelemetry tests at its
+declared floors, in an isolated environment). Both set their own dependency versions, so they run
+locally, never on the pool, and `test.sh` alone does not cover them: PR #1087 went red in CI on a
+suite of this kind after every local gate was green, because none of them ran it.
 
 ## The sidecar suite
 
@@ -82,7 +83,8 @@ runners instead (testament 0.45.1 or later: an older client refuses the manifest
 where `testament status --json` names the pool's `coordinator_version`), and none of the above applies. Testament distributes the tests itself, and a run
 there leaves out the integration and `loop_timing` tests, and the `docker` and `secrets` ones
 (`.testament.toml` selects `-m "not integration and not loop_timing and not docker and not
-secrets"`; CI runs `loop_timing` serially on its own runner). `docker` marks a test that drives a
+secrets"`; the `loop_timing` tests have their own suite, one batch a runner, which `test.sh` runs after
+a whole package's unit run, and CI runs them serially on its own runner). `docker` marks a test that drives a
 Docker daemon itself, which the pool's image has none of, and `secrets` one that reads a
 credential, which never ships to a runner; both run on this machine
 (`tests/enforcement/test_docker_marker.py` and `test_secrets_marker.py` hold them to it). A
@@ -123,7 +125,7 @@ pool. Testament names the cause:
 On a machine with room for it (not the laptop), a package works the same way.
 
 **Before a PR.** Run `./scripts/check-all.sh`. With the pool down it still runs lint, typecheck,
-the mcp 1.x, OpenTelemetry-floor and sidecar suites, then fails at the end with "Unit suite NOT
+the MCP-floor, OpenTelemetry-floor and sidecar suites, then fails at the end with "Unit suite NOT
 run" and "Integration suite NOT run". Those lines are expected only when the testament error above
 them is one of the pool or machine causes listed here; any other exit 2 (a `TESTAMENT=off` with no
 reason, `path_not_found`, a crash in the code under test) is yours to fix. Every other check above
@@ -146,14 +148,15 @@ every run for its own reasons, for example `env_build_failed` on every branch, o
 refused after the probe. Then set the repo variable `TESTAMENT_CI` to `off` (*Settings → Secrets
 and variables → Actions → Variables*) and re-run the checks. Delete it when the pool is back.
 
-**Releasing.** Unchanged: `release.yml` runs the GitHub shards and never uses the pool.
+**Releasing.** `release.yml` runs the unit gate on the pool only, both suites, and never falls back
+to the shards or a GitHub runner: with the pool down a release waits for it (`docs/releasing.md`).
 
 **On another machine.**
 - With no testament installed, `test.sh` runs locally, as it always has, and so does
   `check-all.sh`'s unit step: one session over every package, the run that OOM-killed four workers
   on 16 GB. On such a machine run the unit suite as CI does instead,
   `TESTAMENT_OFF_REASON="no pool here" ./scripts/ci-unit-tests.sh`, and the rest of `check-all.sh`'s
-  steps by hand (`lint.sh`, `typecheck.sh`, `test-mcp-v1.sh -q`, `test-otel-floor.sh -q`,
+  steps by hand (`lint.sh`, `typecheck.sh`, `test-mcp-floor.sh -q`, `test-otel-floor.sh -q`,
   `test-sidecar.sh`).
 - With testament installed but not enrolled, holding a revoked key, or older than 0.45.1, every
   run exits 2. Run named files with `TESTAMENT=off TESTAMENT_OFF_REASON="..."`, or upgrade (above)
@@ -170,7 +173,8 @@ CI's unit + enforcement suite takes one of two routes, and `check` is green only
 that ran to a verdict passed:
 
 - **The testament pool**, one job, `unit (testament pool)`, running
-  `./scripts/ci-unit-pool.sh run`. GitHub's runner only waits.
+  `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's
+  runner only waits.
 - **The GitHub shards** (above), otherwise.
 
 The `route` job chooses, with `./scripts/ci-unit-pool.sh route`. It takes the shards, without
@@ -195,14 +199,17 @@ OOMs its xdist workers (`ci-unit-tests.sh`'s header) and takes about two hours.
 | passes | failed: a test failed or errored, nothing collected, or any other refusal (`forbidden`, `upgrade_required`, ...) | the pool only | red |
 | passes | unreachable: `coordinator_unreachable`, `connection_lost`, `batches_lost` or `no_runner`, and no test failed; or the client could not be had, so nothing ran | the pool, then the shards | the shards' verdict |
 | passes | the job broke, timed out (75 min) or was cancelled | the pool only | red |
+| passes | passed or failed, and the `loop_timing` suite failed, or gave no verdict and its fallback on the job's runner failed or never ran | the pool, then the fallback if any | red |
+| passes | passed, and the `loop_timing` suite gave no verdict and its fallback passed | the pool, then the fallback | green, with a warning naming the fallback |
 | `route` itself broke | | nothing | red |
 
 A retryable ending (`coordinator_unreachable`, `connection_lost`, `batches_lost`) runs once more
 before it counts. A fallback found during the run starts the shards only once `unit-pool` ends, so
 that run takes the pool's time plus the shards'. A fallback is never silent: `route` or
 `unit (testament pool)` says why in an annotation and its job summary, and `check` names the route
-that ran and why in both. `tests/test_ci_unit_pool_script.py` pins the script's choices and
-`tests/enforcement/test_ci_unit_shards.py` runs `check`'s verdict against each row.
+that ran and why in both, and how the `loop_timing` suite ended. `tests/test_ci_unit_pool_script.py`
+pins the script's choices and `tests/enforcement/test_ci_unit_shards.py` runs `check`'s verdict
+against each row.
 
 **To take the shards on purpose**, set the repo's Actions variable `TESTAMENT_CI` to `off`
 (*Settings → Secrets and variables → Actions → Variables*); delete it to go back. The secret stays.
@@ -221,14 +228,25 @@ serving an earlier passing result on the same tree. Every difference from the sh
 - **Batches, not xdist workers.** The pool runs each batch with `-n 0`, its runners being the
   parallelism; the shards run `-n 4 --dist loadgroup` inside each session. An `xdist_group` still
   keeps its tests together on the pool.
-- **`loop_timing`** stays off the pool in CI. Its tests bound the event loop's lateness by wall
-  clock, and in a pool batch beside other work they fail on the runner's load, not the code
-  (#1140). The pool run passes `-m "not loop_timing"`, which testament narrows the manifest's
-  expression with rather than replacing it, and the same `unit (testament pool)` job then runs them
-  serially on its own runner (`./scripts/ci-unit-tests.sh --loop-timing`), as the `rest` shard
-  does. When the pool is lost mid-run it skips that step, since the shards run them. The manifest
-  leaves them out of every pool run too, so a local `test.sh` pool run never meets them;
-  `./scripts/ci-unit-tests.sh --loop-timing` runs them serially here.
+- **`loop_timing`** runs in its own pool suite. Its tests bound the event loop's lateness by wall
+  clock, and in a batch beside other work they fail on the runner's load, not the code (#1140).
+  The unit run passes `-m "not loop_timing"`, which testament narrows the manifest's expression
+  with rather than replacing it, and the same `unit (testament pool)` job then runs
+  `./scripts/ci-unit-pool.sh run loop_timing`: `testament run --suite loop_timing --fresh
+  --no-cache --no-fallback`, every package's and `tests/`' loop_timing tests, each batch alone on a
+  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It runs after
+  a unit verdict, passed or failed, so one failure does not hide the other; when the pool is lost
+  during the unit run it is skipped, since the shards run these tests in `rest`.
+  Why not GitHub's runner (2026-11-30): the tests are calibrated for a quiet host, and on GitHub's
+  shared 2-4 core runner one absolute bound cannot be met.
+  `test_copy_follower_stage_speed.py`'s wire-speed test took 12.95 s there against its 12.23 s
+  bound, and 8.0 s on the pool's runner.
+  **When the pool gives the suite no verdict** (lost, or `runners_loaded`: no quiet runner within the
+  coordinator's wait), the job runs the tests serially on its own runner instead
+  (`./scripts/ci-unit-tests.sh --loop-timing`), in a step named "FALLBACK", and that run's result is
+  the job's. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
+  unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
+  pass.
 - **`docker` and `secrets`** are left out on the pool; the shards collect them. Every `docker` test
   is also an integration test, so the shards leave it out too. The `secrets` tests outside the
   integration set (the live Claude CLI batch, the live Tavily call) skip on the shards, which have
@@ -268,7 +286,7 @@ to `https://testament.rodeo.illuminati.org/`; an Actions variable `TESTAMENT_CON
 **+ New client key**, named `ci-3tears`. Store it as the repo's Actions secret `TESTAMENT_KEY`
 (*Settings → Secrets and variables → Actions*), and revoke it there in the console when CI no
 longer needs it. The pool's address is the Actions variable `TESTAMENT_COORDINATOR`. Integration,
-lint, typecheck, the mcp 1.x and OpenTelemetry-floor suites and the attribution check stay on
+lint, typecheck, the MCP-floor and OpenTelemetry-floor suites and the attribution check stay on
 GitHub either way.
 
 ### Where the unit suite's time goes
@@ -282,7 +300,7 @@ testament trend --by area --project 3tears                           # each area
 testament time --by folder --area evals --depth 4 --project 3tears   # inside one area, file by file
 testament tests slowest --project 3tears --since 7d                  # the slowest tests, mean, median and p90
 testament run --json -- packages/scrape/tests/                       # report.items[]: each test's outcome and duration
-testament areas check --strict                                       # tests in no area, in two, and globs matching none
+testament areas check --strict --suite default                       # tests in no area, in two, and globs matching none
 ```
 
 Without `--project` they cover every project on the pool. A run's summary breaks its time down by
@@ -290,10 +308,40 @@ area, and history is re-sliced by the map in your checkout, so a changed `[suite
 `time` shares are of recorded time, so an area that runs more often weighs more. `trend`'s "cost s"
 counts each test once (its inventory times its typical duration), so it is the figure for one full
 run, and the one behind "evals is about four fifths": 13,904 s of 16,887 s (82%) on 2026-11-10.
+The unit suite is two testament suites, `default` and `loop_timing` (the event loop's wall-clock
+tests, one batch a runner: `testament run --suite loop_timing`); the areas divide both.
+A test belongs in `loop_timing` when its verdict rests on this host's time: a `HostTicker`, a loop turn bound by
+`turn_holds()`, a loop hold bound by `cpu_gaps_while()`, a best-of-N by `best_seconds()`, a CPU bound by `best_cpu_seconds()` on a real clock, the process tree's CPU by
+`best_tree_cpu_interleaved()` on a real clock, or a hand-timed ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
+of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
+(`tests/timing_suite.py`).
+
+**The loop-stall guard calibrates per host.** Every test, in every suite, fails when one turn of its
+event loop held the loop past 0.25 s of the loop thread's CPU (`threetears.core.testing.loop_stall`),
+naming the function that spent it. That 0.25 s is the reference host's: monad-1, quiet. In a shared
+suite (`default`, `integration`: batches beside other batches) the limit is 0.25 s x this host's
+factor, and so is a test's own `@pytest.mark.loop_stall_limit(seconds=...)`; in an exclusive suite (a
+test marked `loop_timing`) it is exactly 0.25 s.
+
+| | |
+|---|---|
+| the probe | ~4 ms: a Python pass over a dict of rows and two Arrow kernels, on the loop thread's CPU clock, before the first test and every 30 s, between tests (`threetears.core.testing.host_factor`) |
+| reference | 3.9 ms, monad-1 quiet (2026-11-26); 2.1 ms for the Python half alone, the probe of a process without pyarrow |
+| factor | max(1, median of the last 3 probes, each the best of 3 takes / 3.9 ms) |
+| cap | 4x: past it a turn over 1.0 s fails as "could not measure: this host spends N x the reference host's CPU...", never a pass and never a stall red |
+
+Why: a CPU clock skips the wait for a core, but the pool's oversubscribed runners (brooks-5950x, 30
+slots on 16 cores; brooks-nas, 12 on 6) still spent 1.4-3x the CPU of the quietest on the same
+tests (2026-11-26), so a turn of 0.08-0.25 s of reference work passed or failed by runner. A stall
+red says the limit it was held to: `the limit is 0.450 s on this host: 0.250 s x 1.80 (host factor
+1.80: the probe took 7.02 ms ...)`. `tests/enforcement/test_exclusive_suites_are_loop_timing.py`
+holds `.testament.toml` to it: every `exclusive = true` suite selects `loop_timing` tests, every
+other suite drops them.
 
 `platform` names its packages one by one rather than ending in a catch-all `packages/**`: a
 catch-all overlaps every area above it, and `areas check --strict` reports each overlap. A new
-package therefore needs its glob in `[suites.default.areas]`; `tests/enforcement/test_testament_areas_cover_the_tree.py`
+package therefore needs its glob in `[suites.default.areas]` and the same in `[suites.loop_timing.areas]`;
+`tests/enforcement/test_testament_areas_cover_the_tree.py`
 fails until it has one. `areas check` reads the tests recorded in the last 14 days, branches
 included, so a package removed recently can show as unassigned until it ages out (`--since 3d`).
 
@@ -315,7 +363,16 @@ excludes them with `-m "not integration"`. They run on the testament pool: the p
 `.testament.toml`'s `[suites.integration]`, against Postgres, NATS and S3 started as child processes
 in the pool's container (`threetears.core.testing.services`, under `THREETEARS_TEST_SERVICES=process`;
 `THREETEARS_REQUIRE_SERVICES=1` makes a missing service fail rather than skip). Nothing runs on the
-laptop; `--dry-run` prints the command.
+laptop; `--dry-run` prints the commands.
+
+Its speed tests (a speed ratio or a loop turn against a real database, marked `loop_timing`) run apart, in
+`[suites.integration_timing]`: the same paths, after the rest of the suite, each batch alone on a runner labelled
+`exclusive` under testament's load ceiling, as the unit suite's `loop_timing` tests do. Beside the suite's other
+batches they failed on numbers they hold alone (2026-11-16: the visible-customer set 3.0x its statement on brooks-nas,
+1.41-1.99x alone). With no quiet runner the timing suite ends with no verdict (exit 2), never a pass. An integration
+test that starts the host's idle loop unmarked fails at once (`tests/timing_suite.py`); mark every speed test
+`loop_timing`, whether or not it does. A speed test only YugabyteDB is held to is also `yugabyte_only` (below), so
+the pool's Postgres deselects it.
 
 `./scripts/test-integration.sh --here` runs the rest on this machine: the tests marked `docker` (the
 scrape sidecar pipe, SearXNG scoring, the nats lame-duck handover in Docker) and `secrets` (Redshift,
@@ -327,19 +384,51 @@ handover or a credentialed package; without the credential a `secrets` test skip
 and agent/acl against Postgres and NATS service containers.
 
 The evals render tests are not here. They need headless Chromium, not Docker, so they carry the
-`browser` marker and run in the unit suite: on the testament pool and on the GitHub evals shards of
-`ci.yml` and `release.yml` (above).
+`browser` marker and run in the unit suite: on the testament pool (CI and the release) and on
+`ci.yml`'s GitHub evals shards when CI falls back to them (above).
 A local run without Chromium skips them; `-m "not browser"` leaves them out.
 
 **Run them before any PR** (`check-all.sh` does, where the pool is reachable). Cross-pod behaviour lives entirely there.
 `project-state.yaml` lists this as the third declared test command, so recorded evidence that omits
 it covers two suites out of three.
 
+### On YugabyteDB
+
+The platform runs on YugabyteDB, and 3tears supports PostgreSQL and YugabyteDB equally, so the suite and its speed
+tests run again on YugabyteDB, after the PostgreSQL ones and over the same paths: `[suites.integration_yugabyte]` and
+`[suites.integration_yugabyte_timing]` (exclusive, as above). They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
+process's `db_container` is then a one-node YugabyteDB cluster of its own, started as child processes by
+`threetears.core.testing.services.running_yugabyte`:
+
+| | |
+|---|---|
+| release | 2026.1.0.0-b118, the one production runs: `_YB_VERSION`, and `docker/testament.Dockerfile` copies its install tree from `yugabytedb/yugabyte` pinned by digest |
+| servers | `yb-master` and `yb-tserver`, with the settings `yugabyted` gave the local cluster every earlier proof ran on (one tablet per table, read committed, `yb_enable_cbo=on`, packed rows); the tablet server holds 20% of its memory for tablets' overheads (`tablet_overhead_size_percentage`), a ceiling of 584 tablet replicas where its recommended 10% gave 292, which the root integration suite's one migrated schema passed |
+| address | a loopback address of the cluster's own (`127.x.y.z`, YugabyteDB's usual ports on it), so the batches in one container never share a port |
+| URL | `postgresql://yugabyte:yugabyte@<address>:5433/test`: YSQL authentication on, as in production |
+| start | about 7 s alone; a batch's tests then share the cluster, as they share a Postgres |
+| per runner | at most 4 batches at once (`max_batches_per_runner`): each cluster is about 0.7 GB resident, capped at 3 GB |
+
+A run on YugabyteDB proves the database, so `tests/require_services.py` leaves out what a second engine cannot change:
+the integration tests that never reach `db_container` (directly or through a fixture over it), and those marked
+`postgres_only` (what PostgreSQL alone does: its major, its `pg_dump`). It keeps the `yugabyte_only` ones, which the
+PostgreSQL run leaves out. The cluster's tcmalloc runs without per-CPU caches (they corrupt its heap on some arm64
+kernels, yugabyte-db #33458); a start whose servers run them fails.
+
+`test-integration.sh` exits with the first red of the four suites; a red outranks another suite's no verdict (2), and
+with no red a 2 is the run's. A run of one suite: `./scripts/test.sh --suite integration_yugabyte <paths>`.
+
+Off the pool, a run naming YugabyteDB names its server: `THREETEARS_TEST_ENGINE=yugabyte
+THREETEARS_TEST_POSTGRES_URL=postgresql://yugabyte@127.0.0.1:5433/<database>` against a local `yugabyted`.
+
 ### A skip is not a pass
 
 A run that exits 0 with tests skipped reads exactly like one that ran them all. On the pool the
-suite fails a skip at runtime (`THREETEARS_REQUIRE_SERVICES=1`, `tests/require_services.py`); its one
-accepted skip is the datasources microbenchmark, an unconditional `@pytest.mark.skip`. For
+suite fails a skip at runtime (`THREETEARS_REQUIRE_SERVICES=1`, `tests/require_services.py`); its two
+accepted skips are the measurements run by hand, each carrying a written `@pytest.mark.skip`: the datasources
+microbenchmark and the reused note slot (`THREETEARS_MEASURE_REUSED_SLOT=1` runs it). A test that proves what
+YugabyteDB alone does (a plan, a budget) is marked `yugabyte_only`, and a run that does not name YugabyteDB
+(`THREETEARS_TEST_ENGINE=yugabyte`) deselects it rather than skipping it. For
 `--here`, and any run taken off the pool, run with `-rs` and account for every skip.
 
 This is not hypothetical: `test_a_real_display_is_driven_through_the_pipe` was unpassable on
@@ -372,7 +461,7 @@ integration tests fail rather than skip. A native build passes.
 
 In `--here`, the `secrets` tests without their credential: the Redshift live tests
 (`OTS_REDSHIFT_PASSWORD`), the live Claude CLI batch (below) and Tavily (`TAVILY_API_KEY`); the
-sidecar pipe without its image; and on the pool, the one deliberate manual microbenchmark. A run of
+sidecar pipe without its image; and on the pool, the two measurements run by hand. A run of
 the suite taken off the pool (`TESTAMENT=off`) also skips the backup suites without
 `pg_dump`/`pg_restore`/`psql` on PATH; any major from 16 up works there, since the test server
 follows the client's major. On the pool the image carries 16, and a missing tool fails. Anything else is a test turned off by accident. When reporting
@@ -425,10 +514,10 @@ A test fake is any class named `Fake<Name>` or `_Fake<Name>` under a `tests/` di
 declares what production protocol it stands in for. Three routes, in order of preference:
 
 1. **Subclass it.** `class _FakeKv(KvBucketLike):`. The walker accepts any non-`object` base and
-   checks nothing further, on the theory that a type checker covers it. **In this repo it does
-   not:** mypy runs over `packages/*/src` only, so a subclassed fake's surface is unverified by
-   anything. Prefer it anyway for a real Protocol, because the base documents intent and an IDE
-   follows it. Reach for route 2 when you want the surface actually compared.
+   checks nothing further, on the theory that a type checker covers it. `./scripts/typecheck.sh`
+   checks the test trees too, so mypy holds a subclassed fake to its base's signatures. Reach
+   for route 2 when you want the surface actually compared against a protocol you do not
+   subclass.
 2. **`# parity-with: <fully.qualified.name>`** on the line above the class. The walker imports
    the target and compares method surfaces. This is the only route that verifies anything.
 3. **`# parity-exempt: <rationale>`** on the line above the class, for a hand-rolled subset stub

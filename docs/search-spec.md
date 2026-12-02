@@ -4,9 +4,9 @@
 **Scope:** the next level down from `search-architecture.md`: decisions taken,
 package and module breakdown, MUST/SHOULD/MAY/MUST NOT requirements, and
 broad-stroke sequencing for the build and for migrating consuming apps. Not a
-build plan -- the build plan derives from this, under prawduct, and lives in the
-planning session's local `.prawduct/` (gitignored here by design), so **this
-document is the durable record** of what was decided and why.
+build plan -- the build plan derives from this, under prawduct, and was kept in
+the planning session's local `.prawduct/`, which was not tracked at the time, so
+**this document is the durable record** of what was decided and why.
 
 **Companions** -- read in the order *direction → need → shape → spec*:
 
@@ -1692,7 +1692,7 @@ nobody had asked, and check 2 gave no reason to.
 which babel is 32 MB and lxml 19 MB, arriving `trafilatura -> courlan -> babel`.
 Phase 2 has no use for it -- museum JSON, no HTML-to-text -- and the leaf refuses
 correctly in its absence: importing `threetears.search.extract` succeeds because
-`_load_extractor` defers the import, and calling it raises `LocalCapExceeded`
+`threetears.search.page_read` guards the import, and `extract` calling `_require_extractor` raises `LocalCapExceeded`
 naming the extra and its remediation rather than an `ImportError` from the
 middle of a pipeline.
 

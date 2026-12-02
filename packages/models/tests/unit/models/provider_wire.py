@@ -29,6 +29,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+import openrouter
+from threetears.models import DEFAULT_CHAT_MODEL
+from threetears.models.providers.anthropic import create_anthropic_chat
+from threetears.models.providers.openai import create_openai_chat
+from threetears.models.providers.openrouter import create_openrouter_chat
 
 __all__ = [
     "AnthropicMessagesWire",
@@ -49,6 +54,9 @@ _CREATED = 1790000000
 #: second, and ``server.shutdown()`` blocks until the loop next looks, so every served block ended up to half a
 #: second after its last request.
 _SHUTDOWN_POLL_S = 0.01
+
+#: The headers :func:`serve_http_handler` writes itself rather than copying from the handler's response.
+_FRAMING_HEADERS = frozenset({"content-type", "content-length", "transfer-encoding"})
 
 
 def text_deltas(*parts: str) -> list[dict[str, Any]]:
@@ -191,8 +199,6 @@ def openai_model(wire: ChatCompletionsWire, model_name: str = "gpt-4o", **settin
     :return: the chat model
     :rtype: Any
     """
-    from threetears.models.providers.openai import create_openai_chat
-
     transport = httpx.MockTransport(wire.handle)
     return create_openai_chat(
         model_name,
@@ -218,10 +224,6 @@ def openrouter_model(
     :return: the chat model
     :rtype: Any
     """
-    import openrouter
-
-    from threetears.models.providers.openrouter import create_openrouter_chat
-
     transport = httpx.MockTransport(wire.handle)
     sdk = openrouter.OpenRouter(
         api_key="sk-or-test",
@@ -390,9 +392,6 @@ def anthropic_model(base_url: str, model_name: str | None = None, **settings: An
     :return: the chat model
     :rtype: Any
     """
-    from threetears.models import DEFAULT_CHAT_MODEL
-    from threetears.models.providers.anthropic import create_anthropic_chat
-
     return create_anthropic_chat(
         model_name or DEFAULT_CHAT_MODEL, "sk-ant-api03-test", base_url=base_url, max_retries=0, **settings
     )
@@ -405,7 +404,7 @@ def serve_http_handler(handler: Callable[[httpx.Request], httpx.Response]) -> It
     For a provider that accepts no transport (``ChatAnthropic``): the model is pointed at the
     yielded URL through its public ``base_url``, the SDK sends the request it really would, and
     each POST is handed to ``handler`` as an :class:`httpx.Request` whose answer is written back
-    verbatim -- status, content type and body.
+    verbatim -- status, headers and body.
 
     :param handler: answers one request
     :ptype handler: Callable[[httpx.Request], httpx.Response]
@@ -424,6 +423,9 @@ def serve_http_handler(handler: Callable[[httpx.Request], httpx.Response]) -> It
             self.send_response(response.status_code)
             self.send_header("content-type", response.headers.get("content-type", "application/json"))
             self.send_header("content-length", str(len(payload)))
+            for name, value in response.headers.items():
+                if name.lower() not in _FRAMING_HEADERS:
+                    self.send_header(name, value)
             self.end_headers()
             self.wfile.write(payload)
 

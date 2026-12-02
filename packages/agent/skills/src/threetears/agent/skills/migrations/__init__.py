@@ -36,10 +36,21 @@ Version history:
 - v005 adds ``outcome_notes`` (TEXT) to ``agent_skill_invocations``: the
   agent's line on how a use went, kept apart from ``notes``, which holds the
   reason it gave when it invoked the skill.
+- v006 (expand) builds ``idx_skill_invocations_conv_key`` (``agent_id, conversation_id, invoked_at DESC,
+  invocation_id``): a conversation's page ordered by time completed by the key; v002's
+  ``idx_skill_invocations_conv`` stays until the contract step.
+- v007 (expand) builds ``idx_skill_invocations_skill_time_key`` (``agent_id, skill_id, invoked_at DESC,
+  invocation_id DESC``): a skill's history page completed by the key; it covers v002's
+  ``idx_skill_invocations_skill_time``, which it drops in the same step.
+- v008 (CONTRACT, held) drops ``idx_skill_invocations_conv``: attached only with
+  ``held_contract=True`` (the test schemas now; every deployment from the release after v006's).
 """
 
 from __future__ import annotations
 
+from threetears.agent.skills.migrations.v006_conversation_key_index import (
+    add_conversation_key_index,
+)
 from threetears.agent.skills.migrations.v001_create_agent_skills import (
     create_agent_skills,
 )
@@ -55,6 +66,12 @@ from threetears.agent.skills.migrations.v004_add_tool_call_columns import (
 from threetears.agent.skills.migrations.v005_add_outcome_notes import (
     add_outcome_notes,
 )
+from threetears.agent.skills.migrations.v007_skill_history_key_index import (
+    add_skill_history_key_index,
+)
+from threetears.agent.skills.migrations.v008_contract_replaced_index_dropped import (
+    drop_replaced_conversation_index,
+)
 from threetears.core.data.migrations import (
     MigrationRunner,
     MigrationScope,
@@ -64,7 +81,7 @@ from threetears.core.data.migrations import (
 PACKAGE_NAME = "agent_skills"
 
 
-def register(runner: MigrationRunner) -> PackageMigrations:
+def register(runner: MigrationRunner, *, held_contract: bool = False) -> PackageMigrations:
     """Register agent-skills migrations with ``runner``.
 
     Produces an agent-scoped :class:`PackageMigrations` declaring
@@ -74,6 +91,8 @@ def register(runner: MigrationRunner) -> PackageMigrations:
 
     :param runner: canonical migration runner to register with
     :ptype runner: MigrationRunner
+    :param held_contract: attach v008, the held contract step (drops the index v006 replaced)
+    :ptype held_contract: bool
     :return: populated package registration
     :rtype: PackageMigrations
     """
@@ -87,6 +106,10 @@ def register(runner: MigrationRunner) -> PackageMigrations:
     pkg.version(3)(drop_gin_indexes)
     pkg.version(4)(add_tool_call_columns)
     pkg.version(5)(add_outcome_notes)
+    pkg.version(6)(add_conversation_key_index)
+    pkg.version(7)(add_skill_history_key_index)
+    if held_contract:
+        pkg.version(8)(drop_replaced_conversation_index)
     runner.register(pkg)
     return pkg
 

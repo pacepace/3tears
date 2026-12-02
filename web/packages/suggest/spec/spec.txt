@@ -1,0 +1,276 @@
+SUGGESTIONS WHILE TYPING: CONTRACT 1 AND SESSION 1
+
+This text, the schemas beside it and the cases are the specification. Where the text and a case disagree the case is
+right and the text is a fault. The text and the cases bind a reader. The schemas bind who sends: what a sender must do is
+in them and in section 1, and a reader accepts what the text says it accepts, the schemas' rules or not. Names in
+`backticks` are exact. "Code points" are Unicode code points. "Whole" is a number with no part after the point, however it
+is written (3.0 is whole; true is not a number). Numbers are doubles and compare by value; the order of an object's
+members means nothing. `null` is a value of no kind named here: where a rule wants a string it is not one, and where a
+value is kept as it is, null is kept.
+
+Nothing here says what matches what, in what order or why: an answerer decides that. Nothing here draws, waits or sends.
+
+TERMS
+
+  text        what was typed, as typed. A text holding a code point of the surrogate range (U+D800 to U+DFFF) on its own
+              is broken text.
+  white space the code points U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029,
+              U+202F, U+205F and U+3000. No others, and never a runtime's own idea of it.
+  trimmed     without the white space at its two ends.
+
+PART ONE: THE CONTRACT
+
+1. Messages
+
+  Messages are JSON, in UTF-8. Every question and every answer has `v`, the number 1; a failure has none. A reader ignores a
+  member it does not know. A body that is not UTF-8, begins with a byte order mark, or holds the words NaN, Infinity or
+  -Infinity as a value is not JSON. A number too large for a double is a value that is not whole. A surrogate on its own in a
+  body is one code point. Of a member written twice the last counts. A body nested more than 64 deep may be read as not
+  JSON (`[]` is one deep). A number too large for a double, in what is kept as it is, is what the reader's language makes it. A body of more than 262144 bytes is not read: it is a failure, code
+  `too_large`, whatever its status and whatever it holds.
+
+  Suggest question   {"v": 1, "ask": "suggest", "text": TEXT, "limit": N, "context": OBJECT}
+  Resolve question   {"v": 1, "ask": "resolve", "text": TEXT, "kinds": [STRING], "context": OBJECT}
+  Failure            {"error": {"code": STRING, "message": STRING, "retry_after_ms": N}}
+
+  `limit` is whole, 1 to 100; absent it is 10. `kinds` is an array of strings; absent, it is left out. `context` is an
+  object; absent it is an empty one. A question is made of the members it has above and nothing else. A `context` holds no
+  number that is not finite (a number too large for a double is one), and as ECMAScript's JSON.stringify writes it, in
+  UTF-8, it is at most 4096
+  bytes. What may not be a question is refused, and the refusal is the first of these that is so: `invalid`, a
+  text that is broken or is not a string; `too_long`, a text of more than 256 code points; `limit`; `context`; `kinds`. A refusal holds that word
+  and never the text. A sender of an answer keeps the pieces of a label, and of a `via`, to 512 code points together, and the
+  whole body to 262144 bytes; the schemas cannot say either. Every question is POSTed; no question is ever in an address.
+
+2. What a client reads of a suggest answer
+
+  The body is read as follows, and nothing else of it is used.
+
+  - It is a JSON object whose `v` is 1, and whose `rows` is an array of at most 100 objects. Anything else, a body that
+    is not JSON included, is a failure (section 5). A status outside 200 to 299, or none, is a failure whatever the body.
+    A body that is an answer by these rules is an answer, though it has an `error` too.
+  - Each row has `id`, a string of 1 to 256 code points, and `label`, an array of at least one piece, where a piece is an
+    array of exactly a string and a true or false, the strings together being 1 to 512 code points. A row without them
+    makes the whole answer a failure (section 5).
+  - `match`: absent it is `exact`; `exact` is `exact`; any other value is `approximate`.
+  - `kind`, `detail`: a string, or absent. `detail` is at most 512 code points; a longer one is absent. `via` is pieces as
+    in `label`, or absent. `data` is kept as it is. What is malformed is absent, and does not fail the answer.
+  - `searched`: `all`, `some` or `skipped`. Anything else, or absent, is `some`.
+  - `reason`: a string, or absent. `as_of`: a string, or absent. `data`: kept as it is.
+  - `more`: `yes`, `no` or `unknown`. Anything else, or absent, is `unknown`. `total`: whole and 0 or more, or absent.
+
+  Rows are in the order sent, and nothing sorts them. No rows with `searched` `all` means nothing matched. No rows with
+  `some` means nothing was found in what was read. `skipped` means nothing was asked. The three are never the same to a
+  person.
+
+3. What a client reads of a resolve answer
+
+  - The body is a JSON object whose `v` is 1, whatever else it holds, an `error` too; anything else is a failure. `rows`, where present, is read as in section 2,
+    and a row that is wrong makes the answer a failure. Absent, it is no rows.
+  - `outcome`: `one`, `several`, `none` or `unsure`. Anything else, or absent, is `unsure`.
+  - `one` without exactly one row is `unsure`. `several` with fewer than two rows is `unsure`.
+  - `how`: `id`, `name`, `loose` or `other`, for `one` only. Anything else, or absent, is no `how`.
+  - `reason`: a string, or absent.
+  - A status outside 200 to 299, or none, is a failure whatever the body.
+
+4. Acting
+
+  An app lists the hows it acts on. Unless it says otherwise the list is `id` and `name`. A client acts only on `one`
+  whose `how` is in the list, and then on its one row. A `how` that is absent is in no list. What it does
+  is `act`, with its one `row`; or, with the answer's `rows` to show and never act on, `offer` (a `one` not acted on, and
+  `several`), `none` (nothing found, its rows the close ones) or `unsure`. `none` and `unsure` are never shown as each
+  other.
+
+5. Failures
+
+  A failure has a `code`, which is kept, and a time to come back, which is kept. Its message is never used, shown or
+  logged by a client, since it may be anything.
+
+  The code is `error.code`, where the body is a JSON object whose `error` is an object that has one and it is a string of
+  1 to 64 code points, whatever the status. Otherwise it is by status: 400 and 422 `invalid`; 401 `unauthenticated`; 403
+  `forbidden`; 413 `too_large`; 429 `throttled`; any other from 400 to 499 `invalid`; from 200 to 299 `not_json` where the body is
+  not JSON, and `bad_answer` where it is; any other, or none (the request did not reach an answerer), `unavailable`. An app
+  that does not know a code treats it as `unavailable`.
+
+  `error.retry_after_ms`, where whole and 0 or more, is the time to come back, whatever the code is; otherwise there is
+  none.
+
+PART TWO: THE SESSION
+
+6. What it is
+
+  A pure step: a state, an event and the time in; a new state and effects out. It holds no clock, timer, socket or screen.
+  The time is whole milliseconds from the driver's clock, and is the argument of every step. A driver calls it for one
+  event at a time, and hands over every effect before the next; an event that arrives meanwhile waits its turn.
+
+  The session keeps a clock of its own: its time is the driver's plus an offset, 0 to begin with. Before anything else in a
+  step, if the driver's time plus the offset is less than the session's last time, the offset is raised so that they are
+  equal. Then the session's time is the driver's plus the offset, and that is what `now` means below.
+
+7. Sources
+
+  A session is made for a list of sources, in an order that never changes. Each has a `name`, and:
+
+  All but `empty`, `keep`, `quiet`, `remember` and `fresh` are given.
+
+    `wait`      milliseconds after the last `ask` that changed anything, before it is asked.
+    `least`     how many code points of the trimmed text it needs.
+    `empty`     whether trimmed text of none is asked (default false).
+    `keep`      whether rows of the last answer stay while a new question waits or is out (default false).
+    `give_up`   milliseconds after a question is sent, when it is given up.
+    `quiet`     milliseconds with no `ask` that changed anything, after which one that does is not made to wait (absent,
+                every one waits).
+    `remember`  how many answers are remembered (default 0, none), and `fresh`, for how many milliseconds each (given
+                where `remember` is more than 0). At most 30 answers, and 30000 milliseconds.
+
+  A session has one question, made of a text, a context (an object) and a limit, or none. For each source it holds: when
+  it is due to ask (or nothing), the number that is out (or nothing), when that is given up (or nothing), a time not to
+  ask before (or nothing, to begin with), rows (an array, which may be empty, or nothing: the two are never the same), what
+  its answer said (`searched`, `more`, and where they were there `reason`, `as_of`, `data` and `total`; or nothing), whether
+  its rows are old, a failure code (or nothing), and the answers it remembers, oldest first, each with the text and the limit
+  it answered and the time until which it is fresh. The session holds the time of the last `ask` that changed anything
+  (or nothing, to begin with). A source is `asking` when it is due or has a number out. The names
+  are distinct. A state keeps its own copy of what an event carried, so changing that afterwards changes nothing.
+
+8. Events
+
+  Said once. An event that names a source the session does not have does nothing. To cancel a number out is the effect
+  `cancel`, and it is out no longer. To drop what a source has is to leave it no rows, nothing said and not old. To skip a
+  source with a reason is to drop what it has, and it then says `searched` `skipped`, `more` `unknown` and that reason. An
+  `ask` that changes the question is one whose three are not all the question's, or the first, whatever comes of it: refused,
+  skipped, answered from what is remembered or sent.
+
+  ask(text, context, limit)
+      Absent, the context is an empty object and the limit 10. Contexts are the same when they are the same JSON value. An
+      `ask` that does not change the question does nothing, a `stop` since or not. One that does:
+        1. Where the context is not the same as it was, every source forgets every answer it remembers.
+        2. The three are the question. Then for each source in order, 3 to 8:
+        3. A number out is cancelled, it is due no longer, and the failure code goes.
+        4. Where the source keeps rows, it has rows (an array of none is rows) and the context is the same as it was, they
+           and what was said stay and the rows are old. Otherwise what it has is dropped.
+        5. If the question would be refused (section 1), the source is skipped, and the next rules are not for it: the reason
+           is `too_long` for that refusal and `invalid` for any other.
+        6. If the trimmed text is empty and `empty` is false, or is not empty and has fewer code points than `least`, the
+           source is skipped with the reason `too_short`, and the next rules are not for it.
+        7. If it remembers an answer to this text and limit, and now is before the time until which the last such is fresh,
+           that answer's rows and what it said are the source's, not old, and the next rule is not for it.
+        8. It is due at the later of two times: the time not to ask before, and now + `wait`, or now itself where the source
+           has a `quiet` and either this is the first `ask` that changed the question or the one before was `quiet`
+           milliseconds ago or more.
+  wake
+      For each source in order. If it is due, and now is that time or later: the session's number goes up by one and is the
+      source's number out, it is due no longer, it is given up at now + `give_up`, and the effect is `send`, the source, the
+      number and the question. Otherwise, if it has a number out that is given up now or before now: the number is
+      cancelled, what the source has is dropped and its failure code is `gave_up`. A number may be answered after that time
+      and before the wake that sees it, and is then answered.
+  answered(source, number, answer)
+      If that number is not out for that source, nothing happens. Otherwise it is out no longer, and the answer's rows and
+      all it said are the source's, not old. Where the source remembers, the answer does not say `skipped`, and there was no
+      `forget` since the number was sent, the answer is one more that it remembers, the last, with the text and limit it
+      answered, fresh until now + `fresh`; while there are more than `remember`, the first is forgotten. The answer is one
+      that section 2 has read.
+  failed(source, number, code, retry_after_ms)
+      First, whether or not the number is out or was ever sent: with a `retry_after_ms` that is whole and more than 0, the
+      source's time not to ask before is the later of what it was and now + that many, and a source that is due is due no
+      sooner than that time. Then, if the number is out for that source, it is out no longer, what the source has is dropped
+      and its failure code is the code, or `unavailable` where that is not a string.
+  retry(source)
+      If it has a failure code, no number out and is not due: the failure code goes, and it is due at the later of now and
+      the time not to ask before.
+  open
+      If there is a question: for each source in order that has no number out, is not due and has no rows (an array of none
+      is rows), the failure code goes, and rules 5 to 8 of `ask` are for it, with now itself in rule 8.
+  stop
+      Every number out is cancelled, nothing is due, and what every source has is dropped and its failure code goes. The
+      question, the times not to ask before and what is remembered stay.
+  forget
+      Every source forgets every answer it remembers, and will not remember one to a number that is out now. What is shown,
+      due and out stays as it is.
+  close
+      Every number out is cancelled, nothing is due and nothing is remembered; the rest stays as it was. No event changes
+      anything or has an effect from then on.
+
+9. Effects
+
+  In this order: every `cancel`, in the order of the sources; then every `send`, in the order of the sources; then `wake_in`.
+  `send(source, number, question)`, where the question is a suggest question of section 1 made from the three.
+  `cancel(source, number)`.
+  `wake_in(ms)` is sent last, after every event but `close` and one on a closed session, where any source is due or is to
+  be given up: the milliseconds from now to the earliest of those times, at least 0 and at most 2147483647 (a timer may not hold more;
+  one that fires early is set again). It replaces the one before, so a
+  timer that fires early is set again too. A step that has nothing waiting sends none.
+
+  The number begins at 0, goes up by one for each `send` of any source, and never starts again, `stop` included.
+
+10. Snapshot
+
+  A snapshot, and what an effect carries, are the caller's own: changing them changes no state.
+
+  `text`, the question's, or null where there is none or it is not a string. `sources`, for each in order: `name`, `asking`, `rows` (an array, empty where it has none),
+  `old`, `failed` (a code or null), and of what its answer said, `searched` and `more`, and `reason`, `as_of`, `data` and
+  `total` where they were there; none of the six where nothing was said. What is said of a source goes with the rows it
+  describes. The session reports facts and nothing that a person reads.
+
+11. Shapes
+
+  As JSON, which is how the cases write them. An event: {"type": "ask", "text", "context", "limit"} (the last two may be
+  absent), {"type": "wake"}, "open", "stop", "forget" and "close" the same; {"type": "answered", "source", "number", "answer"}, whose
+  answer is {"rows", "searched", "more"} and what else was there; {"type": "failed", "source", "number", "code",
+  "retry_after_ms"} (the last may be absent); {"type": "retry", "source"}. An effect: {"do": "send", "source", "number",
+  "question"}; {"do": "cancel", "source", "number"}; {"do": "wake_in", "ms"}.
+
+  A case of the contract has `read`: `suggest` and `resolve` read a `status` (a number, or null for none) and a `raw` body (a string, or an array of
+  strings each with how often it is repeated),
+  and expect {"answer"}, with `rows`, `searched` and `more` or `outcome` and `rows`, or
+  {"failure"}, with `code`, and in each the rest where there are any; `decide` reads an `answer` with `hows` where the app lists them, and expects {"do"}
+  with `row` or `rows`; `suggest_question` and `resolve_question` make a question of `args` and expect {"question"} or
+  {"refused"}; `trimmed` trims the text of `args` and
+  expects {"text"}. A case of the session has `sources` and `steps`, each `at` a time of the driver's, with an `event`, the
+  `effects` in order, and sometimes the `snapshot` after.
+
+PART THREE: AN ANSWERER OVER HTTP
+
+12. What it is sent and what it sends
+
+  A question is the body of a POST, and is nowhere else. Every response has a `Cache-Control` that holds `no-store`, and a
+  body of `application/json`. Nothing is redirected.
+
+  An answer has a status from 200 to 299, and is what its schema and section 1 say. No two of its rows have the same `id`. An
+  answer to a suggest question has no more rows than the question's `limit`.
+
+  What the words of an answer mean, and so when they may be sent:
+
+    `searched`  `all` where every row the asker may see was looked at; `skipped` where nothing was asked; `some`
+                otherwise. No rows and `all` is read as "there is none".
+    `more`      `yes` where there are rows that match and were not sent, `no` where there are none, and otherwise
+                `unknown`.
+    `match`     `exact` where the text is in the row as the host matches text; `approximate` where it is only near.
+    `outcome`   `one` where every thing the asker may see was looked at and exactly one is it; `none` where every one was and
+                none is, its rows close ones; `several` where two or more are, its rows the candidates; `unsure` otherwise, a
+                bound included.
+    `how`       `id` where the text is the thing's id; `name` where it is strictly equal to a name of it; `loose` where it is
+                equal only when folded by the text rule; `other` for any rule of the host's own, a unique part of a name
+                among them.
+
+  An answerer without the text rule's tables may answer a resolve question in this way and no other. It looks for every
+  thing the asker may see whose label, or another of its names, is equal to the text by Unicode's canonical caseless match:
+  both in NFD, given full case folding, and in NFD again. Two or more are `several`, and none is `none`. One is `one`, with
+  `how` `name` only where the two texts are the same code points, and `other` otherwise. Where it may have missed a thing
+  that is equal, it says `unsure`, and never `one` or `none`.
+
+  A failure has a status outside 200 to 299, and is what its schema says. Where its code is one of these, its status is the
+  one beside it: `invalid` 400, `unsupported_version` 400, `unauthenticated` 401, `forbidden` 403, `too_large` 413,
+  `throttled` 429, `unavailable` 503. No part of it, its headers and its message among them, holds the text that was typed,
+  whole or as it was escaped.
+
+  A body that is not a question is refused: `unsupported_version` where it is an object whose `v` is a number other than 1,
+  and otherwise `invalid`. A body is not a question where it is not JSON, breaks its schema, or is refused by section 1. A
+  member that is not known is not a reason. A question of more bytes than an answerer reads is `too_large`; one of 16384 or
+  fewer is read.
+
+  A question that is a question is answered, or fails with a code that is not one of `invalid`, `unsupported_version` and
+  `too_large`.
+
+  A case of the questions has an `ask`, a `send` (the question; or a `raw` body as in section 11, or `bytes` in hexadecimal),
+  and `expect`: `answer`, or the code that refuses it. `context_bytes` fills the context of `send` until it is that many
+  bytes.

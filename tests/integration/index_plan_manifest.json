@@ -1,0 +1,488 @@
+[
+ {
+  "index": "idx_audit_events_type",
+  "pins": [
+   {
+    "column": "event_type",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "src/aibots/hub/admin/audit.py::AuditEventCollection.page_events; src/aibots/hub/admin/metrics.py::tool_call_counts; src/aibots/hub/admin/metrics_rollup.py::_day_sums",
+  "sql": "SELECT * FROM \"audit_events\" WHERE \"event_type\" = $1",
+  "table": "audit_events"
+ },
+ {
+  "index": "idx_conv_request_deliveries_claimed",
+  "pins": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "claimed_by",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.claims_of",
+  "sql": "SELECT * FROM \"conversation_request_deliveries\" AS t WHERE t.\"status\" = $1 AND t.\"claimed_by\" = $2",
+  "table": "conversation_request_deliveries"
+ },
+ {
+  "index": "idx_conv_request_deliveries_pending",
+  "pins": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_deliveries",
+  "sql": "SELECT * FROM \"conversation_request_deliveries\" AS t WHERE t.\"status\" = $1 ORDER BY t.\"date_updated\" LIMIT 10",
+  "table": "conversation_request_deliveries"
+ },
+ {
+  "index": "idx_conv_request_deliveries_unread",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "recipient",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries",
+  "sql": "SELECT * FROM \"conversation_request_deliveries\" AS t WHERE t.\"customer_id\" = $1 AND t.\"recipient\" = $2 AND t.\"status\" = $3 ORDER BY t.\"date_sent\" LIMIT 10",
+  "table": "conversation_request_deliveries"
+ },
+ {
+  "index": "idx_conv_requests_addressed",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.addressed_to; packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests",
+  "sql": "SELECT * FROM \"conversation_requests\" AS t WHERE t.\"customer_id\" = $1 AND t.\"status\" = $2 ORDER BY t.\"date_created\" LIMIT 10",
+  "table": "conversation_requests"
+ },
+ {
+  "index": "idx_conv_requests_due",
+  "pins": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.due",
+  "sql": "SELECT * FROM \"conversation_requests\" AS t WHERE t.\"status\" = $1 ORDER BY t.\"expires_at\" LIMIT 10",
+  "table": "conversation_requests"
+ },
+ {
+  "index": "idx_conv_requests_open",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests",
+  "sql": "SELECT * FROM \"conversation_requests\" AS t WHERE t.\"customer_id\" = $1 AND t.\"conversation_id\" = $2 AND t.\"status\" = $3",
+  "table": "conversation_requests"
+ },
+ {
+  "index": "idx_conv_waiting_messages_order",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/turnline/collections.py::WaitingMessagesCollection.read_conversation",
+  "sql": "SELECT * FROM \"conversation_waiting_messages\" AS t WHERE t.\"customer_id\" = $1 AND t.\"conversation_id\" = $2 ORDER BY t.\"date_queued\" LIMIT 10",
+  "table": "conversation_waiting_messages"
+ },
+ {
+  "index": "idx_folders_user",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/folder_collection.py::FolderCollection.find_by_user",
+  "sql": "SELECT * FROM \"folders\" AS t WHERE t.\"agent_id\" = $1 AND t.\"user_id\" = $2",
+  "table": "folders"
+ },
+ {
+  "index": "idx_identity_pending_created",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/agent/identity/src/threetears/agent/identity/collections.py::IdentityVersionsCollection.find_pending",
+  "sql": "SELECT * FROM \"identity_versions\" AS t WHERE t.\"agent_id\" = $1 AND t.\"user_id\" = $2 AND (status = 'proposed') ORDER BY t.\"date_created\" LIMIT 10",
+  "table": "identity_versions"
+ },
+ {
+  "index": "idx_identity_variant_history",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "block_key",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   },
+   {
+    "column": "variant",
+    "kind": "param",
+    "literal": null,
+    "param": 5
+   }
+  ],
+  "purpose": "packages/agent/identity/src/threetears/agent/identity/collections.py::IdentityVersionsCollection.find_versions_for_block",
+  "sql": "SELECT * FROM \"identity_versions\" AS t WHERE t.\"customer_id\" = $1 AND t.\"agent_id\" = $2 AND t.\"user_id\" = $3 AND t.\"block_key\" = $4 AND t.\"variant\" = $5 ORDER BY t.\"date_created\" DESC LIMIT 10",
+  "table": "identity_versions"
+ },
+ {
+  "index": "idx_intentions_open_ranked",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/agent/intention/src/threetears/agent/intention/collections.py::IntentionsCollection.find_open_for_deliberation",
+  "sql": "SELECT * FROM \"intentions\" AS t WHERE t.\"agent_id\" = $1 AND t.\"user_id\" = $2 AND (status = 'open')",
+  "table": "intentions"
+ },
+ {
+  "index": "idx_workspace_files_workspace",
+  "pins": [
+   {
+    "column": "workspace_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "packages/agent/workspace/src/threetears/agent/workspace/collections.py::WorkspaceFileCollection.find_by_workspace; packages/agent/workspace/src/threetears/agent/workspace/collections.py::WorkspaceFileCollection.find_by_workspace_and_relative_path; packages/agent/workspace/src/threetears/agent/workspace/materialize.py::_capture_back",
+  "sql": "SELECT * FROM \"workspace_files\" WHERE \"workspace_id\" = $1",
+  "table": "workspace_files"
+ },
+ {
+  "index": "ix_context_items_agent_tool_result_key",
+  "pins": [
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "key",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "context_type",
+    "kind": "literal",
+    "literal": "tool_result",
+    "param": null
+   }
+  ],
+  "purpose": "constraint",
+  "refuses": true,
+  "table": "context_items"
+ },
+ {
+  "index": "ix_context_items_agent_var_key",
+  "pins": [
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "key",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "context_type",
+    "kind": "literal",
+    "literal": "variable",
+    "param": null
+   }
+  ],
+  "purpose": "constraint",
+  "refuses": true,
+  "table": "context_items"
+ },
+ {
+  "index": "ix_context_items_type",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "context_type",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "packages/agent/tools/src/threetears/agent/tools/collections.py::ContextItemCollection.count_results; packages/agent/tools/src/threetears/agent/tools/collections.py::ContextItemCollection.evict_lru",
+  "sql": "SELECT * FROM \"context_items\" AS t WHERE t.\"agent_id\" = $1 AND t.\"conversation_id\" = $2 AND t.\"context_type\" = $3",
+  "table": "context_items"
+ },
+ {
+  "index": "ix_intentions_agent_user",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/agent/intention/src/threetears/agent/intention/collections.py::IntentionsCollection.find_by_user; packages/agent/intention/src/threetears/agent/intention/collections.py::IntentionsCollection.find_open_for_deliberation; packages/agent/intention/src/threetears/agent/intention/collections.py::IntentionsCollection.find_similar_for_dedup",
+  "sql": "SELECT * FROM \"intentions\" AS t WHERE t.\"agent_id\" = $1 AND t.\"user_id\" = $2",
+  "table": "intentions"
+ },
+ {
+  "index": "uq_folders_agent_user_name",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "constraint",
+  "refuses": true,
+  "table": "folders"
+ },
+ {
+  "index": "uq_folders_folder_id",
+  "pins": [
+   {
+    "column": "folder_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "constraint",
+  "refuses": true,
+  "table": "folders"
+ },
+ {
+  "index": "uq_identity_active_per_variant",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   },
+   {
+    "column": "block_key",
+    "kind": "param",
+    "literal": null,
+    "param": 4
+   },
+   {
+    "column": "variant",
+    "kind": "param",
+    "literal": null,
+    "param": 5
+   },
+   {
+    "column": "status",
+    "kind": "literal",
+    "literal": "active",
+    "param": null
+   }
+  ],
+  "purpose": "constraint",
+  "refuses": true,
+  "table": "identity_versions"
+ },
+ {
+  "index": "uq_skills_agent_user_name",
+  "pins": [
+   {
+    "column": "agent_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "user_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "name",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "constraint",
+  "refuses": true,
+  "table": "agent_skills"
+ }
+]

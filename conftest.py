@@ -27,10 +27,13 @@ when langchain-core flips the default in a future release.
 from __future__ import annotations
 
 import os
+import sys
 import warnings
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
+from hypothesis import HealthCheck, settings
 
 # No test reaches the Hugging Face Hub. ``huggingface_hub`` (loaded through ``voyageai`` and ``tokenizers``) fetches
 # its agent-harness registry from huggingface.co the first time ``huggingface_hub.cli`` is imported, unless a copy
@@ -63,18 +66,131 @@ warnings.filterwarnings(
     category=DeprecationWarning,
 )
 
+# Hypothesis bounds two things by wall clock: each example's run (``deadline``, 200 ms) and the time it takes to
+# draw inputs (the ``too_slow`` health check). On the testament pool a test shares its runner with other batches, so
+# both become bounds on the runner's load rather than the code: a property test failed "Input generation is slow"
+# beside other work while its property held (#1278). Neither says anything about the behaviour under test, so the
+# workspace's profile turns both off; every property and example a test states still runs.
+# tests/test_hypothesis_profile.py holds every Hypothesis test to it.
+settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.load_profile("workspace")
+
 # ``tests.contain_tripwire`` fails a test whose code under test contained a programming error
 # (see its docstring); ``tests.clock_isolation`` keeps a freeze from importing under the fake
 # clock and fails a test that leaves the clock frozen; ``tests.require_services`` fails an integration
 # test that skips at runtime under THREETEARS_REQUIRE_SERVICES=1 (the pool's integration suite);
-# ``pytester`` lets their own tests run a session with them installed.
+# ``tests.timing_suite`` fails a test that times against the host's quiet without the ``loop_timing``
+# marker that runs it apart; ``threetears.core.testing.loop_stall`` fails a test whose event loop ran one turn past its
+# limit, naming what held it; ``pytester`` lets their own tests run a session with them installed.
 pytest_plugins = [
     "threetears.core.testing.fixtures",
+    "threetears.core.testing.loop_stall",
     "tests.contain_tripwire",
     "tests.clock_isolation",
     "tests.require_services",
+    "tests.timing_suite",
+    "threetears.core.testing.declaration_isolation",
     "pytester",
 ]
+
+# What the session's start pays once (pytest_collection_finish, below), each imported only where installed: the
+# workspace installs them all, a narrower environment skips what it lacks
+import freezegun  # noqa: E402
+
+from tests.clock_isolation import resolve_lazy_names  # noqa: E402
+
+try:
+    import duckdb
+except ImportError:  # NOSILENT: an extra this environment lacks; its first connect is then no test's to pay
+    duckdb = None  # type: ignore[assignment]
+try:
+    import pyarrow
+    import pyarrow.compute
+except ImportError:  # NOSILENT: an extra this environment lacks; its first kernel call is then no test's to pay
+    pyarrow = None  # type: ignore[assignment]
+try:
+    import PIL.Image
+except ImportError:  # NOSILENT: Pillow absent; its plugin registry is then no test's to fill
+    PIL = None  # type: ignore[assignment]
+
+
+#: the threetears packages whose lazy attributes are already resolved in this process
+_RESOLVED_LAZY: set[str] = set()
+
+
+def _resolve_lazy_attributes() -> None:
+    """resolve every lazy attribute of each threetears package loaded so far, once a package.
+
+    A package whose ``__init__`` serves its names lazily (a module ``__getattr__``, with ``__dir__`` listing them)
+    imports a submodule on the first read of a name. ``freezegun.freeze_time`` reads every attribute of every
+    loaded module when it starts, after it has put ``FakeDatetime`` in place of ``datetime.datetime``: a lazy name
+    read then imports its module under the freeze, and a pydantic model there with a ``datetime`` field is built on
+    ``FakeDatetime`` and fails (``threetears.core.collections.epoch_change``). The failed start leaves the freeze
+    half applied, so the tests after it in the same process see a fake clock. Which test met it first depended on
+    whether anything earlier in the process had already imported the package. Resolving the names before each test,
+    as the scan would, takes the import out of the freeze.
+    """
+    for name, module in list(sys.modules.items()):
+        if name in _RESOLVED_LAZY or not name.startswith("threetears") or module is None:
+            continue
+        _RESOLVED_LAZY.add(name)
+        if "__getattr__" not in vars(module) or "__dir__" not in vars(module):
+            continue
+        for attribute in dir(module):
+            try:
+                getattr(module, attribute)
+            except ImportError, AttributeError:
+                # an optional extra not installed: freezegun's own scan skips the name the same way
+                continue
+
+
+@pytest.fixture(autouse=True)
+def _lazy_attributes_resolved_outside_any_freeze() -> None:
+    """every loaded threetears package's lazy names resolved before the test (:func:`_resolve_lazy_attributes`)."""
+    _resolve_lazy_attributes()
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """pay the process's one-time costs before its first test, so no test's loop turn or time bound carries them.
+
+    A cost paid once a process lands on whichever test reaches it first: in its event loop's turn (the loop-stall guard,
+    ``threetears.core.testing.loop_stall``, fails a turn past 250 ms of CPU), inside a time bound, or not at all when an
+    earlier test happened to pay it. Which test that is depends on the batch a runner was handed, so the same test was
+    red on one runner and green on another. Paid here, after every test module is imported and before any test runs,
+    in order:
+
+    - the loaded packages' lazy names resolved (:func:`_resolve_lazy_attributes`, ``resolve_lazy_names``), so the
+      freeze below imports nothing under its fake clock (``tests/clock_isolation.py``);
+    - one ``freeze_time`` start and stop: freezegun's first start reads every attribute of every loaded module and
+      caches what it found a module, and a later start reads only modules new since. The first start measured ~115 ms on
+      a laptop and stalled a pool runner's loop 1.9 s (2026-11-26); a later one, ~14 ms;
+    - ``PIL.Image.init()``: Pillow imports every image plugin on the first open or save that needs one, ~29 ms
+      (2026-11-26; 17 ms on a laptop's second run, 575 ms cold off disk);
+    - one in-memory DuckDB connection: its first open, ~5 ms, ~1 ms over a later one (2026-11-26, a laptop);
+    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop).
+
+    Nothing is paid on a collect-only run, which runs no test.
+
+    :param session: the session, its tests collected
+    :ptype session: pytest.Session
+    :return: nothing
+    :rtype: None
+    """
+    if session.config.option.collectonly:
+        return
+    _resolve_lazy_attributes()
+    resolve_lazy_names()
+    # a datetime, not a string: freezegun parses a string by reading the clock, which testament counts against every
+    # test of the process as a clock read in a hook
+    freezer = freezegun.freeze_time(datetime(2026, 1, 1, tzinfo=UTC))
+    freezer.start()
+    freezer.stop()
+    if PIL is not None:
+        PIL.Image.init()
+    if duckdb is not None:
+        duckdb.connect(":memory:").close()
+    if pyarrow is not None:
+        pyarrow.compute.sum(pyarrow.array([1]))
 
 
 @pytest.fixture(autouse=True)

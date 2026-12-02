@@ -43,6 +43,7 @@ do are not forced to bypass this module to get it.
 
 from __future__ import annotations
 
+import re
 import secrets
 from dataclasses import dataclass
 from collections.abc import Mapping
@@ -85,10 +86,15 @@ DEFAULT_CLOCK_SKEW_SECONDS: Final[int] = 60
 
 _ALGORITHM: Final[str] = "HS256"
 
+# The shape a default nonce has -- NONCE_BYTES of entropy as lowercase hex -- and so the floor a
+# caller-supplied one must meet. Longer is accepted; the ceiling keeps the state token small.
+_NONCE_RE: Final[re.Pattern[str]] = re.compile(rf"^[0-9a-f]{{{2 * NONCE_BYTES},128}}$")
+
 
 class OAuthStateError(Exception):
     """A ``state`` failed verification: bad signature, expired, wrong issuer/audience/type, or
-    a nonce that was never recorded or has already been consumed.
+    a nonce that was never recorded or has already been consumed. Also raised by a mint handed a
+    nonce without the default one's shape.
 
     One error for every cause, carrying only a structural reason. The callback boundary cannot
     act differently on "forged" than on "replayed", and telling them apart in a message would
@@ -119,8 +125,13 @@ def mint_oauth_state(
     ttl: timedelta = DEFAULT_STATE_TTL,
     state_type: str = DEFAULT_STATE_TYPE,
     now: datetime | None = None,
+    nonce: str | None = None,
 ) -> str:
     """Mint a signed ``state`` carrying a fresh single-use nonce.
+
+    With ``now`` and ``nonce`` both supplied the mint reads no clock and draws no randomness: a
+    caller with its own clock and id source, or a test that must repeat, gets the same token for
+    the same inputs.
 
     :param secret: the HMAC signing secret.
     :ptype secret: str
@@ -135,13 +146,21 @@ def mint_oauth_state(
     :ptype state_type: str
     :param now: the issuing instant; defaults to the current time.
     :ptype now: datetime | None
+    :param nonce: the single-use nonce; by default ``NONCE_BYTES`` of fresh randomness as hex. A
+        supplied one must have that shape -- lowercase hex, at least ``2 * NONCE_BYTES`` characters
+        -- and be as unpredictable: it is the replay key, so a guessable one lets an attacker
+        pre-record the nonce a victim's flow will carry.
+    :ptype nonce: str | None
     :return: the encoded state token.
     :rtype: str
+    :raises OAuthStateError: ``nonce`` was supplied without the default's shape.
     """
+    if nonce is not None and not _NONCE_RE.fullmatch(nonce):
+        raise OAuthStateError(f"a supplied OAuth state nonce must be {2 * NONCE_BYTES}-128 lowercase hex characters")
     issued = now or datetime.now(UTC)
     payload = {
         "type": state_type,
-        "nonce": secrets.token_hex(NONCE_BYTES),
+        "nonce": secrets.token_hex(NONCE_BYTES) if nonce is None else nonce,
         "iss": issuer,
         "aud": audience,
         "iat": int(issued.timestamp()),
