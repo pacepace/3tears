@@ -1835,7 +1835,8 @@ async def _assert_nearest_same(
 ) -> None:
     """a nearest-rows entry (``read_nearest``): its rows nearest the proof's vector ``[1, 0, ...]``, under the old
     statement's ``LIMIT``, are the old statement's, compared nearest first by the similarity both select (exact before
-    the boundary, the similarity at it, where rows tie)."""
+    the boundary, the similarity at it, where rows tie). Each read is planned without an index scan, so exactly: an
+    approximate vector index answers by chance (below)."""
     near = entry["nearest"]
     if near["similarity"] is None:
         raise AssertionError(f"{entry['table']}: a nearest read selecting no similarity cannot be compared by distance")
@@ -1854,37 +1855,47 @@ async def _assert_nearest_same(
         near["column"], vector, operator=near["operator"], schema=near["schema"], similarity=near["similarity"]
     )
     cases = _clause_cases(entry["old_sql"], full, where, entry)
-    for case in cases:
+    # every read the proof makes is exact: no index scan, so never the column's vector index (HNSW, YugabyteDB's
+    # ybhnsw), whose answer is approximate. Its walk stops at ``hnsw.ef_search`` candidates, and the index still holds
+    # every rolled-back seed case's rows, so once the table's statistics price the index in (autoanalyze, mid-session)
+    # it returns fewer rows than the LIMIT, or other ones, by its graph's random layout: the two statements, or a
+    # guard read each way, then agree or differ by chance, and the proof fails on runs it should pass. The proof is
+    # of what each statement says, which only an exact read shows.
+    await conn.execute("SET enable_indexscan = off")
+    try:
+        for case in cases:
 
-        async def nearest_rows(c: Any, guards: list[Fragment] = case.where) -> list[Any]:
-            return await read_nearest(
-                c, entry["table"], by=by, nearest=nearest, limit=rows, columns=columns, where=guards, records=True
+            async def nearest_rows(c: Any, guards: list[Fragment] = case.where) -> list[Any]:
+                return await read_nearest(
+                    c, entry["table"], by=by, nearest=nearest, limit=rows, columns=columns, where=guards, records=True
+                )
+
+            await assert_same_results(
+                conn,
+                table=entry["table"],
+                row=row,
+                old_sql=case.old_sql,
+                params=case.params,
+                helper=nearest_rows,
+                order_by=[near["similarity"]],
+                ordered=True,
+                limited=True,
+                related=case.related,
             )
-
-        await assert_same_results(
+        await _assert_guards_decide(
             conn,
+            entry,
+            cases[0].old_sql,
+            cases[0].params,
             table=entry["table"],
             row=row,
-            old_sql=case.old_sql,
-            params=case.params,
-            helper=nearest_rows,
             order_by=[near["similarity"]],
             ordered=True,
             limited=True,
-            related=case.related,
+            related=cases[0].related,
         )
-    await _assert_guards_decide(
-        conn,
-        entry,
-        cases[0].old_sql,
-        cases[0].params,
-        table=entry["table"],
-        row=row,
-        order_by=[near["similarity"]],
-        ordered=True,
-        limited=True,
-        related=cases[0].related,
-    )
+    finally:
+        await conn.execute("RESET enable_indexscan")
 
 
 async def _assert_write_same(conn: Any, entry: Mapping[str, Any], *, overrides: _Overrides | None) -> None:
