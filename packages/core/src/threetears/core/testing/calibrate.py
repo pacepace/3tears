@@ -24,6 +24,7 @@ import asyncio
 import gc
 import hashlib
 import os
+import resource
 import subprocess
 import threading
 import time
@@ -115,20 +116,30 @@ async def best_seconds_interleaved(
     :ptype threads: int | None
     :param between: makes an awaitable run untimed before each run of the pair: what both sides of that run are to
         start from, made afresh (a result written just before both map it, so neither maps pages the host has had
-        time to set aside); None for nothing
+        time to set aside); None for nothing. A page it waits on the disk for (its writes' library code read back)
+        is its own, never the timed sides': it leaves the measurement trusted
     :ptype between: Callable[[], Awaitable[Any]] | None
     :return: the bare's best seconds, and the path's
     :rtype: tuple[float, float]
     :raises CouldNotMeasure: when the host was too late over every measurement
     """
 
+    #: the major page faults taken inside ``between``, untimed work whose waits on the disk say nothing of the sides
+    untimed_faults = 0
+
+    def disk_waits() -> int:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_majflt - untimed_faults
+
     async def measure() -> tuple[tuple[float, float], list[Tick], list[Tick]]:
+        nonlocal untimed_faults
         best_bare = best_path = float("inf")
         with HostTicker() as host:
             first = time.perf_counter()
             for _ in range(runs):
                 if between is not None:
+                    faults = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
                     await between()
+                    untimed_faults += resource.getrusage(resource.RUSAGE_SELF).ru_majflt - faults
                 began = time.perf_counter()
                 await bare()
                 best_bare = min(best_bare, time.perf_counter() - began)
@@ -139,7 +150,11 @@ async def best_seconds_interleaved(
         return (best_bare, best_path), [(first, last)], host.ticks
 
     measured, _, _ = await trusted(
-        measure, lambda taken: (taken[1], taken[2]), host_may_be_late=host_may_be_late, threads=threads
+        measure,
+        lambda taken: (taken[1], taken[2]),
+        host_may_be_late=host_may_be_late,
+        threads=threads,
+        disk_waits=disk_waits,
     )
     return measured
 
