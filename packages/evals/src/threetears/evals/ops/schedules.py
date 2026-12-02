@@ -39,7 +39,8 @@ deciding two schedules at once both count each other's claim; where both claimed
 rather than either spending past the cap.
 
 **Every outcome other than completed reaches the host's** :class:`ScheduleSink`: a launch that ended otherwise, a skip,
-a refusal, a missed day, a suspension, and the boundary a completed run lands across (a pinned input moved since the
+a refusal, a missed day, a suspension, every watched measure a completed run could not be checked on (``unwatched``,
+with each measure and why), and the boundary a completed run lands across (a pinned input moved since the
 schedule's previous completed run: its template, case set, judge, simulator, model or rig). A completed run with no
 boundary is checked by a :class:`~threetears.evals.ops.RegressionWatch` built from the schedule's
 :class:`~threetears.evals.schema.ScheduleWatch` against that previous run alone (the schedule's own series: never a
@@ -62,6 +63,7 @@ from zoneinfo import ZoneInfo
 from pydantic import Field
 
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.reporting import METRIC_TOTAL_MS
 from threetears.evals.kernel.errors import (
     AdmissionRefusedError,
     ConflictError,
@@ -72,7 +74,13 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted, job_poll, launch_job_id
-from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
+from threetears.evals.ops.regressions import (
+    RegressionAlert,
+    RegressionSink,
+    RegressionWatch,
+    UncheckedMeasure,
+    WatchReading,
+)
 from threetears.evals.ops.runs import LaunchArguments, RunLauncher, run_launch
 from threetears.evals.run.launch import LaunchSettings
 from threetears.evals.run.launch_job import EvalLaunch
@@ -136,8 +144,8 @@ _RUN_ENDINGS: Final[dict[str, FireOutcome]] = {
     "exhausted": "exhausted",
 }
 
-#: What a sink is handed: every outcome of a slot but ``completed``, a suspension, and a boundary a completed run
-#: landed across.
+#: What a sink is handed: every outcome of a slot but ``completed``, a suspension, a boundary a completed run
+#: landed across, and the watched measures a completed run's check could not check (``unwatched``).
 ScheduleOutcomeKind = Literal[
     "failed",
     "lost",
@@ -152,6 +160,7 @@ ScheduleOutcomeKind = Literal[
     "boundary",
     "records_reset",
     "unread",
+    "unwatched",
 ]
 
 
@@ -175,6 +184,10 @@ class ScheduleOutcome(EvalBaseModel):
     reason: str = Field(description="Why, in words an operator acts on.")
     launch_id: str | None = Field(default=None, description="The slot's launch, where it started one.")
     run_ids: list[str] = Field(default_factory=list, description="The launch's runs, in arm order.")
+    unchecked: list[UncheckedMeasure] = Field(
+        default_factory=list,
+        description="For `unwatched`: each watched measure the completed run was not checked on, and why.",
+    )
 
 
 class ScheduleSink(Protocol):
@@ -304,11 +317,18 @@ def _unstated_metered_ceiling(settings: LaunchSettings, schedule: ScheduleDeclar
 
 
 def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: str) -> None:
-    """Refuse a declaration its host's monitoring figures would refuse at every tick, and a watch that cannot run.
+    """Refuse a declaration its host's monitoring figures would refuse at every tick, a cadence or a watch that cannot
+    run.
 
     :raises ValidationFailedError: As above; a launch stating no metered-call ceiling on a host with metered tools
         first, with a remedy naming the field.
     """
+    if (defect := declaration.cadence.defect()) is not None:
+        raise ValidationFailedError(
+            f"schedule {declaration.name!r} states a cadence that could not be read back: {defect}",
+            remedy="state the cadence as ScheduleCadence builds it: a daily one at HH:MM in an IANA zone, a deploy "
+            "one with no time",
+        )
     settings = host.launch.settings()
     if (unstated := _unstated_metered_ceiling(settings, declaration)) is not None:
         raise ValidationFailedError(
@@ -358,6 +378,25 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
             ) from unseriesable
 
 
+def _warn_of_contended_latency(declaration: ScheduleDeclaration) -> None:
+    """Warn of a latency watch on a launch that does not declare latency under test.
+
+    Such a launch runs its cells side by side wherever its kind can, marks them concurrent, and the history then withholds
+    their latency, so the watch has no step to compare and says so on each run as ``unwatched``. Not refused: a launch
+    one cell wide with nothing beside it is unmarked and is checked.
+    """
+    watched = {*declaration.watch.measures, *declaration.watch.thresholds}
+    if METRIC_TOTAL_MS in watched and not declaration.launch.measure_latency:
+        log.warning(
+            "eval.schedule %r watches %s without launch.measure_latency: where its cells run side by side their "
+            "latency is withheld as read under concurrency, and each such run reports %s unwatched; declare "
+            "measure_latency for latency to be read serially",
+            declaration.name,
+            METRIC_TOTAL_MS,
+            METRIC_TOTAL_MS,
+        )
+
+
 async def schedule_create(
     host: OpsHost, declaration: ScheduleDeclaration, scope_id: str, *, created_by: str
 ) -> EvalSchedule:
@@ -375,6 +414,7 @@ async def schedule_create(
     """
     storage = host.eval_host.storage
     await _off(host, _refuse_figures, host, declaration, scope_id)
+    _warn_of_contended_latency(declaration)
     now = (await _off(host, storage.store_time)).isoformat()
     schedule = EvalSchedule(
         id=schedule_doc_id(declaration.name),
@@ -423,6 +463,7 @@ async def schedule_update(
     :raises ValidationFailedError: As :func:`schedule_create` refuses a declaration.
     """
     await _off(host, _refuse_figures, host, declaration, scope_id)
+    _warn_of_contended_latency(declaration)
 
     def edit(stored: EvalSchedule, now: str) -> EvalSchedule:
         if stored.version != version:
@@ -1093,21 +1134,87 @@ class ScheduleTicker:
 
     async def _watch(self, schedule: EvalSchedule, fire: EvalScheduleFire, previous: EvalScheduleFire) -> None:
         """Check each completed run of the slot on the schedule's watched measures against the schedule's previous
-        completed slot's runs, never another launch's, and hand on each regression."""
+        completed slot's runs, never another launch's, hand on each regression, and hand on every watched measure that
+        was not checked as one ``unwatched`` outcome.
+
+        Each group of measures held to one pair of figures is checked on its own: a group whose watch cannot be built
+        or whose check fails is named, and every other group is still checked. The slot is settled before this runs,
+        and a settled slot is never checked again, so a measure not checked here is not checked for this slot at all,
+        and the outcome says so.
+        """
         stated: ScheduleWatch = schedule.declaration.watch
         if self.regressions is None:
             return
+        unchecked: list[UncheckedMeasure] = []
         # Measures held to the same figures share one watch, so the judged results it tiers are read once for them all.
         for (absolute, relative), measures in stated.watched().items():
-            watch = RegressionWatch(
-                host=self.host.eval_host,
-                sink=self.regressions,
-                measures=measures,
-                min_absolute_change=absolute,
-                min_relative_change=relative,
-            )
+            try:
+                watch = RegressionWatch(
+                    host=self.host.eval_host,
+                    sink=self.regressions,
+                    measures=measures,
+                    min_absolute_change=absolute,
+                    min_relative_change=relative,
+                )
+            except ValueError as unbuildable:
+                # A stored measure the host no longer declares: the write path refused it once, the host moved since.
+                why = f"its watch could not be built: {unbuildable}"
+                log.error(
+                    "eval.schedule watch of schedule=%s slot=%s checked none of measures=%s: %s",
+                    schedule.id,
+                    fire.slot,
+                    measures,
+                    why,
+                )
+                unchecked += [
+                    UncheckedMeasure(measure=measure, run_id=run_id, reason=why)
+                    for run_id in fire.run_ids
+                    for measure in measures
+                ]
+                continue
             for run_id in fire.run_ids:
-                await watch(run_id, fire.scope_id, "completed", against=previous.run_ids)
+                try:
+                    reading: WatchReading = await watch.watch_run(run_id, fire.scope_id, against=previous.run_ids)
+                except Exception as failed:  # prawduct:ok-broad-except — one group's failure must not stop the others
+                    contain(
+                        failed,
+                        log=log,
+                        what=f"eval.schedule watch of schedule={schedule.id} slot={fire.slot} run={run_id} failed on "
+                        f"measures={measures}; the other measures are still checked, and these are not checked for "
+                        "this slot",
+                        level="error",
+                    )
+                    unchecked += [
+                        UncheckedMeasure(
+                            measure=measure,
+                            run_id=run_id,
+                            reason=f"checking it failed ({type(failed).__name__}: {failed}), and a settled slot is not "
+                            "checked again",
+                        )
+                        for measure in measures
+                    ]
+                    continue
+                unchecked += reading.unchecked
+        if unchecked:
+            await self._deliver(
+                ScheduleOutcome(
+                    scope_id=fire.scope_id,
+                    schedule_id=schedule.id,
+                    schedule_name=schedule.declaration.name,
+                    schedule_version=fire.schedule_version,
+                    slot=fire.slot,
+                    outcome="unwatched",
+                    reason="not checked: "
+                    + "; ".join(
+                        f"{item.measure}{f' ({item.variant_key})' if item.variant_key else ''} on {item.run_id}: "
+                        f"{item.reason}"
+                        for item in unchecked
+                    ),
+                    launch_id=fire.launch_id,
+                    run_ids=list(fire.run_ids),
+                    unchecked=unchecked,
+                )
+            )
 
     async def _suspended_if_stuck(
         self, schedule: EvalSchedule, recent: Sequence[EvalScheduleFire], report: ScheduleTick

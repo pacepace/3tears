@@ -1861,6 +1861,18 @@ completed run alone (never a hand launch or another schedule's run between them)
 `regressions` sink. A run whose judge, simulator, model, case set, template or rig moved since the schedule's last
 completed run is reported to your outcome sink as a `boundary` instead, and no regression is read across it.
 
+A watched measure that could not be checked on a completed run reaches your outcome sink as one `unwatched`
+outcome, each measure in its `unchecked` with why. There are three reasons:
+
+- Its judges are not calibrated. A person's ratings of its scores calibrate them, and `judge_profiles_list` shows
+  each judge's tier. This is reported whether or not the score moved.
+- Its latency was read under concurrency and withheld. Declare `launch.measure_latency` on a schedule that watches
+  `total_ms`; creating or editing one without it logs a warning.
+- Its check failed. Each group of measures held to one pair of figures is checked on its own, so the others are
+  still checked. A settled slot is not checked again.
+
+An empty regressions sink with no `unwatched` outcome means the watch looked and found nothing.
+
 **By hand.** `schedule_run_now` launches the stored arguments as an `apparatus` launch. That launch is no slot, and it
 counts toward no day cap and no suspension. Every launch records its mode on its record and its runs
 (`EvalRun.spend_mode`: `apparatus`, `decision` or `monitoring`; `apparatus` when the launch states none). A hand launch

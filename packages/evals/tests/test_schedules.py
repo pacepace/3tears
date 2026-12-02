@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
+from pydantic import ValidationError
 
+from threetears.evals.analysis.contention import CONCURRENT, EXECUTION_MODE
 from threetears.evals.kernel import EvalStorage, StorageError, ValidationFailedError
 from threetears.evals.ops import (
     CaseSetMint,
@@ -36,6 +38,7 @@ from threetears.evals.ops import (
     schedule_resume,
     schedule_run_now,
     schedule_update,
+    schedules_list,
     spend_by_mode,
 )
 from threetears.evals.run import EvalLaunch, LaunchSettings
@@ -708,15 +711,23 @@ _WATCH_CASES = [f"c{i}" for i in range(12)]
 
 
 def _results(
-    run: EvalRun, *, cost: float, transcript: int, ms: float = 1000.0, ms_per_case: float = 3.0
+    run: EvalRun,
+    *,
+    cost: float,
+    transcript: int,
+    ms: float = 1000.0,
+    ms_per_case: float = 3.0,
+    cost_per_case: float = 0.0001,
+    concurrent: bool = False,
 ) -> list[EvalResult]:
     return [
         make_eval_result(
+            covariates={EXECUTION_MODE: CONCURRENT} if concurrent else {},
             id=f"{run.id}-{case}",
             eval_run_id=run.id,
             scope_id=_WATCH_SCOPE,
             test_case_id=case,
-            cost_usd=cost + index * 0.0001,
+            cost_usd=cost + index * cost_per_case,
             latency=LatencyMetrics(total_ms=ms + index * ms_per_case),
             transcript_score=RubricScore(
                 dim=TRANSCRIPT_DIM_ID,
@@ -731,7 +742,9 @@ def _results(
     ]
 
 
-def _completed_slots(storage: EvalStorage, schedule: EvalSchedule, *, later_judge: str) -> None:
+def _completed_slots(
+    storage: EvalStorage, schedule: EvalSchedule, *, later_judge: str, concurrent: bool = False
+) -> None:
     """A completed slot with its run, then a launched slot whose launch has just completed a costlier run."""
     earlier = make_eval_run(
         id="run-a",
@@ -758,6 +771,8 @@ def _completed_slots(storage: EvalStorage, schedule: EvalSchedule, *, later_judg
             transcript=5 if run is earlier else 1,
             ms=1000.0 if run is earlier else 1400.0,
             ms_per_case=3.0 if run is earlier else 8.0,  # one move for every case is never called separated
+            cost_per_case=0.0001 if run is earlier else 0.0003,
+            concurrent=concurrent,
         ):
             storage.save_eval_result(result)
     base = dict(scope_id=_WATCH_SCOPE, schedule_id=schedule.id, schedule_version=1)
@@ -847,12 +862,14 @@ async def _settle_watched(
     later_judge: str,
     hand_run_between: bool = False,
     thresholds: dict[str, MeasureThreshold] | None = None,
+    store: InMemoryDocumentStore | None = None,
+    concurrent: bool = False,
 ) -> tuple[_Alerts, _Outcomes]:
     clock = _Clock(_START.replace(hour=6, minute=40))
-    host = _host(clock)
+    host = _host(clock, store=store)
     storage = host.eval_host.storage
     schedule = off_loop(_watched_schedule, storage, measures, thresholds or {})
-    off_loop(_completed_slots, storage, schedule, later_judge=later_judge)
+    off_loop(_completed_slots, storage, schedule, later_judge=later_judge, concurrent=concurrent)
     if hand_run_between:
         off_loop(_hand_run_between, storage)
     alerts, outcomes = _Alerts(), _Outcomes()
@@ -874,8 +891,132 @@ async def test_a_completed_scheduled_run_whose_watched_measure_regressed_raises_
     assert [(alert.measure, alert.run_id, alert.previous_run_id) for alert in alerts.alerts] == [
         ("cost_usd", "run-b", "run-a")
     ], "the cost regressed and was raised; the transcript fell on an uncalibrated judge"
-    assert "withheld" in caplog.text
-    assert outcomes.outcomes == []
+    (unwatched,) = outcomes.outcomes
+    assert unwatched.outcome == "unwatched" and unwatched.run_ids == ["run-b"]
+    assert [(item.measure, item.run_id) for item in unwatched.unchecked] == [(TRANSCRIPT_DIM_ID, "run-b")]
+    assert "not calibrated" in unwatched.unchecked[0].reason and "judge_profiles_list" in unwatched.unchecked[0].reason
+    assert "not calibrated" in caplog.text
+
+
+async def test_a_judged_step_on_uncalibrated_judges_is_reported_unwatched_whether_or_not_it_moved() -> None:
+    """The report says nothing of the move: an unmoved transcript on the same judges reads the same as a fallen one."""
+    clock = _Clock(_START.replace(hour=6, minute=40))
+    host = _host(clock)
+    storage = host.eval_host.storage
+    schedule = off_loop(_watched_schedule, storage, (TRANSCRIPT_DIM_ID,), {})
+    off_loop(_completed_slots, storage, schedule, later_judge="judge-a")
+    for result in off_loop(storage.query_eval_results, _WATCH_SCOPE):
+        if result.eval_run_id == "run-b" and result.transcript_score is not None:
+            unmoved = result.transcript_score.model_copy(update={"score": 5})
+            off_loop(storage.save_eval_result, result.model_copy(update={"transcript_score": unmoved}))
+    alerts, outcomes = _Alerts(), _Outcomes()
+    ticker = ScheduleTicker(
+        host=host, environment=_ENV, scope_ids=[_WATCH_SCOPE], outcomes=outcomes, regressions=alerts
+    )
+
+    await ticker.tick()
+
+    assert alerts.alerts == []
+    (unwatched,) = outcomes.outcomes
+    assert [(item.measure, "not calibrated" in item.reason) for item in unwatched.unchecked] == [
+        (TRANSCRIPT_DIM_ID, True)
+    ]
+
+
+class _FirstResultReadFails(InMemoryDocumentStore):
+    """Fails the first narrowed read of results once armed, as a store that drops one read: the first watched group's."""
+
+    armed = False
+
+    def iter_narrowed(
+        self,
+        doc_type: str,
+        scope_id: str,
+        *,
+        exclude: Sequence[str] = (),
+        exclude_in_items: Mapping[str, Sequence[str]] = {},
+        field_in: Mapping[str, Sequence[Any]] | None = None,
+        **field_eq: Any,
+    ) -> Iterator[dict[str, Any]]:
+        if doc_type == "eval_result" and self.armed:
+            self.armed = False
+            raise StorageError("the store dropped the read")
+        return super().iter_narrowed(
+            doc_type, scope_id, exclude=exclude, exclude_in_items=exclude_in_items, field_in=field_in, **field_eq
+        )
+
+
+async def test_a_watched_group_whose_check_fails_is_named_and_the_next_group_is_still_checked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cost at the watch's pair and latency at its own figures are two groups. The first group's read fails: latency is
+    still checked and alerts, and the outcome names cost as not checked, with no promise of a retry."""
+    store = _FirstResultReadFails()
+    clock = _Clock(_START.replace(hour=6, minute=40))
+    host = _host(clock, store=store)
+    storage = host.eval_host.storage
+    schedule = off_loop(
+        _watched_schedule, storage, ("cost_usd",), {"total_ms": MeasureThreshold(min_absolute_change=1.0)}
+    )
+    off_loop(_completed_slots, storage, schedule, later_judge="judge-a")
+    alerts, outcomes = _Alerts(), _Outcomes()
+    ticker = ScheduleTicker(
+        host=host, environment=_ENV, scope_ids=[_WATCH_SCOPE], outcomes=outcomes, regressions=alerts
+    )
+    store.armed = True
+
+    with caplog.at_level(logging.ERROR, logger="threetears.evals.ops.schedules"):
+        await ticker.tick()
+
+    assert [alert.measure for alert in alerts.alerts] == ["total_ms"], "the second group is checked"
+    (unwatched,) = outcomes.outcomes
+    assert unwatched.outcome == "unwatched"
+    assert [(item.measure, item.run_id) for item in unwatched.unchecked] == [("cost_usd", "run-b")]
+    assert "the store dropped the read" in unwatched.unchecked[0].reason
+    assert "measures=['cost_usd']" in caplog.text, "the ERROR names the group's measures"
+    assert "next tick" not in caplog.text, "a settled slot is not checked again, so nothing promises it"
+
+
+async def test_a_watched_group_the_host_no_longer_declares_is_named_and_the_next_group_is_still_checked() -> None:
+    """A stored measure the host stopped declaring: its group's watch cannot be built, and cost is still checked."""
+    alerts, outcomes = await _settle_watched(
+        measures=("cost_usd",),
+        thresholds={"no_longer_declared": MeasureThreshold(min_absolute_change=1.0)},
+        later_judge="judge-a",
+    )
+
+    assert [alert.measure for alert in alerts.alerts] == ["cost_usd"]
+    (unwatched,) = outcomes.outcomes
+    assert [(item.measure, item.run_id) for item in unwatched.unchecked] == [("no_longer_declared", "run-b")]
+    assert "could not be built" in unwatched.unchecked[0].reason
+
+
+async def test_a_latency_watch_on_runs_read_under_concurrency_says_it_compared_nothing() -> None:
+    """Both runs' results are marked concurrent: their latency is withheld, so latency has no step to compare, and the
+    outcome says so rather than staying silent. Cost, read the same way, still alerts."""
+    alerts, outcomes = await _settle_watched(measures=("cost_usd", "total_ms"), later_judge="judge-a", concurrent=True)
+
+    assert [alert.measure for alert in alerts.alerts] == ["cost_usd"]
+    (unwatched,) = outcomes.outcomes
+    assert [(item.measure, item.run_id) for item in unwatched.unchecked] == [("total_ms", "run-b")]
+    assert "concurren" in unwatched.unchecked[0].reason and "measure_latency" in unwatched.unchecked[0].reason
+
+
+async def test_a_latency_watch_without_measure_latency_is_warned_of_where_it_is_written(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    host = _host(_Clock(_START))
+    latency = _declaration().model_copy(update={"watch": ScheduleWatch(measures=["total_ms"])})
+    with caplog.at_level(logging.WARNING, logger="threetears.evals.ops.schedules"):
+        stored = await schedule_create(host, latency, TOYHOST_SCOPE, created_by="ops")
+    assert "without launch.measure_latency" in caplog.text
+    caplog.clear()
+    declared = latency.launch.model_copy(update={"measure_latency": True})
+    with caplog.at_level(logging.WARNING, logger="threetears.evals.ops.schedules"):
+        await schedule_update(
+            host, latency.model_copy(update={"launch": declared}), TOYHOST_SCOPE, version=stored.version
+        )
+    assert "measure_latency" not in caplog.text
 
 
 async def test_a_scheduled_run_is_compared_with_its_schedule_s_previous_run_never_a_hand_run_between() -> None:
@@ -997,6 +1138,31 @@ async def test_a_written_watch_that_could_not_be_read_or_names_a_measure_two_way
             )
         with pytest.raises(ValidationFailedError, match=match):
             await schedule_update(host, declaration, TOYHOST_SCOPE, version=stored.version)
+
+
+async def test_a_written_cadence_that_could_not_be_read_is_refused() -> None:
+    """A cadence's daily/deploy rule is checked where a schedule is written, not only when a cadence is built:
+    ``model_copy`` runs no validator, and a stored cadence the read refuses leaves every schedule in its scope
+    unticked."""
+    host = _host(_Clock(_START))
+    stored = await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    daily = ScheduleCadence(kind="daily", at="06:00", time_zone="UTC")
+    for cadence, match in (
+        (daily.model_copy(update={"at": None}), "local time it is due at"),
+        (daily.model_copy(update={"at": "6am"}), "local time it is due at"),
+        (daily.model_copy(update={"time_zone": "Mars/Olympus"}), "IANA zone"),
+        (daily.model_copy(update={"kind": "deploy"}), "names no time"),
+    ):
+        with pytest.raises(ValidationError):
+            ScheduleCadence.model_validate(cadence.model_dump())
+        declaration = _declaration().model_copy(update={"cadence": cadence})
+        with pytest.raises(ValidationFailedError, match=match):
+            await schedule_create(
+                host, declaration.model_copy(update={"name": "another"}), TOYHOST_SCOPE, created_by="ops"
+            )
+        with pytest.raises(ValidationFailedError, match=match):
+            await schedule_update(host, declaration, TOYHOST_SCOPE, version=stored.version)
+    assert [schedule.declaration.name for schedule in await schedules_list(host, TOYHOST_SCOPE)] == ["nightly"]
 
 
 async def test_a_stored_watch_naming_a_measure_two_ways_reads_is_ticked_and_is_checked_at_the_pair() -> None:

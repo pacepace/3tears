@@ -710,7 +710,8 @@ _WATCH_CASES = [f"c{index}" for index in range(12)]
 
 
 def _watched(*, others: int = 0, store: DocumentStore | None = None) -> tuple[RegressionWatch, _RecordingSink]:
-    """Two completed runs of one contestant of :data:`NARROW`, the later one's cost up fivefold and its judged
+    """Two completed runs of one contestant of :data:`NARROW`, the later one's cost up about fivefold (each case its own
+    amount, since one move for every case on an unbounded measure is never called separated) and its judged
     transcript score down from 5 to 1, every judged score rated in agreement by a person (24 ratings, so the judge
     calibrates on this subject alone), beside ``others`` runs of :data:`OTHER`; and a watch on cost and the
     transcript; over ``store`` when one is given."""
@@ -734,7 +735,7 @@ def _watched(*, others: int = 0, store: DocumentStore | None = None) -> tuple[Re
                 scope_id=SCOPE,
                 subject_id=subject,
                 test_case_id=case,
-                cost_usd=cost + index * 0.0001,
+                cost_usd=cost + index * (0.0003 if run_id == "run-b" else 0.0001),
                 transcript_score=RubricScore(
                     dim=TRANSCRIPT_DIM_ID,
                     score=transcript,

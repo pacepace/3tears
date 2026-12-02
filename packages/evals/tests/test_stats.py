@@ -27,6 +27,7 @@ from threetears.evals.analysis.stats import (
     level_difference,
     paired_change,
     separation_p,
+    SeparationTest,
     separation_test,
     standard_error_of_mean,
     t_critical_two_sided,
@@ -521,6 +522,38 @@ class TestPairedChange:
 
         assert (verdict.label, verdict.p_value, verdict.significant) == ("not_separated", None, False)
         assert verdict.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE
+
+    def test_a_shift_whose_floats_round_differently_is_still_one_amount(self) -> None:
+        """Twelve cases at ``0.01 + 0.0001i`` moved to ``0.05 + 0.0001i``: every case moved by 0.04.
+
+        The sums round, so the shortest decimals of the floats differ (``0.050100000000000006``), and their exact
+        differences come out 6e-18 apart. That is rounding of the operands, not a spread: read as one, the t-test
+        called it separated at p = 8e-177.
+        """
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [0.05 + 0.0001 * i for i in range(12)]
+        verdict = paired_change(
+            baseline, current, min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=False
+        )
+
+        assert (verdict.label, verdict.p_value, verdict.significant) == ("not_separated", None, False)
+        assert verdict.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE
+
+    def test_a_small_spread_well_past_rounding_is_tested_as_a_spread(self) -> None:
+        """The same shift with one case moved a millionth more: a real spread, however small, reads by the t-test."""
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [0.05 + 0.0001 * i for i in range(12)]
+        current[5] += 1e-6
+        verdict = paired_change(
+            baseline, current, min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=False
+        )
+
+        assert verdict.not_separated_reason is None
+        assert verdict.p_value is not None
+
+    def test_values_equal_but_for_rounding_read_identical(self) -> None:
+        """``0.1 + 0.2`` against ``0.3`` on every case: no move at all, so p is 1, not a uniform move."""
+        assert separation_test([0.1 + 0.2] * 4, [0.3] * 4, paired=True) == SeparationTest(1.0, "identical")
 
     def test_misaligned_samples_are_a_pairing_bug_not_missing_data(self) -> None:
         with pytest.raises(ValueError, match="aligned"):

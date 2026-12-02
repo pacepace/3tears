@@ -182,7 +182,13 @@ from threetears.evals.ops.judge_profiles import (
     judge_profiles_record,
 )
 from threetears.evals.ops.label_queue import LabelItem, LabelQueue, LabelRecorded, label_queue_list, label_queue_rate
-from threetears.evals.ops.regressions import RegressionAlert, RegressionSink, RegressionWatch
+from threetears.evals.ops.regressions import (
+    RegressionAlert,
+    RegressionSink,
+    RegressionWatch,
+    UncheckedMeasure,
+    WatchReading,
+)
 from threetears.evals.ops.schedules import (
     ScheduleOutcome,
     ScheduleOutcomeKind,
@@ -255,7 +261,9 @@ __all__ = [
     "KindDeclaration",
     "ProfileDeclaration",
     "SweepableDeclaration",
+    "UncheckedMeasure",
     "UnresolvedLink",
+    "WatchReading",
     "campaign_export",
     "AnalystLimits",
     "EditorLimits",

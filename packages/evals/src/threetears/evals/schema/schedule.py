@@ -145,16 +145,27 @@ class ScheduleCadence(EvalDocumentModel, CoreShapeModel):
 
         :raises ValueError: As above.
         """
+        if (defect := self.defect()) is not None:
+            raise ValueError(defect)
+        return self
+
+    def defect(self) -> str | None:
+        """Why this cadence could not be read back, or None: a daily one without a valid time or zone, a deploy one
+        with a time.
+
+        The validator states it when a cadence is built, and a schedule's write path asks it again, because
+        ``model_copy`` runs no validator and a stored cadence the read refuses leaves its scope unticked.
+        """
         if self.kind == "daily":
             if self.at is None or _LOCAL_TIME.match(self.at) is None:
-                raise ValueError(f"a daily cadence names the local time it is due at as HH:MM, not {self.at!r}")
+                return f"a daily cadence names the local time it is due at as HH:MM, not {self.at!r}"
             try:
                 ZoneInfo(self.time_zone)
-            except (ZoneInfoNotFoundError, ValueError) as unknown:
-                raise ValueError(f"a daily cadence's time_zone is an IANA zone, not {self.time_zone!r}") from unknown
+            except ZoneInfoNotFoundError, ValueError:
+                return f"a daily cadence's time_zone is an IANA zone, not {self.time_zone!r}"
         elif self.at is not None:
-            raise ValueError("a deploy cadence is due at each deploy, so it names no time")
-        return self
+            return "a deploy cadence is due at each deploy, so it names no time"
+        return None
 
 
 class MeasureThreshold(EvalDocumentModel, CoreShapeModel):

@@ -101,14 +101,14 @@ class _RecordsResultReads(InMemoryDocumentStore):
         )
 
 
-def _results(run: EvalRun, *, cost: float, transcript: int) -> list[EvalResult]:
+def _results(run: EvalRun, *, cost: float, transcript: int, cost_per_case: float = 0.0001) -> list[EvalResult]:
     return [
         make_eval_result(
             id=f"{run.id}-{case}",
             eval_run_id=run.id,
             scope_id=_SCOPE,
             test_case_id=case,
-            cost_usd=cost + index * 0.0001,
+            cost_usd=cost + index * cost_per_case,
             transcript_score=RubricScore(
                 dim=TRANSCRIPT_DIM_ID,
                 score=transcript,
@@ -150,7 +150,8 @@ async def _drive(
     for result in _results(baseline, cost=0.01, transcript=5):
         off_loop(storage.save_eval_result, result)
     later = make_eval_run(id="run-b", scope_id=_SCOPE, test_case_ids=_CASES, created_at="2026-10-02T00:00:00Z")
-    declined = _results(later, cost=declined_cost, transcript=1)
+    # Each case moves its own amount: one move for every case on an unbounded measure is never called separated.
+    declined = _results(later, cost=declined_cost, transcript=1, cost_per_case=0.0003)
     if calibrate:
         # A person rates every result of both runs exactly as the judge scored it: 24 results, perfect agreement.
         for result in [*_results(baseline, cost=0.01, transcript=5), *declined]:

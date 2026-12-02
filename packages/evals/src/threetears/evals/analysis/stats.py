@@ -99,6 +99,11 @@ EQUIVALENCE_NEEDS_RANGE = (
 #: check's ``undecided_reason``) and its fingerprint and evidence digest read it: a new word here moves every stored
 #: campaign carrying it, and a host regenerates its reports for a wording change. A page rewords it at render time
 #: (:func:`~threetears.evals.analysis.report.words.reason_words`).
+#: How many units in the last place of the largest operand two exact values may differ by and still be one amount when
+#: the spread is decided: each float operand carries up to half a unit of rounding, a difference carries two such, and
+#: the arithmetic that made the operands (a sum, a mean) can add a little more. Far below any spread a reading means.
+_ROUNDING_ULPS: Final = 4
+
 UNIFORM_MOVE_NEEDS_RANGE = (
     "declare value_range on this measure for a uniform move to be tested: every case moved by the same amount, and "
     "with no declared range no test of a mean can call that separated (the exact sign-flip test asks whether the "
@@ -1463,8 +1468,11 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     Paired, every difference one amount: ``2 ** (1 - n)`` (:func:`_sign_flip_p`), or 1 when that amount is
     zero. Unpaired, each side constant: ``2 / C(n_a + n_b, n_a)`` (:func:`_constant_split_p`), or 1 when the
     two constants agree. Decided on exact values (:func:`exact_decimal`), so a float residue cannot pass for a
-    spread. The one detector of that pattern, shared by :func:`separation_test`, :func:`paired_change` and
-    :func:`level_difference`.
+    spread, and two values are one amount when they differ by no more than the rounding their operands carry
+    (:data:`_ROUNDING_ULPS` units in the last place of the largest operand): ``0.01 + 0.0001`` and ``0.05 + 0.0001``
+    are floats whose shortest decimals end ``...6`` apart, and the move is still one amount. A spread past that is a
+    spread, however small. The one detector of that pattern, shared by :func:`separation_test`,
+    :func:`paired_change` and :func:`level_difference`.
 
     **The p is a test of symmetry (or exchangeability), never of the mean**, and no verdict reads it as one
     (#597): a mean that did not move can still put every case on one side of zero (+1 four times in five, −4 the
@@ -1476,14 +1484,15 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     :param paired: Whether the two are one-to-one.
     :return: The exact p, or ``None`` when the values have spread and a t-test reads them.
     """
+    tolerance = _rounding_tolerance(a, b)
     if paired:
         diffs = [y - x for x, y in zip(a, b)]
-        if not _all_equal(diffs):
+        if not _all_equal(diffs, tolerance=tolerance):
             return None
-        return 1.0 if diffs[0] == 0 else _sign_flip_p(len(diffs))
-    if not (_all_equal(a) and _all_equal(b)):
+        return 1.0 if _all_equal([Fraction(0), *diffs], tolerance=tolerance) else _sign_flip_p(len(diffs))
+    if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
-    return 1.0 if a[0] == b[0] else _constant_split_p(len(a), len(b))
+    return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
 
 
 def contrast_samples(
@@ -2801,8 +2810,21 @@ class LevelDifference(NamedTuple):
     not_separated_reason: str | None = None
 
 
-def _all_equal(values: Sequence[float | Fraction]) -> bool:
-    return all(value == values[0] for value in values)
+def _all_equal(values: Sequence[float | Fraction], *, tolerance: Fraction = Fraction(0)) -> bool:
+    """Whether every value is the first, to within ``tolerance``."""
+    first = Fraction(values[0])
+    return all(abs(Fraction(value) - first) <= tolerance for value in values)
+
+
+def _rounding_tolerance(*samples: Sequence[Fraction]) -> Fraction:
+    """How far apart two exact values of these samples, or two differences of them, may be and still be one amount.
+
+    Each operand came out of float arithmetic and carries up to half a unit in its last place, and a difference of two
+    carries both, so :data:`_ROUNDING_ULPS` units in the last place of the largest operand bounds what rounding alone
+    can put between them, with room for the arithmetic that made the operands.
+    """
+    largest = max((abs(float(value)) for sample in samples for value in sample), default=0.0)
+    return Fraction(_ROUNDING_ULPS * math.ulp(largest))
 
 
 def level_difference[Case: Hashable](

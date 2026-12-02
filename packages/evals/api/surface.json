@@ -7573,7 +7573,7 @@
     },
     "threetears.evals.ops.ScheduleOutcome": {
       "kind": "model",
-      "signature": "ScheduleOutcome(scope_id: str, schedule_id: str | None = None, schedule_name: str | None = None, schedule_version: int | None = None, slot: str | None = None, outcome: ScheduleOutcomeKind, reason: str, launch_id: str | None = None, run_ids: list[str] = list())",
+      "signature": "ScheduleOutcome(scope_id: str, schedule_id: str | None = None, schedule_name: str | None = None, schedule_version: int | None = None, slot: str | None = None, outcome: ScheduleOutcomeKind, reason: str, launch_id: str | None = None, run_ids: list[str] = list(), unchecked: list[UncheckedMeasure] = list())",
       "tier": "host-contract"
     },
     "threetears.evals.ops.ScheduleOutcomeKind": {
@@ -7721,6 +7721,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.ops.UncheckedMeasure": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.ops.UndescribableArmsLine": {
       "kind": "model",
       "signature": "",
@@ -7742,6 +7747,11 @@
       "tier": "provisional"
     },
     "threetears.evals.ops.UnresolvedLink": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.ops.WatchReading": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"
