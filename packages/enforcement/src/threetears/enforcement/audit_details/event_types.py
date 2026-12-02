@@ -55,7 +55,16 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from threetears.enforcement.common import callee_names, dotted, iter_python_files, parse_python_path
+from threetears.enforcement.common import (
+    callee_names,
+    dotted,
+    import_bindings,
+    import_entries,
+    iter_python_files,
+    module_name,
+    module_string_constants,
+    parse_python_path,
+)
 from threetears.enforcement.common.scan_cache import CACHE_DIRECTORY, file_facts
 
 __all__ = [
@@ -114,8 +123,17 @@ def source_module(tree: ast.Module, *, name: str, is_package: bool = False) -> S
         is_package=is_package,
         tree=tree,
         chains=_enclosing_functions(tree),
-        constants=_module_constants(tree),
-        imports=_module_imports(tree, name=name, is_package=is_package),
+        constants=dict(module_string_constants(tree)),
+        imports=import_bindings(
+            (
+                entry
+                for statement in tree.body
+                if isinstance(statement, ast.Import | ast.ImportFrom)
+                for entry in import_entries(statement)
+            ),
+            importer=name,
+            is_package=is_package,
+        ),
         methods=frozenset(
             id(item)
             for node in ast.walk(tree)
@@ -124,23 +142,6 @@ def source_module(tree: ast.Module, *, name: str, is_package: bool = False) -> S
             if isinstance(item, FunctionNode)
         ),
     )
-
-
-def module_name(path: Path, root: Path) -> tuple[str, bool]:
-    """the dotted module name a file has under its source root.
-
-    :param path: the ``.py`` file
-    :ptype path: Path
-    :param root: the source root it sits under
-    :ptype root: Path
-    :return: ``(dotted name, is_package)``
-    :rtype: tuple[str, bool]
-    """
-    parts = list(path.relative_to(root).with_suffix("").parts)
-    is_package = parts[-1] == "__init__"
-    if is_package:
-        parts = parts[:-1]
-    return ".".join(parts), is_package
 
 
 @dataclass(frozen=True)
@@ -691,119 +692,6 @@ def _stores(function: FunctionNode, name: str) -> bool:
         for statement in function.body
         for node in ast.walk(statement)
     )
-
-
-def _module_constants(tree: ast.Module) -> dict[str, str]:
-    """names bound exactly once at module level, to a ``str`` literal.
-
-    :param tree: the parsed module
-    :ptype tree: ast.Module
-    :return: name -> value
-    :rtype: dict[str, str]
-    """
-    bindings: dict[str, int] = {}
-    literal: dict[str, str] = {}
-    for statement in tree.body:
-        for name in _bound_names(statement):
-            bindings[name] = bindings.get(name, 0) + 1
-        target, value = _single_assignment(statement)
-        if target is not None and isinstance(value, ast.Constant) and isinstance(value.value, str):
-            literal[target] = value.value
-    rebound_globally = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
-    return {name: value for name, value in literal.items() if bindings.get(name) == 1 and name not in rebound_globally}
-
-
-def _single_assignment(statement: ast.stmt) -> tuple[str | None, ast.expr | None]:
-    """the name and value of ``NAME = value`` / ``NAME: T = value``, else nothing.
-
-    :param statement: a module-level statement
-    :ptype statement: ast.stmt
-    :return: ``(name, value)`` or ``(None, None)``
-    :rtype: tuple[str | None, ast.expr | None]
-    """
-    result: tuple[str | None, ast.expr | None] = (None, None)
-    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
-        result = (statement.targets[0].id, statement.value)
-    elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
-        result = (statement.target.id, statement.value)
-    return result
-
-
-def _bound_names(statement: ast.stmt) -> Iterable[str]:
-    """every name one module-level statement binds, at any depth of that statement.
-
-    a conditional or ``try`` binding counts: a name bound on two paths is bound twice.
-
-    :param statement: a module-level statement
-    :ptype statement: ast.stmt
-    :return: the bound names, with repeats
-    :rtype: Iterable[str]
-    """
-    names: list[str] = []
-    for node in ast.walk(statement):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            names.append(node.id)
-        elif isinstance(node, ast.alias):
-            names.append((node.asname or node.name).split(".")[0])
-        elif isinstance(node, FunctionNode | ast.ClassDef) and node is statement:
-            names.append(node.name)
-    if isinstance(statement, FunctionNode | ast.ClassDef):
-        # a function body's own assignments are its locals, not module bindings.
-        names = [statement.name]
-    return names
-
-
-def _module_imports(tree: ast.Module, *, name: str, is_package: bool) -> dict[str, tuple[str, str | None]]:
-    """module-level import aliases, resolved to absolute module names.
-
-    :param tree: the parsed module
-    :ptype tree: ast.Module
-    :param name: the module's dotted name, the base of a relative import
-    :ptype name: str
-    :param is_package: whether the module is a package ``__init__``
-    :ptype is_package: bool
-    :return: alias -> ``(module, member)``
-    :rtype: dict[str, tuple[str, str | None]]
-    """
-    imports: dict[str, tuple[str, str | None]] = {}
-    for statement in tree.body:
-        if isinstance(statement, ast.Import):
-            for alias in statement.names:
-                if alias.asname is not None:
-                    imports[alias.asname] = (alias.name, None)
-                else:
-                    first = alias.name.split(".")[0]
-                    imports[first] = (first, None)
-        elif isinstance(statement, ast.ImportFrom):
-            source = _absolute(statement, name=name, is_package=is_package)
-            if source is None:
-                continue
-            for alias in statement.names:
-                imports[alias.asname or alias.name] = (source, alias.name)
-    return imports
-
-
-def _absolute(statement: ast.ImportFrom, *, name: str, is_package: bool) -> str | None:
-    """the absolute module a ``from ... import`` names.
-
-    :param statement: the import
-    :ptype statement: ast.ImportFrom
-    :param name: the importing module's dotted name
-    :ptype name: str
-    :param is_package: whether the importing module is a package ``__init__``
-    :ptype is_package: bool
-    :return: the absolute module name, or ``None`` when the relative import climbs past the root
-    :rtype: str | None
-    """
-    if statement.level == 0:
-        return statement.module
-    parts = name.split(".") if name else []
-    base = parts if is_package else parts[:-1]
-    climb = statement.level - 1
-    if climb > len(base):
-        return None
-    anchor = base[: len(base) - climb]
-    return ".".join([*anchor, statement.module] if statement.module else anchor)
 
 
 def _enclosing_functions(tree: ast.Module) -> dict[int, tuple[FunctionNode, ...]]:

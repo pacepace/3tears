@@ -151,6 +151,15 @@ cf1fb6585 plus the search extract fix, #1306) now, before a release carries #130
 moves search, interfaces, observe and models from PyPI 0.77.0 to that one git commit and replaces `media-contracts`
 with `interfaces`. In the same answer the owner agreed to push the 2026-11-24 rulings onto #1305's branch.
 
+**2026-12-01.** Merging the open-PR batch (#1284, #1170, #1305, #1345, #1347, #1354, #1342, #1323) while develop
+awaits the v0.97.0 bump: a PR in that batch may merge with `gh pr merge --merge --admin` when its only failures are
+`test_api_growth_requires_a_minor_bump` (the pending version bump) and the same known runner flakes already seen that
+day (TransactionTooOldError in test_append_only_writes, test_bytecode_check on GitHub runners, and the loop-timing /
+off-loop / stage-speed / claim-cost / publish-cost tests), in code the PR does not change, each failure listed on the
+PR before it merges. Any other failure goes back to the owner. The owner was explicit that this is temporary, until
+the timing tests are improved (#1374), and that an agent never decides on its own that a timing test can be skipped:
+outside this batch, ask every time.
+
 **2026-11-29.** On the four test seams Hearsay reported (sign-in values, the evals engine's clock and ids, the log
 formatter's stamp, the breaker registry's fingerprint key), asked whether to file them as issues, the owner said:
 "Don't file just fix, using subagents". Plan: `build-plan-test-seams.md`; the evals seams ride the evals line on

@@ -41,6 +41,35 @@ to the input rate overcounted cache reads and undercounted cache writes. (#1315)
 
 **Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
 
+### enforcement: a gate that no erasure path deletes audit rows
+
+**Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
+`run_audit_row_deletes_enforcement`, `find_audit_row_delete_violations`, `collect_audit_row_deletes`, `AuditRowDelete`,
+`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`, `is_delete_shaped`), run over every package by
+`tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`. It fails, naming the file, line and function,
+when any function but `prune_audit_events` deletes from `audit_events` (a `DELETE FROM` or `TRUNCATE` in SQL text, or
+a keyed delete helper naming the table, literally or through a module-level constant), and when a function on an
+erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, their callers, and what any of those call,
+resolved through imports) refers to `prune_audit_events`. `AuditRowDeletesConfig` refuses a `delete_helpers` name
+`is_delete_shaped` does not accept, since the walker reads only calls so named. Erasure anonymizes audit rows and never
+deletes them; the norm in `security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a
+consumer.
+
+**Added:** `threetears.enforcement.common.module_name`, `import_entries`, `import_bindings` and
+`module_string_constants`: how a scanned file reads as a module (its dotted name, its imports made absolute, its
+module-level string constants), shared by `audit_details` and `audit_row_deletes` instead of restated in each.
+`threetears.enforcement.audit_details.event_types.module_name` is the same function, re-exported.
+
+### core: the pool start's retry rule is public
+
+**Added:** `threetears.core.utils.is_retryable_connect_error(error) -> bool`, the rule
+`create_pool_with_startup_timeout` retries a failed connect by (it was the private `_is_retryable`): a timed-out,
+refused or dropped connect, a server starting, shutting down or out of connections or memory, and a resolver's
+`EAI_AGAIN` are retried; a wrong password, a missing database, a certificate that does not verify and a name that does
+not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded` to retry a single connect by the same
+rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
+retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
+
 ### core: speed tests bound work done, not the host's load (#1374)
 
 **Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
