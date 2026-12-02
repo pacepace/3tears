@@ -138,7 +138,7 @@ the Direction entry it points at.
 | norm lives in `security-model.md` § Direction (a session token carries identity only) | Critic | — | janitor | see the Direction entry |
 | norm lives in `security-model.md` § Direction (an admin grants only what they hold at every scope) | Critic | — | janitor | see the Direction entry |
 | norm lives in `security-model.md` § Direction (an unowned namespace matches no caller) | Test | `packages/agent/acl/tests/unit/test_evaluation.py`, `tests/enforcement/test_namespace_owner_is_always_carried.py` | janitor | see the Direction entry |
-| norm lives in `security-model.md` § Direction (erasure never deletes audit rows; in-transition, pacepace/3tears#1313) | Critic | — (gate tracked in pacepace/3tears#1313) | janitor | see the Direction entry |
+| norm lives in `security-model.md` § Direction (erasure never deletes audit rows) | Test | `tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py` | janitor | see the Direction entry |
 | norm lives in `security-model.md` § Direction (tool-pod identity from a verified token) | Critic | — | janitor | see the Direction entry |
 | norm lives in `security-model.md` § Direction (the SSRF check on every request; in-transition, pacepace/3tears#1314) | Test | `packages/scrape/tests/test_private_hosts.py` (httpx paths; browser paths tracked in pacepace/3tears#1314) | janitor | see the Direction entry |
 | norm lives in `security-model.md` § Direction (secrets by reference, never by value) | Critic | — | janitor | see the Direction entry |
