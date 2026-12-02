@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-evals"
-version = "0.97.0"
+version = "0.96.3"
 description = "Evaluate LLM-backed products: campaigns over levers, judged and code-graded trials, cost and latency accounting, and analysis reports"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -29,7 +29,7 @@ dependencies = [
     "pydantic>=2.0",
     # The SQLite store's statements are the family's shared keyed builders (`threetears.interfaces.keyed`): the one
     # 3tears package evals depends on, and it depends on nothing (owner ruling 2026-11-11).
-    "3tears-interfaces>=0.97.0,<0.98.0",
+    "3tears-interfaces>=0.96.0,<0.97.0",
 ]
 
 [project.optional-dependencies]
