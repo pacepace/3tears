@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: speed tests bound work done, not the host's load (#1374)
+
+**Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
+from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
+`best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
+work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
+awaitable run before each run of the pair.
+
+**Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
+
+- `test_shared_arrow_publish_cost`: the publish, at N and 10N parts, and its bare write, on the publishing thread's
+  own CPU clock (it runs wholly on that thread), never "could not measure".
+- `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
+  runs a side turn about; a host paging to disk no longer leaves it unmeasured.
+- `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
+  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
+  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
+- `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
+  neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
+
 ### web: @3tears/web-suggest, suggestions while typing (a pre-release)
 
 **Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
