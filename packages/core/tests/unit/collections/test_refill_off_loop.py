@@ -373,13 +373,10 @@ class TestTheLoopRunsWhileARealSizeRefillIsRead:
         # the old steps timed off the loop: the measurement is the test's own work, not the refill's
         one_pass, statements = await asyncio.to_thread(_coerce_steps, hub)
         # the old refill coerced each page (about 10,000 rows) in one stretch on the loop, and freed its rows there:
-        # held 70-75 ms a turn (a 10-core Apple host, 2026-11-16), all of a statement's steps. A quarter of them is a
-        # step back onto the loop; 5 ms at the least, a GIL switch interval. Held is counted in CPU, the loop's turn or
-        # the thread it waited on (cpu_gaps_while): a host's load lengthens the wall time of a gap, never what the
-        # process spent in it. What is left is no step of the refill's: a 12 MB reply made text in one C call, its
-        # pages faulted in (3-9 ms on a Linux host, 2026-12-02), and the fake bus's map merged every 4,096 puts (1-2 ms);
-        # a page's rows freed on the loop (3-6.5 ms) is the counted test's above, never this bound's
-        bound = max(0.005, one_pass / statements / 4)
+        # held 70-75 ms a turn (a 10-core Apple host, 2026-11-16). Whatever a page's size, the refill holds the loop no
+        # longer than a GIL switch interval, 5 ms. Held is counted in CPU, the loop's turn or the thread it waited on
+        # (cpu_gaps_while): a host's load lengthens the wall time of a gap, never what the process spent in it
+        bound = 0.005
         wall, held = longest_hold(await _refill_gaps(hub, kept))
         assert kept and all(written == _REAL for written in kept)
         assert held < bound, (

@@ -238,11 +238,12 @@ async def _settled(instances: int, *, advancing: bool) -> list[Gap]:
     instances of the table (``advancing``: switched on), ends; each row holding 40 columns more than its key, held by
     its enrollment alone.
 
-    The rows the transaction holds are frozen out of the garbage collector's reach for the window: an advancing
-    settle builds a change record a key, on its thread, and the collections that allocation sets off walk the heap
-    with the GIL held, 10-25 ms here over these rows (CPython 3.14's increments of the old generation, 2026-11-16).
-    That walk is the runtime's, sized by the process's heap, wherever the allocation runs; what this measures is
-    the settle's own hold."""
+    The collector is held for the window, as the other off-loop tests hold it and a serving process holds it through
+    a refresh (``collector_held``): an advancing settle builds a change record a key, on its thread, and the
+    collections that allocation sets off walk the heap with the GIL held, 10-25 ms here over these rows (CPython
+    3.14's increments of the old generation, 2026-11-16), and 35-45 ms with the rows frozen out of its reach, the
+    walk of the records themselves (2026-12-02). That walk is the runtime's, sized by the process's heap, wherever the
+    allocation runs; what this measures is the settle's own hold."""
     registry = _registry(_Source() if advancing else None)
     collections = [_collection(registry, advancing=advancing) for _ in range(instances)]
     transaction = CallerTransaction(_Conn())
@@ -250,11 +251,12 @@ async def _settled(instances: int, *, advancing: bool) -> list[Gap]:
     # the rows made on a thread, enrolled on the loop in one call: made on the loop they held one turn 0.5-0.75 s,
     # the loop-stall guard's red (2026-11-30)
     transaction.enroll_all(await asyncio.to_thread(_enrollments, collections, _REAL, width=40))
-    gc.freeze()
+    await asyncio.to_thread(gc.collect)
+    gc.disable()
     try:
         return await cpu_gaps_while(lambda: transaction.__aexit__(None, None, None))
     finally:
-        gc.unfreeze()
+        gc.enable()
 
 
 @pytest.mark.loop_timing

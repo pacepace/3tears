@@ -311,12 +311,10 @@ class TestTheLoopRunsWhileARealSizeKeyedReadIsRead:
         await _keyed_read(hub.proxy())
         one_pass, statements = await asyncio.to_thread(_read_steps, hub)
         # the old reads ran these steps on the loop, each reply's (up to 10 MB) in one stretch: held 190-215 ms (a
-        # 10-core Apple host, 2026-11-16), all of a statement's steps. A quarter of them is a step back onto the loop;
-        # 5 ms at the least, a GIL switch interval. Held is counted in CPU, the loop's turn or the thread it waited on
-        # (cpu_gaps_while): a host's load lengthens the wall time of a gap, never what the process spent in it. What
-        # is left is each reply made text in one C call before its decode takes a turn, its 12 MB of pages faulted in
-        # (3-9 ms on a Linux host, 2026-12-02)
-        bound = max(0.005, one_pass / statements / 4)
+        # 10-core Apple host, 2026-11-16). Whatever a reply's size, the reads hold the loop no longer than a GIL switch
+        # interval, 5 ms. Held is counted in CPU, the loop's turn or the thread it waited on (cpu_gaps_while): a host's
+        # load lengthens the wall time of a gap, never what the process spent in it
+        bound = 0.005
         wall, held = longest_hold(await _read_gaps(hub, kept))
         assert kept and all(len(read.rows) == _REAL for read in kept)
         assert held < bound, (
