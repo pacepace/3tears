@@ -204,6 +204,34 @@ async def _fetch_without_a_password(**driver_kwargs: Any) -> None:
         await driver.close()
 
 
+def _signals_its_close(conn: MagicMock) -> threading.Event:
+    """an event ``conn``'s ``close`` sets, on whichever thread calls it.
+
+    the GC-time drain runs on the thread whose collection frees the driver. a bridge worker's
+    collection can free it first, so the close lands on that thread after the test's own
+    ``gc.collect()`` has returned: a test waits on this event rather than asserting at once.
+
+    :param conn: a connection mock from :func:`_build_mock_connection`
+    :ptype conn: MagicMock
+    :return: the event, set by the first close
+    :rtype: threading.Event
+    """
+    closed = threading.Event()
+    conn.close.side_effect = lambda *args, **kwargs: closed.set()
+    return closed
+
+
+async def _wait_for(closed: threading.Event) -> None:
+    """wait, off the loop thread, until ``closed`` is set; fail if the drain never runs.
+
+    :param closed: an event from :func:`_signals_its_close`
+    :ptype closed: threading.Event
+    :return: nothing
+    :rtype: None
+    """
+    assert await asyncio.to_thread(closed.wait, 10.0), "the driver was collected but its cached connection never closed"
+
+
 async def _cache_both(driver: RedshiftDriver, first: MagicMock, second: MagicMock) -> None:
     """put two connections in ``driver``'s cache the way production does: two concurrent queries.
 
@@ -348,8 +376,10 @@ class TestConstruction:
             driver = RedshiftDriver(redshift_config)
             await driver.fetch("SELECT 1")
         conn.close.assert_not_called()
+        closed = _signals_its_close(conn)
         del driver
         gc.collect()
+        await _wait_for(closed)
         conn.close.assert_called_once()
 
     @pytest.mark.asyncio
@@ -369,14 +399,11 @@ class TestConstruction:
         c1 = _build_mock_connection()
         c2 = _build_mock_connection()
         await _cache_both(driver, c1, c2)
+        c1_closed, c2_closed = _signals_its_close(c1), _signals_its_close(c2)
         del driver
         gc.collect()
-        # a collection a bridge worker starts can free the driver first, and the drain then runs
-        # on that thread: one run asserted between its two closes, 2 ms before the second
-        for _ in range(500):
-            if c1.close.called and c2.close.called:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_for(c1_closed)
+        await _wait_for(c2_closed)
         c1.close.assert_called_once()
         c2.close.assert_called_once()
 
