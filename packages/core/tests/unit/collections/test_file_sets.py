@@ -1,0 +1,524 @@
+"""file sets for the browser (:mod:`threetears.core.collections.file_sets`): what a browser rebuilds from the files is
+what the rows are, bundles and fulls equal the singles they merge, a full lands at its share and not before, a version
+is written once however many writers, nothing is ever deleted, and the bytes are the browser's format.
+
+The browser's merge is modelled here in plain Python (:func:`_apply`, :func:`_combine`), the rule SDK ``merge.ts``
+states, so the writer's Arrow merges are checked against an independent reading of the same rule.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+import pytest
+
+from threetears.core.collections.file_sets import (
+    FileSetSpec,
+    FileSetTable,
+    FileSetVersion,
+    FileSetWriter,
+    live_files,
+)
+from threetears.core.process_workers import ProcessWorkers
+from threetears.core.shared_arrow import SharedArrowStore
+
+_COUNTS = pa.schema(
+    [
+        pa.field("race_id", pa.string(), nullable=False),
+        pa.field("county", pa.int32(), nullable=False),
+        pa.field("votes", pa.int64()),
+        pa.field("pct", pa.float64()),
+        pa.field("name", pa.string()),
+    ]
+)
+_SNAPS = pa.schema(
+    [
+        pa.field("race_id", pa.string(), nullable=False),
+        pa.field("ts", pa.int64(), nullable=False),
+        pa.field("winner", pa.string()),
+        pa.field("votes", pa.int64()),
+    ]
+)
+_TABLES = {
+    "counts": FileSetTable(schema=_COUNTS, key=("race_id", "county"), kind="newest"),
+    "snaps": FileSetTable(schema=_SNAPS, key=("race_id", "ts"), kind="sequence", order="ts"),
+}
+_KEYS = {"counts": ("race_id", "county"), "snaps": ("race_id", "ts")}
+
+Rows = dict[tuple[Any, ...], dict[str, Any]]
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    made = tmp_path / "volume"
+    made.mkdir()
+    return made
+
+
+@pytest.fixture
+async def writer(tmp_path: Path, root: Path) -> AsyncIterator[FileSetWriter]:
+    workers = ProcessWorkers(workers=2, name="test file sets")
+    store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
+    try:
+        yield FileSetWriter(root, workers=workers, handoff=store)
+    finally:
+        await workers.close()
+
+
+def _spec(set_name: str, **tiering: Any) -> FileSetSpec:
+    return FileSetSpec(set_name=set_name, cut="TX", tables=_TABLES, **tiering)
+
+
+def _table(rows: Rows, schema: pa.Schema) -> pa.Table:
+    return pa.Table.from_pylist(list(rows.values()), schema=schema)
+
+
+def _keys_table(keys: list[tuple[Any, ...]], name: str) -> pa.Table:
+    schema = pa.schema([_TABLES[name].schema.field(column) for column in _KEYS[name]])
+    return pa.Table.from_pylist([dict(zip(_KEYS[name], key, strict=True)) for key in keys], schema=schema)
+
+
+class _Night:
+    """a seeded sequence of versions: each one's rows written and keys deleted, and the truth after it."""
+
+    def __init__(self, seed: int, *, races: int = 6, counties: int = 8) -> None:
+        self.random = random.Random(seed)
+        self.races = [f"r{n:02d}" for n in range(races)]
+        self.counties = counties
+        self.truth: dict[str, Rows] = {"counts": {}, "snaps": {}}
+        self.clock = 0
+        for race in self.races:
+            for county in range(counties):
+                self.truth["counts"][(race, county)] = self._count(race, county)
+            self._snapshot(self.truth["snaps"], race)
+
+    def _count(self, race: str, county: int) -> dict[str, Any]:
+        votes = self.random.randrange(10_000)
+        return {"race_id": race, "county": county, "votes": votes, "pct": votes / 10_000, "name": f"c{county}"}
+
+    def _snapshot(self, into: Rows, race: str) -> None:
+        self.clock += 1
+        into[(race, self.clock)] = {"race_id": race, "ts": self.clock, "winner": None, "votes": self.clock * 7}
+
+    def step(self) -> tuple[dict[str, pa.Table], dict[str, pa.Table]]:
+        """one version: some counts rewritten or added, some deleted; new snapshots, an old one rewritten (a call),
+        one deleted."""
+        written: dict[str, Rows] = {"counts": {}, "snaps": {}}
+        deleted: dict[str, list[tuple[Any, ...]]] = {"counts": [], "snaps": []}
+        for _ in range(self.random.randrange(1, 6)):
+            race, county = self.random.choice(self.races), self.random.randrange(self.counties + 3)
+            written["counts"][(race, county)] = self._count(race, county)
+        held = [key for key in self.truth["counts"] if key not in written["counts"]]
+        for key in self.random.sample(held, k=min(len(held), self.random.randrange(0, 3))):
+            deleted["counts"].append(key)
+        for race in self.random.sample(self.races, k=2):
+            self._snapshot(written["snaps"], race)
+        old = [key for key in self.truth["snaps"] if key not in written["snaps"]]
+        called = self.random.choice(old)
+        written["snaps"][called] = {**self.truth["snaps"][called], "winner": "called"}
+        gone = self.random.choice([key for key in old if key != called])
+        deleted["snaps"].append(gone)
+        for name in ("counts", "snaps"):
+            self.truth[name].update(written[name])
+            for key in deleted[name]:
+                self.truth[name].pop(key, None)
+        rows = {name: _table(written[name], _TABLES[name].schema) for name in written}
+        deletes = {name: _keys_table(deleted[name], name) for name in deleted if deleted[name]}
+        return rows, deletes
+
+    def tables(self) -> dict[str, pa.Table]:
+        return {name: _table(self.truth[name], _TABLES[name].schema) for name in self.truth}
+
+
+def _keyed(rows: pa.Table, name: str) -> Rows:
+    return {tuple(row[column] for column in _KEYS[name]): row for row in rows.to_pylist()}
+
+
+def _apply(held: dict[str, Rows], delta: dict[str, pa.Table]) -> None:
+    """``merge.ts``' ``applyDelta``, in Python: a row replaces its key's, a marker removes it."""
+    for name, rows in delta.items():
+        for key, row in _keyed(rows, name).items():
+            if row.pop("_deleted"):
+                held[name].pop(key, None)
+            else:
+                held[name][key] = row
+
+
+def _combine(files: list[dict[str, pa.Table]]) -> dict[str, Rows]:
+    """``merge.ts``' ``combineDeltas`` over several files, in Python: newest row per key, markers kept."""
+    out: dict[str, Rows] = {}
+    for delta in files:
+        for name, rows in delta.items():
+            out.setdefault(name, {}).update(_keyed(rows, name))
+    return out
+
+
+def _held(full: dict[str, pa.Table]) -> dict[str, Rows]:
+    return {name: _keyed(rows, name) for name, rows in full.items()}
+
+
+def _files(root: Path, spec: FileSetSpec) -> Path:
+    return root / ".file-sets" / spec.set_name / spec.cut
+
+
+def _read(root: Path, spec: FileSetSpec, entry: Any) -> dict[str, pa.Table]:
+    """a file's tables, read as ``catchUp.ts``' ``readTables`` reads them: stream after stream, each by its ``table``."""
+    whole = (_files(root, spec) / entry["name"]).read_bytes()
+    reader = pa.BufferReader(whole)
+    tables = {}
+    while reader.tell() < len(whole):
+        table = pa_ipc.open_stream(reader).read_all()
+        tables[table.schema.metadata[b"table"].decode()] = table
+    return tables
+
+
+async def _night(writer: FileSetWriter, spec: FileSetSpec, night: _Night, versions: int) -> list[FileSetVersion]:
+    records = [await writer.write_full(spec, 0, night.tables())]
+    for version in range(1, versions + 1):
+        rows, deletes = night.step()
+        records.append(await writer.write_version(spec, version, rows, deletes))
+    return records
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+async def test_a_full_and_every_delta_after_it_rebuild_the_rows(writer: FileSetWriter, root: Path, seed: int) -> None:
+    """full(v0) + d(v1..vn), applied as the browser does, equals a full written from scratch at vn: both kinds, with
+    deletes, and an old snapshot rewritten inside the sequence table every version."""
+    spec = _spec("chain", fan_out=4, full_share=1e9)
+    night = _Night(seed)
+    records = await _night(writer, spec, night, 14)
+    held = _held(_read(root, spec, records[0].written[0]))
+    for record in records[1:]:
+        (delta,) = [entry for entry in record.written if entry["kind"] == "d"]
+        _apply(held, _read(root, spec, delta))
+    scratch = _spec("scratch")
+    fresh = await writer.write_full(scratch, 14, night.tables())
+    assert held == _held(_read(root, scratch, fresh.written[0])) == night.truth
+    # the same through the writer's own merges: the bundles it combined, then the singles after the last one
+    held = _held(_read(root, spec, records[0].written[0]))
+    bundles = [entry for record in records for entry in record.written if entry["kind"] == "b1"]
+    assert bundles
+    for bundle in bundles:
+        _apply(held, _read(root, spec, bundle))
+    for record in records[int(bundles[-1]["to"]) + 1 :]:
+        _apply(held, _read(root, spec, record.written[0]))
+    assert held == night.truth
+    # and a full the writer rebuilt by merge, a version at a time on a second night of the same seed
+    merged = _spec("merged", full_share=1e-9)
+    again = _Night(seed)
+    rebuilt = await _night(writer, merged, again, 14)
+    last = [entry for entry in rebuilt[-1].written if entry["kind"] == "full"]
+    assert len(last) == 1
+    assert _held(_read(root, merged, last[0])) == again.truth == night.truth
+
+
+async def test_bundles_equal_their_singles_merged(writer: FileSetWriter, root: Path) -> None:
+    """every bundle holds its group's singles combined, markers kept; a second-level bundle its first-level ones'."""
+    spec = _spec("bundles", fan_out=3, levels=2, full_share=1e9)
+    records = await _night(writer, spec, _Night(7), 18)
+    written = [entry for record in records for entry in record.written]
+    singles = {(entry["from"], entry["to"]): entry for entry in written if entry["kind"] == "d"}
+    firsts = [entry for entry in written if entry["kind"] == "b1"]
+    seconds = [entry for entry in written if entry["kind"] == "b2"]
+    assert len(firsts) == 6
+    assert len(seconds) == 2
+    order = sorted(singles, key=lambda span: int(span[0]))
+    for bundle, below in [(entry, "d") for entry in firsts] + [(entry, "b1") for entry in seconds]:
+        pool = singles if below == "d" else {(entry["from"], entry["to"]): entry for entry in firsts}
+        group = [
+            pool[span]
+            for span in sorted(pool, key=lambda span: int(span[0]))
+            if int(bundle["from"]) <= int(span[0]) and int(span[1]) <= int(bundle["to"])
+        ]
+        assert len(group) == 3
+        assert group[0]["from"] == bundle["from"] and group[-1]["to"] == bundle["to"]
+        expected = _combine([_read(root, spec, entry) for entry in group])
+        got = {name: _keyed(rows, name) for name, rows in _read(root, spec, bundle).items()}
+        assert got == expected
+    assert order[0] == ("0", "1")
+
+
+async def test_a_full_lands_at_its_share_of_the_last_full_and_not_before(writer: FileSetWriter, root: Path) -> None:
+    """a new full exactly when the singles since the last full reach half its bytes; merged, it equals the truth."""
+    spec = _spec("threshold", fan_out=4)
+    night = _Night(11, races=20, counties=20)
+    records = await _night(writer, spec, night, 40)
+    full_bytes = int(records[0].written[0]["bytes"])
+    since = 0
+    merged = 0
+    for record in records[1:]:
+        (delta,) = [entry for entry in record.written if entry["kind"] == "d"]
+        since += int(delta["bytes"])
+        fulls = [entry for entry in record.written if entry["kind"] == "full"]
+        if since >= 0.5 * full_bytes:
+            assert len(fulls) == 1, f"version {record.version}: {since} bytes since a {full_bytes}-byte full"
+            assert record.live["files"] == [fulls[0]]
+            full_bytes, since = int(fulls[0]["bytes"]), 0
+            merged += 1
+        else:
+            assert not fulls, f"version {record.version}: a full at {since} of {full_bytes} bytes"
+            assert record.live["files"][0]["kind"] == "full"
+    assert merged >= 2
+    last_full = [entry for record in records for entry in record.written if entry["kind"] == "full"][-1]
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None
+    held = _held(_read(root, spec, last_full))
+    for entry in live["files"][1:]:
+        if entry["kind"] == "d":
+            _apply(held, _read(root, spec, entry))
+    assert held == night.truth
+
+
+async def test_two_writers_of_one_version_leave_one_copy(tmp_path: Path, root: Path) -> None:
+    """two replicas writing the same version side by side, then again: one file a name, one record, both answered
+    with it, and no temporary file left."""
+    workers = ProcessWorkers(workers=2, name="test file sets twice")
+    first = FileSetWriter(root, workers=workers, handoff=SharedArrowStore(tmp_path / "shm-a", max_bytes=1 << 30))
+    second = FileSetWriter(root, workers=workers, handoff=SharedArrowStore(tmp_path / "shm-b", max_bytes=1 << 30))
+    try:
+        spec = _spec("twice", fan_out=2, full_share=1e9)
+        night = _Night(5)
+        tables = night.tables()
+        made = await asyncio.gather(first.write_full(spec, 0, tables), second.write_full(spec, 0, tables))
+        assert made[0] == made[1]
+        for version in (1, 2):
+            rows, deletes = night.step()
+            answers = await asyncio.gather(
+                first.write_version(spec, version, rows, deletes), second.write_version(spec, version, rows, deletes)
+            )
+            again = await first.write_version(spec, version, rows, deletes)
+            assert answers[0] == answers[1] == again
+    finally:
+        await workers.close()
+    files = sorted(str(path.relative_to(_files(root, spec))) for path in _files(root, spec).rglob("*"))
+    assert [name for name in files if name.endswith(".partial") or "/." in f"/{name}"] == []
+    assert sorted(name for name in files if name.endswith(".arrow")) == [
+        "b1/0-2.arrow",
+        "d/0-1.arrow",
+        "d/1-2.arrow",
+        "full/0-0.arrow",
+    ]
+    assert sorted(name for name in files if name.endswith(".json")) == [
+        "live.json",
+        "versions/0.json",
+        "versions/1.json",
+        "versions/2.json",
+    ]
+
+
+async def test_nothing_is_deleted_when_a_newer_full_lands(writer: FileSetWriter, root: Path) -> None:
+    """every file any version wrote is still there after newer fulls; the live chain names the newest full and only
+    what follows it; each older version's record still names the files it wrote."""
+    spec = _spec("kept", fan_out=3)
+    records = await _night(writer, spec, _Night(3, races=12, counties=12), 30)
+    fulls = [entry for record in records for entry in record.written if entry["kind"] == "full"]
+    assert len(fulls) >= 3
+    for record in records:
+        assert await writer.record(spec.set_name, spec.cut, record.version) == record
+        for entry in record.written:
+            assert (_files(root, spec) / entry["name"]).is_file()
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None
+    newest = fulls[-1]
+    assert live["files"][0] == newest
+    assert [entry for entry in live["files"] if entry["kind"] == "full"] == [newest]
+    assert all(int(entry["from"]) >= int(newest["to"]) for entry in live["files"])
+    assert live["version"] == str(records[-1].version)
+
+
+async def test_the_bytes_are_the_browsers_format(writer: FileSetWriter, root: Path) -> None:
+    """one plain (uncompressed) IPC stream per table laid end to end, in name order, each naming its table under
+    ``table`` and nothing else; deltas carry a non-null ``_deleted`` and only the tables they change; a full carries
+    every table and never the column; ``most_recent_ind`` is never written."""
+    spec = _spec("format", fan_out=2, full_share=1e9)
+    night = _Night(9)
+    full = await writer.write_full(spec, 0, night.tables())
+    rows, deletes = night.step()
+    only_counts = await writer.write_version(spec, 1, {"counts": rows["counts"]}, {})
+    both = await writer.write_version(spec, 2, *night.step())
+
+    def streams(entry: Any) -> list[tuple[pa.Table, bytes]]:
+        whole = (_files(root, spec) / entry["name"]).read_bytes()
+        reader = pa.BufferReader(whole)
+        found = []
+        while reader.tell() < len(whole):
+            start = reader.tell()
+            table = pa_ipc.open_stream(reader).read_all()
+            found.append((table, whole[start : reader.tell()]))
+        return found
+
+    def plain(table: pa.Table) -> bytes:
+        sink = pa.BufferOutputStream()
+        with pa_ipc.new_stream(sink, table.schema) as stream:
+            stream.write_table(table)
+        return bytes(sink.getvalue().to_pybytes())
+
+    cases = [(full.written[0], ["counts", "snaps"], False)]
+    cases.append((only_counts.written[0], ["counts"], True))
+    cases += [(entry, ["counts", "snaps"], True) for entry in both.written]
+    for entry, names, is_delta in cases:
+        found = streams(entry)
+        assert [table.schema.metadata for table, _ in found] == [{b"table": name.encode()} for name in names]
+        for (table, raw), name in zip(found, names, strict=True):
+            assert raw == plain(table), "a stream is plain IPC, nothing compressed inside"
+            assert "most_recent_ind" not in table.column_names
+            declared = _TABLES[name].schema.names
+            if is_delta:
+                assert table.column_names == [*declared, "_deleted"]
+                assert table.schema.field("_deleted").type == pa.bool_()
+                assert table.column("_deleted").null_count == 0
+            else:
+                assert table.column_names == declared
+    assert [entry["kind"] for entry in both.written] == ["d", "b1"]
+
+
+def test_a_live_chain_takes_the_sdk_files_block_shape() -> None:
+    """``{version, files: [{kind, from, to, path}]}`` with nothing else, ``from`` equal to ``to`` for a full."""
+    live = {
+        "version": "12",
+        "files": [
+            {"kind": "full", "from": "10", "to": "10", "name": "full/10-10.arrow", "bytes": 9},
+            {"kind": "d", "from": "10", "to": "11", "name": "d/10-11.arrow", "bytes": 3},
+            {"kind": "d", "from": "11", "to": "12", "name": "d/11-12.arrow", "bytes": 3},
+        ],
+    }
+    assert live_files(live, "/api/v1/rest/enr/acme/TX/reports/overview/files") == {
+        "version": "12",
+        "files": [
+            {
+                "kind": "full",
+                "from": "10",
+                "to": "10",
+                "path": "/api/v1/rest/enr/acme/TX/reports/overview/files/full/10-10",
+            },
+            {"kind": "d", "from": "10", "to": "11", "path": "/api/v1/rest/enr/acme/TX/reports/overview/files/d/10-11"},
+            {"kind": "d", "from": "11", "to": "12", "path": "/api/v1/rest/enr/acme/TX/reports/overview/files/d/11-12"},
+        ],
+    }
+
+
+async def test_a_delta_before_any_full_or_out_of_order_is_refused(writer: FileSetWriter) -> None:
+    """no full, no deltas; a version at or below the live one, not yet written, is refused."""
+    spec = _spec("refused")
+    night = _Night(4)
+    with pytest.raises(LookupError):
+        await writer.write_version(spec, 1, *night.step())
+    await writer.write_full(spec, 5, night.tables())
+    with pytest.raises(ValueError, match="not after"):
+        await writer.write_version(spec, 3, *night.step())
+
+
+def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:
+    """a wide newest-value table at real size: an LSF-like row of text keys and numbers. Blocking: on a thread."""
+    rng = np.random.default_rng(seed)
+    at = np.arange(start, start + rows)
+    labels = pa.array([f"label-{n:04d}" for n in range(1000)])
+    columns: dict[str, Any] = {
+        "race_id": pa.array([f"race-{n:05d}" for n in range(at[-1] // 50 + 1)]).take(pa.array(at // 50)),
+        "county": pa.array(at % 50, pa.int32()),
+    }
+    for index in range(8):
+        columns[f"v{index}"] = pa.array(rng.random(rows), pa.float64())
+    for index in range(4):
+        columns[f"n{index}"] = pa.array(rng.integers(0, 1 << 40, rows), pa.int64())
+    for index in range(3):
+        columns[f"t{index}"] = labels.take(pa.array(rng.integers(0, 1000, rows)))
+    return pa.table(columns)
+
+
+def _wide_spec(rows: pa.Table, **tiering: Any) -> FileSetSpec:
+    schema = pa.schema([field.with_nullable(field.name not in ("race_id", "county")) for field in rows.schema])
+    return FileSetSpec(
+        set_name="speed",
+        cut="TX",
+        tables={"lsf": FileSetTable(schema=schema, key=("race_id", "county"), kind="newest")},
+        **tiering,
+    )
+
+
+#: one version's delta, written in this or less, from the worker's hand-off to its record: the design's peak delta,
+#: 1.8 MB of rows (Race Detail's LSF newest rows, ``build-plan-frontend-full-and-delta-loads.md`` "Numbers the budgets
+#: come from", measured 2026-11-08 on the election-night capture), against PLAN 2 chunk 06's budget of 1 s
+_DELTA_SECONDS = 1.0
+_DELTA_BYTES = int(1.8e6)
+#: a full rebuilt by merge, in this or less: the design's largest one-load report, 13 MB as Arrow (same table, "8 of
+#: 11 reports fit as one load: 1-13 MB"), against chunk 06's budget of 2 s
+_FULL_SECONDS = 2.0
+_FULL_BYTES = int(13e6)
+
+
+@pytest.fixture
+def quiet_writer(tmp_path: Path, root: Path) -> Iterator[tuple[ProcessWorkers, FileSetWriter]]:
+    workers = ProcessWorkers(workers=1, name="test file set speed")
+    store = SharedArrowStore(tmp_path / "shm", max_bytes=4 << 30)
+    yield workers, FileSetWriter(root, workers=workers, handoff=store)
+
+
+@pytest.mark.loop_timing
+async def test_a_peak_delta_is_written_within_its_budget(
+    quiet_writer: tuple[ProcessWorkers, FileSetWriter], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """one version's 1.8 MB of changed rows, written as its delta in the worker, in 1 s or less."""
+    workers, writer = quiet_writer
+    try:
+        per_row = (await asyncio.to_thread(_wide, 1000, 1)).nbytes / 1000
+        full = await asyncio.to_thread(_wide, int(_FULL_BYTES / per_row), 2)
+        spec = _wide_spec(full, full_share=1e9)
+        await writer.write_full(spec, 0, {"lsf": full})
+        changed = await asyncio.to_thread(_wide, int(_DELTA_BYTES / per_row), 3, full.num_rows // 2)
+        await writer.write_version(
+            spec, 1, {"lsf": await asyncio.to_thread(_wide, 10, 4)}, {}
+        )  # the worker warm, as on the night
+        began = asyncio.get_running_loop().time()
+        record = await writer.write_version(spec, 2, {"lsf": changed}, {})
+        took = asyncio.get_running_loop().time() - began
+    finally:
+        await workers.close()
+    with capsys.disabled():
+        print(
+            f"\nfile set delta: {changed.nbytes / 1e6:.2f} MB of rows, {record.written[0]['bytes'] / 1e6:.2f} MB "
+            f"file, {took * 1000:.0f} ms (budget {_DELTA_SECONDS * 1000:.0f} ms)"
+        )
+    assert changed.nbytes >= _DELTA_BYTES * 0.95
+    assert took <= _DELTA_SECONDS
+
+
+@pytest.mark.loop_timing
+async def test_a_full_rebuilt_by_merge_is_within_its_budget(
+    quiet_writer: tuple[ProcessWorkers, FileSetWriter], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """a 13 MB full plus the deltas since it (each 1.8 MB, half its size in all) merged into a new full, in the
+    version's own write, in 2 s or less."""
+    workers, writer = quiet_writer
+    try:
+        per_row = (await asyncio.to_thread(_wide, 1000, 1)).nbytes / 1000
+        full = await asyncio.to_thread(_wide, int(_FULL_BYTES / per_row), 2)
+        spec = _wide_spec(full)
+        await writer.write_full(spec, 0, {"lsf": full})
+        step = int(_DELTA_BYTES / per_row)
+        version = 0
+        record = None
+        took = 0.0
+        while record is None or not any(entry["kind"] == "full" for entry in record.written):
+            version += 1
+            changed = await asyncio.to_thread(_wide, step, 10 + version, (version * step) % full.num_rows)
+            began = asyncio.get_running_loop().time()
+            record = await writer.write_version(spec, version, {"lsf": changed}, {})
+            took = asyncio.get_running_loop().time() - began
+    finally:
+        await workers.close()
+    rebuilt = [entry for entry in record.written if entry["kind"] == "full"][0]
+    with capsys.disabled():
+        print(
+            f"\nfile set full by merge: {full.nbytes / 1e6:.2f} MB of rows, {version} deltas, "
+            f"{rebuilt['bytes'] / 1e6:.2f} MB file, {took * 1000:.0f} ms (budget {_FULL_SECONDS * 1000:.0f} ms)"
+        )
+    assert full.nbytes >= _FULL_BYTES * 0.95
+    assert took <= _FULL_SECONDS
