@@ -14,8 +14,17 @@ schema metadata naming its table under ``table``; tables in name order. A delta 
 full carries every table and never the column. ``most_recent_ind`` is the browser's to derive, never written. This is
 not the pods' own delta-file format (:mod:`~threetears.core.collections.delta_files`: an IPC *file* closed by a
 checksum trailer, with 3tears' own metadata): a browser reads neither the trailer nor a file footer, so these files
-share the volume, its root and its write discipline, not its bytes. No gzip is written beside a file: the volume's
-code has no such convention, and the hub's wire compresses what it carries (PLAN 2 chunk 01).
+share the volume, its root and its write discipline, not its bytes.
+
+**Each file's gzip is stored beside it, made once.** ``<from>-<to>.arrow.gz`` holds the plain file gzipped, written in
+the same worker job, once, the same way (temporary name, flushed, linked). A server sends it as is with
+``Content-Encoding: gzip`` and does no compression of its own: gzipping a 49 MB full when it is asked for took 9 s at
+level 9 and 1.45 s at level 6, against a serving budget of 165 ms, and serving a file may cost the back end one file
+read, nothing more. The plain file stays: merges read it. The gzip is deterministic (fixed level, header ``mtime`` 0,
+no name), so two writers of one version make the same bytes and the edge holds one copy. :func:`file_set_gzip_path`
+names it, so no server builds the path by hand. A cut written before gzips were stored has none beside its files
+(its records' entries carry no ``gzip_bytes``); this module never makes one after the fact, and a server sends such a
+file plain (identity encoding) rather than compressing it per request.
 
 **How rows merge** (``merge.ts``, which this matches row for row). Every table names its key columns, sequence ones too.
 A newer file's row replaces the row with its key; a key the base lacks is added; a delete marker removes its key's row
@@ -40,6 +49,7 @@ one or the other: stale is fine, missing is never). Older files are the history 
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -68,6 +78,7 @@ __all__ = [
     "MergeKind",
     "TablePlan",
     "file_set_dir",
+    "file_set_gzip_path",
     "read_live_record",
     "read_version_record",
     "write_file_set_full_job",
@@ -87,6 +98,39 @@ _FILE_SETS_DIR: Final = ".file-sets"
 #: a set's or a cut's name as it may become a directory: one plain path segment
 _NAME: Final = re.compile(r"^[A-Za-z0-9_-]+$")
 _SUFFIX: Final = ".arrow"
+#: a file's stored gzip, beside it: ``<from>-<to>.arrow.gz``
+_GZIP_SUFFIX: Final = ".gz"
+#: the gzip level every stored gzip is made at. Fixed, so every writer of a version makes the same bytes; changing it
+#: changes only files written after the change (each is written once and never rewritten).
+#:
+#: Measured 2026-12-02 on this machine (zlib 1.2.12, ``gzip.compress``, best of 3), on the speed tests' wide table
+#: (``test_file_sets._wide``: random floats and 40-bit ints, the least compressible case) and on a results-like
+#: table (vote counts under 50,000, 4-digit percentages, low-cardinality flags and names), each as one IPC stream:
+#:
+#: =====  ==================  ===================  ==================  ===================
+#: level  wide 1.8 MB delta   wide 13 MB full      results 1.8 MB      results 13 MB
+#: =====  ==================  ===================  ==================  ===================
+#: 1      1.12 MB, 25 ms      8.02 MB, 165 ms      0.49 MB, 8 ms       3.39 MB, 58 ms
+#: 3      1.13 MB, 29 ms      8.06 MB, 212 ms      0.47 MB, 14 ms      3.26 MB, 106 ms
+#: 5      1.12 MB, 38 ms      8.00 MB, 274 ms      0.44 MB, 22 ms      3.07 MB, 172 ms
+#: 6      1.12 MB, 56-61 ms   7.98 MB, 397-455 ms  0.44 MB, 48 ms      3.03 MB, 344 ms
+#: 7      1.12 MB, 69 ms      7.96 MB, 500 ms      0.43 MB, 66 ms      3.01 MB, 476 ms
+#: 8      1.12 MB, 137 ms     7.96 MB, 1001 ms     0.43 MB, 187 ms     2.98 MB, 1384 ms
+#: 9      1.11 MB, 395 ms     7.96 MB, 2892 ms     0.43 MB, 511 ms     2.97 MB, 3657 ms
+#: =====  ==================  ===================  ==================  ===================
+#:
+#: Why 7: the smallest output that fits the budgets every time. They are the speed tests': a 1.8 MB delta written in
+#: 1 s, a 13 MB full rebuilt by merge in 2 s, gzips included (the rebuild's version gzips its delta and the full). The
+#: gzip is nearly all of a job: on the speed tests' tables the whole job, hand-off to record, took 5-6 ms (delta) and
+#: 29-30 ms (rebuild) with no gzip, 60 ms and 481-495 ms at level 6, 72-76 ms and 583-585 ms at 7. 9 alone breaks the
+#: full's budget; 8 puts the rebuild at 1.2-1.6 s here, which the pool's slower runners (about 1.5x) take past 2 s; 7
+#: leaves the rebuild under a third of its budget. Below 7 each level gives back 0.3-12% of size to save time the
+#: budgets do not need. Size is what a browser waits on and the edge holds; the time is the worker's, off the serving
+#: path. Scale: the 49 MB full measured in serving took 1.45 s to gzip at 6, so about 1.9 s at 7, in the worker.
+_GZIP_LEVEL: Final = 7
+#: a file's kind as it may become a directory, and a version as it may become a name
+_KINDS: Final = frozenset({"full", "d", "b1", "b2"})
+_VERSION: Final = re.compile(r"^[0-9]+$")
 _PARTIAL: Final = ".partial"
 _VERSIONS: Final = "versions"
 _LIVE: Final = "live.json"
@@ -122,6 +166,40 @@ def file_set_dir(root: Path, set_name: str, cut: str) -> Path:
         if not _NAME.match(name):
             raise ValueError(f"a file set's {what} must be letters, digits, '-' or '_', got {name!r}")
     return root / _FILE_SETS_DIR / set_name / cut
+
+
+def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: int | str, end: int | str) -> Path:
+    """where a file's stored gzip is: ``<root>/.file-sets/<set>/<cut>/<kind>/<from>-<to>.arrow.gz``. A server sends
+    it as is (``Content-Encoding: gzip``); when it is not there (a file written before gzips were stored) the server
+    sends the plain file, never compressing one per request. Nothing is read or checked on disk here.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param kind: ``full``, ``d``, ``b1`` or ``b2``
+    :ptype kind: str
+    :param start: the file's ``from`` version, a number or a record's digits
+    :ptype start: int | str
+    :param end: the file's ``to`` version, the same
+    :ptype end: int | str
+    :return: the path
+    :rtype: Path
+    :raises ValueError: when the set or cut is not one plain path segment (:func:`file_set_dir`), the kind is not one
+        of the four, or a version is not a non-negative whole number
+    """
+    directory = file_set_dir(root, set_name, cut)
+    if kind not in _KINDS:
+        raise ValueError(f"a file set file's kind is one of {sorted(_KINDS)}, got {kind!r}")
+    versions = []
+    for what, version in (("from", start), ("to", end)):
+        text = str(version)
+        if isinstance(version, bool) or not _VERSION.match(text):
+            raise ValueError(f"a file set file's {what} is a non-negative whole number, got {version!r}")
+        versions.append(int(text))
+    return directory / f"{_file_name(kind, versions[0], versions[1])}{_GZIP_SUFFIX}"
 
 
 class _Rule:
@@ -331,10 +409,29 @@ def _file_name(kind: str, start: int, end: int) -> str:
     return f"{kind}/{start}-{end}{_SUFFIX}"
 
 
-def _entry(kind: str, start: int, end: int, size: int) -> dict[str, Any]:
-    """a file as a record names it: the browser's ``{kind, from, to}`` with its name under the set's directory and its
-    bytes, which the full threshold counts."""
-    return {"kind": kind, "from": str(start), "to": str(end), "name": _file_name(kind, start, end), "bytes": size}
+def _entry(kind: str, start: int, end: int, size: int, gzip_size: int) -> dict[str, Any]:
+    """a file as a record names it: the browser's ``{kind, from, to}`` with its name under the set's directory, its
+    bytes (which the full threshold counts) and its stored gzip's bytes (what a server sends)."""
+    return {
+        "kind": kind,
+        "from": str(start),
+        "to": str(end),
+        "name": _file_name(kind, start, end),
+        "bytes": size,
+        "gzip_bytes": gzip_size,
+    }
+
+
+def _gzipped(data: Any) -> bytes:
+    """a file's bytes gzipped, the same bytes for the same input wherever made: level :data:`_GZIP_LEVEL`, header
+    ``mtime`` 0, no file name. Blocking, CPU: the worker job's only.
+
+    :param data: the plain file's bytes
+    :ptype data: bytes-like
+    :return: the gzip
+    :rtype: bytes
+    """
+    return gzip.compress(memoryview(data), compresslevel=_GZIP_LEVEL, mtime=0)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -381,10 +478,19 @@ def _already(directory: Path, version: int) -> str | None:
 
 
 def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str, Any]) -> dict[str, Any]:
-    """write one file once and name it as a record does; a file another writer saved first is named as it stands."""
+    """write one file once, then its gzip once beside it, and name it as a record does; a file or gzip another writer
+    saved first is named as it stands. The gzip is made from the bytes the name holds: this call's when it wrote
+    them, else the other writer's, read back (the same bytes, the encoding being deterministic, but read so a gzip
+    never differs from its file). A writer that died between the two leaves the gzip for the next writer of the
+    version, which finds no record and saves again."""
     path = directory / _file_name(kind, start, end)
-    _write_once(path, _encoded(tables))
-    return _entry(kind, start, end, path.stat().st_size)
+    data = _encoded(tables)
+    if not _write_once(path, data):
+        data = path.read_bytes()
+    packed = path.parent / f"{path.name}{_GZIP_SUFFIX}"
+    if not packed.exists():
+        _write_once(packed, _gzipped(data))
+    return _entry(kind, start, end, path.stat().st_size, packed.stat().st_size)
 
 
 def _handed(handoff: tuple[str, str, tuple[str, ...], int] | None) -> Any:
@@ -611,7 +717,8 @@ def read_live_record(root: Path, set_name: str, cut: str) -> dict[str, Any] | No
     :ptype set_name: str
     :param cut: the cut
     :ptype cut: str
-    :return: ``{version, files}``, each file ``{kind, from, to, name, bytes}``
+    :return: ``{version, files}``, each file ``{kind, from, to, name, bytes, gzip_bytes}`` (no ``gzip_bytes`` in a
+        record written before gzips were stored)
     :rtype: dict[str, Any] | None
     """
     body = _read_json(file_set_dir(root, set_name, cut) / _LIVE)

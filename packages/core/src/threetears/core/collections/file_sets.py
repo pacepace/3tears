@@ -22,6 +22,8 @@ only hands and waits; the hand-off is released whichever way the job ends.
 
 **What it answers.** Each call answers the version's record (:class:`FileSetVersion`): the files it wrote and the live
 chain (the newest full and every file after it), which :func:`live_files` gives in the SDK's ``files`` block shape.
+Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path` names it for a server, which
+sends it as is and never compresses per request.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from threetears.core.collections.file_set_files import (
     MergeKind,
     TablePlan,
     file_set_dir,
+    file_set_gzip_path,
     read_live_record,
     read_version_record,
     write_file_set_full_job,
@@ -53,7 +56,7 @@ try:
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
     _PYARROW = False
 
-__all__ = ["FileSetSpec", "FileSetTable", "FileSetVersion", "FileSetWriter", "live_files"]
+__all__ = ["FileSetSpec", "FileSetTable", "FileSetVersion", "FileSetWriter", "file_set_gzip_path", "live_files"]
 
 #: a bundle's group, by default (the design's: at most 18 catch-up files at one level)
 _FAN_OUT: Final = 10
@@ -141,7 +144,8 @@ class FileSetVersion:
 
     :ivar version: the version
     :ivar previous: the version before it, None for the first
-    :ivar written: the files it wrote, each ``{kind, from, to, name, bytes}``
+    :ivar written: the files it wrote, each ``{kind, from, to, name, bytes, gzip_bytes}``: ``gzip_bytes`` is the
+        stored gzip's size (:func:`file_set_gzip_path`), absent from a record written before gzips were stored
     :ivar live: the live chain at it, ``{version, files}``, each file as ``written``'s
     """
 

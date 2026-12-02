@@ -9,6 +9,9 @@ states, so the writer's Arrow merges are checked against an independent reading 
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
+import json
 import random
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -24,6 +27,7 @@ from threetears.core.collections.file_sets import (
     FileSetTable,
     FileSetVersion,
     FileSetWriter,
+    file_set_gzip_path,
     live_files,
 )
 from threetears.core.process_workers import ProcessWorkers
@@ -413,6 +417,141 @@ async def test_a_delta_before_any_full_or_out_of_order_is_refused(writer: FileSe
     await writer.write_full(spec, 5, night.tables())
     with pytest.raises(ValueError, match="not after"):
         await writer.write_version(spec, 3, *night.step())
+
+
+def _gzip_of(root: Path, spec: FileSetSpec, entry: Any) -> Path:
+    return file_set_gzip_path(root, spec.set_name, spec.cut, entry["kind"], entry["from"], entry["to"])
+
+
+async def test_every_file_has_its_gzip_beside_it(writer: FileSetWriter, root: Path) -> None:
+    """every full, delta and bundle any version wrote has ``<name>.gz`` beside it, whose un-gzipped bytes are the
+    plain file's exactly, with no timestamp in its header; each entry, written and live, counts the gzip's bytes."""
+    bundled = _spec("gzipped", fan_out=2, levels=2, full_share=1e9)
+    rebuilt = FileSetSpec(set_name="gzipped", cut="CA", tables=_TABLES, full_share=1e-9)
+    runs = [
+        (bundled, await _night(writer, bundled, _Night(3), 8)),
+        (rebuilt, await _night(writer, rebuilt, _Night(4), 3)),
+    ]
+    assert {entry["kind"] for _, records in runs for record in records for entry in record.written} == {
+        "full",
+        "d",
+        "b1",
+        "b2",
+    }
+    assert sum(entry["kind"] == "full" for record in runs[1][1] for entry in record.written) == 4
+    for spec, records in runs:
+        await _gzips_match(writer, root, spec, records)
+
+
+async def _gzips_match(writer: FileSetWriter, root: Path, spec: FileSetSpec, records: list[FileSetVersion]) -> None:
+    written = [entry for record in records for entry in record.written]
+    for entry in [*written, *(entry for record in records for entry in record.live["files"])]:
+        plain = _files(root, spec) / entry["name"]
+        stored = _gzip_of(root, spec, entry)
+        assert stored == plain.parent / f"{plain.name}.gz"
+        packed = stored.read_bytes()
+        assert packed[4:8] == b"\x00\x00\x00\x00", "no timestamp in the gzip header"
+        assert hashlib.sha256(gzip.decompress(packed)).digest() == hashlib.sha256(plain.read_bytes()).digest()
+        assert entry["gzip_bytes"] == len(packed)
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None
+    assert all(entry["gzip_bytes"] == _gzip_of(root, spec, entry).stat().st_size for entry in live["files"])
+    # the browser's block is unchanged by it
+    assert {key for file in live_files(live, "/x")["files"] for key in file} == {"kind", "from", "to", "path"}
+
+
+async def test_a_gzip_is_the_same_bytes_from_every_writer(tmp_path: Path, root: Path) -> None:
+    """two writers of one version side by side leave one gzip a file and no temporary name; the same version written
+    from scratch elsewhere gzips to the same bytes, so whichever replica wrote it, the edge serves one copy."""
+    workers = ProcessWorkers(workers=2, name="test file set gzips")
+    first = FileSetWriter(root, workers=workers, handoff=SharedArrowStore(tmp_path / "shm-a", max_bytes=1 << 30))
+    second = FileSetWriter(root, workers=workers, handoff=SharedArrowStore(tmp_path / "shm-b", max_bytes=1 << 30))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    third = FileSetWriter(elsewhere, workers=workers, handoff=SharedArrowStore(tmp_path / "shm-c", max_bytes=1 << 30))
+    try:
+        spec = _spec("gzip-twice", fan_out=2, full_share=1e9)
+        night = _Night(5)
+        tables = night.tables()
+        await asyncio.gather(
+            first.write_full(spec, 0, tables), second.write_full(spec, 0, tables), third.write_full(spec, 0, tables)
+        )
+        for version in (1, 2):
+            rows, deletes = night.step()
+            await asyncio.gather(
+                first.write_version(spec, version, rows, deletes),
+                second.write_version(spec, version, rows, deletes),
+                third.write_version(spec, version, rows, deletes),
+            )
+    finally:
+        await workers.close()
+    files = sorted(str(path.relative_to(_files(root, spec))) for path in _files(root, spec).rglob("*"))
+    assert [name for name in files if name.endswith(".partial") or "/." in f"/{name}"] == []
+    gzips = sorted(name for name in files if name.endswith(".gz"))
+    assert gzips == ["b1/0-2.arrow.gz", "d/0-1.arrow.gz", "d/1-2.arrow.gz", "full/0-0.arrow.gz"]
+    for name in gzips:
+        assert (_files(root, spec) / name).read_bytes() == (_files(elsewhere, spec) / name).read_bytes()
+
+
+async def test_a_record_without_gzips_still_loads_and_the_next_version_builds_on_it(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """a cut written before gzips were stored (no ``.gz`` beside its files, no ``gzip_bytes`` in its records) still
+    loads, and the next version writes its own files with their gzips; the old files are left as they are."""
+    spec = _spec("older", fan_out=2, full_share=1e9)
+    night = _Night(6)
+    await _night(writer, spec, night, 1)
+    directory = _files(root, spec)
+    for stored in directory.rglob("*.gz"):
+        stored.unlink()
+    for record in [*directory.glob("versions/*.json"), directory / "live.json"]:
+        body = json.loads(record.read_bytes())
+        for entry in [*body.get("written", []), *body["live"]["files"]]:
+            entry.pop("gzip_bytes", None)
+        record.write_text(json.dumps(body, sort_keys=True))
+    old = await writer.record(spec.set_name, spec.cut, 1)
+    assert old is not None
+    assert all("gzip_bytes" not in entry for entry in old.written)
+    newer = await writer.write_version(spec, 2, *night.step())
+    assert [entry["kind"] for entry in newer.written] == ["d", "b1"]
+    for entry in newer.written:
+        assert _gzip_of(root, spec, entry).is_file()
+        assert entry["gzip_bytes"] == _gzip_of(root, spec, entry).stat().st_size
+    assert not (directory / "full" / "0-0.arrow.gz").exists()
+    assert "gzip_bytes" not in newer.live["files"][0]
+
+
+@pytest.mark.parametrize(
+    ("set_name", "cut", "kind", "start", "end"),
+    [
+        ("..", "TX", "d", 0, 1),
+        ("a/b", "TX", "d", 0, 1),
+        ("set", "../TX", "d", 0, 1),
+        ("set", "", "d", 0, 1),
+        ("set", "TX", "..", 0, 1),
+        ("set", "TX", "versions", 0, 1),
+        ("set", "TX", "d/../full", 0, 1),
+        ("set", "TX", "d", "0/../1", 1),
+        ("set", "TX", "d", 0, "../../x"),
+        ("set", "TX", "d", -1, 1),
+        ("set", "TX", "d", "", 1),
+        ("set", "TX", "d", "1.5", 2),
+    ],
+)
+def test_a_gzip_path_refuses_names_that_could_leave_its_directory(
+    root: Path, set_name: str, cut: str, kind: str, start: int | str, end: int | str
+) -> None:
+    """a set, cut, kind or version that is not plain is refused, never joined into a path."""
+    with pytest.raises(ValueError):
+        file_set_gzip_path(root, set_name, cut, kind, start, end)
+
+
+def test_a_gzip_path_names_the_stored_gzip(root: Path) -> None:
+    """``<root>/.file-sets/<set>/<cut>/<kind>/<from>-<to>.arrow.gz``, versions given as numbers or as a record's
+    strings alike."""
+    expected = root / ".file-sets" / "overview" / "TX" / "b1" / "10-20.arrow.gz"
+    assert file_set_gzip_path(root, "overview", "TX", "b1", 10, 20) == expected
+    assert file_set_gzip_path(root, "overview", "TX", "b1", "10", "20") == expected
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:
