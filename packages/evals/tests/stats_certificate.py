@@ -86,7 +86,7 @@ DECIDES = (
     _EVALS + "analysis/stats.py",
     _EVALS + "analysis/significance.py",
     _EVALS + "analysis/permutation.py",
-    _EVALS + "analysis/seeded_draw.py",
+    _EVALS + "kernel/seeded_draw.py",
     # which readings a family is made of, over which cells and trials, in which committed order
     _EVALS + "analysis/bundle/comparisons.py",
     _EVALS + "analysis/bundle/measures.py",

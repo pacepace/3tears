@@ -70,7 +70,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol
 
-from threetears.evals.analysis.seeded_draw import SeededDraw
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.candidate_kind import (
     CandidateKind,
     CandidateKindDefect,

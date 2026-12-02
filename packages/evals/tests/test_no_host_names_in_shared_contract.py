@@ -209,6 +209,7 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # The web search port claims grading's web check sends its queries to: a page and a search, named by no host.
     "schema/web_search.py",
     "kernel/reference.py",
+    "kernel/seeded_draw.py",
     "kernel/declaration.py",
     "kernel/eval_scope.py",
     # The measure names one result carries, read off the result model, below the declaration and the host profile.

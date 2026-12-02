@@ -13,7 +13,7 @@ import random
 
 import pytest
 
-from threetears.evals.analysis.seeded_draw import SeededDraw
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.analysis.stats import bet_order, bounded_cases_to_clear
 from threetears.evals.run.runner import cell_execution_order
 

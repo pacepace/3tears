@@ -42,7 +42,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from pydantic import Field, field_validator
 
-from threetears.evals.analysis.seeded_draw import SeededDraw
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.job_leases import LeasedJobKind
 from threetears.evals.run.job_work import JobOutcome, JobRecorder, JobWork, end_record, leased_job_kind
