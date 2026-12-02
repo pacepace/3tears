@@ -120,6 +120,7 @@ __all__ = [
     "build_file_table",
     "check_delta_scope",
     "checked_volume_body",
+    "unverified_volume_body",
     "checked_volume_file",
     "delta_file_version",
     "delta_files_root",
@@ -1161,6 +1162,22 @@ def checked_volume_body(path: Path, checked: CheckedFile | None = None) -> Any:
             if digest == checked.digest and CheckedFile.of(os.stat(path), digest) == checked:
                 return whole.slice(0, whole.size - _CHECKSUM_TRAILER)
     return _checked_ipc(path)[0]
+
+
+def unverified_volume_body(path: Path) -> tuple[Any, bytes]:
+    """a volume file's IPC bytes, mapped, and the digest its trailer carries, its checksum NOT verified: for a reader
+    that verifies the bytes as it passes them through once (``shared_copy``'s copy of a part written as its store holds
+    one, hashed as it is copied), never one that reads a row of them first. Blocking.
+
+    :param path: the file
+    :ptype path: Path
+    :return: the IPC bytes, mapped, and the trailer's digest
+    :rtype: tuple[pyarrow.Buffer, bytes]
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it carries no trailer
+    """
+    whole, digest = _mapped_with_trailer(path)
+    return whole.slice(0, whole.size - _CHECKSUM_TRAILER), digest
 
 
 def checked_volume_file(path: Path) -> tuple[Any, CheckedFile | None]:

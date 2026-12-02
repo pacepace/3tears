@@ -73,6 +73,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullManifest,
     FullPart,
     FullTable,
+    STORE_LAYOUT,
     current_full_manifest,
     full_table_floor,
     VolumeFulls,
@@ -625,6 +626,20 @@ async def test_a_left_out_column_keeps_its_value_across_a_fold(tmp_path: Path, w
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.version == "inc:2"
     assert [(row["votes"], row["note"]) for row in _part_rows(tmp_path, part)] == [(99, "kept"), (98, "kept")]
+    await writer.folds.close()
+
+
+async def test_a_folded_part_is_written_as_a_copys_store_holds_the_state(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the fold writes a state's part without naming the copy's part it is (``volume_fulls.STORE_LAYOUT``):
+    every copy then converts it at every start instead of taking its bytes as the part (Pace, 2026-12-02)."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    await writer.commit(_votes("TX", range(1, 4), 10))
+    await writer.commit(_votes("TX", range(3, 6), 20))  # two deltas folded: a part file of the fold's own
+    part = _part(tmp_path, "votes", "state:TX")
+    assert part is not None and part.file.startswith(".fulls/parts/"), part
+    assert (part.layout, part.part) == (STORE_LAYOUT, "TX")
     await writer.folds.close()
 
 

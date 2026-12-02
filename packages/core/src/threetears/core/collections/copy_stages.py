@@ -252,6 +252,7 @@ class SharedCopyStages:
         starts: Any = None,
         lengths: Any = None,
         checked: CheckedFile | None = None,
+        part: str | None = None,
     ) -> int:
         """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
         file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
@@ -279,13 +280,16 @@ class SharedCopyStages:
         :param checked: the file as the start's plan verified it: the apply worker skips its hash while the file is
             still that one (``delta_files.checked_volume_body``); None verifies it
         :ptype checked: CheckedFile | None
+        :param part: the copy's part the file is written as (``volume_fulls.STORE_LAYOUT``): the apply worker takes its
+            bytes as that part when its rule holds the table so; None converts it
+        :ptype part: str | None
         :return: the rows staged
         :rtype: int
         :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
         """
         self._known(table)
         page = part_files_page(
-            table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths, checked=checked
+            table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths, checked=checked, part=part
         )
         with self._lock:
             self._added(_named(stage), table, [page])

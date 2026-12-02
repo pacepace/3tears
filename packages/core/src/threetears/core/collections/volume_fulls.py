@@ -26,6 +26,18 @@ writer's part (zstd, its rows in the order folded, nothing said of order) and an
 delta file is written so too from 0.96.2 (``delta_files.build_file_table``), so a delta named as a part is uncompressed
 and in key order like any part, and says so when its rows are each key once.
 
+**Written as a copy's store holds it** (Pace, 2026-12-02: "don't we need the writer to write in a format that is easy
+to read?"). The writer's fold names, per state's part, the copy's part it is (``copy_parts.part_name`` of its one scope
+value) and :data:`STORE_LAYOUT`, and writes the column tokens a store's part carries: the file's IPC bytes are then the
+part. A copy whose rule holds the table a part a scope value (no run tiers, no packs, nothing computed or respelled)
+copies those bytes into its store as the part, hashing them as they pass, and converts no row
+(``shared_copy._loaded_as_is``): before, it mapped, checked, named, cut and wrote every row of every part again at every
+start. A part of no layout (an older writer's, a delta named as the part, a table of no scope) and any table the copy
+cuts otherwise load as before, so writers and copies upgrade at different times. The bytes still cross once: the store
+is the pod's memory and the volume a network disk, and a store's version is linked, mapped and swept on its own
+files. A per-run table loads newest first by its runs' ranges (``start_plan``), never whole files: its tiers are the
+copy's own cut, which the writer does not make.
+
 **Fenced by term** (decision 15). Every manifest is named by the writer's term (its write lease's, only ever going up
 across handovers) and a sequence within the term: ``full-<term>-<seq>.json``. Readers take the highest term, then the
 newest sequence in it. A writer that lost its lease and wakes to publish writes an older term's manifest, which no
@@ -102,6 +114,9 @@ try:
     import pyarrow as pa
     import pyarrow.compute as pc
 
+    from threetears.core.collections.copy_parts import part_name
+    from threetears.core.shared_arrow import COLUMN_TOKENS_KEY, stamped
+
     _PYARROW = True
 except ImportError:  # NOSILENT: the snapshot extra is optional; a full refuses without it, saying so
     _PYARROW = False
@@ -127,6 +142,7 @@ __all__ = [
     "FullTable",
     "START_PLAN_ORDER",
     "START_PLAN_SCHEMA",
+    "STORE_LAYOUT",
     "StagedFull",
     "StaleTermError",
     "StatesNotSplitError",
@@ -209,6 +225,11 @@ _TABLE_NAME: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: the column a delta file marks its delete markers by (``delta_files._DELETED_COLUMN``): a delta named as a part
 #: loads its rows, never its markers
 _DELETED_COLUMN: Final = "_3tears_deleted"
+#: a part's layout (:attr:`FullPart.layout`) when its file is one part of a copy's store byte for byte: uncompressed
+#: Arrow IPC, one record batch, the rows of one scope value each key once in key order, typed as the rail answers them,
+#: its column tokens in its metadata, closed by the volume's checksum trailer (which a copy leaves out). Raise it
+#: whenever the shape a copy may take as is changes
+STORE_LAYOUT: Final = "store-1"
 #: a part's schema metadata: its table, its state and the version it is current to
 _TABLE_METADATA: Final = b"threetears.full.table"
 _SCOPE_METADATA: Final = b"threetears.full.scope"
@@ -471,6 +492,12 @@ class FullPart:
     :ivar rows: the rows it holds (a delta named as a part: its rows written, delete markers not counted)
     :ivar fingerprint: :func:`rows_fingerprint` of its rows, the table's columns (decision 32); None for a part an
         older writer wrote: a copy cannot compare it. A part carried to a new version unchanged keeps its own
+    :ivar layout: :data:`STORE_LAYOUT` when the file is written as a copy's store holds one part
+        (:func:`write_full_part` with ``scope_column``), so a copy whose rule holds the table a part a state takes its
+        bytes as that part, no row converted (``shared_copy._loaded_as_is``); None for any other file (an older
+        writer's, a delta named as the part, a table of no scope): a copy converts it as before
+    :ivar part: with :attr:`layout`, the copy's part the file is (``copy_parts.part_name`` of its rows' one scope
+        value)
     """
 
     scope: str | None
@@ -478,6 +505,8 @@ class FullPart:
     version: str
     rows: int
     fingerprint: str | None = None
+    layout: str | None = None
+    part: str | None = None
 
     def encode(self) -> dict[str, Any]:
         """the part as the manifest's JSON holds it.
@@ -489,6 +518,11 @@ class FullPart:
         if self.fingerprint is not None:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["fingerprint"] = self.fingerprint
+        if self.layout is not None and self.part is not None:
+            # an older reader ignores both and converts the file as it always did (expand first: pods and writers
+            # upgrade at different times)
+            body["layout"] = self.layout
+            body["part"] = self.part
         return body
 
     @classmethod
@@ -502,12 +536,16 @@ class FullPart:
         """
         scope = body["scope"]
         fingerprint = body.get("fingerprint")
+        layout, part = body.get("layout"), body.get("part")
+        known = layout is not None and part is not None
         return cls(
             scope=None if scope is None else str(scope),
             file=_relative_file(str(body["file"])),
             version=str(body["version"]),
             rows=int(body["rows"]),
             fingerprint=None if fingerprint is None else str(fingerprint),
+            layout=str(layout) if known else None,
+            part=str(part) if known else None,
         )
 
 
@@ -724,7 +762,14 @@ def _write_renamed(final: Path, write: Any) -> None:
 
 
 def write_full_part(
-    root: Path, table: str, scope: str | None, rows: Any, version: str, *, key: Sequence[str] | None = None
+    root: Path,
+    table: str,
+    scope: str | None,
+    rows: Any,
+    version: str,
+    *,
+    key: Sequence[str] | None = None,
+    scope_column: str | None = None,
 ) -> FullPart:
     """save one (table, state) part of a full under ``root``: uncompressed Arrow IPC (module docstring), under a new
     name, written and renamed into place. Blocking: run it on a thread (the writer's fold runs it in its worker
@@ -748,6 +793,13 @@ def write_full_part(
     :param key: the table's key columns, in key order: the rows are written in its order, each key once; None writes
         them in the order given, saying nothing of order
     :ptype key: Sequence[str] | None
+    :param scope_column: with ``key`` and ``scope``, the table's scope column: a part whose rows hold one value of it
+        is written as a copy's store holds that value's part (:data:`STORE_LAYOUT`: its column tokens in its metadata,
+        ``shared_arrow.stamped``) and its manifest entry names the part (``copy_parts.part_name``), so a copy takes
+        the file's bytes as its part, no row converted. Why (Pace, 2026-12-02: "don't we need the writer to write in a
+        format that is easy to read?"): the writer holds the part's rows in its worker already; a copy that cut,
+        checked and re-wrote them did it for every part of every table at every start. None writes no layout
+    :ptype scope_column: str | None
     :return: the part, to name in a manifest
     :rtype: FullPart
     :raises ValueError: when the table is not an identifier, or a key names more than one of the rows
@@ -764,6 +816,13 @@ def write_full_part(
     if key is not None:
         rows = _in_key_order(table, scope, rows, tuple(key))
         metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
+    part = None
+    if key is not None and scope is not None and scope_column is not None:
+        part = _store_part(rows, scope_column)
+    if part is not None:
+        # the column tokens a store's written part carries (fresh: this file's own content), so the file is the part
+        # byte for byte and a copy's later write of it keeps the tokens of the columns it leaves
+        metadata[COLUMN_TOKENS_KEY] = stamped(rows, None).schema.metadata[COLUMN_TOKENS_KEY]
     held = one_batch(rows.replace_schema_metadata(metadata))
 
     # closed by its checksum, as a delta file is: a damaged part is refused, never staged as other rows. Uncompressed:
@@ -771,7 +830,30 @@ def write_full_part(
     _write_renamed(root / file, lambda sink: write_volume_file(sink, held))
     # its rows' fingerprint, taken here where they are written (the fold's worker process): what a copy compares its
     # own rows of the state with (decision 32)
-    return FullPart(scope=scope, file=file, version=version, rows=held.num_rows, fingerprint=rows_fingerprint(rows))
+    return FullPart(
+        scope=scope,
+        file=file,
+        version=version,
+        rows=held.num_rows,
+        fingerprint=rows_fingerprint(rows),
+        layout=None if part is None else STORE_LAYOUT,
+        part=part,
+    )
+
+
+def _store_part(rows: Any, scope_column: str) -> str | None:
+    """the copy's part a state's rows are, as the copy names it (``copy_parts.part_name`` of the scope value's text,
+    the cast its ``_scope_text`` makes): None when they hold no row, a null, or more than one value of the column (a
+    part of several values is cut by the copy, never taken as one)."""
+    if not rows.num_rows or scope_column not in rows.column_names:
+        return None
+    column = rows.column(scope_column)
+    if column.null_count:
+        return None
+    values = pc.unique(column)  # one a state, never one a row
+    if len(values) != 1:
+        return None
+    return part_name(str(pc.cast(values, pa.string())[0].as_py()))
 
 
 def _in_key_order(table: str, scope: str | None, rows: Any, key: tuple[str, ...]) -> Any:
@@ -1037,11 +1119,13 @@ class _StagesPartFiles(Protocol):
         starts: Any = None,
         lengths: Any = None,
         checked: CheckedFile | None = None,
+        part: str | None = None,
     ) -> int:
         """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``, or only its
         ranges (``starts``, ``lengths``: each range's first row and rows, ascending); ``checked``, the file as the
-        start's plan verified it (its apply worker skips the hash while the file is still that one); the rows
-        staged."""
+        start's plan verified it (its apply worker skips the hash while the file is still that one); ``part``, the
+        copy's part the file is written as (:data:`STORE_LAYOUT`), which the apply worker takes as is when its rule
+        holds the table so; the rows staged."""
         ...
 
 
@@ -1595,6 +1679,9 @@ class VolumeFulls:
                 _PART_CHECKS.labels(outcome="missing").inc()
                 raise
             _PART_CHECKS.labels(outcome="handed").inc()
+            # a whole file written as the copy's store holds a part: named, so the apply worker can take it as is (and
+            # only then: a backend that knows no layout is asked as before)
+            named = {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
             return int(
                 backend.stage_part_file(
                     stage,
@@ -1605,6 +1692,7 @@ class VolumeFulls:
                     starts=starts,
                     lengths=lengths,
                     checked=checked,
+                    **named,
                 )
             )
         # its checksum verified first: a damaged part raises DeltaFileUnreadableError, never stages other rows

@@ -4121,7 +4121,8 @@ def recovery_round(
     # the parts the recovery does not reach hold no change since their version: current to the recovery's, their
     # rows and so their fingerprint as they were (decision 32: a copy still compares them)
     parts.extend(
-        FullPart(scope=part.scope, file=part.file, version=token, rows=part.rows, fingerprint=part.fingerprint)
+        # its file and so its layout as they were: a copy still takes a part written as its store holds it as is
+        replace(part, version=token)
         for part in entry.parts
         if part.scope not in by_scope and part.scope not in replaced
     )
@@ -4341,7 +4342,15 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
         if kept.num_rows:
             # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
             parts.append(
-                write_full_part(root, table.name, scope, kept.select(list(table.columns)), token, key=table.key)
+                write_full_part(
+                    root,
+                    table.name,
+                    scope,
+                    kept.select(list(table.columns)),
+                    token,
+                    key=table.key,
+                    scope_column=table.scope_column,
+                )
             )
     return tuple(parts)
 
@@ -4868,7 +4877,16 @@ def _fold_state(
             scope=scope, file=last_file, version=version, rows=last.num_rows, fingerprint=fingerprint
         ), "reused"
     # the fold leaves the rows it kept, then the keys it merged: written in key order (volume_fulls, 0.96.2)
-    part = write_full_part(root, table.name, scope, folded.select(list(table.columns)), version, key=table.key)
+    # written as a copy's store holds the state's part (volume_fulls.STORE_LAYOUT): a copy takes its bytes as is
+    part = write_full_part(
+        root,
+        table.name,
+        scope,
+        folded.select(list(table.columns)),
+        version,
+        key=table.key,
+        scope_column=table.scope_column,
+    )
     return part, "written"
 
 

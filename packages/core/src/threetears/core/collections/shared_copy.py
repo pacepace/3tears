@@ -112,6 +112,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import hashlib
 import json
 import os
 import re
@@ -165,10 +166,12 @@ from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
     ORDERED_METADATA,
     CheckedFile,
+    DeltaFileUnreadableError,
     checked_volume_body,
     checked_volume_file,
     in_key_order,
     part_rows_of,
+    unverified_volume_body,
 )
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
@@ -383,7 +386,9 @@ class ChangePage:
 #: range's first row and its rows, ascending; null for the whole file): a start from the volume takes a per-run table's
 #: part a few runs at a time (``copy_follower.START_SEGMENT_ROWS``), each run's rows one range of the part; and the
 #: file as the start's plan verified it (``delta_files.CheckedFile``; null when none did): the worker skips its hash
-#: while the file on disk is still that one, and verifies it in full otherwise
+#: while the file on disk is still that one, and verifies it in full otherwise; and the copy's part the file is written
+#: as (``volume_fulls.STORE_LAYOUT``; null for a file of no such layout): the worker takes its bytes as that part when
+#: its rule holds the table so (:func:`_store_part_file`)
 _PART_FILES: Final = pa.schema(
     [
         ("file", pa.string()),
@@ -392,6 +397,7 @@ _PART_FILES: Final = pa.schema(
         ("starts", pa.list_(pa.int64())),
         ("lengths", pa.list_(pa.int64())),
         ("checked", CHECKED_FILE_TYPE),
+        ("part", pa.string()),
     ]
 )
 
@@ -409,6 +415,7 @@ def part_files_page(
     starts: Any = None,
     lengths: Any = None,
     checked: CheckedFile | None = None,
+    part: str | None = None,
 ) -> ChangePage:
     """a page naming one of a full's part files (``volume_fulls``): the apply worker maps the file and loads its rows
     as they are, a part at a time (:func:`_loaded_as_is`), so the serving process never reads them.
@@ -432,6 +439,8 @@ def part_files_page(
     :param checked: the file as the start's plan verified it: the worker skips its hash while it is still that file
         (``delta_files.checked_volume_body``); None verifies it
     :ptype checked: CheckedFile | None
+    :param part: the copy's part the file is written as (``volume_fulls.STORE_LAYOUT``); None for none
+    :ptype part: str | None
     :return: the page
     :rtype: ChangePage
     :raises ValueError: when ``starts`` and ``lengths`` are not given together, of one length
@@ -454,6 +463,7 @@ def part_files_page(
             pa.array([nbytes], pa.int64()),
             *ranges,
             identity,
+            pa.array([part], pa.string()),
         ],
         schema=_PART_FILES,
     )
@@ -915,6 +925,8 @@ class _Outcome:
     #: part files of a full this job put in key order as it loaded them (an older writer's, a delta named as the part:
     #: :func:`_loaded_as_is`); none for a full the writer wrote in key order
     resorted: int = 0
+    #: part files of a full this job took as the parts they are written as (:meth:`_Result.adopt`)
+    adopted: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1916,6 +1928,42 @@ class _Result:
     held: int = 0
     #: part files of a full put in key order as they loaded (:func:`_loaded_as_is`)
     resorted: int = 0
+    #: part files of a full taken as the parts they are written as (:meth:`adopt`)
+    adopted: int = 0
+
+    def adopt(self, table: str, part: str, file: str, body: pa.Buffer, digest: bytes) -> pa.Table:
+        """take a full's part file, written as the store holds ``part``, as that part: its IPC bytes copied into the
+        result as they are (``WriteStep.copy``), hashed as they pass and held to the digest its trailer carries. No
+        row is decoded or written again, and its column tokens are the writer's (fresh for the file's own content).
+
+        :param table: the table
+        :ptype table: str
+        :param part: the part
+        :ptype part: str
+        :param file: the file, for an error
+        :ptype file: str
+        :param body: its IPC bytes, mapped, not verified yet
+        :ptype body: pyarrow.Buffer
+        :param digest: the sha256 its trailer carries
+        :ptype digest: bytes
+        :return: the part as written, mapped back from the result
+        :rtype: pa.Table
+        :raises DeltaFileUnreadableError: when its bytes do not match its checksum (the job fails: nothing is kept)
+        """
+        step = self.step
+        if not isinstance(step, WriteStep):
+            raise TypeError("a part file is taken as is only by a result's write step")
+        name = f"p{len(self.parts)}"
+        hashed = hashlib.sha256()
+        wrote = step.copy(name, body, hashed.update)
+        if hashed.digest() != digest:
+            raise DeltaFileUnreadableError(f"{file}: its bytes do not match its checksum: the file is damaged")
+        self.written_bytes += wrote
+        self.sizes[(table, part)] = wrote
+        self.parts.append((table, part, name))
+        self.adopted += 1
+        mapped: pa.Table = step.mapped(name)
+        return mapped
 
     def write(self, table: str, part: str, rows: pa.Table) -> pa.Table:
         """write one part's rows into the result, stamped against the version's same part.
@@ -2375,7 +2423,8 @@ def _apply_pages(
     )
     if tables.columns is not None:
         settled = _computing(tables, tables.columns, files, settled, locators, root, version)
-    scans = frozen((table, _scanned(tables, table, by_table[table])) for table in sorted(as_is))
+    adopting = isinstance(result.step, WriteStep)
+    scans = frozen((table, _scanned(tables, table, by_table[table], adopting=adopting)) for table in sorted(as_is))
     routes = _routes_whole_runs(tables, files, settled) or any(tables.rules[table].run_column for table in as_is)
     if tables.run_times is not None and tables.times is None and routes:
         spec = tables.run_times
@@ -2421,12 +2470,14 @@ def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Tabl
     )
 
 
-def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | None]]:
-    """a page of part files' paths, their manifests' rows, the ranges of each the change takes and each as the start's
-    plan verified it (one Python object a file, its ranges numpy arrays: never one a row or a run)."""
-    found: list[tuple[str, int, _Ranges, CheckedFile | None]] = []
+def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | None, str | None]]:
+    """a page of part files' paths, their manifests' rows, the ranges of each the change takes, each as the start's
+    plan verified it and the copy's part each is written as (one Python object a file, its ranges numpy arrays: never
+    one a row or a run)."""
+    found: list[tuple[str, int, _Ranges, CheckedFile | None, str | None]] = []
     starts, lengths = page.column("starts").combine_chunks(), page.column("lengths").combine_chunks()
     identities = page.column("checked").to_pylist()  # one a file
+    as_parts = page.column("part").to_pylist()  # one a file
     for at, (file, rows) in enumerate(
         zip(page.column("file").to_pylist(), page.column("rows").to_pylist(), strict=True)
     ):
@@ -2437,7 +2488,7 @@ def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | N
                 lengths.values.slice(lengths.offsets[at].as_py(), len(lengths[at])).to_numpy(),
             )
         said = identities[at]
-        found.append((file, rows, ranges, None if said is None else CheckedFile(**said)))
+        found.append((file, rows, ranges, None if said is None else CheckedFile(**said), as_parts[at]))
     return found
 
 
@@ -2480,7 +2531,7 @@ def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Tab
             continue
         read.extend(
             (ROWS, _part_read(file, rows, ranges=ranges, checked=checked))
-            for file, rows, ranges, checked in _part_files(page)
+            for file, rows, ranges, checked, _part in _part_files(page)
         )
     return read
 
@@ -2503,6 +2554,11 @@ class _ScannedPart:
     ranges: _Ranges = None
     #: the rows the change takes of it: its rows, or its ranges'
     taken: int = 0
+    #: the copy's part it is byte for byte (:func:`_store_part_file`): its bytes become that part, verified against
+    #: ``digest`` as they are copied (``body`` is then not verified yet: no row of it is read); None to convert it
+    as_part: str | None = None
+    #: with ``as_part``, the sha256 its trailer carries
+    digest: bytes = b""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2522,10 +2578,60 @@ def _in_columns(rows: pa.Table, schema: pa.Schema) -> pa.Table:
     return rows if rows.schema.equals(schema) else rows.cast(schema)
 
 
-def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]]) -> _Scanned:
+def _store_part_file(
+    tables: _Tables, table: str, file: str, rows: int, part: str
+) -> tuple[pa.Buffer, bytes, int] | None:
+    """a whole part file its writer wrote as the copy's store holds ``part`` (``volume_fulls.STORE_LAYOUT``), when this
+    copy holds the table so: its IPC bytes (mapped, their checksum not verified yet: they are hashed as they are
+    copied, :meth:`_Result.adopt`), the digest its trailer carries and its rows' bytes; None to convert it as any part.
+
+    Judged from the file's footer and the copy's own rules alone, no row read: the table cut a part a scope value (no
+    run tiers, no pack), the file one record batch of the manifest's rows, its columns the table's (names, order, types
+    and nulls), in the table's key order, its first row's scope value naming ``part``. Why each: a part a copy cuts
+    otherwise (tiers, packs) is not one file of the writer's; a file of other columns would be cast, which is a copy of
+    them; and a file a copy's key order or part could not trust is never served as that part.
+
+    :raises DeltaFileUnreadableError: when it carries no checksum trailer
+    :raises FileNotFoundError: when it is not on the volume
+    """
+    rule, schema = tables.rules[table], tables.schemas[table]
+    if not rule.split or rule.run_column is not None or tables.packing(table):
+        return None
+    if tables.run_times is not None and tables.run_times.table == table:
+        # the merges read this table's runs' times from its rows, which are verified before any is read
+        return None
+    body, digest = unverified_volume_body(Path(file))
+    try:
+        reader = ipc.open_file(pa.BufferReader(body))
+        said = (reader.schema.metadata or {}).get(ORDERED_METADATA)
+        batch = reader.get_batch(0) if reader.num_record_batches == 1 else None  # the mapped file's buffers
+    except pa.ArrowInvalid:
+        # NOSILENT: a footer that does not read is converted as any part, whose checksum is verified first: a damaged
+        # file then fails the load as unreadable
+        return None
+    if (
+        batch is None
+        or not reader.schema.equals(schema)
+        or said is None
+        or tuple(json.loads(said)) != tuple(rule.key)
+        or batch.num_rows != rows
+        or not rows
+    ):
+        return None
+    # its first row's scope value alone is read (the writer held every row to one value)
+    if str(parts_of_keys(rule, pa.Table.from_batches([batch.slice(0, 1)]))[0].as_py()) != part:
+        return None
+    return body, digest, int(batch.nbytes)
+
+
+def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]], *, adopting: bool = False) -> _Scanned:
     """each part file of a table's whole change checked (its checksum, its rows' count) and looked at once: its scopes,
     its bytes, whether its writer ordered it by the table's key, and, for the table :class:`RunTimes` names, its runs'
     times. Mapped, a part's columns are the volume's pages; a zstd part (an older writer's) is decoded and let go.
+
+    With ``adopting`` (the job's result can take a file's bytes, ``WriteStep.copy``), a file written as the copy's
+    store holds a part (:func:`_store_part_file`) is judged from its footer alone and taken as is by
+    :func:`_loaded_as_is`; its checksum is verified as it is copied.
 
     :raises ValueError: when a part holds other rows than its manifest says, or a scope value is in two parts
     """
@@ -2534,7 +2640,16 @@ def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]])
     found: list[_ScannedPart] = []
     times: dict[str, pa.Table] = {}  # function-local: each scope's runs, a part's at a time
     for _, page in pages:
-        for file, count, ranges, checked in _part_files(page):
+        for file, count, ranges, checked, as_part in _part_files(page):
+            store = (
+                _store_part_file(tables, table, file, count, as_part)
+                if adopting and as_part is not None and ranges is None
+                else None
+            )
+            if store is not None and as_part is not None:
+                body, digest, nbytes = store
+                found.append(_ScannedPart(file, count, body, (as_part,), nbytes, True, None, count, as_part, digest))
+                continue
             # once a start: a part its plan verified is hashed again only if the file is no longer that one
             body = checked_volume_body(Path(file), checked)
             read = _part_read(file, count, body, ranges)
@@ -2656,6 +2771,19 @@ def _loaded_as_is(
         packed_into.extend([name] * len(group))
 
     for scanned_part in scanned.parts:
+        if scanned_part.as_part is not None:
+            # written as the store holds this part: its bytes are the part, copied once and hashed as they are; no
+            # row decoded, checked, cut, cast or written again (Pace, 2026-12-02)
+            touched.add(scanned_part.as_part)
+            after.append(
+                (
+                    scanned_part.as_part,
+                    result.adopt(
+                        table, scanned_part.as_part, scanned_part.file, scanned_part.body, scanned_part.digest
+                    ),
+                )
+            )
+            continue
         rows = _in_columns(
             _part_read(scanned_part.file, scanned_part.rows, scanned_part.body, scanned_part.ranges), schema
         )
@@ -3412,6 +3540,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         pack_due=due,
         let_go=let_go,
         resorted=result.resorted,
+        adopted=result.adopted,
     )
 
 
@@ -4350,6 +4479,8 @@ class SharedCopyBackend:
                     "page_rows": sum(page.rows.num_rows for page in sent),
                     # part files of a full put in key order as they loaded (an older writer's: 0.96.2)
                     "parts_resorted": outcome.resorted,
+                    # part files of a full taken as the parts they are written as, no row converted (Pace, 2026-12-02)
+                    "parts_adopted": outcome.adopted,
                     "parts_written": len(outcome.parts) + len(outcome.staged),
                     "written_bytes": outcome.written_bytes + landed_bytes,
                     "files": files,
