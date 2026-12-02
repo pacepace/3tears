@@ -489,6 +489,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "ops/judge_cases.py": {},
     "ops/label_queue.py": {},
     "ops/judge_profiles.py": {},
+    "ops/judge_repeat_agreement.py": {},
     "ops/results.py": {},
     "ops/runs.py": {},
     "actions/__init__.py": {},
