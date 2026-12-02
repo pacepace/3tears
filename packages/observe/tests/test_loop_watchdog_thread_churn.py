@@ -141,6 +141,13 @@ def _held_off_the_main_thread() -> None:
     time.sleep(HOLD_SECONDS)
 
 
+def _the_holds_end(end: dict[str, Any]) -> bool:
+    """whether ``end`` is the logged end of :func:`_held_off_the_main_thread`'s hold."""
+    if sys.platform == "linux":
+        return "_held_off_the_main_thread" in end.get("held_stacks", "")
+    return bool(end["stalled_seconds"] >= HOLD_SECONDS)
+
+
 def test_a_loop_off_the_main_thread_is_dumped_on_linux_and_not_at_all_elsewhere() -> None:
     # Linux aims the alarm at the loop thread itself; elsewhere a process-wide alarm interrupts the main thread, whose
     # stack is not the loop's, so no dump is taken
@@ -154,8 +161,12 @@ def test_a_loop_off_the_main_thread_is_dumped_on_linux_and_not_at_all_elsewhere(
             seen["health"] = watchdog.health()
             await asyncio.sleep(0.05)
             _held_off_the_main_thread()
+            # wait for the hold's own end, never merely the first: a loaded host can stall this loop past a 50 ms bound
+            # by itself before the hold, and that stall's end, logged first, names no hold. on Linux the hold's end is
+            # the one whose dump names it (a hang here, the dump never taken, fails at the timeout); elsewhere, the one
+            # at least as long as the hold
             async with asyncio.timeout(HANG_SECONDS):
-                while not logged.ends():
+                while not any(_the_holds_end(end) for end in logged.ends()):
                     await asyncio.sleep(0.01)
         finally:
             watchdog.stop()
@@ -173,4 +184,4 @@ def test_a_loop_off_the_main_thread_is_dumped_on_linux_and_not_at_all_elsewhere(
         assert not any("test_a_loop_off_the_main_thread" in stacks for stacks in held), "the main thread's stack"
     else:
         assert not seen["health"]["stack_dumps"], seen
-        assert held == [""], held
+        assert held and not any(held), held
