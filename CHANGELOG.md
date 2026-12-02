@@ -4,6 +4,32 @@ All notable changes to the 3tears platform packages are recorded here.
 This project follows semantic versioning across all workspace
 packages (bumped in lock-step).
 
+## v0.96.3 -- 2026-12-01
+
+### core: a copy's start tells its listeners once its whole settle ends
+
+**Fixed:** a `CopyFollower`'s start told its listeners at its catch-up pass, before the settle that fills its derived
+tables. With no later change nothing told them again, so a product waiting on a listener's word (reports' calls gate)
+waited 17 minutes for an idle writer's next change (dev). The copy now tells every listener once more when the whole
+settle ends, at the stamp it holds then. Hosts need do nothing but take the release.
+
+### core: the quiet pass re-folds a trickle-written state before the log's retention passes its part
+
+**Fixed:** a fold round folds a state only at half its part, and the quiet pass moved a full only when nothing of the
+table was written after its floor. A state written a row at a time kept a part version the epoch log aged past, so
+every copy started from that full was judged `aged_out` (dev). `DeltaFolds`' quiet pass now finds each table's parts in
+the older half of the log's window (from the manifest alone, in the worker) and asks the next round to fold those
+states whatever their share; the pass after it moves the table to the log's head. No L3 read or write. Counted by
+`delta_fold_quiet_refolds_total` (new, by table). Hosts need do nothing but take the release.
+
+### core: a copy that finds a table's log aged out asks the writer, which recovers it at once
+
+**Fixed:** a copy started from the volume whose full of a quiet table had a floor the log's retention passed waited for
+the writer's next quiet pass (a quarter of the retention, ~19 minutes on dev) to recover it. The copy now asks the
+writer once a wait, through the existing ask for a table's full; the writer's fold answers it by running its quiet pass
+at once (`DeltaFolds.full_owed`), which recovers the table. An answer of `no_writer` or `failed` is asked again at the
+next look. Never L3.
+
 ## v0.96.2 -- 2026-12-01
 
 ### core: a write begun withheld moves its scopes only at its own commit
