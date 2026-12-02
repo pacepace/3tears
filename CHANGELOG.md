@@ -35,6 +35,59 @@ not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded`
 rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
 retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
 
+### core: speed tests bound work done, not the host's load (#1374)
+
+**Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
+from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
+`best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
+work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
+awaitable run before each run of the pair. `threetears.core.testing.loop_lateness.cpu_gaps_while(work, every=)`, the gaps
+between an event loop's ticks while `work()`'s awaitable runs, each as a `Gap` (its wall seconds and the process's
+CPU seconds over it), and `longest_hold(gaps)`, the gap the process spent the most CPU over: a loop hold that a host's
+load cannot lengthen.
+
+**Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
+
+- `test_shared_arrow_publish_cost`: the publish, at N and 10N parts, and its bare write, on the publishing thread's
+  own CPU clock (it runs wholly on that thread), never "could not measure".
+- `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
+  runs a side turn about; a host paging to disk no longer leaves it unmeasured.
+- `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
+  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
+  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
+- `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
+  neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
+
+### core: a long reply, a returning delete and a commit's settle no longer hold the event loop for milliseconds at a time
+
+**Fixed:** the work these already did on worker threads held the serving loop past a GIL switch interval (5 ms), in
+stretches the thread never handed it a turn in. Measured as the process's CPU while the loop waited, on a Linux host,
+33,786 rows each, quiet and with every core busy:
+
+- A reply read on a thread (`fetch`, `fetchrow`, `fetch_page`, a transaction's `tx.fetch`) was made text in one C call
+  before its decode took a turn: a 12 MB reply's pages faulted in, 3-9 ms, 26-30 ms with every core busy. It is now
+  made text and decoded a quarter megabyte at a time (`threetears.core.backends.json_in_turns.loads_in_turns`), with
+  `json.loads`' answer and, for a reply that is not JSON, its exact error. A keyed read now holds the loop 1.6 ms, a
+  refill 2.0 ms.
+- A returning delete's restated keys, and a commit's enrollments a restatement replaced, were freed whole by whichever
+  thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
+  settle. A key-led delete's per-column grouping is let go of a slice at a time
+  (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
+- A settle's change records were made on a thread that took no turns (11-18 ms with the collector held), and a shared
+  advance's records were freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and
+  let go of off the loop: 10-11 ms held now with the collector held (one instance advancing; 6-11 ms for two sharing
+  an advance). Taking turns does not shorten the garbage collector's walk of the new records, one C call: a process
+  that leaves its collector running through a settle of this size is held by that walk, 30-40 ms for two instances
+  sharing an advance with the transaction's rows frozen out of its reach and about 215 ms with nothing frozen, before
+  this change and after it (measured 2026-12-02).
+
+Rows, values, order and errors are unchanged. Part of #1374.
+
+**Fixed:** a `SharedArrowPool` job given to a pool whose worker had died between jobs could fail with
+`BrokenProcessPool` though it never reached a worker, when the executor had not yet heard the death on its own thread.
+The pool now keeps its workers' process ids, and a pool one of whose workers' process is gone is replaced before the
+job is given, as `run()` says. Part of #1374.
+
 ### web: @3tears/web-suggest, suggestions while typing (a pre-release)
 
 **Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
@@ -687,6 +740,265 @@ moment"), which `trusted()` does not catch. Seen in a port of this helper on ano
 now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.3 -- 2026-12-01
+
+### core: a copy's start tells its listeners once its whole settle ends
+
+**Fixed:** a `CopyFollower`'s start told its listeners at its catch-up pass, before the settle that fills its derived
+tables. With no later change nothing told them again, so a product waiting on a listener's word (reports' calls gate)
+waited 17 minutes for an idle writer's next change (dev). The copy now tells every listener once more when the whole
+settle ends, at the stamp it holds then. Hosts need do nothing but take the release.
+
+### core: the quiet pass re-folds a trickle-written state before the log's retention passes its part
+
+**Fixed:** a fold round folds a state only at half its part, and the quiet pass moved a full only when nothing of the
+table was written after its floor. A state written a row at a time kept a part version the epoch log aged past, so
+every copy started from that full was judged `aged_out` (dev). `DeltaFolds`' quiet pass now finds each table's parts in
+the older half of the log's window (from the manifest alone, in the worker) and asks the next round to fold those
+states whatever their share; the pass after it moves the table to the log's head. No L3 read or write. Counted by
+`delta_fold_quiet_refolds_total` (new, by table). Hosts need do nothing but take the release.
+
+### core: a copy that finds a table's log aged out asks the writer, which recovers it at once
+
+**Fixed:** a copy started from the volume whose full of a quiet table had a floor the log's retention passed waited for
+the writer's next quiet pass (a quarter of the retention, ~19 minutes on dev) to recover it. The copy now asks the
+writer once a wait, through the existing ask for a table's full; the writer's fold answers it by running its quiet pass
+at once (`DeltaFolds.full_owed`), which recovers the table. An answer of `no_writer` or `failed` is asked again at the
+next look. Never L3.
+
+## v0.96.2 -- 2026-12-01
+
+### core: a write begun withheld moves its scopes only at its own commit
+
+**Added:** `ScopeEpochs.begin(lane=..., withheld=True)`. Additive: a write begun without it sends the statements it
+always sent, and is abandoned as before. Lanes only (the default lane's record is the data's version row).
+
+- Its own commit moves every scope it touched, as any commit does.
+- An abandon of it (its writer's lease free) withholds every scope its lane's marks hold, each mark's `pending` set to
+  the version negated, and commits it moving no scope. A later `begin` of its lane that supersedes it does the same
+  first. Each such scope moves once a later write touches it and commits, as one a commit withheld does.
+- A load of such a write still landing after the withhold (a hub's `load_files` request in flight when its pod died)
+  marks its scopes withheld: `touch_lane_marks` reads it in its one statement (the write no longer in progress, and the
+  lane holding marks withheld at the version negated), so a load of any other write marks exactly as before. A lane's
+  commit leaves withheld any mark still pending by such a write (a touch that raced the withhold).
+- WHY (reports, local stack 2026-12-01): an LSF update's writer killed part way through its pages, a reader's
+  `settled()` abandoned the write, which moved all 466 scopes it touched, and the pages showed its unrecorded senate run
+  on 31 of 35 races. Begun withheld, the same kill left all 440 scopes withheld and the pages on the last whole runs.
+- **Consumers: raise your table list version.** `scope_epochs_schema` declares a new index, `<name>_pending_c`
+  (`scope COLLATE "C"`, `WHERE pending IS NOT NULL`), beside `<name>_pending`, which is unchanged. The load's check
+  reads the lane's record by its key and the withheld marks as a code-point range of the lane's key prefix through it,
+  and a lane commit's read of its pending marks plans through it too; without it both filter every pending scope. An
+  owner's next table list version adds it online (a data-space upgrade builds a new index concurrently; nothing is
+  dropped). Reads stay correct before then, only slower.
+
+### core: a commit settles the collection cache a batch at a time, for every writer
+
+**Fixed:** per-row Python work in the serving process for every committed write. Measured on a 12-run LSF load of
+722,000 rows (reports evidence-2026-12-01-lsf-load): 1.44M `BaseCollection._fence_key` calls (11.0 s) and 707,699
+`CollectionRegistry._apply_row_message` calls (9.4 s). Pace, 2026-12-01: "batch at a time for everyone".
+
+- A many-key L1 eviction (a write's `save_arrow` eviction, every `CallerTransaction` settle) makes no key's fence text
+  while no read is in flight: the fence only counts the change then, so the text was never used. With a read in flight
+  the batch is made in Arrow (`delta_files.packed_entity_keys`, new) for text and integer keys, a key at a time for any
+  other, exactly as before.
+- A follower applying many keys of a table no cache here takes row messages for (an epoch's delta file, its record's
+  rows, a page of the change notes, a peer's broadcast of many rows) applies them once
+  (`CollectionRegistry._evict_collection_keys`): one scan drop, L2 deletes only where the collection has L2
+  (`BaseCollection.evicts_l2`, new), one L1 eviction only where L1 holds the table
+  (`BaseCollection.evict_many_from_cache`, new). A table no L1 or L2 holds (an LSF table on a reports pod) makes no
+  Python call a key. A cache that takes row messages is still handed one a row.
+- For 100,000 keys (`test_cache_batch_apply`): a settle's key value texts 200,000 to 0; a delta file's applied keys
+  100,001 scan drops and 100,000 L2 probes to at most 2 and 0; a broadcast's 100,000 scan drops and L1 deletes to one a
+  message (4).
+
+### core: a stage kept beside the copy never holds back another scope's change
+
+**Fixed:** a copy follower's pass counted the stage kept from earlier passes (`_keep_left_out`, carried up to
+`KEPT_STAGE_ROWS` = 1,000,000 rows) against `PASS_STAGE_KEYS` (250,000). Past it the pass had no room, and every scope
+not staged already was held back every pass: while one LSF write kept a large stage, AP updates of every other state
+stalled until that write ended. A pass now counts only the keys newly heard against the bound, and always takes at least
+one new scope (`test_a_kept_stage_past_the_pass_bound_never_holds_back_a_change_of_another_scope`).
+
+### core: a copy's start is held to 2 minutes at election-night size
+
+**Added:** `test_copy_start_budget` (a `loop_timing` test): the real follower over the shared copy starts from a full
+on the volume at election-night size plus every delta a night holds between folds, and fails past 120 s from its
+start to current, scaled by the host's factor (Pace, 2026-12-01: "2m is good"). Fold timing is unchanged.
+
+- The scale: `lsf_projections` 9.0M rows over 51 states and `results` 4.4M rows (13.4M; the 0.96.1 start that night
+  held 11.2M), plus half that again in deltas by the fold's half rule (a state folds once its changes reach half its
+  part): 6.7M rows in 2,295 files, an epoch each.
+- Measured on markpace-mbp (host factor 1.00), 2026-12-01: 129.8-130.5 s over 51 passes before the fix below, 71.4 s
+  after it.
+- **Fixed:** a pass past `PASS_STAGE_KEYS` (a state of the backlog a pass, 51 passes here) sent every key heard to the
+  copy's worker to be taken, the held-back states' keys sent back pending: the first pass took 6.7M keys to stage
+  131,370, and each pass's stage took 1.0 s plus 0.4 s a million keys still heard (111 s of the 130 s start). The pass
+  now splits the batches heard by the states it holds back, on a thread (`copy_key_work.heard_split`, new), and takes
+  only its own states' keys; a held-back state's batches stay heard as they were. Stage time 111 s to 47 s; the split
+  costs 12 s over the 51 passes. The bound, a state at a time, and the as-is loads are unchanged.
+- `testing.published_copy.SharedCopy` takes `max_bytes` (new keyword) for a store past its 1 GiB default.
+
+### core: a table waiting on the writer never blanks the site
+
+**Fixed:** a copy follower's table waiting for its full or a file whose states it could not name (a reset, a lost
+log, a table whose key names no state, as `result_snapshots_by_id`) held every scope of the copy's label, so every
+report answered empty (cobalt prod, 09:23-09:43 2026-12-01). Pace's standing rule: stale is OK, missing is a P0.
+
+- Such a wait now holds no scope for what it cannot name: the copy keeps serving the table's rows as it holds them,
+  the table's own mark where it was, and every other table's scopes labelled current. Scopes a wait does name (a
+  load's states, the states a full reloads, the states its heard keys name) are held as before. This reverses 0.96.1.
+
+### core: a whole-table republish lands a state at a time and never holds two copies of the table
+
+**Fixed:** a running copy's whole change of a table it holds (a reload from the writer's full) wrote every new part
+into its result while the version it replaces held every old one, so the copy's shared memory doubled during the
+publish (2 x 2.5-3 GB at LSF size; cobalt prod, 2026-12-01). Pace, 2026-12-01: "yes as long as the state data isn't
+partial".
+
+- `SharedCopyBackend` lands such a change a part file at a time (`_land_by_state`): one apply job and one publish
+  each, on the version current then, the store settled (the superseded version retired, its replaced parts removed)
+  before the next part is written. What is left (the change's other pages, the hooks, the mark, the parts of states
+  the full no longer has) applies after, in one job. The apply's log says `states_landed` and `landed_by_state`.
+- Each publish switches a part file's states whole: their held parts it did not write again (a tier the new cut has
+  not) are dropped in the same publish. A reader meanwhile may find some states new and some old, never a state
+  partly either. A failure part way leaves the states landed so far new and the rest as held (stale, never missing).
+- Only a change that loads as is (a full's part files, a split table keyed by its scope, no pack, nothing computed or
+  respelled) of a table held a part a state is landed so; a first load (no old copy) and every other shape apply in
+  one job as before.
+- `shared_copy.ApplyPlan` gains `landing` and `landed` (both defaulted to none): a caller building a plan has
+  nothing to change.
+- Measured (`test_copy_whole_republish`, 12 states, a 16.6 MB copy, 1.4 MB a state): the store held at most 31.8 MB
+  during the republish on 66e4a998d (the copy and the whole new table), 18.0 MB now (the copy and one state).
+
+### core: a delta file is written uncompressed and in key order too
+
+**Changed:** a delta (change) file is written with no codec inside and its rows in the table's key order, a key's rows
+and delete markers in the order written (a stable sort), and says so (`delta_files.ORDERED_METADATA`) when its rows
+written are each key once (Pace, 2026-12-01). Why: the fold names a delta that replaces a state whole as that state's
+part (decision 16), the one part of a full still zstd and unordered, so every start decoded and sorted it
+(`parts_resorted`); and every copy decoded every nightly change into its memory pool.
+
+- `delta_files.build_file_table` puts the rows in key order and says so; `write_volume_file`'s `compression` now
+  defaults to none (every writer's). `delta_files.in_key_order` and `delta_files.one_batch` (new) are the order check
+  and one-batch write the fulls' parts use too.
+- A copy reads a change's file mapped (`read_delta_table`): 0 bytes from the pool, where a zstd file decodes its
+  whole rows into it. Measured (macOS arm64, one state's `lsf_projections` delta in random order, 13 columns, a 6-column
+  key; `test_delta_files` pins the read):
+
+  | rows | save, zstd as written | save, key order uncompressed | read before | read now | file |
+  |---|---|---|---|---|---|
+  | 15,000 | 3.9 ms | 13.9 ms | 2.4 ms, 2.2 MiB pool | 2.9 ms, 0 pool | 0.5 -> 2.2 MiB |
+  | 100,000 | 16 ms | 78 ms | 12.5 ms, 14.6 MiB pool | 14.5 ms, 0 pool | 3.6 -> 14.6 MiB |
+  | 300,000 | 44 ms | 328 ms | 37 ms, 43.8 MiB pool | 44 ms, 0 pool | 11.2 -> 43.8 MiB |
+
+  At 300,000 rows the save's added time is Arrow's six-key sort (175 ms) and take (42 ms), in the save's worker
+  process, never the serving process; rows already in key order are only checked (19 ms). The read's time is the
+  checksum and validation over the plain bytes; what it saves is the pool.
+- A file written before 0.96.2 (zstd, in the order written, nothing said of order) still reads, applies and folds;
+  named as a part it still loads, put in key order (`parts_resorted`). The format stays 4.
+- **Hosts:** none. A copy before 0.96.2 reads the new files (Arrow reads either; it applies a key's changes in the
+  order written, which the sort keeps). The delta-files volume holds about four times the bytes per change.
+
+### core: a full on the volume is written uncompressed, in key order, and a copy loads it a part at a time as it is
+
+**Fixed:** a reports pod's serving process decoded every zstd part of a table's full into its own memory and held the
+whole table (2.6-3 GB of `lsf_projections`) until its apply, then wrote it to the store again for the apply worker,
+which took, cut and sorted each state (cobalt prod, 2026-12-01: pods at 24-32 GiB, OOMKilled). Measured at 9,000,000
+rows of its shape on the test pool (`test_volume_full_load`): the load took 8.5 s, the serving process grew 1,399 MiB
+private and the apply worker peaked at 476 MiB; now 1.8-2.0 s, 10 MiB and 131-133 MiB.
+
+- `volume_fulls.write_full_part` writes a part uncompressed (`delta_files.write_volume_file(compression=None)`, new
+  keyword), so a copy maps it with no decode. Given `key=` (new; the writer's fold and rebuild
+  pass the table's key), its rows are written in key order, each key once (a key named twice is refused), and the part
+  says so (`delta_files.ORDERED_METADATA`, new). The fold left the rows it kept, then the keys it merged: out of order.
+- A copy on the worker backend stages a full's part by its file, never its rows (`VolumeFulls.stage` asks a backend that can;
+  `SharedCopyStages.stage_part_file`, new; `shared_copy.part_files_page` and the `PARTS` page kind, new). The apply
+  worker checks each part (checksum, row count), then loads a table whole a part at a time: mapped, cut into its parts
+  by slices, written, mapped back and let go. No settle, no re-order, no sort.
+- A part that says it is in key order and is not fails the load with `ValueError`: the copy never re-sorts it
+  silently. A part that says nothing (an older writer's zstd part or delta named as the part) still loads, decoded
+  and put in key order a part at a time; the apply's log says `parts_resorted`.
+- A whole change of a table with no scope column in its key, a locator, computed columns or a respelled key column
+  reads its part files into rows in the apply worker, never the serving process, and applies as before.
+- `shared_copy.apply_job` (and the reload's job, through it) loads a `PARTS` page's files itself; its outcome counts
+  the parts it put in key order (`resorted`). A caller handing it rows pages sees no change.
+- **Hosts:** none. An older copy reads the new uncompressed parts (Arrow reads either). The `volume_fulls_part_checks_total`
+  counter has a new outcome, `handed`.
+
+### core: a copy's start waits for no writer to confirm a load's file the log or the full already confirms
+
+**Fixed:** a reports pod started while data updates were frozen (no lease holder) took 17.5 minutes to Ready (cobalt
+prod, 2026-12-01). Its catch-up told the copy to wait for the writer's confirmation of 1,627 load intent records. Each
+was superseded by the hub's confirmed record later in the same walk, and each file was on the volume. The copy asked
+6,761 times, every answer `no_writer`, until 500,000 held changes tripped the cap and reloaded 50 states.
+
+- The registry's catch-up skips a load intent record whose file a later record of the same walk names: that record
+  applies the file alone, as the writer's `superseded` answer says (`epoch_change.superseded_intents`, new; the rule
+  itself is `epoch_change.names_file_after`, new, which `DeltaRecreator`'s answer now uses too, unchanged).
+- A `CopyFollower` whose ask is answered `no_writer` (or `failed`) judges a load's unconfirmed file itself: no wait when the
+  full it loaded covers the file by name, or when a later record names it. It reads the epoch log, never L3.
+  `StagedFull.entries` (new) carries each loaded table's manifest entry for that.
+- A load that may have failed part way, named by no later record and covered by no full, still waits for a writer to
+  confirm it from L3 (ruling C of 2026-11-23).
+
+### core: a writer can fold every open delta before it lets go of the lease
+
+**Added:** `DeltaFolds.fold_open(within=None)`, the quiet fold. It folds every state's open deltas whatever their share
+of their parts, marks every part current to the newest change of its table told, and waits for that round. Why: the
+half-a-part rule left the full a frozen writer published with 21 deltas open (`lsf_projections` parts at 10520-11106,
+head 11304), and the next start staged 2,229,178 keys before its copy was current. **Hosts:** call it at the writer's
+last commit before it lets go of the write lease (the reports pod: the end of a load's holding). `close()` does not
+call it: a stop inside its grace period cuts the round, and the next writer re-learns the open deltas from the log.
+
+### core: a copy follower's pass stages at most `PASS_STAGE_KEYS` keys at a time
+
+**Fixed:** a start's one catch-up pass staged 1,276,014 rows (2,229,178 keys) at once. The serving process peaked at
+10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A pass whose backlog passes
+`copy_follower.PASS_STAGE_KEYS` (250,000 keys, new) takes whole states up to it (`CopyFollower`'s catch-up). It holds every other state at the
+epoch the copy holds it at, as a write in progress's states are held, and the next pass takes the next. A state is
+never split, so a pass stages at most the bound or its largest state. A copy keeping up (some 175,000 rows a load)
+still applies one pass a change. Hosts need do nothing but take the release.
+
+### core: a whole-table change applies a state at a time in the copy's apply worker
+
+**Fixed:** a whole-table apply of `lsf_projections` (9,040,089 rows) took the `copy-apply` worker to 5.9-6.1 GB of
+private memory at the job's end and 9.1 GiB sampled during it, against its 2 GiB bound (cobalt prod, 2026-12-01); with
+the serving process and the shared copy, both reports pods hit their 24 GiB limit. The apply held three private copies
+of the table at once. `SharedCopyBackend` now settles a whole change of a table split by a key column a scope at a time
+(a scope staged each key once is its pages' own rows, never taken again), and cuts, key-orders, writes and maps back
+each scope's parts before the next. The hooks see every part as written, mapped from the result. Measured at
+9,000,000 rows of its shape on the test pool: the worker's peak 4.53 GiB and 16.5 s before, 0.45 GiB and 12.4 s now.
+
+- `SharedArrowPool` judges a worker by its peak private memory while a job runs, sampled every 20 ms (Linux `RssAnon`),
+  said at WARNING as a job crosses the pool's bound, and replaces it after the job as before. `SharedArrowPool.last_private`
+  and `SharedCopyBackend.worker_private_peak` (new) read the last job's peak; the apply's log line says
+  `worker_private_peak`.
+- `shared_arrow.WriteStep` (new) is what a result slot's `writing()` yields: called as before, and `mapped(name)` maps a
+  table it wrote back, read-only.
+- `ProcessWorkers` takes `private_bytes` (new): a worker past it after a job is replaced before the next. The copy
+  follower's `3t-copy` worker is bounded at 1 GiB (it sat at 3.7-4.0 GiB anon at rest in prod, never retired).
+
+Hosts need do nothing but take the release.
+
+### core: a start whose full is swept part way applies each table once
+
+**Fixed:** the restarted reports pod (cobalt prod, 2026-12-01) applied the same seven tables three times,
+`lsf_projections`' 9,040,089 rows each, 30-72 s and ~6 GiB of the apply worker a time. A start applies the volume's
+full table by table; a part a newer full had swept meanwhile (the writer's folds publish while it applies, and only the
+current manifest and its previous keep their parts) sent it back to the first table. The next look now applies only the
+tables not yet applied (`VolumeFulls.stage`'s `loaded`, new), each applied one held at the full it was loaded from and
+caught up from its own floor. Hosts need do nothing but take the release.
+
+### core: a copy past its held cap on a table whose states it cannot name asks the writer for every state
+
+**Fixed:** at 09:23 (cobalt prod, 2026-12-01) `result_snapshots_by_id`, past its held cap after a 1,076,850-row load,
+waited for a full the writer never published, and with every scope held every report answered empty for over ten
+minutes. The copy asked the writer for named states alone (`CopyFollower`'s ask), so a table whose key names no state
+asked for nothing; the writer's loads had nothing new, its fold folds a state only on the half rule, and its `full`
+answer rebuilds only a table the full lacks. The copy now asks the writer to fold every state of the table now
+(`epoch_change.EVERY_STATE`, new: the quiet fold's own marker, which `DeltaFolds.fold_states` already folds). Writer and
+copy are the same release; an older writer folds nothing for it and the copy asks again.
 
 ## v0.96.1 -- 2026-11-30
 

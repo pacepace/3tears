@@ -13,16 +13,35 @@ record: 23 s / 560 = 41 ms). The night it holds is 2,000 scopes; the load rewrit
 each. The contract this pins:
 
 - the pass reads the change records of all its epochs in one read of the log a table, never one a record;
-- the pass stages and applies the load within :data:`_SECONDS_PER_1K_ROWS` a 1,000 rows, on a quiet host
-  (``loop_timing``), every row of it as L3 holds it.
+- the pass stages and applies the load at wire speed: within :data:`_WIRE_MULTIPLE` times the bare wire work for the
+  same rows, every row of it as L3 holds it.
+
+The bare wire work is the least a copy can do with the load: its 174,720 rows applied as one change, one bulk upsert,
+by the same apply worker into a copy holding the same night (:func:`_bare_copy`), with no log, no epochs, no delta files
+and no follower. Everything the pass adds to that -- reading the 560 records, the 560 files, merging each key's epochs,
+staging -- is what "at wire speed" bounds. Both are measured the same way, turn about over :data:`_ROUNDS` rounds, each
+side its least: the CPU of this process and the copy's workers
+(:func:`~threetears.core.testing.calibrate.tree_cpu_seconds`), the pass's plus the round trips it waited on, counted
+(:data:`_ROUND_TRIP` each). A CPU second and a counted round trip cost the same on a busy host as on a quiet one, and
+the bare, measured on the same host in the same run, carries the host's speed for this work (its cores, caches, its
+DuckDB and Arrow) into the bound, where a fixed figure in seconds scaled by a host-wide probe did not: brooks-nas, quiet
+in the exclusive suite, ran this pass at 2.1x the reference while the probe rated it 1.4x, and failed 13 of 13 runs
+(2026-11-29 to 12-02).
+
+Measured 2026-12-02: the pass 2.58-2.62x its bare on the pool (bare 2.7-3.1 s of CPU, three runs), 2.3x on a 24-CPU
+Linux host (pass 25.9-29.1 s, bare 11.4-12.7 s), and 2.3x there again with a CPU burner on every core (wall 4x, CPU
+unchanged). The bound is 3.5x: a third over the worst seen. The pass's guarded regression, one read of the log an epoch
+(560 round trips at 40 ms, 22.4 s), read 5.2x there (a scratch edit, 2026-12-02) and would read about 10x on the pool.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
+import gc
 import logging
 import resource
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +55,7 @@ duckdb = pytest.importorskip("duckdb")
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_follower import CopyFollower, FollowedTable  # noqa: E402
+from threetears.core.collections.shared_copy import ROWS, ChangePage  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, write_delta_file  # noqa: E402
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
@@ -45,8 +65,8 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     Column,
     rail_arrow_types,
 )
-from threetears.core.testing.host_factor import HostFactor, limit_for  # noqa: E402
-from threetears.core.testing.loop_lateness import HostTicker, Tick, trusted  # noqa: E402
+from threetears.core.testing.calibrate import tree_cpu_seconds  # noqa: E402
+from threetears.core.testing.loop_lateness import TimesApart  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 
@@ -77,15 +97,12 @@ _LOADED = _LOAD_SCOPES * _LOAD_ROWS
 #: ms a record, each its state read and a named consumer made, read and deleted; this is under it)
 _ROUND_TRIP = 0.040
 
-#: the wire's speed on the reference host: a pass may take this a 1,000 rows of its change, staging and applying
-#: (about 12 s at 175,000). On another host the bound is this times the host's measured factor
-#: (``threetears.core.testing.host_factor``, the probe the loop-stall guard scales by, capped as it is): the same pass
-#: took 8.0 s on markpace-mbp, 12.95 s on a GitHub-hosted runner and 19.26 s on brooks-nas (2026-11-30), so a bound in
-#: bare seconds measured the runner, not the code (Pace, 2026-11-30)
-_SECONDS_PER_1K_ROWS = 0.07
+#: the most the pass may cost against the bare wire work for its rows (the module's docstring): 2.3-2.6x measured, a third
+#: of headroom over it, under the 5.2x (a 24-CPU Linux host) to ~10x (the pool) a read of the log an epoch costs
+_WIRE_MULTIPLE = 3.5
 
-#: the most the host's idle loop may be late over the pass for its time to say anything about the code
-_HOST_MAY_BE_LATE = 0.25
+#: rounds of the pass and its bare, turn about; each side is judged on its least
+_ROUNDS = 3
 
 _BORN = datetime(2026, 11, 3, 21, 45, tzinfo=UTC)
 _LATER = datetime(2026, 11, 4, 3, 0, tzinfo=UTC)
@@ -235,14 +252,15 @@ def _night(scopes: int, rows: int) -> Any:
     )
 
 
-def _load_of(at: int, rows: int) -> Any:
-    """one scope's rows of the load: every column set."""
+def _load_of(at: int, rows: int, round_: int = 0) -> Any:
+    """one scope's rows of the load: every column set, the votes those of load ``round_`` (each round changes them)."""
     geo = pa.array(range(rows), pa.int64())
+    first = 1_000 * (round_ + 1)
     return pa.table(
         {
             "state": pa.array([_scope(at)] * rows, pa.string()),
             "geo_id": geo,
-            "votes": pa.array(range(1_000, 1_000 + rows), pa.int64()),
+            "votes": pa.array(range(first, first + rows), pa.int64()),
             "candidate": pa.array([f"candidate {g % 9}" for g in range(rows)], pa.string()),
             "party": pa.array(["IND"] * rows, pa.string()),
             "note": pa.array(["second"] * rows, pa.string()),
@@ -251,14 +269,14 @@ def _load_of(at: int, rows: int) -> Any:
     )
 
 
-def _loaded(volume: Path, l3: _L3, log: _Log, lock: _Scopes, scopes: int, rows: int) -> None:
-    """the load as its writer commits it: a file and an epoch a scope, L3 holding its rows. Blocking (the test's own
-    setup, on a thread)."""
+def _loaded(volume: Path, l3: _L3, log: _Log, lock: _Scopes, scopes: int, rows: int, round_: int = 0) -> None:
+    """load ``round_`` as its writer commits it: a file and an epoch a scope, L3 holding its rows. Blocking (the test's
+    own setup, on a thread)."""
     for at in range(scopes):
-        put = _load_of(at, rows)
+        put = _load_of(at, rows, round_)
         delta = TableDelta(name=_TABLE, types=_TYPES, key=_KEY)
         delta.arrow(put, list(_NAMES))
-        name = write_delta_file(volume, delta, f"load-{at}")
+        name = write_delta_file(volume, delta, f"load-{round_}-{at}")
         l3.put(put)
         log.commit([(_scope(at), g) for g in range(rows)], delta_file=name)
         lock.commit(f"state:{_scope(at)}")
@@ -307,34 +325,6 @@ class _PassLines(logging.Handler):
             self.seconds.append(dict(extra["seconds"]))
 
 
-async def _pass(volume: Path) -> tuple[float, dict[str, int], list[dict[str, float]], bool, list[Tick], list[Tick]]:
-    """one pass over the load, timed with the host's idle loop beside it; the pass's reads of the log and phases."""
-    l3, log, lock, shared, follower = await _world(_NIGHT_SCOPES, _NIGHT_ROWS)
-    try:
-        await asyncio.to_thread(_loaded, volume, l3, log, lock, _LOAD_SCOPES, _LOAD_ROWS)
-        log.round_trip = _ROUND_TRIP
-        log.reads = dict.fromkeys(log.reads, 0)
-        lines = _PassLines()
-        logger = logging.getLogger("threetears.core.collections.copy_follower")
-        logger.addHandler(lines)
-        level = logger.level
-        logger.setLevel(logging.INFO)
-        loop = asyncio.get_running_loop()
-        try:
-            with HostTicker() as host:
-                began = loop.time()
-                assert await follower.catch_up()
-                ended = loop.time()
-        finally:
-            logger.removeHandler(lines)
-            logger.setLevel(level)
-        reads = dict(log.reads)
-        same = await asyncio.to_thread(lambda: shared.rows(_TABLE, _NAMES) == _rows_as_copy(l3.held()))
-        return ended - began, reads, lines.seconds, same, [(began, ended)], host.ticks
-    finally:
-        await shared.close()
-
-
 def _rows_as_copy(rows: Sequence[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
     """L3's rows as the copy holds them: its instants as the rail answers them."""
     return [(*row[:-1], row[-1].astimezone(UTC) if row[-1] is not None else None) for row in rows]
@@ -358,31 +348,86 @@ async def test_a_pass_reads_its_epochs_change_records_in_one_read_of_the_log(_vo
         await shared.close()
 
 
-# bounds its own time on the host: run apart, never beside other work (tests/timing_suite.py)
+def _load_rows(round_: int) -> Any:
+    """load ``round_``'s rows, every scope's, as one table: what the bare wire work applies in one change."""
+    return pa.concat_tables([_load_of(at, _LOAD_ROWS, round_) for at in range(_LOAD_SCOPES)])
+
+
+async def _bare_copy() -> SharedCopy:
+    """the wire's own copy: a shared copy of the followed table holding the same night, no follower over it."""
+    shared = await SharedCopy([_FOLLOWED]).started()
+    night = await asyncio.to_thread(_night, _NIGHT_SCOPES, _NIGHT_ROWS)
+    await shared.copy.backend.apply([ChangePage(ROWS, _TABLE, night)], whole={_TABLE})
+    return shared
+
+
+async def _tree_cpu(work: Callable[[], Awaitable[Any]]) -> tuple[float, Any]:
+    """the CPU this process and its workers spent on ``work`` (:func:`tree_cpu_seconds`), from a collected heap, and
+    what it answered."""
+    # a full collection walks the whole heap: 0.29 s here, past the loop-stall guard's turn, so off the loop
+    await asyncio.to_thread(gc.collect)
+    began = tree_cpu_seconds()
+    answered = await work()
+    return tree_cpu_seconds() - began, answered
+
+
+# bounds a cost against its bare, measured beside it: run apart, never beside other work (tests/timing_suite.py)
 @pytest.mark.loop_timing
 async def test_a_pass_stages_and_applies_a_load_of_many_epochs_at_wire_speed(
     _volume: Path, record_property: Callable[[str, object], None]
 ) -> None:
-    """Flips if one pass of a 175,000-row load over 560 scopes, an epoch and a file each, takes past 0.07 s a 1,000
-    rows staging and applying (12.3 s on the reference host, scaled by the host's factor): its change records read one an epoch, a round trip each, took 22 s of waits
-    alone at the 40 ms a read the replay ran under."""
-    measured: dict[str, Any] = {}
-
-    async def measure() -> tuple[list[Tick], list[Tick]]:
-        seconds, reads, lines, same, ticks, host = await _pass(_volume)
-        measured.update(seconds=seconds, reads=reads, lines=lines, same=same)
-        return ticks, host
-
-    await trusted(measure, lambda measured: measured, host_may_be_late=_HOST_MAY_BE_LATE)
-    seconds = measured["seconds"]
-    record_property("pass_seconds", round(seconds, 3))
-    print(f"pass {seconds:.2f} s, reads {measured['reads']}, phases {measured['lines']}")
-    assert measured["same"], "the copy does not hold L3's rows after the pass"
-    host = HostFactor()
-    host.sample_if_due()
-    limit = limit_for(_SECONDS_PER_1K_ROWS * _LOADED / 1_000, host.reading())
-    record_property("pass_limit_seconds", round(limit.seconds, 3))
-    assert seconds <= limit.seconds, (
-        f"the pass took {seconds:.2f} s for {_LOADED} rows (past {_SECONDS_PER_1K_ROWS} s a 1,000 on the reference "
-        f"host; the limit is {limit.told()}): reads {measured['reads']}, phases {measured['lines']}"
+    """Flips if one pass of a 174,720-row load over 560 scopes, an epoch and a file each, costs past
+    :data:`_WIRE_MULTIPLE` times the bare wire work for the same rows -- the same rows applied as one change into a
+    copy of the same night (:func:`_bare_copy`) -- in its processes' CPU and the log's round trips it waits on. Its
+    change records read one an epoch, a round trip each, cost 22 s of waits alone at the 40 ms a read the replay ran
+    under."""
+    TimesApart.check("the pass's and the bare's tree CPU")
+    l3, log, lock, shared, follower = await _world(_NIGHT_SCOPES, _NIGHT_ROWS)
+    bare = await _bare_copy()
+    passes: list[tuple[float, float, dict[str, int], list[dict[str, float]]]] = []
+    bares: list[float] = []
+    try:
+        for round_ in range(_ROUNDS):
+            # the round's load committed, untimed: a file and an epoch a scope, each scope's votes new
+            await asyncio.to_thread(_loaded, _volume, l3, log, lock, _LOAD_SCOPES, _LOAD_ROWS, round_)
+            log.round_trip = _ROUND_TRIP
+            log.reads = dict.fromkeys(log.reads, 0)
+            lines = _PassLines()
+            logger = logging.getLogger("threetears.core.collections.copy_follower")
+            logger.addHandler(lines)
+            level = logger.level
+            logger.setLevel(logging.INFO)
+            try:
+                spent, caught_up = await _tree_cpu(follower.catch_up)
+            finally:
+                logger.removeHandler(lines)
+                logger.setLevel(level)
+            assert caught_up
+            reads = dict(log.reads)
+            log.round_trip = 0.0
+            passes.append((spent + sum(reads.values()) * _ROUND_TRIP, spent, reads, lines.seconds))
+            rows = await asyncio.to_thread(_load_rows, round_)
+            spent, _ = await _tree_cpu(functools.partial(bare.copy.backend.apply, [ChangePage(ROWS, _TABLE, rows)]))
+            bares.append(spent)
+        same = await asyncio.to_thread(lambda: shared.rows(_TABLE, _NAMES) == _rows_as_copy(l3.held()))
+        bare_same = await asyncio.to_thread(lambda: bare.rows(_TABLE, _NAMES) == _rows_as_copy(l3.held()))
+    finally:
+        await bare.close()
+        await shared.close()
+    assert same, "the copy does not hold L3's rows after the passes"
+    assert bare_same, "the bare copy does not hold L3's rows: it did not do the same work"
+    cost, spent, reads, phases = min(passes, key=lambda taken: taken[0])
+    baseline = min(bares)
+    record_property("pass_seconds", round(cost, 3))
+    record_property("bare_seconds", round(baseline, 3))
+    record_property("pass_bare_ratio", round(cost / baseline, 3))
+    print(
+        f"pass {cost:.2f} s ({spent:.2f} s of CPU, {cost - spent:.2f} s of round trips), bare {baseline:.2f} s of CPU, "
+        f"{cost / baseline:.1f}x; every round: passes {[round(taken[0], 2) for taken in passes]}, bares "
+        f"{[round(each, 2) for each in bares]}; reads {reads}, phases {phases}"
+    )
+    assert cost <= _WIRE_MULTIPLE * baseline, (
+        f"the pass cost {cost:.2f} s for {_LOADED} rows ({spent:.2f} s of its processes' CPU, {cost - spent:.2f} s of "
+        f"round trips to the log), {cost / baseline:.1f}x the bare wire work's {baseline:.2f} s for the same rows "
+        f"(over {_WIRE_MULTIPLE}x): reads {reads}, phases {phases}"
     )

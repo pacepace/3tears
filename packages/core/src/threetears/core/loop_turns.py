@@ -23,7 +23,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, Final, TypeVar
 
-__all__ = ["STEP_ITEMS", "LoopTurns", "called_in_turns", "emptied", "emptied_off_loop", "stepped"]
+__all__ = ["STEP_ITEMS", "LoopTurns", "called_in_turns", "emptied", "emptied_in_turns", "emptied_off_loop", "stepped"]
 
 _Item = TypeVar("_Item")
 
@@ -130,7 +130,20 @@ def emptied(
     :return: nothing
     :rtype: None
     """
-    turns = LoopTurns(loop)
+    emptied_in_turns(collections, LoopTurns(loop))
+
+
+def emptied_in_turns(collections: Iterable[list[Any] | set[Any] | dict[Any, Any]], turns: LoopTurns) -> None:
+    """:func:`emptied`, taking ``turns``: for a thread already taking its turns with the caller's loop, which lets go
+    of a collection it built and alone holds in the middle of its work (a dict of keys it grouped by, then did not use).
+
+    :param collections: the lists, sets and dicts, each emptied in place
+    :ptype collections: Iterable[list[Any] | set[Any] | dict[Any, Any]]
+    :param turns: the thread's turns with the caller's loop
+    :ptype turns: LoopTurns
+    :return: nothing
+    :rtype: None
+    """
     for each in collections:
         if isinstance(each, list):
             while each:

@@ -198,6 +198,7 @@ from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.delta_keep import DeltaKeepRule
 from threetears.core.collections.epoch_change import (
+    EVERY_STATE,
     RESET_REASON,
     EpochChange,
     EpochChangeReader,
@@ -344,6 +345,12 @@ _QUIET_ROUNDS = counter(
 )
 
 #: tables whose full a quiet pass moved to the log's head, by table: a copy loading it stays inside the log's retention
+_QUIET_REFOLDS = counter(
+    "delta_fold_quiet_refolds_total",
+    description="times the writer's quiet pass folded a table's states whose parts were in the older half of the "
+    "epoch log's window (written below decision 10's half, so never folded), before the log's retention passed them",
+    label_names=("table",),
+)
 _QUIET_MOVED = counter(
     "delta_fold_quiet_fulls_moved_total",
     description="times the writer moved a quiet table's full version to the epoch log's head (no epoch of the table "
@@ -472,6 +479,10 @@ _ONE_AT_A_TIME: Final = RebuildConcurrency(tables=1, streams=1)
 #: half), as a numerator over :data:`_DUE_OF`, so the test is whole numbers: ``bytes * _DUE_OF >= part * _DUE_AT``
 _DUE_AT: Final = 1
 _DUE_OF: Final = 2
+
+#: the state a quiet fold (:meth:`DeltaFolds.fold_open`) asks for in :attr:`_FoldNow.states`: every state of the table,
+#: whatever its share of its part. No product scope (``state:``, ``race:``) begins with a NUL
+_EVERY_STATE: Final = EVERY_STATE
 
 #: the start of every file the fulls write themselves (``volume_fulls``): a part named outside it is a delta file
 _FULLS_PREFIX: Final = ".fulls/"
@@ -815,6 +826,10 @@ class DeltaFolds:
         #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
         #: snapshot replaced whole by the owner
         self._forced: Mapping[str, frozenset[str]] = MappingProxyType({})
+        #: the tables the quiet pass asked a fold of their stale states for (:meth:`_advance_quiet`) since the last
+        #: commit told or quiet pass interval: never asked again before then, so a fold that could not move a part (a
+        #: file outside the round) never loops the round. A frozenset replaced whole by the owner
+        self._refolded: frozenset[str] = frozenset()
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -1381,6 +1396,13 @@ class DeltaFolds:
             raise KeyError(table)
         lacking = await self.lacking()
         if table not in lacking:
+            if self.started:
+                # the full holds the table, but a copy asks for it only while it waits: a copy whose mark the log
+                # aged past (CopyFollower._ask_for_recovery) waits for a recovered full. The quiet pass runs now, not
+                # at its interval, and owes a recovery of a table whose floor the log's retention passed. Why (dev
+                # 2026-12-02): that copy waited for the interval's pass (a quarter of the retention), ~19 min. Cost:
+                # one pass a copy's ask, never per change: the log's state and newest epochs (NATS, by key), no L3
+                self._post(_Quiet())
             return False
         if self.started:
             self._post(_Recheck())
@@ -1416,6 +1438,47 @@ class DeltaFolds:
             return False
         self._post(_FoldNow(table=table, states=frozenset(states)))
         return self._term is not None or any(isinstance(command, _Told) for command in self._inbox)
+
+    async def fold_open(self, *, within: float | None = None) -> bool:
+        """the quiet fold (0.96.2): fold every state's open deltas now, whatever their share of their parts, and mark
+        every part of each table current to the newest change of it told, then wait for that round. Called by the
+        writer at its last commit before it lets go of the write lease (the end of a load's holding, after which data
+        updates stay frozen until a load takes it again), so the next copy's start loads a full current to the head
+        and applies no deltas. Not by :meth:`close`: a stop inside its grace period cuts the round, and the next
+        writer re-learns what was open from the epoch log (decision 24).
+
+        Why: decision 10 folds a state only once its deltas reach half its part, so a writer that stopped writing left
+        its full with every state's tail open. Cobalt prod 2026-12-01: data updates frozen at 04:56, lsf_projections'
+        parts current to versions 10520-11106 against the head 11304, 21 deltas open; a reports pod started at 08:28
+        walked and staged 2,229,178 keys (before_stage 343 s, stage 168 s) before its copy was current. Nothing is
+        read from L3: the round folds the files told, as any round does, in the worker process.
+
+        A table with a file no round carries (a commit not yet ended, a failed load's file waiting to be confirmed)
+        keeps that state open (:func:`_current_parts`); a writer that never told a commit folds nothing.
+
+        :param within: the most seconds to wait for the round; None waits for it to end. Past it the round goes on in
+            the background (:meth:`close` cuts it)
+        :ptype within: float | None
+        :return: whether the round ended within the bound (False too when no commit was told: nothing to fold)
+        :rtype: bool
+        """
+        if self._term is None and not any(isinstance(command, _Told) for command in self._inbox):
+            return False
+        for table in sorted(self.tables):
+            self._post(_FoldNow(table=table, states=frozenset({_EVERY_STATE})))
+        log.info(
+            "the writer folds every state's open deltas before it lets go: the next start loads a full current to "
+            "the head",
+            extra={"extra_data": {"tables": len(self.tables), "unfolded": len(self.unfolded), "term": self._term}},
+        )
+        if within is None:
+            await self.wait()
+            return True
+        try:
+            await asyncio.wait_for(asyncio.shield(self.wait()), timeout=max(within, 0.0))
+        except TimeoutError:
+            return False
+        return True
 
     def confirmed(self, table: str, *, file: str, epoch: str) -> None:
         """a failed load request's file, its record naming it unconfirmed, written again by the writer from L3 and
@@ -1495,6 +1558,7 @@ class DeltaFolds:
         commands, self._inbox = self._inbox, ()
         for command in commands:
             if isinstance(command, _Told):
+                self._refolded = frozenset()
                 self._apply_told(command)
             elif isinstance(command, _Started):
                 self._apply_started(command)
@@ -1516,6 +1580,7 @@ class DeltaFolds:
                 self._recheck = True
             elif isinstance(command, _Quiet):
                 self._quiet_due = True
+                self._refolded = frozenset()
             elif isinstance(command, _FoldNow):
                 self._forced = with_entry(
                     self._forced, command.table, self._forced.get(command.table, frozenset()) | command.states
@@ -1847,13 +1912,14 @@ class DeltaFolds:
         judged = tuple(name for name in judged if name not in self._fresh and name not in self._recover)
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
         try:
-            outcome, manifest, moved, aged = await self._workers.run(
+            outcome, manifest, moved, aged, stale = await self._workers.run(
                 quiet_round,
                 str(self.root),
                 term,
                 (state.incarnation, state.first_seq, state.last_seq),
                 tuple((name, newest.get(name, 0)) for name in judged),
                 busy,
+                tuple(name for name in judged if name not in self._refolded and not self._outside_round(name)),
             )
         except asyncio.CancelledError:
             raise
@@ -1872,6 +1938,7 @@ class DeltaFolds:
             self._owe_recovery(
                 name, "log_lost", detail="the log's retention passed the full's floor: aged out, so recovered by key"
             )
+        self._refold_stale(stale)
         if moved:
             log.info(
                 "quiet tables' fulls moved to the epoch log's head: the manifest alone, no row read or written",
@@ -1889,6 +1956,48 @@ class DeltaFolds:
                 "a later writer's full is current: this writer's quiet pass publishes nothing",
                 extra={"extra_data": {"term": term, "manifest": manifest}},
             )
+
+    def _refold_stale(self, stale: Sequence[tuple[str, tuple[str, ...]]]) -> None:
+        """ask the next round to fold each stale state (:func:`_stale_scopes`) whatever its share of its part, as a
+        copy's ask does (:meth:`fold_states`): the round folds its open deltas from the volume files in the worker and
+        marks its part current (:func:`_current_parts`), and the quiet pass after that round moves the table's full to
+        the log's head when nothing of it was written since. Asked once per table until the next commit told or quiet
+        pass interval (:attr:`_refolded`), and never while the table has a file outside the round.
+
+        WHY (Pace, 2026-12-02, option A, fold side): decision 10 folds a state only once its deltas reach half its
+        part, and :func:`_quiet_entry` moves a full only when nothing of its table was written after its floor. A state
+        written a row at a time never reached half while its table was always written after the floor, so its part kept
+        a version the log's retention passed, and every copy starting from that full was judged ``aged_out`` (dev
+        2026-12-02, calls 19 minutes after a pod start). Cost: no L3 read or write; volume reads of the stale states'
+        parts and open deltas alone, once per half a log window at most.
+
+        :param stale: each table's stale states, as scopes
+        :ptype stale: Sequence[tuple[str, tuple[str, ...]]]
+        :return: nothing
+        :rtype: None
+        """
+        # a table with a file no round carries (a commit not ended, a file waiting to be confirmed) is never asked:
+        # _current_parts would not mark its parts, and the round would fold for nothing
+        asked = tuple(
+            (name, frozenset(scopes))
+            for name, scopes in stale
+            if scopes
+            and name not in self._refolded
+            and name not in self._fresh
+            and name not in self._recover
+            and not self._outside_round(name)
+        )
+        if not asked:
+            return
+        for name, scopes in asked:
+            self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | scopes)
+            _QUIET_REFOLDS.labels(table=name).inc()
+        self._refolded = self._refolded | {name for name, _ in asked}
+        log.info(
+            "states whose parts are in the older half of the epoch log's window fold now, whatever their share: their "
+            "full stays inside the log's retention",
+            extra={"extra_data": {"tables": {name: sorted(scopes) for name, scopes in asked}}},
+        )
 
     async def _relearned(self) -> bool:
         """walk the epoch log for each start applied (:meth:`_relearn`). A walk that fails answers every start waiting
@@ -4081,12 +4190,45 @@ def _quiet_entry(
     return replace(entry, version=head, parts=tuple(replace(part, version=head) for part in entry.parts))
 
 
+def _stale_scopes(entry: FullTable, incarnation: str, first_seq: int, last_seq: int) -> tuple[str, ...]:
+    """the states of a table's parts whose version is in the older half of the log's window (the oldest sequence to
+    the newest): folded now (:meth:`DeltaFolds._refold_stale`), they move before the log's retention passes them. A
+    table with no scope column has one part, scoped None: asked as every state. A part of another incarnation is the
+    start's recovery's, never asked.
+
+    Why half the window, by sequence: the log's retention is by age, and a part's version is a sequence, whose time the
+    log does not say without a read per part; at a steady write rate the older half of the window is the older half
+    of the retention. Quiet passes run every quarter of it (``quiet_pass_interval``), so a part entering the older half
+    is folded at least one pass before it would age out.
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param first_seq: the log's oldest sequence
+    :ptype first_seq: int
+    :param last_seq: the log's newest sequence
+    :ptype last_seq: int
+    :return: the stale parts' states, sorted
+    :rtype: tuple[str, ...]
+    """
+    scopes: set[str] = set()
+    for part in entry.parts:
+        parsed = split_generation_token(part.version)
+        if parsed is None or parsed[0] != incarnation or parsed[1] >= last_seq:
+            continue
+        if (parsed[1] - first_seq) * 2 < last_seq - first_seq:
+            scopes.add(part.scope if part.scope is not None else _EVERY_STATE)
+    return tuple(sorted(scopes))
+
+
 def quiet_round(
     root: str,
     term: int,
     log_state: tuple[str, int, int],
     newest: tuple[tuple[str, int], ...],
     busy: tuple[str, ...],
+    askable: tuple[str, ...] = (),
 ) -> tuple[Any, ...]:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -4106,20 +4248,29 @@ def quiet_round(
     :param busy: the judged tables with a change open (:meth:`DeltaFolds._unfolded_or_in_flight`): never moved, still
         judged aged out
     :ptype busy: tuple[str, ...]
-    :return: ``(outcome, manifest, moved, aged)``: ``"advanced"``, ``"quiet"``, ``"stale"`` or ``"no_full"``; the
-        manifest published (or the current one); the tables moved; the tables whose full the log aged past
+    :param askable: the judged tables the pass may ask a fold of their stale states for
+        (:meth:`DeltaFolds._refold_stale`): not asked since the last commit or interval, no file outside the round. When
+        one has a stale state the pass publishes nothing and answers ``"refold"``: the pass after that fold's round
+        moves every table at once, one manifest for the burst
+    :ptype askable: tuple[str, ...]
+    :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
+        ``"no_full"``;
+        the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
+        table not moved whose parts are in the older half of the log's window, with those parts' states
+        (:func:`_stale_scopes`)
     :rtype: tuple
     """
     base = Path(root)
     current = current_full_manifest(base)
     if current is None:
-        return ("no_full", "", (), ())
+        return ("no_full", "", (), (), ())
     if current.term > term:
-        return ("stale", current.name, (), ())
+        return ("stale", current.name, (), (), ())
     incarnation, first_seq, last_seq = log_state
     tables_now = dict(current.tables)
     moved: list[str] = []
     aged: list[str] = []
+    stale: list[tuple[str, tuple[str, ...]]] = []
     for name, seq in newest:
         entry = current.tables.get(name)
         if entry is None:
@@ -4130,13 +4281,20 @@ def quiet_round(
         elif judged is not None and name not in busy:
             tables_now[name] = judged
             moved.append(name)
+        elif name in askable:
+            scopes = _stale_scopes(entry, incarnation, first_seq, last_seq)
+            if scopes:
+                stale.append((name, scopes))
+    if stale:
+        # one manifest for the burst: the pass after the fold's round moves every table, these included
+        return ("refold", current.name, (), tuple(aged), tuple(stale))
     if not moved:
-        return ("quiet", current.name, (), tuple(aged))
+        return ("quiet", current.name, (), tuple(aged), ())
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now)
     except StaleTermError:
-        stale = current_full_manifest(base)
-        return ("stale", stale.name if stale is not None else "", (), tuple(aged))
+        later = current_full_manifest(base)
+        return ("stale", later.name if later is not None else "", (), tuple(aged), ())
     for doomed in deletable_full_files(base):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
@@ -4147,7 +4305,7 @@ def quiet_round(
                 "an old full manifest could not be deleted",
                 extra={"extra_data": {"file": doomed, "error": repr(error)}},
             )
-    return ("advanced", published.name, tuple(moved), tuple(aged))
+    return ("advanced", published.name, tuple(moved), tuple(aged), ())
 
 
 def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[FullPart, ...]:
@@ -4181,7 +4339,10 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
     for scope, held in sorted(states, key=lambda state: str(state[0])):
         kept = table.keep.keep(held) if table.keep is not None else held
         if kept.num_rows:
-            parts.append(write_full_part(root, table.name, scope, kept.select(list(table.columns)), token))
+            # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
+            parts.append(
+                write_full_part(root, table.name, scope, kept.select(list(table.columns)), token, key=table.key)
+            )
     return tuple(parts)
 
 
@@ -4323,7 +4484,8 @@ def fold_round(
         part = next((p for p in entry.parts if p.scope == scope), None)
         held_bytes = (base / part.file).stat().st_size if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
-        if not due and scope not in forced_of.get(table, frozenset()):
+        asked = forced_of.get(table, frozenset())
+        if not due and scope not in asked and _EVERY_STATE not in asked:
             continue
         new_part, how = _fold_state(base, config[table], scope, part, state_shares)
         if how == "reused":
@@ -4432,7 +4594,7 @@ def _current_parts(
         for part in entry.parts:
             at = split_generation_token(part.version)
             if (
-                part.scope in states
+                (part.scope in states or _EVERY_STATE in states)
                 and part.scope not in left
                 and head is not None
                 and at is not None
@@ -4705,7 +4867,9 @@ def _fold_state(
         return FullPart(
             scope=scope, file=last_file, version=version, rows=last.num_rows, fingerprint=fingerprint
         ), "reused"
-    return write_full_part(root, table.name, scope, folded.select(list(table.columns)), version), "written"
+    # the fold leaves the rows it kept, then the keys it merged: written in key order (volume_fulls, 0.96.2)
+    part = write_full_part(root, table.name, scope, folded.select(list(table.columns)), version, key=table.key)
+    return part, "written"
 
 
 def _of_state(table: _Folding, scope: str, rows: Any) -> Any:
