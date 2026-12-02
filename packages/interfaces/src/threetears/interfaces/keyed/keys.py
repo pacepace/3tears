@@ -81,6 +81,7 @@ __all__ = [
     "NEWEST_LIVE",
     "NEWEST_VERSIONS",
     "key_pins_within",
+    "newest_exists",
     "newest_lateral",
     "newest_page_statement",
     "newest_relation",
@@ -1247,6 +1248,44 @@ def newest_relation(
         f"ORDER BY {distinct}, {epoch} DESC{cut}) AS n"
     )
     return _kept(table, read_as, chosen, flagged=flagged)
+
+
+def newest_exists(table: VersionedTable, read_as: str, *, alias: str = "r") -> str:
+    """the ``SELECT`` answering one row when ``table`` holds any key whose newest version a read sees, none when it
+    holds none: what an existence probe asks ``EXISTS`` of. The same answer as a row of :func:`newest_relation` (each
+    key's newest version at or above the reset cut, not a gone marker, no newer run marker), found without choosing
+    every key's newest: a version passing the reset cut, live, and with no newer version of its key
+    (``NOT EXISTS``, a seek of the stored key ``(key..., epoch)``) is its key's newest, and the first one found
+    answers (``LIMIT 1``). No ``DISTINCT ON``, no ``ORDER BY``.
+
+    WHY (reports, prod 2026-12-02): the empty probe read the table through :func:`newest_relation`, whose
+    ``DISTINCT ON (key) ... ORDER BY key, epoch DESC`` with nothing pinned sorts every version of the table before its
+    ``LIMIT 1``: on a 1.08M-row versioned table it exceeded the 5 s read deadline (``QUERY_TIMEOUT``) in ten loads.
+    The plan expected: a nested-loop anti-join from the first versions read, each a seek of its key's newer versions,
+    stopping at the first live one (integration: ``test_empty_probe_plan_live``).
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare)
+    :ptype read_as: str
+    :param alias: the alias the version probed is read by
+    :ptype alias: str
+    :return: the ``SELECT``
+    :rtype: str
+    """
+    newer = "newer_version"
+    same_key = " AND ".join(
+        f"{newer}.{quote_identifier(column)} = {alias}.{quote_identifier(column)}" for column in table.key
+    )
+    epoch = quote_identifier(table.epoch)
+    newest = (
+        f"NOT EXISTS (SELECT 1 FROM {quoted_table(read_as)} AS {newer} WHERE {same_key} "
+        f"AND {newer}.{epoch} > {alias}.{epoch})"
+    )
+    floor = _reset_cut(table, alias, read_as)
+    conditions = [*([floor] if floor is not None else []), _live(table, alias, read_as), newest]
+    joined = "" if table.markers is None else " " + _marker_join(table, alias, read_as)
+    return f"SELECT 1 FROM {quoted_table(read_as)} AS {alias}{joined} WHERE {' AND '.join(conditions)} LIMIT 1"
 
 
 def newest_lateral(

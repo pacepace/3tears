@@ -36,6 +36,15 @@ the recovery itself. Now one put and one recovery pass an interval, busy or quie
 beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
 at each pin, never one a change). With no beats both sides behave as before.
 
+### core: the empty probe of a versioned table neither sorts nor chooses every key's newest
+
+**Changed:** `keyed.empty_tables` probes a versioned L3 table through the new public
+`interfaces.keyed.keys.newest_exists(table, read_as)`: a version past the reset cut, live, with no newer version of its
+key (`NOT EXISTS`, a seek of the stored key), `LIMIT 1`; the same answer as a row of `newest_relation`. It read the
+table through `newest_relation`'s `DISTINCT ON (key) ... ORDER BY key, epoch DESC` with nothing pinned, a sort of every
+version before its `LIMIT 1`: past the 5 s read deadline on a 1.08M-row table (reports, prod 2026-12-02, ten loads).
+Consumers: nothing to change; the answer is the same.
+
 ### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
 
 **Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
