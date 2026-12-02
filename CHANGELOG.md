@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.97.0 -- 2026-12-02
+
 ### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
 
 **Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
