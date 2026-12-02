@@ -64,6 +64,7 @@ from typing import Final, Protocol
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core.arrow_keys import greatest_rows
 from threetears.core.frozen_state import EMPTY, frozen
 
 __all__ = [
@@ -118,14 +119,13 @@ def newest_runs(rows: pa.Table, key: Sequence[str], run: str, at: pa.Array, newe
     group = [column for column in key if column != run]
     group += [column for column in newest_by if column not in group and column != run]
     runs = rows.column(run).combine_chunks()
-    keyed = rows.select(group).append_column("__run", runs).append_column("__at", at)
     if group:
-        newest_at = keyed.group_by(group, use_threads=False).aggregate([("__at", "max")])
-        joined = keyed.join(newest_at, group)
-        holding = joined.filter(pc.equal(joined.column("__at"), joined.column("__at_max"))).column("__run")
+        # each group's rows of its greatest ``at`` by key codes (Arrow's hash kernels), never an Acero ``group_by``
+        # and ``join``: a plan run can answer a null table that segfaults on first use (threetears.core.arrow_keys)
+        holding = runs.take(pa.array(greatest_rows(rows, group, at)))
     else:
-        holding = keyed.filter(pc.equal(keyed.column("__at"), pc.max(keyed.column("__at")))).column("__run")
-    distinct: pa.Array = pc.unique(holding.combine_chunks())
+        holding = runs.filter(pc.equal(at, pc.max(at)))
+    distinct: pa.Array = pc.unique(holding)
     return distinct
 
 
