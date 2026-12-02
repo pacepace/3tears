@@ -14,9 +14,7 @@ are proven whole and the server's side never shows up in what the test measures.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import time
 import tracemalloc
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -34,7 +32,7 @@ from .byte_server import ByteServer, byte_server
 #: the size of the Arrow copy that showed the stall
 _COPY_BYTES = 12 * 1024 * 1024
 
-#: large enough that one copy of it dwarfs the most one bounded ``sendmsg`` (1 MB) costs, on any host
+#: large enough that a copy of it on the loop is many bounded sends' worth
 _TIMED_BYTES = 64 * 1024 * 1024
 
 _REQUEST_TIMEOUT = timedelta(seconds=30)
@@ -132,52 +130,60 @@ async def test_a_bad_subject_is_still_refused_on_the_unjoined_publish() -> None:
     assert server.answered == []
 
 
-def _one_copy_seconds(payload: bytes) -> float:
-    """the calling thread's CPU to copy ``payload`` once into a ``PUB``, as nats-py's own publish does: the fastest of
-    three.
+#: one bounded ``sendmsg``'s worth (``SEND_BOUND_BYTES``): a request this size is sent in about one turn on either
+#: publish, so its heaviest turn is what one send costs on this host at this moment
+_ONE_SEND_BYTES = 1024 * 1024
 
-    What the bound is judged against, taken on this host at this moment: a turn that does the old publish's copy spends
-    at least this much CPU, whatever the host's speed or load, since a CPU clock skips the waits for a core that
-    stretch the wall clock of a loaded host. Run on a worker thread: three copies on the loop are the very hold the
-    loop-stall guard fails a test for.
+#: how many times one send's heaviest turn the large request's heaviest turn may spend. The unjoined publish's large
+#: request is sent a bounded send a turn, so its heaviest turn is about one send's (1.0-1.5x measured); nats-py's own
+#: publish copies all 64 MB in the turn that publishes, 64 sends' worth and more
+_TIMES_ONE_SEND = 8
 
-    :param payload: the payload a request carries
+
+async def _heaviest_turn(client: NatsClient, payload: bytes, *, rounds: int) -> tuple[float, str]:
+    """the loop thread's CPU in the heaviest turn while ``payload`` is requested ``rounds`` times, and what ran in it.
+
+    :param client: a connected client
+    :ptype client: NatsClient
+    :param payload: the request's payload
     :ptype payload: bytes
-    :return: CPU seconds of the calling thread
-    :rtype: float
+    :param rounds: requests sent
+    :ptype rounds: int
+    :return: the heaviest turn's CPU seconds and its handle
+    :rtype: tuple[float, str]
     """
-    took = []
-    for _ in range(3):
-        began = time.thread_time()
-        joined = b"".join((b"PUB 3tears.copy _INBOX.x %d\r\n" % len(payload), payload, b"\r\n"))
-        took.append(time.thread_time() - began)
-        del joined
-    return min(took)
+    with turn_holds() as holds:
+        for _ in range(rounds):
+            await client.request_raw(subject=Subject.raw("3tears.copy"), payload=payload, timeout=_REQUEST_TIMEOUT)
+    heaviest, what = max(holds)
+    return heaviest, str(what)
 
 
 # bounds its own time on the host (turn_holds): run apart, never beside other work (tests/timing_suite.py)
 @pytest.mark.loop_timing
-async def test_no_turn_of_the_loop_spends_half_a_copy_of_a_large_requests_payload() -> None:
-    """Flips if any turn of the loop spends half the CPU of one copy of a 64 MB request's payload while it is sent.
+async def test_no_turn_of_the_loop_grows_with_a_large_requests_payload() -> None:
+    """Flips if a 64 MB request's heaviest turn of the loop spends more than 8x the heaviest turn of a request one
+    bounded send long, both timed on the loop thread's CPU clock in the same run, taken turn about.
 
-    nats-py's one-``bytes`` publish copies the whole payload in the turn that publishes (and its first ``sendmsg``
-    copies as much as the socket's buffer takes): that turn spends at least one copy's CPU. The unjoined publish
-    copies none of it on the loop, and each ``sendmsg`` offers at most ``SEND_BOUND_BYTES`` (1 MB, a 64th of the
-    payload). Each turn is timed on the loop thread's own CPU clock (``turn_holds``) and judged against one copy
-    timed the same way, so a loaded host's preemption, which stretched the wall-clock ticker this replaced (7.1 ms
-    against an idle 0.9 ms on a pool laptop runner), never counts, and neither does the server's hashing on its own
-    threads. Measured 2026-12-02 (Linux x86_64, Python 3.14): the heaviest turn 0.3-0.5 ms against a 56-67 ms copy;
-    with nats-py's own publish put back, 99-115 ms.
+    nats-py's one-``bytes`` publish copies the whole payload in the turn that publishes: that turn grows with the
+    payload, 64x the one-send request's. The unjoined publish copies none of it on the loop and offers each
+    ``sendmsg`` at most ``SEND_BOUND_BYTES``, so no turn grows with the payload. Both sides are measured the same way on
+    the same host at the same moment, so neither a loaded host's preemption (a CPU clock skips it) nor a host whose
+    kernel sends dearly against its memory copies (brooks-14th-mbp: a 1 MB ``sendmsg`` 5.0 ms against a 64 MB copy's
+    2.0 ms, which failed the half-a-copy bound this replaced) moves the judgement. Measured 2026-12-02 (Linux x86_64,
+    Python 3.14): the large request's heaviest turn 0.55-0.62 ms against one send's 0.39-0.45 ms; with a copy of the
+    payload put back on the loop, 65-73 ms against 0.2-0.6 ms.
     """
-    payload = _payload(_TIMED_BYTES)
-    copy = await asyncio.to_thread(_one_copy_seconds, payload)
+    large, small = _payload(_TIMED_BYTES), _payload(_ONE_SEND_BYTES)
     async with _connected("large-request-loop") as (client, _server):
         await client.flush()
-        with turn_holds() as holds:
-            for _ in range(3):
-                await client.request_raw(subject=Subject.raw("3tears.copy"), payload=payload, timeout=_REQUEST_TIMEOUT)
-    heaviest, what = max(holds)
-    assert heaviest < copy / 2, (
-        f"a turn spent {heaviest * 1000:.1f} ms of the loop's CPU sending a {_TIMED_BYTES}-byte request; one copy of"
-        f" it is {copy * 1000:.1f} ms: {what}"
+        sides: dict[str, list[tuple[float, str]]] = {"small": [], "large": []}
+        for _ in range(3):
+            sides["small"].append(await _heaviest_turn(client, small, rounds=2))
+            sides["large"].append(await _heaviest_turn(client, large, rounds=1))
+    one_send, _ = min(sides["small"])
+    heaviest, what = min(sides["large"])
+    assert heaviest <= one_send * _TIMES_ONE_SEND, (
+        f"a {_TIMED_BYTES}-byte request's heaviest turn spent {heaviest * 1000:.2f} ms of the loop's CPU, against"
+        f" {one_send * 1000:.2f} ms for a {_ONE_SEND_BYTES}-byte one (bound {_TIMES_ONE_SEND}x): {what}"
     )
