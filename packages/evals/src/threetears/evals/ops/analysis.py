@@ -2621,7 +2621,9 @@ def _with_sessions(host: EvalHost, document: dict[str, object], scope_id: str) -
 class ProposedBar(EvalBaseModel):
     """One bar a baseline proposes, for a person to adopt, tighten or leave.
 
-    :ivar measure: The measure the bar is on, a host-declared one.
+    :ivar measure: The measure the bar is on, a host-declared one, or the judged dimension it is on.
+    :ivar judged: Whether ``measure`` is a judged dimension: adopted, the bar is registered with ``judged=True``,
+        and ``threshold`` is on the dimension's scale (a 1-5 mean, or a pass rate on 0-1).
     :ivar threshold: The proposed threshold, in the measure's unit.
     :ivar higher_is_better: Which side of ``threshold`` clears it.
     :ivar rationale: How the threshold was seeded from the incumbent's measurement.
@@ -2630,6 +2632,7 @@ class ProposedBar(EvalBaseModel):
     """
 
     measure: str
+    judged: bool
     threshold: float
     higher_is_better: bool
     rationale: str
@@ -2643,7 +2646,8 @@ class BarProposals(EvalBaseModel):
     :ivar campaign_id: The baseline campaign measured.
     :ivar behavior: The behavior every proposal governs, the campaign's.
     :ivar variant_key: The incumbent: the baseline's one cell.
-    :ivar proposals: One per declared measure with a better end that could be seeded, in measure-name order.
+    :ivar proposals: One per declared measure with a better end that could be seeded, in measure-name order, then
+        one per judged dimension that could be, in dimension order.
     :ivar not_proposed: ``{reading: why}`` for every reading the cell carries that no bar could be proposed on.
     """
 
@@ -2655,7 +2659,7 @@ class BarProposals(EvalBaseModel):
 
 
 def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposals:
-    """Propose a bar on every measure a single-cell baseline campaign measured its incumbent on.
+    """Propose a bar on every measure and judged dimension a single-cell baseline campaign measured its incumbent on.
 
     :func:`~threetears.evals.analysis.bar_proposals.propose_bars`, read through: each proposal seeded from the
     incumbent's measured interval and flagged vacuous where nothing could fail it, and every reading nothing
@@ -2679,6 +2683,7 @@ def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposal
         proposals=[
             ProposedBar(
                 measure=proposal.bar.measure,
+                judged=proposal.bar.judged,
                 threshold=proposal.bar.threshold,
                 higher_is_better=proposal.bar.higher_is_better,
                 rationale=proposal.bar.rationale,
@@ -2703,7 +2708,8 @@ def bar_proposals_text(proposals: BarProposals) -> str:
         side = ">=" if bar.higher_is_better else "<="
         flag = f" — VACUOUS, do not adopt as written: {bar.vacuous_reason}" if bar.vacuous else ""
         # one line: a figure printed by the lone figure rule holds no line break
-        lines.append(f"- {bar.measure} {side} {forms.lone(bar.threshold).text}{flag}")
+        judged = " (judged: register it with judged=True)" if bar.judged else ""
+        lines.append(f"- {bar.measure} {side} {forms.lone(bar.threshold).text}{judged}{flag}")
         lines.append(f"  seeded from {bar.rationale}")
     if not proposals.proposals:
         lines.append("- no bar could be proposed")

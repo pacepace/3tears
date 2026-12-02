@@ -18,13 +18,20 @@ from threetears.evals.schema import EvalResult, EvalRun
 from threetears.evals.kernel.host import BarRegistry, EvalHost
 from threetears.evals.ops import BarProposals, OpsHost, bars_propose
 from packages.evals.tests.factories import memory_storage, make_campaign
-from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_SCOPE, toyhost_batch, toyhost_measurements
+from packages.evals.tests.fixtures.toyhost.corpus import (
+    TOYHOST_JUDGED_DIMENSION,
+    TOYHOST_SCOPE,
+    toyhost_batch,
+    toyhost_measurements,
+)
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.ops_support import CALLER, ops_fixture
 
 
-def _batch(chunk_tokens: int, *, field_accuracy: float) -> tuple[EvalRun, list[EvalResult]]:
+def _batch(
+    chunk_tokens: int, *, field_accuracy: float, layout_fidelity: int | None = None
+) -> tuple[EvalRun, list[EvalResult]]:
     batch = toyhost_batch(
         chunk_tokens=chunk_tokens,
         retriever_top_k=3,
@@ -34,7 +41,12 @@ def _batch(chunk_tokens: int, *, field_accuracy: float) -> tuple[EvalRun, list[E
         grader_version="grade-2.1.0",
     )
     return batch, toyhost_measurements(
-        batch, profile=toyhost_profile(), cost_usd=0.02, total_ms=900.0, field_accuracy=field_accuracy
+        batch,
+        profile=toyhost_profile(),
+        cost_usd=0.02,
+        total_ms=900.0,
+        field_accuracy=field_accuracy,
+        layout_fidelity=layout_fidelity,
     )
 
 
@@ -96,6 +108,21 @@ def test_an_empty_registry_gets_a_proposal_per_declared_measure_with_vacuous_see
     assert "field_accuracy >= 0 — VACUOUS, do not adopt as written" in outcome.text
     assert "nothing is registered" in outcome.text
     assert host.eval_host.profile.bars.bars == (), "the action registered nothing"
+
+
+def test_a_judged_dimension_is_proposed_as_a_judged_bar_and_reads_as_one() -> None:
+    host = _host([_batch(256, field_accuracy=0.95, layout_fidelity=3)])
+
+    outcome = _call(host, {"campaign_id": "baseline"})
+
+    assert not outcome.is_error, outcome.text
+    proposals = BarProposals.model_validate(outcome.structured)
+    judged = next(bar for bar in proposals.proposals if bar.measure == TOYHOST_JUDGED_DIMENSION)
+    assert judged.judged and judged.higher_is_better and not judged.vacuous
+    assert not any(bar.judged for bar in proposals.proposals if bar.measure != TOYHOST_JUDGED_DIMENSION)
+    assert (
+        f"- {TOYHOST_JUDGED_DIMENSION} >= " in outcome.text and "(judged: register it with judged=True)" in outcome.text
+    )
 
 
 def test_a_baseline_of_two_cells_is_refused_as_a_teaching_error() -> None:

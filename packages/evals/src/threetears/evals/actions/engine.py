@@ -2916,7 +2916,8 @@ def _engine_actions() -> tuple[Action, ...]:
             example={"campaign_id": campaign_id},
             detail=(
                 "Measures the baseline campaign's one cell and proposes a bar on each host-declared measure with a "
-                "better end, seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
+                "better end and on each judged dimension (marked judged, on the dimension's 1-5 or pass/fail scale), "
+                "seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
                 "vacuous with why; every reading nothing could be proposed on is named with why. Nothing is "
                 "registered: a person adopts a bar by writing it into the host's registrations. A campaign of more "
                 "than one cell is refused, since which arm is the incumbent is a person's choice."
