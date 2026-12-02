@@ -237,9 +237,10 @@ def _newest_exists(table: VersionedTable, read_as: str, *, alias: str = "r") -> 
 
     WHY a key's newest is sought from any of its versions, and not each version asked whether it is the newest: a
     versioned table is appended to, so in storage order a key's older versions come before its newest. Asked of each
-    version (ad2f50e90's anti-join), PostgreSQL's planner chose a sequential scan whenever the probe was a subquery
-    (c84f98eff) and read every superseded version first: 160,002 rows for 20,000 keys of 5 versions, all live
-    (``test_empty_probe_plan_live``, 2026-12-02; the merge anti-join ad2f50e90 got was a planner choice, not a bound).
+    version (the earlier anti-join), PostgreSQL's planner chose a sequential scan whenever the probe was a subquery
+    and read every superseded version first: 160,002 rows for 20,000 keys of 5 versions, all live
+    (``test_empty_probe_plan_live``, 2026-12-02; the merge anti-join the earlier form got was a planner choice, not a
+    bound).
     Sought from the first version read, the probe stops at the first key whose newest is live, whatever the storage
     order and whatever the superseded versions: 11 rows read on PostgreSQL (a key's versions, walked oldest first,
     and a seek of each one's newer ones), 7 on YugabyteDB (its stored key holds the newest first). What it still reads

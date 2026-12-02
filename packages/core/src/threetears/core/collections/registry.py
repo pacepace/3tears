@@ -174,14 +174,14 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.97.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
+        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
         "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
     },
     expected={"reset", "local"},
 )
 
-# TODO(3tears 0.97.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
+# TODO(3tears 0.98.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
 WHOLE_TABLE_DROP_WHYS: Final[Mapping[str, str]] = WHOLE_TABLE_DROPS.whys
 
 

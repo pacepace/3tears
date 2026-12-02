@@ -271,13 +271,13 @@ _WHOLE_READS: Final = WholeReads(
         "cold_start": "a first start with no checkpoint: every table is read once",
         "reset": "an operator's reset of the table (SchemaBackedCollection.reset): that table's cold start",
         "schema_change": "a table dropped or recreated (CopyFollower.schema_changed): only that table is read again",
-        # TODO(3tears 0.97.0 contract step, dated 2026-11-09): remove once no 0.94-or-older writer is left to record one
+        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): remove once no 0.94-or-older writer is left to record one
         "legacy_whole_record": "an epoch record naming the whole table, from a writer older than 0.95.0 mid-roll",
     },
     expected={"cold_start", "reset"},
 )
 
-# TODO(3tears 0.97.0 contract step, dated 2026-11-10): the two names below are _WHOLE_READS.whys and .gated, kept one
+# TODO(3tears 0.98.0 contract step, dated 2026-11-10): the two names below are _WHOLE_READS.whys and .gated, kept one
 # release for their importers (reports' replay and prove scripts)
 WHOLE_READ_WHYS: Final[Mapping[str, str]] = _WHOLE_READS.whys
 
