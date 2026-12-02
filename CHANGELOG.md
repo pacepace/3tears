@@ -38,12 +38,20 @@ at each pin, never one a change). With no beats both sides behave as before.
 
 ### core: the empty probe of a versioned table neither sorts nor chooses every key's newest
 
-**Changed:** `keyed.empty_tables` probes a versioned L3 table through the new public
-`interfaces.keyed.keys.newest_exists(table, read_as)`: a version past the reset cut, live, with no newer version of its
-key (`NOT EXISTS`, a seek of the stored key), `LIMIT 1`; the same answer as a row of `newest_relation`. It read the
-table through `newest_relation`'s `DISTINCT ON (key) ... ORDER BY key, epoch DESC` with nothing pinned, a sort of every
-version before its `LIMIT 1`: past the 5 s read deadline on a 1.08M-row table (reports, prod 2026-12-02, ten loads).
-Consumers: nothing to change; the answer is the same.
+**Changed:** `keyed.empty_tables` probes a versioned L3 table by seeking, from the first version it reads, that key's
+newest live version (`LATERAL`, a seek of the stored key, `NOT EXISTS` a newer version), the run markers by a `LATERAL`
+seek of their key, and stops at the first key whose newest is live (`LIMIT 1`); the same answer as a row of
+`newest_relation`. It read the table through `newest_relation`'s `DISTINCT ON (key) ... ORDER BY key, epoch DESC` with
+nothing pinned, a sort of every version before its `LIMIT 1`: past the 5 s read deadline on a 1.08M-row table (reports,
+prod 2026-12-02, ten loads). Measured on 100,000 versions: 11 rows read on PostgreSQL, 7 on YugabyteDB. Consumers:
+nothing to change; the answer is the same.
+
+**Added:** `interfaces.keyed.keys.marker_seek` and `reset_cut`, the run-marker seek and reset cut the probe's statement
+is written with (each a keyed builder over the table it is handed); and the whole-read kind `probe`
+(`threetears.core.declared.whole_read(..., kind="probe")`, Pace 2026-12-02): a statement asking one row (`LIMIT 1`) that
+steps past gone rows, its proof a live plan test under `tests/integration/`. The gate lets only its `unknown-predicate`
+and `calls-whole-read` through, and the codebase holds the one, the empty-table probe's
+(`tests/enforcement/test_one_probe_declaration.py`).
 
 ### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
 

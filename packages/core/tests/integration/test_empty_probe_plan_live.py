@@ -1,5 +1,5 @@
-"""Integration: the empty probe of a versioned table (``keyed.empty_tables`` through ``keys.newest_exists``) stops at
-the first live version on a real database, and never sorts or hashes the table.
+"""Integration: the empty probe of a versioned table (``keyed.empty_tables`` through ``counts._newest_exists``) stops
+at the first live version on a real database, and never sorts or hashes the table.
 
 WHY (reports, prod 2026-12-02): the probe read the table through ``newest_relation``'s ``DISTINCT ON (key) ... ORDER
 BY key, epoch DESC`` with nothing pinned, a sort of every version before its ``LIMIT 1``: past the 5 s read deadline on
@@ -13,6 +13,9 @@ held): a versioned table is appended to, so in storage order a key's older versi
 version PostgreSQL's planner read every superseded version before the first newest one (160,002 rows for 20,000 keys
 of 5 versions, 2026-12-02). Sought from the first version read, the probe read 11 rows on PostgreSQL and 7 on
 YugabyteDB.
+
+This test is the proof of the probe's declaration (``kind="probe"`` in ``_newest_exists``, Pace 2026-12-02, "declare
+it"): the no-whole-reads gate cannot bound a read that steps past gone rows, so this plan, on both engines, is its bound.
 
 Against the session ``db_container``: Postgres in the ``integration`` suite, YugabyteDB in ``integration_yugabyte``.
 """
@@ -92,8 +95,8 @@ def _nodes(plan: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 async def test_the_empty_probe_stops_at_the_first_live_version_and_never_sorts_or_hashes_the_table(
     pool: asyncpg.Pool,
 ) -> None:
-    """Flips if the probe's plan sorts the table (``Sort``, the old ``DISTINCT ON``), hashes it (a hash anti-join over
-    every version), or reads more than a handful of rows to answer."""
+    """Flips if the probe's plan (``_newest_exists``, through ``empty_tables``) sorts the table (``Sort``, the old
+    ``DISTINCT ON``), hashes it (a hash anti-join over every version), or reads more than a handful of rows to answer."""
     async with pool.acquire() as conn:
         checked = PlanRecorder(conn)
         assert await empty_tables(checked, [_RESULTS.name]) == []
