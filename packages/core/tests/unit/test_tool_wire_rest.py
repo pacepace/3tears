@@ -281,3 +281,50 @@ class TestScopeNode:
     def test_a_node_that_is_not_a_namespace_name_is_refused(self, node: str) -> None:
         with pytest.raises(RestAffordanceError, match="scope_node"):
             RestAffordance(method="GET", path_template="/x/{customer}/{scope}/index", cache_max_age=5, scope_node=node)
+
+
+class TestScopeGateNode:
+    """a second gate node: the edge admits a reader by its children as well as by ``scope_node``'s."""
+
+    def test_none_by_default(self) -> None:
+        assert RestAffordance(method="GET", path_template="/x").scope_gate_node is None
+
+    def test_it_needs_a_scope_node(self) -> None:
+        with pytest.raises(RestAffordanceError, match="needs a scope_node"):
+            RestAffordance(
+                method="GET", path_template="/x/{customer}/{scope}/index", cache_max_age=5, scope_gate_node="t.g"
+            )
+
+    @pytest.mark.parametrize("node", ["", ".", "tools..gate", "tools.gate.", " tools.gate", "tools. gate"])
+    def test_a_node_that_is_not_a_namespace_name_is_refused(self, node: str) -> None:
+        with pytest.raises(RestAffordanceError, match="scope_gate_node"):
+            RestAffordance(
+                method="GET",
+                path_template="/x/{customer}/{scope}/index",
+                cache_max_age=5,
+                scope_node="tools.app.state",
+                scope_gate_node=node,
+            )
+
+    @pytest.mark.parametrize("node", ["tools.app.state", "tools.app.report"])
+    def test_a_node_already_declared_for_another_role_is_refused(self, node: str) -> None:
+        with pytest.raises(RestAffordanceError, match="scope_gate_node"):
+            RestAffordance(
+                method="GET",
+                path_template="/x/{customer}/{scope}/index",
+                cache_max_age=5,
+                scope_node="tools.app.state",
+                scope_qualifier_node="tools.app.report",
+                scope_gate_node=node,
+            )
+
+    def test_it_is_declared_beside_both_other_nodes(self) -> None:
+        declaration = RestAffordance(
+            method="GET",
+            path_template="/x/{customer}/{scope}/index",
+            cache_max_age=5,
+            scope_node="tools.app.state",
+            scope_qualifier_node="tools.app.report",
+            scope_gate_node="tools.app.gate",
+        )
+        assert declaration.scope_gate_node == "tools.app.gate"

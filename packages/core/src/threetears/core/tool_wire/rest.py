@@ -271,6 +271,14 @@ class RestAffordance(PathTemplateBinding):
         sees, ``<scope>.<fingerprint>`` (:func:`threetears.core.http_cache.qualified_scope`), so two
         readers of the same scopes and different children never share a cached answer. ``None``:
         scopes are not qualified. A dotted namespace name, no empty segment; only with ``scope_node``
+    :ivar scope_gate_node: with ``scope_node``, a further namespace node whose child tool nodes are gates
+        a reader must hold beside its scopes (``tools.app.gate``: a reader who can see
+        ``tools.app.gate.s1.1-0`` holds gate ``s1``). The hub puts each gate child the reader sees in its
+        edge token as its own part, ``~s1`` (:func:`threetears.core.http_cache.gate_part`), from the same
+        discovery listing it reads ``scope_node``'s children from; a tool writes the gate first in a
+        URL's scope, ``~s1-va`` (:func:`threetears.core.http_cache.gated_scope`), so the edge admits the
+        URL only to a reader of that gate. ``None``: no gate. A dotted namespace name, no empty segment,
+        neither of the other two nodes; only with ``scope_node``
     """
 
     cache: CacheClass = CacheClass.INHERIT
@@ -278,6 +286,7 @@ class RestAffordance(PathTemplateBinding):
     cache_max_age: int | None = None
     scope_node: str | None = None
     scope_qualifier_node: str | None = None
+    scope_gate_node: str | None = None
 
     def __post_init__(self) -> None:
         """normalize the method, then check everything knowable without a schema.
@@ -316,7 +325,22 @@ class RestAffordance(PathTemplateBinding):
             )
             raise RestAffordanceError(msg)
         self._check_max_age()
-        for label, node in (("scope_node", self.scope_node), ("scope_qualifier_node", self.scope_qualifier_node)):
+        self._check_scope_nodes()
+
+    def _check_scope_nodes(self) -> None:
+        """refuse a scope, qualifier or gate node that is no namespace name or lacks the scope node it needs.
+
+        :return: nothing
+        :rtype: None
+        :raises RestAffordanceError: when a node is not a dotted namespace name, the qualifier or gate node
+            is declared without ``scope_node``, or the gate node repeats another node
+        """
+        nodes = (
+            ("scope_node", self.scope_node),
+            ("scope_qualifier_node", self.scope_qualifier_node),
+            ("scope_gate_node", self.scope_gate_node),
+        )
+        for label, node in nodes:
             if node is not None and (not node or any(not part or part != part.strip() for part in node.split("."))):
                 raise RestAffordanceError(
                     f"REST affordance on {self.path_template!r}: {label} {node!r} is not a namespace name "
@@ -326,6 +350,18 @@ class RestAffordance(PathTemplateBinding):
             raise RestAffordanceError(
                 f"REST affordance on {self.path_template!r}: scope_qualifier_node qualifies the scopes "
                 "scope_node names, so it needs a scope_node"
+            )
+        if self.scope_gate_node is not None and self.scope_node is None:
+            raise RestAffordanceError(
+                f"REST affordance on {self.path_template!r}: scope_gate_node gates the scopes scope_node "
+                "names, so it needs a scope_node"
+            )
+        # one node in two roles would make each of its children both a state part and a gate part (or a
+        # qualifier child): the token could not say which a reader holds it as
+        if self.scope_gate_node is not None and self.scope_gate_node in (self.scope_node, self.scope_qualifier_node):
+            raise RestAffordanceError(
+                f"REST affordance on {self.path_template!r}: scope_gate_node {self.scope_gate_node!r} is already "
+                "declared as its scope_node or scope_qualifier_node; a gate node is a node of its own"
             )
 
     def _check_max_age(self) -> None:

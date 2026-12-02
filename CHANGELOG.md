@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: an edge-cacheable read may gate its scopes by a further namespace node
+
+**New:** `RestAffordance.scope_gate_node`, beside `scope_node` and `scope_qualifier_node`. Its child tool nodes are
+gates a reader must hold beside its scopes: the hub puts each gate child a reader sees in its edge token as its own
+part, `~<child>` (`threetears.core.http_cache.gate_part`, `SCOPE_GATE_MARKER`), and a tool writes the gate first in
+a URL's scope, `~s1-tn-va.3f9a1c2b7e04` (`gated_scope`; `split_gated_scope` reads one back; `SCOPE_PART_SEPARATOR`
+is the `-` that joins parts). The edge's rule (every part of a URL's scope is in the token) is unchanged, so a gated
+URL is admitted only to a reader of its gate. A gate part never reads as a state or qualifier part: `~` leads no
+namespace segment or qualifier, and a gate child is letters, digits and `_` only. Refused without a `scope_node`,
+when it is not a dotted namespace name, or when it repeats the scope or qualifier node.
+
+**Consumers:** additive; a declaration without a gate node, and a scope without a gate part, read as before.
+
 ### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
 
 **Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`

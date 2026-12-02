@@ -38,6 +38,7 @@ not in the cache key otherwise.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable
 from enum import StrEnum
 from typing import Final
@@ -45,16 +46,36 @@ from typing import Final
 from threetears.observe import get_logger
 
 __all__ = [
+    "SCOPE_GATE_MARKER",
+    "SCOPE_PART_SEPARATOR",
     "SCOPE_QUALIFIER_SEPARATOR",
     "CacheClass",
+    "gate_part",
+    "gated_scope",
     "narrow_cache_class",
     "qualified_scope",
     "scope_qualifier",
+    "split_gated_scope",
 ]
+
+#: what joins a URL's scope parts (``tn-va``). The edge admits a URL only when every part is one of
+#: its token's scopes, so a part may never carry it
+SCOPE_PART_SEPARATOR: Final = "-"
 
 #: what joins a scope to its qualifier in a URL and an edge token (``va.3f9a1c2b7e04``): never the
 #: ``-`` that joins a URL's scopes, and never a character a namespace segment carries
 SCOPE_QUALIFIER_SEPARATOR: Final = "."
+
+#: what leads a gate part (``~s1``): a child of a REST affordance's ``scope_gate_node``, as one part of a
+#: scope. ``~`` because it is unreserved in a URL (RFC 3986), so it reaches the edge as written, never
+#: percent-encoded; it is neither separator; and no state part (a namespace segment) nor qualifier (hex)
+#: ever starts with it, so a gate part cannot be read as either
+SCOPE_GATE_MARKER: Final = "~"
+
+#: what a gate child may be spelled with: it rides in a URL as one part, so never either separator, the
+#: marker, a ``/`` or a space. Narrower than a namespace segment on purpose: a child outside it names no
+#: gate, which the hub skips, rather than a part the edge would split wrong
+_GATE_CHILD: Final = re.compile(r"[A-Za-z0-9_]+")
 
 #: hex characters of the qualifier's digest: 48 bits, far past any count of distinct child sets
 _QUALIFIER_HEX: Final = 12
@@ -87,6 +108,83 @@ def qualified_scope(scope: str, qualifier: str | None) -> str:
     :rtype: str
     """
     return scope if qualifier is None else f"{scope}{SCOPE_QUALIFIER_SEPARATOR}{qualifier}"
+
+
+def gate_part(child: str) -> str:
+    """the scope part naming ``child`` beneath a REST affordance's ``scope_gate_node``: ``~s1``.
+
+    The hub puts it in a reader's edge token for each gate child the reader sees, and a tool writes it
+    as the first part of a gated scope (:func:`gated_scope`), so the edge admits the URL only to a
+    reader of that child.
+
+    :param child: the child segment beneath the gate node (``s1``)
+    :ptype child: str
+    :return: the marker, then the child
+    :rtype: str
+    :raises ValueError: when ``child`` cannot ride in a URL as one part (empty, or carrying a
+        separator, the marker, a ``/`` or a space)
+    """
+    if not _GATE_CHILD.fullmatch(child):
+        raise ValueError(
+            f"{child!r} names no gate a scope can carry: a gate child is letters, digits and '_' only, "
+            f"never {SCOPE_PART_SEPARATOR!r}, {SCOPE_QUALIFIER_SEPARATOR!r} or {SCOPE_GATE_MARKER!r}"
+        )
+    return f"{SCOPE_GATE_MARKER}{child}"
+
+
+def gated_scope(gate: str | None, parts: Iterable[str]) -> str:
+    """a URL's scope: the gate part first, when there is a gate, then the state parts.
+
+    ``gated_scope("s1", ["tn", "va.3f9a1c2b7e04"])`` is ``~s1-tn-va.3f9a1c2b7e04``;
+    ``gated_scope(None, ["tn", "va"])`` is ``tn-va``, the scope as spelled before gates.
+    :func:`split_gated_scope` reads it back.
+
+    :param gate: the gate child (``s1``), or ``None`` for an ungated scope
+    :ptype gate: str | None
+    :param parts: the state parts, each as :func:`qualified_scope` spells it
+    :ptype parts: Iterable[str]
+    :return: the scope
+    :rtype: str
+    :raises ValueError: when ``gate`` names no gate (:func:`gate_part`), a state part is empty, carries
+        :data:`SCOPE_PART_SEPARATOR` or :data:`SCOPE_GATE_MARKER`, or the scope names nothing
+    """
+    spelled = [] if gate is None else [gate_part(gate)]
+    for part in parts:
+        # a marker anywhere in a state part would let it pass for, or hide, a gate part
+        if not part or SCOPE_PART_SEPARATOR in part or SCOPE_GATE_MARKER in part:
+            raise ValueError(
+                f"{part!r} is no state part a scope can carry: empty, or carrying {SCOPE_PART_SEPARATOR!r} "
+                f"or {SCOPE_GATE_MARKER!r}"
+            )
+        spelled.append(part)
+    if not spelled:
+        raise ValueError("a scope with no gate and no state part names nothing")
+    return SCOPE_PART_SEPARATOR.join(spelled)
+
+
+def split_gated_scope(scope: str) -> tuple[str | None, tuple[str, ...]]:
+    """a URL's scope read back into its gate child and its state parts: :func:`gated_scope` undone.
+
+    Only the first part may be a gate part, so a scope names at most one gate. ``~s1-tn-va`` is
+    ``("s1", ("tn", "va"))``; ``tn-va`` is ``(None, ("tn", "va"))``.
+
+    :param scope: the scope a URL names
+    :ptype scope: str
+    :return: the gate child, or ``None``, and the state parts in URL order
+    :rtype: tuple[str | None, tuple[str, ...]]
+    :raises ValueError: when the scope is not spelled by :func:`gated_scope`: an empty part, a gate
+        part after the first, or a gate part naming no gate
+    """
+    pieces = scope.split(SCOPE_PART_SEPARATOR)
+    gate: str | None = None
+    if pieces[0].startswith(SCOPE_GATE_MARKER):
+        gate = pieces[0][len(SCOPE_GATE_MARKER) :]
+        pieces = pieces[1:]
+    parts = tuple(pieces)
+    # spelling it again checks the gate and every state part by the one rule gated_scope holds, so the
+    # two never disagree on what a well-spelled scope is; it raises on any part that rule refuses
+    gated_scope(gate, parts)
+    return gate, parts
 
 
 log = get_logger(__name__)
