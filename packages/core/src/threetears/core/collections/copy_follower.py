@@ -2667,11 +2667,11 @@ class CopyFollower:
 
     def _on_dropped(self, table: str) -> Callable[[], None]:
         def dropped() -> None:
-            # every writer of 0.95.0 records keys or a partition, and from 0.97.0 a migration's announcement records a
-            # reset: a whole-table record is an older writer's, or a migration a hub older than 0.97.0 announced, mid-roll
+            # every writer of 0.95.0 records keys or a partition, and from 0.96.4 a migration's announcement records a
+            # reset: a whole-table record is an older writer's, or a migration a hub older than 0.96.4 announced, mid-roll
             log.warning(
                 "an epoch record names a whole table: a writer older than 3tears 0.95.0 recorded neither keys nor a "
-                "partition, or a hub older than 0.97.0 announced a migration; this one table is read again whole, and "
+                "partition, or a hub older than 0.96.4 announced a migration; this one table is read again whole, and "
                 "counted",
                 extra={"extra_data": {"table": table, "why": "legacy_whole_record", "writer": "3tears < 0.95.0"}},
             )
@@ -2981,7 +2981,7 @@ class CopyFollower:
         ``superseded`` ends it (:meth:`_file_looked`): the later record applies the file alone, once, and nothing of the
         intent is heard. So what that record and the records after it bring is never counted as held behind the file.
 
-        Why (0.97.0, cobalt prod 2026-12-02 10:49:14-16 UTC): lsf_feed_why waited for a load's intent file; its next
+        Why (0.96.4, cobalt prod 2026-12-02 10:49:14-16 UTC): lsf_feed_why waited for a load's intent file; its next
         walk applied the hub's later record naming that same file and the back fill's next two loads, and every one of
         their keys counted as held: 510,720 past the 500,000 cap, two seconds into a wait the writer answered
         ``superseded`` 0.17 s later. The cap forgot what it held and reloaded 46 states whole from the full. The cap
@@ -3549,7 +3549,7 @@ class CopyFollower:
 
     async def _taken_full(self, root: Path) -> FullManifest | None:
         """the current full, pinned in this copy's beat (``CopyBeats.pin_full``) so the writer's fold deletes no file it
-        names until :meth:`_let_full_go`; with no beat, read as before 0.97.0.
+        names until :meth:`_let_full_go`; with no beat, read as before 0.96.4.
 
         **Why the read after the pin.** The fold reads the copies' pins once a round, before the round publishes
         (``DeltaFolds._pinned_fulls``), so a round whose read came before this pin landed does not know it. Such a round
@@ -3559,7 +3559,7 @@ class CopyFollower:
         happens only when the writer published between this copy's read and its put (milliseconds, against a manifest
         every ~5 s during a back fill, cobalt prod 2026-12-02).
 
-        A pin that cannot be put is contained and the full read unpinned, as before 0.97.0: a part swept meanwhile
+        A pin that cannot be put is contained and the full read unpinned, as before 0.96.4: a part swept meanwhile
         fails the look, which looks again (the start's ``FullAbsent``, the reload's next look).
 
         :param root: the delta files' root
@@ -3575,7 +3575,7 @@ class CopyFollower:
             except asyncio.CancelledError:
                 await self._let_full_go(manifest)
                 raise
-            except Exception as exc:  # noqa: BLE001 - a pin not put leaves the read as it was before 0.97.0
+            except Exception as exc:  # noqa: BLE001 - a pin not put leaves the read as it was before 0.96.4
                 contain(exc, log=log, what="a copy could not pin the full it reads; it reads it unpinned")
                 return manifest
             try:
@@ -4649,7 +4649,7 @@ class CopyFollower:
         that fails is contained and the next interval tries again, and a copy whose beat goes stale is a gone copy's
         to the fold, whose files it then asks the writer for (``covered``: loaded from the full).
 
-        **Renewed by the time since the last renewal, never by a quiet wait** (0.97.0). The renewal (a put whatever
+        **Renewed by the time since the last renewal, never by a quiet wait** (0.96.4). The renewal (a put whatever
         changed, then the recovery pass) is due once :attr:`CopyBeats.beat_seconds` have passed on the monotonic clock
         since the last one, however often a change wakes the loop between. Why: the loop renewed only when one wait
         ran out with no wake, so a copy woken more often than every interval (a change every few seconds during a
@@ -6821,7 +6821,7 @@ class CopyFollower:
                         kind="rolling_upgrade",
                         reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
                         until="0.98.0",
-                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.97.0 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
+                        ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
                         proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
                         speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
                     )
@@ -8069,7 +8069,7 @@ class CopyFollower:
             kind="rolling_upgrade",
             reason="a writer older than 0.95.0 recorded the whole table mid-roll: that table is read again",
             until="0.98.0",
-            ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.97.0 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
+            ruling="Pace 2026-11-12: rolling_upgrade until 0.98.0 (moved from 0.96.0 to 0.97.0 by Pace 2026-11-30: 0.96.0 was an emergency minor for public API; to 0.98.0 by Pace 2026-12-02: a hub on 3tears older than 0.96.4 still records a migration this way mid-roll) (the older writers' whole record is read for one release)",
             proof="packages/core/tests/unit/collections/test_copy_follower.py::test_stage_whole_is_reached_only_at_a_cold_start_a_reset_a_schema_change_or_a_legacy_whole_record",
             speed="packages/core/tests/integration/test_copy_follower_whole_reads_live.py::test_stage_whole_speed_at_real_size",
         )

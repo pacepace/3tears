@@ -1207,7 +1207,7 @@ def deletable_full_files(
     and each delta in ``covered_deltas`` none names (a delta named as a part is kept, decision 16). Blocking: run it on
     a thread.
 
-    **Pinned** (0.97.0): the manifests the copies' beats name as read now
+    **Pinned** (0.96.4): the manifests the copies' beats name as read now
     (:meth:`~threetears.core.collections.delta_copy_beats.CopyPositions.pinned_fulls`), read by the writer before the
     round that calls this. Why: current and previous alone let a part go two publishes after it was replaced, 5-10 s
     during a back fill, while a copy's reload of one table read its parts for ~25 s (cobalt prod 2026-12-02, three

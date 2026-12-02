@@ -1,5 +1,5 @@
 """a copy's pins on the fulls it reads, carried by its beat: the writer's sweep keeps every file a live copy's pinned
-manifest names, a gone copy's pins go with its beat, and a copy or a beat older than 0.97.0 behaves as before.
+manifest names, a gone copy's pins go with its beat, and a copy or a beat older than 0.96.4 behaves as before.
 
 Why (cobalt prod 2026-12-02 10:50-10:52 UTC): the sweep kept only the current manifest and the one before it, and
 during an LSF back fill a manifest lived 5-10 s while a copy's reload of one table read its parts for ~25 s; three
@@ -132,7 +132,7 @@ async def test_two_reads_of_one_manifest_pin_it_until_both_are_done_and_a_pins_o
 def test_a_beat_older_than_pins_pins_nothing_and_a_new_beat_keeps_every_field_an_older_reader_reads(
     tmp_path: Path,
 ) -> None:
-    """Flips if a beat put by a copy older than 0.97.0 (no ``fulls``) fails to decode (the fold would delete no delta
+    """Flips if a beat put by a copy older than 0.96.4 (no ``fulls``) fails to decode (the fold would delete no delta
     file and keep every full file for good) or pins anything (the sweep keeps current and previous, as before), or if a
     new beat drops a field an older writer's decoder reads (a writer mid-roll would refuse every delete)."""
     old = json.dumps(
@@ -144,7 +144,7 @@ def test_a_beat_older_than_pins_pins_nothing_and_a_new_beat_keeps_every_field_an
     for term in (2, 3):
         _publish(tmp_path, term, votes=term)
     listed = _swept(tmp_path, pinned=positions.pinned_fulls())
-    assert f".fulls/manifests/{read.name}" in listed, "with no pin the sweep goes on as before 0.97.0"
+    assert f".fulls/manifests/{read.name}" in listed, "with no pin the sweep goes on as before 0.96.4"
 
     body = json.loads(CopyBeat(copy="copy-b", fulls=("full-x.json",)).encode())
     assert {"copy", "epochs", "starting", "beat_at"} <= set(body), "a field an older decoder reads is gone"

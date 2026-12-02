@@ -25,7 +25,7 @@ and whether it is still starting. A copy puts it at every beat interval (so a li
 whenever its marks change between beats; it deletes its key on a clean stop. A copy that lags only keeps files longer:
 a beat behind the copy's true position never lets a file go early.
 
-**A copy's pins on fulls** (0.97.0). A copy that reads a full's parts off the volume (a start's look, a reload of a
+**A copy's pins on fulls** (0.96.4). A copy that reads a full's parts off the volume (a start's look, a reload of a
 table waiting for its full) names the manifest it took in its beat (:attr:`CopyBeat.fulls`, :meth:`CopyBeats.pin_full`)
 until it is done with it (:meth:`CopyBeats.unpin_full`), and the writer's fold keeps every file such a manifest names
 (``volume_fulls.deletable_full_files(pinned=)``). Why: the fold keeps only the current manifest and the one before it,
@@ -34,7 +34,7 @@ of ~15 s queued ahead of it): cobalt prod 2026-12-02 10:50-10:52 UTC, three relo
 ``FileNotFoundError`` of a part swept under them (79 manifests in 7 minutes), the fourth won by 0.4 s. The pin rides
 this same beat, so it is no new key and no new liveness: a copy that dies stops beating, and the recovery that removes
 its stale beat (:meth:`CopyBeats.recover_pass`, the writers' stale time) drops its pins with it; never a timer of its
-own. A beat with no ``fulls`` (a copy older than 0.97.0) pins nothing, and a writer older than 0.97.0 ignores it.
+own. A beat with no ``fulls`` (a copy older than 0.96.4) pins nothing, and a writer older than 0.96.4 ignores it.
 
 A copy whose fold keeps its delta files (``retention="keep"``) beats for its pins alone (``CopyBeats(marks=False)``):
 it puts its beat each interval and at each pin, never after a change (its marks are not said), so a pin costs no L2 put
@@ -110,7 +110,7 @@ class CopyBeat:
     :ivar starting: the copy has registered and not yet loaded and followed: its position is unknown
     :ivar beat_at: when it beat, by its clock
     :ivar fulls: the full manifests the copy is reading parts of now (a start's look, a reload), each once, sorted: the
-        fold keeps every file each names (module docstring); empty from a copy older than 0.97.0
+        fold keeps every file each names (module docstring); empty from a copy older than 0.96.4
     """
 
     copy: str
@@ -149,7 +149,7 @@ class CopyBeat:
             body = json.loads(raw)
             epochs = {str(table): str(epoch) for table, epoch in dict(body["epochs"]).items()}
             beat_at = datetime.fromisoformat(str(body["beat_at"]))
-            # a beat older than 0.97.0 names no fulls: it pins none
+            # a beat older than 0.96.4 names no fulls: it pins none
             fulls = tuple(sorted({str(name) for name in body.get("fulls", ())}))
             return cls(
                 copy=str(body["copy"]),

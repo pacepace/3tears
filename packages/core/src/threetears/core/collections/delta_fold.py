@@ -3055,7 +3055,7 @@ class DeltaFolds:
     async def _pinned_fulls(self) -> tuple[str, ...] | None:
         """the full manifests live copies read now, from their beats (``CopyPositions.pinned_fulls``), handed to the
         next round so it deletes no file one names; None when the beats could not be read (the round deletes no file of
-        the fulls); empty with no beats to read (a fold given none, as before 0.97.0). One read of the beats a round
+        the fulls); empty with no beats to read (a fold given none, as before 0.96.4). One read of the beats a round
         (a listing and a get a copy, of the memory ``leases`` bucket), never L3 and never a read a change.
 
         :return: the manifests, or None

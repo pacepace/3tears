@@ -36,6 +36,13 @@ the recovery itself. Now one put and one recovery pass an interval, busy or quie
 beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
 at each pin, never one a change). With no beats both sides behave as before.
 
+### core: a migration's announcement records a reset
+
+**Changed:** `generation.announce_unheard_writes` records a migration's write as a reset (`RESET_REASON`), the
+whole-table form every follower of 0.95.0 on reads as that table's cold start, not the whole-table record naming no
+reach that writers older than 0.95.0 wrote. No reset marker is written: the table keeps its rows. Rolling: a hub older
+than 0.96.4 still announces the old form mid-roll, so a copy's read of it (`legacy_whole_record`) stays until 0.98.0.
+
 ### core: the empty probe of a versioned table neither sorts nor chooses every key's newest
 
 **Changed:** `keyed.empty_tables` probes a versioned L3 table by seeking, from the first version it reads, that key's

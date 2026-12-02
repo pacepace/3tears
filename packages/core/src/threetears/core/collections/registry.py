@@ -468,7 +468,7 @@ class DerivedCacheRegistration:
         load's, a clear's or a commit too big to list), before anything of it is told: a copy waiting for that file
         under an earlier epoch (a load's intent record, named unconfirmed) ends that wait there, as the writer's
         ``superseded`` would, so the changes the later record brings are never held behind a file it applies itself
-        (0.97.0, cobalt prod 2026-12-02: lsf_feed_why's wait for an intent's file counted its own later record's keys,
+        (0.96.4, cobalt prod 2026-12-02: lsf_feed_why's wait for an intent's file counted its own later record's keys,
         and the back fill's next two loads', past the held cap, and reloaded 46 states whole). ``None`` is told nothing
     """
 
