@@ -287,6 +287,11 @@ _DELETED = counter(
 
 #: covered delta files kept at a delete's look, by table and why: ``behind`` (a copy lags it: that file kept),
 #: ``starting``, ``unreadable``, ``read_failed``, ``missing_table``, ``other_incarnation`` (every file kept that round)
+_FULL_DELETES_KEPT = counter(
+    "delta_fold_full_deletes_kept_total",
+    description="rounds that deleted no file of the fulls because the copies' beats (their pins on fulls being read) "
+    "could not be read: when in doubt, keep; the next round reads again",
+)
 _DELETES_KEPT = counter(
     "delta_fold_deltas_kept_total",
     description="covered delta files the fold kept at a delete's look (retention delete), by table and why: behind "
@@ -1880,6 +1885,9 @@ class DeltaFolds:
                     self._folded_below(),
                     tuple((name, tuple(sorted(self._outside_round(name)))) for name in sorted(self.tables)),
                     tuple((name, tuple(sorted(states))) for name, states in sorted(forced.items())),
+                    # read before the round publishes: a copy that pins after this read judges its manifest itself
+                    # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
+                    await self._pinned_fulls(),
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried at the next commit
                 self._queued = (*taken, *self._queued)
@@ -2012,6 +2020,7 @@ class DeltaFolds:
                 tuple((name, newest.get(name, 0)) for name in judged),
                 busy,
                 tuple(name for name in judged if name not in self._refolded and not self._outside_round(name)),
+                await self._pinned_fulls(),
             )
         except asyncio.CancelledError:
             raise
@@ -2292,6 +2301,7 @@ class DeltaFolds:
                 tuple((name, tuple(sorted(known[name]))) for name, _, _, _ in staged),
                 self._kept_files(covered=frozenset().union(*known.values())),
                 self.retention,
+                await self._pinned_fulls(),
             )
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried before the next round
             self._rebuilding = None
@@ -2709,6 +2719,7 @@ class DeltaFolds:
                 self.retention,
                 below,
                 self._open_files(name, covered=known | {file}),
+                await self._pinned_fulls(),
             )
         except BaseException:
             await asyncio.to_thread(_unlink_all, self.root, [file])
@@ -3040,6 +3051,22 @@ class DeltaFolds:
         epochs = {file: epoch for file, epoch in self._doomed_epochs.items() if file in held}
         epochs.update({file: tokens[file] for file in held if file not in epochs and file in tokens})
         self._doomed_epochs = MappingProxyType(epochs)
+
+    async def _pinned_fulls(self) -> tuple[str, ...] | None:
+        """the full manifests live copies read now, from their beats (``CopyPositions.pinned_fulls``), handed to the
+        next round so it deletes no file one names; None when the beats could not be read (the round deletes no file of
+        the fulls); empty with no beats to read (a fold given none, as before 0.97.0). One read of the beats a round
+        (a listing and a get a copy, of the memory ``leases`` bucket), never L3 and never a read a change.
+
+        :return: the manifests, or None
+        :rtype: tuple[str, ...] | None
+        """
+        if self._copies is None:
+            return ()
+        pinned = (await self._copies.positions()).pinned_fulls()
+        if pinned is None:
+            _FULL_DELETES_KEPT.inc()
+        return pinned
 
     async def _delete_covered(self) -> None:
         """delete each covered delta file no copy can still need (decision 54; its first rule: when in doubt, keep).
@@ -3624,6 +3651,7 @@ def rebuild_round(
     told: tuple[tuple[str, tuple[str, ...]], ...],
     kept: tuple[str, ...],
     retention: DeltaRetention,
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """a rebuild, in a worker process: each table's rows read from L3 split into its parts by state, the keep rule
     applied, the parts written and the manifest published at the writer's term; then the fulls' old files dropped, and
@@ -3657,6 +3685,9 @@ def rebuild_round(
         unversioned name is never dropped here: no name says its commit ended, and no clock is compared (the volume's
         is not the writer's)
     :ptype retention: DeltaRetention
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(outcome, manifest, rebuilt, deleted, full_bytes, covered)``: ``"rebuilt"`` or ``"stale"``, the
         manifest published (or the current one), each table as ``(table, generation, rows)``, the fulls' files
         deleted, each rebuilt table's ``(table, bytes of its parts)`` (none when stale), and, deleting, the old delta
@@ -3712,7 +3743,7 @@ def rebuild_round(
     deleted = 0
     # the fulls' own files only: the old delta files are handed back, deleted by the owner once every copy is past them
     # (decision 54)
-    for file in deletable_full_files(base):
+    for file in deletable_full_files(base, pinned=pinned):
         try:
             (base / file).unlink(missing_ok=True)
         except OSError as error:  # NOSILENT: logged; the file is listed again by the next round
@@ -4147,6 +4178,7 @@ def recovery_round(
     retention: DeltaRetention,
     below: int | None,
     open_files: tuple[str, ...],
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """a recovery's fold, in a worker process (decision 28): the recovery delta folded into every state it reaches
     (its rows' and markers' states, and those its cleared prefixes reach), every other part kept as it is; every part
@@ -4184,6 +4216,9 @@ def recovery_round(
     :param open_files: the table's files the recovery does not hold (told after its generation was read, waiting to
         be confirmed, saved for a commit not yet ended)
     :ptype open_files: tuple[str, ...]
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(outcome, manifest, states, deleted, full_bytes, covered)``: ``"recovered"``, ``"stale"`` or
         ``"no_full"``; the manifest published (or the current one); the states folded; the fulls' files deleted; the
         table's ``(table, bytes of its parts)`` once recovered; and, deleting, the delta files it covers, for the owner
@@ -4232,7 +4267,7 @@ def recovery_round(
     # the fulls' own files only: kept (decision 51) no delta file goes; deleting, the leftovers it covers and its own
     # delta are handed back, deleted by the owner once every copy is past them (decision 54)
     covered = tuple(sorted({*doomable, file})) if retention == "delete" else ()
-    for doomed in deletable_full_files(base):
+    for doomed in deletable_full_files(base, pinned=pinned):
         try:
             (base / doomed).unlink(missing_ok=True)
         except OSError as error:  # NOSILENT: logged; a later round lists it again
@@ -4322,6 +4357,7 @@ def quiet_round(
     newest: tuple[tuple[str, int], ...],
     busy: tuple[str, ...],
     askable: tuple[str, ...] = (),
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -4346,6 +4382,9 @@ def quiet_round(
         one has a stale state the pass publishes nothing and answers ``"refold"``: the pass after that fold's round
         moves every table at once, one manifest for the burst
     :ptype askable: tuple[str, ...]
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
         ``"no_full"``;
         the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
@@ -4388,7 +4427,7 @@ def quiet_round(
     except StaleTermError:
         later = current_full_manifest(base)
         return ("stale", later.name if later is not None else "", (), tuple(aged), ())
-    for doomed in deletable_full_files(base):
+    for doomed in deletable_full_files(base, pinned=pinned):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
         try:
@@ -4545,6 +4584,7 @@ def fold_round(
     below: int | None,
     outside: tuple[tuple[str, tuple[str, ...]], ...],
     forced: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    pinned: tuple[str, ...] | None = (),
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
@@ -4585,6 +4625,9 @@ def fold_round(
     :ptype outside: tuple
     :param forced: each table's states a copy asked to be folded now (:meth:`DeltaFolds.fold_states`), as scopes
     :ptype forced: tuple
+    :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
+        this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
+    :ptype pinned: tuple[str, ...] | None
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -4712,7 +4755,7 @@ def fold_round(
     kept_reused = set(reused) | set(named_parts) if deletes else set()
     # only the fulls' own old manifests and parts go here: a delta file never (kept, decision 51; deleting, the owner
     # deletes each covered one once every copy is past it, reading the copies' beats right before, decision 54)
-    listed = deletable_full_files(base)
+    listed = deletable_full_files(base, pinned=pinned)
     deleted: set[str] = set()
     for file in listed:
         try:
