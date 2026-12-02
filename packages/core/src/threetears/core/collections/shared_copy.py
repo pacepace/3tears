@@ -3346,11 +3346,14 @@ def part_runs_job(
     holding = newest_runs(
         read.set_column(read.schema.get_field_index(run_column), run_column, runs), key, run_column, at, newest_by
     )
-    times = pa.table({"__run": runs, "__at": at}).group_by("__run").aggregate([("__at", "max")])
+    # each run's newest time over its one range of rows (each run is one range: checked above), in ``values``' order,
+    # never an Acero ``group_by`` (a plan run can answer a null table: threetears.core.arrow_keys). ``fmax`` passes
+    # over a NaN as Acero's ``max`` does; ``at`` holds no null (filled with -inf)
+    times = np.fmax.reduceat(np.asarray(at.to_numpy(zero_copy_only=False), dtype=np.float64), starts)
     found = pa.table(
         {
             "run": values,
-            "at": times.column("__at_max").take(pc.index_in(values, value_set=times.column("__run"))),
+            "at": pa.array(times, pa.float64()),
             "start": pa.array(starts),
             "length": pa.array(ends - starts),
             "newest": pc.is_in(values, value_set=holding),

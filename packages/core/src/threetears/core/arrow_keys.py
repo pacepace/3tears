@@ -43,6 +43,7 @@ __all__ = [
     "canonical_texts",
     "decimal_texts",
     "distinct_keys",
+    "greatest_rows",
     "key_codes",
     "last_rows",
     "rows_named",
@@ -228,6 +229,35 @@ def last_rows(rows: pa.Table, key: Sequence[str]) -> np.ndarray:
     _, first_reversed = np.unique(codes[::-1], return_index=True)
     kept: np.ndarray = np.sort(rows.num_rows - 1 - first_reversed).astype(np.int64, copy=False)
     return kept
+
+
+def greatest_rows(rows: pa.Table, key: Sequence[str], values: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """the row numbers of the rows holding their key's greatest value, ties all: the rows of
+    ``group_by(key).aggregate([(value, "max")])`` joined back on the key and kept where the value is the max.
+
+    As Acero's ``max`` does, a null or NaN value is never the greatest (a key's greatest is its other values'), and
+    a key holding none but them has no row. The values are compared as float64 (seconds, for the copy's runs): an
+    integer past 2**53 may tie its neighbour.
+
+    :param rows: the rows
+    :ptype rows: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :param values: a number a row, a row's at its row number
+    :ptype values: pa.Array | pa.ChunkedArray
+    :return: the row numbers, ascending
+    :rtype: np.ndarray
+    """
+    if not rows.num_rows:
+        return np.empty(0, dtype=np.int64)
+    (codes,) = key_codes([rows], key)
+    _, group = np.unique(codes, return_inverse=True)
+    # a null as NaN: ``fmax`` passes over a NaN (Acero's ``max`` skips both), and NaN equals nothing
+    numbers = np.asarray(pc.fill_null(pc.cast(values, pa.float64()), np.nan).to_numpy(zero_copy_only=False))
+    greatest = np.full(int(group.max()) + 1, np.nan)
+    np.fmax.at(greatest, group, numbers)
+    found: np.ndarray = np.flatnonzero(numbers == greatest[group]).astype(np.int64, copy=False)
+    return found
 
 
 # -- an instant in a key, in one spelling --------------------------------------------------------------------------
