@@ -451,10 +451,14 @@ KEPT_STAGE_ROWS: Final = 1_000_000
 #: the most keys newly heard one pass stages beside the copy (a stage kept from earlier passes is not counted): past it
 #: the pass takes whole scopes (states) up to it and holds every other scope at the epoch the copy holds it at, as a
 #: write in progress's scopes are held (:meth:`CopyFollower._deferred_scopes`); the next pass, poked at once, takes the
-#: next. A scope is never split (one state of every table), so a pass stages at most this or its largest scope. Why
-#: (0.96.2, cobalt prod 2026-12-01): a start's one catch-up pass staged 1,276,014 rows (2,229,178 keys) at once; the
+#: next. A scope larger than this alone is staged in slices of it, pass after pass, kept beside the copy unapplied
+#: until every key of it is staged, then applied in one change (:meth:`CopyFollower._deferred_scopes`), so a pass
+#: stages at most this many keys newly heard and no state is ever served partly applied. Why (0.96.2, cobalt prod
+#: 2026-12-01): a start's one catch-up pass staged 1,276,014 rows (2,229,178 keys) at once; the
 #: serving process peaked at 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A load commits
-#: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change
+#: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change. Why the slices (start on 0.96.3,
+#: 2026-12-02): taken whole, one state's 740k keys were one pass, and the copy worker reached 1.19-1.76 GB against its
+#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: "we loaded in segments based on size not on states"
 PASS_STAGE_KEYS: Final = 250_000
 
 #: the suffix of the stage that holds, through an apply, the keys of scopes left out of it (:meth:`CopyFollower._leave_out`)
@@ -832,10 +836,13 @@ class _Deferral:
 
     :ivar scopes: the scopes held back; empty when the backlog fits
     :ivar splits: each table's split, by table
+    :ivar cut: the scope this pass stages a slice of and leaves out of its change, kept staged beside the copy for the
+        next pass (:meth:`CopyFollower._still`); empty when none is
     """
 
     scopes: frozenset[str]
     splits: Mapping[str, _HeardSplit]
+    cut: frozenset[str] = frozenset()
 
 
 _NO_SPLITS: Final[Mapping[str, _HeardSplit]] = frozen({})
@@ -2437,6 +2444,10 @@ class CopyFollower:
         self._keeping: Mapping[str, _Keeping] = frozen()
         #: the rows each table's stage carries since it was last applied whole (:data:`KEPT_STAGE_ROWS`)
         self._kept_carry: Mapping[str, int] = frozen()
+        #: the scope the last pass staged a slice of, past :data:`PASS_STAGE_KEYS` alone, and kept beside the copy
+        #: unapplied (:meth:`_deferred_scopes`): the next pass stages its next slice before any other scope. Replaced
+        #: whole each pass, never edited; empty when none is
+        self._part_staged: frozenset[str] = frozenset()
         #: the mark of the last change applied, and the stamp of each recent one (a reader's snapshot names its mark)
         self._mark = 0
         #: the mark of the change the copy holds now (the last apply that succeeded); None before the first. A pass
@@ -3734,7 +3745,9 @@ class CopyFollower:
             self._put(name, replace(now, cleared=cleared).heard_now((kept, *since) if kept.num_rows else since))
             log.info(
                 "copy follower's start dropped the keys heard its full's parts already hold",
-                extra={"extra_data": {"table": name, "heard": sum(b.num_rows for b in snapshot), "kept": kept.num_rows}},
+                extra={
+                    "extra_data": {"table": name, "heard": sum(b.num_rows for b in snapshot), "kept": kept.num_rows}
+                },
             )
 
     async def _swap_in_full(self, table: str, found: StagedFull, after: _FullAfter) -> tuple[bool, bool]:
@@ -4905,9 +4918,13 @@ class CopyFollower:
                 return True
             if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
-            # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS)
-            deferral = await self._deferred_scopes(held)
+            # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS);
+            # a scope past it alone is staged a slice a pass and applied once whole (only under a stamp naming scopes,
+            # which can leave it out of the change)
+            deferral = await self._deferred_scopes(held, cut=scoped is not None)
             deferred = deferral.scopes
+            part = deferral.cut
+            self._part_staged = part
             if deferred:
                 held = held | deferred
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
@@ -4950,7 +4967,7 @@ class CopyFollower:
             second = await self._settled()
             # judged before the stamp is: a table reset while this pass read has its stage forgotten here
             await self._drained()
-            still = await self._still(first, second)
+            still = await self._still(first, second, bound=part)
             judged_at = time.monotonic()
             if not still:
                 log.info(
@@ -4971,6 +4988,9 @@ class CopyFollower:
                     },
                 )
                 self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
+                if part:
+                    # a state staged in part: its next slice is due at once
+                    self._poked.set()
                 return False
             try:
                 await self._leave_out()
@@ -4981,6 +5001,30 @@ class CopyFollower:
             if self._keeping and not self._staged:
                 # every stage's keys were left out, each kept whole: nothing of this pass is applied
                 await self._keep_left_out()
+                if part:
+                    # a slice of a state past the bound, kept staged: the next pass, poked at once, stages the next
+                    log.info(
+                        "copy follower pass staged a slice of a state past its bound and applied nothing; the next "
+                        "pass stages the next slice",
+                        extra={
+                            "extra_data": {
+                                "cut": sorted(part),
+                                "deferred": len(deferred),
+                                "bound": PASS_STAGE_KEYS,
+                                "taken": taken,
+                                "kept_keys": {
+                                    name: sum(b.num_rows for b in pairs)
+                                    for name, pairs in sorted(self._staged_heard.items())
+                                },
+                            }
+                        },
+                    )
+                    self._say(
+                        FollowerPhase.FOLLOWING,
+                        f"{len(part | deferred)} left for the next pass (backlog bound); nothing applied this pass",
+                    )
+                    self._poked.set()
+                    return False
                 self._say(FollowerPhase.WAITING, "the stamp moved under every scope staged; the next pass tops it up")
                 return False
             versions = await self._staged_versions()
@@ -5087,12 +5131,19 @@ class CopyFollower:
             self._status.stamp = label
             self._status.applied += 1
             self._status.last_apply_seconds = time.monotonic() - began
-            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred))
-            if deferred:
-                # the scopes held back for the bound: the next pass takes them, at once
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred | part))
+            if deferred or part:
+                # the scopes held back for the bound, and a state staged in part: the next pass takes them, at once
                 log.info(
                     "copy follower pass took part of a backlog past its bound; the next pass takes the rest",
-                    extra={"extra_data": {"mark": mark, "deferred": len(deferred), "bound": PASS_STAGE_KEYS}},
+                    extra={
+                        "extra_data": {
+                            "mark": mark,
+                            "deferred": len(deferred),
+                            "cut": sorted(part),
+                            "bound": PASS_STAGE_KEYS,
+                        }
+                    },
                 )
                 self._poked.set()
             for listener in tuple(self._listeners):
@@ -5603,11 +5654,20 @@ class CopyFollower:
             and not self._partitions_staged.get(name)
         )
 
-    async def _deferred_scopes(self, held: frozenset[str]) -> _Deferral:
+    async def _deferred_scopes(self, held: frozenset[str], *, cut: bool = True) -> _Deferral:
         """the scopes this pass holds back so it stages at most :data:`PASS_STAGE_KEYS` keys newly heard: whole scopes,
-        in order, taken while they fit (the first always, so every pass moves), every other one held as a write in
-        progress's scope is (its keys stay heard, its label at the epoch the copy holds it at), for the next pass. A
-        scope already staged is always taken with its new keys. Empty when the keys newly heard fit.
+        in order, taken while they fit, every other one held as a write in progress's scope is (its keys stay heard,
+        its label at the epoch the copy holds it at), for the next pass. A scope already staged is always taken with
+        its new keys. Empty when the keys newly heard fit.
+
+        A first scope larger than the bound alone is cut: the pass takes its first :data:`PASS_STAGE_KEYS` keys heard
+        (oldest first), holds back the rest, and leaves the scope out of its change (:meth:`_still`), its slice kept
+        staged beside the copy unapplied (:meth:`_leave_out`) and the scope labelled at the epoch the copy holds it at:
+        "left for the next pass (backlog bound)". The next pass takes that scope's next slice before any other, and
+        applies it, every key of it staged, in one change only once no key of it is left heard past the bound: readers
+        see the state wholly old, then wholly new, never a commit of it across two applies. A pass always stages
+        something (the first scope, whole or cut). Why the cut: :data:`PASS_STAGE_KEYS`; the kept slices are bounded by
+        :data:`KEPT_STAGE_ROWS` (:meth:`_leave_out`).
 
         What earlier passes left staged does not count against the bound. WHY (review, 2026-12-01): a stage kept beside
         the copy (a scope a write in progress holds, its left-out keys kept pass after pass, :meth:`_keep_left_out`) is
@@ -5624,7 +5684,10 @@ class CopyFollower:
 
         :param held: the scopes a write in progress holds
         :ptype held: frozenset[str]
-        :return: the scopes held back, and each table's batches split by them
+        :param cut: whether a scope larger than the bound may be cut (a stamp naming scopes, which can leave one out of
+            a change); otherwise it is taken whole, as before 0.96.4
+        :ptype cut: bool
+        :return: the scopes held back, each table's batches split by them, and the scope cut
         :rtype: _Deferral
         """
         columns: list[tuple[str, Any]] = []  # function-local: a batch's state column each, references
@@ -5644,29 +5707,43 @@ class CopyFollower:
             return _NO_DEFERRAL
         counts = await asyncio.to_thread(heard_scope_counts, columns)
         already = frozenset(scope for scopes in self._staged_scopes.values() for scope in scopes if scope is not None)
+        # the scope a pass before staged a slice of, still staged: its next slice first, counted against the bound
+        part = self._part_staged & already
         room = PASS_STAGE_KEYS
         took = False
+        sliced: str | None = None
+        sliced_room = 0
         deferred: set[str] = set()  # function-local: one a scope
-        for scope, keys in counts:
-            if scope in held or scope in already:
+        # one entry a scope (a state), never one a key: the part-staged scope first, then by scope as counted
+        for scope, keys in sorted(counts, key=lambda counted: counted[0] not in part):
+            if scope in held or (scope in already and scope not in part):
                 continue
-            if keys <= room or not took:
+            if keys <= room or (not took and not cut):
                 room -= keys
+                took = True
+            elif not took:
+                # larger than the bound alone: its first slice now, the rest held back for the next passes
+                sliced, sliced_room = scope, room
+                room = 0
                 took = True
             else:
                 deferred.add(scope)
-        if not deferred:
+        if not deferred and sliced is None:
             return _NO_DEFERRAL
         scopes = frozenset(deferred)
         splits: dict[str, _HeardSplit] = {}  # function-local: one a table, frozen when returned
         for name, batches in heard.items():
             table = self._tables[name]
             assert table.scope is not None and table.scope_in_key is not None  # noqa: S101 -- chosen above
-            taken, kept = await asyncio.to_thread(
-                heard_split, table.scope[1], table.key[table.scope_in_key], batches, scopes
+            taken, kept, of_cut = await asyncio.to_thread(
+                heard_split, table.scope[1], table.key[table.scope_in_key], batches, scopes, sliced, sliced_room
             )
+            # the slice's room is shared by every table naming the scope, in table order
+            sliced_room -= of_cut
             splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
-        return _Deferral(scopes=scopes, splits=frozen(splits))
+        return _Deferral(
+            scopes=scopes, splits=frozen(splits), cut=frozenset((sliced,)) if sliced is not None else frozenset()
+        )
 
     def _take(
         self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS
@@ -5750,7 +5827,7 @@ class CopyFollower:
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
 
-    async def _still(self, first: Any, second: Any) -> bool:
+    async def _still(self, first: Any, second: Any, *, bound: frozenset[str] = frozenset()) -> bool:
         """whether a change is left to apply at ``first``: every stage, less the keys of each scope the stamp did not
         hold still for.
 
@@ -5773,6 +5850,10 @@ class CopyFollower:
         :ptype first: Any
         :param second: what it answered after
         :ptype second: Any
+        :param bound: the scope this pass staged a slice of, past :data:`PASS_STAGE_KEYS` alone
+            (:meth:`_deferred_scopes`): left out of the change as a scope that only moved is, its keys kept staged
+            beside the copy, so the state applies once, whole. Never a write's: its keys are never put back pending
+        :ptype bound: frozenset[str]
         :return: whether to apply
         :rtype: bool
         """
@@ -5787,8 +5868,9 @@ class CopyFollower:
         unsettled = isinstance(second, Unsettled)
         moved = {scope for scope in set(epochs_a) | set(epochs_b) if epochs_a.get(scope) != epochs_b.get(scope)}
         whole_moved = bool(moved) or (unsettled != isinstance(first, Unsettled))
-        # held_b at a settled stamp: the scopes a commit withheld, never applied until a later commit moves them
-        blocked = moved | held_b
+        # held_b at a settled stamp: the scopes a commit withheld, never applied until a later commit moves them; a
+        # state staged in part (bound) is left out as one that only moved is, its slices kept staged
+        blocked = moved | held_b | bound
         forget: list[str] = []
         every_left: set[str] = set()
         left: set[str] = set()
@@ -5857,7 +5939,9 @@ class CopyFollower:
         and passes of 50-70 s, AP's keys behind it past the 30 s bound).
 
         Past :data:`KEPT_STAGE_ROWS` rows carried, a table's left-out keys go back pending at the epochs they were
-        staged from instead, the next pass staging them again from their files by key: never a whole read.
+        staged from instead, the next pass staging them again from their files by key: never a whole read. A table
+        holding a state staged in slices (:attr:`_part_staged`) is the exception (:meth:`_part_past_keep`): put back,
+        its slices would be staged again from the first, past the bound again, never applied.
 
         :return: nothing
         :rtype: None
@@ -5880,7 +5964,10 @@ class CopyFollower:
                 continue
             pairs = self._staged_heard.get(name, ())
             carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in pairs)
-            if carry > KEPT_STAGE_ROWS:
+            if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
+                returned[name] = sum(batch.num_rows for batch in pairs)
+                continue
+            if carry > KEPT_STAGE_ROWS and not self._staged_scopes.get(name, frozenset()) & self._part_staged:
                 returned[name] = sum(batch.num_rows for batch in pairs)
                 self._forget_tables_now([name])
                 continue
@@ -5903,7 +5990,10 @@ class CopyFollower:
             if change is None:
                 continue
             carry = self._kept_carry.get(name, 0) + sum(batch.num_rows for batch in self._staged_heard.get(name, ()))
-            if carry > KEPT_STAGE_ROWS:
+            if carry > KEPT_STAGE_ROWS and self._part_past_keep(name, carry):
+                returned[name] = returned.get(name, 0) + keys.num_rows
+                continue
+            if carry > KEPT_STAGE_ROWS and not self._staged_scopes.get(name, frozenset()) & self._part_staged:
                 await self._unstage_back(name, keys)
                 returned[name] = returned.get(name, 0) + keys.num_rows
                 continue
@@ -5948,6 +6038,60 @@ class CopyFollower:
                     }
                 },
             )
+
+    def _part_past_keep(self, name: str, carry: int) -> bool:
+        """``name``'s stage, holding a state staged in slices (:attr:`_part_staged`), carries past
+        :data:`KEPT_STAGE_ROWS`: the state is too large to stage beside the copy, a slice a pass, and apply whole. With
+        fulls for the table it waits for the writer's full of the states its keys name instead, as a table waiting for
+        a delta file past :data:`HELD_WHILE_WAITING_CAP` does (``held_past_cap``, :meth:`_wait_for_reload`, the writer
+        asked to fold them, :meth:`_ask_for_states`), forgetting its stage and its keys heard, reading nothing from L3;
+        the copy serves those states as it held them meanwhile (stale, never missing). Without fulls there is nothing
+        else to wait for: the stage is kept past the bound, the state applied whole once staged (never put back: its
+        slices would start again from the first, the state never applied), said at WARNING.
+
+        Why the full (a start's backlog, 2026-12-02): one state's keys past :data:`KEPT_STAGE_ROWS` are some six of a
+        night's loads (~175k rows each) behind; the writer folds them into the state's part once, and the copy loads
+        it, cheaper than replaying them a slice a pass.
+
+        :param name: the table
+        :ptype name: str
+        :param carry: the rows its stage carries
+        :ptype carry: int
+        :return: whether it now waits for the full (its stage forgotten); False when it does not hold a state staged in
+            slices, or keeps it past the bound
+        :rtype: bool
+        """
+        part = frozenset(scope for scope in self._staged_scopes.get(name, frozenset()) if scope in self._part_staged)
+        if not part:
+            return False
+        if self._fulls is None or name not in self._fulls.tables:
+            log.warning(
+                "a copy follower's stage of a state staged in slices carries past its bound and has no full to wait "
+                "for instead: it keeps the stage until the state is whole",
+                extra={
+                    "extra_data": {
+                        "table": name,
+                        "carry": carry,
+                        "bound": KEPT_STAGE_ROWS,
+                        "cut": sorted(self._part_staged),
+                    }
+                },
+            )
+            return False
+        log.warning(
+            "a copy follower's stage of a state staged in slices carries past its bound: it waits for the writer's "
+            "full of the states it holds instead, reading nothing from L3",
+            extra={
+                "extra_data": {
+                    "table": name,
+                    "carry": carry,
+                    "bound": KEPT_STAGE_ROWS,
+                    "cut": sorted(self._part_staged),
+                }
+            },
+        )
+        self._wait_for_reload(name, "held_past_cap", None, name_states=True)
+        return True
 
     async def _unstage_back(self, name: str, keys: Any) -> None:
         """take ``keys`` out of ``name``'s stage and put them back pending at the epochs they were staged from: the next

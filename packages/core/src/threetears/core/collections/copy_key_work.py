@@ -1737,8 +1737,8 @@ def heard_scope_counts(columns: Sequence[tuple[str, Any]]) -> tuple[tuple[str, i
 
 
 def heard_split(
-    prefix: str, column: str, batches: Sequence[Any], deferred: Collection[str]
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    prefix: str, column: str, batches: Sequence[Any], deferred: Collection[str], cut: str | None = None, room: int = 0
+) -> tuple[tuple[Any, ...], tuple[Any, ...], int]:
     """a table's batches heard split by scope: those of no ``deferred`` scope, and those of one, each batch kept as it
     is (a reference, nothing copied) when its keys are all of one side, and cut in two only when they are not. Arrow
     throughout, so a thread runs it with the interpreter lock mostly released.
@@ -1749,6 +1749,11 @@ def heard_split(
     left (1.0 s at the last pass, 4.2 s at the first) and was 111 s of the 130 s start. Split here, a pass takes only its
     own states' keys.
 
+    ``cut`` is a scope larger than the pass's room alone, taken in slices: its first ``room`` keys heard (in the order
+    heard, oldest first) are taken, the rest held back like a deferred scope's. Why (start on 0.96.3, 2026-12-02): taken
+    whole, one state's 740k keys were one pass against a bound of 250,000, and the copy worker reached 1.19-1.76 GB
+    against its 1 GiB limit. The owner's rule: segments by size, not by state.
+
     :param prefix: the scope's prefix (``state:``)
     :ptype prefix: str
     :param column: the key column naming the scope
@@ -1757,16 +1762,33 @@ def heard_split(
     :ptype batches: Sequence[pyarrow.Table]
     :param deferred: the scopes held back
     :ptype deferred: Collection[str]
-    :return: the batches to take, and those held back, each in the order heard
-    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...]]
+    :param cut: the scope taken in a slice; None for none
+    :ptype cut: str | None
+    :param room: how many of ``cut``'s keys heard to take
+    :ptype room: int
+    :return: the batches to take, those held back, each in the order heard, and how many of ``cut``'s keys were taken
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
     """
     held_back = pa.array(sorted(deferred), pa.string())
+    sliced = pa.array([cut] if cut is not None else [], pa.string())
+    left = room
+    took = 0
     take: list[Any] = []  # function-local: references to the batches
     keep: list[Any] = []  # function-local: references to the batches
     for batch in batches:
         if not batch.num_rows:
             continue
-        mask = pc.is_in(_scope_texts(prefix, batch.column(column)), value_set=held_back)
+        scopes = _scope_texts(prefix, batch.column(column))
+        mask = pc.is_in(scopes, value_set=held_back)
+        if cut is not None:
+            of_cut = pc.is_in(scopes, value_set=sliced)
+            # the cut scope's keys past the room left are held back: a running count of its keys in this batch
+            counted = pc.cumulative_sum(pc.cast(of_cut, pa.int64()))
+            past = pc.and_(of_cut, pc.greater(counted, left))
+            here = int(pc.sum(of_cut).as_py() or 0)
+            took += min(here, left)
+            left = max(left - here, 0)
+            mask = pc.or_(mask, past)
         kept = int(pc.sum(mask).as_py() or 0)
         if kept == 0:
             take.append(batch)
@@ -1775,7 +1797,7 @@ def heard_split(
         else:
             take.append(batch.filter(pc.invert(mask)))
             keep.append(batch.filter(mask))
-    return tuple(take), tuple(keep)
+    return tuple(take), tuple(keep), took
 
 
 def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:
