@@ -13,8 +13,8 @@ bars registered for `bars.behavior`. Each completed slot reads every such bar on
 `bars.window` completed runs since its latest boundary (default `ceil(14 / launch.k_runs)`), per arm, with every pooled
 result read as its own case: Wilson on a rate, the mean interval on a value, decided by the rule a campaign's bar is.
 One `bars` outcome (`ScheduleOutcome.bars`, each a `ScheduleBarVerdict`) hands on each verdict `bars.fail_on` names
-(`missed`; `undecided-bar` for `undecided`, `no_interval` and `no_data`, as a campaign's gate maps them) and each bar it
-could not check. A verdict says what it came to in the package's shared words: `decision` (a campaign's
+(`missed`; `undecided-bar` for `undecided`, `no_interval` and `no_data`, as a campaign's gate maps them) and, whatever
+`fail_on` names, each bar whose reading is not counted. A verdict says what it came to in the package's shared words: `decision` (a campaign's
 `BarDecision`) and `state` (a `StateOf`, None where counted): a judged bar whose judges are not calibrated is set aside
 and an arm whose window is split on the answering model or a measure's definition is withheld, both with no decision
 and always handed on. A short window reads every bar `undecided`, saying how many of its runs it holds since when, and a slot whose

@@ -741,8 +741,9 @@ def test_a_bar_on_a_measure_the_schedule_s_runs_never_record_reads_no_data_with_
     assert "no verdict can be read on it" in verdict.reason
 
 
-def test_a_bar_not_shown_cleared_or_missed_is_handed_on_under_undecided_bar_alone_as_a_campaign_gate_maps_it() -> None:
-    """A bar nothing in the window carries reads no_data, which fails a run only where undecided-bar is named."""
+def test_a_bar_nothing_in_the_window_carries_is_handed_on_whatever_fail_on_names() -> None:
+    """A bar nothing in the window carries reads no_data, not available: a gate maps no_data under undecided-bar, but
+    a reading that is not counted is said on every run, so a host failing on missed alone still hears it."""
     review = Bar(
         behavior=_BEHAVIOR,
         measure="manual_review_rate",
@@ -757,7 +758,9 @@ def test_a_bar_not_shown_cleared_or_missed_is_handed_on_under_undecided_bar_alon
     )
 
     assert [verdict.decision for verdict in named[0].bars] == ["no_data"]
-    assert unnamed == []
+    assert [(verdict.decision, verdict.state) for verdict in unnamed[0].bars] == [
+        ("no_data", StateOf(state="not_available", reason="not_recorded"))
+    ]
 
 
 def test_a_window_that_cannot_be_read_hands_on_that_no_bar_was_read() -> None:
