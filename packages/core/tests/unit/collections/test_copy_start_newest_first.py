@@ -44,6 +44,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullTable,
     VolumeFulls,
+    current_full_manifest,
     publish_full_manifest,
     write_full_part,
 )
@@ -399,3 +400,78 @@ async def test_a_start_loads_each_states_newest_runs_first_then_works_back_by_ti
                 f"{table.name}: older runs arrived out of time order: {list(zip(arrived, minutes, strict=True))}"
             )
             assert len(arrived) + len(_newest_runs(table)) == len(whole[table.name])
+
+
+def _swept_lsf(volume: Path) -> None:
+    """a newer full that wrote ``lsf``'s parts again (the same rows, new files), and the sweep of the old ones: what a
+    fold and the cleanup after it leave while a copy is still back filling from the old parts. Blocking: on a thread."""
+    manifest = current_full_manifest(volume)
+    assert manifest is not None
+    old = manifest.tables[_LSF.name]
+    parts = tuple(
+        write_full_part(volume, _LSF.name, f"state:{_STATES[state]}", _lsf_rows(state), "inc:1", key=_LSF.key)
+        for state in range(len(_STATES))
+    )
+    publish_full_manifest(
+        volume, term=1, tables={**manifest.tables, _LSF.name: FullTable(version="inc:1", parts=parts)}
+    )
+    for part in old.parts:
+        for file in part.own_files():
+            (volume / file).unlink()
+
+
+class _Swept(logging.Handler):
+    """the back fill's lines saying it met a part a newer full swept."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        extra = getattr(record, "extra_data", None)
+        if "a newer full swept" in record.getMessage() and isinstance(extra, dict):
+            self.tables.append(str(extra.get("table")))
+
+
+async def test_a_back_fill_whose_parts_a_newer_full_swept_plans_again_and_ends_holding_every_row(
+    _volume: Path,
+) -> None:
+    """Flips if a back fill that meets a part a newer full swept from the volume (CopyFollower._replan) fails its
+    passes, ends short of any row the full holds, takes a served row away, or lets a reader see a state's newest run
+    partial: its runs still to load are taken from the newer full's part of the same state."""
+    swept = _Swept()
+    logger = logging.getLogger(copy_follower.__name__)
+    logger.addHandler(swept)
+    try:
+        async with _World(_volume) as world:
+            truth = {table.name: _truth(table.name) for table in _TABLES}
+            newest = _run_rows(truth["lsf"])
+            newest = {run: newest[run] for run in _newest_runs(_LSF)}
+            seen = [world.held()]
+            # one step of the back fill from the old parts, then the newer full and the sweep of lsf's old parts
+            await world.follower.catch_up()
+            seen.append(world.held())
+            assert "back filling" in world.follower.status().detail, "the back fill ended before the sweep"
+            await asyncio.to_thread(_swept_lsf, _volume)
+            for _ in range(200):
+                caught = await world.follower.catch_up()
+                seen.append(world.held())
+                if world.caught_up(caught):
+                    break
+            assert swept.tables and set(swept.tables) == {"lsf"}, (
+                f"the back fill never met a swept part: {swept.tables}"
+            )
+            for table in _TABLES:
+                assert seen[-1][table.name].num_rows == truth[table.name].num_rows, (
+                    f"{table.name}: {seen[-1][table.name].num_rows} rows held, the full holds {truth[table.name].num_rows}"
+                )
+                assert _keys(seen[-1][table.name], table) == _keys(truth[table.name], table)
+            for version in seen:
+                held = _run_rows(version["lsf"])
+                assert {run: held.get(run, 0) for run in newest} == newest, "a state's newest run was served partial"
+            for before, after in zip(seen, seen[1:], strict=False):
+                for table in _TABLES:
+                    lost = _keys(before[table.name], table) - _keys(after[table.name], table)
+                    assert not lost, f"{table.name}: {len(lost)} served rows went away between steps"
+    finally:
+        logger.removeHandler(swept)
