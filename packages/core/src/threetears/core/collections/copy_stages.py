@@ -66,6 +66,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_reload import Reload, ReloadLane
+from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
 from threetears.core.collections.shared_copy import (
     KEYS,
@@ -240,7 +241,19 @@ class SharedCopyStages:
             self._added(_named(stage), table, [ChangePage(ROWS, table, rows)] if rows.num_rows else [])
         return int(rows.num_rows)
 
-    def stage_part_file(self, stage: str, table: str, path: Path, *, rows: int, nbytes: int) -> int:
+    def stage_part_file(
+        self,
+        stage: str,
+        table: str,
+        path: Path,
+        *,
+        rows: int,
+        nbytes: int,
+        starts: Any = None,
+        lengths: Any = None,
+        checked: CheckedFile | None = None,
+        part: str | None = None,
+    ) -> int:
         """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
         file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
         at a time; the serving process reads none of it.
@@ -259,13 +272,56 @@ class SharedCopyStages:
         :ptype rows: int
         :param nbytes: its bytes on the volume
         :ptype nbytes: int
+        :param starts: the first row of each range of it to take, ascending (a start's runs, ``volume_fulls``); None
+            takes the whole file
+        :ptype starts: pyarrow.Array | None
+        :param lengths: each range's rows (with ``starts``)
+        :ptype lengths: pyarrow.Array | None
+        :param checked: the file as the start's plan verified it: the apply worker skips its hash while the file is
+            still that one (``delta_files.checked_volume_body``); None verifies it
+        :ptype checked: CheckedFile | None
+        :param part: the copy's part the file is written as (``volume_fulls.STORE_LAYOUT``): the apply worker takes its
+            bytes as that part when its rule holds the table so; None converts it
+        :ptype part: str | None
         :return: the rows staged
         :rtype: int
         :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
         """
         self._known(table)
+        page = part_files_page(
+            table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths, checked=checked, part=part
+        )
         with self._lock:
-            self._added(_named(stage), table, [part_files_page(table, str(path.absolute()), rows, nbytes)])
+            self._added(_named(stage), table, [page])
+        return int(rows) if lengths is None else int(pa.array(lengths, pa.int64()).to_numpy().sum())
+
+    def stage_delta_file(
+        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, checked: CheckedFile | None = None
+    ) -> int:
+        """add a delta file applied as it is (``copy_key_work.as_is_of``: its rows whole, each key once) to ``stage``:
+        a page naming the file (``shared_copy.part_files_page``), after the stage's pages, its rows upserted. The apply
+        worker reads it (its hash skipped while it is the file ``checked`` names); the serving process reads none of it.
+
+        :param stage: the stage, named with ``STAGE_PREFIX``
+        :ptype stage: str
+        :param table: the table
+        :ptype table: str
+        :param path: the file on the delta-files volume
+        :ptype path: Path
+        :param rows: its rows (it holds no delete marker)
+        :ptype rows: int
+        :param nbytes: its bytes on the volume
+        :ptype nbytes: int
+        :param checked: the file as the as-is job verified it; None verifies it
+        :ptype checked: CheckedFile | None
+        :return: the rows staged
+        :rtype: int
+        :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
+        """
+        self._known(table)
+        page = part_files_page(table, str(path.absolute()), rows, nbytes, checked=checked)
+        with self._lock:
+            self._added(_named(stage), table, [page])
         return int(rows)
 
     def stage_keys(

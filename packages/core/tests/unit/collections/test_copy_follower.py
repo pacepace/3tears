@@ -2441,15 +2441,18 @@ def _version_tuple(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.split(".")[:3])
 
 
-def test_the_older_writers_whole_record_read_is_gone_by_0_97_0() -> None:
+def test_the_older_writers_whole_record_read_is_gone_by_0_98_0() -> None:
     """legacy_whole_record lives only for the 0.95.0 roll (Pace, 2026-11-09; deadline moved from 0.96.0 to 0.97.0 by Pace
-    2026-11-30, 0.96.0 being an emergency minor for public API): from 3tears 0.97.0 it fails until the
+    2026-11-30, 0.96.0 being an emergency minor for public API; moved from 0.97.0 to 0.98.0 by Pace 2026-12-02: before
+    0.96.4 a migration's announcement (generation.announce_unheard_writes) recorded this form, and from 0.96.4 it
+    records a reset, so a hub still running an older release emits the old record during the rolling upgrade onto
+    0.96.4 and every pod must read it until that roll is done): from 3tears 0.98.0 it fails until the
     code is deleted: CopyFollower._on_dropped's re-read and the non-key branch of CopyFollower._on_partition (a whole
     record then is the registry's to refuse), WHOLE_READ_WHYS["legacy_whole_record"], this test's twin assertions in
-    test_stage_whole_is_reached_only_at_..., and the rolling_upgrade declaration (until="0.97.0") in
+    test_stage_whole_is_reached_only_at_..., and the rolling_upgrade declaration (until="0.98.0") in
     CopyFollower._stage and CopyFollower._stage_legacy_whole_record."""
     assert core.__version__ != "unknown", "3tears is not installed: its version cannot be judged"
-    if _version_tuple(core.__version__) >= (0, 97, 0):
+    if _version_tuple(core.__version__) >= (0, 98, 0):
         assert "legacy_whole_record" not in WHOLE_READ_WHYS, (
             f"3tears {core.__version__} still re-reads a table whole for a writer older than 0.95.0: delete "
             "CopyFollower._on_dropped's legacy re-read, the non-key branch of CopyFollower._on_partition and "
