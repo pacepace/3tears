@@ -387,3 +387,38 @@ class TestAWorkerAtTheLowestPriority:
 
         assert done.returncode == 0, done.stderr
         assert done.stdout.strip().splitlines()[-1] == "True", done.stdout
+
+
+def _holds(megabytes: int) -> int:
+    """allocate and touch ``megabytes`` of private memory and keep it for the process's life (as a job's scratch an
+    allocator keeps): the process id.
+
+    :param megabytes: how much
+    :ptype megabytes: int
+    :return: the process that ran it
+    :rtype: int
+    """
+    _KEPT.append(bytearray(megabytes << 20))
+    return os.getpid()
+
+
+#: what :func:`_holds` keeps, in the worker that ran it: the worker's own, never the test's
+_KEPT: list[bytearray] = []
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/status"), reason="private memory is RssAnon, Linux's alone")
+async def test_a_worker_held_past_its_private_bound_after_a_job_is_replaced_before_the_next() -> None:
+    """Flips if a pool given ``private_bytes`` keeps a worker that holds past it after a job: cobalt prod 2026-12-01,
+    the copy follower's ``3t-copy`` worker sat at 3.7-4.0 GiB anon at rest after a catch-up and nothing retired it.
+    The next job runs in a fresh worker; one under the bound keeps its worker."""
+    bounded = ProcessWorkers(workers=1, name="test", private_bytes=256 << 20)
+    try:
+        small = await bounded.run(_holds, 1)
+        assert await bounded.run(_holds, 1) == small, "a worker under its bound is kept"
+        held = await bounded.run(_holds, 512)
+        assert held == small
+        fresh = await bounded.run(_holds, 1)
+        assert fresh != held, "a worker past its bound after a job is replaced before the next"
+        assert bounded.retired == 1
+    finally:
+        await bounded.close()
