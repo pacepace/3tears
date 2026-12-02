@@ -4681,6 +4681,13 @@ class CopyFollower:
             "the copy settled whole after its start: its derived tables hold every scope",
             extra={"extra_data": {"seconds": round(time.monotonic() - began, 3)}},
         )
+        # WHY (dev 2026-12-02): the pass told its listeners before this settle, its derived tables still empty; with no
+        # later change nothing told them again, and a product building on a listener's word (reports' ReportData, the
+        # calls gate) waited 17 min for an idle writer's next change. Told once more, at the stamp the copy holds now.
+        label = self._status.stamp
+        if label is not None:
+            for listener in tuple(self._listeners):
+                listener(label)
 
     def _failed(self, what: str, exc: BaseException) -> None:
         """count a failed pass: its counter, the status's run of failures and when it began, FAILING at the bound.
