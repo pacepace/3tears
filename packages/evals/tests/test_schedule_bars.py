@@ -57,6 +57,7 @@ from threetears.evals.schema import (
     EvalSchedule,
     EvalScheduleFire,
     LatencyMetrics,
+    RoleUsage,
     RubricDim,
     RubricScore,
     ScheduleBars,
@@ -64,6 +65,7 @@ from threetears.evals.schema import (
     ScheduleDeclaration,
     ScheduledLaunch,
 )
+from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.schema.schedule import schedule_doc_id
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_eval_result, make_eval_run, make_template
@@ -218,10 +220,18 @@ class _Slot:
     missed: bool = False
     #: The judged dimension's score on every case, served by the profiled judge; None scores the default tone alone.
     layout: tuple[int, int] | None = None
+    #: The model its candidate's calls were answered by, as the provider named it; None records no answering call.
+    served: str | None = None
 
 
 def _results(
-    run: EvalRun, passed: int, *, model: str, faulted: int, layout: tuple[int, int] | None = None
+    run: EvalRun,
+    passed: int,
+    *,
+    model: str,
+    faulted: int,
+    layout: tuple[int, int] | None = None,
+    served: str | None = None,
 ) -> list[EvalResult]:
     """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted. With
     ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
@@ -247,6 +257,7 @@ def _results(
                 )
             ],
             infra_error="the rig dropped the document" if index >= len(_CASES) - faulted else None,
+            usage=[] if served is None else [RoleUsage(role="candidate", model=model, served_model=served)],
         )
         for index, case in enumerate(_CASES)
     ]
@@ -293,7 +304,9 @@ def _store_window(
                 created_at=at,
             )
             storage.save_eval_run(run)
-            for result in _results(run, passed, model=model, faulted=slot.faulted, layout=slot.layout):
+            for result in _results(
+                run, passed, model=model, faulted=slot.faulted, layout=slot.layout, served=slot.served
+            ):
                 storage.save_eval_result(result)
             run_ids.append(run.id)
         last = index == len(slots) - 1
@@ -544,7 +557,7 @@ def test_a_missed_bar_is_handed_on_with_its_bar_reading_and_window_of_the_newest
         "higher_is_better",
         None,
     )
-    assert verdict.variant_key and verdict.outcome == "missed" and verdict.n == 30
+    assert verdict.variant_key and (verdict.decision, verdict.state) == ("missed", None) and verdict.n == 30
     assert verdict.value == pytest.approx(0.4)
     assert verdict.window_run_ids == [
         "run-2026-11-27-sonnet",
@@ -616,7 +629,7 @@ def test_the_window_starts_at_the_latest_boundary_and_a_short_one_decides_no_bar
     )
 
     (outcome,) = outcomes
-    assert [(verdict.measure, verdict.outcome) for verdict in outcome.bars] == [
+    assert [(verdict.measure, verdict.decision) for verdict in outcome.bars] == [
         ("field_accuracy", "undecided"),
         ("fields_stripped", "undecided"),
     ]
@@ -628,7 +641,7 @@ def test_a_schedule_s_first_completed_run_reads_one_of_its_window() -> None:
     _, outcomes = _settled([_Slot(passed=10)], bars=_GATED, profile=_profile(_ACCURACY))
 
     (verdict,) = outcomes[0].bars
-    assert verdict.outcome == "undecided" and "1 of 3 runs since daily:2026-11-29" in verdict.reason
+    assert verdict.decision == "undecided" and "1 of 3 runs since daily:2026-11-29" in verdict.reason
 
 
 def test_each_arm_is_read_on_its_own() -> None:
@@ -640,11 +653,34 @@ def test_each_arm_is_read_on_its_own() -> None:
 
     (outcome,) = outcomes
     (verdict,) = outcome.bars
-    assert verdict.outcome == "missed" and verdict.value == pytest.approx(0.3)
+    assert verdict.decision == "missed" and verdict.value == pytest.approx(0.3)
     assert verdict.window_run_ids == [f"run-2026-11-{day}-haiku" for day in (27, 28, 29)]
 
 
-def test_a_judged_bar_on_uncalibrated_judges_is_handed_on_unchecked_whatever_fail_on_names() -> None:
+def test_an_arm_whose_window_was_answered_by_two_models_is_withheld_never_pooled() -> None:
+    """The answering model moved inside the window, which no boundary marks: its results are two cells, never one."""
+    slots = [_Slot(passed=10, served="model-march"), _Slot(passed=10, served="model-march")]
+    slots.append(_Slot(passed=0, served="model-june"))
+    host, outcomes = _settled(
+        slots, bars=ScheduleBars(fail_on=["missed"], behavior=_BEHAVIOR, window=3), profile=_profile(_ACCURACY)
+    )
+
+    (verdict,) = outcomes[0].bars
+    assert verdict.decision is None and "its arm's window is split on served model" in verdict.reason
+    assert verdict.state == StateOf(state="withheld", reason="split", coordinate="served_model")
+    with pytest.raises(ValidationFailedError, match="latest window is split on served model"):
+        bars_propose(host.eval_host, None, _SCOPE, schedule="nightly")
+
+
+def test_one_answering_model_over_the_window_is_read_as_one_arm() -> None:
+    slots = [_Slot(passed=4, served="model-march")] * 3
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
+
+    (verdict,) = outcomes[0].bars
+    assert (verdict.decision, verdict.state) == ("missed", None)
+
+
+def test_a_judged_bar_on_uncalibrated_judges_is_handed_on_set_aside_whatever_fail_on_names() -> None:
     _, outcomes = _settled(
         [_Slot(passed=10)] * 3,
         bars=ScheduleBars(fail_on=["missed"], behavior=_BEHAVIOR, window=3),
@@ -653,7 +689,8 @@ def test_a_judged_bar_on_uncalibrated_judges_is_handed_on_unchecked_whatever_fai
 
     (outcome,) = outcomes
     (verdict,) = outcome.bars
-    assert verdict.measure == _TONE and verdict.outcome == "unchecked"
+    assert verdict.measure == _TONE and verdict.decision is None
+    assert verdict.state == StateOf(state="set_aside", reason="instrument_unchecked")
     assert "not calibrated" in verdict.reason and "judge_profiles_list" in verdict.reason
 
 
@@ -671,7 +708,7 @@ def test_an_undecided_bar_is_handed_on_only_where_fail_on_names_it() -> None:
         slots, bars=ScheduleBars(fail_on=["missed"], behavior=_BEHAVIOR, window=3), profile=_profile(_ACCURACY)
     )
 
-    assert [verdict.outcome for verdict in named[0].bars] == ["undecided"]
+    assert [verdict.decision for verdict in named[0].bars] == ["undecided"]
     assert unnamed == []
 
 
@@ -685,9 +722,9 @@ def test_a_behaviour_whose_bars_were_dropped_after_the_schedule_was_written_says
     assert f"registers no bar for behaviour {_BEHAVIOR!r}" in outcome.reason
 
 
-def test_a_bar_on_a_measure_the_schedule_s_runs_never_record_is_handed_on_unchecked_with_why() -> None:
+def test_a_bar_on_a_measure_the_schedule_s_runs_never_record_reads_no_data_with_why() -> None:
     """The host declares manual review and registers a bar on it, but this schedule's runs never record it: the bar
-    reads unchecked, saying no verdict can be read on it, beside the bar its runs do carry."""
+    reads no_data, not available, saying no verdict can be read on it, beside the bar its runs do carry."""
     review = Bar(
         behavior=_BEHAVIOR,
         measure="manual_review_rate",
@@ -699,8 +736,28 @@ def test_a_bar_on_a_measure_the_schedule_s_runs_never_record_is_handed_on_unchec
 
     (outcome,) = outcomes
     (verdict,) = outcome.bars
-    assert (verdict.measure, verdict.outcome) == ("manual_review_rate", "unchecked")
+    assert (verdict.measure, verdict.decision) == ("manual_review_rate", "no_data")
+    assert verdict.state == StateOf(state="not_available", reason="not_recorded")
     assert "no verdict can be read on it" in verdict.reason
+
+
+def test_a_bar_not_shown_cleared_or_missed_is_handed_on_under_undecided_bar_alone_as_a_campaign_gate_maps_it() -> None:
+    """A bar nothing in the window carries reads no_data, which fails a run only where undecided-bar is named."""
+    review = Bar(
+        behavior=_BEHAVIOR,
+        measure="manual_review_rate",
+        threshold=0.2,
+        higher_is_better=False,
+        rationale="past this the review queue backs up",
+    )
+    slots = [_Slot(passed=10)] * 3
+    _, named = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY, review))
+    _, unnamed = _settled(
+        slots, bars=ScheduleBars(fail_on=["missed"], behavior=_BEHAVIOR, window=3), profile=_profile(_ACCURACY, review)
+    )
+
+    assert [verdict.decision for verdict in named[0].bars] == ["no_data"]
+    assert unnamed == []
 
 
 def test_a_window_that_cannot_be_read_hands_on_that_no_bar_was_read() -> None:
@@ -724,9 +781,11 @@ def test_a_judged_bar_on_a_judge_its_stored_profile_calibrates_is_decided_by_the
         assert outcomes == []
     else:
         (verdict,) = outcomes[0].bars
-        assert (verdict.measure, verdict.outcome, verdict.value) == (TOYHOST_JUDGED_DIMENSION, "missed", 1.5)
+        assert (verdict.measure, verdict.decision, verdict.value) == (TOYHOST_JUDGED_DIMENSION, "missed", 1.5)
     (unprofiled,) = read_without[0].bars
-    assert unprofiled.outcome == "unchecked", "without the profile the same judge is not calibrated"
+    assert unprofiled.state == StateOf(state="set_aside", reason="instrument_unchecked"), (
+        "without the profile the same judge is not calibrated"
+    )
 
 
 def test_the_window_is_found_past_the_latest_two_hundred_slots_when_they_hold_too_few_completed_runs() -> None:
@@ -735,7 +794,7 @@ def test_the_window_is_found_past_the_latest_two_hundred_slots_when_they_hold_to
     _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
 
     (verdict,) = outcomes[0].bars
-    assert (verdict.window_runs, verdict.outcome) == (3, "undecided")
+    assert (verdict.window_runs, verdict.decision) == (3, "undecided")
     assert verdict.value == pytest.approx(20 / 30)
     first_day = (_LAST_DAY - timedelta(days=len(slots) - 1)).date().isoformat()
     assert verdict.window_run_ids[0] == f"run-{first_day}-sonnet"

@@ -1949,19 +1949,26 @@ slots to read `missed`. For a fast catch on each deploy, watch the judged dimens
 `watch`: it compares each run with the one before it.
 
 Each verdict is a `ScheduleBarVerdict`: the bar (behaviour, measure, threshold, direction, margin), the arm, the value,
-the interval, `n`, the outcome and why, and the window's run ids and size. The outcome is one of these:
+the interval, `n`, what it came to and why, and the window's run ids and size. What it came to is in the package's
+shared words, a campaign's bar `decision` and the reading's `state` (a `StateOf`, None where the reading is counted):
 
-- `cleared`, `missed` or `undecided`, by the bar's three-valued rule.
+- `cleared`, `missed` or `undecided`, by the bar's three-valued rule; the reading is counted.
 - `undecided` for every bar while the window is short of its size, so for every run after a boundary until the
   window fills again. Its reason says "n of W runs since <slot>".
-- `unchecked` with why. A judged bar whose judges are not calibrated is never delivered as missed or undecided. Its
-  judges are tiered as a campaign over the window's runs tiers them, their stored profiles included, so a judge
-  `judge_profiles_list` shows calibrated decides its bar here too. Neither is a bar no result can carry. A bar on a
-  measure this schedule's template never records reads `unchecked` on every run, saying no verdict can be read on
-  it: register bars for the behaviour this template measures.
+- `no_data` (not available, `not_recorded`) for a bar no result of the window carries, and `no_interval` (not
+  available, `too_few`) for one observed too few times for an interval. A bar on a measure this schedule's template
+  never records reads `no_data` on every run, saying no verdict can be read on it: register bars for the behaviour
+  this template measures.
+- No decision, set aside (`instrument_unchecked`), for a judged bar whose judges are not calibrated: it is never
+  delivered as missed or undecided. Its judges are tiered as a campaign over the window's runs tiers them, their
+  stored profiles included, so a judge `judge_profiles_list` shows calibrated decides its bar here too.
+- No decision, withheld (`split`, naming the coordinate), for an arm whose window was answered by more than one model
+  or read under more than one definition of a host measure. Neither moves a pinned input, so no boundary marks it, and
+  a campaign's cells would keep those results apart: no one figure is read until the window holds one.
 
-Your outcome sink hears one `bars` outcome per slot, its `bars` holding each verdict `fail_on` names (`missed`,
-`undecided-bar`) and every `unchecked` one. A slot whose bars all cleared, or whose verdicts `fail_on` does not name,
+Your outcome sink hears one `bars` outcome per slot, its `bars` holding each verdict whose decision `fail_on` names,
+as a campaign's gate maps them (`missed`; `undecided-bar` for `undecided`, `no_interval` and `no_data`), and every one
+set aside or withheld. A slot whose bars all cleared, or whose verdicts `fail_on` does not name,
 sends nothing. A slot whose behaviour no longer has a registered bar (you dropped it after writing the schedule) sends
 one `bars` outcome saying so. `schedule_create` and `schedule_update` refuse a token other than those two, a window
 under 2, a `fail_on` with no `behavior`, and a behaviour you registered no bar for. A process running a build from

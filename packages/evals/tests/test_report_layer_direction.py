@@ -226,6 +226,7 @@ _NUMBERS_MODULES = frozenset(
         "depth_reading",
         "errors",
         "first_screen",
+        "frozen_cases",
         "floors",
         "generation_tally",
         "judge_drift",

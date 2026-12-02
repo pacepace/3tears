@@ -1321,7 +1321,8 @@ class ScheduleTicker:
                 reason=f"over the window of {len(reading.window)} of {reading.size} completed runs since "
                 f"{reading.start}: "
                 + "; ".join(
-                    f"{verdict.measure} ({verdict.variant_key}) {verdict.outcome}: {verdict.reason}"
+                    f"{verdict.measure} ({verdict.variant_key}) "
+                    f"{verdict.decision or (verdict.state.state if verdict.state else 'counted')}: {verdict.reason}"
                     for verdict in delivered
                 ),
                 launch_id=fire.launch_id,
