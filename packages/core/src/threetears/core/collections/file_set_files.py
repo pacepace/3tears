@@ -43,7 +43,8 @@ database is read.
 
 **Names, written once, every version kept.** Under the delta files' root (:func:`~threetears.core.collections.
 delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so no table's directory of the pods' delta
-files is ever it): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
+files is ever it; a set named by a path, ``<s1>/<s2>/<s3>``, nests each further segment under ``.sets``:
+``.file-sets/<s1>/.sets/<s2>/.sets/<s3>/<cut>/``, :func:`file_set_dir`): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
 files it wrote, and the live chain at it), ``firsts/<version>.json`` for a version's first view (its entry, written once
 after the version's record, which is never rewritten), and ``live.json`` (the newest record's live chain). A record and
 the live chain are answered with the version's first view folded in (:func:`read_version_record`,
@@ -118,8 +119,14 @@ _MOST_RECENT: Final = "most_recent_ind"
 _TABLE_METADATA: Final = "table"
 #: the directory under the delta files' root every file set lives in
 _FILE_SETS_DIR: Final = ".file-sets"
-#: a set's or a cut's name as it may become a directory: one plain path segment
-_NAME: Final = re.compile(r"^[A-Za-z0-9_-]+$")
+#: a cut's name, and each segment of a set's, as it may become a directory: one plain path segment (``fullmatch``d, so
+#: not even a trailing newline gets in)
+_NAME: Final = re.compile(r"[A-Za-z0-9_-]+")
+#: the most segments a set's name has (reports: a category, a report set within it, a report, and one to spare)
+_SET_DEPTH: Final = 4
+#: the directory between one segment of a set's name and the next. A dot name, which no segment or cut can be, so a
+#: name's later segment is never read as a shorter name's cut, nor a cut as a segment (:func:`file_set_dir`)
+_NESTED: Final = ".sets"
 _SUFFIX: Final = ".arrow"
 #: a file's stored gzip, beside it: ``<from>-<to>.arrow.gz``
 _GZIP_SUFFIX: Final = ".gz"
@@ -177,26 +184,50 @@ def _require_arrow() -> None:
 
 
 def file_set_dir(root: Path, set_name: str, cut: str) -> Path:
-    """the directory one cut of one set lives in: ``<root>/.file-sets/<set>/<cut>``.
+    """the directory one cut of one set lives in: ``<root>/.file-sets/<set>/<cut>`` for a one-segment set, and for a
+    longer one each further segment under a ``.sets`` directory, ``<root>/.file-sets/<s1>/.sets/<s2>/.sets/<s3>/<cut>``.
+
+    **The name rule.** A set's name is one to four segments joined by ``/`` (reports: ``<category>/<report_set>/
+    <report>``); each segment, and the cut, is one plain name of letters, digits, ``-`` and ``_``. So no segment is
+    empty, ``.`` or ``..``, and there is no leading, trailing or doubled ``/``, no ``\\``, no space, nothing else.
+
+    **Why the ``.sets`` directory.** With segments nested directly, set ``a/b`` cut ``TX`` (``a/b/TX``) would sit
+    inside set ``a`` cut ``b`` (``a/b``), among its files, and set ``a/b`` cut ``d`` would be set ``a`` cut ``b``'s
+    deltas' directory. Under a set's directory every entry is either a cut (a plain name) or ``.sets`` (a dot name,
+    which no cut or segment can be), so every path under ``.file-sets/`` reads one way only and no set's or cut's
+    directory is ever inside another's. It is decided from the name alone: nothing on the volume is listed or read,
+    so two writers cannot race on it. A one-segment set's directory is where it always was.
 
     :param root: the delta files' root
     :ptype root: Path
-    :param set_name: the set (a report)
+    :param set_name: the set (reports: ``<category>/<report_set>/<report>``)
     :ptype set_name: str
     :param cut: the cut (a state's code, or ``whole``)
     :ptype cut: str
     :return: the directory
     :rtype: Path
-    :raises ValueError: when either is not one plain path segment of letters, digits, ``-`` or ``_``
+    :raises ValueError: when the set is not one to four plain segments joined by ``/``, or the cut not one plain
+        segment
     """
-    for what, name in (("set", set_name), ("cut", cut)):
-        if not _NAME.match(name):
-            raise ValueError(f"a file set's {what} must be letters, digits, '-' or '_', got {name!r}")
-    return root / _FILE_SETS_DIR / set_name / cut
+    segments = set_name.split("/") if isinstance(set_name, str) else [set_name]
+    if len(segments) > _SET_DEPTH:
+        raise ValueError(f"a file set's name has at most {_SET_DEPTH} segments, got {set_name!r}")
+    for segment in segments:
+        if not isinstance(segment, str) or not _NAME.fullmatch(segment):
+            raise ValueError(
+                f"a file set's name is segments of letters, digits, '-' or '_' joined by '/', got {set_name!r}"
+            )
+    if not isinstance(cut, str) or not _NAME.fullmatch(cut):
+        raise ValueError(f"a file set's cut must be letters, digits, '-' or '_', got {cut!r}")
+    directory = root / _FILE_SETS_DIR / segments[0]
+    for segment in segments[1:]:
+        directory = directory / _NESTED / segment
+    return directory / cut
 
 
 def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: int | str, end: int | str) -> Path:
-    """where a file's stored gzip is: ``<root>/.file-sets/<set>/<cut>/<kind>/<from>-<to>.arrow.gz``, the plain file
+    """where a file's stored gzip is: ``<kind>/<from>-<to>.arrow.gz`` under the cut's directory (:func:`file_set_dir`:
+    ``<root>/.file-sets/<set>/<cut>`` for a one-segment set, each further segment under ``.sets``), the plain file
     gzipped, to be sent as is (``Content-Encoding: gzip``). Every file written from this version of 3tears on has its
     gzip beside it, made when the file was; a file written before gzips were stored has none, and what a server does
     with such a file is its own choice. Nothing is read or checked on disk here.
@@ -215,8 +246,8 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :ptype end: int | str
     :return: the path
     :rtype: Path
-    :raises ValueError: when the set or cut is not one plain path segment (:func:`file_set_dir`), the kind is not one
-        of the five, or a version is not a non-negative whole number
+    :raises ValueError: when the set is not one to four plain segments or the cut not one (:func:`file_set_dir`), the
+        kind is not one of the five, or a version is not a non-negative whole number
     """
     directory = file_set_dir(root, set_name, cut)
     if kind not in _KINDS:

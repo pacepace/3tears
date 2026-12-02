@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import hashlib
+import itertools
 import json
 import random
 from collections.abc import AsyncIterator, Iterator
@@ -31,6 +32,7 @@ from threetears.core.collections.file_sets import (
     file_set_gzip_path,
     live_files,
 )
+from threetears.core.collections.file_set_files import file_set_dir
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore
 
@@ -538,7 +540,7 @@ async def test_a_record_without_gzips_still_loads_and_the_next_version_builds_on
     ("set_name", "cut", "kind", "start", "end"),
     [
         ("..", "TX", "d", 0, 1),
-        ("a/b", "TX", "d", 0, 1),
+        ("a/../b", "TX", "d", 0, 1),
         ("set", "../TX", "d", 0, 1),
         ("set", "", "d", 0, 1),
         ("set", "TX", "..", 0, 1),
@@ -571,6 +573,180 @@ def test_a_gzip_path_names_a_first_views_gzip(root: Path) -> None:
     """a ``first`` file's gzip is named like every other kind's: ``first/<v>-<v>.arrow.gz``."""
     expected = root / ".file-sets" / "overview" / "TX" / "first" / "7-7.arrow.gz"
     assert file_set_gzip_path(root, "overview", "TX", "first", 7, "7") == expected
+
+
+def _nested_tables(root: Path, set_name: str, entry: Any) -> dict[str, Rows]:
+    """a file's rows, read from where the set's name puts it."""
+    whole = (file_set_dir(root, set_name, "TX") / entry["name"]).read_bytes()
+    reader = pa.BufferReader(whole)
+    tables = {}
+    while reader.tell() < len(whole):
+        table = pa_ipc.open_stream(reader).read_all()
+        name = table.schema.metadata[b"table"].decode()
+        tables[name] = _keyed(table, name)
+    return tables
+
+
+def test_a_set_name_is_a_path_of_plain_segments_nested_under_a_marker(root: Path) -> None:
+    """a set's name is one to four segments, each one plain name; the first segment is a directory under
+    ``.file-sets/`` as a one-segment name's always was, and each further one sits under a ``.sets`` directory, a name
+    no cut can take."""
+    assert file_set_dir(root, "overview", "TX") == root / ".file-sets" / "overview" / "TX"
+    assert file_set_dir(root, "cat/s1/r", "TX") == root / ".file-sets" / "cat" / ".sets" / "s1" / ".sets" / "r" / "TX"
+    deepest = root / ".file-sets" / "a" / ".sets" / "b-1" / ".sets" / "C_2" / ".sets" / "d" / "whole"
+    assert file_set_dir(root, "a/b-1/C_2/d", "whole") == deepest
+    assert FileSetSpec(set_name="cat/s1/r", cut="TX", tables=_TABLES).set_name == "cat/s1/r"
+    expected = root / ".file-sets" / "cat" / ".sets" / "s1" / ".sets" / "r" / "TX" / "b1" / "10-20.arrow.gz"
+    assert file_set_gzip_path(root, "cat/s1/r", "TX", "b1", 10, "20") == expected
+
+
+_BAD_SET_NAMES = [
+    "",
+    "/",
+    "/a",
+    "a/",
+    "/a/b",
+    "a/b/",
+    "a//b",
+    "a/./b",
+    "a/../b",
+    "./a",
+    "a/.",
+    "..",
+    ".",
+    "a/..",
+    "a b/c",
+    "a/b c",
+    "a\\b",
+    "a/b\\c",
+    "a/b\n",
+    "a\n/b",
+    "a\n",
+    "a/é",
+    "a/b:c",
+    "a/*",
+    "a/.sets/b",
+    ".sets/a",
+    "a/b/c/d/e",
+    "a/b/c/d/e/f/g/h",
+]
+
+
+@pytest.mark.parametrize("set_name", _BAD_SET_NAMES)
+async def test_a_set_name_that_is_not_a_short_path_of_plain_segments_is_refused(
+    writer: FileSetWriter, root: Path, set_name: str
+) -> None:
+    """an empty, ``.`` or ``..`` segment, one holding ``/``, ``\\``, a space or any character but letters, digits,
+    ``-`` and ``_``, a leading, trailing or doubled slash, and more than four segments: refused by every call that
+    takes a set's name, before any path is joined."""
+    with pytest.raises(ValueError):
+        file_set_dir(root, set_name, "TX")
+    with pytest.raises(ValueError):
+        file_set_gzip_path(root, set_name, "TX", "d", 0, 1)
+    with pytest.raises(ValueError):
+        FileSetSpec(set_name=set_name, cut="TX", tables=_TABLES)
+    with pytest.raises(ValueError):
+        await writer.record(set_name, "TX", 0)
+    with pytest.raises(ValueError):
+        await writer.live(set_name, "TX")
+    with pytest.raises(ValueError):
+        await writer.record_at(set_name, "TX", _at(0))
+    assert not (root / ".file-sets").exists()
+
+
+@pytest.mark.parametrize("cut", ["", ".", "..", "a/b", "TX\n", "T X", "TX\\", ".sets"])
+def test_a_cut_stays_one_plain_name(root: Path, cut: str) -> None:
+    """a cut is one name of letters, digits, ``-`` and ``_``, nothing after it, not even a newline."""
+    with pytest.raises(ValueError):
+        file_set_dir(root, "cat/s1/r", cut)
+    with pytest.raises(ValueError):
+        file_set_dir(root, "overview", cut)
+
+
+def test_no_set_and_cut_directory_lies_inside_or_on_another() -> None:
+    """every set name of one to four segments over two letters, with every cut of those letters and ``TX``: no two
+    directories are the same and none is inside another, so a name's last segment is never a shorter name's cut
+    (``a/b`` cut ``TX`` against ``a`` cut ``b``) nor a cut's kind directory (``a/b`` cut ``d`` against ``a`` cut ``b``'s
+    ``d/``)."""
+    letters = ("a", "b", "d")
+    names = ["/".join(parts) for depth in range(1, 5) for parts in itertools.product(letters, repeat=depth)]
+    root = Path("/v")
+    directories = [file_set_dir(root, name, cut) for name in names for cut in (*letters, "TX")]
+    held = set(directories)
+    assert len(held) == len(directories)
+    for directory in directories:
+        assert not held & set(directory.parents), directory
+
+
+async def test_two_sets_of_one_report_never_share_files_records_or_chains(writer: FileSetWriter, root: Path) -> None:
+    """``cat/s1/r`` and ``cat/s2/r``, one report in two sets with different data: two directories, neither in the
+    other; each set's records, live chain, first view and time lookup are its own."""
+    one, two = _spec("cat/s1/r", full_share=1e9), _spec("cat/s2/r", full_share=1e9)
+    night_one, night_two = _Night(1), _Night(2, races=3)
+    first_one = await writer.write_full(one, 0, night_one.tables(), data_time=_at(0))
+    first_two = await writer.write_full(two, 0, night_two.tables(), data_time=_at(0))
+    truth_one = {name: dict(rows) for name, rows in night_one.truth.items()}
+    stepped = await writer.write_version(one, 1, *night_one.step(), data_time=_at(1))
+    view = await writer.write_first(two, 0, _first_view(4))
+    where_one, where_two = file_set_dir(root, "cat/s1/r", "TX"), file_set_dir(root, "cat/s2/r", "TX")
+    assert where_one == root / ".file-sets" / "cat" / ".sets" / "s1" / ".sets" / "r" / "TX"
+    assert where_two == root / ".file-sets" / "cat" / ".sets" / "s2" / ".sets" / "r" / "TX"
+    assert where_one.is_dir() and where_two.is_dir()
+    assert not where_one.is_relative_to(where_two) and not where_two.is_relative_to(where_one)
+    # each set's full holds its own rows, the two differing
+    assert _nested_tables(root, "cat/s1/r", first_one.written[0]) == truth_one
+    assert _nested_tables(root, "cat/s2/r", first_two.written[0]) == night_two.truth != truth_one
+    # records: each set's own, the other's version absent
+    assert await writer.record("cat/s1/r", "TX", 0) == first_one
+    assert await writer.record("cat/s1/r", "TX", 1) == stepped
+    assert await writer.record("cat/s2/r", "TX", 0) == view
+    assert await writer.record("cat/s2/r", "TX", 1) is None
+    # live chains: s1 at its delta, s2 at its full with its first view; neither names the other's
+    live_one = await writer.live("cat/s1/r", "TX")
+    live_two = await writer.live("cat/s2/r", "TX")
+    assert live_one is not None and live_two is not None
+    assert (live_one["version"], [entry["kind"] for entry in live_one["files"]]) == ("1", ["full", "d"])
+    assert (live_two["version"], [entry["kind"] for entry in live_two["files"]]) == ("0", ["full", "first"])
+    old_one = await writer.record("cat/s1/r", "TX", 0)
+    assert old_one is not None and "first" not in {entry["kind"] for entry in old_one.written}
+    # the time lookup: s2 has no version 1, so at version 1's time its version 0 was live
+    at_one = await writer.record_at("cat/s1/r", "TX", _at(1))
+    at_two = await writer.record_at("cat/s2/r", "TX", _at(1))
+    assert at_one is not None and at_one.version == 1
+    assert at_two is not None and at_two.version == 0
+    # every file each chain names is under its own set's directory, and its gzip beside it
+    for set_name, live in (("cat/s1/r", live_one), ("cat/s2/r", live_two)):
+        for entry in live["files"]:
+            stored = file_set_gzip_path(root, set_name, "TX", entry["kind"], entry["from"], entry["to"])
+            assert stored.is_file() and stored.is_relative_to(file_set_dir(root, set_name, "TX"))
+
+
+async def test_a_name_ending_where_a_shorter_names_cut_is_never_mistaken_for_it(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """set ``a`` cut ``b`` and set ``a/b`` cut ``TX`` (and cut ``d``, a kind's directory's name) write and read apart:
+    each one's live chain and records are its own."""
+    short = FileSetSpec(set_name="a", cut="b", tables=_TABLES, full_share=1e9)
+    long_tx = FileSetSpec(set_name="a/b", cut="TX", tables=_TABLES, full_share=1e9)
+    long_d = FileSetSpec(set_name="a/b", cut="d", tables=_TABLES, full_share=1e9)
+    night = _Night(5)
+    await writer.write_full(short, 0, night.tables(), data_time=_at(0))
+    await writer.write_version(short, 1, *night.step(), data_time=_at(1))
+    await writer.write_version(short, 2, *night.step(), data_time=_at(2))
+    await writer.write_full(long_tx, 5, _Night(6).tables(), data_time=_at(5))
+    await writer.write_full(long_d, 7, _Night(7).tables(), data_time=_at(7))
+    assert file_set_dir(root, "a", "b") == root / ".file-sets" / "a" / "b"
+    assert file_set_dir(root, "a/b", "TX") == root / ".file-sets" / "a" / ".sets" / "b" / "TX"
+    live_short = await writer.live("a", "b")
+    live_tx = await writer.live("a/b", "TX")
+    live_d = await writer.live("a/b", "d")
+    assert live_short is not None and live_tx is not None and live_d is not None
+    assert (live_short["version"], live_tx["version"], live_d["version"]) == ("2", "5", "7")
+    assert [entry["kind"] for entry in live_short["files"]] == ["full", "d", "d"]
+    assert await writer.record("a/b", "TX", 1) is None
+    assert await writer.record("a", "b", 5) is None
+    assert await writer.record("a/b", "d", 2) is None
+    assert sorted(path.name for path in (root / ".file-sets" / "a").iterdir()) == [".sets", "b"]
 
 
 def _first_view(seed: int) -> dict[str, pa.Table]:
