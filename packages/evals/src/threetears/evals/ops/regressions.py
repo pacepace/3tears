@@ -83,7 +83,7 @@ from threetears.evals.analysis.lenses.history import (
     compute_history,
 )
 from threetears.evals.schema.base import EvalBaseModel
-from threetears.evals.kernel.evidence_tiers import JudgedEvidenceTier
+from threetears.evals.kernel.evidence_tiers import JudgedEvidenceTier, JudgeEvidenceTier
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.metrics import GradedBy, is_code_graded
@@ -424,10 +424,10 @@ class RegressionWatch:
                         # judges are tiered as a history of the subject would have read them.
                         if step is None:
                             narrowed = history.narrowed_read_disclosure
-                        elif subject_id is not None and not self._scope_fits(scope_id):
+                        elif subject_id is not None and not _scope_fits(self.host, scope_id):
                             narrowed = "the subject's runs alone"
                         try:
-                            results = self._judged_results(scope_id, subject_id, narrowed=narrowed)
+                            results = _judged_results(self.host, scope_id, subject_id, narrowed=narrowed)
                         except ValidationFailedError as refused:
                             # The judges' tiers are past the read budget: this judged measure is not checked, and the
                             # code-graded measures beside it still are.
@@ -550,36 +550,59 @@ class RegressionWatch:
         except HistoryError as refused:
             raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
 
-    def _scope_fits(self, scope_id: str) -> bool:
-        """Whether the scope's runs promise no more results than the read tier's budget: the test a history makes
-        before it reads the scope whole."""
-        runs = list_runs(self.host, scope_id, include_archived=True)
-        return sum(read_tier.results_estimate(run) for run in runs) <= read_tier.READING_BUDGET
 
-    def _judged_results(self, scope_id: str, subject_id: str | None, *, narrowed: str | None) -> list[ResultView]:
-        """The results a judged step's tiers are read over: the scope's, or, when the history read one subject's runs
-        alone (``narrowed`` is its disclosure), that subject's runs' results, every status and archived ones too."""
-        # Read as readings (``iter_result_readings``): no judged tier reads a result's verbatim fields or its judge's
-        # prose, which a reading leaves out.
-        if narrowed is None or subject_id is None:
-            # The scope the history read whole: its listing's estimate and what its read returned were both within
-            # the read tier's budget, or the history would have read the subject's runs instead (below) or refused.
-            scope: list[ResultView] = list(self.host.storage.iter_result_readings(None, scope_id))
-            return scope
-        runs = list_runs(self.host, scope_id, include_archived=True)
-        subject_runs = [run for run in runs if run.subject_snapshot.subject_id == subject_id]
-        # The subject's runs the history read: held to the budget here too, off the listing above and before any
-        # result is read, so the tiers are bounded by their own read and never by the history's alone. Read run by run,
-        # in the listing's order, as the history read them.
-        budget = read_tier.READING_BUDGET
-        hold_to_read_budget(_JUDGED_TIERS, scope_id, subject_runs, budget=budget, how=_NARROW_THE_JUDGED_TIERS)
-        results: list[ResultView] = list(
-            self.host.storage.iter_result_readings([run.id for run in subject_runs], scope_id)
-        )
-        hold_to_read_budget(
-            _JUDGED_TIERS, scope_id, subject_runs, budget=budget, how=_NARROW_THE_JUDGED_TIERS, returned=len(results)
-        )
-        return results
+def _scope_fits(host: EvalHost, scope_id: str) -> bool:
+    """Whether the scope's runs promise no more results than the read tier's budget: the test a history makes before
+    it reads the scope whole."""
+    runs = list_runs(host, scope_id, include_archived=True)
+    return sum(read_tier.results_estimate(run) for run in runs) <= read_tier.READING_BUDGET
+
+
+def _judged_results(host: EvalHost, scope_id: str, subject_id: str | None, *, narrowed: str | None) -> list[ResultView]:
+    """The results a judged step's tiers are read over: the scope's, or, when the history read one subject's runs
+    alone (``narrowed`` is its disclosure), that subject's runs' results, every status and archived ones too."""
+    # Read as readings (``iter_result_readings``): no judged tier reads a result's verbatim fields or its judge's
+    # prose, which a reading leaves out.
+    if narrowed is None or subject_id is None:
+        # The scope the history read whole: its listing's estimate and what its read returned were both within
+        # the read tier's budget, or the history would have read the subject's runs instead (below) or refused.
+        scope: list[ResultView] = list(host.storage.iter_result_readings(None, scope_id))
+        return scope
+    runs = list_runs(host, scope_id, include_archived=True)
+    subject_runs = [run for run in runs if run.subject_snapshot.subject_id == subject_id]
+    # The subject's runs the history read: held to the budget here too, off the listing above and before any
+    # result is read, so the tiers are bounded by their own read and never by the history's alone. Read run by run,
+    # in the listing's order, as the history read them.
+    budget = read_tier.READING_BUDGET
+    hold_to_read_budget(_JUDGED_TIERS, scope_id, subject_runs, budget=budget, how=_NARROW_THE_JUDGED_TIERS)
+    results: list[ResultView] = list(host.storage.iter_result_readings([run.id for run in subject_runs], scope_id))
+    hold_to_read_budget(
+        _JUDGED_TIERS, scope_id, subject_runs, budget=budget, how=_NARROW_THE_JUDGED_TIERS, returned=len(results)
+    )
+    return results
+
+
+def judge_tiers_read(host: EvalHost, scope_id: str, subject_id: str | None) -> tuple[list[JudgeEvidenceTier], bool]:
+    """Every judge's evidence tier in a scope, read as a watch reads a step over named runs: over the scope's results
+    when its runs fit the read tier's budget, else over ``subject_id``'s runs alone, held to that budget.
+
+    What a schedule's bar verdict on a judged dimension is tiered on, so it is withheld exactly where the watch's
+    alert on the same judges would be.
+
+    :param host: The host whose store is read.
+    :param scope_id: The scope.
+    :param subject_id: The subject the scope narrows to past the budget; None reads the scope whole.
+    :return: The tiers, and whether they were read on the subject's results alone.
+    :raises ValidationFailedError: The subject's runs alone are past the read tier's budget.
+    """
+    narrowed = None if subject_id is None or _scope_fits(host, scope_id) else "the subject's runs alone"
+    results = _judged_results(host, scope_id, subject_id, narrowed=narrowed)
+    tiers = judge_evidence_tiers(
+        judge_agreement(host.storage.query_calibration_ratings(scope_id), results),
+        judge_self_agreement(results),
+        _step_judges(METRIC_COMPOSITE, results),
+    )
+    return tiers, narrowed is not None
 
 
 @dataclass(frozen=True)

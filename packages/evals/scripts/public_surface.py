@@ -670,6 +670,7 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         # Scheduled runs: the declaration a host stores, the ticker its trigger calls, what its sink is handed, and the
         # operations an operator reaches a schedule by (docs/adopting-a-host.md, "Running a schedule unattended").
         "threetears.evals.ops.ScheduleOutcome",
+        "threetears.evals.ops.ScheduleBarVerdict",
         "threetears.evals.ops.ScheduleTicker",
         "threetears.evals.ops.schedule_create",
         "threetears.evals.ops.schedule_pause",
@@ -684,6 +685,7 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.schema.ScheduleCadence",
         "threetears.evals.schema.ScheduleDeclaration",
         "threetears.evals.schema.MeasureThreshold",
+        "threetears.evals.schema.ScheduleBars",
         "threetears.evals.schema.ScheduleWatch",
         "threetears.evals.schema.ScheduledLaunch",
         # What a host's regressions sink is handed: the ticker's `regressions` and a RegressionWatch's `sink` each

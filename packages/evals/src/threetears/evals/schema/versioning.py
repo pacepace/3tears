@@ -1104,7 +1104,14 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   this build does, and does not check the measures in ``thresholds``: a slot it settles raises no alert on them, and
 #:   a settled slot is not read again. Declare ``thresholds`` once every process that ticks runs this build.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 13
+#: - **v17.14** — a schedule may hold its completed runs to its behaviour's registered bars: ``ScheduleDeclaration.bars``
+#:   (``ScheduleBars``: ``fail_on``, the verdicts that fail a run, ``missed`` and ``undecided-bar``; ``behavior``, whose
+#:   registered bars are read; ``window``, the completed runs pooled; default empty, which reads no bar). A v17.13
+#:   ticker reads no bar: a slot it settles hands on no bar verdict, and a settled slot is not read again. A v17.13
+#:   build's edit keeps ``bars`` as stored; one that declares the schedule anew leaves it out, as any declaration not
+#:   stating it does. Declare ``bars`` once every process that ticks runs this build.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 14
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

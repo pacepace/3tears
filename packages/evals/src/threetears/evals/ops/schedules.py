@@ -45,7 +45,12 @@ schedule's previous completed run: its template, case set, judge, simulator, mod
 boundary is checked by a :class:`~threetears.evals.ops.RegressionWatch` built from the schedule's
 :class:`~threetears.evals.schema.ScheduleWatch` against that previous run alone (the schedule's own series: never a
 hand launch or another schedule's run between them), whose alerts reach the host's :class:`RegressionSink`; across a
-boundary nothing is read as a regression, and a schedule's first completed run is compared with nothing. A sink that raises is logged, and changes no record and no later delivery.
+boundary nothing is read as a regression, and a schedule's first completed run is compared with nothing. A schedule
+that states :class:`~threetears.evals.schema.ScheduleBars` has every completed run, after its boundary is decided,
+read against its behaviour's registered bars over its window of completed runs, on its frozen cases
+(:mod:`~threetears.evals.ops.schedule_bars`): one ``bars`` outcome hands on each verdict its ``fail_on`` names and
+each bar it could not check, and a slot whose bars all cleared hands on nothing. A sink that raises is logged, and
+changes no record and no later delivery.
 
 **A hand run of a schedule** (:func:`schedule_run_now`) launches its stored arguments in ``apparatus`` mode: it is
 not a slot, counts toward no day cap and no suspension, and its runs record the schedule beside the mode.
@@ -84,6 +89,12 @@ from threetears.evals.ops.regressions import (
     WatchReading,
 )
 from threetears.evals.ops.runs import LaunchArguments, RunLauncher, run_launch
+from threetears.evals.ops.schedule_bars import (
+    ScheduleBarReading,
+    ScheduleBarVerdict,
+    read_schedule_bars,
+    refuse_unreadable_bars,
+)
 from threetears.evals.run.launch import LaunchSettings
 from threetears.evals.run.launch_job import EvalLaunch
 from threetears.evals.run.resume import counted_spend
@@ -148,7 +159,8 @@ _RUN_ENDINGS: Final[dict[str, FireOutcome]] = {
 }
 
 #: What a sink is handed: every outcome of a slot but ``completed``, a suspension, a boundary a completed run
-#: landed across, and the watched measures a completed run's check could not check (``unwatched``).
+#: landed across, the watched measures a completed run's check could not check (``unwatched``), and the bar verdicts
+#: a completed run's window failed it by or could not decide (``bars``).
 ScheduleOutcomeKind = Literal[
     "failed",
     "lost",
@@ -164,6 +176,7 @@ ScheduleOutcomeKind = Literal[
     "records_reset",
     "unread",
     "unwatched",
+    "bars",
 ]
 
 
@@ -190,6 +203,11 @@ class ScheduleOutcome(EvalBaseModel):
     unchecked: list[UncheckedMeasure] = Field(
         default_factory=list,
         description="For `unwatched`: each watched measure the completed run was not checked on, and why.",
+    )
+    bars: list[ScheduleBarVerdict] = Field(
+        default_factory=list,
+        description="For `bars`: each bar verdict on the completed run's window that `bars.fail_on` names, and each "
+        "bar that could not be checked, with why. A cleared verdict is never here.",
     )
 
 
@@ -390,6 +408,7 @@ def _refuse_figures(host: OpsHost, declaration: ScheduleDeclaration, scope_id: s
             remedy="watch the rubric dimension the measure is read from, by its name, instead",
             details={"measures": judge_graded},
         )
+    refuse_unreadable_bars(declaration, host.eval_host.profile.bars)
     if every := [*named, *own]:
         try:
             RegressionWatch(
@@ -1090,6 +1109,8 @@ class ScheduleTicker:
             await self._mark_reported(settled, delivered)
         elif previous is not None:
             await self._watch(schedule, settled, previous)
+        if outcome == "completed":
+            await self._read_bars(schedule, settled)
         return settled
 
     async def _previous_completed(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> EvalScheduleFire | None:
@@ -1235,6 +1256,64 @@ class ScheduleTicker:
                     unchecked=unchecked,
                 )
             )
+
+    async def _read_bars(self, schedule: EvalSchedule, fire: EvalScheduleFire) -> None:
+        """Read the schedule's bars on its window ending at the completed slot ``fire``, and hand on one ``bars``
+        outcome carrying each verdict its ``fail_on`` names and each bar it could not check; nothing where none is.
+
+        The slot is settled before this runs and a settled slot is never read again, so a read that fails hands on
+        a ``bars`` outcome saying no bar was read for this slot, rather than nothing.
+        """
+        stated = schedule.declaration.bars
+        if not stated.fail_on or stated.behavior is None:
+            return
+        try:
+            reading: ScheduleBarReading = await _off(self.host, read_schedule_bars, self.host.eval_host, schedule, fire)
+        except Exception as failed:  # prawduct:ok-broad-except — the slot is settled; its sink still hears why
+            contain(
+                failed,
+                log=log,
+                what=f"eval.schedule bars of schedule={schedule.id} slot={fire.slot} could not be read; no bar is "
+                "read for this slot",
+                level="error",
+            )
+            await self._deliver(
+                ScheduleOutcome(
+                    scope_id=fire.scope_id,
+                    schedule_id=schedule.id,
+                    schedule_name=schedule.declaration.name,
+                    schedule_version=fire.schedule_version,
+                    slot=fire.slot,
+                    outcome="bars",
+                    reason=f"no bar was read on this run: reading its window failed ({type(failed).__name__}: "
+                    f"{failed}), and a settled slot is not read again",
+                    launch_id=fire.launch_id,
+                    run_ids=list(fire.run_ids),
+                )
+            )
+            return
+        delivered = reading.delivered(stated.fail_on)
+        if not delivered:
+            return
+        await self._deliver(
+            ScheduleOutcome(
+                scope_id=fire.scope_id,
+                schedule_id=schedule.id,
+                schedule_name=schedule.declaration.name,
+                schedule_version=fire.schedule_version,
+                slot=fire.slot,
+                outcome="bars",
+                reason=f"over the window of {len(reading.window)} of {reading.size} completed runs since "
+                f"{reading.start}: "
+                + "; ".join(
+                    f"{verdict.measure} ({verdict.variant_key}) {verdict.outcome}: {verdict.reason}"
+                    for verdict in delivered
+                ),
+                launch_id=fire.launch_id,
+                run_ids=list(fire.run_ids),
+                bars=delivered,
+            )
+        )
 
     def _buildable_watch(
         self,

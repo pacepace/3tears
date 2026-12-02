@@ -23,10 +23,14 @@ a person writes it into a host's registrations, because the registry has no muta
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast, get_args
 
 from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
+from threetears.evals.analysis.bundle.cell_reads import judged_rows_with_nulls
+from threetears.evals.analysis.bundle.measures import measure_collection
+from threetears.evals.analysis.frozen_cases import FrozenCaseReading
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SKEWED_INTERVAL_WITHHELD, bar_seed
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.host.bars import Bar, BarProposal, BarRegistrationError, BarRegistry, no_better_end
@@ -37,7 +41,7 @@ from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 
 if TYPE_CHECKING:
     from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-    from threetears.evals.kernel.analysis_measures import BarVerdict
+    from threetears.evals.kernel.analysis_measures import BarVerdict, MeasureSummary
     from threetears.evals.kernel.campaign import EvalCampaign
     from threetears.evals.kernel.host.eval_host import EvalHost
 
@@ -48,8 +52,8 @@ log = get_logger(__name__)
 class BaselineBarProposals:
     """What a baseline campaign proposes as its behavior's bars, and what it could not propose a bar on.
 
-    :ivar campaign_id: The baseline campaign measured.
-    :ivar behavior: The behavior every proposal governs — the campaign's.
+    :ivar campaign_id: The baseline campaign measured; None for proposals from a schedule's window.
+    :ivar behavior: The behavior every proposal governs — the campaign's, or the one the schedule's bars name.
     :ivar variant_key: The incumbent's variant: the baseline's one cell.
     :ivar proposals: One per measure with a better end that the host declares, in measure-name order, then one
         judged bar per judged dimension, in dimension order. Each carries ``vacuous`` and its ``reason``; nothing
@@ -59,13 +63,19 @@ class BaselineBarProposals:
         observations), and a judged dimension with no interval, or one no judged bar could be registered on
         (a host measure shares its name) or decided on (a claim reading) — and for every declared measure with a
         better end the cell carries no observation of, so each such measure gets either a proposal or a reason.
+    :ivar schedule: The schedule whose window was measured (:func:`propose_bars_on_window`); None for a campaign.
+    :ivar window_run_ids: The window's runs, oldest first; empty for a campaign.
+    :ivar window_size: The runs the schedule's window pools when full; 0 for a campaign.
     """
 
-    campaign_id: str
+    campaign_id: str | None
     behavior: str
     variant_key: str
     proposals: tuple[BarProposal, ...]
     not_proposed: dict[str, str] = field(default_factory=dict)
+    schedule: str | None = None
+    window_run_ids: tuple[str, ...] = ()
+    window_size: int = 0
 
     @property
     def vacuous(self) -> tuple[BarProposal, ...]:
@@ -131,10 +141,48 @@ def propose_bars(
             remedy="propose from a campaign of the incumbent alone",
         )
     (cell,) = bundle.cell_measures
+    proposals, not_proposed = _propose_on_measures(
+        host, campaign.behavior, cell.measures.measures, measured_in=f"campaign {campaign.id}"
+    )
+    judged_proposals, judged_not_proposed = _propose_on_judged(host, campaign, bundle, aspect=aspect)
+    proposals.extend(judged_proposals)
+    for dimension, why in judged_not_proposed.items():
+        # A dimension a host measure is named after answers beside the measure, under the one name both carry.
+        not_proposed[dimension] = f"{not_proposed[dimension]}; {why}" if dimension in not_proposed else why
+    log.info(
+        "eval.propose_bars campaign=%s scope=%s behavior=%s proposed=%d vacuous=%d not_proposed=%d",
+        campaign.id,
+        scope_id,
+        campaign.behavior,
+        len(proposals),
+        sum(1 for proposal in proposals if proposal.vacuous),
+        len(not_proposed),
+    )
+    return BaselineBarProposals(
+        campaign_id=campaign.id,
+        behavior=campaign.behavior,
+        variant_key=cell.variant_key,
+        proposals=tuple(proposals),
+        not_proposed=not_proposed,
+    )
+
+
+def _propose_on_measures(
+    host: EvalHost, behavior: str, summaries: Sequence[MeasureSummary], *, measured_in: str
+) -> tuple[list[BarProposal], dict[str, str]]:
+    """Propose a bar on each declared measure with a better end the incumbent's summaries seed, or say why none.
+
+    :param host: The host whose measures and bars this reads.
+    :param behavior: The behavior the proposals govern.
+    :param summaries: The incumbent's measure summaries, each over its own population.
+    :param measured_in: Where the incumbent was measured, as a rationale names it.
+    :return: The proposals, in summary order, and ``{measure: why}`` for each declared measure with a better end
+        none was proposed on, and each summary of a measure the host does not declare or that has no better end.
+    """
     measures = host.profile.measures
     proposals: list[BarProposal] = []
     not_proposed: dict[str, str] = {}
-    for summary in cell.measures.measures:
+    for summary in summaries:
         descriptor = measures.get(summary.name)
         if descriptor is None:
             not_proposed[summary.name] = "this host does not declare it, so no registered bar could ever be read on it"
@@ -158,12 +206,12 @@ def propose_bars(
         seed = bar_seed(summary.mean, (summary.ci_low, summary.ci_high), higher_is_better=higher_is_better)
         proposals.append(
             host.profile.bars.propose(
-                behavior=campaign.behavior,
+                behavior=behavior,
                 measure=summary.name,
                 observed=seed,
                 measures=measures,
                 rationale=(
-                    f"the incumbent's measured baseline in campaign {campaign.id}: a mean of "
+                    f"the incumbent's measured baseline in {measured_in}: a mean of "
                     f"{format_number(summary.mean)} over {summary.n} observations of {summary.n_independent} "
                     f"cases, moved √2 − 1 of the way to the {'low' if higher_is_better else 'high'} end of its "
                     f"{spell_share(INTERVAL_LEVEL)} interval "
@@ -173,34 +221,157 @@ def propose_bars(
                 ),
             )
         )
-    measured = {summary.name for summary in cell.measures.measures}
+    measured = {summary.name for summary in summaries}
     for name in measures.names:
         descriptor = measures.get(name)
         if name not in measured and descriptor is not None and no_better_end(descriptor) is None:
             not_proposed[name] = (
                 "the baseline's cell carries no observation of it, so there is no measurement to seed a threshold from"
             )
-    judged_proposals, judged_not_proposed = _propose_on_judged(host, campaign, bundle, aspect=aspect)
+    return proposals, not_proposed
+
+
+def propose_bars_on_window(
+    host: EvalHost,
+    *,
+    behavior: str,
+    schedule: str,
+    reading: FrozenCaseReading,
+    window_run_ids: Sequence[str],
+    window_size: int,
+) -> BaselineBarProposals:
+    """Propose a bar on every measure and judged dimension a schedule's window measured, read on its frozen cases.
+
+    A bar meant to gate a schedule is read on the schedule's window, each pooled result its own case
+    (:mod:`~threetears.evals.analysis.frozen_cases`), so it is seeded on that same reading: :func:`bar_seed` on the
+    window's interval, as :func:`propose_bars` seeds on a campaign's. Seeded on a campaign's case-clustered interval
+    instead (a half-width of 0.16 to 0.23 on a rate near 0.8 over ten cases), a bar sits so low that a 15-point drop
+    is caught about a third of the time; seeded on a full default window, about 80% of the time, at a false-alarm
+    rate under 5% (``tests/test_schedule_bars.py`` pins both by seeded simulation).
+
+    Every other rule is :func:`propose_bars`': a measure's summary over the arm's non-faulted results, a judged
+    dimension's reading off its bar adjudication, vacuity flagged, nothing registered, and one arm only.
+
+    :param host: The host whose measures and bars this reads.
+    :param behavior: The behavior the proposed bars are registered under: the one the schedule's bars name.
+    :param schedule: The schedule's name, as each rationale names it.
+    :param reading: The window's results, prepared and relabelled (:func:`~threetears.evals.analysis.frozen_cases.frozen_case_reading`).
+    :param window_run_ids: The window's runs, oldest first.
+    :param window_size: How many completed runs the window pools when full.
+    :return: The proposals, and every reading none could be proposed on, with why.
+    :raises ValidationFailedError: The window holds no arm, or more than one: which of several is the incumbent is a
+        person's choice.
+    """
+    if len(reading.results_by_cell) != 1:
+        raise ValidationFailedError(
+            f"schedule {schedule!r}'s window holds {len(reading.results_by_cell)} arms, and a bar is proposed from one "
+            "configuration — which of several is the incumbent is the choice a proposal leaves to a person",
+            details={"schedule": schedule, "arms": [key[0] for key in reading.results_by_cell]},
+            remedy="propose from a schedule of the incumbent's arm alone, or from a campaign of it",
+        )
+    (((variant_key, _), members),) = reading.results_by_cell.items()
+    measured_in = (
+        f"schedule {schedule}'s window of {len(window_run_ids)} of {window_size} completed runs, each result read as "
+        "its own case"
+    )
+    summaries = measure_collection(members, profile=host.profile, undeclared="scored").measures
+    proposals, not_proposed = _propose_on_measures(host, behavior, summaries, measured_in=measured_in)
+    judged_proposals, judged_not_proposed = _propose_on_window_judged(host, behavior, reading, measured_in=measured_in)
     proposals.extend(judged_proposals)
     for dimension, why in judged_not_proposed.items():
-        # A dimension a host measure is named after answers beside the measure, under the one name both carry.
         not_proposed[dimension] = f"{not_proposed[dimension]}; {why}" if dimension in not_proposed else why
     log.info(
-        "eval.propose_bars campaign=%s scope=%s behavior=%s proposed=%d vacuous=%d not_proposed=%d",
-        campaign.id,
-        scope_id,
-        campaign.behavior,
+        "eval.propose_bars schedule=%s behavior=%s window=%d/%d proposed=%d vacuous=%d not_proposed=%d",
+        schedule,
+        behavior,
+        len(window_run_ids),
+        window_size,
         len(proposals),
         sum(1 for proposal in proposals if proposal.vacuous),
         len(not_proposed),
     )
     return BaselineBarProposals(
-        campaign_id=campaign.id,
-        behavior=campaign.behavior,
-        variant_key=cell.variant_key,
+        campaign_id=None,
+        behavior=behavior,
+        variant_key=variant_key,
         proposals=tuple(proposals),
         not_proposed=not_proposed,
+        schedule=schedule,
+        window_run_ids=tuple(window_run_ids),
+        window_size=window_size,
     )
+
+
+def _propose_on_window_judged(
+    host: EvalHost, behavior: str, reading: FrozenCaseReading, *, measured_in: str
+) -> tuple[list[BarProposal], dict[str, str]]:
+    """Propose a bar on each judged dimension a window's one arm was scored on, seeded on the reading a bar on it is
+    adjudicated by, or say why none.
+
+    Read by adjudicating a probe bar on every such dimension (:func:`_probe`) under a profile of this call's alone: a
+    verdict's mean and interval do not depend on its threshold.
+    """
+    measures = host.profile.measures
+    scales: dict[str, RubricScale] = {
+        dimension: record.rubric_scale
+        for dimension, record in judged_rows_with_nulls(reading.records)
+        if record.rubric_scale is not None
+    }
+    not_proposed: dict[str, str] = {}
+    candidates: list[str] = []
+    for dimension in sorted(scales):
+        try:
+            BarRegistry((_probe(behavior, dimension),)).validate_against(measures)
+        except BarRegistrationError as refused:
+            not_proposed[dimension] = f"a bar on it as a judged dimension could never be registered: {refused}"
+            continue
+        candidates.append(dimension)
+    if not candidates:
+        return [], not_proposed
+    probed = replace(
+        host.profile,
+        bars=BarRegistry(
+            tuple(_probe(behavior, dimension) for dimension in candidates),
+            pass_thresholds=host.profile.bars.pass_thresholds,
+        ),
+    )
+    adjudicated = {
+        adjudication.measure_id: adjudication
+        for adjudication in reading.adjudications(behavior, tiers=[], profile=probed)
+    }
+    proposals: list[BarProposal] = []
+    for dimension in candidates:
+        adjudication = adjudicated[dimension]
+        if adjudication.state != "adjudicated":
+            not_proposed[dimension] = adjudication.reason or f"no bar on it is adjudicated ({adjudication.state})"
+            continue
+        (verdict,) = adjudication.verdicts
+        if verdict.value is None or verdict.ci_low is None or verdict.ci_high is None:
+            not_proposed[dimension] = (
+                f"it was scored {verdict.n} time(s), and a single score has no interval to seed a threshold from — "
+                "nothing would account for the seed's own error"
+            )
+            continue
+        scale = scales[dimension]
+        seed = bar_seed(verdict.value, (verdict.ci_low, verdict.ci_high), higher_is_better=True)
+        proposals.append(
+            host.profile.bars.propose(
+                behavior=behavior,
+                measure=dimension,
+                observed=seed,
+                measures=measures,
+                scale=scale,
+                rationale=(
+                    f"the incumbent's judged baseline in {measured_in}: "
+                    f"{'a pass rate' if scale == 'pass_fail' else 'a mean 1-5 score'} of "
+                    f"{format_number(verdict.value)} over {verdict.n} scores, moved √2 − 1 of the way to the low end "
+                    f"of its {spell_share(INTERVAL_LEVEL)} interval ({format_number(verdict.ci_low)}) to "
+                    f"{format_number(seed)}, so its own measurement error misses an unchanged incumbent only at the "
+                    "interval's nominal rate"
+                ),
+            )
+        )
+    return proposals, not_proposed
 
 
 #: The threshold a probe bar is registered at. Never read: a proposal reads only the probe's verdict's mean and
@@ -349,4 +520,4 @@ def _rubric_scale(dimension: str, value_range: tuple[float, float] | None) -> Ru
     raise ValueError(f"judged dimension {dimension!r} is stated on {value_range}, which is no rubric scale's range")
 
 
-__all__ = ["BaselineBarProposals", "propose_bars"]
+__all__ = ["BaselineBarProposals", "propose_bars", "propose_bars_on_window"]

@@ -147,6 +147,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`RubricProposal`** · model · The validated DRAFT the rubric proposer returns for operator review.
 - **`RubricScore`** · model · Outcome of one rubric judge dimension.
 - **`RunDisclosure`** · model · What the launching host discloses about the launch a run came from: the machine, its load, how it measures.
+- **`ScheduleBars`** · *host contract* · model · The bars a completed scheduled run is held to, and which of their verdicts fail it.
 - **`ScheduleCadence`** · *host contract* · model · When a schedule is due.
 - **`ScheduleDeclaration`** · *host contract* · model · What a person declares of a schedule: everything but its version and state.
 - **`ScheduledLaunch`** · *host contract* · model · The one launch a schedule makes: `LaunchArguments`' fields a fixed suite keeps.
@@ -223,7 +224,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`DURABLE_DOC_TYPES`** · constant (frozenset) · What people author, by `doc_type`: the `durable` entries of `DOC_TYPE_FACTS`, derived as `CORE_DOC_TYPES` is.
 - **`DURABLE_SCHEMA_MINOR`** · *host contract* · constant (int) · The durable minor this build writes within `DURABLE_SCHEMA_VERSION`, under the core's minor rules.
-  <br>`= 13`
+  <br>`= 14`
 - **`DURABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The durable version this build writes.
   <br>`= 17`
 - **`EVAL_DOC_TYPES`** · constant (tuple) · Every `doc_type` the engine writes — the set the operator wipe sweeps.
@@ -904,6 +905,7 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`RunLauncher`** · protocol · What starts a launch from its arguments: `run_launch`, which a `ScheduleTicker` calls unless it is built with another (a host's test hands it the kit's `RecordingLauncher`, which launches nothing).
 - **`RunLine`** · model · One run, as a listing shows it.
 - **`RunListing`** · model · One page of a scope's runs, newest first by created_at and id.
+- **`ScheduleBarVerdict`** · *host contract* · model · One registered bar read on one arm of a schedule's window: the bar, the reading, and what it came to.
 - **`ScheduleOutcome`** · *host contract* · model · One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
 - **`ScheduleTick`** · model · What one tick did: each slot record it wrote or moved, and each schedule it suspended.
 - **`ScheduleTicker`** · *host contract* · dataclass · The one entry point a host's trigger calls: `tick` decides and launches whatever is due.
@@ -1586,7 +1588,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `analyses_undescribable` | `read` | — | List the scope's analyses holding an arm whose levels this build cannot describe. |
 | `report_read` | `read` | `campaign_id`, `format?`, `trials?`, `static?`, `report_doc_id?`, `include_sessions?` | Read a campaign's report — its analysis, else its evidence alone — as Markdown, JSON or HTML. |
 | `analyst_gaps_list` | `read` | `since?` | List the capability gaps analysts noted, and code's notices, grouped and ranked as issue text. |
-| `bars_propose` | `read` | `campaign_id` | Propose bars from a single-cell baseline campaign's measured incumbent; registers nothing. |
+| `bars_propose` | `read` | `campaign_id?`, `schedule?` | Propose bars from a single-cell baseline campaign's or a schedule's measured incumbent; registers nothing. |
 | `writer_template_create` | `write` | `template_name`, `intent` | Write a report writer template, its scoring rubric seeded from the editor rubric this build ships. |
 | `writer_case_mint` | `write` | `template_id`, `campaign_id?`, `analysis_id?`, `snapshot_id?`, `withhold?`, `skill?`, `group?`, `stratum?`, `dev_set?`, `held_out_set?`, `held_out_fraction?` | Freeze a campaign's report evidence into a writer case, listed in its side's dev or held-out set. |
 | `writer_promotion` | `read` | `campaign_id`, `candidate`, `pairwise_job?` | Read whether a report writer campaign's candidate arm should replace its control. |
@@ -1673,8 +1675,9 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `campaign_behavior` | `string` | What the sweep's campaign measures. |
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
-| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `bars_propose`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `bars_propose`) | `string` or `null` | The baseline campaign, as campaigns_list names it; or name schedule instead. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
 | `candidate` (on `writer_promotion`, `writer_pairwise`) | `string` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate` (on `blind_read_create`) | `string` or `null` | The candidate arm, by its label or its variant key; never the control. |
@@ -1797,6 +1800,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `sample_fraction` | `number` | The share of the run's judged results the second judge is asked about. |
 | `sample_seed` | `integer` | The seed the share is drawn with; the same seed draws the same results. |
 | `scenario` | `string` or `null` | The scenario the judge reads as what the case asks; omitted reads the criterion template's intent, as its runs' judge does. |
+| `schedule` | `string` or `null` | A schedule whose latest window of completed runs is the baseline, by its name; or name campaign_id instead. |
 | `score` | `integer` | The score, on the dimension's scale: 1-5, or 1 (pass) / 0 (fail). |
 | `second_judge_config_ids` | `object` or `null` | dim -> the versioned judge config whose prompt asks the second judge for that dim; omitted for the prompts the run recorded. A dim absent from a map given is asked with the built-in prompt. |
 | `second_judge_model` | `string` | The model the second judge sends every judged dimension to. |

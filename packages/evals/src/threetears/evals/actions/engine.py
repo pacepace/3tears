@@ -646,6 +646,20 @@ class CampaignParams(EvalBaseModel):
     campaign_id: CampaignId
 
 
+class BarsProposeParams(EvalBaseModel):
+    """``bars_propose``: one baseline, a campaign or a schedule's window."""
+
+    campaign_id: CampaignId | None = Field(
+        default=None, description="The baseline campaign, as campaigns_list names it; or name schedule instead."
+    )
+    schedule: str | None = Field(
+        default=None,
+        min_length=1,
+        description="A schedule whose latest window of completed runs is the baseline, by its name; or name "
+        "campaign_id instead.",
+    )
+
+
 class AnalysisArchiveParams(EvalBaseModel):
     """``analysis_archive``."""
 
@@ -1480,9 +1494,15 @@ async def _analyst_gaps_list(host: OpsHost, caller: Caller, params: AnalystGapsL
     return await analyst_gaps_list(host, caller.scope_id, since=since)
 
 
-async def _bars_propose(host: OpsHost, caller: Caller, params: CampaignParams) -> BarProposals:
+async def _bars_propose(host: OpsHost, caller: Caller, params: BarsProposeParams) -> BarProposals:
     eval_host = host.eval_host
-    return await run_blocking(eval_host.blocking_executor, bars_propose, eval_host, params.campaign_id, caller.scope_id)
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(bars_propose, schedule=params.schedule),
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+    )
 
 
 async def _judge_template_create(host: OpsHost, caller: Caller, params: JudgeTemplateCreateParams) -> TemplateLine:
@@ -2906,10 +2926,11 @@ def _engine_actions() -> tuple[Action, ...]:
         ),
         Action(
             name="bars_propose",
-            summary="Propose bars from a single-cell baseline campaign's measured incumbent; registers nothing.",
+            summary="Propose bars from a single-cell baseline campaign's or a schedule's measured incumbent; registers "
+            "nothing.",
             workflow=ANALYSE,
             permission="read",
-            params=CampaignParams,
+            params=BarsProposeParams,
             result=BarProposals,
             handler=_bars_propose,
             render=bar_proposals_text,
@@ -2920,7 +2941,10 @@ def _engine_actions() -> tuple[Action, ...]:
                 "seeded from the incumbent's measured interval. A proposal nothing could fail is flagged "
                 "vacuous with why; every reading nothing could be proposed on is named with why. Nothing is "
                 "registered: a person adopts a bar by writing it into the host's registrations. A campaign of more "
-                "than one cell is refused, since which arm is the incumbent is a person's choice."
+                "than one cell is refused, since which arm is the incumbent is a person's choice. Name schedule "
+                "instead of campaign_id to seed bars that gate that schedule: its latest window of completed runs is "
+                "read on its frozen cases, each result its own case, as its bars are read, and the proposals go under "
+                "the behaviour its bars name; a window of more than one arm is refused the same way."
             ),
         ),
         Action(

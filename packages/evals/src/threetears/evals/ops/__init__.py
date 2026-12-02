@@ -26,7 +26,8 @@ and its siblings) beside them, so a command line and an agent read one rendering
 regression on the step into it to the host's :class:`RegressionSink` (a :class:`RegressionAlert` each).
 A schedule (:func:`schedule_create`) is one launch a host's trigger re-runs unattended: the trigger calls
 :meth:`ScheduleTicker.tick`, which decides and launches whatever is due, holds the day's cap, suspends a stuck schedule,
-and hands every outcome other than completed to the host's :class:`ScheduleSink` (a :class:`ScheduleOutcome` each).
+and hands every outcome other than completed to the host's :class:`ScheduleSink` (a :class:`ScheduleOutcome` each),
+a completed run's bar verdicts among them (a :class:`ScheduleBarVerdict` each).
 It launches through :func:`run_launch` unless it is built with another :class:`RunLauncher`.
 :func:`spend_by_mode` totals a scope's recorded spend by the mode each launch stated.
 :func:`scope_out_of_run_spend` reads the out-of-run ledger — the spend no run's results carry — into an
@@ -189,6 +190,7 @@ from threetears.evals.ops.regressions import (
     UncheckedMeasure,
     WatchReading,
 )
+from threetears.evals.ops.schedule_bars import ScheduleBarVerdict
 from threetears.evals.ops.schedules import (
     ScheduleOutcome,
     ScheduleOutcomeKind,
@@ -329,6 +331,7 @@ __all__ = [
     "RegressionAlert",
     "RegressionSink",
     "RegressionWatch",
+    "ScheduleBarVerdict",
     "ScheduleOutcome",
     "ScheduleOutcomeKind",
     "ScheduleSink",
