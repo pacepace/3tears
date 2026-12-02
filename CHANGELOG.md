@@ -13,8 +13,8 @@ packages (bumped in lock-step).
 **Fixed:** a copy's reload or start from the volume could read a full whose parts the writer's fold swept under it: the
 sweep (`volume_fulls.deletable_full_files`) kept only the current manifest and the one before it, and during a back fill
 a manifest lived 5-10 s while a reload of one table read its parts for ~25 s (cobalt prod 2026-12-02 10:50-10:52 UTC:
-three reloads of lsf_feed_why failed on `FileNotFoundError`). Now a copy names the manifest it reads in its beat
-(`CopyBeat.fulls`, `CopyBeats.pin_full` / `unpin_full`) and the fold keeps every file a pinned manifest names
+three reloads of lsf_feed_why failed on `FileNotFoundError`). Now a copy (`CopyFollower`) names the manifest it reads in
+its beat (`CopyBeat.fulls`, `CopyBeats.pin_full` / `unpin_full`) and the fold keeps every file a pinned manifest names
 (`deletable_full_files(pinned=)`, read once a round through `CopyPositions.pinned_fulls`); a gone copy's pins go with
 its beat (the existing stale-beat recovery), never by a timer. A round whose read of the beats fails deletes no full file
 (`delta_fold_full_deletes_kept_total`). Bound: at most one full's bytes per pinned manifest. Rolling: a beat without
@@ -65,8 +65,8 @@ and `calls-whole-read` through, and the codebase holds the one, the empty-table 
 **Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
 (layout `store-1`: one state, key order, column tokens stamped); its manifest entry carries `layout` and
 `part`. A copy's start takes such a file as its part as it is: one byte copy volume to store (`WriteStep.copy`, hashed as
-it passes), no read, no settle, no re-cut. Counted by `parts_adopted` on `copy applied a change`. Additive: a manifest
-part without `layout` loads as before, and a copy older than this ignores the new fields. `DeltaFolds` writes the layout
+it passes), no read, no settle, no re-cut. Counted by `parts_adopted` on `copy applied a change`
+(`shared_copy.apply_job`'s outcome, `adopted`). Additive: a manifest part without `layout` loads as before, and a copy older than this ignores the new fields. `DeltaFolds` writes the layout
 for every scoped table.
 
 ### core: a per-run table's full is written cut into run-range pieces, newest first; a copy serves them as cut
