@@ -46,7 +46,12 @@ from threetears.core.keyed import Fragment, Sort, inline_l1, run_inline
 from threetears.core.collections.tier_reads import ReadTier, record_tier_read
 from threetears.core.collections.bypassing_write import BypassingWrite
 from threetears.core.collections.caller_transaction import CallerTransaction, outcome_known, shared_advance_for
-from threetears.core.collections.delta_files import DeltaFileRefusedError, TableDelta, entity_key_batch
+from threetears.core.collections.delta_files import (
+    DeltaFileRefusedError,
+    TableDelta,
+    entity_key_batch,
+    packed_entity_keys,
+)
 from threetears.core.collections.invalidation_rows import invalidation_batches
 from threetears.core.collections.epoch_change import (
     EPOCH_CHANGE_MAX_AGE,
@@ -2697,6 +2702,26 @@ class BaseCollection(ABC, Generic[EntityT]):
         """
         return tuple(key_text(value) for value in self.normalize_pk(entity_id))
 
+    async def evict_many_from_cache(self, entity_ids: Sequence[Any]) -> bool:
+        """remove many rows from the L1 cache only, in one eviction: :meth:`evict_from_cache_sync` for every key at
+        once.
+
+        The receiving half of a commit's many keys (an epoch's delta file, a peer's broadcast of many rows,
+        :meth:`CollectionRegistry._evict_collection_keys`): every key reaches the fence before the one delete, so a read
+        in flight caches nothing the eviction overtook; from :attr:`L1_EVICT_OFF_LOOP_KEYS` keys the work runs on
+        threads (:meth:`_evict_l1_many_off_loop`). Why: a key at a time cost the serving process a Python call chain a
+        key (707,699 over a 12-run LSF load, reports evidence-2026-12-01-lsf-load).
+
+        :param entity_ids: pk values (single-pk) or tuples of pk values in declared order
+        :ptype entity_ids: Sequence[Any]
+        :return: ``True`` when L1 was present and the rows (if any) were deleted; ``False`` when L1 is absent
+        :rtype: bool
+        """
+        if self._l1 is None:
+            return False
+        await self._evict_l1_many_off_loop(entity_ids)
+        return True
+
     def _l1_holding_table(self) -> Any:
         """this collection's L1, while it holds the collection's table; ``None`` until then.
 
@@ -2805,9 +2830,17 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: nothing
         :rtype: None
         """
-        fence_keys = await asyncio.to_thread(self._packed_fence_keys, entity_ids, asyncio.get_running_loop())
-        # every key fenced at once (no await): one change recorded, its keys one packed batch, none walked
-        self._l1_fence.changed_many(fence_keys, len(entity_ids))
+        fence = self._l1_fence
+        if fence.watched:
+            fence_keys = await asyncio.to_thread(self._packed_fence_keys, entity_ids, asyncio.get_running_loop())
+            # every key fenced at once (no await): one change recorded, its keys one packed batch, none walked
+            fence.changed_many(fence_keys, len(entity_ids))
+        else:
+            # nothing held to be overtaken, checked and counted with no await between: the count is all a change
+            # leaves (L1Fence._record), so no key's text is made. Why: made anyway, a key's text a key twice a write
+            # (the save's eviction, then the settle's) was 1.44 M _fence_key calls and 11 s of the serving process's
+            # CPU in a 12-run LSF load of 722,000 rows (reports evidence-2026-12-01-lsf-load)
+            fence.changed_many(packed_keys.NO_KEYS, len(entity_ids))
         try:
             l1 = self._l1_holding_table()
             if l1 is not None:
@@ -2862,6 +2895,11 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: the keys' packed batch
         :rtype: str
         """
+        # made in Arrow where every key is text or an integer (a key a Python call cost 11 s over a 722,000-row LSF load,
+        # reports evidence-2026-12-01-lsf-load); a key at a time for any other, exactly as before
+        batch = packed_entity_keys(entity_ids, len(self.primary_key_columns))
+        if batch is not None:
+            return batch
         turns = LoopTurns(loop)
         texts = [packed_keys.key_text(self._fence_key(entity_id)) for entity_id in stepped(entity_ids, turns)]
         return packed_keys.packed(texts)
@@ -3572,6 +3610,17 @@ class BaseCollection(ABC, Generic[EntityT]):
                 entity_id=entity_id,
             )
             return False
+
+    def evicts_l2(self) -> bool:
+        """whether :meth:`delete_l2_entry` may delete anything here, asked once for many keys: a collection with no L3,
+        an L2-first one, or one given no NATS client (whose L2 bucket :meth:`_ensure_kv` resolves to none) deletes
+        none, so a receiver of many keys makes no key's call. Exactly the conditions under which
+        :meth:`delete_l2_entry` returns before any I/O; with a client, each key's call runs as it always has.
+
+        :return: ``True`` when a key's entry may be held
+        :rtype: bool
+        """
+        return self.l3_pool is not None and not self.writes_l2_first and self._nats_client is not None
 
     async def delete_l2_entry(self, entity_id: Any) -> bool:
         """evict this pod's OWN scoped L2 entry for one pk, when one exists.

@@ -105,6 +105,29 @@ WHY the sign, not a column: the mark is the ``pending`` the partial index alread
 scopes (a commit's, a reader's change) reads the withheld ones with no new column, index or migration on the owners'
 tables; a positive ``pending`` is a touch, as ever.
 
+**A write begun withheld** (``begin(lane=..., withheld=True)``; reports, Pace 2026-12-01: publish switches whole
+states, never partial; stale is fine, missing or partial is not). A write whose rows land over many transactions (an LSF
+update's pages and file loads, each committed as it goes) leaves rows part way if its writer dies. An abandon commits
+what a write left, and the lane's next commit moves every scope its marks hold, so either would publish them. A write
+begun withheld marks its lane's record so (``pending`` set to its version negated, where a write begun without it sets
+its version), and then:
+
+- *its own commit* moves every scope it touched, as any commit does;
+- *an abandon of it* withholds every scope its lane's marks hold (each mark's ``pending`` set to the version negated,
+  the mark a commit's withhold leaves) and then commits it, so it moves no scope: readers keep what they hold;
+- *a later begin of its lane*, superseding it while it is still in progress (its writer gone, the lease taken by the
+  next writer before any reader abandoned it), withholds the same marks first, so the next commit moves only the scopes
+  that write touches again.
+
+- *a load of it still landing* after that (a hub's ``load_files`` request in flight when its pod died: a load's touch
+  has no fence) marks its scopes withheld too (``ddl.row_epoch.touch_lane_marks``), and a lane's commit leaves
+  withheld any mark still pending by such a write (one whose touch raced the withhold), never moving it.
+
+A scope so withheld moves once a later write touches it and commits, as one a commit withheld does. Lanes only: the
+default lane's record is :data:`WHOLE`, the data's version, whose ``pending`` no reader reads. A write begun without it
+sends the statements it always sent; WHY on the record and not in the process: the abandon runs in a reader, and the
+begin that supersedes runs in the next writer, neither of which began the write.
+
 **Lanes: two kinds of write by one writer, each its own write in progress** (Pace 2026-11-28). One write in progress a
 table made the ENR pod's two sides take turns: a 15k-row AP upload waited ~60 s for a concurrent LSF load's commit
 (local replay, 2026-11-28), and LSF pages were cut at every AP commit. A writer that declares lanes
@@ -414,6 +437,25 @@ def scope_epochs_schema(name: str = SCOPE_EPOCHS_TABLE) -> TableSchema:
                 ),
                 plan_test=f"{_PLANS}::test_the_pending_scopes_are_read_through_their_partial_index",
                 reason="the scopes a write touched and no commit moved, a few hundred among tens of thousands",
+            ),
+            # WHY (Pace 2026-12-01, 0.96.2): a lane's pending marks are a range of its key prefix,
+            # ``*lane:<name>|``, compared in code points (``COLLATE "C"``: a linguistic collation orders the marks
+            # apart from the prefix's bound, 2026-11-28). The index above is in the database's collation, so it cannot
+            # seek that range: a lane commit's read of its marks, and a lane load's check for its write's withheld
+            # marks (the late-load fence, ``ddl.row_epoch._lane_touch_sql``), filtered every pending row. The same
+            # partial rows, C-ordered, seek it. A new name beside the old, never the old redefined: a data-space
+            # upgrade adds an index online and drops one only for a cover of the same collation, so the old stays.
+            # The purpose names the fence's read; a lane commit's (``_pending_rows``, a keyset page whose range is a
+            # run-time fragment) plans through it too, which the plan test holds
+            Index(
+                f"{name}_pending_c",
+                "scope",
+                where=_PENDING,
+                asc="scope",
+                collate={"scope": "C"},
+                purpose="packages/core/src/threetears/core/ddl/row_epoch.py::_lane_touch_sql",
+                plan_test=f"{_PLANS}::test_a_lane_s_pending_marks_are_read_through_their_c_ordered_index",
+                reason="a lane's pending marks, a code-point range of its key prefix among every pending scope",
             ),
             # WHY (d1, 2026-11-14): a reader's read of a change finds the scopes moved past the version it last
             # read. Without this index that is every scope's row read for the few a commit moved (the copy follower
@@ -961,16 +1003,23 @@ class ScopeEpochs:
                     conn,
                     self.table_name,
                     by={"scope": WHOLE if lane is None else _lane_record(lane)},
-                    columns=("writing",),
+                    columns=("writing",) if lane is None else ("writing", "pending"),
                     records=True,
                     lock=Lock.UPDATE_NOWAIT,
                 )
                 if row is not None and row["writing"] is not None and int(row["writing"]) == version:
-                    log.warning(
-                        "a write in progress is abandoned: its writer's lease is free, so no writer writes it; the "
-                        "scopes it touched move to its version, and its writer, should it come back, is refused",
-                        extra={"extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}},
-                    )
+                    if lane is not None and _begun_withheld(row) == version:
+                        # begun withheld (the module's "A write begun withheld"): every scope it touched stays
+                        # withheld, and the commit below moves none of them
+                        await self._withhold_left(version, lane, conn=conn, why="abandoned")
+                    else:
+                        log.warning(
+                            "a write in progress is abandoned: its writer's lease is free, so no writer writes it; the "
+                            "scopes it touched move to its version, and its writer, should it come back, is refused",
+                            extra={
+                                "extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}
+                            },
+                        )
                     await self.commit(version, (), conn=conn, lane=lane)
                     abandoned = True
         except asyncpg.exceptions.LockNotAvailableError:
@@ -981,7 +1030,7 @@ class ScopeEpochs:
             )
         return abandoned
 
-    async def begin(self, *, conn: Any, lane: str | None = None) -> int:
+    async def begin(self, *, conn: Any, lane: str | None = None, withheld: bool = False) -> int:
         """take the next version for a write, and record the write as in progress.
 
         Under the row's lock, taken without waiting: a ``begin`` racing another, or behind a data
@@ -999,23 +1048,35 @@ class ScopeEpochs:
         :ptype conn: Any
         :param lane: the lane, as this writer declared it; None for the default lane
         :ptype lane: str | None
+        :param withheld: begin the write withheld (the module's "A write begun withheld"): its scopes move only at its
+            own commit, never at an abandon of it or at the commit of a later write that supersedes it
+        :ptype withheld: bool
         :return: the write's version
         :rtype: int
         :raises EpochRecordBusyError: when a data transaction of an earlier write (of the lane), or a racing
             ``begin``, holds its record (refused at once, never waited on)
-        :raises ValueError: when ``lane`` is not one this writer declared
+        :raises ValueError: when ``lane`` is not one this writer declared, or a write of the default lane is begun
+            withheld
         :raises _LanesNeedIssuedError: when the table lacks the lanes' ``issued`` column
         """
         if lane is not None and lane not in self._lanes:
             raise ValueError(f"lane {lane!r} was not declared (ScopeEpochs(lanes=...) declares {sorted(self._lanes)})")
+        if withheld and lane is None:
+            raise ValueError("a write begun withheld names its lane: the default lane's record holds no mark of it")
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.begin")
         await self._bound_idle(conn)
         record = WHOLE if lane is None else _lane_record(lane)
         try:
             # the record's lock, taken without waiting: a data transaction left open by a stale writer
-            # holds it, and waiting on it would stall this write for as long as that one hangs
-            await read_row(
-                conn, self.table_name, by={"scope": record}, columns=("writing",), records=True, lock=Lock.UPDATE_NOWAIT
+            # holds it, and waiting on it would stall this write for as long as that one hangs. A lane's record also
+            # says whether the write it supersedes was begun withheld (the module's "A write begun withheld")
+            held = await read_row(
+                conn,
+                self.table_name,
+                by={"scope": record},
+                columns=("writing",) if lane is None else ("writing", "pending"),
+                records=True,
+                lock=Lock.UPDATE_NOWAIT,
             )
         except asyncpg.exceptions.LockNotAvailableError as exc:
             # the one type a refused NOWAIT arrives as, on a direct pool and through the L3 broker alike
@@ -1023,6 +1084,9 @@ class ScopeEpochs:
                 f"{self._collection.table_name}: a data transaction of an earlier write, or a racing begin, "
                 f"holds the version row{'' if lane is None else f' of lane {lane}'}; no write may begin until it ends"
             ) from exc
+        superseded = _begun_withheld(held)
+        if lane is not None and superseded is not None:
+            await self._withhold_left(superseded, lane, conn=conn, why="superseded")
         if lane is None and not self._laned():
             row = await conn.fetchrow(
                 f"INSERT INTO {self._table} (scope, epoch, writing, date_created, date_updated) "  # noqa: S608 - the owner's table name
@@ -1034,7 +1098,7 @@ class ScopeEpochs:
             )
             version = int(row["writing"])
         else:
-            version, settled = await self._issue(lane, conn=conn)
+            version, settled = await self._issue(lane, conn=conn, withheld=withheld)
             row = {"last_epoch": settled}
         transaction.enroll(self._collection, WHOLE)
         if lane is not None:
@@ -1043,11 +1107,18 @@ class ScopeEpochs:
         await self._observe_last_epochs(row["last_epoch"], conn=conn, lane=lane)
         log.info(
             "write begun",
-            extra={"extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}},
+            extra={
+                "extra_data": {
+                    "table": self._collection.table_name,
+                    "version": version,
+                    "lane": lane,
+                    **({"withheld": True} if withheld else {}),
+                }
+            },
         )
         return version
 
-    async def _issue(self, lane: str | None, *, conn: Any) -> tuple[int, int | None]:
+    async def _issue(self, lane: str | None, *, conn: Any, withheld: bool = False) -> tuple[int, int | None]:
         """take the next number from the lanes' counter and record it as ``lane``'s write in progress.
 
         The number is above the last commit epoch, every write in progress of the default lane and every number issued:
@@ -1057,6 +1128,8 @@ class ScopeEpochs:
         :ptype lane: str | None
         :param conn: the caller's connection, holding the lane's record
         :ptype conn: Any
+        :param withheld: the write is begun withheld: its record's ``pending`` is its version negated
+        :ptype withheld: bool
         :return: the version, and :data:`WHOLE`'s ``last_epoch``
         :rtype: tuple[int, int | None]
         :raises _LanesNeedIssuedError: when the table lacks the ``issued`` column
@@ -1079,7 +1152,17 @@ class ScopeEpochs:
                 "(ALTER TABLE ... ADD COLUMN IF NOT EXISTS issued BIGINT) before a writer declares lanes"
             ) from exc
         version = int(row["issued"])
-        if lane is not None:
+        if lane is not None and withheld:
+            # the record's pending is the version negated: a reader's abandon, and the next begin, read it so (the
+            # module's "A write begun withheld"); still not NULL, so a reader finds the record through its pending index
+            await conn.execute(
+                f"INSERT INTO {t} (scope, epoch, writing, pending, date_created, date_updated) "  # noqa: S608 - the owner's table name
+                "VALUES ($1, 0, $2, -$2::bigint, now(), now()) "
+                "ON CONFLICT (scope) DO UPDATE SET writing = $2, pending = -$2::bigint, date_updated = now()",
+                _lane_record(lane),
+                version,
+            )
+        elif lane is not None:
             await conn.execute(
                 f"INSERT INTO {t} (scope, epoch, writing, pending, date_created, date_updated) "  # noqa: S608 - the owner's table name
                 "VALUES ($1, 0, $2, $2, now(), now()) "
@@ -1148,6 +1231,53 @@ class ScopeEpochs:
                 Fragment('t."pending" IS NOT NULL'),
                 Fragment(" AND ".join(marks), tuple(bounds)),
             ],
+        )
+
+    async def _withhold_left(self, version: int, lane: str, *, conn: Any, why: str) -> None:
+        """withhold every scope ``lane``'s marks hold pending, for write ``version`` begun withheld whose writer is gone
+        (the module's "A write begun withheld"): each mark's ``pending`` set to the version negated, as a commit's
+        withhold sets it, in the caller's transaction, which holds the lane's record. A scope withheld already keeps its
+        mark.
+
+        :param version: the write begun withheld
+        :ptype version: int
+        :param lane: its lane
+        :ptype lane: str
+        :param conn: the caller's connection, holding the lane's record
+        :ptype conn: Any
+        :param why: ``abandoned`` (a reader's settle) or ``superseded`` (the lane's next begin), for the log
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        transaction = CallerTransaction.join(
+            conn, writer="ScopeEpochs.begin" if why == "superseded" else "ScopeEpochs.commit"
+        )
+        rows = await self._pending_rows(conn, ("scope", "pending"), lane=lane)
+        marks = [str(row["scope"]) for row in rows if int(row["pending"]) > 0]
+        for start in range(0, len(marks), _TOUCH_BATCH):
+            await conn.execute(
+                f"UPDATE {self._table} SET pending = -$1::bigint, date_updated = now() "  # noqa: S608 - the owner's table name
+                "WHERE pending > 0 AND scope = ANY($2::text[])",
+                version,
+                marks[start : start + _TOUCH_BATCH],
+            )
+        for mark in marks:
+            transaction.enroll(self._collection, mark)
+        log.warning(
+            "a write begun withheld is "
+            + why
+            + ": its writer is gone, and every scope it touched stays withheld; readers keep what they hold until a "
+            "later write touches each and commits",
+            extra={
+                "extra_data": {
+                    "table": self._collection.table_name,
+                    "version": version,
+                    "lane": lane,
+                    "withheld": len(marks),
+                    "examples": [_held_scope(mark) for mark in marks[:10]],
+                }
+            },
         )
 
     async def _raise_last_epoch(self, conn: Any, scopes: list[str], s_max: int) -> None:
@@ -1366,6 +1496,15 @@ class ScopeEpochs:
         transaction.before_commit(lambda on, s_max: self._raise_last_epoch(on, [WHOLE], s_max))
         # a negative pending is a scope an earlier commit withheld and no write has touched since: it stays withheld
         touched = [row for row in rows if str(row["scope"]) != WHOLE and int(row["pending"]) > 0]
+        if lane is not None:
+            # a lane's mark pending by a write begun withheld whose writer is gone (its marks withheld by its abandon or
+            # the next begin: the module's "A write begun withheld"), touched by a load of it that landed after the
+            # withhold, stays withheld: never moved by another write's commit
+            gone = {-int(row["pending"]) for row in rows if int(row["pending"]) < 0}
+            late = {
+                str(row["scope"]) for row in touched if int(row["pending"]) != version and int(row["pending"]) in gone
+            }
+            holding = holding | {_held_scope(mark) for mark in late}
         pending = [row for row in touched if _held_scope(str(row["scope"])) not in holding]
         behind = [str(row["scope"]) for row in pending if int(row["epoch"]) >= epoch][:5]
         if behind:
@@ -1579,6 +1718,21 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
         lanes=frozenset(lanes),
         holders=frozen(holders),
     )
+
+
+def _begun_withheld(record: Mapping[str, Any] | None) -> int | None:
+    """the write in progress a lane's record names when it was begun withheld (its ``pending`` its version negated: the
+    module's "A write begun withheld"), else None.
+
+    :param record: the lane's record as read, with ``writing`` and ``pending``; None when it has no row
+    :ptype record: Mapping[str, Any] | None
+    :return: the write's version, or None
+    :rtype: int | None
+    """
+    if record is None or record.get("writing") is None or record.get("pending") is None:
+        return None
+    writing = int(record["writing"])
+    return writing if int(record["pending"]) == -writing else None
 
 
 def _instant(value: Any) -> datetime:
