@@ -181,3 +181,49 @@ class StoredColumns:
         again = both.slice(rows.num_rows)
         moved = pc.invert(pc.fill_null(pc.equal(again[COLUMN], held[COLUMN]), False))
         return ComputedRows(rows=mine, held=again.filter(moved))
+
+
+#: the stored snapshots' hooks as the copy and the writer both name them (``delta_fold.FoldedTable.computed``)
+STORED_COLUMNS = StoredColumns()
+
+#: the delta fold tests' votes table as a copy holds it: votes a decimal, and a row-local computed label
+VOTES = "votes"
+VOTES_STORE = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("geo_id", pa.int64()),
+        pa.field("votes", pa.decimal128(38, 0)),  # BIGINT casts into it whole, as the copy casts
+        pa.field("note", pa.string()),
+        pa.field(LABEL, pa.string()),
+    ]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VotesLabel:
+    """the votes' ``label``: its state and place, row-local."""
+
+    @property
+    def computed(self) -> Mapping[str, Collection[str]]:
+        """the votes' label."""
+        return {VOTES: (LABEL,)}
+
+    def compute(self, table: str, change: AppliedTables) -> ComputedRows:
+        """the change's rows labelled.
+
+        :param table: the table (the votes)
+        :ptype table: str
+        :param change: the change
+        :ptype change: AppliedTables
+        :return: the rows computed
+        :rtype: ComputedRows
+        """
+        rows = change.rows[table]
+        label = pc.binary_join_element_wise(rows["state"], pc.cast(rows["geo_id"], pa.string()), "-")
+        if LABEL in rows.column_names:
+            return ComputedRows(rows=rows.set_column(rows.schema.get_field_index(LABEL), LABEL, label))
+        return ComputedRows(rows=rows.append_column(LABEL, label))
+
+
+#: the votes' hooks, by the name the fold's worker takes them by
+VOTES_COLUMNS = VotesLabel()

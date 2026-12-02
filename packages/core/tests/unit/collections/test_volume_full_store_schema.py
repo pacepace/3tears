@@ -34,7 +34,7 @@ from packages.core.tests.unit.collections.copy_computed import (  # noqa: E402
     SNAPSHOTS_KEY,
     STORED,
     STORED_SCHEMA,
-    StoredColumns,
+    STORED_COLUMNS,
 )
 from threetears.core.cache.duckdb import StagedChange  # noqa: E402
 from threetears.core.collections import shared_copy, volume_fulls  # noqa: E402
@@ -85,14 +85,16 @@ _L3 = (
 )
 #: the fold's columns as the rail types them
 _FOLD = pa.schema(list(rail_arrow_types(_L3).items()))
-_HOOKS = StoredColumns()
+_HOOKS = STORED_COLUMNS
+#: the hooks by the name the fold's worker takes them by
+_HOOKS_NAME = f"{copy_computed.__name__}:STORED_COLUMNS"
 _FOLDED = FoldedTable(
     name=STORED,
     key=SNAPSHOTS_KEY,
     columns=tuple(_FOLD.names),
     scope=("state", "state:"),
     store=STORED_SCHEMA,
-    computed=_HOOKS,
+    computed=_HOOKS_NAME,
 )
 _FOLLOWED = FollowedTable(
     name=STORED,
@@ -145,7 +147,7 @@ def _snapshots(state: str, uploads: int = 3, candidates: int = 4) -> Any:
 
 def _written(root: Path, state: str, rows: Any, folded: FoldedTable | None = _FOLDED) -> FullPart:
     """a state's part as the fold writes it, with ``folded``'s store schema (None: an older consumer's, none)."""
-    stored = None if folded is None else _Folding.of(folded.plain()).stored
+    stored = None if folded is None else folded.as_stored
     return write_full_part(
         root, STORED, f"state:{state}", rows, "inc:4", key=SNAPSHOTS_KEY, scope_column="state", stored=stored
     )
@@ -359,7 +361,7 @@ async def test_a_small_per_run_tables_pieces_are_taken_as_cut_below_the_tier_flo
         key=_RUNS_KEY,
         scope_column="state",
         runs=("run", "at"),
-        stored=_Folding.of(folded.plain()).stored,
+        stored=folded.as_stored,
     )
     assert part.layout == PIECES_LAYOUT and all(piece.tier for piece in part.pieces) and len(part.pieces) >= 1
     assert rows.nbytes < 16 << 20, "under the tier floor"

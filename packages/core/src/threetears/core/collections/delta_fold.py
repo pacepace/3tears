@@ -161,6 +161,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Collection, Mapping, 
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal
@@ -621,13 +622,19 @@ class FoldedTable:
     #: time, the L3 bookkeeping columns it does not hold left out, a computed column computed (:attr:`computed`). A
     #: cast that does not fit fails that write. None: the part is written in the fold's own columns, as before
     store: pa.Schema | None = None
-    #: the copy's own computed columns (``shared_copy.ColumnHooks``, the very object the copy is handed), run by the
-    #: writer over each state's whole rows (``AppliedTables.whole``) so a part carries them as the copy would compute
-    #: them. Only for columns a state's rows decide alone (row-local, or within the state): the copy computes the same
-    #: columns over every state at once at a whole load, so a column across states would differ. None: none
-    computed: ColumnHooks | None = None
+    #: the copy's own computed columns, by name: ``"package.module:ATTRIBUTE"``, a module-level
+    #: ``shared_copy.ColumnHooks`` object, the very one the copy is handed (``SharedCopyBackend(columns=...)``). Run by
+    #: the writer's fold worker over each state's whole rows (``AppliedTables.whole``) so a part carries them as the
+    #: copy would compute them. By name, never the object: the fold's worker is handed plain data alone
+    #: (``process_workers.require_plain``; an object would pickle as its whole graph), and imports the module and takes
+    #: the attribute itself, as a class crosses as its name (the keep rule's). Only for columns a state's rows decide
+    #: alone (row-local, or within the state): the copy computes the same columns over every state at once at a whole
+    #: load, so a column across states would differ. None: none
+    computed: str | None = None
 
     def __post_init__(self) -> None:
+        if self.computed is not None:
+            column_hooks(self.computed)  # refused here, at the declaration, never first in the fold's worker
         if self.store is not None and (self.scope is None or self.scope[0] not in self.key):
             raise ValueError(f"{self.name}: a store schema is written a state's part at a time: a scope in the key")
         if self.store is not None:
@@ -665,7 +672,7 @@ class FoldedTable:
         scope: tuple[str, str] | None = None,
         runs: tuple[str, ...] | None = None,
         store: pa.Schema | None = None,
-        computed: ColumnHooks | None = None,
+        computed: str | None = None,
     ) -> FoldedTable:
         """a table as its schema declares it: its key, its columns as its delta files type them, its keep rule.
 
@@ -678,8 +685,9 @@ class FoldedTable:
         :ptype runs: tuple[str, ...] | None
         :param store: the table's columns as its copy holds them (:attr:`store`); None writes the fold's columns
         :ptype store: pyarrow.Schema | None
-        :param computed: the copy's computed columns (:attr:`computed`); None for none
-        :ptype computed: ColumnHooks | None
+        :param computed: the copy's computed columns by name, ``"package.module:ATTRIBUTE"`` (:attr:`computed`); None
+            for none
+        :ptype computed: str | None
         :return: the table
         :rtype: FoldedTable
         :raises ValueError: when the table does not opt in to delta files
@@ -725,9 +733,27 @@ class FoldedTable:
             self.keep,
             tuple(sorted(self.instant_keys)),
             self.runs,
-            self.store,
+            # the schema as Arrow IPC bytes, as a delta save hands its worker a schema (delta_save)
+            None if self.store is None else bytes(self.store.serialize().to_pybytes()),
             self.computed,
         )
+
+    def as_stored(self, rows: Any) -> Any:
+        """one state's rows (its columns, in key order) as the writer writes them for the copy's store: its store
+        schema's columns, cast, computed columns computed (what the fold's worker writes as the state's pieces).
+        Blocking, CPU: a test's, or a worker's.
+
+        :param rows: the state's rows
+        :ptype rows: pyarrow.Table
+        :return: the rows in :attr:`store`
+        :rtype: pyarrow.Table
+        :raises ValueError: with no store schema; as the fold's write raises (a row marked gone, a value that does
+            not cast, a column neither held nor computed)
+        """
+        folding = _Folding.of(self.plain())
+        if folding.store is None:
+            raise ValueError(f"{self.name}: no store schema to write its rows as")
+        return _as_stored(folding, rows)
 
 
 def instant_key_columns(key: Sequence[str], kinds: Sequence[tuple[str, str]]) -> frozenset[str]:
@@ -4423,6 +4449,29 @@ def _parts_of_rows(root: Path, table: _Folding, rows: Any, token: str) -> tuple[
     return tuple(parts)
 
 
+def column_hooks(name: str) -> ColumnHooks:
+    """the module-level column hooks ``"package.module:ATTRIBUTE"`` names (:attr:`FoldedTable.computed`): its module
+    imported (once a process: Python's own module table), the attribute taken.
+
+    :param name: the name
+    :ptype name: str
+    :return: the hooks
+    :rtype: ColumnHooks
+    :raises ValueError: when the name is not ``module:attribute``, or names no column hooks
+    """
+    module, _, attribute = name.partition(":")
+    if not module or not attribute:
+        raise ValueError(f"column hooks are named 'package.module:ATTRIBUTE', not {name!r}")
+    try:
+        hooks = getattr(import_module(module), attribute)
+    except (ImportError, AttributeError) as exc:
+        raise ValueError(f"column hooks {name!r} name nothing importable: {exc}") from exc
+    if not (hasattr(hooks, "computed") and callable(getattr(hooks, "compute", None))):
+        raise ValueError(f"{name!r} names no column hooks (shared_copy.ColumnHooks: computed and compute)")
+    found: ColumnHooks = hooks
+    return found
+
+
 def _as_stored(table: _Folding, rows: Any) -> Any:
     """one state's rows (the fold's columns, in key order) as the consumer's copy holds them (:attr:`FoldedTable.store`):
     each store column taken from the rows and cast to its type, a whole column at a time (Arrow kernels), a computed one
@@ -4443,7 +4492,7 @@ def _as_stored(table: _Folding, rows: Any) -> Any:
     assert store is not None  # noqa: S101 -- asked only of a table of a store schema
     if GONE_COLUMN in rows.column_names and pc.any(pc.fill_null(rows.column(GONE_COLUMN), False)).as_py():
         raise ValueError(f"{table.name}: a full's part holds a row marked {GONE_COLUMN}: a deleted row the fold kept")
-    hooks = table.computed
+    hooks = None if table.computed is None else column_hooks(table.computed)
     computed = frozenset(hooks.computed.get(table.name, ())) if hooks is not None else frozenset()
     columns: list[Any] = []
     for field in store:
@@ -4820,7 +4869,7 @@ class _Folding:
     instants: frozenset[str]
     runs: tuple[str, ...] | None = None
     store: pa.Schema | None = None
-    computed: ColumnHooks | None = None
+    computed: str | None = None
 
     @classmethod
     def of(cls, plain: tuple[Any, ...]) -> _Folding:
@@ -4834,7 +4883,8 @@ class _Folding:
         # seven from an older caller (no runs), eight (no store): read as a table not cut by run, in its own columns
         name, key, columns, column, prefix, keep, instants, *rest = plain
         runs = tuple(rest[0]) if rest and rest[0] is not None else None
-        store = rest[1] if len(rest) > 1 else None
+        held = rest[1] if len(rest) > 1 else None
+        store = None if held is None else pa_ipc.read_schema(pa.py_buffer(held))
         computed = rest[2] if len(rest) > 2 else None
         return cls(name, tuple(key), tuple(columns), column, prefix, keep, frozenset(instants), runs, store, computed)
 
@@ -5009,7 +5059,9 @@ def _fold_state(
     )
     if table.keep is not None:
         folded = table.keep.keep(folded)
-    if last_only_state and last is not None and _same_rows(table, schema, folded, last):
+    # never with a store schema: the delta is in fold columns, and a part named as it would carry no pieces, so the
+    # copy would convert it rather than take it as is
+    if table.store is None and last_only_state and last is not None and _same_rows(table, schema, folded, last):
         last_file = shares[-1][2]
         # the delta named as the part is fingerprinted as a written part is (decision 32): by its rows, here
         fingerprint = rows_fingerprint(folded.select(list(table.columns)))

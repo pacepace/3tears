@@ -44,6 +44,8 @@ from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.nats.errors import KvError  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
+from packages.core.tests.unit.collections import copy_computed  # noqa: E402
+from packages.core.tests.unit.collections.copy_computed import LABEL, VOTES_STORE  # noqa: E402
 from threetears.core.collections.delta_keep import DeltaKeepRule  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE,
@@ -3266,3 +3268,95 @@ async def test_a_trickle_written_states_part_never_falls_behind_the_logs_retenti
     held = {(row["state"], row["geo_id"]): row["votes"] for row in _held(tmp_path, "votes")}
     assert [held[("GA", geo)] for geo in range(4)] == [50, 51, 52, 53], "state B's trickle folded into its part"
     await folds.close()
+
+
+# --- the copy's columns, written in the fold's worker (FoldedTable.store, FoldedTable.computed) -----------------------
+
+
+def _stored_votes() -> FoldedTable:
+    """the votes as a copy holds them: votes a decimal, a computed label, the hooks named for the worker."""
+    return FoldedTable.of(
+        _votes_schema(), scope=_SCOPE, store=VOTES_STORE, computed=f"{copy_computed.__name__}:VOTES_COLUMNS"
+    )
+
+
+def _stored_folds(root: Path, workers: ProcessWorkers) -> DeltaFolds:
+    return DeltaFolds(root, [_stored_votes()], retention="delete", copies=NO_COPIES, workers=workers)
+
+
+def _assert_stored(root: Path, states: set[str], logged: str) -> None:
+    """each state's part of the current full carries one piece in the copy's columns, its label computed; ``logged``
+    (the fold's log) said when not."""
+    manifest = current_full_manifest(root)
+    assert manifest is not None and "votes" in manifest.tables, f"no full of votes was published: {logged}"
+    parts = manifest.tables["votes"].parts
+    assert {part.scope for part in parts} == {f"state:{state}" for state in states}, f"no part published: {logged}"
+    for part in parts:
+        assert part.layout == "pieces-1" and len(part.pieces) == 1, part
+        piece = read_volume_file(root / part.pieces[0].file)
+        assert piece.schema.equals(VOTES_STORE)
+        expected = pc.binary_join_element_wise(piece["state"], pc.cast(piece["geo_id"], pa.string()), "-")
+        assert piece[LABEL].equals(expected)
+
+
+async def test_a_fold_round_writes_the_copys_columns_in_its_worker(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a fold round of a table with a store schema and named hooks hands its worker anything but plain data
+    (a Schema, a hooks object: ``require_plain`` refuses it and every round fails, so no full is ever published), or
+    the worker does not write the copy's columns."""
+    _first_full(tmp_path, "votes")
+    folds = _stored_folds(tmp_path, workers)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    await writer.commit(_votes("TX", range(5), 3) + _votes("GA", range(2), 4))
+    await folds.close()
+    _assert_stored(tmp_path, {"TX", "GA"}, caplog.text)
+
+
+async def test_a_one_state_fold_round_writes_the_copys_columns_not_the_delta(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a round whose delta holds one state's rows only, all of them the part's, names the delta file as the
+    part (reused) for a table with a store schema: the delta is in fold columns, without the copy's pieces."""
+    _first_full(tmp_path, "votes")
+    folds = _stored_folds(tmp_path, workers)
+    writer = _Writer(tmp_path, _votes_schema(), folds)
+    await writer.commit(_votes("TX", range(5), 3))
+    await folds.close()
+    _assert_stored(tmp_path, {"TX"}, caplog.text)
+
+
+async def test_a_rebuild_round_writes_the_copys_columns_in_its_worker(
+    tmp_path: Path, workers: ProcessWorkers, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the writer's rebuild of a table with a store schema and named hooks (no full on the volume) fails its
+    worker's plain-data check, or publishes parts without the copy's columns."""
+    l3 = _L3({"votes": _VOTES_ROWS}, {"votes": ("state", "geo_id")})
+    folds = _stored_folds(tmp_path, workers)
+    started = await folds.start(l3, _Generations({"votes": "inc:7"}), changes=_Log(), version=5)
+    assert started == ("votes",), caplog.text
+    await folds.close()
+    _assert_stored(tmp_path, {"TX", "GA"}, caplog.text)
+
+
+async def test_a_recovery_round_writes_the_copys_columns_in_its_worker(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a recovery (a lost log: the leftover files' keys read from L3) of a table with a store schema and named
+    hooks fails its worker's plain-data check, or publishes parts without the copy's columns."""
+    _no_whole_read(monkeypatch)
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    held: dict[tuple[str, int], dict[str, Any]] = {}
+    chunk = _votes("TX", range(40), 1) + _votes("GA", range(30), 1)
+    await writer.commit(chunk)
+    held.update({(row["state"], row["geo_id"]): row for row in chunk})
+    writer.save(_votes("TX", range(10, 15), 7))  # left on the volume, never told
+    held.update({(row["state"], row["geo_id"]): row for row in _votes("TX", range(10, 15), 7)})
+    await writer.folds.close()
+    folds = _stored_folds(tmp_path, workers)
+    token = f"inc:{len(writer.files)}"
+    reader = _KeyedL3(list(held.values()))
+    started = await folds.start(reader, _Generations({"votes": token}), changes=_Log(), version=6)
+    assert started == ("votes",), caplog.text
+    await folds.close()
+    _assert_stored(tmp_path, {"TX", "GA"}, caplog.text)
