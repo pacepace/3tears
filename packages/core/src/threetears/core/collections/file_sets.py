@@ -12,7 +12,10 @@ table's declared Arrow schema, key columns, merge kind (``newest`` or ``sequence
 column (:class:`FileSetTable`); the tiering (:class:`FileSetSpec`: fan-out, default 10; one or two bundle levels; a new
 full at 50% of the last one's bytes). Then, once, the cut's every row at its first version (:meth:`FileSetWriter.
 write_full`; again after a reset's clear, so nothing names pre-reset data), and at every later version that version's
-changed rows and deleted keys per table (:meth:`FileSetWriter.write_version`).
+changed rows and deleted keys per table (:meth:`FileSetWriter.write_version`), each with the time of its data
+(``data_time``, aware; the record and the live chain carry it under ``data_time``, :func:`~threetears.core.collections.
+file_set_files.file_set_time`). Optionally, once a version is live, its first view (:meth:`FileSetWriter.write_first`):
+the caller's own small tables of a page's default view, which the live chain lists while that version is live.
 
 **CPU in a worker, Arrow across in shared memory.** Merges and Arrow writes are CPU, so they run in the caller's
 :class:`~threetears.core.process_workers.ProcessWorkers`; the rows cross through the caller's
@@ -21,9 +24,9 @@ hand`: written with the interpreter lock released, mapped read-only by the worke
 only hands and waits; the hand-off is released whichever way the job ends.
 
 **What it answers.** Each call answers the version's record (:class:`FileSetVersion`): the files it wrote and the live
-chain (the newest full and every file after it), which :func:`live_files` gives in the SDK's ``files`` block shape.
-Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path` names it for a server, which
-sends it as is and never compresses per request.
+chain (the newest full and every file after it, and the live version's first view), which :func:`live_files` gives in
+the SDK's ``files`` block shape. Each file has its gzip stored beside it, made in the same job; :func:`file_set_gzip_path`
+names it. :meth:`FileSetWriter.record_at` answers the record that was live at a given time.
 """
 
 from __future__ import annotations
@@ -32,17 +35,22 @@ import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
 from threetears.core.collections.file_set_files import (
+    DATA_TIME_KEY,
     DELETED_COLUMN,
     MergeKind,
     TablePlan,
     file_set_dir,
     file_set_gzip_path,
+    file_set_time,
     read_live_record,
+    read_record_at,
     read_version_record,
+    write_file_set_first_job,
     write_file_set_full_job,
     write_file_set_version_job,
 )
@@ -146,13 +154,17 @@ class FileSetVersion:
     :ivar previous: the version before it, None for the first
     :ivar written: the files it wrote, each ``{kind, from, to, name, bytes, gzip_bytes}``: ``gzip_bytes`` is the
         stored gzip's size (:func:`file_set_gzip_path`), absent from a record written before gzips were stored
-    :ivar live: the live chain at it, ``{version, files}``, each file as ``written``'s
+    :ivar live: the live chain at it, ``{version, data_time, files}``, each file as ``written``'s; a first view
+        (:meth:`FileSetWriter.write_first`) last in both once one is written for the version
+    :ivar data_time: the time of the version's data, UTC (``data_time`` in the record and its live chain); None for a
+        record written before times were recorded
     """
 
     version: int
     previous: int | None
     written: tuple[Mapping[str, Any], ...]
     live: Mapping[str, Any]
+    data_time: datetime | None = None
 
     @classmethod
     def decode(cls, raw: str) -> FileSetVersion:
@@ -165,11 +177,13 @@ class FileSetVersion:
         """
         body = json.loads(raw)
         previous = body["previous"]
+        held = body.get(DATA_TIME_KEY)
         return cls(
             version=int(body["version"]),
             previous=None if previous is None else int(previous),
             written=tuple(body["written"]),
             live=body["live"],
+            data_time=None if held is None else datetime.fromisoformat(held),
         )
 
 
@@ -231,7 +245,9 @@ class FileSetWriter:
                 await asyncio.to_thread(self._handoff.release, handed)
         return FileSetVersion.decode(raw)
 
-    async def write_full(self, spec: FileSetSpec, version: int, rows: Mapping[str, Any]) -> FileSetVersion:
+    async def write_full(
+        self, spec: FileSetSpec, version: int, rows: Mapping[str, Any], *, data_time: datetime
+    ) -> FileSetVersion:
         """write the cut's full from every row it holds at ``version`` (its first version, or after a reset's clear),
         and make it the live chain alone. A table left out is empty.
 
@@ -241,20 +257,37 @@ class FileSetWriter:
         :ptype version: int
         :param rows: table -> every row (``pyarrow.Table`` of its declared columns)
         :ptype rows: Mapping[str, pyarrow.Table]
+        :param data_time: the time of the version's data, aware (held as UTC)
+        :ptype data_time: datetime
         :return: the version's record
         :rtype: FileSetVersion
-        :raises ValueError: when the version is not after the live one
+        :raises ValueError: when the version is not after the live one, or the time is naive
         """
+        stamp = file_set_time(data_time)
         _check_known(spec, rows)
         names = {name: f"f{index}" for index, name in enumerate(sorted(rows))}
         handed = {names[name]: table for name, table in rows.items()}
         job_tables = tuple(sorted(names.items()))
         return await self._run(
-            handed, write_file_set_full_job, str(self._root), spec.set_name, spec.cut, version, spec.plans(), job_tables
+            handed,
+            write_file_set_full_job,
+            str(self._root),
+            spec.set_name,
+            spec.cut,
+            version,
+            stamp,
+            spec.plans(),
+            job_tables,
         )
 
     async def write_version(
-        self, spec: FileSetSpec, version: int, rows: Mapping[str, Any], deletes: Mapping[str, Any]
+        self,
+        spec: FileSetSpec,
+        version: int,
+        rows: Mapping[str, Any],
+        deletes: Mapping[str, Any],
+        *,
+        data_time: datetime,
     ) -> FileSetVersion:
         """write ``version``'s delta, and the bundle and full it fills; a version already written is answered as it
         stands, nothing written again.
@@ -267,11 +300,15 @@ class FileSetWriter:
         :ptype rows: Mapping[str, pyarrow.Table]
         :param deletes: table -> the keys it deleted (``pyarrow.Table`` of its key columns)
         :ptype deletes: Mapping[str, pyarrow.Table]
+        :param data_time: the time of the version's data, aware (held as UTC)
+        :ptype data_time: datetime
         :return: the version's record
         :rtype: FileSetVersion
         :raises LookupError: when the cut has no full yet
-        :raises ValueError: when the version is not after the live one, or a key is both written and deleted
+        :raises ValueError: when the version is not after the live one, a key is both written and deleted, or the time
+            is naive
         """
+        stamp = file_set_time(data_time)
         _check_known(spec, {**rows, **deletes})
         handed: dict[str, Any] = {}
         changes: list[tuple[str, str | None, str | None]] = []
@@ -294,11 +331,45 @@ class FileSetWriter:
             spec.set_name,
             spec.cut,
             version,
+            stamp,
             spec.plans(),
             tuple(changes),
             spec.fan_out,
             spec.levels,
             spec.full_share,
+        )
+
+    async def write_first(self, spec: FileSetSpec, version: int, tables: Mapping[str, Any]) -> FileSetVersion:
+        """write the live version's first view: ``first/<v>-<v>.arrow``, the caller's tables as a full's format (one
+        plain IPC stream per table, in name order, rows as given, no ``_deleted``), its gzip beside it, written once. The
+        version's record names it from then on, and the live chain lists it while the version is live; a newer version
+        drops it from the chain, its file and the older record's naming of it kept. A first view already written for
+        the version stands and is the answer.
+
+        :param spec: the set's cut (its declared tables play no part: a first view's tables are the caller's)
+        :ptype spec: FileSetSpec
+        :param version: the live version
+        :ptype version: int
+        :param tables: table -> its rows (``pyarrow.Table``, at least one column, no ``_deleted`` or
+            ``most_recent_ind``)
+        :ptype tables: Mapping[str, pyarrow.Table]
+        :return: the version's record, the first view in it
+        :rtype: FileSetVersion
+        :raises LookupError: when the cut has no full yet
+        :raises ValueError: when the version is not the live one, or the tables are none or not well formed
+        :raises TypeError: when a table is not a ``pyarrow.Table``
+        """
+        _check_first(spec, tables)
+        names = {name: f"v{index}" for index, name in enumerate(sorted(tables))}
+        handed = {names[name]: table for name, table in tables.items()}
+        return await self._run(
+            handed,
+            write_file_set_first_job,
+            str(self._root),
+            spec.set_name,
+            spec.cut,
+            version,
+            tuple(sorted(names.items())),
         )
 
     async def record(self, set_name: str, cut: str, version: int) -> FileSetVersion | None:
@@ -329,6 +400,25 @@ class FileSetWriter:
         """
         return await asyncio.to_thread(read_live_record, self._root, set_name, cut)
 
+    async def record_at(self, set_name: str, cut: str, at: datetime) -> FileSetVersion | None:
+        """the record of the version that was live at ``at``: the newest version whose data's time is at or before
+        it, or None when there is none. Reads the version records newest first until one fits, no index kept
+        (:func:`~threetears.core.collections.file_set_files.read_record_at`, which says the cost).
+
+        :param set_name: the set
+        :ptype set_name: str
+        :param cut: the cut
+        :ptype cut: str
+        :param at: the time, aware
+        :ptype at: datetime
+        :return: the record, its first view in it when one was written
+        :rtype: FileSetVersion | None
+        :raises ValueError: when ``at`` is naive
+        """
+        file_set_time(at)
+        body = await asyncio.to_thread(read_record_at, self._root, set_name, cut, at)
+        return None if body is None else FileSetVersion.decode(json.dumps(body))
+
 
 def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
     unknown = sorted(set(tables) - set(spec.tables))
@@ -338,4 +428,24 @@ def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
         if not isinstance(table, pa.Table):
             raise TypeError(
                 f"file set {spec.set_name}/{spec.cut}: table {name!r} is given as Arrow rows, a pyarrow Table"
+            )
+
+
+def _check_first(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
+    if not tables:
+        raise ValueError(f"file set {spec.set_name}/{spec.cut}: a first view has a table")
+    for name, table in tables.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"file set {spec.set_name}/{spec.cut}: a first view's table is named, got {name!r}")
+        if not isinstance(table, pa.Table):
+            raise TypeError(
+                f"file set {spec.set_name}/{spec.cut}: first view table {name!r} is given as Arrow rows, a pyarrow Table"
+            )
+        if not table.num_columns:
+            raise ValueError(f"file set {spec.set_name}/{spec.cut}: first view table {name!r} has no columns")
+        reserved = sorted(set(table.column_names) & _RESERVED)
+        if reserved:
+            raise ValueError(
+                f"file set {spec.set_name}/{spec.cut}: first view table {name!r} may not carry {reserved}: "
+                "the writer's or browser's"
             )

@@ -14,6 +14,7 @@ import hashlib
 import json
 import random
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,13 @@ _TABLES = {
     "snaps": FileSetTable(schema=_SNAPS, key=("race_id", "ts"), kind="sequence", order="ts"),
 }
 _KEYS = {"counts": ("race_id", "county"), "snaps": ("race_id", "ts")}
+#: the time of version 0's data; each later version's is a minute on (:func:`_at`)
+_T0 = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
+
+
+def _at(version: int) -> datetime:
+    return _T0 + timedelta(minutes=version)
+
 
 Rows = dict[tuple[Any, ...], dict[str, Any]]
 
@@ -184,10 +192,10 @@ def _read(root: Path, spec: FileSetSpec, entry: Any) -> dict[str, pa.Table]:
 
 
 async def _night(writer: FileSetWriter, spec: FileSetSpec, night: _Night, versions: int) -> list[FileSetVersion]:
-    records = [await writer.write_full(spec, 0, night.tables())]
+    records = [await writer.write_full(spec, 0, night.tables(), data_time=_at(0))]
     for version in range(1, versions + 1):
         rows, deletes = night.step()
-        records.append(await writer.write_version(spec, version, rows, deletes))
+        records.append(await writer.write_version(spec, version, rows, deletes, data_time=_at(version)))
     return records
 
 
@@ -203,7 +211,7 @@ async def test_a_full_and_every_delta_after_it_rebuild_the_rows(writer: FileSetW
         (delta,) = [entry for entry in record.written if entry["kind"] == "d"]
         _apply(held, _read(root, spec, delta))
     scratch = _spec("scratch")
-    fresh = await writer.write_full(scratch, 14, night.tables())
+    fresh = await writer.write_full(scratch, 14, night.tables(), data_time=_at(14))
     assert held == _held(_read(root, scratch, fresh.written[0])) == night.truth
     # the same through the writer's own merges: the bundles it combined, then the singles after the last one
     held = _held(_read(root, spec, records[0].written[0]))
@@ -290,14 +298,17 @@ async def test_two_writers_of_one_version_leave_one_copy(tmp_path: Path, root: P
         spec = _spec("twice", fan_out=2, full_share=1e9)
         night = _Night(5)
         tables = night.tables()
-        made = await asyncio.gather(first.write_full(spec, 0, tables), second.write_full(spec, 0, tables))
+        made = await asyncio.gather(
+            first.write_full(spec, 0, tables, data_time=_at(0)), second.write_full(spec, 0, tables, data_time=_at(0))
+        )
         assert made[0] == made[1]
         for version in (1, 2):
             rows, deletes = night.step()
             answers = await asyncio.gather(
-                first.write_version(spec, version, rows, deletes), second.write_version(spec, version, rows, deletes)
+                first.write_version(spec, version, rows, deletes, data_time=_at(version)),
+                second.write_version(spec, version, rows, deletes, data_time=_at(version)),
             )
-            again = await first.write_version(spec, version, rows, deletes)
+            again = await first.write_version(spec, version, rows, deletes, data_time=_at(version))
             assert answers[0] == answers[1] == again
     finally:
         await workers.close()
@@ -343,10 +354,10 @@ async def test_the_bytes_are_the_browsers_format(writer: FileSetWriter, root: Pa
     every table and never the column; ``most_recent_ind`` is never written."""
     spec = _spec("format", fan_out=2, full_share=1e9)
     night = _Night(9)
-    full = await writer.write_full(spec, 0, night.tables())
+    full = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
     rows, deletes = night.step()
-    only_counts = await writer.write_version(spec, 1, {"counts": rows["counts"]}, {})
-    both = await writer.write_version(spec, 2, *night.step())
+    only_counts = await writer.write_version(spec, 1, {"counts": rows["counts"]}, {}, data_time=_at(1))
+    both = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
 
     def streams(entry: Any) -> list[tuple[pa.Table, bytes]]:
         whole = (_files(root, spec) / entry["name"]).read_bytes()
@@ -413,10 +424,10 @@ async def test_a_delta_before_any_full_or_out_of_order_is_refused(writer: FileSe
     spec = _spec("refused")
     night = _Night(4)
     with pytest.raises(LookupError):
-        await writer.write_version(spec, 1, *night.step())
-    await writer.write_full(spec, 5, night.tables())
+        await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    await writer.write_full(spec, 5, night.tables(), data_time=_at(5))
     with pytest.raises(ValueError, match="not after"):
-        await writer.write_version(spec, 3, *night.step())
+        await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
 
 
 def _gzip_of(root: Path, spec: FileSetSpec, entry: Any) -> Path:
@@ -474,14 +485,16 @@ async def test_a_gzip_is_the_same_bytes_from_every_writer(tmp_path: Path, root: 
         night = _Night(5)
         tables = night.tables()
         await asyncio.gather(
-            first.write_full(spec, 0, tables), second.write_full(spec, 0, tables), third.write_full(spec, 0, tables)
+            first.write_full(spec, 0, tables, data_time=_at(0)),
+            second.write_full(spec, 0, tables, data_time=_at(0)),
+            third.write_full(spec, 0, tables, data_time=_at(0)),
         )
         for version in (1, 2):
             rows, deletes = night.step()
             await asyncio.gather(
-                first.write_version(spec, version, rows, deletes),
-                second.write_version(spec, version, rows, deletes),
-                third.write_version(spec, version, rows, deletes),
+                first.write_version(spec, version, rows, deletes, data_time=_at(version)),
+                second.write_version(spec, version, rows, deletes, data_time=_at(version)),
+                third.write_version(spec, version, rows, deletes, data_time=_at(version)),
             )
     finally:
         await workers.close()
@@ -512,7 +525,7 @@ async def test_a_record_without_gzips_still_loads_and_the_next_version_builds_on
     old = await writer.record(spec.set_name, spec.cut, 1)
     assert old is not None
     assert all("gzip_bytes" not in entry for entry in old.written)
-    newer = await writer.write_version(spec, 2, *night.step())
+    newer = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
     assert [entry["kind"] for entry in newer.written] == ["d", "b1"]
     for entry in newer.written:
         assert _gzip_of(root, spec, entry).is_file()
@@ -552,6 +565,191 @@ def test_a_gzip_path_names_the_stored_gzip(root: Path) -> None:
     expected = root / ".file-sets" / "overview" / "TX" / "b1" / "10-20.arrow.gz"
     assert file_set_gzip_path(root, "overview", "TX", "b1", 10, 20) == expected
     assert file_set_gzip_path(root, "overview", "TX", "b1", "10", "20") == expected
+
+
+def test_a_gzip_path_names_a_first_views_gzip(root: Path) -> None:
+    """a ``first`` file's gzip is named like every other kind's: ``first/<v>-<v>.arrow.gz``."""
+    expected = root / ".file-sets" / "overview" / "TX" / "first" / "7-7.arrow.gz"
+    assert file_set_gzip_path(root, "overview", "TX", "first", 7, "7") == expected
+
+
+def _first_view(seed: int) -> dict[str, pa.Table]:
+    """a first view's tables: the caller's own, not the set's declared ones."""
+    rng = random.Random(seed)
+    view = pa.table(
+        {
+            "race_id": pa.array([f"r{n:02d}" for n in range(5)]),
+            "leader": pa.array([rng.choice(["a", "b", None]) for _ in range(5)]),
+            "margin": pa.array([rng.random() for _ in range(5)], pa.float64()),
+        }
+    )
+    totals = pa.table({"reported": pa.array([rng.randrange(100)], pa.int64())})
+    return {"view": view, "totals": totals}
+
+
+async def test_a_first_view_is_stored_like_a_full_with_its_gzip(writer: FileSetWriter, root: Path) -> None:
+    """a first view at the live version lands at ``first/<v>-<v>.arrow``: one plain IPC stream per given table, in
+    name order, each naming its table, no ``_deleted``, the rows as given; its gzip beside it un-gzips to it; the
+    version's record and the live chain name it, and the SDK block lists it as ``first``."""
+    spec = _spec("first")
+    await writer.write_full(spec, 0, _Night(2).tables(), data_time=_at(0))
+    given = _first_view(1)
+    record = await writer.write_first(spec, 0, given)
+    (entry,) = [entry for entry in record.written if entry["kind"] == "first"]
+    assert (entry["from"], entry["to"], entry["name"]) == ("0", "0", "first/0-0.arrow")
+    whole = (_files(root, spec) / entry["name"]).read_bytes()
+    reader = pa.BufferReader(whole)
+    found = []
+    while reader.tell() < len(whole):
+        start = reader.tell()
+        table = pa_ipc.open_stream(reader).read_all()
+        sink = pa.BufferOutputStream()
+        with pa_ipc.new_stream(sink, table.schema) as stream:
+            stream.write_table(table)
+        assert whole[start : reader.tell()] == bytes(sink.getvalue().to_pybytes()), "plain IPC, nothing compressed"
+        found.append(table)
+    assert [table.schema.metadata for table in found] == [{b"table": b"totals"}, {b"table": b"view"}]
+    for table in found:
+        name = table.schema.metadata[b"table"].decode()
+        assert "_deleted" not in table.column_names
+        assert table.column_names == given[name].column_names
+        assert table.to_pylist() == given[name].to_pylist()
+    stored = file_set_gzip_path(root, spec.set_name, spec.cut, "first", 0, 0)
+    assert gzip.decompress(stored.read_bytes()) == whole
+    assert entry["bytes"] == len(whole) and entry["gzip_bytes"] == stored.stat().st_size
+    assert await writer.record(spec.set_name, spec.cut, 0) == record
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None
+    assert entry in live["files"] and live["files"][0]["kind"] == "full"
+    assert record.live == live
+    block = live_files(live, "/x")
+    assert {"kind": "first", "from": "0", "to": "0", "path": "/x/first/0-0"} in block["files"]
+    # write-once: a second first for the version is answered with the stored one, its bytes unchanged
+    again = await writer.write_first(spec, 0, _first_view(2))
+    assert again == record
+    assert (_files(root, spec) / entry["name"]).read_bytes() == whole
+
+
+async def test_the_live_chain_lists_a_first_only_at_its_version(writer: FileSetWriter, root: Path) -> None:
+    """the live chain names the first written for the live version and none other: a newer version drops it until
+    one is written for that version; the older first stays on disk, named by its version's record."""
+    spec = _spec("first-live", fan_out=2, full_share=1e9)
+    night = _Night(3)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    await writer.write_first(spec, 0, _first_view(1))
+    one = await writer.write_version(spec, 1, *night.step(), data_time=_at(1))
+    assert [entry["kind"] for entry in one.live["files"]] == ["full", "d"]
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None
+    assert [entry["kind"] for entry in live["files"]] == ["full", "d"]
+    old = await writer.record(spec.set_name, spec.cut, 0)
+    assert old is not None
+    (kept,) = [entry for entry in old.written if entry["kind"] == "first"]
+    assert (_files(root, spec) / kept["name"]).is_file()
+    two = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
+    assert "first" not in {entry["kind"] for entry in two.live["files"]}
+    second = await writer.write_first(spec, 2, _first_view(2))
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None
+    assert [entry for entry in live["files"] if entry["kind"] == "first"] == [
+        entry for entry in second.written if entry["kind"] == "first"
+    ]
+    assert [(entry["from"], entry["to"]) for entry in live["files"] if entry["kind"] == "first"] == [("2", "2")]
+    # the next version's chain is built from the deltas alone, never carrying a first forward
+    three = await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
+    assert "first" not in {entry["kind"] for entry in three.live["files"]}
+
+
+async def test_a_first_view_is_refused_unless_for_the_live_version_and_well_formed(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """before any full, for a version not live, with no tables, a table of no columns, a ``_deleted`` column, or
+    rows that are not Arrow: each refused."""
+    spec = _spec("first-refused")
+    night = _Night(4)
+    with pytest.raises(LookupError):
+        await writer.write_first(spec, 0, _first_view(1))
+    await writer.write_full(spec, 5, night.tables(), data_time=_at(5))
+    for version in (4, 6):
+        with pytest.raises(ValueError, match="live"):
+            await writer.write_first(spec, version, _first_view(1))
+    with pytest.raises(ValueError):
+        await writer.write_first(spec, 5, {})
+    with pytest.raises(ValueError):
+        await writer.write_first(spec, 5, {"view": pa.table({})})
+    with pytest.raises(ValueError, match="_deleted"):
+        await writer.write_first(spec, 5, {"view": pa.table({"a": [1], "_deleted": [False]})})
+    with pytest.raises(TypeError):
+        await writer.write_first(spec, 5, {"view": [{"a": 1}]})
+    assert not (_files(root, spec) / "first").exists()
+
+
+async def test_each_version_carries_its_datas_time(writer: FileSetWriter, root: Path) -> None:
+    """the time given with a full and a version is in its record and the live chain, as an ISO-8601 UTC string under
+    ``data_time``; an aware time in another zone is stored as UTC; a naive or missing time is refused."""
+    spec = _spec("timed", fan_out=2, full_share=1e9)
+    night = _Night(8)
+    full = await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    eastern = timezone(timedelta(hours=-5))
+    one = await writer.write_version(spec, 1, *night.step(), data_time=_at(1).astimezone(eastern))
+    assert full.data_time == _at(0) and one.data_time == _at(1)
+    assert one.data_time is not None and one.data_time.utcoffset() == timedelta(0)
+    body = json.loads((_files(root, spec) / "versions" / "1.json").read_bytes())
+    assert body["data_time"] == body["live"]["data_time"] == "2026-11-03T23:01:00.000000Z"
+    live = await writer.live(spec.set_name, spec.cut)
+    assert live is not None and live["data_time"] == "2026-11-03T23:01:00.000000Z"
+    assert await writer.record(spec.set_name, spec.cut, 1) == one
+    naive = datetime(2026, 11, 3, 23, 2)
+    with pytest.raises(ValueError, match="naive"):
+        await writer.write_version(spec, 2, *night.step(), data_time=naive)
+    with pytest.raises(ValueError, match="naive"):
+        await writer.write_full(_spec("timed-naive"), 0, night.tables(), data_time=naive)
+    with pytest.raises(TypeError):
+        await writer.write_version(spec, 2, *night.step())  # type: ignore[call-arg]
+    assert await writer.record(spec.set_name, spec.cut, 2) is None
+
+
+async def test_the_record_live_at_a_time_is_the_newest_at_or_before_it(writer: FileSetWriter) -> None:
+    """versions 0..3 a minute apart: a time on a version's own gives it, one between two gives the older, one before
+    the first gives none, one after the last gives the last; the answer is that version's whole record."""
+    spec = _spec("at-time", fan_out=2, full_share=1e9)
+    records = await _night(writer, spec, _Night(9), 3)
+    await writer.write_first(spec, 3, _first_view(3))
+    for version in range(4):
+        found = await writer.record_at(spec.set_name, spec.cut, _at(version))
+        assert found == await writer.record(spec.set_name, spec.cut, version)
+        between = await writer.record_at(spec.set_name, spec.cut, _at(version) + timedelta(seconds=30))
+        assert between is not None and between.version == version
+    assert (await writer.record_at(spec.set_name, spec.cut, _at(0) - timedelta(microseconds=1))) is None
+    last = await writer.record_at(spec.set_name, spec.cut, _at(100))
+    assert last is not None and last.version == 3 and "first" in {entry["kind"] for entry in last.written}
+    assert records[0] == await writer.record_at(
+        spec.set_name, spec.cut, _at(0).astimezone(timezone(timedelta(hours=2)))
+    )
+    assert await writer.record_at("at-time", "CA", _at(1)) is None
+    with pytest.raises(ValueError, match="naive"):
+        await writer.record_at(spec.set_name, spec.cut, datetime(2026, 11, 3, 23, 1))
+
+
+async def test_a_record_without_a_time_still_loads(writer: FileSetWriter, root: Path) -> None:
+    """a cut written before times were recorded (no ``data_time`` in its records or ``live.json``) loads with no time,
+    the time lookup passes over it, and the next version builds on it with its own time."""
+    spec = _spec("untimed", fan_out=2, full_share=1e9)
+    night = _Night(10)
+    await _night(writer, spec, night, 1)
+    directory = _files(root, spec)
+    for stored in [*directory.glob("versions/*.json"), directory / "live.json"]:
+        body = json.loads(stored.read_bytes())
+        body.pop("data_time", None)
+        body["live"].pop("data_time", None)
+        stored.write_text(json.dumps(body, sort_keys=True))
+    old = await writer.record(spec.set_name, spec.cut, 1)
+    assert old is not None and old.data_time is None
+    assert await writer.record_at(spec.set_name, spec.cut, _at(5)) is None
+    newer = await writer.write_version(spec, 2, *night.step(), data_time=_at(2))
+    assert newer.data_time == _at(2)
+    found = await writer.record_at(spec.set_name, spec.cut, _at(5))
+    assert found is not None and found.version == 2
 
 
 def _wide(rows: int, seed: int, start: int = 0) -> pa.Table:
@@ -610,13 +808,13 @@ async def test_a_peak_delta_is_written_within_its_budget(
         per_row = (await asyncio.to_thread(_wide, 1000, 1)).nbytes / 1000
         full = await asyncio.to_thread(_wide, int(_FULL_BYTES / per_row), 2)
         spec = _wide_spec(full, full_share=1e9)
-        await writer.write_full(spec, 0, {"lsf": full})
+        await writer.write_full(spec, 0, {"lsf": full}, data_time=_at(0))
         changed = await asyncio.to_thread(_wide, int(_DELTA_BYTES / per_row), 3, full.num_rows // 2)
         await writer.write_version(
-            spec, 1, {"lsf": await asyncio.to_thread(_wide, 10, 4)}, {}
+            spec, 1, {"lsf": await asyncio.to_thread(_wide, 10, 4)}, {}, data_time=_at(1)
         )  # the worker warm, as on the night
         began = asyncio.get_running_loop().time()
-        record = await writer.write_version(spec, 2, {"lsf": changed}, {})
+        record = await writer.write_version(spec, 2, {"lsf": changed}, {}, data_time=_at(2))
         took = asyncio.get_running_loop().time() - began
     finally:
         await workers.close()
@@ -640,7 +838,7 @@ async def test_a_full_rebuilt_by_merge_is_within_its_budget(
         per_row = (await asyncio.to_thread(_wide, 1000, 1)).nbytes / 1000
         full = await asyncio.to_thread(_wide, int(_FULL_BYTES / per_row), 2)
         spec = _wide_spec(full)
-        await writer.write_full(spec, 0, {"lsf": full})
+        await writer.write_full(spec, 0, {"lsf": full}, data_time=_at(0))
         step = int(_DELTA_BYTES / per_row)
         version = 0
         record = None
@@ -649,7 +847,7 @@ async def test_a_full_rebuilt_by_merge_is_within_its_budget(
             version += 1
             changed = await asyncio.to_thread(_wide, step, 10 + version, (version * step) % full.num_rows)
             began = asyncio.get_running_loop().time()
-            record = await writer.write_version(spec, version, {"lsf": changed}, {})
+            record = await writer.write_version(spec, version, {"lsf": changed}, {}, data_time=_at(version))
             took = asyncio.get_running_loop().time() - began
     finally:
         await workers.close()

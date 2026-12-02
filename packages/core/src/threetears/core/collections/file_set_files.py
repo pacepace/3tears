@@ -5,13 +5,17 @@
 loads.md``, "The files"; the reports pod passes a report as the set and a state's code, or ``whole``, as the cut): a
 **full** (every row at one version), a **delta** at every version (that version's changes), and **bundles** (a group of
 ``fan_out`` deltas merged; with two levels, a group of ``fan_out`` bundles merged again). A browser at a version fetches
-the bundles and deltas after it; one further behind than the newest full takes the full.
+the bundles and deltas after it; one further behind than the newest full takes the full. A cut may also have a **first
+view** at a version (``first``, ``from`` equal to ``to``): the rows of a page's default view, which the page paints from
+while the full arrives. Its tables are the caller's own, not the set's declared ones, and nothing merges it; it is
+written only for the live version, after that version's own files.
 
 **The format is the browser's** (SDK ``web-report/src/localData``: ``catchUp.ts`` reads it, ``merge.ts`` merges it).
 Plain Arrow IPC **streams**, uncompressed (the wire compresses), one stream per table laid end to end, each stream's
 schema metadata naming its table under ``table``; tables in name order. A delta and a bundle carry a non-null boolean
 :data:`DELETED_COLUMN` (true: the row's key is deleted, every other column null) and only the tables they change; a
-full carries every table and never the column. ``most_recent_ind`` is the browser's to derive, never written. This is
+full carries every table and never the column, and so does a first view (its tables the caller's, rows as given).
+``most_recent_ind`` is the browser's to derive, never written. This is
 not the pods' own delta-file format (:mod:`~threetears.core.collections.delta_files`: an IPC *file* closed by a
 checksum trailer, with 3tears' own metadata): a browser reads neither the trailer nor a file footer, so these files
 share the volume, its root and its write discipline, not its bytes.
@@ -40,11 +44,22 @@ database is read.
 **Names, written once, every version kept.** Under the delta files' root (:func:`~threetears.core.collections.
 delta_files.delta_files_root`), in ``.file-sets/<set>/<cut>/`` (a dot name, so no table's directory of the pods' delta
 files is ever it): ``<kind>/<from>-<to>.arrow`` for each file, ``versions/<version>.json`` for each version's record (the
-files it wrote, and the live chain at it), and ``live.json`` (the newest record's live chain). A file or a record is
+files it wrote, and the live chain at it), ``firsts/<version>.json`` for a version's first view (its entry, written once
+after the version's record, which is never rewritten), and ``live.json`` (the newest record's live chain). A record and
+the live chain are answered with the version's first view folded in (:func:`read_version_record`,
+:func:`read_live_record`): the record's ``written`` and live ``files`` end with it, and ``live.json`` names it while its
+version is live. ``live.json`` itself never holds a first view, so a newer version's chain, built from it, never carries
+one forward. A file or a record is
 written under a temporary name, flushed, then hard-linked to its name, which fails when the name is taken: a second
 writer of the same version finds every name taken and stops, leaving one copy. Nothing here deletes a file or a record:
 a newer full is written beside the old one, and only ``live.json`` moves (renamed whole over the old, so a reader sees
 one or the other: stale is fine, missing is never). Older files are the history a browser scrolls back through.
+
+**Each version's time.** A full and a version are written with the time of their data (:func:`file_set_time`), which
+their record and the live chain carry as an ISO-8601 UTC string under :data:`DATA_TIME_KEY`
+(``2026-11-03T23:01:00.000000Z``: fixed width, so the strings sort as the times do). It is so a browser can find the
+files for a chosen time with no back end work; :func:`read_record_at` is the same lookup here. A record written before
+times were recorded has no such key and is treated as having no time.
 """
 
 from __future__ import annotations
@@ -55,6 +70,7 @@ import os
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -74,13 +90,17 @@ except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses
     _PYARROW = False
 
 __all__ = [
+    "DATA_TIME_KEY",
     "DELETED_COLUMN",
     "MergeKind",
     "TablePlan",
     "file_set_dir",
     "file_set_gzip_path",
+    "file_set_time",
     "read_live_record",
+    "read_record_at",
     "read_version_record",
+    "write_file_set_first_job",
     "write_file_set_full_job",
     "write_file_set_version_job",
 ]
@@ -89,6 +109,9 @@ log = get_logger(__name__)
 
 #: the column a delta and a bundle mark a deleted key with (``merge.ts``' ``DELETE_MARKER``)
 DELETED_COLUMN: Final = "_deleted"
+#: the key a version's record and its live chain carry the time of its data under, an ISO-8601 UTC string
+#: (:func:`file_set_time`); absent from a record written before times were recorded
+DATA_TIME_KEY: Final = "data_time"
 #: the column the browser derives and a file never carries (``merge.ts``' ``MOST_RECENT``)
 _MOST_RECENT: Final = "most_recent_ind"
 #: the schema metadata key a stream names its table under (``catchUp.ts``' ``TABLE_METADATA``)
@@ -129,10 +152,14 @@ _GZIP_SUFFIX: Final = ".gz"
 #: path. Scale: the 49 MB full measured in serving took 1.45 s to gzip at 6, so about 1.9 s at 7, in the worker.
 _GZIP_LEVEL: Final = 7
 #: a file's kind as it may become a directory, and a version as it may become a name
-_KINDS: Final = frozenset({"full", "d", "b1", "b2"})
+_KINDS: Final = frozenset({"full", "first", "d", "b1", "b2"})
 _VERSION: Final = re.compile(r"^[0-9]+$")
 _PARTIAL: Final = ".partial"
 _VERSIONS: Final = "versions"
+#: each version's first view's record: ``firsts/<version>.json``
+_FIRSTS: Final = "firsts"
+#: a time as a record holds it: fixed width, so the strings sort as the times do
+_TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
 _LIVE: Final = "live.json"
 #: a record's format, in each record and ``live.json``
 _RECORD_FORMAT: Final = 1
@@ -180,7 +207,7 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :ptype set_name: str
     :param cut: the cut
     :ptype cut: str
-    :param kind: ``full``, ``d``, ``b1`` or ``b2``
+    :param kind: ``full``, ``first``, ``d``, ``b1`` or ``b2``
     :ptype kind: str
     :param start: the file's ``from`` version, a number or a record's digits
     :ptype start: int | str
@@ -189,7 +216,7 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
     :return: the path
     :rtype: Path
     :raises ValueError: when the set or cut is not one plain path segment (:func:`file_set_dir`), the kind is not one
-        of the four, or a version is not a non-negative whole number
+        of the five, or a version is not a non-negative whole number
     """
     directory = file_set_dir(root, set_name, cut)
     if kind not in _KINDS:
@@ -201,6 +228,28 @@ def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: in
             raise ValueError(f"a file set file's {what} is a non-negative whole number, got {version!r}")
         versions.append(int(text))
     return directory / f"{_file_name(kind, versions[0], versions[1])}{_GZIP_SUFFIX}"
+
+
+def file_set_time(at: datetime) -> str:
+    """a version's time as its record holds it (:data:`DATA_TIME_KEY`): ISO-8601 in UTC, to the microsecond, ``Z``.
+
+    :param at: the time, aware (any zone; held as UTC)
+    :ptype at: datetime
+    :return: the text
+    :rtype: str
+    :raises TypeError: when it is not a datetime
+    :raises ValueError: when it is naive
+    """
+    if not isinstance(at, datetime):
+        raise TypeError(f"a file set version's time is a datetime, got {type(at).__name__}")
+    if at.tzinfo is None or at.utcoffset() is None:
+        raise ValueError(f"a file set version's time is aware (UTC), not naive: {at!r}")
+    return at.astimezone(UTC).strftime(_TIME_FORMAT)
+
+
+def _time_of(record: Mapping[str, Any]) -> datetime | None:
+    text = record.get(DATA_TIME_KEY)
+    return None if text is None else datetime.fromisoformat(text)
 
 
 class _Rule:
@@ -465,7 +514,7 @@ def _finish(directory: Path, record: dict[str, Any]) -> str:
         assert found is not None  # noqa: S101 -- the name was taken, and records are never removed
         record = found
     _publish_live(directory, record)
-    return json.dumps(record, sort_keys=True)
+    return json.dumps(_with_first(directory, record), sort_keys=True)
 
 
 def _already(directory: Path, version: int) -> str | None:
@@ -475,7 +524,7 @@ def _already(directory: Path, version: int) -> str | None:
     if found is None:
         return None
     _publish_live(directory, found)
-    return json.dumps(found, sort_keys=True)
+    return json.dumps(_with_first(directory, found), sort_keys=True)
 
 
 def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str, Any]) -> dict[str, Any]:
@@ -499,15 +548,37 @@ def _handed(handoff: tuple[str, str, tuple[str, ...], int] | None) -> Any:
 
 
 def _record(
-    version: int, previous: int | None, written: list[dict[str, Any]], live: list[dict[str, Any]]
+    version: int, previous: int | None, data_time: str, written: list[dict[str, Any]], live: list[dict[str, Any]]
 ) -> dict[str, Any]:
     return {
         "format": _RECORD_FORMAT,
         "version": str(version),
         "previous": None if previous is None else str(previous),
+        DATA_TIME_KEY: data_time,
         "written": written,
-        "live": {"version": str(version), "files": live},
+        "live": {"version": str(version), DATA_TIME_KEY: data_time, "files": live},
     }
+
+
+def _first_entry(directory: Path, version: int | str) -> dict[str, Any] | None:
+    """the version's first view's entry, or None when none was written. Blocking."""
+    found = _read_json(directory / _FIRSTS / f"{version}.json")
+    return None if found is None else dict(found["first"])
+
+
+def _live_with_first(directory: Path, live: Mapping[str, Any]) -> dict[str, Any]:
+    """a live chain with its version's first view at the end, when one was written. Blocking."""
+    entry = _first_entry(directory, live["version"])
+    return dict(live) if entry is None else {**live, "files": [*live["files"], entry]}
+
+
+def _with_first(directory: Path, record: Mapping[str, Any]) -> dict[str, Any]:
+    """a version's record as answered: its first view, when one was written, at the end of ``written`` and of the
+    live chain. Never what is stored or published: ``live.json`` holds the chain without it. Blocking."""
+    entry = _first_entry(directory, record["version"])
+    if entry is None:
+        return dict(record)
+    return {**record, "written": [*record["written"], entry], "live": _live_with_first(directory, record["live"])}
 
 
 def write_file_set_full_job(
@@ -515,6 +586,7 @@ def write_file_set_full_job(
     set_name: str,
     cut: str,
     version: int,
+    data_time: str,
     plans: tuple[TablePlan, ...],
     tables: tuple[tuple[str, str], ...],
     handoff: tuple[str, str, tuple[str, ...], int] | None,
@@ -531,6 +603,8 @@ def write_file_set_full_job(
     :ptype cut: str
     :param version: the version the rows are at
     :ptype version: int
+    :param data_time: the time of the version's data (:func:`file_set_time`)
+    :ptype data_time: str
     :param plans: every table's declaration
     :ptype plans: tuple[TablePlan, ...]
     :param tables: each table and its rows' name in the hand-off
@@ -565,7 +639,7 @@ def write_file_set_full_job(
     finally:
         if mapped is not None:
             mapped.close()
-    return _finish(directory, _record(version, previous, [full], [full]))
+    return _finish(directory, _record(version, previous, data_time, [full], [full]))
 
 
 def _delta_tables(path: Path, rules: Mapping[str, Any]) -> dict[str, Any]:
@@ -608,6 +682,7 @@ def write_file_set_version_job(
     set_name: str,
     cut: str,
     version: int,
+    data_time: str,
     plans: tuple[TablePlan, ...],
     changes: tuple[tuple[str, str | None, str | None], ...],
     fan_out: int,
@@ -629,6 +704,8 @@ def write_file_set_version_job(
     :ptype cut: str
     :param version: the version, after the live one
     :ptype version: int
+    :param data_time: the time of the version's data (:func:`file_set_time`)
+    :ptype data_time: str
     :param plans: every table's declaration
     :ptype plans: tuple[TablePlan, ...]
     :param changes: each changed table, its rows' and its deletes' names in the hand-off (None for none)
@@ -706,7 +783,66 @@ def write_file_set_version_job(
             "file set full rebuilt by merge",
             extra={"extra_data": {"set": set_name, "cut": cut, "version": version, "bytes": entry["bytes"]}},
         )
-    return _finish(directory, _record(version, previous, written, chain))
+    return _finish(directory, _record(version, previous, data_time, written, chain))
+
+
+def write_file_set_first_job(
+    root: str,
+    set_name: str,
+    cut: str,
+    version: int,
+    tables: tuple[tuple[str, str], ...],
+    handoff: tuple[str, str, tuple[str, ...], int] | None,
+) -> str:
+    """write the live version's first view (``first/<v>-<v>.arrow``, its gzip beside it) and its record
+    (``firsts/<v>.json``), each once: a first view already written for the version stands and is the answer. In a
+    worker process (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_first`).
+
+    Should a newer version go live while this runs, the first view is still written and its version's record names
+    it; the live chain, at the newer version, does not.
+
+    :param root: the delta files' root
+    :ptype root: str
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param version: the live version
+    :ptype version: int
+    :param tables: each table and its rows' name in the hand-off
+    :ptype tables: tuple[tuple[str, str], ...]
+    :param handoff: the shared-memory hand-off's ``(root, id, tables, bytes)``
+    :ptype handoff: tuple | None
+    :return: the version's record with the first view in it, JSON
+    :rtype: str
+    :raises LookupError: when the cut has no full yet
+    :raises ValueError: when the version is not the live one
+    """
+    _require_arrow()
+    directory = file_set_dir(Path(root), set_name, cut)
+    live = _read_json(directory / _LIVE)
+    if live is None:
+        raise LookupError(f"file set {set_name}/{cut} has no full yet: a first view follows its version's files")
+    held = int(live["live"]["version"])
+    if version != held:
+        raise ValueError(
+            f"file set {set_name}/{cut}: version {version} is not the live {held}; a first view is the live one's"
+        )
+    record = _read_json(directory / _VERSIONS / f"{version}.json")
+    assert record is not None  # noqa: S101 -- a version's record is written before live.json moves to it
+    side = directory / _FIRSTS / f"{version}.json"
+    if not side.exists():
+        mapped = _handed(handoff)
+        try:
+            given = {} if mapped is None else mapped.tables
+            rows = {name: given[handed].combine_chunks() for name, handed in tables}
+            entry = _saved(directory, "first", version, version, rows)
+        finally:
+            if mapped is not None:
+                mapped.close()
+        body = {"format": _RECORD_FORMAT, "version": str(version), "first": entry}
+        _write_once(side, json.dumps(body, sort_keys=True).encode())
+    return json.dumps(_with_first(directory, record), sort_keys=True)
 
 
 def read_live_record(root: Path, set_name: str, cut: str) -> dict[str, Any] | None:
@@ -718,12 +854,14 @@ def read_live_record(root: Path, set_name: str, cut: str) -> dict[str, Any] | No
     :ptype set_name: str
     :param cut: the cut
     :ptype cut: str
-    :return: ``{version, files}``, each file ``{kind, from, to, name, bytes, gzip_bytes}`` (no ``gzip_bytes`` in a
-        record written before gzips were stored)
+    :return: ``{version, data_time, files}``, each file ``{kind, from, to, name, bytes, gzip_bytes}`` (no
+        ``gzip_bytes`` in a record written before gzips were stored, no ``data_time`` before times were); the live
+        version's first view, when one was written, last
     :rtype: dict[str, Any] | None
     """
-    body = _read_json(file_set_dir(root, set_name, cut) / _LIVE)
-    return None if body is None else dict(body["live"])
+    directory = file_set_dir(root, set_name, cut)
+    body = _read_json(directory / _LIVE)
+    return None if body is None else _live_with_first(directory, body["live"])
 
 
 def read_version_record(root: Path, set_name: str, cut: str, version: int) -> dict[str, Any] | None:
@@ -737,7 +875,48 @@ def read_version_record(root: Path, set_name: str, cut: str, version: int) -> di
     :ptype cut: str
     :param version: the version
     :ptype version: int
-    :return: ``{format, version, previous, written, live}``
+    :return: ``{format, version, previous, data_time, written, live}`` (no ``data_time`` in a record written before
+        times were), the version's first view, when one was written, last in ``written`` and in the live chain
     :rtype: dict[str, Any] | None
     """
-    return _read_json(file_set_dir(root, set_name, cut) / _VERSIONS / f"{version}.json")
+    directory = file_set_dir(root, set_name, cut)
+    body = _read_json(directory / _VERSIONS / f"{version}.json")
+    return None if body is None else _with_first(directory, body)
+
+
+def read_record_at(root: Path, set_name: str, cut: str, at: datetime) -> dict[str, Any] | None:
+    """the record of the version that was live at ``at``: the newest version whose data's time is at or before it, or
+    None when there is none (no version yet, every one later, or none with a time). Blocking.
+
+    **Cost.** One listing of the cut's ``versions/`` directory, then one record read per version from the newest back
+    until one's time is at or before ``at``: a time near the live one reads one or two records, the night's first
+    version reads them all (a few thousand small JSON files on the night). No index is kept; a record without a time
+    (written before times were recorded) is passed over.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param at: the time, aware
+    :ptype at: datetime
+    :return: the record as :func:`read_version_record` answers it
+    :rtype: dict[str, Any] | None
+    :raises ValueError: when ``at`` is naive
+    """
+    wanted = datetime.fromisoformat(file_set_time(at))
+    directory = file_set_dir(root, set_name, cut)
+    try:
+        names = os.listdir(directory / _VERSIONS)
+    except FileNotFoundError:  # NOSILENT: no version written yet, so none was live at any time
+        return None
+    stems = (name.removesuffix(".json") for name in names if name.endswith(".json"))
+    for version in sorted((int(stem) for stem in stems if _VERSION.match(stem)), reverse=True):
+        body = _read_json(directory / _VERSIONS / f"{version}.json")
+        if body is None:
+            continue
+        held = _time_of(body)
+        if held is not None and held <= wanted:
+            return _with_first(directory, body)
+    return None
