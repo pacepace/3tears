@@ -176,6 +176,7 @@ from threetears.core.collections.copy_key_work import (
 from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job
 from threetears.core.collections.delta_copy_beats import CopyBeats
 from threetears.core.collections.delta_files import (
+    CheckedFile,
     DeltaFileUnreadableError,
     delta_files_root,
     key_text_table,
@@ -4753,12 +4754,13 @@ class CopyFollower:
         :ptype part: FullPart
         :param path: the part's file
         :ptype path: Path
-        :return: its runs (``shared_copy.PART_RUNS_SCHEMA``); None when its runs are not ranges of it
-        :rtype: pyarrow.Table | None
+        :return: the part as the job verified it (``delta_files.CheckedFile``: the plan carries it to each step, so the
+            start hashes it once), and its runs (``shared_copy.PART_RUNS_SCHEMA``; None when they are not ranges of it)
+        :rtype: tuple[CheckedFile | None, pyarrow.Table | None]
         """
         assert table.runs is not None  # noqa: S101 -- asked only of a per-run table
-        found = await self._workers.run(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
-        return None if found is None else from_ipc(found)
+        checked, found = await self._workers.run(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
+        return None if checked is None else CheckedFile.from_plain(checked), None if found is None else from_ipc(found)
 
     async def _back_fill(self) -> bool:
         """one step of a start's back fill, as the owner (under the pass lock): the per-run table whose next older run

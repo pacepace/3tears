@@ -79,7 +79,9 @@ from threetears.observe.metrics import counter, histogram
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
 from threetears.core.collections.delta_files import (
+    CHECKED_FILE_TYPE,
     ORDERED_METADATA,
+    CheckedFile,
     DeltaFileUnreadableError,
     delta_file_version,
     in_key_order,
@@ -1025,10 +1027,21 @@ class _StagesPartFiles(Protocol):
     """
 
     def stage_part_file(
-        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, starts: Any = None, lengths: Any = None
+        self,
+        stage: str,
+        table: str,
+        path: Path,
+        *,
+        rows: int,
+        nbytes: int,
+        starts: Any = None,
+        lengths: Any = None,
+        checked: CheckedFile | None = None,
     ) -> int:
         """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``, or only its
-        ranges (``starts``, ``lengths``: each range's first row and rows, ascending); the rows staged."""
+        ranges (``starts``, ``lengths``: each range's first row and rows, ascending); ``checked``, the file as the
+        start's plan verified it (its apply worker skips the hash while the file is still that one); the rows
+        staged."""
         ...
 
 
@@ -1063,8 +1076,10 @@ class StagedFull:
 
 #: a start's plan of a per-run table's runs (:meth:`VolumeFulls.start_plan`): a row a run of a part, a run's rows one
 #: range of its part's file (``shared_copy.PART_RUNS_SCHEMA``): its state, its file (relative to the root), the rows
-#: and bytes its manifest and the volume say the file holds, the run, its time (seconds), its range, and whether it
-#: holds some key's newest row
+#: and bytes its manifest and the volume say the file holds, the run, its time (seconds), its range, whether it
+#: holds some key's newest row, and the file as the plan's job verified it (``delta_files.CheckedFile``; null when it
+#: changed while read): each step's page carries it, so a start hashes each part once (2026-12-02: its back fill's
+#: steps hashed the 9,000,000-row table about 36 times)
 START_PLAN_SCHEMA: Final[Any] = (
     pa.schema(
         [
@@ -1077,6 +1092,7 @@ START_PLAN_SCHEMA: Final[Any] = (
             pa.field("start", pa.int64(), nullable=False),
             pa.field("length", pa.int64(), nullable=False),
             pa.field("newest", pa.bool_(), nullable=False),
+            pa.field("checked", CHECKED_FILE_TYPE),
         ]
     )
     if _PYARROW
@@ -1199,13 +1215,14 @@ class VolumeFulls:
             restarted pod applied the same tables three times, lsf_projections (9,040,089 rows) each time, 30-72 s and
             6 GiB of the apply worker a time. Empty for a first look
         :ptype loaded: Mapping[str, FullTable] | None
-        :param part_runs: with ``apply_each``, each per-run table's (:attr:`FollowedTable.runs`) part's runs
-            (``shared_copy.PART_RUNS_SCHEMA``, found in the copy's worker; None when its runs are not ranges of it): the
+        :param part_runs: with ``apply_each``, each per-run table's (:attr:`FollowedTable.runs`) part as the copy's
+            worker verified it (``delta_files.CheckedFile``) and its runs (``shared_copy.PART_RUNS_SCHEMA``, found in
+            the copy's worker; None when its runs are not ranges of it): the
             table is then loaded newest first, never whole: the runs holding each key's newest row, of every state, in
             steps of at most ``segment_rows`` (the first whole, emptying the table), and its older runs are left to the
             caller's back fill (``on_loaded``). Why (Pace, 2026-12-02): "we load the newest first and work back", "we
             can't do a full load". None loads every table whole
-        :ptype part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[pyarrow.Table | None]] | None
+        :ptype part_runs: Callable[[FollowedTable, FullPart, Path], Awaitable[tuple[CheckedFile | None, Any]]] | None
         :param segment_rows: the most rows a step of a per-run table stages (with ``part_runs``)
         :ptype segment_rows: int
         :param on_loaded: with ``apply_each``, told each table once every step of it this look stages is applied, with
@@ -1398,7 +1415,7 @@ class VolumeFulls:
         """
         path = self.root / part.file
         size = (await asyncio.to_thread(path.stat)).st_size
-        runs = await part_runs(table, part, path)
+        checked, runs = await part_runs(table, part, path)
         if runs is None:
             return None
         count = runs.num_rows
@@ -1409,6 +1426,7 @@ class VolumeFulls:
                 pa.repeat(pa.scalar(part.rows, pa.int64()), count),
                 pa.repeat(pa.scalar(size, pa.int64()), count),
                 *(runs.column(column) for column in ("run", "at", "start", "length", "newest")),
+                pa.repeat(pa.scalar(None if checked is None else checked.as_row(), CHECKED_FILE_TYPE), count),
             ],
             schema=START_PLAN_SCHEMA,
         )
@@ -1460,6 +1478,7 @@ class VolumeFulls:
                         version="",
                         rows=int(group.column("rows")[0].as_py()),
                     )
+                    said = group.column("checked")[0].as_py()
                     rows += await asyncio.to_thread(
                         self._stage_part,
                         backend,
@@ -1468,6 +1487,7 @@ class VolumeFulls:
                         part,
                         group.column("start").to_numpy(),
                         group.column("length").to_numpy(),
+                        None if said is None else CheckedFile(**said),
                     )
                     begin = int(end)
         except BaseException:
@@ -1555,11 +1575,13 @@ class VolumeFulls:
         part: FullPart,
         starts: Any = None,
         lengths: Any = None,
+        checked: CheckedFile | None = None,
     ) -> int:
         """one part read off the volume and staged, on the caller's worker thread, or only its ranges (``starts``,
         ``lengths``: each range's first row and rows, ascending); staged by its file alone for a backend that loads it
         in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum, then the rows its
-        manifest says, raising as this does).
+        manifest says, raising as this does), its hash skipped while the file is still the one the start's plan
+        verified (``checked``).
 
         :return: the rows staged
         :raises ValueError: when the part holds other than the rows its manifest says
@@ -1575,7 +1597,14 @@ class VolumeFulls:
             _PART_CHECKS.labels(outcome="handed").inc()
             return int(
                 backend.stage_part_file(
-                    stage, table.name, path, rows=part.rows, nbytes=size, starts=starts, lengths=lengths
+                    stage,
+                    table.name,
+                    path,
+                    rows=part.rows,
+                    nbytes=size,
+                    starts=starts,
+                    lengths=lengths,
+                    checked=checked,
                 )
             )
         # its checksum verified first: a damaged part raises DeltaFileUnreadableError, never stages other rows

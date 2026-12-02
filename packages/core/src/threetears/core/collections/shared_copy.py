@@ -161,7 +161,15 @@ from threetears.core.collections.copy_parts import (
     tier_of,
     tier_part,
 )
-from threetears.core.collections.delta_files import ORDERED_METADATA, checked_volume_body, in_key_order, part_rows_of
+from threetears.core.collections.delta_files import (
+    CHECKED_FILE_TYPE,
+    ORDERED_METADATA,
+    CheckedFile,
+    checked_volume_body,
+    checked_volume_file,
+    in_key_order,
+    part_rows_of,
+)
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -373,7 +381,9 @@ class ChangePage:
 #: a page of part files' rows (:data:`PARTS`): each file's path (absolute, on the delta-files volume every pod mounts),
 #: the rows its manifest says it holds, its bytes on the volume, and the row ranges of it the change takes (each
 #: range's first row and its rows, ascending; null for the whole file): a start from the volume takes a per-run table's
-#: part a few runs at a time (``copy_follower.START_SEGMENT_ROWS``), each run's rows one range of the part
+#: part a few runs at a time (``copy_follower.START_SEGMENT_ROWS``), each run's rows one range of the part; and the
+#: file as the start's plan verified it (``delta_files.CheckedFile``; null when none did): the worker skips its hash
+#: while the file on disk is still that one, and verifies it in full otherwise
 _PART_FILES: Final = pa.schema(
     [
         ("file", pa.string()),
@@ -381,6 +391,7 @@ _PART_FILES: Final = pa.schema(
         ("bytes", pa.int64()),
         ("starts", pa.list_(pa.int64())),
         ("lengths", pa.list_(pa.int64())),
+        ("checked", CHECKED_FILE_TYPE),
     ]
 )
 
@@ -390,7 +401,14 @@ _Ranges = tuple[np.ndarray, np.ndarray] | None
 
 
 def part_files_page(
-    table: str, file: str, rows: int, nbytes: int, *, starts: Any = None, lengths: Any = None
+    table: str,
+    file: str,
+    rows: int,
+    nbytes: int,
+    *,
+    starts: Any = None,
+    lengths: Any = None,
+    checked: CheckedFile | None = None,
 ) -> ChangePage:
     """a page naming one of a full's part files (``volume_fulls``): the apply worker maps the file and loads its rows
     as they are, a part at a time (:func:`_loaded_as_is`), so the serving process never reads them.
@@ -411,6 +429,9 @@ def part_files_page(
     :ptype starts: pyarrow.Array | None
     :param lengths: each range's rows (with ``starts``)
     :ptype lengths: pyarrow.Array | None
+    :param checked: the file as the start's plan verified it: the worker skips its hash while it is still that file
+        (``delta_files.checked_volume_body``); None verifies it
+    :ptype checked: CheckedFile | None
     :return: the page
     :rtype: ChangePage
     :raises ValueError: when ``starts`` and ``lengths`` are not given together, of one length
@@ -425,8 +446,15 @@ def part_files_page(
             pa.ListArray.from_arrays(pa.array([0, len(lengths)], pa.int32()), pa.array(lengths, pa.int64())),
         )
     )
+    identity = pa.array([None if checked is None else checked.as_row()], CHECKED_FILE_TYPE)
     named = pa.Table.from_arrays(
-        [pa.array([file], pa.string()), pa.array([rows], pa.int64()), pa.array([nbytes], pa.int64()), *ranges],
+        [
+            pa.array([file], pa.string()),
+            pa.array([rows], pa.int64()),
+            pa.array([nbytes], pa.int64()),
+            *ranges,
+            identity,
+        ],
         schema=_PART_FILES,
     )
     return ChangePage(PARTS, table, named)
@@ -2393,11 +2421,12 @@ def _loads_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Tabl
     )
 
 
-def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges]]:
-    """a page of part files' paths, their manifests' rows and the ranges of each the change takes (one Python object a
-    file, its ranges numpy arrays: never one a row or a run)."""
-    found: list[tuple[str, int, _Ranges]] = []
+def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | None]]:
+    """a page of part files' paths, their manifests' rows, the ranges of each the change takes and each as the start's
+    plan verified it (one Python object a file, its ranges numpy arrays: never one a row or a run)."""
+    found: list[tuple[str, int, _Ranges, CheckedFile | None]] = []
     starts, lengths = page.column("starts").combine_chunks(), page.column("lengths").combine_chunks()
+    identities = page.column("checked").to_pylist()  # one a file
     for at, (file, rows) in enumerate(
         zip(page.column("file").to_pylist(), page.column("rows").to_pylist(), strict=True)
     ):
@@ -2407,20 +2436,24 @@ def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges]]:
                 starts.values.slice(starts.offsets[at].as_py(), len(starts[at])).to_numpy(),
                 lengths.values.slice(lengths.offsets[at].as_py(), len(lengths[at])).to_numpy(),
             )
-        found.append((file, rows, ranges))
+        said = identities[at]
+        found.append((file, rows, ranges, None if said is None else CheckedFile(**said)))
     return found
 
 
-def _part_read(file: str, rows: int, body: pa.Buffer | None = None, ranges: _Ranges = None) -> pa.Table:
+def _part_read(
+    file: str, rows: int, body: pa.Buffer | None = None, ranges: _Ranges = None, checked: CheckedFile | None = None
+) -> pa.Table:
     """one part file's rows, or the ranges of them a change takes: its checksum verified (unless ``body``, its bytes
-    checked already, is given), mapped in place when uncompressed, decoded when zstd, its manifest's count of rows held
-    to. A range is a slice of the mapped rows (no row copied), the ranges in the part's order.
+    checked already, is given, or ``checked`` says this start verified it and the file is still that one:
+    ``delta_files.checked_volume_body``), mapped in place when uncompressed, decoded when zstd, its manifest's count of
+    rows held to. A range is a slice of the mapped rows (no row copied), the ranges in the part's order.
 
     :raises FileNotFoundError: when it is not on the volume (a newer full swept it: the start looks again)
     :raises DeltaFileUnreadableError: when it is damaged
     :raises ValueError: when it holds other than the rows its manifest says, or a range is past its rows
     """
-    read = part_rows_of(checked_volume_body(Path(file)) if body is None else body)
+    read = part_rows_of(checked_volume_body(Path(file), checked) if body is None else body)
     if read.num_rows != rows:
         raise ValueError(f"part {file} holds {read.num_rows} rows, its manifest says {rows}")
     if ranges is None:
@@ -2445,7 +2478,10 @@ def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Tab
         if kind != PARTS:
             read.append((kind, page))
             continue
-        read.extend((ROWS, _part_read(file, rows, ranges=ranges)) for file, rows, ranges in _part_files(page))
+        read.extend(
+            (ROWS, _part_read(file, rows, ranges=ranges, checked=checked))
+            for file, rows, ranges, checked in _part_files(page)
+        )
     return read
 
 
@@ -2498,8 +2534,9 @@ def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]])
     found: list[_ScannedPart] = []
     times: dict[str, pa.Table] = {}  # function-local: each scope's runs, a part's at a time
     for _, page in pages:
-        for file, count, ranges in _part_files(page):
-            body = checked_volume_body(Path(file))
+        for file, count, ranges, checked in _part_files(page):
+            # once a start: a part its plan verified is hashed again only if the file is no longer that one
+            body = checked_volume_body(Path(file), checked)
             read = _part_read(file, count, body, ranges)
             said = (read.schema.metadata or {}).get(ORDERED_METADATA)
             ordered = said is not None and tuple(json.loads(said)) == tuple(rule.key)
@@ -2961,10 +2998,15 @@ PART_RUNS_SCHEMA: Final = pa.schema(
 )
 
 
-def part_runs_job(file: str, rows: int, key: tuple[str, ...], run_column: str, time_column: str) -> bytes | None:
+def part_runs_job(
+    file: str, rows: int, key: tuple[str, ...], run_column: str, time_column: str
+) -> tuple[tuple[int, int, int, int, int, bytes] | None, bytes | None]:
     """a per-run table's part's runs (:data:`PART_RUNS_SCHEMA`), as Arrow IPC stream bytes, in the copy's worker
     process: what a start from the volume plans its steps by (``volume_fulls.VolumeFulls.stage``). The part mapped
-    (its checksum verified), only its key and time columns read; a Python object a run at most, never a row.
+    (its checksum verified), only its key and time columns read; a Python object a run at most, never a row. With them,
+    the part as it was verified (``delta_files.CheckedFile.as_plain``: a job answers plain data): the plan carries it to
+    every step's page, so the start
+    hashes each part once, here, and a step re-verifies a file only when it is no longer this one.
 
     A run's rows are one range of the part when its writer ordered it by a key whose run column follows its scope
     column (``volume_fulls.write_full_part``). A run's time is its rows' newest; a run is ``newest`` when one of its
@@ -2981,23 +3023,26 @@ def part_runs_job(file: str, rows: int, key: tuple[str, ...], run_column: str, t
     :ptype run_column: str
     :param time_column: its column of the run's time
     :ptype time_column: str
-    :return: the runs; None when a run's rows are not one range of the part (it is then loaded whole)
-    :rtype: bytes | None
+    :return: the part as verified (None when it changed while it was read), and the runs (None when a run's rows are
+        not one range of the part: it is then loaded whole)
+    :rtype: tuple[tuple[int, int, int, int, int, bytes] | None, bytes | None]
     :raises FileNotFoundError: when it is not on the volume
     :raises DeltaFileUnreadableError: when it is damaged
     :raises ValueError: when it holds other than the rows its manifest says
     """
-    read = _part_read(file, rows)
+    body, identity = checked_volume_file(Path(file))
+    checked = None if identity is None else identity.as_plain()
+    read = _part_read(file, rows, body)
     sink = pa.BufferOutputStream()
     if not read.num_rows:
         with ipc.new_stream(sink, PART_RUNS_SCHEMA) as writer:
             writer.write_table(PART_RUNS_SCHEMA.empty_table())
-        return bytes(sink.getvalue())
+        return checked, bytes(sink.getvalue())
     runs = pc.cast(read.column(run_column).combine_chunks(), pa.int64())
     encoded = pc.run_end_encode(runs)
     values = encoded.values
     if len(pc.unique(values)) != len(values):
-        return None
+        return checked, None
     ends = encoded.run_ends.to_numpy().astype(np.int64)
     starts = np.concatenate([[0], ends[:-1]]).astype(np.int64)
     at = pc.fill_null(_seconds(read.column(time_column)), -np.inf)
@@ -3021,7 +3066,7 @@ def part_runs_job(file: str, rows: int, key: tuple[str, ...], run_column: str, t
     ).cast(PART_RUNS_SCHEMA)
     with ipc.new_stream(sink, PART_RUNS_SCHEMA) as writer:
         writer.write_table(found)
-    return bytes(sink.getvalue())
+    return checked, bytes(sink.getvalue())
 
 
 # -- what a product's hooks let go ---------------------------------------------------------------------------------

@@ -115,9 +115,12 @@ __all__ = [
     "LoadDelta",
     "OWN_DELTA_SAVES",
     "TableDelta",
+    "CHECKED_FILE_TYPE",
+    "CheckedFile",
     "build_file_table",
     "check_delta_scope",
     "checked_volume_body",
+    "checked_volume_file",
     "delta_file_version",
     "delta_files_root",
     "entity_key_batch",
@@ -1040,39 +1043,158 @@ def write_volume_file(sink: BinaryIO, table: Any, *, compression: str | None = N
     sink.write(hashing.digest() + _CHECKSUM_MARK)
 
 
-def checked_volume_body(path: Path) -> Any:
+@dataclass(frozen=True, slots=True)
+class CheckedFile:
+    """a volume file as it stood when its checksum was verified (:func:`checked_volume_file`): its bytes, its last
+    write and its last status change (ns: a write, a rename onto it, or a reset of its write time each move this one),
+    its inode and device, and the digest its trailer carries. An immutable value handed along with the
+    file's name (a start's plan, a step's page), never kept in shared state: a later read of the file skips the hash
+    only while the file on disk is still this one (:func:`checked_volume_body`).
+
+    **Why** (2026-12-02, ``test_copy_start_newest_first_budget``): a start's back fill steps each re-read and hashed
+    every part they touched, and with runs ordered by time across states nearly every step touched every part: the
+    9,000,000-row table was hashed about 36 times in one start. Now its plan's job verifies each part once and every
+    step's page carries this identity.
+    """
+
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    inode: int
+    device: int
+    digest: bytes
+
+    def as_row(self) -> dict[str, Any]:
+        """this identity as a value of :data:`CHECKED_FILE_TYPE` (a plan's or a page's column)."""
+        return {
+            "size": self.size,
+            "mtime_ns": self.mtime_ns,
+            "ctime_ns": self.ctime_ns,
+            "inode": self.inode,
+            "device": self.device,
+            "digest": self.digest,
+        }
+
+    def as_plain(self) -> tuple[int, int, int, int, int, bytes]:
+        """this identity as plain data: what a worker process's job answers (``process_workers`` hands nothing else)."""
+        return (self.size, self.mtime_ns, self.ctime_ns, self.inode, self.device, self.digest)
+
+    @classmethod
+    def from_plain(cls, plain: tuple[int, int, int, int, int, bytes]) -> CheckedFile:
+        """an identity from :meth:`as_plain`'s plain data."""
+        size, mtime_ns, ctime_ns, inode, device, digest = plain
+        return cls(size=size, mtime_ns=mtime_ns, ctime_ns=ctime_ns, inode=inode, device=device, digest=digest)
+
+    @classmethod
+    def of(cls, stat: os.stat_result, digest: bytes) -> CheckedFile:
+        """the identity of a file as ``stat`` saw it, its trailer's digest ``digest``."""
+        return cls(
+            size=int(stat.st_size),
+            mtime_ns=int(stat.st_mtime_ns),
+            ctime_ns=int(stat.st_ctime_ns),
+            inode=int(stat.st_ino),
+            device=int(stat.st_dev),
+            digest=bytes(digest),
+        )
+
+
+#: a :class:`CheckedFile` as an Arrow value: a start's plan's column and a step's page's (null when none verified it)
+CHECKED_FILE_TYPE: Final[Any] = (
+    pa.struct(
+        [
+            ("size", pa.int64()),
+            ("mtime_ns", pa.int64()),
+            ("ctime_ns", pa.int64()),
+            ("inode", pa.int64()),
+            ("device", pa.int64()),
+            ("digest", pa.binary()),
+        ]
+    )
+    if _PYARROW
+    else None
+)
+
+
+def checked_volume_body(path: Path, checked: CheckedFile | None = None) -> Any:
     """a volume file's IPC bytes, its checksum verified, mapped (:func:`_checked_ipc`): what a reader that opens the
     file itself (a copy's apply worker loading a full's part, ``shared_copy``) opens the IPC file from. Blocking.
 
+    With ``checked`` (the file as an earlier read of this start verified it, :func:`checked_volume_file`), the hash is
+    skipped only when the file is still that one: its size, last write, last status change, inode and device the same
+    before and after it is mapped, and its trailer the same digest. Anything else (the file replaced or written since) is verified in
+    full, as with no ``checked``: a file whose identity changed is never trusted.
+
     :param path: the file
     :ptype path: Path
+    :param checked: the file as it was verified earlier; None verifies it
+    :ptype checked: CheckedFile | None
     :return: the IPC bytes, mapped
     :rtype: pyarrow.Buffer
     :raises FileNotFoundError: when it is not there
     :raises DeltaFileUnreadableError: when it carries no trailer, or its bytes do not match the checksum
     """
-    return _checked_ipc(path)
+    if checked is not None:
+        before = os.stat(path)
+        if CheckedFile.of(before, checked.digest) == checked:
+            whole, digest = _mapped_with_trailer(path)
+            if digest == checked.digest and CheckedFile.of(os.stat(path), digest) == checked:
+                return whole.slice(0, whole.size - _CHECKSUM_TRAILER)
+    return _checked_ipc(path)[0]
 
 
-def _checked_ipc(path: Path) -> Any:
-    """a volume file's IPC bytes, its checksum verified before any is decoded. Blocking.
+def checked_volume_file(path: Path) -> tuple[Any, CheckedFile | None]:
+    """a volume file's IPC bytes, its checksum verified (:func:`_checked_ipc`), and its identity as verified: what a
+    later read of the same file this start hands to :func:`checked_volume_body` to skip the hash. None for the identity
+    when the file changed while it was read (its stat before and after differ): nothing later skips its hash. Blocking.
 
     :param path: the file
     :ptype path: Path
-    :return: the IPC bytes, mapped (``pa.memory_map``: the map outlives the file's handle), for ``pa_ipc.open_file``
-    :rtype: pyarrow.Buffer
+    :return: the IPC bytes, mapped, and the file's identity
+    :rtype: tuple[pyarrow.Buffer, CheckedFile | None]
     :raises FileNotFoundError: when it is not there
     :raises DeltaFileUnreadableError: when it carries no trailer, or its bytes do not match the checksum
+    """
+    before = os.stat(path)
+    body, digest = _checked_ipc(path)
+    after = os.stat(path)
+    identity = CheckedFile.of(after, digest)
+    return body, identity if CheckedFile.of(before, digest) == identity else None
+
+
+def _mapped_with_trailer(path: Path) -> tuple[Any, bytes]:
+    """a volume file mapped whole and the digest its trailer carries. Blocking.
+
+    :raises DeltaFileUnreadableError: when it carries no trailer
     """
     with pa.memory_map(str(path)) as source:
         whole = source.read_buffer()
     size = whole.size
     if size < _CHECKSUM_TRAILER or whole.slice(size - len(_CHECKSUM_MARK)).to_pybytes() != _CHECKSUM_MARK:
         raise DeltaFileUnreadableError(f"{path}: no checksum trailer: not a file of this format, or cut short")
-    body = whole.slice(0, size - _CHECKSUM_TRAILER)
-    if hashlib.sha256(memoryview(body)).digest() != whole.slice(size - _CHECKSUM_TRAILER, 32).to_pybytes():
+    return whole, whole.slice(size - _CHECKSUM_TRAILER, 32).to_pybytes()
+
+
+def _volume_digest(body: Any) -> bytes:
+    """the sha256 of a volume file's IPC bytes (its trailer's checksum). Blocking: the bytes' one hash a read."""
+    return hashlib.sha256(memoryview(body)).digest()
+
+
+def _checked_ipc(path: Path) -> tuple[Any, bytes]:
+    """a volume file's IPC bytes, its checksum verified before any is decoded, and that checksum. Blocking.
+
+    :param path: the file
+    :ptype path: Path
+    :return: the IPC bytes, mapped (``pa.memory_map``: the map outlives the file's handle), for ``pa_ipc.open_file``,
+        and the digest verified
+    :rtype: tuple[pyarrow.Buffer, bytes]
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it carries no trailer, or its bytes do not match the checksum
+    """
+    whole, digest = _mapped_with_trailer(path)
+    body = whole.slice(0, whole.size - _CHECKSUM_TRAILER)
+    if _volume_digest(body) != digest:
         raise DeltaFileUnreadableError(f"{path}: its bytes do not match its checksum: the file is damaged")
-    return body
+    return body, digest
 
 
 def part_rows_of(body: Any) -> Any:
@@ -1104,7 +1226,7 @@ def read_volume_file(path: Path, *, columns: Sequence[str] | None = None) -> Any
     :raises FileNotFoundError: when it is not there
     :raises DeltaFileUnreadableError: when its checksum does not hold
     """
-    body = _checked_ipc(path)
+    body = _checked_ipc(path)[0]
     if columns is None:
         return pa_ipc.open_file(pa.BufferReader(body)).read_all()
     schema = pa_ipc.open_file(pa.BufferReader(body)).schema
@@ -1187,7 +1309,7 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
     with _decoding(path):
-        body = _checked_ipc(path)
+        body = _checked_ipc(path)[0]
         schema = pa_ipc.open_file(pa.BufferReader(body)).schema
         metadata = schema.metadata or {}
         named, _write = _checked_metadata(path, metadata, table)

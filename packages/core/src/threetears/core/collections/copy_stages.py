@@ -66,6 +66,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange
 from threetears.core.collections.copy_follower import is_reload_stage
 from threetears.core.collections.copy_lane import ApplyLane
 from threetears.core.collections.copy_reload import Reload, ReloadLane
+from threetears.core.collections.delta_files import CheckedFile
 from threetears.core.declared import whole_read_block
 from threetears.core.collections.shared_copy import (
     KEYS,
@@ -241,7 +242,16 @@ class SharedCopyStages:
         return int(rows.num_rows)
 
     def stage_part_file(
-        self, stage: str, table: str, path: Path, *, rows: int, nbytes: int, starts: Any = None, lengths: Any = None
+        self,
+        stage: str,
+        table: str,
+        path: Path,
+        *,
+        rows: int,
+        nbytes: int,
+        starts: Any = None,
+        lengths: Any = None,
+        checked: CheckedFile | None = None,
     ) -> int:
         """add one of a full's part files to ``stage`` (as ``VolumeFulls.stage`` asks a backend that can): a page naming the
         file (``shared_copy.part_files_page``), never its rows. The apply worker maps the file and loads it as it is, a part
@@ -266,12 +276,17 @@ class SharedCopyStages:
         :ptype starts: pyarrow.Array | None
         :param lengths: each range's rows (with ``starts``)
         :ptype lengths: pyarrow.Array | None
+        :param checked: the file as the start's plan verified it: the apply worker skips its hash while the file is
+            still that one (``delta_files.checked_volume_body``); None verifies it
+        :ptype checked: CheckedFile | None
         :return: the rows staged
         :rtype: int
         :raises ValueError: for an unknown table, a stage of another table or a name not a stage's
         """
         self._known(table)
-        page = part_files_page(table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths)
+        page = part_files_page(
+            table, str(path.absolute()), rows, nbytes, starts=starts, lengths=lengths, checked=checked
+        )
         with self._lock:
             self._added(_named(stage), table, [page])
         return int(rows) if lengths is None else int(pa.array(lengths, pa.int64()).to_numpy().sum())
