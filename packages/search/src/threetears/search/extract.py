@@ -64,7 +64,8 @@ Rulings taken in this module, recorded here per the Gate A precedent:
 - **A page is read in one job, from one parse**
   (:func:`~threetears.search.page_read.page_article`): its text, title and
   date come from one lxml tree, and the date is htmldate's ordinary search
-  given the address that answered, never its extensive search.
+  given the address that answered unless the page names its own address,
+  never its extensive search.
 - **A worker's death is not the page's failure.** A read whose worker
   process died is recorded ``failed`` with "the page could not be read: the
   process reading it stopped before it finished" and "try again"; a page
@@ -75,7 +76,9 @@ Rulings taken in this module, recorded here per the Gate A precedent:
 
 from __future__ import annotations
 
+import builtins
 import os
+import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
@@ -838,23 +841,56 @@ async def _read_carrier(
     )
 
 
-def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str], ...], read_in: int) -> None:
+def _record_from_elsewhere(absorbed: tuple[tuple[str, str, str, str, str], ...], read_in: tuple[str, int]) -> None:
     """Record, in this process, what a page read that ran in another one absorbed.
 
     The job recorded it where it ran, which in a worker process is the worker's log and counters, read by no operator.
     A job that ran here (no workers, or a pool that ran it inline) has already recorded it, and is not counted twice.
 
-    :param absorbed: what the job absorbed, each as (what it recorded, ``module.Type: message``, the traceback)
-    :ptype absorbed: tuple[tuple[str, str, str], ...]
-    :param read_in: the id of the process the job ran in
-    :ptype read_in: int
+    :param absorbed: what the job absorbed, each as (what it recorded, its type's module, its type's qualified name,
+        its message, its traceback)
+    :ptype absorbed: tuple[tuple[str, str, str, str, str], ...]
+    :param read_in: the host name and process id the job ran in
+    :ptype read_in: tuple[str, int]
     :return: nothing
     :rtype: None
     """
-    if read_in == os.getpid():
+    if read_in == (socket.gethostname(), os.getpid()):
         return
-    for what, failure, trace in absorbed:
-        contain(RuntimeError(failure), log=_logger, what=what, extra={"stage_pid": read_in, "stage_traceback": trace})
+    for what, module, name, message, trace in absorbed:
+        contain(
+            _rebuilt(module, name, message),
+            log=_logger,
+            what=what,
+            extra={"stage_host": read_in[0], "stage_pid": read_in[1], "stage_traceback": trace},
+        )
+
+
+def _rebuilt(module: str, name: str, message: str) -> Exception:
+    """A failure that crossed from a worker as text, as an exception again.
+
+    A built-in type is rebuilt as itself, so the record is counted under its own type and a programming error
+    (``AttributeError``, ``TypeError``) reads as one. Any other type is not imported from a name a worker sent: it is a
+    ``RuntimeError`` naming it.
+
+    :param module: the type's module
+    :ptype module: str
+    :param name: the type's qualified name
+    :ptype name: str
+    :param message: the failure's message
+    :ptype message: str
+    :return: the failure
+    :rtype: Exception
+    """
+    if module == "builtins":
+        kind = getattr(builtins, name, None)
+        if isinstance(kind, type) and issubclass(kind, Exception):
+            try:
+                return kind(message)
+            except TypeError:
+                # NOSILENT: a built-in type that takes more than a message (UnicodeDecodeError) is named instead
+                pass
+    return RuntimeError(f"{module}.{name}: {message}")
 
 
 def _reader_died(exc: BrokenProcessPool, response: TransportResponse) -> _Unread:
