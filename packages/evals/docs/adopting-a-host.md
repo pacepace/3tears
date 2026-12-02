@@ -1906,6 +1906,53 @@ started = await schedule_run_now(ops_host, "persona-nightly", scope_id)  # an ap
 week = await spend_by_mode(ops_host, scope_id, since=week_ago)  # week.usd["monitoring"], week.usd["apparatus"], ...
 ```
 
+### Holding a scheduled run to its bars
+
+A schedule can fail a completed run on your registered bars, not only on a regression. Name the behaviour whose bars
+its runs are held to, and the verdicts that fail a run, in `ScheduleDeclaration.bars`:
+
+```python
+from threetears.evals.schema import ScheduleBars
+
+declaration = declaration.model_copy(
+    update={"bars": ScheduleBars(behavior="persona_reply", fail_on=["missed", "undecided-bar"])}
+)
+await schedule_update(ops_host, declaration, scope_id, version=schedule.version)
+```
+
+A template names no behaviour, so the schedule names it (`bars.behavior`). After each completed slot's boundary is
+decided, every bar you registered for that behaviour is read on the schedule's **window**: its own completed runs since
+its latest boundary (the boundary run starts it), the newest `bars.window` of them, this one included. Left unset, the
+window is `ceil(14 / launch.k_runs)` runs: 14 at one repeat of each case, 5 at three. Each arm is read on its own.
+
+**The window is read on your frozen cases.** Every pooled result counts as its own case, so a bar's interval is the
+engine's certified one with no case clustering: Wilson on a rate, the mean interval on a value. That answers "has this
+behaviour moved on this suite?", not "how would it do on other cases?", which is a campaign's question. It is why ten
+cases are enough. On a pass rate of 0.8 over ten cases with spread case rates, a bar seeded from one default window
+catches a 15-point drop in the next about 80% of the time, and fails a steady behaviour under 5% of the time
+(`tests/test_schedule_bars.py` pins both). Faults, a classifier's refusals as misses and latency read side by side are
+treated as a campaign treats them, and each bar is decided by the same rule a campaign's bar is.
+
+Each verdict is a `ScheduleBarVerdict`: the bar (behaviour, measure, threshold, direction, margin), the arm, the value,
+the interval, `n`, the outcome and why, and the window's run ids and size. The outcome is one of these:
+
+- `cleared`, `missed` or `undecided`, by the bar's three-valued rule.
+- `undecided` for every bar while the window is short of its size. Its reason says "n of W runs since <slot>".
+- `unchecked` with why. A judged bar whose judges are not calibrated is never delivered as missed or undecided (as the
+  watch withholds an alert on them). Neither is a bar no result can carry, such as one on pass^k.
+
+Your outcome sink hears one `bars` outcome per slot, its `bars` holding each verdict `fail_on` names (`missed`,
+`undecided-bar`) and every `unchecked` one. A slot whose bars all cleared, or whose verdicts `fail_on` does not name,
+sends nothing. `schedule_create` and `schedule_update` refuse a token other than those two, a window under 2, a
+`fail_on` with no `behavior`, and a behaviour you registered no bar for. A process running a build from before `bars`
+reads no bar, and a slot it settles is not read again, so declare them once every process that ticks runs this build.
+
+**Seed the bar from the window.** A bar meant to gate a schedule should be seeded on the reading it will be read by.
+The `bars_propose` action takes `schedule` (the schedule's name) in place of `campaign_id`. It reads the schedule's
+latest window the same way and seeds each bar at `bar_seed` on its interval, registered under `bars.behavior`. A bar
+seeded from a campaign's case-clustered interval sits low enough that a 15-point drop is caught only about a third of
+the time. Nothing is registered: write the proposals you adopt into your bar registry.
+
 ### Generating cases at launch
 
 A launch with `n_variations` > 0 asks for that many new cases from the template's variation axes,

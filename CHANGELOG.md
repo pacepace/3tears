@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a scheduled run is held to its behaviour's registered bars, read on its frozen cases
+
+**Added:** `ScheduleDeclaration.bars` (`ScheduleBars`, durable minor 17.14) holds a schedule's completed runs to the
+bars registered for `bars.behavior`. Each completed slot reads every such bar on the schedule's window, its newest
+`bars.window` completed runs since its latest boundary (default `ceil(14 / launch.k_runs)`), per arm, with every pooled
+result read as its own case: Wilson on a rate, the mean interval on a value, decided by the rule a campaign's bar is.
+One `bars` outcome (`ScheduleOutcome.bars`, each a `ScheduleBarVerdict`) hands on each verdict `bars.fail_on` names
+(`missed`, `undecided-bar`) and each bar it could not check (`unchecked`: judges not calibrated, or a bar no result can
+carry); a short window reads every bar `undecided`, saying how many of its runs it holds since when, and a slot whose
+bars cleared sends nothing. `bars_propose` takes `schedule=` (the action's `schedule`) to seed bars from that window on
+the same reading; `BarProposals` gains `schedule`, `window_run_ids` and `window_size`, and its `campaign_id` is `None`
+for a schedule. On ten cases near a 0.8 pass rate a window-seeded bar catches a 15-point drop about 80% of the time at
+14 runs (k=1) or 5 (k=3), at under 5% false alarms (seeded simulation in `tests/test_schedule_bars.py`).
+
+**For hosts:** a sink that matches outcome kinds exhaustively gains `bars`. `BarProposals.campaign_id` and
+`analysis.BaselineBarProposals.campaign_id` are now `str | None`: a reader that assumed a campaign checks
+`schedule` first. Declare `bars` only once every process that ticks runs this build: an older ticker reads no bar, and
+a slot it settles is not read again. `schedule_create` and `schedule_update` refuse an unknown `fail_on` token, a
+window under 2, a `fail_on` without `behavior`, and a behaviour with no registered bar.
+
 ### evals: a schedule's watch says what it did not check, follows one judged dimension, and proposes judged bars
 
 **Added:** a schedule's watch (and `scope_history`, `RegressionWatch`) may name a judged rubric dimension by its
