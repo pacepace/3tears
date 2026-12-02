@@ -237,7 +237,7 @@ async def test_whole_files_are_applied_as_they_are_with_no_held_read_and_no_merg
     """Flips if a catch-up of delta files whose rows are whole (new runs, offices loaded again with every column)
     reads the copy's held rows and merges them by key (``merged_job``) instead of applying each file as it is, or if
     the copy then holds other rows than L3 does."""
-    night = _Night(_volume)
+    night = await asyncio.to_thread(_Night, _volume)
     night.new_runs()
     night.offices_again()
     held, jobs, statements = await _caught_up(night)
@@ -252,7 +252,7 @@ async def test_edits_still_merge_and_a_cleared_prefix_still_deletes_beside_whole
     """Flips if, beside whole files applied as they are, a file that writes some columns, a file of deletes, or a
     load that clears a run and holds fewer of its rows leaves the copy other than L3: a column not written lost, a
     deleted key kept, a cleared key kept."""
-    night = _Night(_volume)
+    night = await asyncio.to_thread(_Night, _volume)
     night.new_runs()
     night.offices_again()
     night.run_reloaded_smaller()
@@ -301,20 +301,20 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
     sees a state's new run partly applied, or the copy ends holding other rows than L3."""
     # the wait for the lost file looks again at once, not every few seconds
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01)
-    night = _Night(_volume)
-    before = _sorted(night.truth[_LSF], _LSF)
+    night = await asyncio.to_thread(_Night, _volume)
+    before = _sorted(night.truth[LSF], LSF)
     night.new_runs()
-    after = _sorted(night.truth[_LSF], _LSF)
-    l3 = _L3()
-    shared = SharedCopy(list(_TABLES), rules=dict(_RULES))
+    after = _sorted(night.truth[LSF], LSF)
+    l3 = UnreadL3()
+    shared = SharedCopy(list(TABLES), rules=dict(RULES))
     swept = _SweptOnceStaged(shared.copy)
     monkeypatch.setattr(shared.copy, "stage_delta_file", swept.stage_delta_file)
     registry = CollectionRegistry()
-    for table in _TABLES:
+    for table in TABLES:
         registry.follow_generation(table.name)
     follower = CopyFollower(
         registry,
-        list(_TABLES),
+        list(TABLES),
         shared.copy,
         l3,
         settled=night.lock.settled,
@@ -322,7 +322,7 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
         changes=night.log,
         page_size=50_000,
         stamp_table="scope_epochs",
-        fulls=VolumeFulls(night.volume, list(_TABLES), poll_seconds=0.05),
+        fulls=VolumeFulls(night.volume, list(TABLES), poll_seconds=0.05),
         drift_workers=COPY_WORKERS,
         queries=shared.queries,
         recreate=swept.recreate,
@@ -332,11 +332,11 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
         current = shared.store.current
         assert current is not None
         with read_version(shared.store.root, current.name) as mapped:
-            return _sorted(mapped.tables[_LSF], _LSF)
+            return _sorted(mapped.tables[LSF], LSF)
 
     def by_state(rows: Any) -> dict[str, Any]:
         return {
-            _state(state): rows.filter(pc.equal(rows.column("state"), _state(state))).combine_chunks()
+            state_name(state): rows.filter(pc.equal(rows.column("state"), state_name(state))).combine_chunks()
             for state in range(_STATES)
         }
 
