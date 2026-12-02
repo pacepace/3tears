@@ -19,8 +19,9 @@ lowered by the run being measured against it is not a standard.
 
 **One operation calls the ratchet.** :func:`~threetears.evals.analysis.bar_proposals.propose_bars`
 measures a baseline campaign's incumbent the way an analysis does and asks :meth:`BarRegistry.propose`
-for a bar on each measure with a better end. It returns the proposals; it registers none, because
-this registry has no mutation API and a bar reaches it only through a host's own registrations.
+for a bar on each measure with a better end, and on each judged dimension the incumbent was scored on. It
+returns the proposals; it registers none, because this registry has no mutation API and a bar reaches it
+only through a host's own registrations.
 
 **A vacuous seed is flagged, never adopted.** :meth:`BarRegistry.propose` computes the incumbent
 configuration's measured baseline and offers it as the bar; what it will not do is register it.
@@ -45,7 +46,9 @@ behavior resolves the name against its own template through
 :func:`~threetears.evals.kernel.declaration.resolve_bar_name`, the path a campaign's own bars take, refused in the
 same words when the template does not declare the dimension. The bundle then adjudicates it as it does a
 campaign's judged bar, with the judges' evidence tier on each verdict, and the ratchet holds a campaign's bar on
-the same dimension to it.
+the same dimension to it. A baseline proposes one as it proposes a measure's (:meth:`BarRegistry.propose` with the
+dimension's scale), seeded on the interval that adjudication reads, its vacuity read against the scale: 1 on 1–5, 0 on
+pass/fail.
 
 **A registry is built in code, or loaded from a declaration a host keeps as data.**
 :func:`load_bar_registry` reads a mapping — what a host's JSON or YAML file parses to — into the same
@@ -64,7 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from threetears.evals.kernel.host.attribution import HostAttributed
 from threetears.evals.kernel.metrics import describe_rubric_dim
-from threetears.evals.schema.models import require_namespaced_dim_name
+from threetears.evals.schema.models import RubricScale, require_namespaced_dim_name
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.host.measures import MeasureRegistry
@@ -336,7 +339,14 @@ class BarRegistry(HostAttributed):
             )
 
     def propose(
-        self, *, behavior: str, measure: str, observed: float, measures: MeasureRegistry, rationale: str
+        self,
+        *,
+        behavior: str,
+        measure: str,
+        observed: float,
+        measures: MeasureRegistry,
+        rationale: str,
+        scale: RubricScale | None = None,
     ) -> BarProposal:
         """Propose the incumbent's measured baseline as this behavior's bar — never adopt it.
 
@@ -357,19 +367,36 @@ class BarRegistry(HostAttributed):
           turn the other way is not a ratchet, and the seed arriving from a measurement rather
           than from an author does not exempt it.
 
+        **A judged dimension is proposed on through** ``scale``. The bar is then :attr:`Bar.judged`, held to what
+        registration holds a judged bar to (a dimension's name, no measure's, clearing upward), and its range is the
+        scale's: a seed at or below 1 on a 1–5 dimension, or 0 on a pass/fail one, is the first vacuity. The second is
+        read exactly as on a measure, against a bar registered on the same behavior and dimension.
+
         :param behavior: The behavior the bar would govern.
         :param measure: The measure it is read on. Must be one this host declares — a proposal on a
-            measure nobody can see is a standard nobody can check.
+            measure nobody can see is a standard nobody can check — or, with ``scale``, a judged dimension's name.
         :param observed: The incumbent configuration's measured baseline — its mean moved toward the
             permissive end of its interval (:func:`~threetears.evals.analysis.stats.bar_seed`), as
             :func:`~threetears.evals.analysis.propose_bars` passes it.
         :param measures: The host's measure registry, which owns the better-direction and the range.
         :param rationale: Why this is the standard. Required for the same reason
             :meth:`__init__` refuses a bar without one.
+        :param scale: The scale ``measure`` is answered on when it names a judged dimension; None for a declared
+            measure.
         :return: The proposal, with ``bar.vacuous_seed`` set and ``reason`` naming which vacuity it is.
         :raises BarRegistrationError: The measure is not declared by this host, it declares no better
-            direction (so "clearing" has no meaning), or ``rationale`` is blank.
+            direction (so "clearing" has no meaning), or ``rationale`` is blank; or, with ``scale``, no judged bar
+            could be registered on the name.
         """
+        if scale is not None:
+            return self._propose_judged(
+                behavior=behavior,
+                dimension=measure,
+                observed=observed,
+                measures=measures,
+                rationale=rationale,
+                scale=scale,
+            )
         descriptor = measures.get(measure)
         if descriptor is None:
             raise BarRegistrationError(
@@ -396,6 +423,35 @@ class BarRegistry(HostAttributed):
             rationale=rationale,
         )
         reason = self._vacuity(proposed, descriptor.value_range)
+        return BarProposal(bar=replace(proposed, vacuous_seed=bool(reason)), reason=reason)
+
+    def _propose_judged(
+        self,
+        *,
+        behavior: str,
+        dimension: str,
+        observed: float,
+        measures: MeasureRegistry,
+        rationale: str,
+        scale: RubricScale,
+    ) -> BarProposal:
+        """:meth:`propose` on a judged dimension: refused where registration would refuse the bar, vacuity on its scale."""
+        proposed = Bar(
+            behavior=behavior,
+            measure=dimension,
+            threshold=observed,
+            higher_is_better=True,
+            rationale=rationale,
+            judged=True,
+        )
+        if defects := _judged_bar_defects(proposed, measures):
+            raise BarRegistrationError(f"{self._host}cannot propose a judged bar: " + "; ".join(defects))
+        if not rationale.strip():
+            raise BarRegistrationError(
+                f"{self._host}a proposed bar on {behavior}/{dimension} states no rationale — a threshold with no "
+                "reason can only be obeyed"
+            )
+        reason = self._vacuity(proposed, describe_rubric_dim(dimension, scale=scale).value_range)
         return BarProposal(bar=replace(proposed, vacuous_seed=bool(reason)), reason=reason)
 
     def _vacuity(self, proposed: Bar, value_range: tuple[float, float] | None) -> str:

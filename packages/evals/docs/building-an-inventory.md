@@ -122,8 +122,8 @@ must see"), that is [rung 1](ladder.md#rung-1-your-own-function): the same eval,
 
 Run one baseline of your current production configuration at k=3, with as many cases per behavior as you can
 write (below 5 cases a contrast is not tested; 20 or more gives a usable interval), and read the bars it proposes
-(`bars_propose`, or `propose_bars`). A baseline proposes a bar on each measure it measured, seeded from where the
-incumbent performs. It never adopts one: you write the bars you accept into your host's registrations,
+(`bars_propose`, or `propose_bars`). A baseline proposes a bar on each measure it measured and each judged dimension
+it was scored on, seeded from where the incumbent performs; a judged one is registered with `judged: true`. It never adopts one: you write the bars you accept into your host's registrations,
 and a looser bar than the one registered is refused. From then on, a worse release is a red line, not a debate. Every
 new incident becomes a regression case before its fix merges.
 
