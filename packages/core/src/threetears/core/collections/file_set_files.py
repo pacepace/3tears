@@ -22,9 +22,9 @@ the same worker job, once, the same way (temporary name, flushed, linked). A ser
 level 9 and 1.45 s at level 6, against a serving budget of 165 ms, and serving a file may cost the back end one file
 read, nothing more. The plain file stays: merges read it. The gzip is deterministic (fixed level, header ``mtime`` 0,
 no name), so two writers of one version make the same bytes and the edge holds one copy. :func:`file_set_gzip_path`
-names it, so no server builds the path by hand. A cut written before gzips were stored has none beside its files
-(its records' entries carry no ``gzip_bytes``); this module never makes one after the fact, and a server sends such a
-file plain (identity encoding) rather than compressing it per request.
+names it, so no server builds the path by hand. Every file written from this version of the module on has its gzip;
+a cut written before gzips were stored has none beside its files (its records' entries carry no ``gzip_bytes``), and
+this module never makes one after the fact. What a server does with a file that has no gzip is the server's choice.
 
 **How rows merge** (``merge.ts``, which this matches row for row). Every table names its key columns, sequence ones too.
 A newer file's row replaces the row with its key; a key the base lacks is added; a delete marker removes its key's row
@@ -169,9 +169,10 @@ def file_set_dir(root: Path, set_name: str, cut: str) -> Path:
 
 
 def file_set_gzip_path(root: Path, set_name: str, cut: str, kind: str, start: int | str, end: int | str) -> Path:
-    """where a file's stored gzip is: ``<root>/.file-sets/<set>/<cut>/<kind>/<from>-<to>.arrow.gz``. A server sends
-    it as is (``Content-Encoding: gzip``); when it is not there (a file written before gzips were stored) the server
-    sends the plain file, never compressing one per request. Nothing is read or checked on disk here.
+    """where a file's stored gzip is: ``<root>/.file-sets/<set>/<cut>/<kind>/<from>-<to>.arrow.gz``, the plain file
+    gzipped, to be sent as is (``Content-Encoding: gzip``). Every file written from this version of 3tears on has its
+    gzip beside it, made when the file was; a file written before gzips were stored has none, and what a server does
+    with such a file is its own choice. Nothing is read or checked on disk here.
 
     :param root: the delta files' root
     :ptype root: Path
