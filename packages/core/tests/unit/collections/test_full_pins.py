@@ -149,3 +149,56 @@ def test_a_beat_older_than_pins_pins_nothing_and_a_new_beat_keeps_every_field_an
     body = json.loads(CopyBeat(copy="copy-b", fulls=("full-x.json",)).encode())
     assert {"copy", "epochs", "starting", "beat_at"} <= set(body), "a field an older decoder reads is gone"
     assert body["fulls"] == ["full-x.json"]
+
+
+def _run_rows(state: str, votes: int) -> Any:
+    """a per-run table's state: 3 runs of 3 races, in key order, a run's time following its number."""
+    runs = [run for run in (1, 2, 3) for _ in range(3)]
+    return pa.table(
+        {
+            "state": pa.array([state] * 9, pa.string()),
+            "run": pa.array(runs, pa.int64()),
+            "race": pa.array([race for _ in (1, 2, 3) for race in range(3)], pa.int64()),
+            "votes": pa.array([votes] * 9, pa.int64()),
+            "at": pa.array([f"2026-11-04T00:00:0{run}" for run in runs], pa.string()),
+        }
+    )
+
+
+def _publish_pieced(root: Path, term: int, votes: int) -> FullManifest:
+    """a full of one per-run state written in the ``pieces-1`` layout: its own file and its run-range pieces."""
+    part = write_full_part(
+        root,
+        _TABLE,
+        "state:TX",
+        _run_rows("TX", votes),
+        f"inc:{term}",
+        key=("state", "run", "race"),
+        scope_column="state",
+        runs=("run", "at"),
+        # the copy's store columns as the fold's own (the hook a store schema names): the part is written ``pieces-1``
+        stored=lambda rows: rows,
+    )
+    return publish_full_manifest(root, term=term, tables={_TABLE: FullTable(version=f"inc:{term}", parts=(part,))})
+
+
+def test_the_sweep_keeps_the_piece_files_of_a_pinned_pieced_manifest_not_only_the_parts_own_file(
+    tmp_path: Path,
+) -> None:
+    """Flips if the sweep keeps a pinned manifest's part file but deletes its pieces (``FullPart.pieces``, the
+    ``pieces-1`` layout a copy's start serves from): the copy reading that manifest would fail on a piece swept under
+    it. Flips too if the pieces stay once the pin drops."""
+    read = _publish_pieced(tmp_path, 1, votes=1)
+    (part,) = read.tables[_TABLE].parts
+    assert part.layout == "pieces-1" and part.pieces, "the part was written in pieces"
+    files = part.own_files()
+    assert any(piece.file != part.file for piece in part.pieces), "a piece is a file of its own"
+    for term in (2, 3, 4, 5):
+        _publish_pieced(tmp_path, term, votes=term)
+        _swept(tmp_path, pinned=(read.name,))
+    missing = [file for file in files if not (tmp_path / file).exists()]
+    assert not missing, f"a file of the pinned manifest's pieced part was swept: {missing}"
+
+    _swept(tmp_path, pinned=())
+    left = [file for file in files if (tmp_path / file).exists()]
+    assert not left, f"the pin dropped and the sweep kept its part's files: {left}"
