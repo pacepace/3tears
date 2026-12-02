@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import os
 import re
 import shutil
@@ -45,6 +46,7 @@ from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_keep import DeltaKeepRule  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    EVERY_STATE,
     EVERY_STATE_NAMED,
     RESET_REASON,
     ChangedRow,
@@ -62,15 +64,21 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     TableSchema,
     rail_arrow_types,
 )
+from threetears.core.cache.duckdb import StagedChange  # noqa: E402
+from threetears.core.collections import shared_copy  # noqa: E402
+from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
+    FullAbsent,
     FullManifest,
     FullPart,
     FullTable,
     current_full_manifest,
     full_table_floor,
+    VolumeFulls,
     publish_full_manifest,
     write_full_part,
 )
+from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
@@ -361,6 +369,66 @@ async def test_a_state_a_copy_asks_for_folds_now_and_its_part_is_current_to_the_
     await writer.folds.close()
 
 
+async def _tails_open(tmp_path: Path, workers: ProcessWorkers) -> tuple[_Writer, FullPart, FullPart]:
+    """a writer whose two states each hold a part and a small change since, neither due (decision 10): the full a
+    copy would start from has both tails open. The two parts, as folded."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    writer.write_open = False
+    await writer.commit(_votes("TX", range(5000), 7, "a part of many rows"))
+    await writer.commit(_votes("VA", range(5000), 7, "a part of many rows"))
+    tx, va = _part(tmp_path, "votes", "state:TX"), _part(tmp_path, "votes", "state:VA")
+    assert tx is not None and va is not None
+    await writer.commit(_votes("TX", range(1), 99))
+    await writer.commit(_votes("VA", range(1), 99))
+    assert _part(tmp_path, "votes", "state:TX") == tx and _part(tmp_path, "votes", "state:VA") == va
+    assert len(writer.folds.unfolded) == 2, "both small changes are open"
+    return writer, tx, va
+
+
+def _current_to_the_head(tmp_path: Path, writer: _Writer) -> None:
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    versions = {part.scope: part.version for part in manifest.tables["votes"].parts}
+    head = f"inc:{len(writer.files)}"
+    assert versions == {"state:TX": head, "state:VA": head}, f"a start would apply deltas: {versions}"
+    assert not writer.folds.unfolded, "no delta is left open"
+    for state in ("TX", "VA"):
+        part = _part(tmp_path, "votes", f"state:{state}")
+        assert part is not None
+        assert {"state": state, "geo_id": 0, "votes": 99, "note": "n"} in _part_rows(tmp_path, part)
+
+
+async def test_a_writer_letting_go_of_the_lease_folds_every_open_delta_so_a_start_applies_none(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer that stops writing leaves its states' tails open (decision 10's half rule): the next copy's
+    start then walks and stages every open delta. Cobalt prod 2026-12-01: data updates frozen at 04:56, 21 deltas open,
+    lsf_projections' parts at 10520-11106 against the head 11304, and a start staged 2,229,178 keys (343 s + 168 s)
+    before its copy was current. The quiet fold at the writer's let-go leaves every part current to the head."""
+    writer, _tx, _va = await _tails_open(tmp_path, workers)
+
+    assert await writer.folds.fold_open()
+
+    _current_to_the_head(tmp_path, writer)
+    await writer.folds.close()
+
+
+async def test_a_copys_ask_for_every_state_of_a_table_folds_every_state_now(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a copy's ask for every state of a table (``fold_states`` with ``EVERY_STATE``, 0.96.2) folds nothing: a
+    copy past its held cap on a table whose key names no state asks for its whole full, and before 0.96.2 asked for
+    nothing (cobalt prod 2026-12-01 09:23, result_snapshots_by_id; every report answered empty for over ten minutes).
+    Every state's open delta folds at once and every part is current to the head, with no write begun."""
+    writer, _tx, _va = await _tails_open(tmp_path, workers)
+
+    assert writer.folds.fold_states("votes", frozenset({EVERY_STATE}))
+    await writer.folds.wait()
+
+    _current_to_the_head(tmp_path, writer)
+    await writer.folds.close()
+
+
 def _unfolded(metric: str, table: str = "votes") -> float | None:
     return REGISTRY.get_sample_value(f"delta_fold_unfolded_{metric}", {"table": table})
 
@@ -477,6 +545,32 @@ async def test_the_folded_part_is_every_delta_applied_to_the_old_part(tmp_path: 
     await writer.folds.close()
 
 
+async def test_a_folded_part_is_written_uncompressed_each_key_once_in_key_order(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the writer's fold writes a part out of key order (it leaves the rows it kept, then the keys it merged:
+    found so on 94b42fefc, the merged keys after the kept ones), names a key twice, says nothing of its order, or
+    writes it compressed: a copy loads a full's part as it is, checking that order, never sorting it (0.96.2)."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    await writer.commit(_votes("TX", range(1, 6), 10) + _votes("GA", range(1, 3), 7))
+    files = [
+        writer.save([{"state": "TX", "geo_id": 0, "votes": 1}, {"state": "TX", "geo_id": 4, "votes": 44}]),
+        writer.save(deletes=[("TX", 2)]),
+    ]
+    for file in files:
+        writer.tell(file)
+    await writer.folds.wait()
+    part = _part(tmp_path, "votes", "state:TX")
+    assert part is not None and part.version == "inc:3"
+    before = pa.total_allocated_bytes()
+    rows = read_volume_file(tmp_path / part.file)
+    allocated = pa.total_allocated_bytes() - before
+    assert rows.column("geo_id").to_pylist() == [0, 1, 3, 4, 5], "each key once, in key order"
+    assert (rows.schema.metadata or {}).get(b"threetears.full.ordered") == b'["state", "geo_id"]'
+    assert allocated == 0, f"reading the part allocated {allocated} bytes: it is written compressed"
+    await writer.folds.close()
+
+
 async def test_a_folded_part_after_a_prefix_replace_holds_what_the_copy_holds(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
@@ -579,6 +673,64 @@ async def test_a_delta_that_replaces_its_part_whole_is_named_as_the_part(
     assert (tmp_path / named[2]).exists() and (tmp_path / named[1]).exists()
     assert not (tmp_path / named[0]).exists()
     await writer.folds.close()
+
+
+class _Applied(logging.Handler):
+    """the copy's apply logs (``copy applied a change``): what each says of the parts it put in key order."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.resorted: list[int] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        data = getattr(record, "extra_data", None) or {}
+        if record.getMessage() == "copy applied a change":
+            self.resorted.append(int(data["parts_resorted"]))
+
+
+async def test_a_delta_named_as_a_part_loads_in_a_copy_as_it_is_never_resorted(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a delta the fold names as its state's part (decision 16) is written compressed or out of key order, or
+    without saying so: a copy loading the full then decodes it and sorts it at every start (``parts_resorted``), the one
+    part of a full not loaded as it is (0.96.2, Pace 2026-12-01). Written out of key order here, as a load's files are."""
+    schema = _runs_schema(_NewestRun)
+    writer = _writer(tmp_path, schema, workers)
+    writer.write_open = False
+    for run in (1, 2):
+        writer.version = 5 + run
+        file = await writer.commit([{"state": "TX", "race": race, "run": run, "votes": run} for race in "cab"])
+    part = _part(tmp_path, "runs", "state:TX")
+    assert part is not None and part.file == file, "the delta is the part"
+    held = read_volume_file(tmp_path / part.file)
+    assert held.schema.metadata[b"threetears.full.ordered"] == b'["state", "race", "run"]'
+    await writer.folds.close()
+    followed = FollowedTable(
+        name="runs", key=("state", "race", "run"), columns=tuple(schema.columns), scope=_SCOPE, delta_files=True
+    )
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    applied = _Applied()
+    logger = logging.getLogger(shared_copy.__name__)
+    level = logger.level
+    logger.addHandler(applied)
+    logger.setLevel(logging.INFO)
+    shared = await SharedCopy([followed]).started()
+    try:
+        copy = shared.copy
+
+        async def apply_each(change: StagedChange) -> None:
+            await copy.apply_staged([change])
+
+        staged = await VolumeFulls(tmp_path, [followed]).stage(copy, manifest=manifest, apply_each=apply_each)
+        assert not isinstance(staged, FullAbsent)
+        rows = await asyncio.to_thread(shared.rows, "runs", ["state", "race", "run", "votes"])
+    finally:
+        await shared.close()
+        logger.removeHandler(applied)
+        logger.setLevel(level)
+    assert rows == [("TX", race, 2, 2) for race in "abc"]
+    assert applied.resorted and all(count == 0 for count in applied.resorted), applied.resorted
 
 
 async def test_a_delta_of_two_states_is_never_named_as_a_part(tmp_path: Path, workers: ProcessWorkers) -> None:
